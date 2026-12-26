@@ -79,6 +79,8 @@ pub use ndms_mixer::{
     },
 };
 use ndms_mixer::{Mixer, MixerError};
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+pub use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress};
 
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use hosted::HostedInserts;
@@ -469,10 +471,14 @@ impl Renderer {
     pub fn hosted_telemetry(&self) -> HostedTelemetry {
         let mut telemetry = self.effects.hosted_telemetry();
         for source in &self.tracks {
-            if let TrackSource::Instrument(source) = source
-                && let rack::TrackInstrument::Hosted(hosted) = &source.instrument
-            {
-                telemetry.merge(hosted.telemetry());
+            if let TrackSource::Instrument(source) = source {
+                match &source.instrument {
+                    rack::TrackInstrument::Hosted(hosted) => telemetry.merge(hosted.telemetry()),
+                    rack::TrackInstrument::Rack(rack, _) => {
+                        telemetry.merge(rack.hosted_telemetry())
+                    }
+                    _ => {}
+                }
             }
         }
         telemetry
@@ -1775,13 +1781,7 @@ impl Renderer {
             });
         }
         #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
-        if self.effects.has_realtime_hosted()
-            || self.tracks.iter().any(|source| {
-                matches!(source, TrackSource::Instrument(source)
-                    if matches!(&source.instrument, rack::TrackInstrument::Hosted(hosted)
-                        if hosted.is_realtime()))
-            })
-        {
+        if self.hosted_telemetry().inserts != 0 {
             return Err(RenderError::Unsupported {
                 location: "Offline output".into(),
                 feature: "a live hosted insert; prepare an isolated offline instance".into(),

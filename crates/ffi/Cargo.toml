@@ -40,5 +40,11 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSControl", "NSGraphics", "NSResponder", "NSTextField", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 ndms-storage = { path = "../storage" }

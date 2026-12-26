@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use std::ffi::c_char;
 
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
-use ndms_plugins::PluginHost;
+use ndms_plugins::{PluginHost, PluginId};
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use crate::change;
-#[cfg(unix)]
-use crate::plugin_host::{normalized_stock_value, stock_catalog_effect, stock_table_id};
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+use crate::plugin_host::{catalog_rack_effect, normalized_stock_value};
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use crate::rack::edit_rack;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use crate::rack::rack_string;
 use crate::rack::read_rack;
 use crate::state::Engine;
@@ -38,24 +38,28 @@ impl Address {
             .get(usize::try_from(self.slot).ok()?)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    fn plugin<'a>(&self, rack: &'a ndms_racks::RackState) -> Option<(PluginId, &'a [u8])> {
+        let child = self.child(rack)?;
+        (child.kind == -1).then_some(())?;
+        Some((child.plugin_id.parse().ok()?, child.payload.bytes()?))
+    }
+
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     fn control<R>(
         &self,
         engine: &mut Engine,
         f: impl FnOnce(&mut PluginHost) -> Option<R>,
     ) -> Option<R> {
         let state = read_rack(engine, self.track, self.host).ok()?;
-        let child = self.child(&state)?;
-        if child.kind != -1 || child.plugin_id != stock_table_id() {
-            return None;
-        }
+        let (plugin, bytes) = self.plugin(&state)?;
         let id = engine
             .routing_identities
             .query(self.track, self.host, self.chain, 1, self.slot)?;
         let rate = engine.sample_rate();
         let plugin = engine
             .hosted
-            .stock_rack_control(id, child.payload.bytes()?, rate)
+            .rack_effect_control(id, plugin, bytes, rate)
             .ok()?;
         f(plugin)
     }
@@ -71,18 +75,21 @@ pub(super) fn restore(
     if child.kind != -1 || child.plugin_id.is_empty() {
         return None;
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
     {
         let _ = bytes;
         Some(Err(NotaResult::InvalidArg))
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     Some((|| {
         let invalid = NotaResult::InvalidArg;
-        if engine.runtime.running() || child.plugin_id != stock_table_id() || bytes.is_empty() {
+        if engine.runtime.running() || bytes.is_empty() {
             return Err(invalid);
         }
-        let _validated = engine.hosted.open_stock_rack(engine.sample_rate(), bytes)?;
+        let id = child.plugin_id.parse().map_err(|_| invalid)?;
+        let _validated = engine
+            .hosted
+            .open_rack_effect(id, engine.sample_rate(), bytes, false)?;
         let chain = usize::try_from(address.chain).map_err(|_| invalid)?;
         let slot = usize::try_from(address.slot).map_err(|_| invalid)?;
         edit_rack(engine, address.track, address.host, true, |rack| {
@@ -97,7 +104,7 @@ pub(super) fn restore(
     })())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 fn add(
     engine: &mut Engine,
     track: i32,
@@ -111,23 +118,25 @@ fn add(
     if engine.runtime.running()
         || state.kind == RackKind::Midi
         || state.chains.get(chain).is_none()
-        || engine.hosted.stock_rack_full(
+        || engine.hosted.rack_plugin_full(
             &engine.routing_identities,
             &(0..engine.track_count() as usize)
                 .filter_map(|i| engine.track_id(i))
                 .collect::<Vec<_>>(),
         )
-        || !stock_catalog_effect(catalog)
     {
         return Err(invalid);
     }
-    let mut plugin = engine.hosted.open_stock_rack(engine.sample_rate(), &[])?;
+    let id = catalog_rack_effect(catalog).ok_or(invalid)?;
+    let mut plugin = engine
+        .hosted
+        .open_rack_effect(id, engine.sample_rate(), &[], false)?;
     let state = plugin.save_state().map_err(|_| NotaResult::Unknown)?;
     edit_rack(engine, track, host, true, |rack| {
         let effects = &mut rack.chains.get_mut(chain).ok_or(invalid)?.effects;
         let index = i32::try_from(effects.len()).map_err(|_| invalid)?;
         effects.push(Child {
-            plugin_id: stock_table_id().to_owned(),
+            plugin_id: id.to_string(),
             payload: Payload::Bytes(state.as_bytes().to_vec()),
             ..Child::default()
         });
@@ -135,7 +144,7 @@ fn add(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_add_plugin_chain_device(
     e: *mut NotaEngine,
@@ -148,7 +157,7 @@ pub extern "C" fn nota_rack_add_plugin_chain_device(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_add_plugin_chain_device(
     e: *mut NotaEngine,
@@ -162,7 +171,7 @@ pub extern "C" fn nota_rackdev_add_plugin_chain_device(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_count(
     e: *const NotaEngine,
@@ -185,7 +194,7 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_count(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_name(
     e: *const NotaEngine,
@@ -213,7 +222,7 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_name(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_get(
     e: *const NotaEngine,
@@ -244,7 +253,7 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_get(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_set(
     e: *mut NotaEngine,
@@ -268,13 +277,10 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_set(
             slot,
         };
         let state = read_rack(engine, track, host)?;
-        let child = address.child(&state).ok_or(invalid)?;
-        if child.kind != -1 || child.plugin_id != stock_table_id() {
-            return Err(invalid);
-        }
+        let (id, bytes) = address.plugin(&state).ok_or(invalid)?;
         let mut plugin = engine
             .hosted
-            .open_stock_rack(engine.sample_rate(), child.payload.bytes().ok_or(invalid)?)?;
+            .open_rack_effect(id, engine.sample_rate(), bytes, false)?;
         let parameter = plugin.info().parameters.get(index).ok_or(invalid)?;
         let value = parameter.min + (parameter.max - parameter.min) * value.clamp(0.0, 1.0);
         plugin
@@ -307,7 +313,7 @@ fn add_instrument(
     if engine.runtime.running()
         || !matches!(state.kind, RackKind::Instrument | RackKind::Drum)
         || state.chains.len() >= super::chain_limit(state.kind)
-        || engine.hosted.stock_rack_full(
+        || engine.hosted.rack_plugin_full(
             &engine.routing_identities,
             &(0..engine.track_count() as usize)
                 .filter_map(|i| engine.track_id(i))
@@ -507,7 +513,7 @@ pub(crate) fn restore_instrument_state(
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_open_chain_device_editor(
     e: *mut NotaEngine,
@@ -526,7 +532,7 @@ pub extern "C" fn nota_rack_open_chain_device_editor(
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_open_chain_device_editor(
     e: *mut NotaEngine,

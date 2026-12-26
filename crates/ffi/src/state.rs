@@ -332,6 +332,8 @@ impl Engine {
         let Some(revision) = self.revision.checked_add(1) else {
             return;
         };
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        self.stop_hosted_output();
         let next_take = self.next_take_id;
         let next_cv = self.next_cv_id;
         let next_mix_gesture = self.next_mix_gesture;
@@ -1194,12 +1196,23 @@ impl Engine {
             .has_output()
             .then(|| self.routing_activity_plan());
         let track_ids = self.ordered_track_ids();
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        let incompatible = self.hosted_live_incompatible();
         self.runtime.publish_graph(
-            &document,
-            &overrides,
-            &self.warp_build,
+            crate::runtime::GraphSources {
+                document: &document,
+                overrides: &overrides,
+                warp_build: &self.warp_build,
+                track_ids: &track_ids,
+                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                hosted: Some(crate::runtime::HostedSources {
+                    runtime: &mut self.hosted,
+                    routing: &self.routing_identities,
+                    custom: &self.custom.programs,
+                    incompatible,
+                }),
+            },
             activity,
-            &track_ids,
             if tempo_change.is_some() {
                 GraphClock::Beat
             } else {
@@ -2276,12 +2289,23 @@ impl Engine {
             .runtime
             .has_output()
             .then(|| self.routing_activity.prepare(&routing, ids));
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        let incompatible = self.hosted_live_incompatible();
         self.runtime.publish_graph(
-            playback,
-            &overrides,
-            &self.warp_build,
+            crate::runtime::GraphSources {
+                document: playback,
+                overrides: &overrides,
+                warp_build: &self.warp_build,
+                track_ids: ids,
+                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                hosted: Some(crate::runtime::HostedSources {
+                    runtime: &mut self.hosted,
+                    routing: &routing,
+                    custom: &self.custom.programs,
+                    incompatible,
+                }),
+            },
             activity,
-            ids,
             if preserve_scope_history {
                 GraphClock::ModulatorAdded
             } else if tempo_change.is_some() && !keep_sample_time {
@@ -2331,6 +2355,9 @@ impl Engine {
         self.document = document;
         self.cv_identities = Arc::new(cv);
         self.routing_identities = Arc::new(routing);
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        self.hosted
+            .reconcile_rack_hosts(&self.routing_identities, ids);
         self.rack_grains = Arc::new(grains);
         self.next_cv_id = next_cv;
         self.revision = revision;

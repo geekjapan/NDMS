@@ -80,13 +80,16 @@ def managed_imports(source):
     return imports
 
 
-def parse_clang(ast, dump):
+def parse_clang(ast, dump, *, allow_extensions=False):
     functions = {}
     records = {}
     for item in ast["inner"]:
         if item["kind"] == "FunctionDecl":
             name = item["name"]
-            if not SYMBOL_NAME.fullmatch(name) or name in functions:
+            is_extension = allow_extensions and name.startswith("ndms_")
+            if (
+                not (SYMBOL_NAME.fullmatch(name) or is_extension) or name in functions
+            ):
                 raise ValueError(f"unexpected or duplicate C function {name}")
             functions[name] = {
                 "type": item["type"]["qualType"],
@@ -102,7 +105,9 @@ def parse_clang(ast, dump):
                 for field in item.get("inner", [])
                 if field["kind"] == "FieldDecl"
             }
-    if len(functions) != FUNCTION_COUNT or len(records) != LAYOUT_COUNT:
+    if not allow_extensions and (
+        len(functions) != FUNCTION_COUNT or len(records) != LAYOUT_COUNT
+    ):
         raise ValueError(
             f"expected {FUNCTION_COUNT} C functions and {LAYOUT_COUNT} records, "
             f"found {len(functions)} and {len(records)}"
@@ -134,30 +139,35 @@ def parse_clang(ast, dump):
     return functions, layouts
 
 
+def read_clang(path, compiler, target, *options):
+    args = (
+        compiler,
+        "-target",
+        target,
+        "-x",
+        "c",
+        "-std=c11",
+        "-ffreestanding",
+        "-fsyntax-only",
+        *options,
+    )
+    ast = run(*args, "-Xclang", "-ast-dump=json", path)
+    layouts = run(
+        *args,
+        "-Xclang",
+        "-fdump-record-layouts-complete",
+        "-Xclang",
+        "-fdump-record-layouts-simple",
+        path,
+    )
+    return json.loads(ast), layouts
+
+
 def clang_contract(header, compiler, target):
     with tempfile.TemporaryDirectory(prefix="ndms-abi-") as directory:
         path = Path(directory) / "nota_engine.h"
         path.write_text(header, encoding="utf-8")
-        args = (
-            compiler,
-            "-target",
-            target,
-            "-x",
-            "c",
-            "-std=c11",
-            "-ffreestanding",
-            "-fsyntax-only",
-        )
-        ast = run(*args, "-Xclang", "-ast-dump=json", path)
-        layouts = run(
-            *args,
-            "-Xclang",
-            "-fdump-record-layouts-complete",
-            "-Xclang",
-            "-fdump-record-layouts-simple",
-            path,
-        )
-        return parse_clang(json.loads(ast), layouts)
+        return parse_clang(*read_clang(path, compiler, target))
 
 
 def target_key(triple):
@@ -184,17 +194,23 @@ def machine_header(library, target):
     with library.open("rb") as file:
         header = file.read(64)
         if system == "linux":
-            if len(header) < 20 or header[:6] != b"\x7fELF\x02\x01":
-                raise ValueError("expected a little-endian 64-bit ELF library")
+            if (
+                len(header) != 64
+                or header[:6] != b"\x7fELF\x02\x01"
+                or header[16:18] != b"\x03\x00"
+            ):
+                raise ValueError("expected a little-endian 64-bit ELF shared object")
             machine = int.from_bytes(header[18:20], "little")
             expected = {"x86_64": 62, "aarch64": 183}[arch]
         else:
             if len(header) != 64 or header[:2] != b"MZ":
                 raise ValueError("expected a PE library")
             file.seek(int.from_bytes(header[60:64], "little"))
-            pe = file.read(6)
-            if len(pe) != 6 or pe[:4] != b"PE\x00\x00":
+            pe = file.read(26)
+            if len(pe) != 26 or pe[:4] != b"PE\x00\x00":
                 raise ValueError("invalid PE signature")
+            if pe[24:26] != b"\x0b\x02" or not pe[23] & 0x20:
+                raise ValueError("expected a 64-bit PE DLL")
             machine = int.from_bytes(pe[4:6], "little")
             expected = {"x86_64": 0x8664, "aarch64": 0xAA64}[arch]
     if machine != expected:

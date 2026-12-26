@@ -18,6 +18,8 @@ use crate::{
 
 mod device;
 pub(crate) use device::nota_rackdev_chain_device_param_set;
+#[cfg(test)]
+pub(crate) use device::{nota_rackdev_chain_device_get_state, nota_rackdev_chain_device_set_state};
 pub(crate) mod instrument;
 mod mosaic;
 pub(crate) mod plugin;

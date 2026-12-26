@@ -1464,9 +1464,11 @@ pub unsafe extern "C" fn nota_rack_chain_instrument_get_state(
     out: *mut u8,
     capacity: i32,
 ) -> i32 {
-    get(handle, track, 0, |rack| {
-        Some(unsafe { instrument_state_copy(&chain(rack, index)?.instrument, out, capacity) })
-    })
+    unsafe {
+        crate::rack_dev::instrument::nota_rackdev_chain_instrument_get_state(
+            handle, track, ROOT, index, out, capacity,
+        )
+    }
 }
 
 /// # Safety

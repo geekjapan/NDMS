@@ -271,8 +271,26 @@ pub unsafe extern "C" fn nota_rackdev_chain_instrument_get_state(
     out: *mut u8,
     cap: i32,
 ) -> i32 {
-    read(e, t, host, 0, |r| {
-        Some(unsafe { crate::rack::instrument_state_copy(child(r, chain)?, out, cap) })
+    access(e, 0, 0, |engine| {
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        {
+            use crate::plugin_host::rack_editor::{Target, capture_leaf};
+            capture_leaf(
+                engine,
+                Target {
+                    track: t,
+                    host,
+                    chain,
+                    slot: None,
+                },
+            );
+        }
+        let Ok(rack) = read_rack(engine, t, host) else {
+            return 0;
+        };
+        child(&rack, chain).map_or(0, |child| unsafe {
+            crate::rack::instrument_state_copy(child, out, cap)
+        })
     })
 }
 

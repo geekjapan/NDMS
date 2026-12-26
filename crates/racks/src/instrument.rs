@@ -15,8 +15,8 @@ use serde_json::json;
 use crate::audio::AudioChild;
 use crate::midi::prepare_chain;
 use crate::{
-    Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, MacroMapping,
-    RackError, RackHosts, RackKind, RackReadback, RackState,
+    Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, HostedTelemetry,
+    MacroMapping, RackError, RackHosts, RackKind, RackReadback, RackState,
 };
 
 mod offline;
@@ -575,6 +575,21 @@ impl InstrumentRack {
             }
         }
         Some(tail)
+    }
+
+    pub fn hosted_telemetry(&self) -> HostedTelemetry {
+        let mut total = HostedTelemetry::default();
+        for branch in &self.branches {
+            match &branch.source {
+                Some(Source::Hosted(host)) => total.merge(host.telemetry()),
+                Some(Source::Drum(rack)) => total.merge(rack.hosted_telemetry()),
+                _ => {}
+            }
+            for effect in &branch.effects {
+                total.merge(effect.hosted_telemetry());
+            }
+        }
+        total
     }
 
     pub fn latency_frames(&self) -> usize {

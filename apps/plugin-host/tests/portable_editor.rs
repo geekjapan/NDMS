@@ -150,6 +150,12 @@ fn click_resize_and_reopen(
         } else {
             host.close_editor().unwrap();
         }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+            // SAFETY: IsWindow only queries the fixture's previous HWND.
+            assert_eq!(unsafe { IsWindow(view.window_number as _) }, 0);
+        }
         assert!(host.editor_status().unwrap().is_none());
         assert_eq!(
             host.process(&input, &[]).unwrap(),

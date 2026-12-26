@@ -27,15 +27,14 @@ pub(crate) use runtime::Runtime;
 #[cfg(target_os = "macos")]
 pub(crate) use runtime::stock_diagnostic_host;
 
-#[cfg(unix)]
-pub(crate) fn stock_table_id() -> &'static str {
-    runtime::STOCK_ID
-}
+#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+pub(crate) use rack_instrument::rack_diagnostic_host;
 
-#[cfg(unix)]
-pub(crate) fn stock_catalog_effect(index: i32) -> bool {
-    catalog::entry(index)
-        .is_some_and(|entry| !entry.instrument && entry.identifier == runtime::STOCK_ID)
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+pub(crate) fn catalog_rack_effect(index: i32) -> Option<ndms_plugins::PluginId> {
+    let entry = catalog::entry(index)?;
+    (!entry.instrument).then_some(())?;
+    entry.identifier.parse().ok()
 }
 
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -232,9 +231,12 @@ pub extern "C" fn nota_pluginhost_frozen_notice() -> *const c_char {
     })
 }
 
-// The hosted worker services its own native message loop on macOS.
-#[cfg(target_os = "macos")]
+// Editors have worker-owned loops. Only the Linux diagnostic window belongs to this process.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_pluginhost_pump() -> i32 {
+    #[cfg(target_os = "linux")]
+    return guarded(0, crate::plugin_editor::pump);
+    #[cfg(not(target_os = "linux"))]
     0
 }

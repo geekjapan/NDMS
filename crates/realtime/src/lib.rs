@@ -173,7 +173,7 @@ impl Graph {
     }
 
     fn hosted_stats(&self) -> [u64; 5] {
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         {
             let hosted = self.renderer.hosted_telemetry();
             [
@@ -184,7 +184,7 @@ impl Graph {
                 hosted.minimum_pipeline_frames,
             ]
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
         {
             [0; 5]
         }

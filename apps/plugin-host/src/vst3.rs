@@ -4,7 +4,7 @@ use std::{path::Path, rc::Rc};
 
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
-    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 #[cfg(target_os = "macos")]
@@ -15,8 +15,9 @@ use objc2_app_kit::NSView;
 use objc2_foundation::NSSize;
 use plughost_core::{
     AudioDirection, AutomationEvent, BlockContext, Event, EventData, Events, HostIdentity, Layout,
-    Note, ParameterChange, PluginKind, ProcessConfig, ProcessMode, SampleFormat, StatePurpose,
-    render::Process,
+    Note, ParameterChange, PluginKind, PluginTiming, ProcessConfig, ProcessMode, SampleFormat,
+    StatePurpose,
+    render::{Process, Tail},
 };
 use plughost_formats::{
     HostedPlugin,
@@ -70,6 +71,20 @@ pub struct Vst3Unit {
     info: PluginInfo,
     input_events: Events,
     output_events: Events,
+    sleep_candidate: bool,
+    sleep_status: ProcessingStatus,
+    quiet_frames: u64,
+    sleep_after: Option<u64>,
+}
+
+fn required_quiet_frames(sample_rate: u32, timing: PluginTiming) -> Option<u64> {
+    let Tail::Samples(tail) = timing.tail else {
+        return None;
+    };
+    if timing.restart_required || timing.latency_changed {
+        return None;
+    }
+    Some(u64::from(tail.max(sample_rate / 4)) + u64::from(timing.latency))
 }
 
 impl Vst3Unit {
@@ -119,6 +134,7 @@ impl Vst3Unit {
         .with_mode(ProcessMode::Realtime);
         plugin.prepare(&config).map_err(native_error)?;
         let latency_frames = Process::<f32>::latency(&plugin).map_err(native_error)?;
+        let sleep_candidate = info.kind == PluginKind::Effect;
         let parameters = plugin
             .parameters()
             .into_iter()
@@ -152,7 +168,52 @@ impl Vst3Unit {
             },
             input_events: Events::for_block(),
             output_events: Events::for_block(),
+            sleep_candidate,
+            sleep_status: ProcessingStatus {
+                automatic: false,
+                held_by_editor: false,
+                idle: false,
+                native_blocks: 0,
+            },
+            quiet_frames: 0,
+            sleep_after: None,
         })
+    }
+
+    fn wake_processing(&mut self) {
+        self.quiet_frames = 0;
+        self.sleep_status.idle = false;
+    }
+
+    fn sleep_threshold(&mut self) -> Option<u64> {
+        // Skipping VST3 calls stops its continuous sample counter.
+        if !matches!(
+            self.plugin.process_context_requirements(),
+            Ok(None | Some(0))
+        ) || !self
+            .plugin
+            .event_ports()
+            .is_ok_and(|ports| ports.is_empty())
+        {
+            return None;
+        }
+        let timing = HostedPlugin::timing(&self.plugin).ok()?;
+        required_quiet_frames(self.info.sample_rate, timing)
+    }
+
+    fn skip_quiet_block(&mut self) -> bool {
+        if self.sleep_status.idle {
+            return true;
+        }
+        if self.quiet_frames == 0
+            || self
+                .sleep_after
+                .is_some_and(|frames| self.quiet_frames >= frames)
+        {
+            self.sleep_after = self.sleep_threshold();
+        }
+        self.sleep_after
+            .is_some_and(|frames| self.quiet_frames >= frames)
     }
 
     fn validate_value(&self, id: u32, value: f32) -> Result<(), PluginError> {
@@ -206,6 +267,17 @@ impl PluginBackend for Vst3Unit {
                 "invalid VST3 audio or automation block".into(),
             ));
         }
+        let quiet = self.sleep_candidate
+            && self.sleep_status.automatic
+            && !self.sleep_status.held_by_editor
+            && events.is_empty()
+            && midi.is_empty()
+            && input.iter().flatten().all(|sample| *sample == 0.0);
+        if quiet && self.skip_quiet_block() {
+            self.sleep_status.idle = true;
+            return Ok([[0.0; 2]; BLOCK_FRAMES]);
+        }
+
         let automation = events
             .iter()
             .map(|event| {
@@ -268,6 +340,12 @@ impl PluginBackend for Vst3Unit {
         if output.iter().flatten().any(|value| !value.is_finite()) {
             return Err(PluginError::Protocol("non-finite VST3 output"));
         }
+        self.sleep_status.native_blocks = self.sleep_status.native_blocks.saturating_add(1);
+        if quiet && output.iter().flatten().all(|sample| sample.abs() < 1e-8) {
+            self.quiet_frames = self.quiet_frames.saturating_add(BLOCK_FRAMES as u64);
+        } else {
+            self.wake_processing();
+        }
         Ok(std::array::from_fn(|index| {
             [output[0][index], output[1][index]]
         }))
@@ -290,7 +368,26 @@ impl PluginBackend for Vst3Unit {
         self.validate_value(id, value)?;
         self.plugin
             .set_parameter(u64::from(id), f64::from(value))
-            .map_err(native_error)
+            .map_err(native_error)?;
+        self.wake_processing();
+        Ok(())
+    }
+
+    fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {
+        self.sleep_status.automatic = automatic;
+        self.wake_processing();
+        Ok(())
+    }
+
+    fn processing_status(&self) -> Option<ProcessingStatus> {
+        Some(self.sleep_status)
+    }
+
+    fn set_editor_visible(&mut self, visible: bool) {
+        self.sleep_status.held_by_editor = visible;
+        if visible {
+            self.wake_processing();
+        }
     }
 
     fn state(&mut self) -> Result<PluginState, PluginError> {
@@ -305,12 +402,14 @@ impl PluginBackend for Vst3Unit {
         state.validate_for(self.info.descriptor.id)?;
         let state = plughost_core::PluginState::from_bytes(state.as_bytes())
             .map_err(|_| PluginError::InvalidState)?;
+        self.wake_processing();
         self.plugin
             .restore_state(&state, StatePurpose::Project)
             .map_err(native_error)
     }
 
     fn reset(&mut self) -> Result<(), PluginError> {
+        self.wake_processing();
         self.plugin.reset().map_err(native_error)
     }
 
@@ -324,6 +423,7 @@ impl PluginBackend for Vst3Unit {
             let config = self.config.with_mode(mode);
             self.plugin.prepare(&config).map_err(native_error)?;
             self.config = config;
+            self.wake_processing();
         }
         Ok(())
     }
@@ -335,6 +435,7 @@ impl PluginBackend for Vst3Unit {
                 "VST3 Cocoa attachment needs an owned main-thread view",
             ));
         }
+        self.wake_processing();
         let parent = Retained::as_ptr(view).cast_mut().cast();
         let view = view.clone();
         let resize = Box::new(move |width, height| {
@@ -367,6 +468,7 @@ impl PluginBackend for Vst3Unit {
 
     #[cfg(not(target_os = "macos"))]
     fn attach_editor(&mut self, parent: &crate::editor::Parent) -> Result<(), PluginError> {
+        self.wake_processing();
         let handle = parent.handle();
         let view = parent.clone();
         let resize = Box::new(move |width, height| view.resize(width, height));
@@ -386,6 +488,7 @@ impl PluginBackend for Vst3Unit {
     }
 
     fn detach_editor(&mut self) {
+        self.wake_processing();
         self.plugin.close_editor();
     }
 
@@ -393,5 +496,25 @@ impl PluginBackend for Vst3Unit {
         self.detach_editor();
         self.plugin.unprepare();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_requires_reported_tail_and_applied_latency() {
+        let timing = PluginTiming::new(96, Tail::Samples(576_000));
+        assert_eq!(required_quiet_frames(48_000, timing), Some(576_096));
+
+        let mut timing = PluginTiming::new(0, Tail::Infinite);
+        assert_eq!(required_quiet_frames(48_000, timing), None);
+        timing.tail = Tail::Samples(0);
+        timing.latency_changed = true;
+        assert_eq!(required_quiet_frames(48_000, timing), None);
+        timing.latency_changed = false;
+        timing.restart_required = true;
+        assert_eq!(required_quiet_frames(48_000, timing), None);
     }
 }

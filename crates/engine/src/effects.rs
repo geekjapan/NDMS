@@ -570,33 +570,21 @@ impl Effects {
     }
 
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
-    fn hosted_inserts(&self) -> impl Iterator<Item = &HostedProcessor> {
-        self.tracks
-            .iter()
-            .flatten()
-            .chain(&self.master)
-            .flatten()
-            .filter_map(|insert| {
-                if let Insert::Hosted(hosted) = insert {
-                    Some(hosted.as_ref())
-                } else {
-                    None
-                }
-            })
-    }
-
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub(crate) fn hosted_telemetry(&self) -> HostedTelemetry {
         let mut total = HostedTelemetry::default();
-        for insert in self.hosted_inserts() {
-            total.merge(insert.telemetry());
+        for insert in self.tracks.iter().flatten().chain(&self.master).flatten() {
+            match insert {
+                Insert::Hosted(hosted) => total.merge(hosted.telemetry()),
+                Insert::Rack(rack) => total.merge(rack.hosted_telemetry()),
+                _ => {}
+            }
         }
         total
     }
 
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub(crate) fn has_realtime_hosted(&self) -> bool {
-        self.hosted_inserts().any(HostedProcessor::is_realtime)
+        self.hosted_telemetry().inserts != 0
     }
 
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]

@@ -6,6 +6,29 @@ use ndms_effects::{Frame, ProcessContext};
 
 use crate::{Child, RackError};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostedTelemetry {
+    pub inserts: u64,
+    pub unavailable: u64,
+    pub underruns: u64,
+    pub late_blocks: u64,
+    pub minimum_pipeline_frames: u64,
+}
+
+impl HostedTelemetry {
+    pub fn merge(&mut self, other: Self) {
+        self.inserts = self.inserts.saturating_add(other.inserts);
+        self.unavailable = self.unavailable.saturating_add(other.unavailable);
+        self.underruns = self.underruns.saturating_add(other.underruns);
+        self.late_blocks = self.late_blocks.saturating_add(other.late_blocks);
+        self.minimum_pipeline_frames =
+            match (self.minimum_pipeline_frames, other.minimum_pipeline_frames) {
+                (0, frames) | (frames, 0) => frames,
+                (left, right) => left.min(right),
+            };
+    }
+}
+
 /// Address of an audio effect within an already validated rack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HostedEffectAddress {
@@ -21,6 +44,9 @@ pub trait HostedEffect: Send {
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn latency_frames(&self) -> usize;
     fn reset(&mut self);
+    fn telemetry(&self) -> HostedTelemetry {
+        HostedTelemetry::default()
+    }
 }
 
 pub type HostedEffects = BTreeMap<HostedEffectAddress, Box<dyn HostedEffect>>;
@@ -58,6 +84,9 @@ pub trait HostedInstrument: Send {
     );
     fn latency_frames(&self) -> usize;
     fn reset(&mut self);
+    fn telemetry(&self) -> HostedTelemetry {
+        HostedTelemetry::default()
+    }
 }
 
 pub type HostedInstruments = BTreeMap<HostedInstrumentAddress, Box<dyn HostedInstrument>>;

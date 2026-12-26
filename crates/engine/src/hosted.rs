@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 mod automation;
 mod midi;
 mod rack;
+pub use ndms_racks::HostedTelemetry;
 pub use rack::{PreparedOfflineRackEffect, PreparedOfflineRackInstrument};
 
 use ndms_media::Audio;
@@ -57,29 +58,6 @@ pub enum HostedInsertError {
     Plugin(#[from] PluginError),
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct HostedTelemetry {
-    pub inserts: u64,
-    pub unavailable: u64,
-    pub underruns: u64,
-    pub late_blocks: u64,
-    pub minimum_pipeline_frames: u64,
-}
-
-impl HostedTelemetry {
-    pub(crate) fn merge(&mut self, other: Self) {
-        self.inserts = self.inserts.saturating_add(other.inserts);
-        self.unavailable = self.unavailable.saturating_add(other.unavailable);
-        self.underruns = self.underruns.saturating_add(other.underruns);
-        self.late_blocks = self.late_blocks.saturating_add(other.late_blocks);
-        self.minimum_pipeline_frames =
-            match (self.minimum_pipeline_frames, other.minimum_pipeline_frames) {
-                (0, frames) | (frames, 0) => frames,
-                (left, right) => left.min(right),
-            };
-    }
-}
-
 struct Binding {
     insert: EffectId,
     plugin: PluginId,
@@ -90,6 +68,7 @@ struct Binding {
 /// A single explicitly opened playback instance bound to one document insert.
 pub struct PreparedHostedInsert {
     binding: Binding,
+    rack: Option<rack::Target>,
     endpoint: PluginEffect,
     control: Arc<Mutex<PluginControl>>,
 }
@@ -107,6 +86,7 @@ impl PreparedHostedInsert {
                 node,
                 slot: Some(slot),
             },
+            None,
             endpoint,
             control,
         )
@@ -123,6 +103,44 @@ impl PreparedHostedInsert {
                 node: NodeId::Track(track),
                 slot: None,
             },
+            None,
+            endpoint,
+            control,
+        )
+    }
+
+    /// Bind an approved effect worker to a child of a track or master rack.
+    pub fn new_rack_effect(
+        node: HostedNode,
+        rack_slot: Option<usize>,
+        address: ndms_racks::HostedEffectAddress,
+        endpoint: PluginEffect,
+        control: Arc<Mutex<PluginControl>>,
+    ) -> Result<Self, HostedInsertError> {
+        Self::bind(
+            EffectId {
+                node,
+                slot: rack_slot,
+            },
+            Some(rack::Target::Effect(address)),
+            endpoint,
+            control,
+        )
+    }
+
+    /// Bind an approved instrument worker to an instrument chain or drum pad.
+    pub fn new_rack_instrument(
+        track: usize,
+        address: ndms_racks::HostedInstrumentAddress,
+        endpoint: PluginEffect,
+        control: Arc<Mutex<PluginControl>>,
+    ) -> Result<Self, HostedInsertError> {
+        Self::bind(
+            EffectId {
+                node: NodeId::Track(track),
+                slot: None,
+            },
+            Some(rack::Target::Instrument(address)),
             endpoint,
             control,
         )
@@ -130,15 +148,17 @@ impl PreparedHostedInsert {
 
     fn bind(
         insert: EffectId,
+        rack: Option<rack::Target>,
         endpoint: PluginEffect,
         control: Arc<Mutex<PluginControl>>,
     ) -> Result<Self, HostedInsertError> {
         if !endpoint.is_ready() {
             return Err(HostedInsertError::NotReady);
         }
+        let instrument = rack.map_or(insert.slot.is_none(), rack::Target::is_instrument);
         if endpoint
             .info()
-            .is_none_or(|info| info.instrument != insert.slot.is_none())
+            .is_none_or(|info| info.instrument != instrument)
         {
             return Err(HostedInsertError::InvalidBinding(insert));
         }
@@ -157,6 +177,7 @@ impl PreparedHostedInsert {
         };
         Ok(Self {
             binding,
+            rack,
             endpoint,
             control,
         })
@@ -389,6 +410,7 @@ impl HostedInserts {
         let tempo = Arc::new(TempoMap::from_manifest(document.manifest())?);
         for PreparedHostedInsert {
             binding,
+            rack,
             endpoint,
             control,
         } in inserts
@@ -396,16 +418,15 @@ impl HostedInserts {
             if !endpoint.is_ready() {
                 return Err(HostedInsertError::NotReady.into());
             }
-            bindings.insert(
-                document,
-                rate,
-                &tempo,
-                binding,
-                Host::Realtime(Box::new(RealtimeHost {
-                    endpoint,
-                    _control: control,
-                })),
-            )?;
+            let host = Host::Realtime(Box::new(RealtimeHost {
+                endpoint,
+                _control: control,
+            }));
+            if let Some(target) = rack {
+                rack::bind_realtime(&mut bindings, document, rate, &tempo, binding, target, host)?;
+            } else {
+                bindings.insert(document, rate, &tempo, binding, host)?;
+            }
         }
         Ok(bindings)
     }
@@ -506,7 +527,7 @@ impl HostedInserts {
         self.0.remove(&insert)
     }
 
-    /// Strip only instrument automation already owned and validated by a hosted processor.
+    /// Strip automation already owned and validated by a hosted processor.
     pub(crate) fn mixer_document(
         &self,
         document: &ProjectDocument,
@@ -526,6 +547,7 @@ impl HostedInserts {
                 }
             }
         }
+        rack::strip_automation(&self.1, document.manifest(), &mut projection);
         projection
             .map(|manifest| document.with_manifest(manifest))
             .transpose()
@@ -617,10 +639,6 @@ impl HostedProcessor {
 
     pub(crate) fn latency_frames(&self) -> usize {
         self.dry.samples.len()
-    }
-
-    pub(crate) fn is_realtime(&self) -> bool {
-        matches!(self.host, Host::Realtime(_))
     }
 
     pub(crate) fn reset(&mut self) {

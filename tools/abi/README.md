@@ -68,3 +68,36 @@ python3 tools/abi/contract.py \
 ```
 
 拡張の証跡はライブラリの SHA-256、コンパイラのターゲット、固定版 Nota のコミット、C プローブの SHA-256 に結び付く。監査は各関数の公開宣言、コードとしてのエクスポート、認可と拒否の結果、選択構造体のサイズ・整列・フィールド位置を照合する。5 件すべてが通過した場合に限り、その 5 件を拡張として報告する。他の公開名は引き続きエラーになる。元版の件数や C／.NET の判定基準は同じで、完全一致の結果は `pinned_nota_exact_complete` に残る。
+
+## Linux と Windows x64 の公開 ABI を静的に監査する
+
+Linux の aarch64／x86-64 ELF と Windows x64 PE を、Clang と LLVM のツールで調べる。各ターゲット向けの C 宣言 1,264 件と構造体 53 件の型・サイズ・整列・フィールド位置を、固定版 Nota ヘッダーの macOS arm64 向けコンパイル結果と照合する。元の C# のインポート名も固定版から読み取る。Linux と Windows x64 で公開する NDMS 拡張は、スキャン 3 件、ラックエフェクト 4 件、ラックインストゥルメント 4 件と、それぞれの選択構造体を照合する。
+
+```bash
+python3 tools/abi/portable_contract.py --source ../nota \
+  --library "$linux_library" --target aarch64-unknown-linux-gnu > "$out/linux-static.json"
+python3 tools/abi/portable_contract.py --source ../nota \
+  --library "$windows_library" --target x86_64-w64-windows-gnu > "$out/windows-static.json"
+```
+
+Linux x86-64 では `x86_64-unknown-linux-gnu`、Windows MSVC では `x86_64-pc-windows-msvc` を指定する。Clang、`llvm-nm`、`llvm-readobj` は `--clang`、`--nm`、`--coff-reader` で変更できる。公開名、宣言、構造体の欠落・追加・不一致があれば終了値 1、対象ファイルやツールが不正なら 2。JSON にはライブラリの SHA-256 と対象トリプルを記録する。
+
+このコマンドの `static_complete` は、ファイルの公開名と C ヘッダーの検査結果を示す。PE の公開テーブルからは関数の実体や転送先を検証できない。C の構造体レイアウトを調べるため、ライブラリ内部の Rust 表現との照合には別の証拠が必要になる。`runtime` は `not_run` になり、C や .NET の呼出し証跡が必要な既存監査とは独立して使える。
+
+対象 Linux 上で次の C プローブを実行すると、選択構造体 3 件の `sizeof`・整列・`offsetof` をコンパイラで確認し、公開拡張 11 件の無効引数の拒否またはスキャン認可の解除を実行できる。空の作業ディレクトリで実行し、ログもそこに保存する。プラグインやオーディオ機器は使わない。
+
+```bash
+repo=$PWD
+work=$(mktemp -d)
+mkdir -p "$work/include/nota"
+git -C ../nota show \
+  ea4778c2d0b1048340542d955fdaec28642636e7:src/native/nota.engine/modules/c_abi/include/nota/nota_engine.h \
+  > "$work/include/nota/nota_engine.h"
+cc -std=c11 -Wall -Wextra -Werror \
+  -I"$work/include" -I"$repo/crates/ffi/include" \
+  "$repo/tools/abi/portable_probe.c" "$linux_library" \
+  -Wl,-rpath,"$(dirname "$linux_library")" -o "$work/portable-probe"
+(cd "$work" && LD_DEBUG=libs ./portable-probe > probe.out 2> loader.err)
+```
+
+`linux_library` には絶対パスを指定し、`loader.err` で実際のロード先を確認する。このプローブの実行範囲は列挙した呼出しに限られる。認可後のスキャンやホスト処理、元の .NET クライアント、Nota 1,264 件の動作は別の試験で確認する。

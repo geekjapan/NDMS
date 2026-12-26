@@ -36,11 +36,20 @@ pub struct PlaybackConfig {
 pub enum PluginCommand {
     OpenEditor,
     EditorStatus,
-    ServiceEditor { claimed: Vec<i32> },
+    ServiceEditor {
+        claimed: Vec<i32>,
+    },
     CloseEditor,
     SaveState,
     RestoreState(PluginState),
-    SetParameter { id: u32, value: f32 },
+    SetParameter {
+        id: u32,
+        value: f32,
+    },
+    SetIdlePolicy {
+        automatic_sleep: Option<bool>,
+        editor_hold: bool,
+    },
     Reset,
 }
 
@@ -55,6 +64,7 @@ pub enum PluginEvent {
     StateSaved(PluginState),
     StateRestored,
     ParameterSet,
+    IdlePolicySet,
     Reset,
     Failed(PluginError),
     CommandRejected(PluginError),
@@ -495,6 +505,16 @@ fn handle_command(
         PluginCommand::SetParameter { id, value } => {
             host.set_parameter(id, value)?;
             (PluginEvent::ParameterSet, true)
+        }
+        PluginCommand::SetIdlePolicy {
+            automatic_sleep,
+            editor_hold,
+        } => {
+            if let Some(automatic_sleep) = automatic_sleep {
+                host.set_automatic_sleep(automatic_sleep)?;
+            }
+            host.set_editor_hold(editor_hold)?;
+            (PluginEvent::IdlePolicySet, false)
         }
         PluginCommand::Reset => {
             host.reset()?;

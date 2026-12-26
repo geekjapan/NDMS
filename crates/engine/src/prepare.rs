@@ -63,6 +63,13 @@ pub(crate) fn renderer(
     let mut hosted = hosted;
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     let hosted_mixer_doc = hosted.mixer_document(mixer_doc.as_ref().unwrap_or(doc))?;
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    let processing_doc = hosted_mixer_doc
+        .as_ref()
+        .or(mixer_doc.as_ref())
+        .unwrap_or(doc);
+    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    let processing_doc = mixer_doc.as_ref().unwrap_or(doc);
 
     let mut audio_by_path = AudioLoader::new(streaming);
     let mut clip_tempo = None;
@@ -141,7 +148,7 @@ pub(crate) fn renderer(
             let instrument = prepare_instrument()?;
             let automation = crate::instrument_automation::InstrumentAutomation::prepare(
                 doc,
-                track,
+                &processing_doc.manifest()["tracks"][index],
                 &instrument,
                 &location,
             )?;
@@ -274,15 +281,12 @@ pub(crate) fn renderer(
         }
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
-    let mut effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
+    let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
     let modulation = Modulation::prepare(routed_doc, &mut effects, &prepared)?;
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
-    let mixer_doc = hosted_mixer_doc.as_ref().unwrap_or(routed_doc);
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
-    let mixer_doc = routed_doc;
-    let instrument_mixer_doc = crate::instrument_automation::mixer_document(mixer_doc, &prepared)?;
-    let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(mixer_doc);
+    let instrument_mixer_doc =
+        crate::instrument_automation::mixer_document(processing_doc, &prepared)?;
+    let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(processing_doc);
     let key_mixer_doc = effects.midi_keys.mixer_document(mixer_doc)?;
     let mixer_doc = key_mixer_doc.as_ref().unwrap_or(mixer_doc);
     let mixer_input = modulation

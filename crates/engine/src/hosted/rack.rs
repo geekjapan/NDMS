@@ -1,9 +1,160 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_effects::ProcessContext;
-use ndms_racks::{HostedEffect, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress};
+use ndms_racks::{
+    HostedEffect, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, RackHosts,
+};
+use serde_json::Value;
 
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Effect(HostedEffectAddress),
+    Instrument(HostedInstrumentAddress),
+}
+
+impl Target {
+    pub(super) fn is_instrument(self) -> bool {
+        matches!(self, Self::Instrument(_))
+    }
+
+    fn owns_lane(self, owner: EffectId, lane: &Value) -> bool {
+        let (drum, chain, slot) = match self {
+            Self::Effect(address) => (address.drum, address.chain, Some(address.slot)),
+            Self::Instrument(address) => (address.drum, address.chain, None),
+        };
+        // Authored lanes have a single chain index.
+        drum.is_none()
+            && lane["target"].as_i64() == Some(3)
+            && lane_index(&lane["deviceIndex"]) == Some(owner.slot.map_or(-1, |slot| slot as i64))
+            && lane["chain"].as_u64() == Some(chain as u64)
+            && lane_index(&lane["slot"]) == Some(slot.map_or(-1, |slot| slot as i64))
+    }
+}
+
+fn lane_index(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.is_null().then_some(-1))
+}
+
+pub(super) fn bind_realtime(
+    inserts: &mut HostedInserts,
+    document: &ProjectDocument,
+    rate: u32,
+    tempo: &Arc<TempoMap>,
+    binding: Binding,
+    target: Target,
+    host: Host,
+) -> Result<(), HostedInsertError> {
+    let owner = binding.insert;
+    let row = owner_row(document.manifest(), owner.node);
+    if binding.rate != rate {
+        return Err(HostedInsertError::SampleRate {
+            insert: owner,
+            actual: binding.rate,
+            expected: rate,
+        });
+    }
+    let is_rack = match owner.slot {
+        Some(slot) => {
+            let device = &row["devices"][slot];
+            device["builtinKind"].as_i64() == Some(5) && device["bypassed"].as_bool() != Some(true)
+        }
+        None => {
+            matches!(owner.node, NodeId::Track(_))
+                && row["type"].as_i64() == Some(1)
+                && matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4))
+                && row["instrument"]["bypassed"].as_bool() != Some(true)
+        }
+    };
+    if !is_rack {
+        return Err(HostedInsertError::InvalidBinding(owner));
+    }
+
+    let info = host.info().ok_or(HostedInsertError::NotReady)?;
+    let lanes = row["automation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|lane| {
+            target.owns_lane(owner, lane) && lane["suppressRead"].as_bool() != Some(true)
+        })
+        .map(|lane| {
+            let mut lane = lane.clone();
+            for key in ["deviceIndex", "chain", "slot"] {
+                lane[key] = Value::Null;
+            }
+            lane
+        })
+        .collect::<Vec<_>>();
+    let automation = automation::AutomationLanes::bind(
+        &serde_json::json!({"automation": lanes}),
+        None,
+        info,
+        tempo,
+    )
+    .ok_or(HostedInsertError::UnsupportedRouting(owner))?;
+    let identifier = binding.plugin.to_string();
+    let rack = inserts.1.entry(owner).or_default();
+    let plugin = Box::new(RackPlugin {
+        processor: HostedProcessor::new(host, binding.latency, tempo.clone(), automation)?,
+        identifier,
+        error: None,
+    });
+    match target {
+        Target::Effect(address) => {
+            let std::collections::btree_map::Entry::Vacant(entry) = rack.effects.entry(address)
+            else {
+                return Err(HostedInsertError::Duplicate(owner));
+            };
+            entry.insert(plugin);
+        }
+        Target::Instrument(address) => {
+            let std::collections::btree_map::Entry::Vacant(entry) = rack.instruments.entry(address)
+            else {
+                return Err(HostedInsertError::Duplicate(owner));
+            };
+            entry.insert(plugin);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn strip_automation(
+    racks: &HashMap<EffectId, RackHosts>,
+    manifest: &Value,
+    projection: &mut Option<Value>,
+) {
+    for (&owner, rack) in racks {
+        let owns_lane = |lane: &Value| {
+            rack.effects.iter().any(|(&address, host)| {
+                host.telemetry().inserts != 0 && Target::Effect(address).owns_lane(owner, lane)
+            }) || rack.instruments.iter().any(|(&address, host)| {
+                host.telemetry().inserts != 0 && Target::Instrument(address).owns_lane(owner, lane)
+            })
+        };
+        if owner_row(manifest, owner.node)["automation"]
+            .as_array()
+            .is_some_and(|lanes| lanes.iter().any(&owns_lane))
+        {
+            let projection = projection.get_or_insert_with(|| manifest.clone());
+            let row = match owner.node {
+                NodeId::Track(track) => &mut projection["tracks"][track],
+                NodeId::Master => &mut projection["master"],
+            };
+            if let Some(lanes) = row["automation"].as_array_mut() {
+                lanes.retain(|lane| !owns_lane(lane));
+            }
+        }
+    }
+}
+
+fn owner_row(manifest: &Value, node: NodeId) -> &Value {
+    match node {
+        NodeId::Track(track) => &manifest["tracks"][track],
+        NodeId::Master => &manifest["master"],
+    }
+}
 
 /// An already opened, independently authorized worker for one rack effect.
 pub struct PreparedOfflineRackEffect {
@@ -112,7 +263,7 @@ fn make_processor(
     mut host: PluginHost,
     tempo: &Arc<TempoMap>,
     error: &RackFault,
-) -> Result<OfflineRackPlugin, HostedInsertError> {
+) -> Result<RackPlugin, HostedInsertError> {
     let info = host.info();
     if rate != info.sample_rate {
         return Err(HostedInsertError::SampleRate {
@@ -144,31 +295,32 @@ fn make_processor(
         tempo.clone(),
         automation,
     )?;
-    Ok(OfflineRackPlugin {
+    Ok(RackPlugin {
         processor,
         identifier,
-        error: error.clone(),
+        error: Some(error.clone()),
     })
 }
 
-struct OfflineRackPlugin {
+struct RackPlugin {
     processor: HostedProcessor,
     identifier: String,
-    error: RackFault,
+    error: Option<RackFault>,
 }
 
-impl OfflineRackPlugin {
+impl RackPlugin {
     fn capture_error(&mut self) {
-        if let Some(error) = self.processor.take_error()
-            && let Ok(mut shared) = self.error.lock()
+        if let Some(error) = &self.error
+            && let Some(fault) = self.processor.take_error()
+            && let Ok(mut shared) = error.lock()
             && shared.is_none()
         {
-            *shared = Some(error);
+            *shared = Some(fault);
         }
     }
 }
 
-impl HostedEffect for OfflineRackPlugin {
+impl HostedEffect for RackPlugin {
     fn identifier(&self) -> &str {
         &self.identifier
     }
@@ -186,9 +338,13 @@ impl HostedEffect for OfflineRackPlugin {
         self.processor.reset();
         self.capture_error();
     }
+
+    fn telemetry(&self) -> HostedTelemetry {
+        self.processor.telemetry()
+    }
 }
 
-impl HostedInstrument for OfflineRackPlugin {
+impl HostedInstrument for RackPlugin {
     fn identifier(&self) -> &str {
         &self.identifier
     }
@@ -205,5 +361,9 @@ impl HostedInstrument for OfflineRackPlugin {
     fn reset(&mut self) {
         self.processor.reset();
         self.capture_error();
+    }
+
+    fn telemetry(&self) -> HostedTelemetry {
+        self.processor.telemetry()
     }
 }

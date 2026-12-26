@@ -5,6 +5,8 @@ use eframe::egui::{
     RichText, Stroke, TextStyle, Vec2, Visuals,
 };
 
+#[cfg(any(test, target_os = "windows", target_os = "linux"))]
+mod japanese_fonts;
 mod preview;
 pub(crate) use preview::{SkinPreview, templates};
 
@@ -177,6 +179,9 @@ pub fn install(ctx: &egui::Context) {
             }
         }
     }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    japanese_fonts::add_installed(&mut fonts);
 
     ctx.set_fonts(fonts);
     apply(ctx, false);

@@ -6,8 +6,8 @@ use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidech
 use serde_json::json;
 
 use crate::{
-    Child, HostedEffect, HostedEffectAddress, HostedEffects, MacroMapping, RackError, RackKind,
-    RackReadback, RackState, hosted,
+    Child, HostedEffect, HostedEffectAddress, HostedEffects, HostedTelemetry, MacroMapping,
+    RackError, RackKind, RackReadback, RackState, hosted,
 };
 
 const MAX_BLOCK: usize = 16_384;
@@ -117,6 +117,14 @@ pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
 }
 
 impl AudioRack {
+    pub fn hosted_telemetry(&self) -> HostedTelemetry {
+        let mut total = HostedTelemetry::default();
+        for child in self.chains.iter().flat_map(|chain| &chain.devices) {
+            total.merge(child.hosted_telemetry());
+        }
+        total
+    }
+
     pub fn is_builtin(&self) -> bool {
         self.chains.iter().all(|chain| {
             chain
@@ -517,6 +525,13 @@ impl AudioChild {
             Self::Bypassed => {}
             Self::Effect(effect) => effect.process(frames, ctx),
             Self::Hosted(host) => host.process(frames, ctx),
+        }
+    }
+
+    pub(crate) fn hosted_telemetry(&self) -> HostedTelemetry {
+        match self {
+            Self::Hosted(host) => host.telemetry(),
+            _ => HostedTelemetry::default(),
         }
     }
 

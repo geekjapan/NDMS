@@ -638,6 +638,28 @@ fn hosted_effect_automation_uses_the_stable_parameter_and_exact_breakpoint() {
     }
 }
 
+fn live_binary(
+    approval: &ndms_plugins::ApprovedBinary,
+    id: PluginId,
+    state: Option<PluginState>,
+    frames: usize,
+) -> (Arc<Mutex<PluginControl>>, ndms_plugins::PluginEffect) {
+    let (mut control, endpoint) = ndms_plugins::start_binary_playback_for_callback(
+        PlaybackConfig {
+            worker: worker(),
+            id,
+            sample_rate: RATE,
+            initial_state: state,
+            timeout: TIMEOUT,
+        },
+        approval,
+        frames,
+    )
+    .unwrap();
+    assert!(matches!(event(&mut control), PluginEvent::Ready(_)));
+    (Arc::new(Mutex::new(control)), endpoint)
+}
+
 #[test]
 #[ignore = "requires the explicitly approved self-built VST3 note instrument fixture"]
 fn hosted_rack_instruments_render_midi_at_direct_chain_and_nested_pad() {
@@ -738,5 +760,169 @@ fn hosted_rack_instruments_render_midi_at_direct_chain_and_nested_pad() {
             }
             expected = Some(main);
         }
+
+        let address = HostedInstrumentAddress {
+            drum: nested.then_some(0),
+            chain: 0,
+        };
+        let (control, endpoint) = live_binary(&approval, id, None, BLOCK_FRAMES);
+        let insert =
+            PreparedHostedInsert::new_rack_instrument(0, address, endpoint, control.clone())
+                .unwrap();
+        let mut renderer =
+            Renderer::prepare_with_hosted_inserts(&document, RATE, vec![insert]).unwrap();
+        assert_eq!(renderer.main_latency(), BLOCK_FRAMES);
+        assert!(renderer.process_offline(&mut [[0.0; 2]; 1]).is_err());
+        let mut live = [[0.0; 2]; 192];
+        // A UI command holding the control handle cannot block audio.
+        let _control = control.lock().unwrap();
+        for block in live.chunks_mut(BLOCK_FRAMES) {
+            assert_eq!(watch_memory(|| renderer.process(block)), 0);
+            thread::sleep(Duration::from_millis(24));
+        }
+        close_pcm(&live, &expected.unwrap());
+        let telemetry = renderer.hosted_telemetry();
+        assert_eq!(telemetry.inserts, 1);
+        assert_eq!(telemetry.underruns, 0);
+        assert_eq!(telemetry.minimum_pipeline_frames, BLOCK_FRAMES as u64);
+        renderer.seek(0);
+        for block in live.chunks_mut(BLOCK_FRAMES) {
+            assert_eq!(watch_memory(|| renderer.process(block)), 0);
+            thread::sleep(Duration::from_millis(24));
+        }
+        close_pcm(&live, &expected.unwrap());
+    }
+}
+
+#[test]
+#[ignore = "requires the explicitly approved self-built VST3 gain and note fixtures"]
+fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
+    use ndms_engine::HostedEffectAddress;
+    use ndms_plugins::{BinaryFormat, ParameterEvent, StagedBinary};
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let fixture = |name| {
+        let path = PathBuf::from(std::env::var_os(name).unwrap());
+        StagedBinary::stage(BinaryFormat::Vst3, &path)
+            .unwrap()
+            .approve()
+    };
+    let gain = fixture("NDMS_TEST_VST3_FIXTURE");
+    let note = fixture("NDMS_TEST_VST3_INSTRUMENT");
+    let gain_id: PluginId = "vst3:4e444d53544553544741494e56335431".parse().unwrap();
+    let note_id: PluginId = "vst3:4e444d53544553544e4f544556335431".parse().unwrap();
+    let mut native = PluginHost::open_binary(&worker(), gain_id, &gain, RATE, TIMEOUT).unwrap();
+    let input = [[1.0; 2]; BLOCK_FRAMES];
+    let parameter = ParameterEvent {
+        id: 0,
+        frame_offset: 0,
+        value: 0.375,
+    };
+    assert_eq!(
+        native.process(&input, &[parameter]).unwrap(),
+        [[0.375; 2]; BLOCK_FRAMES]
+    );
+    let saved = native.save_state().unwrap();
+    native.close().unwrap();
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: gain_id.to_string(),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let beat = |frame| f64::from(frame) / 24_000.0;
+    let manifest = json!({
+        "formatVersion": 39,
+        "transport": {"bpm": 120},
+        "tracks": [{
+            "type": 1, "volume": 1.0, "pan": 0.0,
+            "instrument": {"kind": -1, "pluginId": note_id.to_string()},
+            "midiClips": [{"startBeat": 0, "lengthBeats": 1, "notes": [
+                {"pitch": 60, "start": beat(13), "length": beat(56), "velocity": 1.0}
+            ]}],
+            "devices": [{"builtinKind": 5, "state": reference}]
+        }]
+    });
+    let address = HostedEffectAddress {
+        drum: None,
+        chain: 0,
+        slot: 0,
+    };
+    let prepare = |manifest, address| {
+        let document = doc.with_manifest(manifest).unwrap();
+        let (note_control, note_endpoint) = live_binary(&note, note_id, None, 64);
+        let (gain_control, gain_endpoint) = live_binary(&gain, gain_id, Some(saved.clone()), 128);
+        let inserts = vec![
+            PreparedHostedInsert::new_instrument(0, note_endpoint, note_control).unwrap(),
+            PreparedHostedInsert::new_rack_effect(
+                HostedNode::Track(0),
+                Some(0),
+                address,
+                gain_endpoint,
+                gain_control.clone(),
+            )
+            .unwrap(),
+        ];
+        Renderer::prepare_with_hosted_inserts(&document, RATE, inserts)
+            .map(|renderer| (renderer, gain_control))
+    };
+    assert!(prepare(manifest.clone(), HostedEffectAddress { slot: 1, ..address }).is_err());
+    for automated in [false, true] {
+        let mut manifest = manifest.clone();
+        let breakpoint = 21 + 64;
+        if automated {
+            manifest["tracks"][0]["automation"] = json!([{
+                "target": 3, "deviceIndex": 0, "chain": 0, "slot": 0,
+                "pluginParamId": "0", "points": [
+                    {"beat": 0.0, "value": 0.5},
+                    {"beat": beat(breakpoint), "value": 0.25, "curve": 0.0}
+                ]
+            }]);
+            let mut wrong_id = manifest.clone();
+            wrong_id["tracks"][0]["automation"][0]["pluginParamId"] = json!("999");
+            assert!(matches!(
+                prepare(wrong_id, address),
+                Err(RenderError::Hosted(
+                    ndms_engine::HostedInsertError::UnsupportedRouting(_)
+                ))
+            ));
+        }
+        let (mut renderer, control) = prepare(manifest, address).unwrap();
+        assert_eq!(renderer.main_latency(), 192);
+        let mut main = [[0.0; 2]; 320];
+        let mut tap = [[0.0; 2]; 320];
+        for (main, tap) in main.chunks_mut(64).zip(tap.chunks_mut(64)) {
+            assert_eq!(
+                watch_memory(|| renderer.process_track_tap(main, 0, tap).unwrap()),
+                0
+            );
+            thread::sleep(Duration::from_millis(24));
+        }
+        assert_eq!(tap[..205], [[0.0; 2]; 205]);
+        assert_eq!(tap[261..], [[0.0; 2]; 59]);
+        if automated {
+            let early_gain = 0.5 - 0.25 * 64.0 / breakpoint as f32;
+            close_pcm(&tap[205..213], &[[0.5 * early_gain; 2]; 8]);
+            close_pcm(&tap[213..261], &[[0.125; 2]; 48]);
+        } else {
+            close_pcm(&tap[205..261], &[[0.1875; 2]; 56]);
+            let mut control = control.lock().unwrap();
+            control.try_command(PluginCommand::SaveState).unwrap();
+            let PluginEvent::StateSaved(reopened) = event(&mut control) else {
+                panic!("live rack worker did not return its state");
+            };
+            assert_eq!(reopened.as_bytes(), saved.as_bytes());
+        }
+        let telemetry = renderer.hosted_telemetry();
+        assert_eq!(telemetry.inserts, 2);
+        assert_eq!(telemetry.unavailable, 0);
+        assert_eq!(telemetry.underruns, 0);
+        assert_eq!(telemetry.minimum_pipeline_frames, 64);
     }
 }

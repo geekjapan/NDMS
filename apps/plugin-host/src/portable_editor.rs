@@ -242,11 +242,19 @@ impl Editor {
 
     pub fn close(&mut self, backend: &mut dyn PluginBackend) {
         if self.has_window() {
+            #[cfg(windows)]
+            if let Some(parent) = &self.view.parent {
+                parent.window.set_visible(false);
+            }
             backend.detach_editor();
             self.view.keys.release_all();
             self.view.parent = None;
             self.view.closed = false;
             self.view.modifiers = ModifiersState::empty();
+            // On Windows winit posts destruction to this thread. Drain it before the
+            // worker blocks on IPC with no window left to schedule another pump.
+            #[cfg(windows)]
+            self.poll();
         }
     }
 }

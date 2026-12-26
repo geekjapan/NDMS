@@ -434,8 +434,28 @@ pub unsafe extern "C" fn nota_rackdev_chain_device_get_state(
     out: *mut u8,
     capacity: i32,
 ) -> i32 {
-    read(e, t, host, 0, |r| {
-        Some(unsafe { write_bytes(child(r, chain, slot)?.payload.bytes()?, out, capacity, true) })
+    access(e, 0, 0, |engine| {
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        {
+            use crate::plugin_host::rack_editor::{Target, capture_leaf};
+            capture_leaf(
+                engine,
+                Target {
+                    track: t,
+                    host,
+                    chain,
+                    slot: Some(slot),
+                },
+            );
+        }
+        let Ok(rack) = read_rack(engine, t, host) else {
+            return 0;
+        };
+        child(&rack, chain, slot)
+            .and_then(|child| child.payload.bytes())
+            .map_or(0, |bytes| unsafe {
+                write_bytes(bytes, out, capacity, true)
+            })
     })
 }
 

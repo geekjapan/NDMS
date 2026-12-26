@@ -269,6 +269,8 @@ unsafe fn get_state(
                 copy_state(state.as_bytes(), out, capacity)
             });
         }
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        super::rack_editor::capture_rack(engine, track, device.max(-1));
         let read = || {
             let document = engine.document();
             let target = Target::new(engine, track, device)?;
@@ -1010,6 +1012,10 @@ pub(crate) fn set_parameter(
         return Err(NotaResult::InvalidArg);
     }
     let value = value.clamp(0.0, 1.0);
+    #[cfg(unix)]
+    if runtime::stock_is_live(engine, track, device) {
+        return Err(NotaResult::AudioDevice);
+    }
     #[cfg(unix)]
     if let Some(host) = runtime::attached(engine, track, device) {
         let info = host

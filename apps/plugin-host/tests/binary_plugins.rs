@@ -39,6 +39,102 @@ fn vst3_selected_bundle_processes_offsets_and_restores_native_state() {
 }
 
 #[test]
+#[ignore = "requires an explicitly selected self-built NDMS VST3 fixture bundle"]
+fn vst3_sleep_is_opt_in_and_wakes_without_losing_changes() {
+    let path = std::env::var_os("NDMS_TEST_VST3_FIXTURE").expect("path to the self-built fixture");
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    let id = "vst3:4e444d53544553544741494e56335431".parse().unwrap();
+    let approval = StagedBinary::stage(BinaryFormat::Vst3, Path::new(&path))
+        .unwrap()
+        .approve();
+    let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+    let silence = [[0.0; 2]; BLOCK_FRAMES];
+    let settle_blocks = 200;
+    let process_silence = |host: &mut PluginHost| {
+        for _ in 0..settle_blocks {
+            assert_eq!(host.process(&silence, &[]).unwrap(), silence);
+        }
+        host.processing_status().unwrap()
+    };
+    assert!(!host.processing_status().unwrap().automatic);
+    let awake = process_silence(&mut host);
+    assert!(!awake.idle);
+    assert_eq!(awake.native_blocks, settle_blocks);
+
+    host.set_automatic_sleep(true).unwrap();
+    let asleep = process_silence(&mut host);
+    assert!(asleep.automatic && asleep.idle);
+    assert_eq!(
+        asleep.native_blocks - awake.native_blocks,
+        (u64::from(RATE) / 4).div_ceil(BLOCK_FRAMES as u64),
+    );
+    assert_eq!(
+        process_silence(&mut host).native_blocks,
+        asleep.native_blocks
+    );
+
+    let input = [[1.0, -0.5]; BLOCK_FRAMES];
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.5, -0.25]; BLOCK_FRAMES]
+    );
+    assert!(!host.processing_status().unwrap().idle);
+    assert_eq!(
+        host.processing_status().unwrap().native_blocks,
+        asleep.native_blocks + 1
+    );
+
+    assert!(process_silence(&mut host).idle);
+    let saved = host.save_state().unwrap();
+    let asleep = host.processing_status().unwrap();
+    let automation = ParameterEvent {
+        id: 0,
+        frame_offset: 32,
+        value: 0.25,
+    };
+    assert_eq!(host.process(&silence, &[automation]).unwrap(), silence);
+    assert_eq!(host.parameter(0).unwrap(), 0.25);
+    assert_eq!(
+        host.processing_status().unwrap().native_blocks,
+        asleep.native_blocks + 1
+    );
+
+    assert!(process_silence(&mut host).idle);
+    host.restore_state(&saved).unwrap();
+    assert!(!host.processing_status().unwrap().idle);
+    assert_eq!(host.parameter(0).unwrap(), 0.5);
+    assert!(process_silence(&mut host).idle);
+    host.set_parameter(0, 0.75).unwrap();
+    assert!(!host.processing_status().unwrap().idle);
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.75, -0.375]; BLOCK_FRAMES]
+    );
+
+    let asleep = process_silence(&mut host);
+    host.set_editor_hold(true).unwrap();
+    let held = process_silence(&mut host);
+    assert!(held.held_by_editor && !held.idle);
+    assert_eq!(held.native_blocks, asleep.native_blocks + settle_blocks);
+    host.set_editor_hold(false).unwrap();
+    let asleep = process_silence(&mut host);
+    assert!(!asleep.held_by_editor && asleep.idle);
+
+    host.set_offline(true).unwrap();
+    assert!(!host.processing_status().unwrap().idle);
+    assert!(process_silence(&mut host).idle);
+    host.reset().unwrap();
+    assert!(!host.processing_status().unwrap().idle);
+    let asleep = process_silence(&mut host);
+    assert!(asleep.idle);
+    host.set_automatic_sleep(false).unwrap();
+    let awake = process_silence(&mut host);
+    assert!(!awake.automatic && !awake.idle);
+    assert_eq!(awake.native_blocks, asleep.native_blocks + settle_blocks);
+    host.close().unwrap();
+}
+
+#[test]
 #[ignore = "requires an explicitly selected self-built NDMS VST2 fixture library"]
 fn vst2_selected_binary_processes_blocks_and_restores_native_state() {
     let path = std::env::var_os("NDMS_TEST_VST2_FIXTURE").expect("path to the self-built fixture");
@@ -174,6 +270,13 @@ fn vst3_instrument_receives_timed_notes_and_automation() {
     let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
     assert!(host.info().instrument);
     let silence = [[0.0; 2]; BLOCK_FRAMES];
+    host.set_automatic_sleep(true).unwrap();
+    for _ in 0..200 {
+        assert_eq!(host.process(&silence, &[]).unwrap(), silence);
+    }
+    let status = host.processing_status().unwrap();
+    assert!(!status.idle);
+    assert_eq!(status.native_blocks, 200);
     let event = |frame_offset, data| MidiEvent {
         frame_offset,
         data,

@@ -12,7 +12,7 @@ use ndms_plugins::{EditorKeyEvent, MAX_EDITOR_KEYS, editor_key_token};
 use ndms_project::ProjectDocument;
 use serde_json::json;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::NotaResult;
 use crate::{NotaEngine, access, guarded};
 
@@ -130,8 +130,17 @@ pub unsafe extern "C" fn nota_editor_keys_drain(codes: *mut i32, down: *mut u8, 
 
 #[cfg(target_os = "macos")]
 mod native_window;
+#[cfg(target_os = "linux")]
+#[path = "plugin_editor/x11_window.rs"]
+mod native_window;
+#[cfg(windows)]
+#[path = "plugin_editor/win32_window.rs"]
+mod native_window;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+pub(crate) use native_window::pump;
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_pluginhost_open_test_window() -> NotaResult {
     guarded(NotaResult::Unknown, || {
@@ -187,10 +196,18 @@ pub extern "C" fn nota_engine_plugin_automation_selftest(engine: *mut NotaEngine
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, target_arch = "x86_64")
+))]
 mod sleep;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, target_arch = "x86_64")
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_plugin_editor_sleep_selftest(catalog_index: i32) -> i32 {
     guarded(19, || {

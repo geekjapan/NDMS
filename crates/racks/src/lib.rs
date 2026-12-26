@@ -16,7 +16,7 @@ mod state;
 pub use audio::{AudioRack, continue_builtin_effect};
 pub use hosted::{
     HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument, HostedInstrumentAddress,
-    HostedInstruments, RackHosts,
+    HostedInstruments, HostedTelemetry, RackHosts,
 };
 pub use instrument::InstrumentRack;
 pub use midi::MidiRack;

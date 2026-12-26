@@ -34,22 +34,54 @@ pub(crate) enum GraphClock {
     InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
 
-struct GraphSources<'a> {
-    document: &'a ProjectDocument,
-    overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
-    warp_build: &'a crate::warp_auto::build::WarpBuild,
-    track_ids: &'a [i32],
+pub(crate) struct GraphSources<'a> {
+    pub(crate) document: &'a ProjectDocument,
+    pub(crate) overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
+    pub(crate) warp_build: &'a crate::warp_auto::build::WarpBuild,
+    pub(crate) track_ids: &'a [i32],
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    pub(crate) hosted: Option<HostedSources<'a>>,
+}
+
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+pub(crate) struct HostedSources<'a> {
+    pub(crate) runtime: &'a mut crate::plugin_host::Runtime,
+    pub(crate) routing: &'a crate::tracks::identity::RoutingIdentities,
+    pub(crate) custom: &'a ndms_engine::custom::CustomPrograms,
+    pub(crate) incompatible: bool,
 }
 
 impl GraphSources<'_> {
-    fn prepare(
-        &self,
-        rate: u32,
+    pub(crate) fn prepare(
+        &mut self,
+        config: &OutputConfig,
     ) -> Result<(Renderer, crate::warp_auto::build::Provider), NotaResult> {
-        let mut provider = self.warp_build.provider(rate);
+        let mut provider = self.warp_build.provider(config.sample_rate);
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        if let Some(hosted) = self.hosted.as_mut()
+            && hosted
+                .runtime
+                .has_current_nodes(self.document, hosted.routing, self.track_ids)
+        {
+            let usable = !hosted.incompatible
+                && !self.warp_build.is_deferred()
+                && config.cue_pair.is_none()
+                && self.overrides.is_empty();
+            let renderer = hosted.runtime.prepare_live(
+                self.document,
+                hosted.routing,
+                self.track_ids,
+                hosted.custom,
+                config.sample_rate,
+                usable.then_some(config.buffer_frames).flatten(),
+            )?;
+            if let Some(renderer) = renderer {
+                return Ok((renderer, provider));
+            }
+        }
         let renderer = Renderer::prepare_with_warp(
             self.document,
-            rate,
+            config.sample_rate,
             [],
             &Default::default(),
             StreamingPolicy::Memory,
@@ -92,6 +124,7 @@ struct GraphReadback {
     master_latency: Option<usize>,
     rhythm: Vec<ndms_engine::RhythmObserver>,
     instruments: Option<std::sync::Arc<ndms_engine::InstrumentReadback>>,
+    hosted: bool,
 }
 
 impl GraphReadback {
@@ -103,6 +136,7 @@ impl GraphReadback {
     ) -> Result<Self, NotaResult> {
         let graph = Self {
             hybrid: None,
+            hosted: renderer_has_hosted(renderer),
             racks: renderer.observe_racks(),
             effects: renderer.observe_effects(),
             midi_effects: renderer.observe_midi_effects(),
@@ -240,7 +274,7 @@ impl Runtime {
 
     fn start(
         &mut self,
-        graph: GraphSources<'_>,
+        mut graph: GraphSources<'_>,
         settings: &OutputSettings,
         beat: f64,
         playing: bool,
@@ -254,7 +288,7 @@ impl Runtime {
         let rate = negotiation.config().sample_rate;
         let tempo = TempoMap::from_manifest(graph.document.manifest())
             .map_err(|_| NotaResult::InvalidArg)?;
-        let (mut renderer, provider) = graph.prepare(rate)?;
+        let (mut renderer, provider) = graph.prepare(negotiation.config())?;
         renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
         let frame = tempo.beat_to_frame(beat, rate);
         renderer.seek(frame);
@@ -270,7 +304,11 @@ impl Runtime {
             .preload_streaming_at(frame)
             .map_err(|_| NotaResult::Unknown)?;
         let master_stereo = StereoMaster::default();
-        let hybrid = self.hybrid.attach(&mut renderer, graph.document, frame)?;
+        let hybrid = if renderer_has_hosted(&renderer) {
+            None
+        } else {
+            self.hybrid.attach(&mut renderer, graph.document, frame)?
+        };
         let mut readback = GraphReadback::prepare(
             &mut renderer,
             master_stereo.clone(),
@@ -593,24 +631,11 @@ impl Runtime {
 
     pub(crate) fn publish_graph(
         &mut self,
-        document: &ProjectDocument,
-        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
-        warp_build: &crate::warp_auto::build::WarpBuild,
+        graph: GraphSources<'_>,
         routing_activity: Option<ndms_engine::RoutingActivityPlan>,
-        track_ids: &[i32],
         clock: GraphClock,
     ) -> Result<(), NotaResult> {
-        self.publish_graph_with(
-            GraphSources {
-                document,
-                overrides,
-                warp_build,
-                track_ids,
-            },
-            routing_activity,
-            clock,
-            false,
-        )
+        self.publish_graph_with(graph, routing_activity, clock, false)
     }
 
     pub(crate) fn refresh_hybrid_graph(
@@ -621,7 +646,9 @@ impl Runtime {
         routing_activity: ndms_engine::RoutingActivityPlan,
         track_ids: &[i32],
     ) -> Result<(), NotaResult> {
-        if self.hybrid.mode == crate::hybrid::Mode::Off && self.readback.hybrid.is_none() {
+        if self.readback.hosted
+            || (self.hybrid.mode == crate::hybrid::Mode::Off && self.readback.hybrid.is_none())
+        {
             return Ok(());
         }
         self.publish_graph_with(
@@ -630,6 +657,8 @@ impl Runtime {
                 overrides,
                 warp_build,
                 track_ids,
+                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                hosted: None,
             },
             Some(routing_activity),
             GraphClock::Frame,
@@ -639,7 +668,7 @@ impl Runtime {
 
     fn publish_graph_with(
         &mut self,
-        graph: GraphSources<'_>,
+        mut graph: GraphSources<'_>,
         routing_activity: Option<ndms_engine::RoutingActivityPlan>,
         clock: GraphClock,
         keep_existing_serial: bool,
@@ -650,7 +679,20 @@ impl Runtime {
         };
         output.control().reclaim();
         self.preview.reclaim();
-        let (mut renderer, provider) = graph.prepare(output.sample_rate())?;
+        let mut config = output.config().clone();
+        config.buffer_frames = config.buffer_frames.max(output.status().callback_frames);
+        let (mut renderer, provider) = graph.prepare(&config)?;
+        let hosted = renderer_has_hosted(&renderer);
+        let clock = if (hosted || self.readback.hosted)
+            && matches!(
+                clock,
+                GraphClock::Sound(_) | GraphClock::InstrumentParameter(_)
+            ) {
+            // Sound handoffs retain rack readbacks that belong to the previous worker.
+            GraphClock::Frame
+        } else {
+            clock
+        };
         renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
         let external =
             self.external_midi
@@ -669,7 +711,11 @@ impl Runtime {
         renderer
             .preload_streaming_at(preload)
             .map_err(|_| NotaResult::Unknown)?;
-        let hybrid = self.hybrid.attach(&mut renderer, graph.document, preload)?;
+        let hybrid = if hosted {
+            None
+        } else {
+            self.hybrid.attach(&mut renderer, graph.document, preload)?
+        };
         if keep_existing_serial && hybrid.is_none() && self.readback.hybrid.is_none() {
             return Ok(());
         }
@@ -745,11 +791,15 @@ impl Runtime {
         }
         if self
             .publish_graph(
-                document,
-                &BTreeMap::new(),
-                warp_build,
+                GraphSources {
+                    document,
+                    overrides: &BTreeMap::new(),
+                    warp_build,
+                    track_ids: &[],
+                    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                    hosted: None,
+                },
                 routing_activity,
-                &[],
                 GraphClock::Frame,
             )
             .is_err()
@@ -834,11 +884,56 @@ fn submit_live_midi(
         })
 }
 
+fn renderer_has_hosted(renderer: &Renderer) -> bool {
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    return renderer.hosted_telemetry().inserts != 0;
+    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    {
+        let _ = renderer;
+        false
+    }
+}
+
 impl Engine {
-    pub(crate) fn start_runtime(&mut self, restart: bool) -> Result<(), NotaResult> {
-        if self.hosted_nodes_active() {
-            return Err(NotaResult::AudioDevice);
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    pub(crate) fn hosted_live_incompatible(&self) -> bool {
+        self.freeze.has_frozen()
+            || self.freeze.capture_track().is_some()
+            || self.recording.active()
+            || self.recording.monitor.enabled()
+    }
+
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    pub(crate) fn stop_failed_hosted_output(&mut self) {
+        let Some(output) = self.runtime.output.as_mut() else {
+            return;
+        };
+        output.control().reclaim();
+        let snapshot = output.snapshot();
+        if snapshot.stamp.revision == self.runtime.revision
+            && (snapshot.hosted_unavailable > 0 || snapshot.hosted_callback_exceeds_pipeline)
+        {
+            self.stop_transport();
+            self.stop_runtime();
+            let reason = if snapshot.hosted_callback_exceeds_pipeline {
+                "Audio output callback exceeded the plug-in buffer"
+            } else {
+                "A hosted plug-in stopped responding"
+            };
+            self.audio
+                .set_output_state(None, reason.into(), false, false);
         }
+    }
+
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    pub(crate) fn stop_hosted_output(&mut self) {
+        if self.hosted.has_approved_hosts() && self.runtime.has_output() {
+            self.stop_transport();
+            self.stop_runtime();
+        }
+    }
+
+    pub(crate) fn start_runtime(&mut self, restart: bool) -> Result<(), NotaResult> {
         let settings = self.audio.output_settings()?;
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;
@@ -846,12 +941,21 @@ impl Engine {
         let playing = self.playing();
         let routing_activity = self.routing_activity_plan();
         let track_ids = self.ordered_track_ids();
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        let incompatible = self.hosted_live_incompatible();
         if let Err(error) = self.runtime.start(
             GraphSources {
                 document: &document,
                 overrides: &overrides,
                 warp_build: &self.warp_build,
                 track_ids: &track_ids,
+                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                hosted: Some(HostedSources {
+                    runtime: &mut self.hosted,
+                    routing: &self.routing_identities,
+                    custom: &self.custom.programs,
+                    incompatible,
+                }),
             },
             &settings,
             beat,

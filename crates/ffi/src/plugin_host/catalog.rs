@@ -36,7 +36,7 @@ struct Catalog {
     directory: Option<PathBuf>,
     entries: Vec<Entry>,
     paths: BTreeMap<String, Paths>,
-    failures: BTreeMap<String, u64>,
+    failures: BTreeMap<String, String>,
 }
 
 static CATALOG: LazyLock<Mutex<Option<Catalog>>> = LazyLock::new(Default::default);
@@ -107,10 +107,12 @@ impl Catalog {
             if let Ok(Some(text)) = read_text(dir, FAILED) {
                 for line in text.lines() {
                     if let Some((stamp, id)) = line.split_once('\t')
-                        && let Ok(stamp) = stamp.parse()
                         && !id.is_empty()
+                        && (stamp.parse::<u64>().is_ok()
+                            || (stamp.len() == 64
+                                && stamp.bytes().all(|byte| byte.is_ascii_hexdigit())))
                     {
-                        failures.insert(id.to_owned(), stamp);
+                        failures.insert(id.to_owned(), stamp.to_owned());
                     }
                 }
             }
@@ -120,6 +122,18 @@ impl Catalog {
             entries,
             paths,
             failures,
+        }
+    }
+
+    fn upsert(&mut self, entry: Entry) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|old| old.identifier == entry.identifier)
+        {
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
         }
     }
 
@@ -221,10 +235,13 @@ impl Entry {
         };
         let identifier = descriptor.id.to_string();
         let name = descriptor.name;
+        let instrument = descriptor.instrument;
+        let category = if instrument { "Instrument" } else { "Effect" };
         let path = binary.and_then(Path::to_str).unwrap_or("");
         let xml = format!(
-            "<PLUGIN name=\"{}\" format=\"{format}\" manufacturer=\"{vendor}\" category=\"Effect\" isInstrument=\"0\" notaId=\"{identifier}\" version=\"{}\" file=\"{}\"/>",
+            "<PLUGIN name=\"{}\" format=\"{format}\" manufacturer=\"{vendor}\" category=\"{category}\" isInstrument=\"{}\" notaId=\"{identifier}\" version=\"{}\" file=\"{}\"/>",
             escape(&name),
+            i32::from(instrument),
             descriptor.version,
             escape(path),
         );
@@ -233,8 +250,8 @@ impl Entry {
             name,
             format: format.to_owned(),
             vendor: vendor.to_owned(),
-            category: "Effect".into(),
-            instrument: false,
+            category: category.into(),
+            instrument,
             xml: Some(xml),
         }
     }
@@ -339,8 +356,8 @@ fn catalog<T>(op: impl FnOnce(&mut Catalog) -> T) -> Option<T> {
     Some(op(state.as_mut().expect("catalog initialized")))
 }
 
-#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-pub(super) fn remember_verified_instrument(
+#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+pub(super) fn remember_verified_vst3(
     descriptor: &ndms_plugins::PluginDescriptor,
 ) -> Result<(), NotaResult> {
     let identifier = descriptor.id.to_string();
@@ -351,7 +368,7 @@ pub(super) fn remember_verified_instrument(
             .position(|entry| entry.identifier == identifier)
         {
             let entry = &mut state.entries[current];
-            entry.instrument = true;
+            entry.instrument = descriptor.instrument;
             return;
         }
         state.entries.push(Entry {
@@ -359,8 +376,13 @@ pub(super) fn remember_verified_instrument(
             name: descriptor.name.clone(),
             format: "VST3".into(),
             vendor: String::new(),
-            category: "Instrument".into(),
-            instrument: true,
+            category: if descriptor.instrument {
+                "Instrument"
+            } else {
+                "Effect"
+            }
+            .into(),
+            instrument: descriptor.instrument,
             xml: None,
         });
     })
@@ -722,30 +744,36 @@ pub unsafe extern "C" fn nota_pluginhost_is_scan_path_removed_for(
     unsafe { utf8(format).zip(utf8(path)) }.map_or(0, |(format, path)| removed(format, path))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+mod portable_scan;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, target_arch = "x86_64")
+))]
 mod scanner {
     use super::*;
-    use ndms_plugins::scan;
-    use std::time::Duration;
 
-    const TIMEOUT: Duration = Duration::from_secs(30);
+    #[cfg(target_os = "macos")]
     const APPROVED_AU_SCAN: &str = "au:aufx:lpas:appl";
 
     #[derive(Default)]
-    struct Progress {
+    pub(super) struct Progress {
         running: bool,
-        done: i32,
-        total: i32,
-        current: String,
+        pub(super) done: i32,
+        pub(super) total: i32,
+        pub(super) current: String,
     }
 
+    #[cfg(target_os = "macos")]
     static SCANNER: Mutex<()> = Mutex::new(());
-    static PROGRESS: LazyLock<Mutex<Progress>> = LazyLock::new(Default::default);
+    pub(super) static PROGRESS: LazyLock<Mutex<Progress>> = LazyLock::new(Default::default);
 
-    struct ScanRun;
+    pub(super) struct ScanRun;
 
     impl ScanRun {
-        fn begin() -> Self {
+        pub(super) fn begin() -> Self {
             if let Ok(mut progress) = PROGRESS.lock() {
                 *progress = Progress {
                     running: true,
@@ -765,6 +793,7 @@ mod scanner {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn verified_worker(reference: &str) -> Option<PathBuf> {
         let path = Path::new(reference);
         if !path.is_absolute() || path.file_name()? != "ndms-plugin-scan" {
@@ -774,6 +803,7 @@ mod scanner {
         (real.file_name()? == "ndms-plugin-scan" && real.is_file()).then_some(real)
     }
 
+    #[cfg(target_os = "macos")]
     fn run(worker: &Path, retry_failed: bool) -> Option<i32> {
         let _serialized = SCANNER.lock().ok()?;
         let _scan = ScanRun::begin();
@@ -789,7 +819,7 @@ mod scanner {
         if let Ok(mut progress) = PROGRESS.lock() {
             progress.total = 1;
         }
-        let result = scan(worker, TIMEOUT);
+        let result = ndms_plugins::scan(worker, std::time::Duration::from_secs(30));
         let success = result.is_ok();
         let len = catalog(|state| {
             if state.directory != directory {
@@ -801,19 +831,12 @@ mod scanner {
                     if plugin.id != ndms_plugins::PluginId::AppleLowPass {
                         continue;
                     }
-                    let entry = Entry::scanned(plugin, None);
-                    if let Some(existing) = state
-                        .entries
-                        .iter_mut()
-                        .find(|existing| existing.identifier == entry.identifier)
-                    {
-                        *existing = entry;
-                    } else {
-                        state.entries.push(entry);
-                    }
+                    state.upsert(Entry::scanned(plugin, None));
                 }
             } else {
-                state.failures.insert(APPROVED_AU_SCAN.to_owned(), 0);
+                state
+                    .failures
+                    .insert(APPROVED_AU_SCAN.to_owned(), "0".into());
             }
             state.save().ok()?;
             i32::try_from(state.entries.len()).ok()
@@ -834,15 +857,32 @@ mod scanner {
     }
 
     fn scan_input(worker: *const c_char, only_directory: *const c_char, flags: i32) -> i32 {
-        let worker = unsafe { utf8(worker) }.and_then(verified_worker);
-        let Some(worker) = worker else { return -1 };
-        // The old C ABI has no per-artifact approval handle for a native plugin binary.
-        if !only_directory.is_null()
-            && unsafe { utf8(only_directory) }.is_none_or(|directory| !directory.is_empty())
-        {
+        let Some(worker) = (unsafe { utf8(worker) }) else {
             return -1;
+        };
+        let directory = if only_directory.is_null() {
+            ""
+        } else if let Some(directory) = unsafe { utf8(only_directory) } {
+            directory
+        } else {
+            return -1;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            // The old C ABI has no per-artifact approval handle for a native plugin binary.
+            if !directory.is_empty() {
+                return -1;
+            }
+            let Some(worker) = verified_worker(worker) else {
+                return -1;
+            };
+            guarded(-3, || run(&worker, flags & 1 != 0).unwrap_or(-1))
         }
-        guarded(-3, || run(&worker, flags & 1 != 0).unwrap_or(-1))
+        #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+        guarded(-3, || {
+            portable_scan::run(Path::new(worker), Path::new(directory), flags & 1 != 0)
+                .unwrap_or(-1)
+        })
     }
 
     /// # Safety

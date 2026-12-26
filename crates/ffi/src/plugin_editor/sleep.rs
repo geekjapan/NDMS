@@ -6,12 +6,15 @@ use ndms_engine::{
     HostedOfflineRenderer, NodeId, PreparedOfflineHostedInsert, PreparedOfflineRackEffect,
     StreamingPolicy,
 };
-use ndms_plugins::{PluginHost, PluginId, ProcessingObserver};
+use ndms_plugins::{PluginHost, ProcessingObserver};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, HostedEffectAddress, RackKind, RackState};
 use serde_json::json;
 
-use crate::plugin_host::stock_diagnostic_host;
+#[cfg(not(target_os = "macos"))]
+use crate::plugin_host::rack_diagnostic_host as diagnostic_host;
+#[cfg(target_os = "macos")]
+use crate::plugin_host::stock_diagnostic_host as diagnostic_host;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
@@ -22,7 +25,11 @@ pub(super) fn run(catalog_index: i32) -> Result<(), i32> {
     let _running = RUNNING.try_lock().map_err(|_| 19)?;
     let (audio, audio_probe) = monitored_host(catalog_index).ok_or(19)?;
     let (group, group_probe) = monitored_host(catalog_index).ok_or(19)?;
-    let device = json!({"builtinKind":-1,"pluginId":PluginId::AppleLowPass.to_string()});
+    let id = audio.info().descriptor.id;
+    if group.info().descriptor.id != id {
+        return Err(19);
+    }
+    let device = json!({"builtinKind":-1,"pluginId":id.to_string()});
     let document = ProjectDocument::new()
         .with_manifest(json!({"formatVersion":39,"tracks":[
             {"type":0,"groupId":1,"devices":[device.clone()]},
@@ -49,10 +56,13 @@ pub(super) fn run(catalog_index: i32) -> Result<(), i32> {
     drop(graph);
 
     let (worker, probe) = monitored_host(catalog_index).ok_or(28)?;
+    if worker.info().descriptor.id != id {
+        return Err(28);
+    }
     let mut rack = RackState::empty(RackKind::Audio);
     rack.chains.push(Chain {
         effects: vec![Child {
-            plugin_id: PluginId::AppleLowPass.to_string(),
+            plugin_id: id.to_string(),
             ..Child::default()
         }],
         ..Chain::default()
@@ -98,7 +108,7 @@ pub(super) fn run(catalog_index: i32) -> Result<(), i32> {
 }
 
 fn monitored_host(catalog_index: i32) -> Option<(PluginHost, ProcessingObserver)> {
-    let mut host = stock_diagnostic_host(catalog_index)?;
+    let mut host = diagnostic_host(catalog_index)?;
     host.set_automatic_sleep(true).ok()?;
     let observer = host.observe_processing().ok()?;
     Some((host, observer))
