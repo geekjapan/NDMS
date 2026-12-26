@@ -358,6 +358,15 @@ mod tests {
     use std::{ffi::c_char, ptr::null};
 
     unsafe extern "C" {
+        fn nota_track_group_devices(
+            handle: *mut NotaEngine,
+            track: i32,
+            midi_first: i32,
+            midi_count: i32,
+            with_instrument: i32,
+            fx_first: i32,
+            fx_count: i32,
+        ) -> i32;
         fn nota_midi_test_port_add(handle: *mut NotaEngine, name: *const c_char) -> i32;
         fn nota_midi_test_port_remove(
             handle: *mut NotaEngine,
@@ -710,6 +719,11 @@ mod tests {
     }
     #[test]
     fn external_fan_in_replay_preserves_velocity_fx_and_delayed_chord_voice_ownership() {
+        replay_releases_strummed_chord(false);
+        replay_releases_strummed_chord(true);
+    }
+
+    fn replay_releases_strummed_chord(grouped: bool) {
         use crate::devices::midi::{nota_midi_effect_set_param, nota_track_add_midi_effect};
         let (engine, a, b, receiver) = fan_in();
         assert_eq!(nota_track_add_midi_effect(engine.0, a, 4), 0);
@@ -719,6 +733,12 @@ mod tests {
         assert_eq!(nota_track_add_midi_effect(engine.0, b, 1), 0);
         // Strum pushes Chord derivatives past the render block holding the raw replay.
         assert_eq!(nota_midi_effect_set_param(engine.0, b, 0, 6, 14.0), Ok);
+        if grouped {
+            let rack = || unsafe { nota_track_group_devices(engine.0, b, 0, 1, 0, -1, 0) };
+            assert_eq!(rack(), ndms_racks::grouping::MIDI_BASE);
+            assert_eq!(rack(), -4);
+            crate::midi_rack::nota_midirack_set_chain_transpose(engine.0, b, 0, 0, 12);
+        }
         assert_eq!(live_midi::nota_track_note_on(engine.0, a, 48, 1.0), Ok);
         assert_eq!(live_midi::nota_track_note_on(engine.0, b, 60, 1.0), Ok);
         for _ in 0..12 {

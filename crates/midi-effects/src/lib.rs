@@ -49,6 +49,7 @@ struct Note {
     duration: f32,
     on: bool,
     replayed: bool,
+    releases_replayed_voice: bool,
 }
 
 impl Note {
@@ -89,6 +90,7 @@ impl Note {
             },
             on,
             replayed,
+            releases_replayed_voice: false,
         })
     }
 
@@ -682,7 +684,7 @@ impl MidiChain {
         input: &[MidiEvent],
         note_limit: usize,
         note_duration: impl Fn(u64) -> Option<f64>,
-        emit: impl FnMut(MidiEvent),
+        mut emit: impl FnMut(MidiEvent),
     ) {
         self.process_limited_observed(
             start_frame,
@@ -690,12 +692,13 @@ impl MidiChain {
             input,
             note_limit,
             (note_duration, |_| false),
-            emit,
+            |event, _| emit(event),
             |_| {},
         );
     }
 
-    /// Report each device whose actual note output for a segment is nonempty.
+    /// Report device output activity and distinguish releases of previously rendered voices
+    /// from releases balanced by an onset in the current chain.
     #[allow(clippy::too_many_arguments)]
     pub fn process_limited_observed(
         &mut self,
@@ -704,7 +707,7 @@ impl MidiChain {
         input: &[MidiEvent],
         note_limit: usize,
         (note_duration, is_replay): (impl Fn(u64) -> Option<f64>, impl Fn(MidiEvent) -> bool),
-        mut emit: impl FnMut(MidiEvent),
+        mut emit: impl FnMut(MidiEvent, bool),
         mut pulse: impl FnMut(usize),
     ) -> bool {
         self.overflowed = false;
@@ -716,7 +719,7 @@ impl MidiChain {
                 .iter()
                 .copied()
                 .filter(|e| e.frame_offset < frames)
-                .for_each(emit);
+                .for_each(|event| emit(event, false));
             return true;
         }
         let mut limit = note_limit.min(MAX_BLOCK_NOTES);
@@ -744,7 +747,7 @@ impl MidiChain {
                 self.reset();
                 last_reset = Some(end);
             }
-            emit(*event);
+            emit(*event, false);
             origin = end;
             start = index + 1;
         }
@@ -784,7 +787,7 @@ impl MidiChain {
         input: &[MidiEvent],
         limit: usize,
         (note_duration, is_replay): (&impl Fn(u64) -> Option<f64>, &impl Fn(MidiEvent) -> bool),
-        emit: &mut impl FnMut(MidiEvent),
+        emit: &mut impl FnMut(MidiEvent, bool),
         pulse: &mut impl FnMut(usize),
     ) -> usize {
         let beat = self.tempo.frame_to_beat(
@@ -867,16 +870,20 @@ impl MidiChain {
             })
             .peekable();
         for &index in &self.order {
-            let note = self.a[index].event(origin);
+            let generated = self.a[index];
+            let note = generated.event(origin);
             while other.peek().is_some_and(|e| {
                 (e.frame_offset, event_priority(e.kind))
                     <= (note.frame_offset, event_priority(note.kind))
             }) {
-                emit(other.next().unwrap());
+                emit(other.next().unwrap(), false);
             }
-            emit(note);
+            emit(
+                note,
+                !generated.is_on() && generated.releases_replayed_voice,
+            );
         }
-        other.for_each(emit);
+        other.for_each(|event| emit(event, false));
         self.order.len()
     }
 }

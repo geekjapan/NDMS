@@ -917,7 +917,7 @@ impl MidiStage {
         ),
         (input, note_limit): (&[MidiEvent], usize),
         (duration, is_replay): (impl Fn(u64) -> Option<f64>, impl Fn(MidiEvent) -> bool),
-        emit: impl FnMut(MidiEvent),
+        mut emit: impl FnMut(MidiEvent),
     ) -> bool {
         match self {
             Self::Leaf(first, chain) => chain.process_limited_observed(
@@ -926,7 +926,7 @@ impl MidiStage {
                 input,
                 note_limit,
                 (duration, is_replay),
-                emit,
+                |event, _| emit(event),
                 |slot| {
                     if let Some(activity) = activity {
                         activity.midi_effect(track, *first + slot);
@@ -947,9 +947,14 @@ impl MidiStage {
                 );
                 true
             }
-            Self::Rack(_, rack) => {
-                rack.process_limited_checked(start, frames, input, note_limit, duration, emit)
-            }
+            Self::Rack(_, rack) => rack.process_limited_with_replays(
+                start,
+                frames,
+                input,
+                note_limit,
+                (duration, is_replay),
+                emit,
+            ),
         }
     }
 }

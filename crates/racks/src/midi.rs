@@ -88,6 +88,7 @@ struct Held {
 struct Tagged {
     event: MidiEvent,
     sequence: usize,
+    releases_replayed_voice: bool,
 }
 
 struct MacroBinding {
@@ -403,6 +404,25 @@ impl MidiRack {
         input: &[MidiEvent],
         note_limit: usize,
         note_duration: impl Fn(u64) -> Option<f64>,
+        emit: impl FnMut(MidiEvent),
+    ) -> bool {
+        self.process_limited_with_replays(
+            start_frame,
+            frames,
+            input,
+            note_limit,
+            (note_duration, |_| false),
+            emit,
+        )
+    }
+
+    pub fn process_limited_with_replays(
+        &mut self,
+        start_frame: u64,
+        frames: u32,
+        input: &[MidiEvent],
+        note_limit: usize,
+        (note_duration, is_replay): (impl Fn(u64) -> Option<f64>, impl Fn(MidiEvent) -> bool),
         mut emit: impl FnMut(MidiEvent),
     ) -> bool {
         if frames == 0 {
@@ -433,7 +453,7 @@ impl MidiRack {
                     start_frame,
                     origin..event.frame_offset,
                     &input[begin..index],
-                    &note_duration,
+                    (&note_duration, &is_replay),
                     &mut output,
                 );
             }
@@ -446,7 +466,7 @@ impl MidiRack {
             start_frame,
             origin..frames,
             &input[begin..],
-            &note_duration,
+            (&note_duration, &is_replay),
             &mut output,
         );
         !output.overflow
@@ -457,7 +477,7 @@ impl MidiRack {
         start_frame: u64,
         window: std::ops::Range<u32>,
         input: &[MidiEvent],
-        note_duration: &impl Fn(u64) -> Option<f64>,
+        (note_duration, is_replay): (&impl Fn(u64) -> Option<f64>, &impl Fn(MidiEvent) -> bool),
         output: &mut BoundedOutput<'_, impl FnMut(MidiEvent)>,
     ) {
         let input = input
@@ -540,13 +560,13 @@ impl MidiRack {
             let transpose = branch.transpose;
             let velocity_scale = branch.velocity_scale;
             let mut active = false;
-            let fits = branch.effects.process_limited_checked(
+            let fits = branch.effects.process_limited_observed(
                 start_frame.saturating_add(u64::from(window.start)),
                 window.end - window.start,
                 &self.branch_input,
                 MAX_BLOCK_NOTES,
-                note_duration,
-                |mut event| {
+                (note_duration, is_replay),
+                |mut event, releases_replayed_voice| {
                     event.frame_offset += window.start;
                     let Some((on, note_id, note, velocity)) = note_parts(event) else {
                         return;
@@ -572,6 +592,15 @@ impl MidiRack {
                         };
                         last[pitch] = Some(event);
                         push(pool, event, &mut overflow);
+                    } else if releases_replayed_voice {
+                        if velocity_scale > 0.0 {
+                            event.kind = MidiEventKind::NoteOff {
+                                note_id,
+                                pitch: (i32::from(note) + transpose).clamp(0, 127) as u8,
+                                velocity,
+                            };
+                            push_event(pool, event, true, &mut overflow);
+                        }
                     } else if !on && let Some(previous) = last[pitch].take() {
                         push(
                             pool,
@@ -580,6 +609,7 @@ impl MidiRack {
                         );
                     }
                 },
+                |_| {},
             );
             if let Some(readback) = &self.readback {
                 let activity = if active {
@@ -623,14 +653,20 @@ impl MidiRack {
             .filter(|event| note_parts(*event).is_none())
             .peekable();
         for index in 0..self.pool.len() {
-            let event = self.pool[index].event;
+            let tagged = self.pool[index];
+            let event = tagged.event;
             while other
                 .peek()
                 .is_some_and(|value| event_key(*value) <= event_key(event))
             {
                 self.forward_control(other.next().unwrap(), output);
             }
-            if !output.overflow
+            if tagged.releases_replayed_voice {
+                let (_, _, pitch, _) = note_parts(event).expect("replayed voice release");
+                if !self.merge || self.held[usize::from(pitch)].count == 0 {
+                    output.note(event);
+                }
+            } else if !output.overflow
                 && let Some(note) = self.merge_note(event)
             {
                 if self.track_sounding(note) {
@@ -784,10 +820,20 @@ fn same_note(a: MidiEvent, b: MidiEvent) -> bool {
 }
 
 fn push(pool: &mut Vec<Tagged>, event: MidiEvent, overflow: &mut Option<MidiEvent>) {
+    push_event(pool, event, false, overflow);
+}
+
+fn push_event(
+    pool: &mut Vec<Tagged>,
+    event: MidiEvent,
+    releases_replayed_voice: bool,
+    overflow: &mut Option<MidiEvent>,
+) {
     if pool.len() < POOL_EVENTS {
         pool.push(Tagged {
             event,
             sequence: pool.len(),
+            releases_replayed_voice,
         });
     } else {
         overflow.get_or_insert(event);
@@ -801,6 +847,11 @@ fn event_key(event: MidiEvent) -> (u32, u8) {
 fn priority(kind: MidiEventKind) -> u8 {
     match kind {
         MidiEventKind::AllNotesOff => 0,
+        MidiEventKind::NoteOn { note_id, .. } | MidiEventKind::NoteOff { note_id, .. }
+            if note_id & (1 << 63) != 0 =>
+        {
+            5
+        }
         MidiEventKind::NoteOff { .. }
         | MidiEventKind::ArticulationAction(ndms_midi::ArticulationAction::KeyOff { .. }) => 1,
         MidiEventKind::ControlChange {
@@ -815,7 +866,6 @@ fn priority(kind: MidiEventKind) -> u8 {
         | MidiEventKind::PitchBend { .. }
         | MidiEventKind::ChannelPressure { .. }
         | MidiEventKind::PolyPressure { .. } => 4,
-        MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
         MidiEventKind::NoteOn { .. } => 6,
         MidiEventKind::Expression { .. } => 7,
     }

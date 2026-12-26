@@ -152,6 +152,7 @@ impl Chord {
             self.root = i32::from(note.pitch);
             self.length = pitches.len();
             self.notes[..self.length].copy_from_slice(pitches);
+            let start = block.clock.saturating_add(u64::from(note.offset));
             let mut held = Held {
                 note,
                 pitches: [0; 7],
@@ -178,11 +179,8 @@ impl Chord {
                     other.count += 1;
                     self.sounded += 1;
                 } else {
-                    let at = block
-                        .clock
-                        .saturating_add(u64::from(note.offset))
-                        .saturating_add(delay.round() as u64);
-                    if at < block.end() {
+                    let at = start.saturating_add(delay.round() as u64);
+                    if at == start || (!note.replayed && at < block.end()) {
                         out.push(Note {
                             offset: block.frame_offset(at),
                             ..chord_note
@@ -251,7 +249,10 @@ impl Chord {
                 // A rebuilt chord may be waiting to re-create a voice that already
                 // reached the output on the previous graph.
                 if self.pending.swap_remove(pending).note.replayed {
-                    out.push(voice.note.off(note.offset, note.velocity));
+                    out.push(Note {
+                        releases_replayed_voice: true,
+                        ..voice.note.off(note.offset, note.velocity)
+                    });
                 }
             } else {
                 out.push(voice.note.off(note.offset, note.velocity));

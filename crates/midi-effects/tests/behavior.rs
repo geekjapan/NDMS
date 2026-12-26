@@ -510,3 +510,35 @@ fn a_chased_live_chord_released_in_frame_zero_keeps_its_last_edge() {
         Some(MidiEventKind::NoteOn { .. })
     ));
 }
+
+#[test]
+fn a_replayed_chord_releases_old_voices_and_cancels_future_edges_in_the_same_block() {
+    let mut p = defaults(MidiEffectKind::Chord);
+    p[6] = 1.0;
+    let mut fx = prepare(json!([{"kind":1,"params":p}]));
+    let id = (1_u64 << 63) | 13;
+    let press = note(0, true, 60, 100, id);
+    let release = note(96, false, 60, 0, id);
+    let mut result = Vec::new();
+    assert!(fx.process_limited_observed(
+        0,
+        256,
+        &[press, release],
+        16,
+        (|_| None, |event| event == press),
+        |event, releases_replayed_voice| result.push((event, releases_replayed_voice)),
+        |_| {},
+    ));
+    assert_eq!(
+        result,
+        [
+            (note(0, true, 60, 100, id), false),
+            (note(48, true, 64, 100, id), false),
+            (note(96, false, 60, 0, id), false),
+            (note(96, false, 64, 0, id), false),
+            (note(96, false, 67, 0, id), true),
+            (note(96, false, 71, 0, id), true),
+        ]
+    );
+    assert!(run(&mut fx, 256, 256, &[]).is_empty());
+}

@@ -344,3 +344,63 @@ fn arpeggiator_cc_is_available_only_at_its_address() {
     assert_eq!(rack.cc_value(0, 0), None);
     assert_eq!(rack.cc_value(1, 0), Some(96.0 / 127.0));
 }
+
+#[test]
+fn arpeggiator_hold_keeps_rack_pulses_after_a_replayed_keys_release() {
+    let mut state = RackState::empty(RackKind::Midi);
+    let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
+    let mut params = (0..arp.param_count())
+        .map(|index| arp.param(index).unwrap().default)
+        .collect::<Vec<_>>();
+    params[8] = 1.0;
+    state.chains.push(Chain {
+        midi: vec![Child {
+            kind: 0,
+            params,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let mut rack = prepare(&state);
+    let id = (1_u64 << 63) | 42;
+    let mut output = Vec::with_capacity(16);
+    HEAP_CALLS.set(Some(0));
+    assert!(rack.process_limited_with_replays(
+        0,
+        256,
+        &[on(0, id, 60, 100), off(0, id, 60)],
+        16,
+        (
+            |_| None,
+            |event| matches!(event.kind, MidiEventKind::NoteOn { .. })
+        ),
+        |note| output.push(note),
+    ));
+    assert_eq!(HEAP_CALLS.replace(None), Some(0));
+    assert!(
+        output
+            .iter()
+            .any(|note| matches!(note.kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+    );
+    let subsequent = (256..12_000)
+        .step_by(256)
+        .flat_map(|start| render(&mut rack, start, &[]));
+    assert!(
+        subsequent
+            .into_iter()
+            .any(|note| matches!(note.kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+    );
+}
+
+#[test]
+fn equal_frame_live_edges_keep_their_input_order_through_a_rack() {
+    let mut state = RackState::empty(RackKind::Midi);
+    state.chains.push(Chain::default());
+    let mut rack = prepare(&state);
+    let id = (1_u64 << 63) | 42;
+    let press = on(0, id, 60, 100);
+    let release = off(0, id, 60);
+    assert_eq!(render(&mut rack, 0, &[press, release]), [press, release]);
+    assert_eq!(render(&mut rack, 256, &[press]), [press]);
+    assert_eq!(render(&mut rack, 512, &[release, press]), [release, press]);
+}
