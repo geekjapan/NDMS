@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+
+use std::path::Path;
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
+use ndms_session::{Command, ProjectSession};
+use serde_json::{Value, json};
+
+fn host() -> ScriptHost {
+    ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap()
+}
+
+fn session(tracks: Value) -> ProjectSession {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = tracks;
+    manifest["sceneCount"] = json!(4);
+    ProjectSession::new(document.with_manifest(manifest).unwrap())
+}
+
+fn stage(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    source: &str,
+    cancel: &Cancellation,
+) -> Result<StagedRun, ScriptError> {
+    host.approve(Fingerprint::of(source).unwrap());
+    host.execute(host.prepare(session, source, json!({})).unwrap(), cancel)
+}
+
+#[test]
+fn approved_launcher_edits_feed_arrangement_reads_and_one_undo() {
+    let note = json!({
+        "pitch":52,"start":0.25,"length":1,"velocity":0.5,"articulation":2,
+        "mpe":{"bend":[0,0,0.5,1]},"futureNoteData":{"keep":true}
+    });
+    let mut session = session(json!([{
+        "type":1,
+        "articulationMap":{"articulations":[{"id":2}]},
+        "sessionSlots":[{"scene":0,"lengthBeats":2,"name":"Pattern","notes":[note]}]
+    }]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({ can: 'change', run() {
+            const {id:trackId} = nota.get_overview().tracks[0];
+            const authored = nota.get_session_notes({trackId, scene:0});
+            const absent = nota.get_session_notes({trackId, scene:-1});
+            const added = nota.add_session_midi_clip({trackId, scene:1});
+            const empty = nota.get_session_notes({trackId, scene:1});
+            const created = nota.session_slot_to_arrangement({trackId, scene:1, startBeat:-2});
+            const resized = nota.set_session_slot_length({trackId, scene:1, lengthBeats:0});
+            const short = nota.session_slot_to_arrangement({trackId, scene:1, startBeat:5});
+            const copied = nota.session_slot_to_arrangement({trackId, scene:0, startBeat:8});
+            const missing = nota.session_slot_to_arrangement({trackId, scene:3, startBeat:10});
+            const copyNotes = nota.get_clip_notes({trackId, clipIndex:copied});
+            const negative = nota.get_clip_notes({trackId, clipIndex:-1});
+            return {authored, absent, added, empty, created, resized, short, copied, missing,
+                copyNotes, negative, clips:nota.get_overview().tracks[0].clips};
+        } })
+    "#;
+    assert!(matches!(
+        host.prepare(&session, source, json!({})),
+        Err(ScriptError::Unapproved(_))
+    ));
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let output = host.commit(&mut session, staged, &cancel).unwrap();
+    let summary = json!([{"pitch":52,"start":0.25,"length":1,"velocity":0.5,"articulation":2}]);
+    assert_eq!(
+        output.result,
+        json!({
+            "authored":summary, "absent":[], "added":null, "empty":[], "created":0, "resized":null,
+            "short":1, "copied":2, "missing":-1, "copyNotes":summary, "negative":[],
+            "clips":[
+                {"index":0,"startBeat":0,"lengthBeats":4,"isMidi":true,"name":""},
+                {"index":1,"startBeat":5,"lengthBeats":0.25,"isMidi":true,"name":""},
+                {"index":2,"startBeat":8,"lengthBeats":2,"isMidi":true,"name":"Pattern"}
+            ]
+        })
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(
+        track["sessionSlots"][0],
+        before["tracks"][0]["sessionSlots"][0]
+    );
+    assert_eq!(track["sessionSlots"][1]["lengthBeats"], 0.25);
+    assert_eq!(track["midiClips"][2]["notes"][0], note);
+    session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn consolidation_returns_arrangement_indexes_in_track_order_and_reads_later_edits() {
+    let head = json!({"pitch":52,"start":0,"length":1,"velocity":0.5,"articulation":2,
+                      "mpe":{"bend":[0,0,0.5,1]},"futureNoteData":{"keep":true}});
+    let mut session = session(json!([
+        {
+            "type":1, "articulationMap":{"articulations":[{"id":2}]},
+            "midiClips":[
+                {"startBeat":8,"lengthBeats":2,"active":true,"name":"Late","notes":[head]},
+                {"startBeat":20,"lengthBeats":2,"active":true,"name":"Keep"},
+                {"startBeat":4,"lengthBeats":2,"active":true,"name":"First","notes":[]}
+            ]
+        },
+        {"type":1,"midiClips":[{"startBeat":6,"lengthBeats":2,"active":true,"name":"Other"}]}
+    ]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({ can: 'change', run() {
+            const [first, second] = nota.get_overview().tracks;
+            nota.add_notes({trackId:first.id, clipIndex:2,
+                notes:[{pitch:60,start:0.5,length:0.5,velocity:0.75,articulation:-9}]});
+            const placed = nota.consolidate_clips({
+                trackIds:[second.id, first.id, second.id], startBeat:4, endBeat:10});
+            const [a, b] = placed;
+            if (a.trackId !== first.id || b.trackId !== second.id) throw Error('track order');
+            const notes = nota.get_clip_notes(a);
+            nota.move_clip({...a, newStartBeat:12});
+            const empty = nota.consolidate_clips({trackIds:[first.id],startBeat:30,endBeat:34});
+            return {indices:[a.clipIndex,b.clipIndex], notes, empty,
+                clips:nota.get_overview().tracks.map(track => track.clips)};
+        } })
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let output = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        output.result,
+        json!({
+            "indices":[1,0], "empty":[], "notes":[
+                {"pitch":60,"start":0.5,"length":0.5,"velocity":0.75,"articulation":0},
+                {"pitch":52,"start":4,"length":1,"velocity":0.5,"articulation":2}
+            ],
+            "clips":[
+                [{"index":0,"startBeat":20,"lengthBeats":2,"isMidi":true,"name":"Keep"},
+                 {"index":1,"startBeat":12,"lengthBeats":6,"isMidi":true,"name":"First"}],
+                [{"index":0,"startBeat":4,"lengthBeats":6,"isMidi":true,"name":"Other"}]
+            ]
+        })
+    );
+    let merged = &session.document().manifest()["tracks"][0]["midiClips"][1]["notes"][1];
+    assert_eq!(merged["futureNoteData"], head["futureNoteData"]);
+    assert_eq!(merged["mpe"], head["mpe"]);
+    assert_eq!(merged["articulation"], 2);
+    session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn unsupported_and_stale_clip_edits_leave_project_untouched() {
+    let mut session = session(json!([
+        {"type":1,"sessionSlots":[{"scene":0,"lengthBeats":2}],
+            "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true}]},
+        {"type":0}
+    ]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    for refusal in [
+        "nota.add_session_midi_clip({trackId,scene:0})",
+        "nota.add_session_midi_clip({trackId,scene:4})",
+        "nota.set_session_slot_length({trackId,scene:0,lengthBeats:1e9})",
+        "nota.consolidate_clips({trackIds:[trackId],startBeat:1,endBeat:3})",
+        "nota.consolidate_clips({trackIds:[audioId],startBeat:0,endBeat:4})",
+    ] {
+        let source = format!(
+            r#"tool({{run(){{
+            const [track,audio] = nota.get_overview().tracks;
+            const trackId=track.id, audioId=audio.id;
+            nota.add_session_midi_clip({{trackId,scene:1}});
+            try {{ {refusal}; }} catch (_) {{}}
+        }}}})"#
+        );
+        assert!(
+            matches!(
+                stage(&host, &session, &source, &cancel),
+                Err(ScriptError::Rejected(_))
+            ),
+            "{refusal}"
+        );
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+    let edit = r#"tool({run(){
+        const trackId = nota.get_overview().tracks[0].id;
+        const destructive = ['set_clip_notes','clear_notes','set_session_notes','clear_session_slot',
+            'copy_session_slot','duplicate_clip','split_clip','set_clip_loop'];
+        if (destructive.some(name => typeof nota[name] !== 'undefined')) throw Error('unsafe catalogue');
+        nota.add_session_midi_clip({trackId,scene:1});
+    }})"#;
+    let read_ceiling = edit.replace("tool({run", "tool({can:'read',run");
+    assert!(matches!(
+        stage(&host, &session, &read_ceiling, &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+    let staged = stage(&host, &session, edit, &cancel).unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            stamp,
+            &[Command::RenameTrack {
+                track,
+                name: "New".into(),
+            }],
+        )
+        .unwrap();
+    let changed = session.document().manifest().clone();
+    let changed_at = session.stamp();
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.document().manifest(), &changed);
+    assert_eq!(session.stamp(), changed_at);
+    session.undo(changed_at).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn authoritative_consolidation_rejects_lossy_clip_metadata_atomically() {
+    let mut session = session(json!([{
+        "type":1,
+        "midiClips":[
+            {"startBeat":0,"lengthBeats":2,"active":true,"futureClipData":{"keep":"first"}},
+            {"startBeat":2,"lengthBeats":2,"active":true,"futureClipData":{"keep":"second"}}
+        ]
+    }]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let staged = stage(
+        &host,
+        &session,
+        r#"tool({run() {
+            const {id:trackId} = nota.get_overview().tracks[0];
+            nota.add_session_midi_clip({trackId,scene:1});
+            return nota.consolidate_clips({trackIds:[trackId],startBeat:0,endBeat:4});
+        }})"#,
+        &cancel,
+    )
+    .unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Session(_))
+    ));
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}

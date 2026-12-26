@@ -138,6 +138,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 4,
             pair: ChannelPair { left: 3, right: 1 },
+            cue_pair: None,
             buffer_frames: None,
             latency_frames: None,
             sample_format: "f32".into(),

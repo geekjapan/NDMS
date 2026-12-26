@@ -18,9 +18,14 @@ pub(super) struct Parameter {
     high: f64,
     unit: &'static str,
     integral: bool,
+    snapshot: bool,
 }
 
 impl Parameter {
+    pub(super) fn snapshot(&self) -> Option<(usize, f64)> {
+        self.snapshot.then_some((self.index, self.value))
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(super) fn name(&self) -> &str {
         &self.name
@@ -118,6 +123,7 @@ pub(super) fn parameters(
                 high: f64::from(p.maximum),
                 unit: "",
                 integral: false,
+                snapshot: p.flags & ParameterInfo::NO_PRESET == 0,
             })
             .collect(),
         DeviceKind::Midi => {
@@ -134,6 +140,7 @@ pub(super) fn parameters(
                     }
                     Some(Parameter {
                         index,
+                        snapshot: p.name != "Learn",
                         name: p.name,
                         value: f64::from(values[index]),
                         low: f64::from(p.min),
@@ -186,6 +193,7 @@ pub(super) fn parameters(
                     high: 1.0,
                     unit: "normalized",
                     integral: false,
+                    snapshot: p.id != "view",
                 })
                 .collect()
         }

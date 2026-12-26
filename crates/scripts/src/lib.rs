@@ -409,6 +409,7 @@ impl ScriptHost {
             views.push(Track::new(public_id, track));
         }
         let arrangement = Arrangement::capture(
+            &session.document().manifest()["sceneCount"],
             views
                 .iter()
                 .zip(tracks.into_iter().flatten())
@@ -467,6 +468,23 @@ impl ScriptHost {
         if output.edits.len() > MAX_EDITS {
             return Err(ScriptError::Input("too many staged edits"));
         }
+        let validate_clip_edits = output.edits.iter().any(wire::Edit::requires_change_tool);
+        if validate_clip_edits {
+            let allowed = match &run.request.mode {
+                RunMode::Run => {
+                    output.declaration.as_ref().map(|tool| tool.can) == Some(ToolAccess::Change)
+                }
+                RunMode::Published { expected } => {
+                    expected.can == ToolAccess::Change
+                        && output.declaration.as_ref() == Some(expected)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(ScriptError::Input("clip edits require a change tool run"));
+            }
+        }
+        let mut arrangement = run.request.arrangement;
         let mut ids = run.ids;
         let mut reserved = run.reserved.into_iter();
         let mut commands = Vec::with_capacity(output.edits.len());
@@ -481,7 +499,19 @@ impl ScriptHost {
                     name: name.into(),
                 });
                 ids.push((public_id, reservation.id()));
+                if validate_clip_edits {
+                    arrangement.add_track(public_id);
+                }
             } else {
+                if validate_clip_edits {
+                    let (changed, _) = arrangement
+                        .stage(&edit)
+                        .map_err(ScriptError::Input)?
+                        .into_reply();
+                    if !changed {
+                        return Err(ScriptError::Input("unexpected no-op clip edit"));
+                    }
+                }
                 commands.push(edit.command(&ids)?);
             }
         }

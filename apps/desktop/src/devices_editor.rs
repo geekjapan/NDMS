@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
 
+mod compare;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller_focus;
 mod custom;
@@ -20,6 +21,8 @@ mod parameters;
 ))]
 mod plugins;
 mod racks;
+use compare::Compare;
+pub(crate) use compare::CompareEdit;
 use parameters::{AutomationEditor, parameter_groups, parameters};
 use racks::{RackInspector, rack_kind};
 
@@ -52,6 +55,7 @@ pub(crate) struct BinarySelection {
 #[derive(Default)]
 pub(crate) struct DeviceEditor {
     selected: Option<DeviceId>,
+    compare: Compare,
     instrument_values: Option<InstrumentValues>,
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
@@ -117,6 +121,7 @@ impl DeviceEditor {
 
 pub(crate) enum DeviceEditorEdit {
     Local(Command),
+    Compare(CompareEdit),
     HostedState {
         command: Command,
         plugin: ndms_session::PluginId,
@@ -126,21 +131,42 @@ pub(crate) enum DeviceEditorEdit {
 
 impl DeviceEditorEdit {
     pub(crate) fn apply(
-        self,
+        &self,
         session: &mut ProjectSession,
     ) -> Result<Stamp, ndms_session::SessionError> {
         match self {
-            Self::Local(command) => session.apply_manual(session.stamp(), &[command]),
+            Self::Local(command) => {
+                session.apply_manual(session.stamp(), std::slice::from_ref(command))
+            }
+            Self::Compare(edit) => edit.apply(session),
             Self::HostedState {
                 command,
                 plugin,
                 changed,
-            } => session.apply_manual_hosted_state(session.stamp(), &command, plugin, &changed),
+            } => session.apply_manual_hosted_state(session.stamp(), command, *plugin, changed),
         }
     }
 }
 
 impl DeviceEditor {
+    pub(crate) fn clear_compare(&mut self) {
+        self.compare = Compare::default();
+    }
+
+    pub(crate) fn prune_compare(&mut self, session: &ProjectSession) {
+        self.compare.prune(session);
+    }
+
+    pub(crate) fn take_compare_edit(&mut self) -> Option<DeviceEditorEdit> {
+        self.compare.take_edit().map(DeviceEditorEdit::Compare)
+    }
+
+    pub(crate) fn finish_edit(&mut self, edit: DeviceEditorEdit) {
+        if let DeviceEditorEdit::Compare(edit) = edit {
+            self.compare.commit(edit);
+        }
+    }
+
     pub(crate) fn poll_plugin(
         &mut self,
         ctx: &egui::Context,
@@ -444,13 +470,30 @@ impl DeviceEditor {
                         .truncate()
                         .min_size(egui::vec2(ui.available_width(), 22.0)),
                 );
+                let plugin = kind(card) == Some(-1) || card.value["pluginId"].is_string();
+                let instrument = self
+                    .instrument_values
+                    .as_ref()
+                    .filter(|cached| {
+                        cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
+                    })
+                    .and_then(|cached| cached.values.as_ref());
+                if !plugin
+                    && crate::custom_devices::kind(card.stage, card.value).is_none()
+                    && rack_kind(card).is_none()
+                    && unsupported(card).is_none()
+                {
+                    title.context_menu(|ui| {
+                        self.compare
+                            .menu(ui, card, chain.session.stamp(), instrument);
+                    });
+                }
                 if title.on_hover_text(&name).clicked() {
                     self.selected = if open { None } else { Some(card.id) };
                     ui.ctx().request_repaint();
                 }
 
                 let mut bypass = bypassed;
-                let plugin = kind(card) == Some(-1) || card.value["pluginId"].is_string();
                 #[cfg(any(
                     target_os = "macos",
                     all(
@@ -575,10 +618,6 @@ impl DeviceEditor {
                     sidechain(ui, card, chain, commands);
                 }
 
-                let cached = self.instrument_values.as_ref().filter(|cache| {
-                    cache.stamp == chain.session.stamp() && cache.track == Some(chain.track)
-                });
-                let instrument = cached.and_then(|cached| cached.values.as_ref());
                 match parameters(card.stage, card.value, instrument) {
                     Ok(params) if !params.is_empty() => {
                         ui.separator();

@@ -257,6 +257,9 @@ impl<'a> Graph<'a> {
                         if !self.values.contains_key(&(id, field))
                             && !block.params.contains_key(*field)
                         {
+                            if (operation, *field) == ("add_session_midi_clip", "lengthBeats") {
+                                continue;
+                            }
                             return Err(invalid(id, "missing operation input"));
                         }
                         let result = self.expr(id, field, event, &mut Vec::new(), Value::Null)?;

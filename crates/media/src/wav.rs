@@ -149,7 +149,11 @@ impl WaveLayout {
             let chunk = read_bytes::<8>(input)?;
             let size = le_u32(&chunk[4..8]);
             let payload = offset + 8;
-            offset = payload + u64::from(size) + u64::from(size % 2);
+            offset = payload + u64::from(size);
+            // Nota's mono PCM24 kit writer omits the pad after the last sample.
+            if offset != riff_end || &chunk[..4] != b"data" {
+                offset += u64::from(size % 2);
+            }
             if offset > riff_end {
                 return Err(MediaError::InvalidWav("truncated chunk or padding"));
             }

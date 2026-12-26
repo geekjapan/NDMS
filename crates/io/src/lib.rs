@@ -68,6 +68,8 @@ pub enum IoError {
     InvalidAudioDeviceId(String),
     #[error("left and right require different channels")]
     DuplicateChannels,
+    #[error("Main and Cue require separate output channels")]
+    OverlappingCue,
     #[error("output channels {pair:?} are outside a {channels}-channel stream")]
     ChannelOutOfRange { pair: ChannelPair, channels: u16 },
     #[error("{setting} must be greater than zero")]
@@ -160,13 +162,24 @@ pub struct OutputSettings {
     pub sample_rate: Option<u32>,
     pub buffer_frames: Option<u32>,
     pub pair: ChannelPair,
+    pub cue_pair: Option<ChannelPair>,
 }
 
 impl OutputSettings {
-    fn validate(&self) -> Result<(), IoError> {
-        if self.pair.left == self.pair.right {
-            return Err(IoError::DuplicateChannels);
+    pub fn validate_channels(&self, channels: u16) -> Result<(), IoError> {
+        self.pair.validate(channels)?;
+        if let Some(cue) = self.cue_pair {
+            cue.validate(channels)?;
+            let main = [self.pair.left, self.pair.right];
+            if main.contains(&cue.left) || main.contains(&cue.right) {
+                return Err(IoError::OverlappingCue);
+            }
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), IoError> {
+        self.validate_channels(u16::MAX)?;
         if self.sample_rate == Some(0) {
             return Err(IoError::ZeroSetting {
                 setting: "sample rate",
@@ -218,6 +231,7 @@ pub struct OutputConfig {
     pub sample_rate: u32,
     pub channels: u16,
     pub pair: ChannelPair,
+    pub cue_pair: Option<ChannelPair>,
     /// Configured native buffer size. A negotiation may report the requested size pending open.
     pub buffer_frames: Option<u32>,
     /// Backend estimate in frames. Loopback latency can differ.
@@ -593,27 +607,30 @@ fn write_output<T: Copy>(
     let cpu_start = thread_cpu_nanos();
     monitor.refresh();
     let audition = monitor.audition.refresh();
-    if audition || monitor.active.is_some() || monitor.mix.is_some() {
-        endpoint.process_interleaved_with_monitor(
-            output,
-            channels,
-            |sample| convert(normalized(sample)),
-            |_, _, _, frames| {
-                if let Some(active) = &mut monitor.active {
-                    active.sink.mix(active.generation, frames, active.gain);
-                }
-                if audition {
-                    monitor.audition.render(frames, config.sample_rate);
-                }
-                if let Some(mix) = &mut monitor.mix {
-                    mix(frames);
-                }
-            },
-        );
+    let convert = |sample| convert(normalized(sample));
+    if config.cue_pair.is_some() || audition || monitor.active.is_some() || monitor.mix.is_some() {
+        let mix_main = |_, _, _, frames: &mut [[f32; 2]]| {
+            if let Some(active) = &mut monitor.active {
+                active.sink.mix(active.generation, frames, active.gain);
+            }
+            if audition {
+                monitor.audition.render(frames, config.sample_rate);
+            }
+            if let Some(mix) = &mut monitor.mix {
+                mix(frames);
+            }
+        };
+        if let Some(cue) = config.cue_pair {
+            let routes =
+                [config.pair.left, config.pair.right, cue.left, cue.right].map(usize::from);
+            endpoint.process_interleaved_with_cue(output, channels, routes, convert, mix_main);
+        } else {
+            endpoint.process_interleaved_with_monitor(output, channels, convert, mix_main);
+        }
     } else {
-        endpoint.process_interleaved_with(output, channels, |sample| convert(normalized(sample)));
+        endpoint.process_interleaved_with(output, channels, convert);
     }
-    if config.pair != ChannelPair::default() {
+    if config.cue_pair.is_none() && config.pair != ChannelPair::default() {
         route_pair(output, channels, config.pair, silence);
     }
     if let Some(start) = cpu_start
@@ -662,6 +679,82 @@ fn route_pair<T: Copy>(output: &mut [T], channels: usize, pair: ChannelPair, sil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cue_pair_must_not_overlap_main_or_itself() {
+        let legacy: OutputSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.validate().is_ok());
+        assert_eq!(legacy.cue_pair, None);
+        let settings = OutputSettings {
+            cue_pair: Some(ChannelPair { left: 3, right: 2 }),
+            ..legacy
+        };
+        assert!(settings.validate_channels(4).is_ok());
+        assert!(settings.validate_channels(3).is_err());
+        assert_eq!(
+            serde_json::from_str::<OutputSettings>(&serde_json::to_string(&settings).unwrap())
+                .unwrap(),
+            settings
+        );
+        for (left, right) in [(0, 2), (3, 1), (2, 2)] {
+            let output: OutputSettings = serde_json::from_value(serde_json::json!({
+                "cue_pair": {"left": left, "right": right}
+            }))
+            .unwrap();
+            assert!(output.validate().is_err(), "{left}/{right}");
+        }
+    }
+
+    #[test]
+    fn cue_and_main_use_disjoint_channels_without_advancing_twice() {
+        let doc = ProjectDocument::open(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/reference/source.nota"),
+        )
+        .unwrap();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["cue"] = serde_json::json!(true);
+        manifest["tracks"][0]["volume"] = serde_json::json!(0);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (mut control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
+        let (_, _, mut monitor) = monitor::connect();
+        monitor.mix = Some(Box::new(|frames| frames.fill([0.125, -0.375])));
+        let counters = Counters::default();
+        let config = OutputConfig {
+            device_id: "test".into(),
+            device_name: "test".into(),
+            sample_rate: 48_000,
+            channels: 6,
+            pair: ChannelPair { left: 4, right: 1 },
+            cue_pair: Some(ChannelPair { left: 3, right: 0 }),
+            buffer_frames: None,
+            latency_frames: None,
+            sample_format: "f32".into(),
+        };
+        control.play();
+        let mut output = vec![f32::NAN; 6 * 641 + 2];
+        write_output(
+            &mut endpoint,
+            &mut output,
+            &config,
+            &counters,
+            &mut monitor,
+            |v| v,
+        );
+        for (i, frame) in output.chunks_exact(6).enumerate() {
+            let left = if i == 257 { 0.5 } else { 0.0 };
+            let right = if i == 513 { -0.25 } else { 0.0 };
+            assert_eq!(frame, [right, -0.375, 0.0, left, 0.125, 0.0], "frame {i}");
+        }
+        assert_eq!(&output[6 * 641..], &[0.0, 0.0]);
+        assert_eq!(control.snapshot().position, 641);
+        assert_eq!(control.snapshot().peak, [0.0; 2]);
+    }
 
     #[test]
     fn selected_pair_only_and_preserves_mapping_order() {
@@ -713,6 +806,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             pair: ChannelPair::default(),
+            cue_pair: None,
             buffer_frames: Some(64),
             latency_frames: None,
             sample_format: "f32".into(),

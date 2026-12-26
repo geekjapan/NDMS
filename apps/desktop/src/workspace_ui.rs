@@ -599,7 +599,7 @@ impl Desktop {
                             ui,
                             &workspace.session,
                             workspace.selected_track(),
-                            None,
+                            self.playback.cue_output().as_deref(),
                             language,
                         )
                     };

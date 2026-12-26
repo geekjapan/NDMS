@@ -151,6 +151,7 @@ fn approved_sample_preview_mixes_on_current_pair_while_transport_is_stopped() {
         sample_rate: 48_000,
         channels: 4,
         pair: ChannelPair { left: 3, right: 1 },
+        cue_pair: None,
         buffer_frames: None,
         latency_frames: None,
         sample_format: "f32".into(),

@@ -120,6 +120,27 @@ pub(crate) enum Edit {
         #[serde(deserialize_with = "note_arguments")]
         notes: Vec<SessionNote>,
     },
+    AddSessionMidiClip {
+        track_id: u32,
+        scene: usize,
+        #[serde(default = "default_slot_length")]
+        length_beats: f64,
+    },
+    SetSessionSlotLength {
+        track_id: u32,
+        scene: usize,
+        length_beats: f64,
+    },
+    SessionSlotToArrangement {
+        track_id: u32,
+        scene: i32,
+        start_beat: f64,
+    },
+    ConsolidateClips {
+        track_ids: Vec<u32>,
+        start_beat: f64,
+        end_beat: f64,
+    },
     SetClipController {
         track_id: u32,
         clip_index: usize,
@@ -158,6 +179,19 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
         "set_clip_controller",
         &["trackId", "clipIndex", "ctl", "points"],
     ),
+    (
+        "add_session_midi_clip",
+        &["trackId", "scene", "lengthBeats"],
+    ),
+    (
+        "set_session_slot_length",
+        &["trackId", "scene", "lengthBeats"],
+    ),
+    (
+        "session_slot_to_arrangement",
+        &["trackId", "scene", "startBeat"],
+    ),
+    ("consolidate_clips", &["trackIds", "startBeat", "endBeat"]),
     ("move_clip", &["trackId", "clipIndex", "newStartBeat"]),
     (
         "trim_clip",
@@ -171,6 +205,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("list_returns", &[]),
     ("get_send", &["trackId", "bus"]),
     ("get_clip_notes", &["trackId", "clipIndex"]),
+    ("get_session_notes", &["trackId", "scene"]),
     ("get_clip_controllers", &["trackId", "clipIndex"]),
 ];
 
@@ -183,6 +218,16 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
 }
 
 impl Edit {
+    pub(crate) fn requires_change_tool(&self) -> bool {
+        matches!(
+            self,
+            Self::AddSessionMidiClip { .. }
+                | Self::SetSessionSlotLength { .. }
+                | Self::SessionSlotToArrangement { .. }
+                | Self::ConsolidateClips { .. }
+        )
+    }
+
     pub(crate) fn new_track(&self) -> Option<(TrackKind, &'static str)> {
         Some(match self {
             Self::AddAudioTrack {} => (TrackKind::Audio, "Audio"),
@@ -277,6 +322,42 @@ impl Edit {
                 index: clip_index,
                 notes,
             },
+            Self::AddSessionMidiClip {
+                track_id,
+                scene,
+                length_beats,
+            } => Command::CreateSessionMidiClip {
+                track: track(track_id)?,
+                scene,
+                length_beats: length_beats.max(0.25),
+            },
+            Self::SetSessionSlotLength {
+                track_id,
+                scene,
+                length_beats,
+            } => Command::SetSessionSlotLength {
+                track: track(track_id)?,
+                scene,
+                length_beats: length_beats.max(0.25),
+            },
+            Self::SessionSlotToArrangement {
+                track_id,
+                scene,
+                start_beat,
+            } => Command::SessionSlotToArrangement {
+                track: track(track_id)?,
+                scene: usize::try_from(scene).map_err(|_| ScriptError::Input("invalid scene"))?,
+                start_beat: start_beat.max(0.),
+            },
+            Self::ConsolidateClips {
+                track_ids,
+                start_beat,
+                end_beat,
+            } => Command::ConsolidateMidiClips {
+                tracks: track_ids.into_iter().map(track).collect::<Result<_, _>>()?,
+                start_beat: start_beat.max(0.),
+                end_beat,
+            },
             Self::SetClipController {
                 track_id,
                 clip_index,
@@ -320,6 +401,10 @@ impl Edit {
     }
 }
 
+fn default_slot_length() -> f64 {
+    4.
+}
+
 pub(crate) fn loop_range(start: f64, end: f64) -> (f64, f64) {
     let start = start.max(0.);
     (start, end.max(start))
@@ -336,7 +421,7 @@ fn note_arguments<'de, D: serde::Deserializer<'de>>(
         length: f64,
         velocity: f64,
         #[serde(default)]
-        articulation: u32,
+        articulation: i32,
     }
 
     Ok(Vec::<NoteInput>::deserialize(deserializer)?
@@ -346,7 +431,7 @@ fn note_arguments<'de, D: serde::Deserializer<'de>>(
             start: note.start,
             length: note.length,
             velocity: note.velocity.clamp(0., 1.),
-            articulation: note.articulation,
+            articulation: note.articulation.max(0) as u32,
         })
         .collect())
 }

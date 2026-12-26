@@ -934,7 +934,7 @@ impl AudioEndpoint {
     pub fn process(&mut self, output: &mut [[f32; 2]]) {
         self.begin_block();
         let mut peak = [0.0; 2];
-        self.render_frames(output, &mut peak);
+        self.render_frames(output, None, &mut peak);
         self.end_block(peak, output.len());
     }
 
@@ -950,7 +950,7 @@ impl AudioEndpoint {
         channels: usize,
         convert: impl FnMut(f32) -> T,
     ) {
-        self.process_device(output, channels, convert, None);
+        self.process_device(output, channels, None, convert, None);
     }
 
     /// The hook sees the stereo mix before device conversion, including while transport is stopped.
@@ -962,13 +962,33 @@ impl AudioEndpoint {
         convert: impl FnMut(f32) -> T,
         mut monitor: impl FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]),
     ) {
-        self.process_device(output, channels, convert, Some(&mut monitor));
+        self.process_device(output, channels, None, convert, Some(&mut monitor));
+    }
+
+    /// Render Main L/R and Cue L/R to four distinct device channels in one pass.
+    /// Only Main receives input monitoring and browser previews.
+    pub fn process_interleaved_with_cue<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        routes: [usize; 4],
+        mut convert: impl FnMut(f32) -> T,
+        mut monitor: impl FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]),
+    ) {
+        for (i, channel) in routes.iter().enumerate() {
+            if *channel >= channels || routes[..i].contains(channel) {
+                output.fill(convert(0.0));
+                return;
+            }
+        }
+        self.process_device(output, channels, Some(routes), convert, Some(&mut monitor));
     }
 
     fn process_device<T: Copy>(
         &mut self,
         output: &mut [T],
         channels: usize,
+        routes: Option<[usize; 4]>,
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
     ) {
@@ -987,11 +1007,12 @@ impl AudioEndpoint {
                     .is_some_and(|graph| graph.renderer.has_live_preview()))
         {
             let mut scratch = [[0.0; 2]; SCRATCH_FRAMES];
+            let mut cue = [[0.0; 2]; SCRATCH_FRAMES];
             for chunk in output.chunks_mut(channels.saturating_mul(SCRATCH_FRAMES)) {
                 let frames = &mut scratch[..chunk.len() / channels];
                 let graph = self.active.as_ref().expect("active graph");
                 let (stamp, position) = (graph.stamp, graph.renderer.position());
-                self.render_frames(frames, &mut peak);
+                self.render_frames(frames, routes.map(|_| &mut cue[..frames.len()]), &mut peak);
                 if self.faulted {
                     output.fill(silence);
                     peak = [0.0; 2];
@@ -1004,8 +1025,16 @@ impl AudioEndpoint {
                     sanitize_and_measure(frames, &mut [0.0; 2]);
                 }
                 let mut interleaved = chunk.chunks_exact_mut(channels);
-                for ([left, right], device_frame) in frames.iter().zip(&mut interleaved) {
-                    if channels == 1 {
+                for (i, ([left, right], device_frame)) in
+                    frames.iter().zip(&mut interleaved).enumerate()
+                {
+                    if let Some([main_l, main_r, cue_l, cue_r]) = routes {
+                        device_frame.fill(silence);
+                        device_frame[main_l] = convert(*left);
+                        device_frame[main_r] = convert(*right);
+                        device_frame[cue_l] = convert(cue[i][0]);
+                        device_frame[cue_r] = convert(cue[i][1]);
+                    } else if channels == 1 {
                         device_frame[0] = convert(0.5 * left + 0.5 * right);
                     } else {
                         device_frame[0] = convert(*left);
@@ -1219,7 +1248,12 @@ impl AudioEndpoint {
         }
     }
 
-    fn render_frames(&mut self, frames: &mut [[f32; 2]], peak: &mut [f32; 2]) {
+    fn render_frames(
+        &mut self,
+        frames: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+        peak: &mut [f32; 2],
+    ) {
         let playing = self.playing;
         if self.faulted
             || !self.shared.control_alive.load(Acquire)
@@ -1227,11 +1261,25 @@ impl AudioEndpoint {
                 let position = renderer.position();
                 let faulted = renderer.faulted();
                 if playing {
-                    renderer.process_with_session_changes(frames, |change| {
-                        session.transition(stamp, change)
-                    });
+                    let emit = |change| session.transition(stamp, change);
+                    if let Some(cue) = cue.as_deref_mut() {
+                        if renderer
+                            .process_with_meters_and_session_changes(
+                                frames,
+                                cue,
+                                |_, _, _| {},
+                                emit,
+                            )
+                            .is_err()
+                        {
+                            frames.fill([0.0; 2]);
+                            cue.fill([0.0; 2]);
+                        }
+                    } else {
+                        renderer.process_with_session_changes(frames, emit);
+                    }
                 } else {
-                    renderer.process_live_preview(frames, None);
+                    renderer.process_live_preview(frames, cue.as_deref_mut());
                 }
                 if !faulted && renderer.faulted() {
                     session.render_fault(stamp, position);
@@ -1239,10 +1287,16 @@ impl AudioEndpoint {
             })
         {
             frames.fill([0.0; 2]);
+            if let Some(cue) = cue {
+                cue.fill([0.0; 2]);
+            }
             return;
         }
 
         sanitize_and_measure(frames, peak);
+        if let Some(cue) = cue {
+            sanitize_and_measure(cue, &mut [0.0; 2]);
+        }
     }
 
     fn run_renderer(

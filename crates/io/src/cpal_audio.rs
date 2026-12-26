@@ -100,7 +100,7 @@ impl Device {
             .map_err(|error| backend_error("get default configuration", error))?;
         let sample_rate = settings.sample_rate.unwrap_or(preferred.sample_rate());
         let supports = |channels: u16, format: SampleFormat, range: &SupportedBufferSize| {
-            settings.pair.validate(channels).is_ok()
+            settings.validate_channels(channels).is_ok()
                 && !format.is_dsd()
                 && settings.buffer_frames.is_none_or(|requested| match range {
                     SupportedBufferSize::Range { min, max } => (*min..=*max).contains(&requested),
@@ -124,9 +124,7 @@ impl Device {
                 .map(|format| format.channels())
                 .max()
                 .unwrap_or(0);
-            settings
-                .pair
-                .validate(max_channels.max(preferred.channels()))?;
+            settings.validate_channels(max_channels.max(preferred.channels()))?;
 
             formats
                 .into_iter()
@@ -164,6 +162,7 @@ impl Device {
                 sample_rate,
                 channels: config.channels(),
                 pair: settings.pair,
+                cue_pair: settings.cue_pair,
                 buffer_frames: settings.buffer_frames,
                 latency_frames: None,
                 sample_format: sample_format.to_string(),

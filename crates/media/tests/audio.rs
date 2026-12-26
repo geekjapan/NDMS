@@ -62,6 +62,26 @@ fn decodes_integer_and_ieee_samples_with_padding() {
 }
 
 #[test]
+fn reads_nota_kit_wav_without_final_data_pad_but_rejects_missing_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Closed Hat.wav");
+    let mut bytes = fixture(1, 1, 24, &[0, 0, 192]);
+    bytes.pop();
+    set_riff_size(&mut bytes);
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(Audio::read(&path).unwrap().frames, [[-0.5; 2]]);
+    let mut trailing = bytes.clone();
+    chunk(&mut trailing, b"JUNK", &[0]);
+    set_riff_size(&mut trailing);
+    fs::write(&path, trailing).unwrap();
+    assert!(Audio::read(&path).is_err());
+    bytes.pop();
+    set_riff_size(&mut bytes);
+    fs::write(&path, &bytes).unwrap();
+    assert!(Audio::read(&path).is_err());
+}
+
+#[test]
 fn reads_wav_ranges_and_bounds_full_decode_by_source_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("range.wav");

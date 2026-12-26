@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, getTracks, getTransport, getSend, getClips, getClipData}, logLine, declare, register, operations) => {
+(({stage, getTracks, getTransport, getSend, getClips, getClipData, getSessionNotes}, logLine, declare, register, operations) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
@@ -36,6 +36,7 @@
   };
   nota.get_send = getSend;
   nota.get_clip_notes = args => getClipData(args, false);
+  nota.get_session_notes = getSessionNotes;
   nota.get_clip_controllers = args => getClipData(args, true);
   nota.list = () => [
     ...edits.map(([name]) => ({ name, safety: 'change' })),

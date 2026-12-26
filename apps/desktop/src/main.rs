@@ -544,6 +544,7 @@ impl Desktop {
         }
         self.playback.replace_project();
         self.browser.cancel_or_reset();
+        self.device_editor.clear_compare();
         self.reset_connections();
         self.editor_visible = false;
         self.view = View::Arrangement;
@@ -805,6 +806,7 @@ impl Desktop {
         };
         workspace.assets.refresh(workspace.session.document(), ctx);
         workspace.refresh();
+        self.device_editor.prune_compare(&workspace.session);
         if self
             .playback
             .update_graph_for_change(ctx, &workspace.session, change)
@@ -1396,7 +1398,17 @@ impl Desktop {
                     self.edit(ctx, |session| session.apply_manual(stamp, &commands));
                 }
             }
-            Action::DeviceEditorEdit(edit) => self.edit(ctx, |session| edit.apply(session)),
+            Action::DeviceEditorEdit(edit) => {
+                let mut accepted = false;
+                self.edit(ctx, |session| {
+                    let result = edit.apply(session);
+                    accepted = result.is_ok();
+                    result
+                });
+                if accepted {
+                    self.device_editor.finish_edit(edit);
+                }
+            }
             Action::ReenableAutomation => {
                 self.edit(ctx, |session| {
                     session.reenable_all_automation(session.stamp())
@@ -1804,6 +1816,9 @@ impl eframe::App for Desktop {
         let mut actions = Vec::new();
         self.shortcuts(ctx, &mut deferred);
         self.draw(ctx, &mut actions);
+        if let Some(edit) = self.device_editor.take_compare_edit() {
+            actions.push(Action::DeviceEditorEdit(edit));
+        }
         self.typing_input(ctx);
         actions.extend(deferred);
         for action in actions {

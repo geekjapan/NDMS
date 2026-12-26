@@ -776,6 +776,44 @@ fn lost_session_markers_are_counted_and_leave_a_sequence_gap() {
 }
 
 #[test]
+fn separate_cue_uses_one_realtime_pass_and_silences_invalid_routes() {
+    let doc = impulse();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["cue"] = json!(true);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    let mut output = [i16::MAX; 4 * 514];
+    let convert = |sample: f32| (sample * 16_384.0) as i16;
+    control.play();
+    for routes in [[0, 1, 0, 3], [0, 1, 2, 4]] {
+        assert_eq!(
+            memory_operations(|| audio.process_interleaved_with_cue(
+                &mut output,
+                4,
+                routes,
+                convert,
+                |_, _, _, _| unreachable!()
+            )),
+            (0, 0)
+        );
+        assert_eq!(output, [0; 4 * 514]);
+    }
+    assert_eq!(
+        memory_operations(|| audio.process_interleaved_with_cue(
+            &mut output,
+            4,
+            [2, 1, 3, 0],
+            convert,
+            |_, _, _, frames| frames.fill([0.0; 2])
+        )),
+        (0, 0)
+    );
+    assert_eq!(&output[257 * 4..258 * 4], &[0, 0, 0, 8192]);
+    assert_eq!(&output[513 * 4..], &[-4096, 0, 0, 0]);
+    assert_eq!(control.snapshot().position, 514);
+}
+
+#[test]
 fn monitor_receives_premonitor_stereo_even_with_transport_stopped() {
     let (control, mut audio) = connect(silent(), FIRST);
     let mut output = [0.0; 512];

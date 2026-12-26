@@ -25,7 +25,9 @@ use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
 };
 use ndms_engine::{HybridCounters, HybridObserver, Renderer, StreamingObserver, StreamingPolicy};
-use ndms_io::{AudioDeviceInfo, DeviceInventory, Output, OutputNegotiation, OutputSettings};
+use ndms_io::{
+    AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
+};
 use ndms_plugins::PluginId;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use ndms_plugins::{
@@ -1437,6 +1439,20 @@ impl Playback {
         )
     }
 
+    pub fn cue_output(&self) -> Option<String> {
+        let output = self.output.as_ref()?;
+        let config = output.config();
+        let pair = config.cue_pair?;
+        (!output.status().needs_reconnect).then(|| {
+            format!(
+                "{} · {}/{}",
+                config.device_name,
+                pair.left + 1,
+                pair.right + 1
+            )
+        })
+    }
+
     pub fn device_details(&self, ui: &mut Ui) {
         let Some(output) = &self.output else {
             ui.label(secondary(
@@ -1482,6 +1498,7 @@ impl Playback {
                 for (label, value) in [
                     ("Device", cfg.device_name.clone()),
                     ("Sample rate", sample_rate(cfg.sample_rate)),
+                    ("Cue", self.cue_output().unwrap_or_else(|| "Off".to_owned())),
                     (
                         "Output layout",
                         format!(
@@ -1798,7 +1815,8 @@ impl Devices {
                         }
                     });
                 if previous != draft.device_id {
-                    draft.pair = ndms_io::ChannelPair::default();
+                    draft.pair = ChannelPair::default();
+                    draft.cue_pair = None;
                 }
                 let channels = select_device(audio, draft.device_id.as_deref())
                     .and_then(|device| device.output_channels)
@@ -1807,9 +1825,8 @@ impl Devices {
                     channel(ui, "Left", &mut draft.pair.left, channels);
                     channel(ui, "Right", &mut draft.pair.right, channels);
                 });
-                let valid_pair = draft.pair.left != draft.pair.right
-                    && draft.pair.left < channels
-                    && draft.pair.right < channels;
+                cue_channels(ui, draft, channels);
+                let routing = draft.validate_channels(channels);
                 let changed = *draft != *playback.settings();
                 let label = if playback.output.is_none() {
                     "Connect output"
@@ -1819,7 +1836,7 @@ impl Devices {
                     "Reconnect output"
                 };
                 if ui
-                    .add_enabled(has_project && valid_pair, primary_button(label))
+                    .add_enabled(has_project && routing.is_ok(), primary_button(label))
                     .clicked()
                 {
                     apply = true;
@@ -1828,8 +1845,10 @@ impl Devices {
                     ui.label(secondary("Open or create a project to connect an output."));
                 } else if channels == 1 {
                     ui.label(secondary("Select a device with at least two channels."));
-                } else if !valid_pair && channels > 1 {
-                    ui.label(secondary("Choose two distinct output channels."));
+                } else if channels > 1
+                    && let Err(error) = routing
+                {
+                    ui.label(secondary(error.to_string()));
                 }
                 if let Some(Err(error)) = &self.inventory {
                     ui.label(RichText::new(error).color(DANGER));
@@ -1871,6 +1890,76 @@ fn select_device<'a>(
     devices
         .iter()
         .find(|device| id.map_or(device.is_default_output, |id| device.id == id))
+}
+
+fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
+    let mut free = (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
+    let available = free.next().zip(free.next());
+    let mut enabled = draft.cue_pair.is_some();
+    if ui
+        .add_enabled(
+            (channels >= 4 && available.is_some()) || enabled,
+            egui::Checkbox::new(&mut enabled, "Separate Cue output"),
+        )
+        .changed()
+    {
+        draft.cue_pair = available
+            .filter(|_| enabled)
+            .map(|(left, right)| ChannelPair { left, right });
+    }
+    if let Some(cue) = &mut draft.cue_pair {
+        ui.horizontal(|ui| {
+            channel(ui, "Cue left", &mut cue.left, channels);
+            channel(ui, "Cue right", &mut cue.right, channels);
+        });
+    }
+}
+
+#[test]
+fn cue_selection_uses_free_outputs_and_can_be_disabled_after_reconnect() {
+    use egui::accesskit::{Action, ActionRequest};
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut draft = OutputSettings {
+        pair: ChannelPair { left: 2, right: 0 },
+        ..Default::default()
+    };
+    let frame = |draft: &mut OutputSettings, channels, events| {
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| cue_channels(ui, draft, channels));
+            },
+        );
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Separate Cue output"))
+            .unwrap()
+    };
+    let (target, _) = frame(&mut draft, 4, vec![]);
+    let click = || {
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        })]
+    };
+    frame(&mut draft, 4, click());
+    assert_eq!(draft.cue_pair, Some(ChannelPair { left: 1, right: 3 }));
+    assert!(draft.validate_channels(4).is_ok());
+    draft.pair = ChannelPair::default();
+    assert!(draft.validate_channels(2).is_err());
+    frame(&mut draft, 2, click());
+    assert_eq!(draft.cue_pair, None);
+    let (_, checkbox) = frame(&mut draft, 2, vec![]);
+    assert!(checkbox.is_disabled());
 }
 
 fn channel(ui: &mut Ui, label: &str, value: &mut u16, channels: u16) {

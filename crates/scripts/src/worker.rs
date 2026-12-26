@@ -86,6 +86,7 @@ fn evaluate(request: Request) -> Outcome {
     let state = Rc::new(RefCell::new(Staging {
         allow_edits: matches!(request.mode, RunMode::Run),
         accepting_declarations: true,
+        listener,
         ..Staging::default()
     }));
     let result = context.with(|ctx| {
@@ -128,6 +129,7 @@ struct Staging {
     rejected: Option<&'static str>,
     allow_edits: bool,
     accepting_declarations: bool,
+    listener: bool,
     declaration: Option<ToolDeclaration>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
@@ -149,9 +151,16 @@ struct SendQuery {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ClipQuery<I> {
+struct ClipQuery {
     track_id: u32,
-    clip_index: I,
+    clip_index: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionNoteQuery {
+    track_id: u32,
+    scene: i32,
 }
 
 fn execute<'js>(
@@ -197,6 +206,9 @@ fn execute<'js>(
             let Ok(edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields)) else {
                 return Err(state.reject(&ctx, "invalid Nota edit arguments"));
             };
+            if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
+                return Err(state.reject(&ctx, "clip edits require a change tool run"));
+            }
             if let Some((kind, name)) = edit.new_track() {
                 if state.new_track_ids.is_none() {
                     return Err(state.reject(&ctx, "track creation requires a tool run"));
@@ -212,17 +224,20 @@ fn execute<'js>(
                 state.edits.push(edit);
                 return id.into_js(&ctx);
             }
-            let index = state
+            let result = state
                 .arrangement
                 .stage(&edit)
                 .map_err(|reason| state.reject(&ctx, reason))?;
-            state.project.stage(&edit);
-            state.edits.push(edit);
-            if let Some(index) = index {
-                index.into_js(&ctx)
-            } else {
-                Ok(Value::new_undefined(ctx))
+            let (changed, reply) = result.into_reply();
+            let result = match reply {
+                Some(value) => ctx.json_parse(serialize(&value)?)?,
+                None => Value::new_undefined(ctx),
+            };
+            if changed {
+                state.project.stage(&edit);
+                state.edits.push(edit);
             }
+            Ok(result)
         }
     })?;
     let write_log = Function::new(ctx.clone(), {
@@ -347,7 +362,7 @@ fn execute<'js>(
             let state = state.borrow();
             let error = |reason| Exception::throw_range(&ctx, reason);
             let data = if controllers {
-                let query: ClipQuery<i32> = serde_json::from_str(&encoded)
+                let query: ClipQuery = serde_json::from_str(&encoded)
                     .map_err(|_| Exception::throw_type(&ctx, invalid))?;
                 let index = usize::try_from(query.clip_index).unwrap_or(usize::MAX);
                 serialize(
@@ -357,16 +372,37 @@ fn execute<'js>(
                         .map_err(error)?,
                 )?
             } else {
-                let query: ClipQuery<usize> = serde_json::from_str(&encoded)
+                let query: ClipQuery = serde_json::from_str(&encoded)
                     .map_err(|_| Exception::throw_type(&ctx, invalid))?;
+                let index = usize::try_from(query.clip_index).unwrap_or(usize::MAX);
                 serialize(
                     &state
                         .arrangement
-                        .notes(query.track_id, query.clip_index)
+                        .notes(query.track_id, index)
                         .map_err(error)?,
                 )?
             };
             ctx.json_parse(data)
+        }
+    })?;
+    let get_session_notes = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "get_session_notes arguments exceed their size limit",
+                ));
+            }
+            let query: SessionNoteQuery = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "invalid get_session_notes arguments"))?;
+            let state = state.borrow();
+            let notes = state
+                .arrangement
+                .session_notes(query.track_id, query.scene)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&notes)?)
         }
     })?;
     let get_clips = Function::new(ctx.clone(), {
@@ -387,6 +423,7 @@ fn execute<'js>(
     commands.set("getSend", get_send)?;
     commands.set("getClips", get_clips)?;
     commands.set("getClipData", get_clip_data)?;
+    commands.set("getSessionNotes", get_session_notes)?;
     let finish: Function = prepare.call((
         commands,
         write_log,

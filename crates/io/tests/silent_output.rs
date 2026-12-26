@@ -52,6 +52,7 @@ fn inventories_and_reconnects_a_silent_output() -> Result<(), Box<dyn Error>> {
         sample_rate: Some(output.sample_rate()),
         buffer_frames: output.config().buffer_frames,
         pair: ChannelPair { left: 1, right: 0 },
+        cue_pair: None,
     };
     let missing = OutputSettings {
         device_id: Some("coreaudio:ndms-test-no-physical-device".into()),
