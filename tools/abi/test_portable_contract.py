@@ -35,7 +35,7 @@ void nota_event(const NotaEvent *event);
                 good = portable_contract.audit(baseline, declared, managed, exports, {kind})
                 self.assertTrue(good["static_complete"])
                 self.assertEqual(good["runtime"], "not_run")
-                self.assertEqual(len(good["declarations"]), 12)
+                self.assertEqual(len(good["declarations"]), 16)
                 self.assertEqual(len(good["layouts"]), 4)
 
                 missing = "ndms_pluginhost_approve_scan_binary"

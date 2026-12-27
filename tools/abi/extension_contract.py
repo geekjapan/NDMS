@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Capture and validate C receipts for the five public NDMS permission extensions."""
+"""Capture and validate C receipts for the public NDMS permission extensions."""
 
 import argparse
 import json
@@ -18,6 +18,14 @@ ABI = Path(__file__).resolve().parent
 INCLUDE = ABI.parents[1] / "crates/ffi/include"
 PROBE = ABI / "extension_probe.c"
 SIGNATURES = {
+    "ndms_pluginhost_stage_track_effect": (
+        "int32_t (NotaEngine *, const char *, const char *, const char *, NdmsTrackEffectSelection *)"
+    ),
+    "ndms_pluginhost_approve_track_effect": (
+        "int32_t (NotaEngine *, const char *, const NdmsTrackEffectSelection *)"
+    ),
+    "ndms_pluginhost_attach_track_effect": "int32_t (NotaEngine *, int32_t, int32_t)",
+    "ndms_pluginhost_revoke_track_effect": "int32_t (NotaEngine *)",
     "ndms_pluginhost_allow_stock_au": "NotaResult (NotaEngine *, const char *)",
     "ndms_pluginhost_stage_rack_instrument": (
         "int32_t (NotaEngine *, const char *, const char *, const char *, NdmsRackInstrumentSelection *)"
@@ -39,7 +47,8 @@ def declare(header, compiler, triple):
         write_header(root, header)
         source = root / "extensions.c"
         source.write_text(
-            "#include <ndms/rack_instrument.h>\n#include <ndms/stock_au.h>\n",
+            "#include <ndms/rack_instrument.h>\n"
+            "#include <ndms/track_plugin.h>\n#include <ndms/stock_au.h>\n",
             encoding="utf-8",
         )
         args = (
@@ -224,7 +233,7 @@ def audit(receipt, digest, triple, exported, declarations):
     }
 
 
-def capture(source, library, worker, fixture, output):
+def capture(source, library, worker, fixture, effect_fixture, output):
     if platform.system() != "Darwin" or library.name != "libnota_engine.dylib":
         raise ValueError(
             "extension receipts require a native macOS libnota_engine.dylib"
@@ -235,6 +244,9 @@ def capture(source, library, worker, fixture, output):
         raise ValueError("expected the locally built ndms-plugin-host executable")
     if not fixture.is_dir() or fixture.suffix != ".vst3":
         raise ValueError("expected the self-built NDMS note fixture VST3 bundle")
+
+    if not effect_fixture.is_dir() or effect_fixture.suffix != ".vst3":
+        raise ValueError("expected the self-built NDMS gain fixture VST3 bundle")
 
     triple = contract.run("clang", "-dumpmachine").strip()
     digest = contract.sha256(library)
@@ -284,7 +296,7 @@ def capture(source, library, worker, fixture, output):
         stderr.open("wb") as err,
     ):
         result = subprocess.run(
-            [binary, scratch, worker, fixture],
+            [binary, scratch, worker, fixture, effect_fixture],
             cwd=scratch,
             env=env,
             stdout=out,
@@ -320,24 +332,11 @@ def capture(source, library, worker, fixture, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("source", "library", "worker", "fixture", "output"):
+    for name in ("source", "library", "worker", "fixture", "effect-fixture", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
     try:
-        print(
-            capture(
-                *(
-                    getattr(args, name).resolve()
-                    for name in (
-                        "source",
-                        "library",
-                        "worker",
-                        "fixture",
-                        "output",
-                    )
-                )
-            )
-        )
+        print(capture(**{key: path.resolve() for key, path in vars(args).items()}))
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"NDMS extension capture: {error}", file=sys.stderr)

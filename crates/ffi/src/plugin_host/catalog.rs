@@ -357,13 +357,17 @@ fn catalog<T>(op: impl FnOnce(&mut Catalog) -> T) -> Option<T> {
 }
 
 #[cfg(any(
-    test,
-    target_os = "linux",
+    unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub(super) fn remember_verified_vst3(
+pub(super) fn remember_verified_binary(
     descriptor: &ndms_plugins::PluginDescriptor,
 ) -> Result<(), NotaResult> {
+    let format = match descriptor.id {
+        ndms_plugins::PluginId::Vst2(_) => "VST2",
+        ndms_plugins::PluginId::Vst3(_) => "VST3",
+        _ => return Err(NotaResult::InvalidArg),
+    };
     let identifier = descriptor.id.to_string();
     catalog(|state| {
         if let Some(current) = state
@@ -378,7 +382,7 @@ pub(super) fn remember_verified_vst3(
         state.entries.push(Entry {
             identifier,
             name: descriptor.name.clone(),
-            format: "VST3".into(),
+            format: format.into(),
             vendor: String::new(),
             category: if descriptor.instrument {
                 "Instrument"

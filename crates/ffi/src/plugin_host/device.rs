@@ -13,7 +13,10 @@ use ndms_project::ProjectDocument;
 use ndms_racks::{Child, Payload, RackKind, RackState};
 use serde_json::{Value, json};
 
-#[cfg(unix)]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use super::runtime;
 use super::{autoload_blocked, cached_string, catalog, parameter};
 use crate::state::{Engine, MASTER_TRACK_ID};
@@ -107,7 +110,7 @@ fn query<T: Copy>(
     })
 }
 
-fn read_blob(
+pub(super) fn read_blob(
     document: &ProjectDocument,
     device: &Value,
     field: &str,
@@ -116,6 +119,9 @@ fn read_blob(
     let Some(reference) = device[field].as_str().filter(|value| !value.is_empty()) else {
         return Some(Vec::new());
     };
+    if let Some(bytes) = document.staged_plugin_bytes(reference) {
+        return (bytes.len() <= limit).then(|| bytes.to_vec());
+    }
     let path = document.resolve_bundle_file(reference).ok()?;
     let mut bytes = Vec::new();
     File::open(path)
@@ -263,7 +269,10 @@ unsafe fn get_state(
     previews: bool,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some(state) = runtime::save_state(engine, track, device) {
             return state.map_or(0, |state| unsafe {
                 copy_state(state.as_bytes(), out, capacity)
@@ -334,6 +343,28 @@ fn put_blob(
         .map_err(|_| NotaResult::InvalidArg)
 }
 
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub(super) fn persist_effect_state(
+    engine: &mut Engine,
+    track: i32,
+    slot: i32,
+    bytes: &[u8],
+) -> Result<(), NotaResult> {
+    let target = Target::new(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
+    let document = engine.document();
+    let row = target
+        .read(document.manifest())
+        .ok_or(NotaResult::InvalidArg)?;
+    if read_blob(document, row, "state", 32 * 1024).as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    let edited = put_blob(document, target, "state", bytes, None)?;
+    engine.edit_document(false, |_| Ok((edited, ())))
+}
+
 fn validate_state(
     document: &ProjectDocument,
     target: Target,
@@ -382,7 +413,10 @@ pub unsafe extern "C" fn nota_plugin_set_state(
         if size > BLOB_MAX || (size != 0 && data.is_null()) {
             return Err(NotaResult::Unknown);
         }
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if size != 0 {
             let bytes = unsafe { std::slice::from_raw_parts(data, size) };
             if let Some(result) = runtime::restore_state(engine, track, device, bytes) {
@@ -573,35 +607,43 @@ pub extern "C" fn nota_track_add_effect_plugin(
     index: i32,
 ) -> i32 {
     access(engine, -1, -1, |engine| {
-        let effect = if let Some(effect) = frozen_device(index, false) {
-            effect
-        } else {
-            #[cfg(unix)]
-            return catalog::entry(index)
-                .and_then(|entry| runtime::approved_stock_insert(engine, track, &entry))
+        if let Some(effect) = frozen_device(index, false) {
+            return append_effect(engine, track, effect).unwrap_or(-1);
+        }
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(entry) = catalog::entry(index) {
+            return runtime::approved_binary_insert(engine, track, &entry)
+                .or_else(|| runtime::approved_stock_insert(engine, track, &entry))
                 .unwrap_or(-1);
-            #[cfg(not(unix))]
-            return -1;
+        }
+        -1
+    })
+}
+
+pub(super) fn append_effect(
+    engine: &mut Engine,
+    track: i32,
+    effect: Value,
+) -> Result<i32, NotaResult> {
+    let track_index = engine.track_index(track);
+    engine.edit_manifest(|manifest| {
+        let bus = if track == MASTER_TRACK_ID {
+            &mut manifest["master"]
+        } else {
+            &mut manifest["tracks"][track_index.ok_or(NotaResult::InvalidArg)?]
         };
-        let track_index = engine.track_index(track);
-        engine
-            .edit_manifest(|manifest| {
-                let bus = if track == MASTER_TRACK_ID {
-                    &mut manifest["master"]
-                } else {
-                    &mut manifest["tracks"][track_index.ok_or(NotaResult::InvalidArg)?]
-                };
-                if bus["devices"].is_null() {
-                    bus["devices"] = json!([]);
-                }
-                let effects = bus["devices"]
-                    .as_array_mut()
-                    .ok_or(NotaResult::InvalidArg)?;
-                let index = i32::try_from(effects.len()).map_err(|_| NotaResult::InvalidArg)?;
-                effects.push(effect);
-                Ok(index)
-            })
-            .unwrap_or(-1)
+        if bus["devices"].is_null() {
+            bus["devices"] = json!([]);
+        }
+        let effects = bus["devices"]
+            .as_array_mut()
+            .ok_or(NotaResult::InvalidArg)?;
+        let index = i32::try_from(effects.len()).map_err(|_| NotaResult::InvalidArg)?;
+        effects.push(effect);
+        Ok(index)
     })
 }
 
@@ -612,7 +654,10 @@ pub extern "C" fn nota_device_plugin_load_state(
     device: i32,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some((state, _, _)) = runtime::status_runtime(engine, track, device) {
             return state;
         }
@@ -635,7 +680,10 @@ pub extern "C" fn nota_device_plugin_load_reason_code(
     device: i32,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some((_, reason, _)) = runtime::status_runtime(engine, track, device) {
             return reason;
         }
@@ -654,7 +702,10 @@ pub extern "C" fn nota_device_plugin_load_reason_arg(
     device: i32,
 ) -> *const c_char {
     access(engine, c"".as_ptr(), c"".as_ptr(), |engine| {
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some((_, _, detail)) = runtime::status_runtime(engine, track, device) {
             return cached_string(detail);
         }
@@ -701,7 +752,10 @@ pub extern "C" fn nota_plugin_param_count(
     device: i32,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some(host) = runtime::attached(engine, track, device) {
             return host.info().parameters.len() as i32;
         }
@@ -731,15 +785,19 @@ fn with_parameter<T: Copy>(
     param: i32,
     fallback: T,
     builtin: impl FnOnce(&ProjectDocument, Target, &Value, usize) -> Option<T>,
-    #[cfg(unix)] hosted: impl FnOnce(
-        &mut ndms_plugins::PluginHost,
-        ndms_plugins::ParameterInfo,
-    ) -> Option<T>,
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    hosted: impl FnOnce(&mut ndms_plugins::PluginHost, ndms_plugins::ParameterInfo) -> Option<T>,
 ) -> T {
     access(engine, fallback, fallback, |engine| {
         let result = || {
             let index = usize::try_from(param).ok()?;
-            #[cfg(unix)]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             if let Some(host) = runtime::attached(engine, track, slot) {
                 let info = host.info().parameters.get(index)?.clone();
                 return hosted(host, info);
@@ -783,7 +841,10 @@ pub extern "C" fn nota_plugin_param_name(
             let id = target.registration(row)?.parameters.get(index)?.id;
             Some(cached_string(&parameter::name(kind, id)?))
         },
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |_, info| Some(cached_string(&info.name)),
     )
 }
@@ -811,7 +872,10 @@ pub extern "C" fn nota_plugin_param_text(
                 value,
             )?))
         },
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |host, info| Some(cached_string(&host.parameter_text(info.id).ok()?)),
     )
 }
@@ -836,7 +900,10 @@ pub extern "C" fn nota_plugin_param_steps(
                 registration.parameters.get(index)?.id,
             ))
         },
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |_, _| Some(0),
     )
 }
@@ -864,7 +931,10 @@ pub extern "C" fn nota_plugin_param_step_text(
                 step,
             )?))
         },
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |_, _| None,
     )
 }
@@ -894,7 +964,10 @@ pub extern "C" fn nota_plugin_param_id(
             let param = target.registration(row)?.parameters.get(index)?;
             Some(cached_string(param.id))
         },
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |_, info| Some(cached_string(&info.id.to_string())),
     )
 }
@@ -925,7 +998,10 @@ pub extern "C" fn nota_plugin_param_default(
         param,
         0.0,
         |_, target, row, index| Some(target.registration(row)?.parameters.get(index)?.default),
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |_, info| Some(normalized(info.default, &info)),
     )
 }
@@ -987,7 +1063,10 @@ pub extern "C" fn nota_plugin_param_get(
         param,
         0.0,
         |doc, target, row, index| parameter_value(doc, target, row, track, index),
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |host, info| Some(normalized(host.parameter(info.id).ok()?, &info)),
     )
 }
@@ -1018,23 +1097,19 @@ pub(crate) fn set_parameter(
         return Err(NotaResult::InvalidArg);
     }
     let value = value.clamp(0.0, 1.0);
-    #[cfg(unix)]
-    if runtime::stock_is_live(engine, track, device) {
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    if runtime::direct_is_live(engine, track, device) {
         return Err(NotaResult::AudioDevice);
     }
-    #[cfg(unix)]
-    if let Some(host) = runtime::attached(engine, track, device) {
-        let info = host
-            .info()
-            .parameters
-            .get(index)
-            .ok_or(NotaResult::InvalidArg)?;
-        let id = info.id;
-        let native = info.min + (info.max - info.min) * value;
-        host.set_parameter(id, native)
-            .map_err(|_| NotaResult::Unknown)?;
-        engine.hosted.invalidate();
-        return Ok(());
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    if let Some(result) = runtime::set_parameter(engine, track, device, index, value) {
+        return result;
     }
     let document = put_parameter(engine.document(), target, track, index, value)?;
     if std::ptr::eq(document.manifest(), engine.document().manifest()) {
@@ -1118,7 +1193,10 @@ pub(crate) fn automation_parameter_index(
     let row = target.read(engine.document().manifest())?;
     let kind = target.kind(row)?;
     if kind < 0 {
-        #[cfg(unix)]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some(host) = runtime::attached(engine, track, slot) {
             let parameter = id.parse::<u32>().ok().and_then(|id| {
                 host.info()

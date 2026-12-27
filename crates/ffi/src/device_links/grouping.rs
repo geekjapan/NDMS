@@ -39,13 +39,14 @@ fn group(
         Err(_) => return -2,
     };
     let host = plan.family.host(plan.index);
-    let mut identities = (*engine.routing_identities).clone();
-    identities.group(
-        track,
-        host,
-        plan.effects.first..plan.effects.end(),
-        plan.midi.first..plan.midi.end(),
-    );
+    let adjust = |identities: &mut crate::tracks::identity::RoutingIdentities, _: &i32| {
+        identities.group(
+            track,
+            host,
+            plan.effects.first..plan.effects.end(),
+            plan.midi.first..plan.midi.end(),
+        )
+    };
     let node = match owner {
         LinkOwner::Track(index) => ndms_engine::NodeId::Track(index),
         LinkOwner::Master => ndms_engine::NodeId::Master,
@@ -68,18 +69,19 @@ fn group(
             count: plan.effects.count,
         },
     };
-    let result = engine.edit_retaining_insert(id, continuation, |engine| {
-        engine.edit_document(true, |document| {
-            let mut manifest = document.manifest().clone();
-            let document =
-                grouping::group(document, &mut manifest, owner, plan).map_err(|_| INVALID)?;
-            Ok((document.with_manifest(manifest).map_err(|_| INVALID)?, host))
+    engine
+        .edit_retaining_insert(id, continuation, |engine| {
+            engine.edit_document_with_routing(
+                |document| {
+                    let mut manifest = document.manifest().clone();
+                    let document = grouping::group(document, &mut manifest, owner, plan)
+                        .map_err(|_| INVALID)?;
+                    Ok((document.with_manifest(manifest).map_err(|_| INVALID)?, host))
+                },
+                adjust,
+            )
         })
-    });
-    if result.is_ok() {
-        identities.install(engine);
-    }
-    result.unwrap_or(-5)
+        .unwrap_or(-5)
 }
 
 fn ungroup(engine: &mut Engine, track: i32, family: Family, index: i32) -> Result<(i32, i32), i32> {
@@ -103,25 +105,23 @@ fn ungroup(engine: &mut Engine, track: i32, family: Family, index: i32) -> Resul
     {
         return Err(-5);
     }
-    let mut identities = (*engine.routing_identities).clone();
-    identities.ungroup(track, host, at);
-    let result = engine
-        .edit_document(true, |original| {
-            let mut manifest = original.manifest().clone();
-            let (document, result) =
-                grouping::ungroup(original, &mut manifest, owner, family, at, &rack)
-                    .map_err(|_| INVALID)?;
-            let flags = i32::from(result.macros_dropped) | i32::from(result.chain_mix_dropped) << 1;
-            Ok((
-                document.with_manifest(manifest).map_err(|_| INVALID)?,
-                (result.restored as i32, flags),
-            ))
-        })
-        .map_err(|_| -5);
-    if result.is_ok() {
-        identities.install(engine);
-    }
-    result
+    engine
+        .edit_document_with_routing(
+            |original| {
+                let mut manifest = original.manifest().clone();
+                let (document, result) =
+                    grouping::ungroup(original, &mut manifest, owner, family, at, &rack)
+                        .map_err(|_| INVALID)?;
+                let flags =
+                    i32::from(result.macros_dropped) | i32::from(result.chain_mix_dropped) << 1;
+                Ok((
+                    document.with_manifest(manifest).map_err(|_| INVALID)?,
+                    (result.restored as i32, flags),
+                ))
+            },
+            |ids, _| ids.ungroup(track, host, at),
+        )
+        .map_err(|_| -5)
 }
 
 #[unsafe(no_mangle)]

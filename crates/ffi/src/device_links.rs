@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-mod clipboard;
-mod grouping;
+pub(crate) mod clipboard;
+pub(crate) mod grouping;
 mod nested;
 pub(crate) use nested::part_exists;
 mod paths;

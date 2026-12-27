@@ -157,7 +157,7 @@ impl Process {
                 SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
             })?;
         }
-        let attributes = ChildAttributes::new(&handles)?;
+        let mut attributes = ChildAttributes::new(&handles)?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -166,7 +166,7 @@ impl Process {
             startup.StartupInfo.hStdOutput,
             startup.StartupInfo.hStdError,
         ] = handles;
-        startup.lpAttributeList = attributes.as_ptr();
+        startup.lpAttributeList = attributes.as_mut_ptr();
         let mut info = PROCESS_INFORMATION::default();
         let empty_environment = [0u16; 2];
         // SAFETY: the executable is explicit, inputs are NUL-terminated, and startup
@@ -262,11 +262,11 @@ impl ChildAttributes {
         checked(unsafe {
             InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 1, 0, &mut size)
         })?;
-        let attributes = Self(buffer);
+        let mut attributes = Self(buffer);
         // SAFETY: both the attribute list and handle array remain live through CreateProcessW.
         checked(unsafe {
             UpdateProcThreadAttribute(
-                attributes.as_ptr(),
+                attributes.as_mut_ptr(),
                 0,
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 handles.as_ptr().cast(),
@@ -278,15 +278,15 @@ impl ChildAttributes {
         Ok(attributes)
     }
 
-    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_ptr().cast_mut().cast()
+    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
     }
 }
 
 impl Drop for ChildAttributes {
     fn drop(&mut self) {
         // SAFETY: initialization succeeded and the backing memory still belongs to self.
-        unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
     }
 }
 

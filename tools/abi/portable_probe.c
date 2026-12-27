@@ -4,6 +4,7 @@
 #include <ndms/plugin_scan.h>
 #include <ndms/rack_effect.h>
 #include <ndms/rack_instrument.h>
+#include <ndms/track_plugin.h>
 #include <stddef.h>
 #include <stdio.h>
 
@@ -38,5 +39,9 @@ int main(void) {
     CHECK(ndms_pluginhost_approve_rack_instrument(NULL, NULL, NULL), NOTA_ERR_INVALID_ARG);
     CHECK(ndms_pluginhost_cancel_rack_instrument_selection(NULL), NOTA_ERR_INVALID_ARG);
     CHECK(ndms_pluginhost_revoke_rack_instrument(NULL), NOTA_ERR_INVALID_ARG);
+    CHECK(ndms_pluginhost_stage_track_effect(NULL, NULL, NULL, NULL, NULL), NOTA_ERR_INVALID_ARG);
+    CHECK(ndms_pluginhost_approve_track_effect(NULL, NULL, NULL), NOTA_ERR_INVALID_ARG);
+    CHECK(ndms_pluginhost_attach_track_effect(NULL, 0, 0), NOTA_ERR_INVALID_ARG);
+    CHECK(ndms_pluginhost_revoke_track_effect(NULL), NOTA_ERR_INVALID_ARG);
     return 0;
 }

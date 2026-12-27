@@ -63,6 +63,26 @@ impl GraphSources<'_> {
         config: &OutputConfig,
     ) -> Result<(Renderer, crate::warp_auto::build::Provider), NotaResult> {
         let mut provider = self.warp_build.provider(config.sample_rate);
+        let document = self.document;
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        let projected = self
+            .hosted
+            .as_ref()
+            .map(|hosted| {
+                hosted
+                    .runtime
+                    .bypass_unavailable(document, hosted.routing, self.track_ids)
+            })
+            .transpose()?
+            .flatten();
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        let document = projected.as_ref().unwrap_or(document);
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -70,14 +90,14 @@ impl GraphSources<'_> {
         if let Some(hosted) = self.hosted.as_mut()
             && hosted
                 .runtime
-                .has_current_nodes(self.document, hosted.routing, self.track_ids)
+                .has_current_nodes(document, hosted.routing, self.track_ids)
         {
             let usable = !hosted.incompatible
                 && !self.warp_build.is_deferred()
                 && config.cue_pair.is_none()
                 && self.overrides.is_empty();
             let renderer = hosted.runtime.prepare_live(
-                self.document,
+                document,
                 hosted.routing,
                 self.track_ids,
                 hosted.custom,
@@ -89,7 +109,7 @@ impl GraphSources<'_> {
             }
         }
         let renderer = Renderer::prepare_with_warp(
-            self.document,
+            document,
             config.sample_rate,
             [],
             &Default::default(),

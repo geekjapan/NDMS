@@ -4,6 +4,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex, MutexGuard, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -106,6 +107,65 @@ fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginErr
     Ok(())
 }
 
+/// A single in-progress control open. Cancellation interrupts a blocked worker
+/// without borrowing its IPC stream or retaining the process after it exits.
+#[derive(Default)]
+pub struct OpenCancellation(Mutex<Opening>);
+
+#[derive(Default)]
+enum Opening {
+    #[default]
+    Idle,
+    Running(Weak<Mutex<Child>>),
+    Cancelled,
+    Finished(Weak<Mutex<Child>>),
+}
+
+impl OpenCancellation {
+    fn check(&self) -> Result<(), PluginError> {
+        if matches!(
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            Opening::Idle
+        ) {
+            Ok(())
+        } else {
+            Err(PluginError::InvalidRequest(
+                "plugin open cancelled or reused",
+            ))
+        }
+    }
+
+    fn register(&self, process: &Worker) -> Result<(), PluginError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*state, Opening::Idle) {
+            return Err(PluginError::InvalidRequest(
+                "plugin open cancelled or reused",
+            ));
+        }
+        *state = Opening::Running(Arc::downgrade(&process.child));
+        Ok(())
+    }
+
+    pub fn cancel(&self) {
+        self.interrupt(false);
+    }
+
+    pub(crate) fn interrupt(&self, include_open_host: bool) {
+        let state = std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            Opening::Cancelled,
+        );
+        let child = match state {
+            Opening::Running(child) => child,
+            Opening::Finished(child) if include_open_host => child,
+            _ => return,
+        };
+        if let Some(child) = child.upgrade() {
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        }
+    }
+}
+
 /// An isolated plugin instance. Methods block and allocate, so use a control or offline thread.
 pub struct PluginHost {
     process: Worker,
@@ -139,17 +199,7 @@ impl PluginHost {
         sample_rate: u32,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
-        if id.binary_format().is_some() {
-            return Err(PluginError::InvalidRequest(
-                "binary plugins require explicit approval",
-            ));
-        }
-        Self::open_request(
-            Worker::spawn(worker, timeout)?,
-            id,
-            sample_rate,
-            Request::Open { id, sample_rate },
-        )
+        Self::open_approved(worker, id, None, sample_rate, timeout, false, None)
     }
 
     pub fn open_binary(
@@ -159,7 +209,15 @@ impl PluginHost {
         sample_rate: u32,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
-        Self::open_approved(worker, id, approval, sample_rate, timeout, false)
+        Self::open_approved(
+            worker,
+            id,
+            Some(approval),
+            sample_rate,
+            timeout,
+            false,
+            None,
+        )
     }
 
     /// Use only for an explicitly requested editor. On Linux this grants X11 access.
@@ -170,40 +228,76 @@ impl PluginHost {
         sample_rate: u32,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
-        Self::open_approved(worker, id, approval, sample_rate, timeout, true)
+        Self::open_approved(worker, id, Some(approval), sample_rate, timeout, true, None)
+    }
+
+    pub fn open_cancellable(
+        worker: &Path,
+        id: PluginId,
+        approval: Option<&ApprovedBinary>,
+        sample_rate: u32,
+        timeout: Duration,
+        cancellation: &OpenCancellation,
+    ) -> Result<Self, PluginError> {
+        Self::open_approved(
+            worker,
+            id,
+            approval,
+            sample_rate,
+            timeout,
+            false,
+            Some(cancellation),
+        )
     }
 
     fn open_approved(
         worker: &Path,
         id: PluginId,
-        approval: &ApprovedBinary,
+        approval: Option<&ApprovedBinary>,
         sample_rate: u32,
         timeout: Duration,
         editor: bool,
+        cancellation: Option<&OpenCancellation>,
     ) -> Result<Self, PluginError> {
-        check_format(id, approval)?;
-        let (process, path) = Worker::spawn_binary(worker, approval, timeout, editor)?;
-        Self::open_request(
-            process,
-            id,
-            sample_rate,
-            Request::OpenBinary {
-                id,
-                path,
-                sample_rate,
-            },
-        )
-    }
-
-    fn open_request(
-        mut process: Worker,
-        id: PluginId,
-        sample_rate: u32,
-        request: Request,
-    ) -> Result<Self, PluginError> {
+        if let Some(cancellation) = cancellation {
+            cancellation.check()?;
+        }
+        let (mut process, request) = if let Some(approval) = approval {
+            check_format(id, approval)?;
+            let (process, path) = Worker::spawn_binary(worker, approval, timeout, editor)?;
+            (
+                process,
+                Request::OpenBinary {
+                    id,
+                    path,
+                    sample_rate,
+                },
+            )
+        } else {
+            if id.binary_format().is_some() {
+                return Err(PluginError::InvalidRequest(
+                    "binary plugins require explicit approval",
+                ));
+            }
+            (
+                Worker::spawn(worker, timeout)?,
+                Request::Open { id, sample_rate },
+            )
+        };
+        // The worker does not load third-party code until it receives this request.
+        if let Some(cancellation) = cancellation {
+            cancellation.register(&process)?;
+        }
         let Reply::Info(info) = process.request(&request)? else {
             return Err(PluginError::Protocol("expected plugin information"));
         };
+        if let Some(cancellation) = cancellation {
+            let mut state = cancellation.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(*state, Opening::Running(_)) {
+                return Err(PluginError::InvalidRequest("plugin open cancelled"));
+            }
+            *state = Opening::Finished(Arc::downgrade(&process.child));
+        }
         if info.descriptor.id != id || info.sample_rate != sample_rate {
             return Err(PluginError::Protocol(
                 "worker opened a different plugin or sample rate",
@@ -409,7 +503,7 @@ impl PluginHost {
     fn check_editor(&self, editor: Option<EditorInfo>) -> Result<Option<EditorInfo>, PluginError> {
         if editor
             .as_ref()
-            .is_some_and(|info| info.worker_pid != self.process.child.id())
+            .is_some_and(|info| info.worker_pid != self.process.child().id())
         {
             return Err(PluginError::Protocol(
                 "editor belongs to a different process",
@@ -431,12 +525,16 @@ struct Worker {
     socket: windows::Pipe,
     #[cfg(windows)]
     artifact_lock: Option<crate::approval::LaunchLock>,
-    child: Child,
+    child: Arc<Mutex<Child>>,
     timeout: Duration,
     _approval: Option<ApprovedBinary>,
 }
 
 impl Worker {
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn spawn(executable: &Path, timeout: Duration) -> Result<Self, PluginError> {
         #[cfg(unix)]
         let executable = executable.canonicalize()?;
@@ -494,7 +592,7 @@ impl Worker {
         let (socket, child) = windows::Pipe::launch(command)?;
         Ok(Self {
             socket,
-            child,
+            child: Arc::new(Mutex::new(child)),
             timeout,
             #[cfg(windows)]
             artifact_lock: None,
@@ -551,7 +649,7 @@ impl Worker {
     fn finish(&mut self) -> Result<(), PluginError> {
         let deadline = Instant::now() + self.timeout;
         loop {
-            if let Some(status) = self.child.try_wait()? {
+            if let Some(status) = self.child().try_wait()? {
                 return if status.success() {
                     Ok(())
                 } else {
@@ -578,9 +676,11 @@ impl Worker {
     fn terminate(&mut self) {
         #[cfg(windows)]
         self.socket.terminate();
-        if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut child = self.child();
+        if matches!(child.try_wait(), Ok(None) | Err(_)) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -692,6 +792,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_prevents_launch_and_interrupts_a_pending_request() {
+        let cancelled = OpenCancellation::default();
+        cancelled.cancel();
+        let result = PluginHost::open_cancellable(
+            Path::new("/does/not/exist"),
+            PluginId::AppleLowPass,
+            None,
+            48_000,
+            Duration::from_secs(30),
+            &cancelled,
+        );
+        assert!(matches!(result, Err(PluginError::InvalidRequest(_))));
+
+        let opening = OpenCancellation::default();
+        let mut worker = Worker::launch(
+            Command::new("/bin/sleep").arg("30"),
+            Duration::from_secs(30),
+            false,
+        )
+        .unwrap();
+        opening.register(&worker).unwrap();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                opening.cancel();
+            });
+            assert!(worker.request(&Request::Scan).is_err());
+        });
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!worker.child().try_wait().unwrap().unwrap().success());
+        assert!(opening.register(&worker).is_err());
+    }
+
+    #[test]
     fn unresponsive_worker_is_terminated_and_reaped() {
         let mut sleeper = Command::new("/bin/sleep");
         let mut worker =
@@ -700,7 +835,7 @@ mod tests {
             worker.request(&Request::Scan),
             Err(PluginError::Timeout)
         ));
-        assert!(!worker.child.try_wait().unwrap().unwrap().success());
+        assert!(!worker.child().try_wait().unwrap().unwrap().success());
     }
 
     #[test]

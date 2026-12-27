@@ -46,6 +46,7 @@ def declare(header, compiler, triple):
             "#include <ndms/plugin_scan.h>\n"
             "#include <ndms/rack_effect.h>\n"
             "#include <ndms/rack_instrument.h>\n"
+            "#include <ndms/track_plugin.h>\n"
             '_Static_assert(sizeof(void *) == 8, "64-bit pointer");\n',
             encoding="utf-8",
         )

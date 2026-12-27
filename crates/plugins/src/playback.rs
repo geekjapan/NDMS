@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
-    thread::{self, Thread},
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -15,7 +15,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
     ApprovedBinary, AudioBlock, BLOCK_FRAMES, EditorInfo, EditorKeyEvent, MidiEvent,
-    ParameterEvent, PluginError, PluginHost, PluginId, PluginInfo, PluginState,
+    OpenCancellation, ParameterEvent, PluginError, PluginHost, PluginId, PluginInfo, PluginState,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 
@@ -75,13 +75,15 @@ pub struct PluginControl {
     events: Consumer<PluginEvent>,
     stop: Arc<AtomicBool>,
     status: Arc<PlaybackStatus>,
-    worker: Thread,
+    worker: Option<JoinHandle<()>>,
+    cancellation: Arc<OpenCancellation>,
+    finished: Receiver<()>,
 }
 
 impl PluginControl {
     pub fn try_command(&self, command: PluginCommand) -> Result<(), TrySendError<PluginCommand>> {
         self.commands.try_send(command)?;
-        self.worker.unpark();
+        self.worker.as_ref().unwrap().thread().unpark();
         Ok(())
     }
 
@@ -93,7 +95,18 @@ impl PluginControl {
 impl Drop for PluginControl {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.worker.unpark();
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        worker.thread().unpark();
+        // The control endpoint owns shutdown. Never wait on the audio endpoint.
+        if matches!(
+            self.finished.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            self.cancellation.interrupt(true);
+        }
+        let _ = worker.join();
     }
 }
 
@@ -348,6 +361,9 @@ fn start_worker(
     let sample_rate = config.sample_rate;
     let async_status = status.clone();
     let async_stop = stop.clone();
+    let cancellation = Arc::new(OpenCancellation::default());
+    let async_cancel = cancellation.clone();
+    let (finish, finished) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("ndms-plugin-playback".into())
         .spawn(move || {
@@ -359,14 +375,13 @@ fn start_worker(
                 commands: control_input,
                 events: events_out,
             };
-            let result = worker.run(config, approval.as_ref());
+            let result = worker.run(config, approval.as_ref(), &async_cancel);
             worker.status.revision.store(0, Ordering::Release);
             if let Err(error) = result {
                 let _ = worker.events.push(PluginEvent::Failed(error));
             }
-        })?
-        .thread()
-        .clone();
+            drop(finish);
+        })?;
     let effect = PluginEffect {
         input,
         output,
@@ -386,7 +401,9 @@ fn start_worker(
             events,
             stop,
             status,
-            worker,
+            worker: Some(worker),
+            cancellation,
+            finished,
         },
         effect,
     ))
@@ -406,22 +423,16 @@ impl PlaybackWorker {
         &mut self,
         config: PlaybackConfig,
         approval: Option<&ApprovedBinary>,
+        cancellation: &OpenCancellation,
     ) -> Result<(), PluginError> {
-        let mut host = match approval {
-            Some(approval) => PluginHost::open_binary(
-                &config.worker,
-                config.id,
-                approval,
-                config.sample_rate,
-                config.timeout,
-            ),
-            None => PluginHost::open(
-                &config.worker,
-                config.id,
-                config.sample_rate,
-                config.timeout,
-            ),
-        }?;
+        let mut host = PluginHost::open_cancellable(
+            &config.worker,
+            config.id,
+            approval,
+            config.sample_rate,
+            config.timeout,
+            cancellation,
+        )?;
         if let Some(state) = config.initial_state {
             host.restore_state(&state)?;
         }

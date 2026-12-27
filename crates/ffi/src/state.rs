@@ -49,6 +49,23 @@ pub(crate) fn allocate_sample_id() -> Result<i64, NotaResult> {
         .map_err(|_| NotaResult::Unknown)
 }
 
+fn inherit_staged_states(value: &Value, live: &ProjectDocument, snapshot: &mut ProjectDocument) {
+    match value {
+        Value::String(reference) => snapshot.inherit_staged_plugin_state(live, reference),
+        Value::Array(entries) => {
+            for value in entries {
+                inherit_staged_states(value, live, snapshot);
+            }
+        }
+        Value::Object(entries) => {
+            for value in entries.values() {
+                inherit_staged_states(value, live, snapshot);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, Default)]
 struct Track {
     id: i32,
@@ -57,6 +74,43 @@ struct Track {
     mute_before_solo: bool,
     orphaned_main_output: Option<i32>,
     orphaned_midi_sources: Vec<(usize, i32)>,
+}
+
+const DIRECT_EFFECT_DIGEST: &str = "ndmsPluginDigest";
+
+fn direct_effects<'a>(
+    document: &'a ProjectDocument,
+    tracks: &'a [Track],
+    routing: &'a RoutingIdentities,
+) -> impl Iterator<Item = (u64, NodeId, usize, &'a Value)> {
+    let manifest = document.manifest();
+    let owners = tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| (track.id, NodeId::Track(index), &manifest["tracks"][index]));
+    std::iter::once((MASTER_TRACK_ID, NodeId::Master, &manifest["master"]))
+        .chain(owners)
+        .flat_map(move |(track, node, row)| {
+            row["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, device)| {
+                    device["builtinKind"].as_i64() == Some(-1)
+                        && device["pluginId"].is_string()
+                        && device[DIRECT_EFFECT_DIGEST].is_array()
+                })
+                .filter_map(move |(slot, device)| {
+                    let id = routing.query(track, -1, -1, 1, i32::try_from(slot).ok()?)?;
+                    Some((id, node, slot, device))
+                })
+        })
+}
+
+fn same_direct_effect(before: &Value, now: &Value) -> bool {
+    before["pluginId"] == now["pluginId"]
+        && before[DIRECT_EFFECT_DIGEST] == now[DIRECT_EFFECT_DIGEST]
 }
 
 pub(crate) struct SampleAsset {
@@ -170,6 +224,7 @@ pub(crate) struct Snapshot {
     routing_identities: Arc<RoutingIdentities>,
     rack_grains: Arc<crate::rack::grain::Bindings>,
     rack_checkpoint: Option<Arc<RackCheckpoint>>,
+    authored_effect_states: HashSet<u64>,
     freeze_timings: crate::freeze::FreezeTimings,
 }
 
@@ -988,37 +1043,6 @@ impl Engine {
         self.cv_identities.get(track, index)
     }
 
-    pub(crate) fn edit_cv_paths_in_order<T>(
-        &mut self,
-        edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
-    ) -> Result<T, NotaResult> {
-        let mut manifest = self.document.manifest().clone();
-        let result = edit(&mut manifest)?;
-        let ids = self.ordered_track_ids();
-        let mut rebound = Arc::clone(&self.cv_identities);
-        let rows = manifest["tracks"]
-            .as_array()
-            .ok_or(NotaResult::InvalidArg)?;
-        for (id, owner) in ids
-            .iter()
-            .copied()
-            .zip(rows)
-            .chain([(MASTER_TRACK_ID, &manifest["master"])])
-        {
-            if let Some(routes) = owner["cvLinks"].as_array() {
-                for (index, row) in routes.iter().enumerate() {
-                    Arc::make_mut(&mut rebound).rebind(id, index, row, &ids)?;
-                }
-            }
-        }
-        let document = self
-            .document
-            .with_manifest(manifest)
-            .map_err(|_| NotaResult::InvalidArg)?;
-        self.commit_authoring_edit(true, document, &ids, rebound, None, None)?;
-        Ok(result)
-    }
-
     pub(crate) fn edit_cv_route_preserving_id<T>(
         &mut self,
         owner: i32,
@@ -1176,6 +1200,16 @@ impl Engine {
         let mut document = self.project_recording_view(&self.document, &ids)?;
         self.rack_grains
             .project(&mut document, &self.routing_identities, &ids);
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(projected) =
+            self.hosted
+                .bypass_unavailable(&document, &self.routing_identities, &ids)?
+        {
+            return Ok(projected);
+        }
         Ok(document)
     }
 
@@ -1390,6 +1424,25 @@ impl Engine {
         )
     }
 
+    // Commit routing before history and hosted devices observe the new slot order.
+    pub(crate) fn edit_manifest_with_routing<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
+        adjust: impl FnOnce(&mut RoutingIdentities, &T),
+    ) -> Result<T, NotaResult> {
+        self.edit_document_with_routing(
+            |document| {
+                let mut manifest = document.manifest().clone();
+                let result = edit(&mut manifest)?;
+                let next = document
+                    .with_manifest(manifest)
+                    .map_err(|_| NotaResult::InvalidArg)?;
+                Ok((next, result))
+            },
+            adjust,
+        )
+    }
+
     pub(crate) fn edit_document_with_routing<T>(
         &mut self,
         edit: impl FnOnce(&ProjectDocument) -> Result<(ProjectDocument, T), NotaResult>,
@@ -1472,7 +1525,21 @@ impl Engine {
         let changed = if checkpoint {
             let old = &self.document.manifest()["tracks"];
             (0..self.tracks.len())
-                .filter(|&index| old[index] != new[index])
+                .filter(|&index| {
+                    if old[index] != new[index] {
+                        return true;
+                    }
+                    // Identical inserts still exchange their live identities when reordered.
+                    routing.as_ref().is_some_and(|next| {
+                        let track = ids[index];
+                        old[index]["devices"].as_array().is_some_and(|rows| {
+                            (0..rows.len() as i32).any(|slot| {
+                                self.routing_identities.query(track, -1, -1, 1, slot)
+                                    != next.query(track, -1, -1, 1, slot)
+                            })
+                        })
+                    })
+                })
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -1788,6 +1855,7 @@ impl Engine {
             routing_identities: Arc::clone(&self.routing_identities),
             rack_grains: Arc::clone(&self.rack_grains),
             rack_checkpoint: None,
+            authored_effect_states: HashSet::new(),
             freeze_timings: self.freeze.timing_snapshot(),
         }
     }
@@ -1843,6 +1911,7 @@ impl Engine {
     fn inverse_snapshot(&self, target: &Snapshot) -> Snapshot {
         let mut inverse = self.snapshot();
         inverse.structural = target.structural;
+        inverse.authored_effect_states = target.authored_effect_states.clone();
         inverse.mix = target
             .mix
             .keys()
@@ -1906,6 +1975,9 @@ impl Engine {
             }
             send_history::merge(&mut first.sends, next.sends);
         }
+        first
+            .authored_effect_states
+            .extend(next.authored_effect_states);
     }
 
     fn retain_rack_checkpoint(&self, snapshot: &mut Snapshot) {
@@ -1929,8 +2001,71 @@ impl Engine {
         }
     }
 
+    fn direct_effect_rows(&self) -> HashMap<u64, &Value> {
+        direct_effects(&self.document, &self.tracks, &self.routing_identities)
+            .map(|(id, _, _, row)| (id, row))
+            .collect()
+    }
+
+    fn preserve_direct_effect_states(&self, snapshot: &mut Snapshot, manifest: &mut Value) {
+        let live = self.direct_effect_rows();
+        let mut inherited_states = Vec::new();
+        for (id, owner, slot, before) in direct_effects(
+            &snapshot.document,
+            &snapshot.tracks,
+            &snapshot.routing_identities,
+        ) {
+            let Some(now) = live.get(&id) else { continue };
+            if snapshot.authored_effect_states.contains(&id) || !same_direct_effect(before, now) {
+                continue;
+            }
+            if before.get("state") == now.get("state") {
+                continue;
+            }
+            let device = match owner {
+                NodeId::Master => &mut manifest["master"]["devices"][slot],
+                NodeId::Track(index) => {
+                    let track = &snapshot.tracks[index];
+                    if let Some(current) = self.track_index(track.id)
+                        && self.tracks[current].structural_revision == track.structural_revision
+                    {
+                        continue;
+                    }
+                    &mut manifest["tracks"][index]["devices"][slot]
+                }
+            };
+            let fields = device.as_object_mut().expect("direct effect row");
+            if let Some(state) = now.get("state") {
+                fields.insert("state".into(), state.clone());
+                if let Some(reference) = state.as_str() {
+                    inherited_states.push(reference);
+                }
+            } else {
+                fields.remove("state");
+            }
+        }
+        for reference in inherited_states {
+            snapshot
+                .document
+                .inherit_staged_plugin_state(&self.document, reference);
+        }
+    }
+
     fn record(&mut self, previous: Option<Snapshot>) {
         if let Some(mut previous) = previous {
+            let live = self.direct_effect_rows();
+            previous.authored_effect_states.extend(
+                direct_effects(
+                    &previous.document,
+                    &previous.tracks,
+                    &previous.routing_identities,
+                )
+                .filter_map(|(id, _, _, before)| {
+                    let now = live.get(&id)?;
+                    (same_direct_effect(before, now) && before.get("state") != now.get("state"))
+                        .then_some(id)
+                }),
+            );
             self.retain_rack_checkpoint(&mut previous);
             self.history.record(previous, Self::merge_history);
         }
@@ -1958,6 +2093,7 @@ impl Engine {
             });
         }
         let mut manifest = snapshot.document.manifest().clone();
+        self.preserve_direct_effect_states(&mut snapshot, &mut manifest);
         let live = self.document.manifest();
         let before = flat_bpm(&manifest);
         let after = flat_bpm(live);
@@ -1982,11 +2118,6 @@ impl Engine {
                 && track.structural_revision == self.tracks[current].structural_revision
             {
                 let row = &live["tracks"][current];
-                if let Some(reference) = row["instrument"]["state"].as_str() {
-                    snapshot
-                        .document
-                        .inherit_staged_plugin_state(&self.document, reference);
-                }
                 let preserved = &mut manifest["tracks"][index];
                 let mut live_row = row.clone();
                 let fields = live_row.as_object_mut().ok_or(NotaResult::InvalidArg)?;
@@ -1997,6 +2128,7 @@ impl Engine {
                         fields.remove(field);
                     }
                 }
+                inherit_staged_states(&live_row, &self.document, &mut snapshot.document);
                 *preserved = live_row;
                 track.mute_before_solo = self.tracks[current].mute_before_solo;
             } else if restore_flat_audio {
@@ -2380,8 +2512,15 @@ impl Engine {
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
-        self.hosted
-            .reconcile_rack_hosts(&self.routing_identities, ids);
+        {
+            self.hosted
+                .retain_direct(&self.document, &self.routing_identities, ids);
+            self.runtime
+                .sleep_inhibited
+                .store(self.hosted.sleep_inhibited(), Ordering::Relaxed);
+            self.hosted
+                .reconcile_rack_hosts(&self.routing_identities, ids);
+        }
         self.rack_grains = Arc::new(grains);
         self.next_cv_id = next_cv;
         self.revision = revision;

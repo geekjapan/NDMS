@@ -6,10 +6,10 @@ use std::ffi::{CStr, c_char};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[cfg(target_os = "macos")]
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(unix)]
@@ -23,7 +23,7 @@ use ndms_engine::{
     HostedOfflineRenderer, NodeId, PreparedOfflineHostedInsert, PreparedOfflineRackEffect,
     PreparedOfflineRackInstrument, StreamingPolicy,
 };
-use ndms_plugins::{PluginError, PluginHost, PluginId, PluginState};
+use ndms_plugins::{OpenCancellation, PluginError, PluginHost, PluginId, PluginState};
 use ndms_project::ProjectDocument;
 use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress, links::LinkOwner};
 use serde_json::{Value, json};
@@ -33,8 +33,13 @@ use crate::state::{Engine, MASTER_TRACK_ID};
 use crate::tracks::identity::RoutingIdentities;
 use crate::{NotaEngine, NotaResult, access, change};
 
+use super::device;
+use super::rack_instrument::{Approved, Permission};
+
 mod live;
+mod track_effect;
 pub(super) use live::{LiveStart, parse_live_state};
+pub(super) use track_effect::insert as approved_binary_insert;
 
 pub(super) const STOCK_ID: &str = "au:aufx:lpas:appl";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,7 +124,7 @@ impl TrustedWorker {
         {
             if !self.check() {
                 return Err(PluginError::InvalidRequest(
-                    "approved host executable changed",
+                    "approved plugin or host executable changed",
                 ));
             }
             Ok(&self.path)
@@ -183,44 +188,142 @@ pub(crate) fn stock_diagnostic_host(catalog_index: i32) -> Option<PluginHost> {
 
 type OpenResult = Result<PluginHost, PluginError>;
 
+#[derive(Clone)]
+enum Source {
+    Stock(TrustedWorker),
+    Binary(Arc<Approved>),
+}
+
+impl Source {
+    fn id(&self) -> PluginId {
+        match self {
+            Self::Stock(_) => PluginId::AppleLowPass,
+            Self::Binary(grant) => grant.id,
+        }
+    }
+
+    fn worker(&self) -> &TrustedWorker {
+        match self {
+            Self::Stock(worker) => worker,
+            Self::Binary(grant) => &grant.worker,
+        }
+    }
+
+    fn matches(&self, row: &Value) -> bool {
+        match self {
+            Self::Stock(_) => is_stock(row),
+            Self::Binary(grant) => track_effect::matches(row, grant),
+        }
+    }
+
+    fn check(&self) -> bool {
+        self.worker().check()
+    }
+
+    fn check_effect(host: PluginHost) -> OpenResult {
+        if host.info().instrument {
+            return Err(PluginError::InvalidRequest(
+                "approved plugin is not an effect",
+            ));
+        }
+        Ok(host)
+    }
+
+    fn load(&self, rate: u32, cancellation: &OpenCancellation) -> OpenResult {
+        let approval = match self {
+            Self::Stock(_) => None,
+            Self::Binary(grant) => Some(&grant.binary),
+        };
+        let host = PluginHost::open_cancellable(
+            self.worker().verified_path()?,
+            self.id(),
+            approval,
+            rate,
+            TIMEOUT,
+            cancellation,
+        )?;
+        Self::check_effect(host)
+    }
+
+    fn open(&self, rate: u32, timeout: Duration, editor: bool) -> OpenResult {
+        match self {
+            Self::Stock(worker) => worker.open(rate, timeout),
+            Self::Binary(grant) => {
+                let host =
+                    grant
+                        .worker
+                        .open_binary(grant.id, &grant.binary, rate, timeout, editor)?;
+                Self::check_effect(host)
+            }
+        }
+    }
+}
+
+struct Loading {
+    cancel: Arc<OpenCancellation>,
+    thread: Option<thread::JoinHandle<OpenResult>>,
+}
+
+impl Loading {
+    fn poll(&mut self) -> Option<OpenResult> {
+        if !self.thread.as_ref()?.is_finished() {
+            return None;
+        }
+        Some(
+            self.thread
+                .take()?
+                .join()
+                .unwrap_or(Err(PluginError::Protocol("load worker ended"))),
+        )
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.cancel.cancel();
+            let _ = thread.join();
+        }
+    }
+}
+
 enum State {
     Waiting,
-    Loading {
-        receiver: Receiver<OpenResult>,
-        deadline: Instant,
-    },
+    Loading { load: Loading, deadline: Instant },
     Ready(Box<PluginHost>),
-    Failed {
-        reason: i32,
-        detail: String,
-    },
+    Failed { reason: i32, detail: String },
 }
 
 struct Instance {
     state: State,
-    worker: TrustedWorker,
+    source: Source,
     sample_rate: u32,
     name: String,
     editor_open: bool,
     editor_keys: EditorLease,
     pending_state: Option<PluginState>,
+    editor_state: Option<PluginState>,
 }
 
 impl Instance {
     fn start(&mut self) -> Result<(), NotaResult> {
         let permit = StartPermit::reserve()?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let worker = self.worker.clone();
+        let cancel = Arc::new(OpenCancellation::default());
+        let cancellation = cancel.clone();
+        let source = self.source.clone();
         let rate = self.sample_rate;
-        thread::Builder::new()
-            .name("ndms-abi-stock-load".into())
+        let thread = thread::Builder::new()
+            .name("ndms-abi-plugin-load".into())
             .spawn(move || {
                 let _permit = permit;
-                let _ = sender.send(worker.open(rate, TIMEOUT));
+                source.load(rate, &cancellation)
             })
             .map_err(|_| NotaResult::Unknown)?;
         self.state = State::Loading {
-            receiver,
+            load: Loading {
+                cancel,
+                thread: Some(thread),
+            },
             deadline: Instant::now() + TIMEOUT,
         };
         self.editor_open = false;
@@ -233,15 +336,30 @@ impl Instance {
         };
         let (window, events) = host.service_editor(claims)?;
         self.editor_keys.deliver(events);
-        if window.is_none() {
-            self.editor_keys.release();
-        }
         let changed = self.editor_open != window.is_some();
         self.editor_open = window.is_some();
+        if window.is_none() {
+            self.editor_keys.release();
+            if changed && matches!(self.source, Source::Binary(_)) {
+                let saved = self.editor_state.insert(host.save_state()?);
+                let mut control = self.source.open(self.sample_rate, CONTROL_TIMEOUT, false)?;
+                control.restore_state(saved)?;
+                **host = control;
+            }
+        }
         Ok(changed)
     }
 
+    fn editor_needs_save(&self) -> bool {
+        self.editor_state.is_some()
+            || (self.editor_open && matches!(self.source, Source::Binary(_)))
+    }
+
     fn editor_fault(&mut self, error: PluginError) {
+        // A failed editor-to-control handoff can leave the next host without the latest edit.
+        if let Some(saved) = &self.editor_state {
+            self.pending_state = Some(saved.clone());
+        }
         self.editor_keys.release();
         self.editor_open = false;
         self.state = State::Failed {
@@ -278,7 +396,8 @@ pub(crate) struct Runtime {
     rack_control: Option<RackControl>,
     pub(super) rack_editors: super::rack_editor::Editors,
     pub(super) rack_instrument: super::rack_instrument::Permission<true>,
-    pub(super) rack_effect: super::rack_instrument::Permission<false>,
+    pub(super) rack_effect: Permission<false>,
+    track_effect: Permission<false>,
 }
 
 struct RackControl {
@@ -343,7 +462,7 @@ fn keys(
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .filter(|(_, device)| is_stock(device))
+                .filter(|(_, device)| is_stock(device) || track_effect::id(device).is_some())
                 .filter_map(move |(slot, _)| {
                     let id = routing.query(track, -1, -1, 1, i32::try_from(slot).ok()?)?;
                     Some((id, node, slot))
@@ -381,16 +500,58 @@ impl Runtime {
             || self.rack_instrument.id().is_some()
     }
 
+    /// Unavailable direct effects remain in the saved project, never in the audio graph.
+    pub(crate) fn bypass_unavailable(
+        &self,
+        document: &ProjectDocument,
+        routing: &RoutingIdentities,
+        tracks: &[i32],
+    ) -> Result<Option<ProjectDocument>, NotaResult> {
+        let mut projected = None;
+        for (id, node, index) in keys(document, routing, tracks) {
+            let row = slot(document.manifest(), node, index);
+            if row["bypassed"] == true {
+                continue;
+            }
+            let instance = self
+                .nodes
+                .get(&id)
+                .filter(|entry| entry.source.matches(row));
+            if instance.map_or_else(
+                || track_effect::requires_attachment(row),
+                |entry| !matches!(entry.state, State::Ready(_)),
+            ) {
+                bypass(
+                    projected.get_or_insert_with(|| document.manifest().clone()),
+                    node,
+                    index,
+                );
+            }
+        }
+        projected
+            .map(|manifest| {
+                document
+                    .with_manifest(manifest)
+                    .map_err(|_| NotaResult::InvalidArg)
+            })
+            .transpose()
+    }
+
     pub(crate) fn has_current_nodes(
         &self,
         document: &ProjectDocument,
         routing: &RoutingIdentities,
         tracks: &[i32],
     ) -> bool {
-        keys(document, routing, tracks).any(|(id, _, _)| self.nodes.contains_key(&id))
-            || self
-                .rack_effect_ids()
-                .any(|id| rack_keys(routing, tracks, &id.to_string()).next().is_some())
+        keys(document, routing, tracks).any(|(id, node, index)| {
+            self.nodes.get(&id).is_some_and(|instance| {
+                instance
+                    .source
+                    .matches(slot(document.manifest(), node, index))
+            })
+        }) || self
+            .rack_effect_ids()
+            .any(|id| rack_keys(routing, tracks, &id.to_string()).next().is_some())
             || self.rack_instrument.id().is_some_and(|id| {
                 instrument_rack_keys(routing, tracks, &id.to_string())
                     .next()
@@ -691,6 +852,33 @@ impl Runtime {
         self.offline = None;
     }
 
+    pub(crate) fn sleep_inhibited(&self) -> bool {
+        !self.sleep.is_empty()
+    }
+
+    pub(crate) fn retain_direct(
+        &mut self,
+        document: &ProjectDocument,
+        routing: &RoutingIdentities,
+        tracks: &[i32],
+    ) {
+        self.nodes.retain(|id, instance| {
+            if matches!(instance.source, Source::Stock(_)) {
+                return true;
+            }
+            let present = keys(document, routing, tracks).any(|(key, node, index)| {
+                key == *id
+                    && instance
+                        .source
+                        .matches(slot(document.manifest(), node, index))
+            });
+            if !present {
+                self.sleep.remove(id);
+            }
+            present
+        });
+    }
+
     pub(crate) fn reconcile_rack_hosts(&mut self, routing: &RoutingIdentities, tracks: &[i32]) {
         // The next render may bypass the hosted path entirely after the last removal.
         self.invalidate();
@@ -726,30 +914,40 @@ impl Runtime {
         (self.offline.is_some(), self.rack_control.is_some())
     }
 
-    fn enqueue(&mut self, id: u64, name: String, sample_rate: u32) -> Result<(), NotaResult> {
-        if self.nodes.len() >= MAX_NODES || self.nodes.contains_key(&id) {
+    fn enqueue(
+        &mut self,
+        id: u64,
+        source: Source,
+        name: String,
+        sample_rate: u32,
+        pending_state: Option<PluginState>,
+    ) -> Result<(), NotaResult> {
+        if self.nodes.len() >= MAX_NODES || self.nodes.contains_key(&id) || !source.check() {
             return Err(NotaResult::InvalidArg);
         }
-        let worker = self
-            .worker
-            .clone()
-            .filter(TrustedWorker::check)
-            .ok_or(NotaResult::InvalidArg)?;
         let mut instance = Instance {
             state: State::Waiting,
-            worker,
+            source,
             sample_rate,
             name,
             editor_open: false,
             editor_keys: EditorLease::default(),
-            pending_state: None,
+            pending_state,
+            editor_state: None,
         };
         if !self
             .nodes
             .values()
             .any(|node| matches!(node.state, State::Loading { .. }))
+            && let Err(error) = instance.start()
         {
-            instance.start()?;
+            instance.state = State::Failed {
+                reason: 6,
+                detail: "could not start the isolated host".into(),
+            };
+            self.nodes.insert(id, instance);
+            self.invalidate();
+            return Err(error);
         }
         self.nodes.insert(id, instance);
         self.invalidate();
@@ -762,7 +960,7 @@ impl Runtime {
         let mut changed = before - self.nodes.len();
         let mut claims = None;
         for node in self.nodes.values_mut() {
-            if !node.worker.check() && !matches!(node.state, State::Failed { .. }) {
+            if !node.source.check() && !matches!(node.state, State::Failed { .. }) {
                 node.editor_fault(PluginError::InvalidRequest(
                     "approved host executable changed",
                 ));
@@ -780,13 +978,11 @@ impl Runtime {
                 }
                 continue;
             }
-            let State::Loading { receiver, .. } = &node.state else {
+            let State::Loading { load, .. } = &mut node.state else {
                 continue;
             };
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => continue,
-                Err(TryRecvError::Disconnected) => Err(PluginError::Protocol("load worker ended")),
+            let Some(result) = load.poll() else {
+                continue;
             };
             node.state = match result {
                 Ok(mut host) => {
@@ -850,7 +1046,7 @@ impl Runtime {
 
     pub(super) fn node(&mut self, id: u64) -> Option<&mut PluginHost> {
         let node = self.nodes.get_mut(&id)?;
-        if !node.worker.check() {
+        if !node.source.check() {
             return None;
         }
         match &mut node.state {
@@ -877,7 +1073,13 @@ impl Runtime {
         let current = keys(document, routing, tracks).collect::<Vec<_>>();
         let managed = current
             .iter()
-            .filter(|(id, _, _)| self.nodes.contains_key(id))
+            .filter(|(id, node, index)| {
+                self.nodes.get(id).is_some_and(|instance| {
+                    instance
+                        .source
+                        .matches(slot(document.manifest(), *node, *index))
+                })
+            })
             .copied()
             .collect::<Vec<_>>();
         let effect_ids = self
@@ -898,10 +1100,11 @@ impl Runtime {
             self.invalidate();
             return Ok(None);
         }
-        if managed
-            .iter()
-            .any(|(id, _, _)| !self.nodes[id].worker.check())
-        {
+        if managed.iter().any(|(id, node, index)| {
+            slot(document.manifest(), *node, *index)["bypassed"] != true
+                && matches!(self.nodes[id].state, State::Ready(_))
+                && !self.nodes[id].source.check()
+        }) {
             self.invalidate();
             return Err(NotaResult::InvalidArg);
         }
@@ -923,14 +1126,16 @@ impl Runtime {
                 };
                 let state = control.save_state().map_err(|_| NotaResult::Unknown)?;
                 let mut host = instance
-                    .worker
-                    .open(rate, CONTROL_TIMEOUT)
+                    .source
+                    .open(rate, CONTROL_TIMEOUT, false)
                     .map_err(|_| NotaResult::Unknown)?;
                 host.restore_state(&state)
                     .map_err(|_| NotaResult::Unknown)?;
-                host.set_automatic_sleep(!self.sleep.get(&id).copied().unwrap_or(false))
-                    .and_then(|()| host.set_editor_hold(instance.editor_open))
-                    .map_err(|_| NotaResult::Unknown)?;
+                if !matches!(instance.source.id(), PluginId::Vst2(_)) {
+                    host.set_automatic_sleep(!self.sleep.get(&id).copied().unwrap_or(false))
+                        .and_then(|()| host.set_editor_hold(instance.editor_open))
+                        .map_err(|_| NotaResult::Unknown)?;
+                }
                 inserts.push(
                     PreparedOfflineHostedInsert::new(node, index, host)
                         .map_err(|_| NotaResult::InvalidArg)?,
@@ -996,20 +1201,27 @@ impl Runtime {
     }
 }
 
-fn device_id(engine: &Engine, track: i32, slot: i32) -> Option<u64> {
-    let device = if track == MASTER_TRACK_ID {
-        &engine.document().manifest()["master"]["devices"][usize::try_from(slot).ok()?]
+fn device_row(engine: &Engine, track: i32, slot: i32) -> Option<&Value> {
+    let slot = usize::try_from(slot).ok()?;
+    let manifest = engine.document().manifest();
+    let owner = if track == MASTER_TRACK_ID {
+        &manifest["master"]
     } else {
-        &engine.document().manifest()["tracks"][engine.track_index(track)?]["devices"]
-            [usize::try_from(slot).ok()?]
+        &manifest["tracks"][engine.track_index(track)?]
     };
-    if !is_stock(device) {
-        return None;
-    }
-    engine.routing_identities.query(track, -1, -1, 1, slot)
+    owner["devices"].get(slot)
 }
 
-pub(super) fn stock_is_live(engine: &Engine, track: i32, index: i32) -> bool {
+fn device_id(engine: &Engine, track: i32, slot: i32) -> Option<u64> {
+    let device = device_row(engine, track, slot)?;
+    let id = engine.routing_identities.query(track, -1, -1, 1, slot)?;
+    if let Some(instance) = engine.hosted.nodes.get(&id) {
+        return instance.source.matches(device).then_some(id);
+    }
+    (is_stock(device) || track_effect::id(device).is_some()).then_some(id)
+}
+
+pub(super) fn direct_is_live(engine: &Engine, track: i32, index: i32) -> bool {
     if !engine.runtime.has_output()
         || !device_id(engine, track, index).is_some_and(|id| engine.hosted.nodes.contains_key(&id))
     {
@@ -1030,6 +1242,34 @@ pub(super) fn attached(engine: &mut Engine, track: i32, slot: i32) -> Option<&mu
     engine.hosted.node(id)
 }
 
+pub(crate) fn copy_effect_state(
+    engine: &mut Engine,
+    track: i32,
+    slot: i32,
+) -> Result<Option<Vec<u8>>, NotaResult> {
+    let Some(id) = device_id(engine, track, slot) else {
+        return Ok(None);
+    };
+    let Some(row) = engine.hosted.nodes.get_mut(&id) else {
+        return Ok(None);
+    };
+    if !matches!(row.source, Source::Binary(_)) {
+        return Ok(None);
+    }
+    if let State::Ready(host) = &mut row.state {
+        if !row.source.check() {
+            return Err(NotaResult::InvalidArg);
+        }
+        let state = host.save_state().map_err(|_| NotaResult::Unknown)?;
+        return Ok(Some(state.as_bytes().to_vec()));
+    }
+    Ok(row
+        .editor_state
+        .as_ref()
+        .or(row.pending_state.as_ref())
+        .map(|state| state.as_bytes().to_vec()))
+}
+
 pub(super) fn save_state(
     engine: &mut Engine,
     track: i32,
@@ -1037,13 +1277,37 @@ pub(super) fn save_state(
 ) -> Option<Option<PluginState>> {
     let id = device_id(engine, track, slot)?;
     let row = engine.hosted.nodes.get_mut(&id)?;
-    if !row.worker.check() {
+    if !row.source.check() {
         return Some(None);
     }
-    Some(match &mut row.state {
-        State::Ready(host) => host.save_state().ok(),
-        _ => row.pending_state.clone(),
-    })
+    let binary = matches!(row.source, Source::Binary(_));
+    let State::Ready(host) = &mut row.state else {
+        let state = row
+            .editor_state
+            .clone()
+            .or_else(|| row.pending_state.clone());
+        return if binary && state.is_none() {
+            None
+        } else {
+            Some(state)
+        };
+    };
+    let state = match host.save_state() {
+        Ok(state) => state,
+        Err(error) if binary => {
+            let prior = row.editor_state.clone();
+            fault_after_state_error(engine, track, slot, id, prior.clone(), error);
+            return prior.map(Some);
+        }
+        Err(_) => return Some(None),
+    };
+    if binary && !direct_is_live(engine, track, slot) {
+        device::persist_effect_state(engine, track, slot, state.as_bytes()).ok()?;
+        if let Some(row) = engine.hosted.nodes.get_mut(&id) {
+            row.editor_state = None;
+        }
+    }
+    Some(Some(state))
 }
 
 pub(super) fn restore_state(
@@ -1052,36 +1316,157 @@ pub(super) fn restore_state(
     slot: i32,
     bytes: &[u8],
 ) -> Option<Result<(), NotaResult>> {
-    let id = device_id(engine, track, slot)?;
-    if stock_is_live(engine, track, slot) {
+    let Some(id) = device_id(engine, track, slot).filter(|id| engine.hosted.nodes.contains_key(id))
+    else {
+        return track_effect::requires_attachment(device_row(engine, track, slot)?)
+            .then_some(Err(NotaResult::InvalidArg));
+    };
+    if direct_is_live(engine, track, slot) {
         return Some(Err(NotaResult::AudioDevice));
     }
-    let row = engine.hosted.nodes.get_mut(&id)?;
-    if !row.worker.check() {
-        return Some(Err(NotaResult::InvalidArg));
-    }
-    let result = (|| {
-        if bytes.len() > 32 * 1024 {
+    Some((|| {
+        let row = &engine.hosted.nodes[&id];
+        if !row.source.check() || bytes.len() > 32 * 1024 {
             return Err(NotaResult::InvalidArg);
         }
-        let state = PluginState::from_bytes(PluginId::AppleLowPass, bytes.to_vec())
+        let state = PluginState::from_bytes(row.source.id(), bytes.to_vec())
             .map_err(|_| NotaResult::InvalidArg)?;
-        if let State::Ready(host) = &mut row.state {
-            host.restore_state(&state)
+        if matches!(row.state, State::Ready(_)) {
+            return edit_ready_state(engine, track, slot, id, Some(&state), |host| {
+                host.restore_state(&state)
+            });
+        }
+        if matches!(row.source, Source::Binary(_)) {
+            let _permit = StartPermit::reserve()?;
+            row.source
+                .open(row.sample_rate, CONTROL_TIMEOUT, false)
+                .map_err(|_| NotaResult::Unknown)?
+                .restore_state(&state)
                 .map_err(|_| NotaResult::Unknown)?;
+            device::persist_effect_state(engine, track, slot, bytes)?;
+        }
+        let row = engine.hosted.nodes.get_mut(&id).expect("managed plugin");
+        row.pending_state = Some(state);
+        row.editor_state = None;
+        engine.hosted.invalidate();
+        Ok(())
+    })())
+}
+
+pub(super) fn set_parameter(
+    engine: &mut Engine,
+    track: i32,
+    slot: i32,
+    index: usize,
+    value: f32,
+) -> Option<Result<(), NotaResult>> {
+    let id = device_id(engine, track, slot)?;
+    let host = engine.hosted.node(id)?;
+    let Some(info) = host.info().parameters.get(index) else {
+        return Some(Err(NotaResult::InvalidArg));
+    };
+    let parameter = info.id;
+    let native = info.min + (info.max - info.min) * value;
+    Some(edit_ready_state(engine, track, slot, id, None, |host| {
+        host.set_parameter(parameter, native)
+    }))
+}
+
+fn edit_ready_state(
+    engine: &mut Engine,
+    track: i32,
+    slot: i32,
+    id: u64,
+    replacement: Option<&PluginState>,
+    edit: impl FnOnce(&mut PluginHost) -> Result<(), PluginError>,
+) -> Result<(), NotaResult> {
+    let row = engine.hosted.nodes.get_mut(&id).expect("managed plugin");
+    let State::Ready(host) = &mut row.state else {
+        return Err(NotaResult::InvalidArg);
+    };
+    let prior = if matches!(row.source, Source::Binary(_)) {
+        match host.save_state() {
+            Ok(state) => Some(state),
+            Err(error) => {
+                let prior = row.editor_state.clone();
+                fault_after_state_error(engine, track, slot, id, prior, error);
+                return Err(NotaResult::Unknown);
+            }
+        }
+    } else {
+        None
+    };
+    let next = edit(host).and_then(|()| {
+        if prior.is_none() {
+            Ok(None)
+        } else if let Some(state) = replacement {
+            Ok(Some(state.clone()))
         } else {
-            row.pending_state = Some(state);
+            host.save_state().map(Some)
+        }
+    });
+    let result = next.map_err(|_| NotaResult::Unknown).and_then(|state| {
+        if let Some(state) = state {
+            device::persist_effect_state(engine, track, slot, state.as_bytes())?;
         }
         Ok(())
-    })();
+    });
+    let row = engine.hosted.nodes.get_mut(&id).expect("managed plugin");
     if result.is_ok() {
-        engine.hosted.invalidate();
+        row.editor_state = None;
+        row.pending_state = None;
+    } else if let Some(prior) = prior
+        && let State::Ready(host) = &mut row.state
+        && let Err(error) = host.restore_state(&prior)
+    {
+        fault_after_state_error(engine, track, slot, id, Some(prior), error);
     }
-    Some(result)
+    engine.hosted.invalidate();
+    result
+}
+
+fn saved_effect_state(
+    engine: &Engine,
+    track: i32,
+    slot: i32,
+    id: PluginId,
+) -> Result<Option<PluginState>, NotaResult> {
+    let row = device_row(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
+    let bytes = device::read_blob(engine.document(), row, "state", 32 * 1024)
+        .ok_or(NotaResult::InvalidArg)?;
+    parse_live_state(id, &bytes)
+}
+
+fn fault_after_state_error(
+    engine: &mut Engine,
+    track: i32,
+    slot: i32,
+    id: u64,
+    prior: Option<PluginState>,
+    error: PluginError,
+) {
+    let prior = prior.or_else(|| {
+        saved_effect_state(engine, track, slot, engine.hosted.nodes[&id].source.id())
+            .ok()
+            .flatten()
+    });
+    let row = engine.hosted.nodes.get_mut(&id).expect("managed plugin");
+    row.pending_state = prior;
+    row.editor_fault(error);
+    engine.hosted.invalidate();
 }
 
 pub(super) fn status_runtime(engine: &Engine, track: i32, slot: i32) -> Option<(i32, i32, &str)> {
-    engine.hosted.state(device_id(engine, track, slot)?)
+    let row = device_row(engine, track, slot)?;
+    device_id(engine, track, slot)
+        .and_then(|id| engine.hosted.state(id))
+        .or_else(|| {
+            track_effect::requires_attachment(row).then_some((
+                4,
+                6,
+                "Approve and attach the saved effect to load it",
+            ))
+        })
 }
 
 pub(super) fn approved_stock_insert(
@@ -1101,46 +1486,15 @@ pub(super) fn approved_stock_insert(
     {
         return None;
     }
-    let track_index = engine.track_index(track);
-    let index = engine
-        .edit_manifest(|manifest| {
-            let bus = if track == MASTER_TRACK_ID {
-                &mut manifest["master"]
-            } else {
-                &mut manifest["tracks"][track_index.ok_or(NotaResult::InvalidArg)?]
-            };
-            if bus["devices"].is_null() {
-                bus["devices"] = json!([]);
-            }
-            let devices = bus["devices"]
-                .as_array_mut()
-                .ok_or(NotaResult::InvalidArg)?;
-            let index = i32::try_from(devices.len()).map_err(|_| NotaResult::InvalidArg)?;
-            devices.push(json!({"builtinKind":-1,"pluginId":STOCK_ID}));
-            Ok(index)
-        })
-        .ok()?;
+    let effect = json!({"builtinKind":-1,"pluginId":STOCK_ID});
+    let index = device::append_effect(engine, track, effect).ok()?;
     let id = device_id(engine, track, index)?;
     let rate = engine.sample_rate();
     // An inserted row remains addressable as a visible failed load if spawning fails.
-    if engine.hosted.enqueue(id, entry.name.clone(), rate).is_err() {
-        let worker = engine.hosted.worker.clone()?;
-        engine.hosted.nodes.insert(
-            id,
-            Instance {
-                state: State::Failed {
-                    reason: 6,
-                    detail: "could not start the isolated host".into(),
-                },
-                worker,
-                sample_rate: rate,
-                name: entry.name.clone(),
-                editor_open: false,
-                editor_keys: EditorLease::default(),
-                pending_state: None,
-            },
-        );
-    }
+    let worker = engine.hosted.worker.clone()?;
+    let _ = engine
+        .hosted
+        .enqueue(id, Source::Stock(worker), entry.name.clone(), rate, None);
     Some(index)
 }
 
@@ -1180,10 +1534,53 @@ fn service(engine: &mut Engine) -> i32 {
     let tracks = (0..engine.track_count() as usize)
         .filter_map(|index| engine.track_id(index))
         .collect::<Vec<_>>();
-    let current = keys(engine.document(), &engine.routing_identities, &tracks)
-        .map(|(id, _, _)| id)
-        .collect::<HashSet<_>>();
+    let mut current = HashSet::new();
+    let mut editors = Vec::new();
+    let mut loading = Vec::new();
+    for (id, node, index) in keys(engine.document(), &engine.routing_identities, &tracks) {
+        if let Some(instance) = engine.hosted.nodes.get(&id)
+            && instance
+                .source
+                .matches(slot(engine.document().manifest(), node, index))
+        {
+            current.insert(id);
+            if engine.runtime.has_output() && matches!(instance.state, State::Loading { .. }) {
+                loading.push(id);
+            }
+            if instance.editor_needs_save() {
+                let track = match node {
+                    NodeId::Master => MASTER_TRACK_ID,
+                    NodeId::Track(ordinal) => tracks[ordinal],
+                };
+                editors.push((id, track, index as i32));
+            }
+        }
+    }
     let top = engine.hosted.service(&current);
+    loading.retain(|id| {
+        engine
+            .hosted
+            .nodes
+            .get(id)
+            .is_some_and(|instance| matches!(instance.state, State::Ready(_)))
+    });
+    if !loading.is_empty() && engine.refresh_automation_view(false).is_err() {
+        // The existing graph still bypasses these slots. Preserve the state for a retry.
+        for id in loading {
+            if let Some(instance) = engine.hosted.nodes.get_mut(&id)
+                && let State::Ready(host) = &mut instance.state
+            {
+                instance.pending_state = host.save_state().ok();
+                instance.editor_fault(PluginError::InvalidRequest(
+                    "could not activate the live effect",
+                ));
+            }
+        }
+        engine.hosted.invalidate();
+    }
+    for (id, track, index) in editors {
+        let _ = persist_editor_state(engine, id, track, index);
+    }
     top.saturating_add(super::rack_editor::service(engine))
 }
 
@@ -1217,11 +1614,17 @@ pub extern "C" fn nota_device_plugin_load_action(
 ) -> NotaResult {
     change(handle, |engine| {
         let id = device_id(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
-        let node = engine
-            .hosted
-            .nodes
-            .get_mut(&id)
-            .ok_or(NotaResult::InvalidArg)?;
+        let node = engine.hosted.nodes.get(&id).ok_or(NotaResult::InvalidArg)?;
+        let saved = if action == 3
+            && matches!(node.state, State::Failed { .. })
+            && matches!(node.source, Source::Binary(_))
+            && node.pending_state.is_none()
+        {
+            saved_effect_state(engine, track, slot, node.source.id())?
+        } else {
+            None
+        };
+        let node = engine.hosted.nodes.get_mut(&id).expect("checked instance");
         match (action, &mut node.state) {
             (1, State::Loading { deadline, .. }) if Instant::now() >= *deadline => {
                 *deadline = Instant::now() + TIMEOUT;
@@ -1232,7 +1635,12 @@ pub extern "C" fn nota_device_plugin_load_action(
                     detail: String::new(),
                 };
             }
-            (3, State::Failed { .. }) if node.worker.check() => node.start()?,
+            (3, State::Failed { .. }) if node.source.check() => {
+                if saved.is_some() {
+                    node.pending_state = saved;
+                }
+                node.start()?;
+            }
             _ => return Err(NotaResult::InvalidArg),
         }
         engine.hosted.invalidate();
@@ -1260,7 +1668,7 @@ pub extern "C" fn nota_plugin_set_sleep_mode(
             return Err(NotaResult::InvalidArg);
         }
         let id = routing_id(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
-        if stock_is_live(engine, track, slot) {
+        if direct_is_live(engine, track, slot) {
             return Err(NotaResult::AudioDevice);
         }
         if let Some(host) = attached(engine, track, slot) {
@@ -1322,22 +1730,93 @@ pub extern "C" fn nota_plugin_open_editor(
 ) -> NotaResult {
     change(handle, |engine| {
         let id = device_id(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
-        if stock_is_live(engine, track, slot) {
+        if direct_is_live(engine, track, slot) {
             return Err(NotaResult::AudioDevice);
         }
-        let host = engine.hosted.node(id).ok_or(NotaResult::InvalidArg)?;
-        host.service_editor(&plugin_editor::claims())
-            .and_then(|_| host.open_editor())
-            .map_err(|_| NotaResult::Unknown)?;
-        engine
+        let instance = engine
             .hosted
             .nodes
             .get_mut(&id)
-            .expect("managed editor")
-            .editor_open = true;
+            .ok_or(NotaResult::InvalidArg)?;
+        if !instance.source.check() {
+            return Err(NotaResult::InvalidArg);
+        }
+        let State::Ready(host) = &mut instance.state else {
+            return Err(NotaResult::InvalidArg);
+        };
+        let open = |host: &mut PluginHost| {
+            host.service_editor(&plugin_editor::claims())
+                .and_then(|_| host.open_editor())
+                .map_err(|_| NotaResult::Unknown)
+        };
+        if matches!(instance.source, Source::Binary(_)) && !instance.editor_open {
+            let state = host.save_state().map_err(|_| NotaResult::Unknown)?;
+            let mut editor = instance
+                .source
+                .open(instance.sample_rate, CONTROL_TIMEOUT, true)
+                .map_err(|_| NotaResult::Unknown)?;
+            editor
+                .restore_state(&state)
+                .map_err(|_| NotaResult::Unknown)?;
+            open(&mut editor)?;
+            **host = editor;
+        } else {
+            open(host)?;
+        }
+        instance.editor_open = true;
         engine.hosted.invalidate();
         Ok(())
     })
+}
+
+fn persist_editor_state(
+    engine: &mut Engine,
+    id: u64,
+    track: i32,
+    slot: i32,
+) -> Result<(), NotaResult> {
+    let Some(saved) = engine
+        .hosted
+        .nodes
+        .get(&id)
+        .and_then(|instance| instance.editor_state.clone())
+    else {
+        return Ok(());
+    };
+    device::persist_effect_state(engine, track, slot, saved.as_bytes())?;
+    if let Some(instance) = engine.hosted.nodes.get_mut(&id) {
+        instance.editor_state = None;
+    }
+    Ok(())
+}
+
+fn close_editor(engine: &mut Engine, id: u64, track: i32, slot: i32) -> Result<(), NotaResult> {
+    let node = engine
+        .hosted
+        .nodes
+        .get_mut(&id)
+        .ok_or(NotaResult::InvalidArg)?;
+    let stock = matches!(node.source, Source::Stock(_));
+    let mut result = Ok(());
+    if node.editor_open || stock {
+        let State::Ready(host) = &mut node.state else {
+            return Err(NotaResult::InvalidArg);
+        };
+        let closed = match host.close_editor() {
+            Ok(()) => node.service_editor(&plugin_editor::claims()).map(drop),
+            Err(_) if stock => return Err(NotaResult::Unknown),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = closed {
+            node.editor_fault(error);
+            if !stock {
+                result = Err(NotaResult::Unknown);
+            }
+        }
+        engine.hosted.invalidate();
+    }
+    persist_editor_state(engine, id, track, slot)?;
+    result
 }
 
 #[unsafe(no_mangle)]
@@ -1348,14 +1827,13 @@ pub extern "C" fn nota_plugin_close_editor(
 ) -> NotaResult {
     change(handle, |engine| {
         let id = device_id(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
-        let host = engine.hosted.node(id).ok_or(NotaResult::InvalidArg)?;
-        host.close_editor().map_err(|_| NotaResult::Unknown)?;
-        let node = engine.hosted.nodes.get_mut(&id).expect("managed editor");
-        if let Err(error) = node.service_editor(&plugin_editor::claims()) {
-            node.editor_fault(error);
+        let node = engine.hosted.nodes.get(&id).ok_or(NotaResult::InvalidArg)?;
+        if node.editor_state.is_none()
+            && (!node.source.check() || !matches!(node.state, State::Ready(_)))
+        {
+            return Err(NotaResult::InvalidArg);
         }
-        engine.hosted.invalidate();
-        Ok(())
+        close_editor(engine, id, track, slot)
     })
 }
 
@@ -1372,20 +1850,25 @@ pub extern "C" fn nota_plugin_editor_is_open(
         let Some(node) = engine.hosted.nodes.get_mut(&id) else {
             return 0;
         };
-        if !node.editor_open {
-            return 0;
-        }
-        let changed = match node.service_editor(&plugin_editor::claims()) {
-            Ok(changed) => changed,
-            Err(error) => {
-                node.editor_fault(error);
-                true
+        if node.editor_open {
+            let changed = match node.service_editor(&plugin_editor::claims()) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    node.editor_fault(error);
+                    true
+                }
+            };
+            if changed {
+                engine.hosted.invalidate();
             }
-        };
-        let visible = node.editor_open;
-        if changed {
-            engine.hosted.invalidate();
         }
-        i32::from(visible)
+        let _ = persist_editor_state(engine, id, track, slot);
+        i32::from(
+            engine
+                .hosted
+                .nodes
+                .get(&id)
+                .is_some_and(|node| node.editor_open),
+        )
     })
 }

@@ -114,7 +114,8 @@ impl Runtime {
             let Some(instance) = self.nodes.get_mut(&id) else {
                 continue;
             };
-            if slot(document.manifest(), node, index)["bypassed"] == true {
+            let row = slot(document.manifest(), node, index);
+            if !instance.source.matches(row) || row["bypassed"] == true {
                 continue;
             }
             let State::Ready(control) = &mut instance.state else {
@@ -124,17 +125,17 @@ impl Runtime {
                 return Err(NotaResult::AudioDevice);
             }
             let selection = start()?;
-            let automatic_sleep = self
-                .sleep
-                .get(&id)
-                .copied()
-                .unwrap_or(false)
-                .then_some(false);
+            let automatic_sleep = (!matches!(instance.source.id(), PluginId::Vst2(_))
+                && self.sleep.get(&id).copied().unwrap_or(false))
+            .then_some(false);
             let state = control.save_state().map_err(|_| NotaResult::AudioDevice)?;
             let (endpoint, control) = selection.start::<false>(
-                &instance.worker,
-                PluginId::AppleLowPass,
-                None,
+                instance.source.worker(),
+                instance.source.id(),
+                match &instance.source {
+                    Source::Stock(_) => None,
+                    Source::Binary(grant) => Some(&grant.binary),
+                },
                 Some(state),
                 automatic_sleep,
                 false,

@@ -230,21 +230,18 @@ pub(crate) fn remove_audio_effect(
 ) -> Result<(), NotaResult> {
     let index = usize::try_from(index).map_err(|_| NotaResult::InvalidArg)?;
     let node = node_index(engine, track).ok_or(NotaResult::InvalidArg)?;
-    with_edit(
-        engine,
-        |engine| {
-            engine.edit_manifest(|manifest| {
-                let track = node.get_mut(manifest);
-                let rows = row_list(track, "devices")?;
-                if index >= rows.len() {
-                    return Err(NotaResult::InvalidArg);
-                }
-                rows.remove(index);
-                remap_audio(track, |old| {
-                    (old != index).then(|| old - usize::from(old > index))
-                });
-                Ok(())
-            })
+    engine.edit_manifest_with_routing(
+        |manifest| {
+            let track = node.get_mut(manifest);
+            let rows = row_list(track, "devices")?;
+            if index >= rows.len() {
+                return Err(NotaResult::InvalidArg);
+            }
+            rows.remove(index);
+            remap_audio(track, |old| {
+                (old != index).then(|| old - usize::from(old > index))
+            });
+            Ok(())
         },
         |ids, _| ids.edit(List::Top { track, midi: false }, Edit::Remove(index)),
     )
@@ -351,23 +348,20 @@ pub extern "C" fn nota_track_move_device(
         if from == to {
             return Ok(());
         }
-        with_edit(
-            engine,
-            |engine| {
-                engine.edit_cv_paths_in_order(|manifest| {
-                    let rows = row_list(node.get_mut(manifest), "devices")?;
-                    let value = rows.remove(from);
-                    rows.insert(to, value);
-                    let map = |old| match old {
-                        value if value == from => to,
-                        value if from < value && value <= to => value - 1,
-                        value if to <= value && value < from => value + 1,
-                        value => value,
-                    };
-                    remap_audio(node.get_mut(manifest), |old| Some(map(old)));
-                    crate::automation::cv::remap_audio_ports(manifest, node, map);
-                    Ok(())
-                })
+        engine.edit_manifest_with_routing(
+            |manifest| {
+                let rows = row_list(node.get_mut(manifest), "devices")?;
+                let value = rows.remove(from);
+                rows.insert(to, value);
+                let map = |old| match old {
+                    value if value == from => to,
+                    value if from < value && value <= to => value - 1,
+                    value if to <= value && value < from => value + 1,
+                    value => value,
+                };
+                remap_audio(node.get_mut(manifest), |old| Some(map(old)));
+                crate::automation::cv::remap_audio_ports(manifest, node, map);
+                Ok(())
             },
             |ids, _| ids.edit(List::Top { track, midi: false }, Edit::Move(from, to)),
         )

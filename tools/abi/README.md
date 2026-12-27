@@ -41,23 +41,31 @@ python3 tools/abi/contract.py \
 
 ## NDMS の認可拡張を検査する
 
-既定の監査は固定版 Nota の公開 ABI と完全一致することを求める。NDMS の明示的な認可を使う macOS ビルドでは、次の 5 件を別の C プローブで検査する。
+既定の監査は固定版 Nota の公開 ABI と完全一致することを求める。NDMS の明示的な認可を使う macOS ビルドでは、次の 9 件を別の C プローブで検査する。
 
 | 公開関数 | 動作 |
 | --- | --- |
+| `ndms_pluginhost_stage_track_effect` | トラックの VST2 または VST3 エフェクトを複製して確認用の情報を返す |
+| `ndms_pluginhost_approve_track_effect` | トークン、ダイジェスト、クラス ID を照合して認可する |
+| `ndms_pluginhost_attach_track_effect` | 再承認したエフェクトを、保存済みの同じバイナリのスロットに接続する |
+| `ndms_pluginhost_revoke_track_effect` | 認可を破棄し、保存可能な状態を残す |
 | `ndms_pluginhost_allow_stock_au` | 現在のプロジェクトで Apple AULowpass のホスト実行を認可する |
 | `ndms_pluginhost_stage_rack_instrument` | 選択した VST3 を準備し、確認用のトークンとダイジェストを返す |
 | `ndms_pluginhost_approve_rack_instrument` | 同じエンジンで確認済みの選択を認可する |
 | `ndms_pluginhost_cancel_rack_instrument_selection` | 確認待ちの選択を取り消す |
 | `ndms_pluginhost_revoke_rack_instrument` | 認可とホストインスタンスを破棄する |
 
-[公開 C ヘッダー](../../crates/ffi/include/ndms/)を使う。指定するホストと VST3 は、このリポジトリからビルドした試験用のものを使う。VST3 を作るには、空のディレクトリを渡して `apps/plugin-host/tests/fixtures/build-macos.sh <directory> --instrument` を実行する。
+[公開 C ヘッダー](../../crates/ffi/include/ndms/)を使う。指定するホストと VST3 は、このリポジトリからビルドした試験用のものを使う。下の手順で音源とエフェクトの両方をビルドする。
 
 ```bash
+fixture_dir=$(mktemp -d)
+sh apps/plugin-host/tests/fixtures/build-macos.sh "$fixture_dir"
+sh apps/plugin-host/tests/fixtures/build-macos.sh "$fixture_dir" --instrument
 extensions=$(mktemp -d)
 python3 tools/abi/extension_contract.py \
   --source ../nota --library "$ndms_library" \
   --worker "$ndms_plugin_host" --fixture "$fixture_dir/NDMS Note.vst3" \
+  --effect-fixture "$fixture_dir/NDMS ゲイン.vst3" \
   --output "$extensions"
 
 python3 tools/abi/contract.py \
@@ -67,11 +75,11 @@ python3 tools/abi/contract.py \
   --output "$out/report-with-extensions.json"
 ```
 
-拡張の証跡はライブラリの SHA-256、コンパイラのターゲット、固定版 Nota のコミット、C プローブの SHA-256 に結び付く。監査は各関数の公開宣言、コードとしてのエクスポート、認可と拒否の結果、選択構造体のサイズ・整列・フィールド位置を照合する。5 件すべてが通過した場合に限り、その 5 件を拡張として報告する。他の公開名は引き続きエラーになる。元版の件数や C／.NET の判定基準は同じで、完全一致の結果は `pinned_nota_exact_complete` に残る。
+拡張の証跡はライブラリの SHA-256、コンパイラのターゲット、固定版 Nota のコミット、C プローブの SHA-256 に結び付く。監査は各関数の公開宣言、コードとしてのエクスポート、認可と拒否の結果、選択構造体のサイズ・整列・フィールド位置を照合する。9 件すべてが通過した場合に限り、その 9 件を拡張として報告する。他の公開名は引き続きエラーになる。元版の件数や C／.NET の判定基準は同じで、完全一致の結果は `pinned_nota_exact_complete` に残る。
 
-## Linux と Windows x64 の公開 ABI を静的に監査する
+## Linux と Windows の公開 ABI を静的に監査する
 
-Linux の aarch64／x86-64 ELF と Windows x64 PE を、Clang と LLVM のツールで調べる。各ターゲット向けの C 宣言 1,264 件と構造体 53 件の型・サイズ・整列・フィールド位置を、固定版 Nota ヘッダーの macOS arm64 向けコンパイル結果と照合する。元の C# のインポート名も固定版から読み取る。Linux と Windows x64 で公開する NDMS 拡張は、スキャン 3 件、ラックエフェクト 4 件、ラックインストゥルメント 4 件と、それぞれの選択構造体を照合する。
+Linux の aarch64／x86-64 ELF と Windows x64／arm64 の PE を、Clang と LLVM のツールで調べる。各ターゲット向けの C 宣言 1,264 件と構造体 53 件の型・サイズ・整列・フィールド位置を、固定版 Nota ヘッダーの macOS arm64 向けコンパイル結果と照合する。元の C# のインポート名も固定版から読み取る。Linux と Windows で公開する NDMS 拡張は、スキャン 3 件、ラックエフェクト 4 件、ラックインストゥルメント 4 件、トラックエフェクト 4 件と、選択構造体 3 件を照合する。トラックエフェクトの選択型はラック音源の構造体に別名を付けている。
 
 ```bash
 python3 tools/abi/portable_contract.py --source ../nota \
@@ -80,11 +88,11 @@ python3 tools/abi/portable_contract.py --source ../nota \
   --library "$windows_library" --target x86_64-w64-windows-gnu > "$out/windows-static.json"
 ```
 
-Linux x86-64 では `x86_64-unknown-linux-gnu`、Windows MSVC では `x86_64-pc-windows-msvc` を指定する。Clang、`llvm-nm`、`llvm-readobj` は `--clang`、`--nm`、`--coff-reader` で変更できる。公開名、宣言、構造体の欠落・追加・不一致があれば終了値 1、対象ファイルやツールが不正なら 2。JSON にはライブラリの SHA-256 と対象トリプルを記録する。
+Linux x86-64 では `x86_64-unknown-linux-gnu`、Windows MSVC では `x86_64-pc-windows-msvc` または `aarch64-pc-windows-msvc` を指定する。Arm64 の Rust ターゲット `aarch64-pc-windows-gnullvm` に対応する Clang の指定は `aarch64-w64-windows-gnu`。Clang、`llvm-nm`、`llvm-readobj` は `--clang`、`--nm`、`--coff-reader` で変更できる。公開名、宣言、構造体の欠落・追加・不一致があれば終了値 1、対象ファイルやツールが不正なら 2。JSON にはライブラリの SHA-256 と対象トリプルを記録する。
 
 このコマンドの `static_complete` は、ファイルの公開名と C ヘッダーの検査結果を示す。PE の公開テーブルからは関数の実体や転送先を検証できない。C の構造体レイアウトを調べるため、ライブラリ内部の Rust 表現との照合には別の証拠が必要になる。`runtime` は `not_run` になり、C や .NET の呼出し証跡が必要な既存監査とは独立して使える。
 
-対象 Linux 上で次の C プローブを実行すると、選択構造体 3 件の `sizeof`・整列・`offsetof` をコンパイラで確認し、公開拡張 11 件の無効引数の拒否またはスキャン認可の解除を実行できる。空の作業ディレクトリで実行し、ログもそこに保存する。プラグインやオーディオ機器は使わない。
+対象 Linux 上で次の C プローブを実行すると、選択構造体 3 件の `sizeof`・整列・`offsetof` をコンパイラで確認し、公開拡張 15 件の無効引数の拒否またはスキャン認可の解除を実行できる。空の作業ディレクトリで実行し、ログもそこに保存する。プラグインやオーディオ機器は使わない。
 
 ```bash
 repo=$PWD

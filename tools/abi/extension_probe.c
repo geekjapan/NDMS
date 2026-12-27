@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include <ndms/rack_instrument.h>
+#include <ndms/track_plugin.h>
 #include <ndms/stock_au.h>
 #include <stddef.h>
 
@@ -14,15 +15,10 @@ _Static_assert(offsetof(NdmsRackInstrumentSelection, digest) == 8, "digest offse
 #include <string.h>
 
 static const char instrument_id[] = "vst3:4e444d53544553544e4f544556335431";
+static const char effect_id[] = "vst3:4e444d53544553544741494e56335431";
 static const char stock_id[] = "au:aufx:lpas:appl";
 
-static void catalog(const char *path) {
-    FILE *file = fopen("plugins.xml", "wx");
-    assert(file);
-    assert(fputs("<KNOWNPLUGINS><PLUGIN name=\"AULowpass\" format=\"AudioUnit\" "
-        "manufacturer=\"Apple\" notaId=\"au:aufx:lpas:appl\"/>"
-        "<PLUGIN name=\"NDMS Note Fixture\" isInstrument=\"1\" format=\"VST3\" "
-        "manufacturer=\"NDMS\" notaId=\"vst3:4e444d53544553544e4f544556335431\" file=\"", file) >= 0);
+static void xml_path(FILE *file, const char *path) {
     for (; *path; path++) {
         switch (*path) {
         case '&': assert(fputs("&amp;", file) >= 0); break;
@@ -31,6 +27,19 @@ static void catalog(const char *path) {
         default: assert(fputc((unsigned char)*path, file) != EOF); break;
         }
     }
+}
+
+static void catalog(const char *path, const char *effect) {
+    FILE *file = fopen("plugins.xml", "wx");
+    assert(file);
+    assert(fputs("<KNOWNPLUGINS><PLUGIN name=\"AULowpass\" format=\"AudioUnit\" "
+        "manufacturer=\"Apple\" notaId=\"au:aufx:lpas:appl\"/>"
+        "<PLUGIN name=\"NDMS Note Fixture\" isInstrument=\"1\" format=\"VST3\" "
+        "manufacturer=\"NDMS\" notaId=\"vst3:4e444d53544553544e4f544556335431\" file=\"", file) >= 0);
+    xml_path(file, path);
+    assert(fputs("\"/><PLUGIN name=\"NDMS Gain Fixture\" format=\"VST3\" "
+        "manufacturer=\"NDMS\" notaId=\"vst3:4e444d53544553544741494e56335431\" file=\"", file) >= 0);
+    xml_path(file, effect);
     assert(fputs("\"/></KNOWNPLUGINS>", file) >= 0 && fclose(file) == 0);
 }
 
@@ -117,12 +126,65 @@ static void rack_authorization(const char *worker, const char *fixture) {
     puts("allow ndms_pluginhost_revoke_rack_instrument");
 }
 
+static void track_authorization(const char *worker, const char *fixture) {
+    NotaEngine *engine = nota_engine_create();
+    NotaEngine *other = nota_engine_create();
+    assert(engine && other);
+    const int index = nota_pluginhost_index_of_id(effect_id);
+    const int track = nota_engine_add_audio_track(engine);
+    assert(index >= 0 && track > 0);
+    assert(nota_track_add_effect_plugin(engine, track, index) < 0);
+
+    NdmsTrackEffectSelection receipt;
+    assert(ndms_pluginhost_stage_track_effect(NULL, worker, fixture, effect_id,
+        &receipt) == NOTA_ERR_INVALID_ARG);
+    puts("deny ndms_pluginhost_stage_track_effect");
+    assert(ndms_pluginhost_stage_track_effect(engine, worker, fixture, effect_id,
+        &receipt) == NOTA_OK);
+    assert(receipt.token != 0);
+    assert(nota_track_add_effect_plugin(engine, track, index) < 0);
+    puts("allow ndms_pluginhost_stage_track_effect");
+
+    NdmsTrackEffectSelection altered = receipt;
+    altered.digest[0] ^= 1;
+    assert(ndms_pluginhost_approve_track_effect(engine, effect_id, &altered) == NOTA_ERR_INVALID_ARG);
+    assert(ndms_pluginhost_approve_track_effect(other, effect_id, &receipt) == NOTA_ERR_INVALID_ARG);
+    puts("deny ndms_pluginhost_approve_track_effect");
+    assert(ndms_pluginhost_approve_track_effect(engine, effect_id, &receipt) == NOTA_OK);
+    assert(ndms_pluginhost_approve_track_effect(engine, effect_id, &receipt) == NOTA_ERR_INVALID_ARG);
+    const int slot = nota_track_add_effect_plugin(engine, track, index);
+    assert(slot == 0 && nota_engine_plugin_loads_wait(engine, 5000) == 0);
+    assert(nota_plugin_param_count(engine, track, slot) == 1);
+    assert(nota_plugin_param_set(engine, track, slot, 0, 0.25) == NOTA_OK);
+    puts("allow ndms_pluginhost_approve_track_effect");
+
+    assert(ndms_pluginhost_revoke_track_effect(NULL) == NOTA_ERR_INVALID_ARG);
+    puts("deny ndms_pluginhost_revoke_track_effect");
+    assert(ndms_pluginhost_revoke_track_effect(engine) == NOTA_OK);
+    assert(nota_plugin_param_count(engine, track, slot) == 0);
+    puts("allow ndms_pluginhost_revoke_track_effect");
+
+    assert(ndms_pluginhost_attach_track_effect(engine, track, slot) == NOTA_ERR_INVALID_ARG);
+    puts("deny ndms_pluginhost_attach_track_effect");
+    assert(ndms_pluginhost_stage_track_effect(engine, worker, fixture, effect_id,
+        &receipt) == NOTA_OK);
+    assert(ndms_pluginhost_approve_track_effect(engine, effect_id, &receipt) == NOTA_OK);
+    assert(nota_plugin_param_count(engine, track, slot) == 0);
+    assert(ndms_pluginhost_attach_track_effect(engine, track, slot) == NOTA_OK);
+    assert(nota_engine_plugin_loads_wait(engine, 5000) == 0);
+    assert(nota_plugin_param_get(engine, track, slot, 0) == 0.25);
+    puts("allow ndms_pluginhost_attach_track_effect");
+    nota_engine_destroy(other);
+    nota_engine_destroy(engine);
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 4);
+    assert(argc == 5);
     assert(nota_set_data_dir(argv[1]) == NOTA_OK);
-    catalog(argv[3]);
+    catalog(argv[3], argv[4]);
     stock_authorization(argv[2]);
     rack_authorization(argv[2], argv[3]);
+    track_authorization(argv[2], argv[4]);
     printf("layout %zu %zu %zu %zu\n", sizeof(NdmsRackInstrumentSelection),
         _Alignof(NdmsRackInstrumentSelection), offsetof(NdmsRackInstrumentSelection, token),
         offsetof(NdmsRackInstrumentSelection, digest));

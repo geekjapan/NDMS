@@ -34,13 +34,13 @@ mod runtime;
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) use device::normalized as normalized_stock_value;
+#[cfg(target_os = "macos")]
+pub(crate) use runtime::stock_diagnostic_host;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub(crate) use runtime::Runtime;
-#[cfg(target_os = "macos")]
-pub(crate) use runtime::stock_diagnostic_host;
+pub(crate) use runtime::{Runtime, copy_effect_state};
 
 #[cfg(any(
     test,

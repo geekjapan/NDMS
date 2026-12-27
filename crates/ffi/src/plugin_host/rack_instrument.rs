@@ -13,8 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ndms_plugins::{
-    ApprovedBinary, BinaryFormat, PluginControl, PluginEffect, PluginHost, PluginId, PluginState,
-    StagedBinary,
+    ApprovedBinary, PluginControl, PluginEffect, PluginHost, PluginId, PluginState, StagedBinary,
 };
 
 use super::runtime::{LiveStart, TrustedWorker, parse_live_state};
@@ -52,16 +51,16 @@ struct Pending {
     worker: TrustedWorker,
 }
 
-struct Approved {
-    id: PluginId,
-    binary: ApprovedBinary,
-    worker: TrustedWorker,
+pub(super) struct Approved {
+    pub(super) id: PluginId,
+    pub(super) binary: ApprovedBinary,
+    pub(super) worker: TrustedWorker,
 }
 
 #[derive(Default)]
 pub(super) struct Permission<const INSTRUMENT: bool> {
     pending: Option<Pending>,
-    approved: Option<Arc<Approved>>,
+    pub(super) approved: Option<Arc<Approved>>,
 }
 
 impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
@@ -118,12 +117,12 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
         artifact: &Path,
         id: PluginId,
     ) -> Result<RackInstrumentSelection, NotaResult> {
-        if !artifact.is_absolute() || !matches!(id, PluginId::Vst3(_)) {
+        let format = id.binary_format().ok_or(NotaResult::InvalidArg)?;
+        if !artifact.is_absolute() {
             return Err(NotaResult::InvalidArg);
         }
         let worker = TrustedWorker::new(worker)?;
-        let binary = StagedBinary::stage(BinaryFormat::Vst3, artifact)
-            .map_err(|_| NotaResult::InvalidArg)?;
+        let binary = StagedBinary::stage(format, artifact).map_err(|_| NotaResult::InvalidArg)?;
         let token = NEXT_SELECTION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
@@ -147,6 +146,7 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
         selection: RackInstrumentSelection,
         id: PluginId,
         rate: u32,
+        remember: bool,
     ) -> Result<Arc<Approved>, NotaResult> {
         if self
             .pending
@@ -161,16 +161,11 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
             binary: pending.binary.approve(),
             worker: pending.worker,
         };
-        let _host = approved.open::<INSTRUMENT>(rate, &[], false)?;
-        let approved = Arc::new(approved);
-        #[cfg(any(
-            test,
-            target_os = "linux",
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        {
-            super::catalog::remember_verified_vst3(&_host.info().descriptor)?;
+        let host = approved.open::<INSTRUMENT>(rate, &[], false)?;
+        if remember {
+            super::catalog::remember_verified_binary(&host.info().descriptor)?;
         }
+        let approved = Arc::new(approved);
         Ok(approved)
     }
 
@@ -190,7 +185,7 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
 }
 
 impl Approved {
-    fn open<const INSTRUMENT: bool>(
+    pub(super) fn open<const INSTRUMENT: bool>(
         &self,
         rate: u32,
         bytes: &[u8],
@@ -224,12 +219,13 @@ unsafe fn text<'a>(input: *const c_char) -> Result<&'a str, NotaResult> {
         .map_err(|_| NotaResult::InvalidArg)
 }
 
-unsafe fn stage<const INSTRUMENT: bool>(
+pub(super) unsafe fn stage<const INSTRUMENT: bool>(
     grant: &mut Permission<INSTRUMENT>,
     worker: *const c_char,
     artifact: *const c_char,
     id: *const c_char,
     output: *mut RackInstrumentSelection,
+    allow_vst2: bool,
 ) -> Result<(), NotaResult> {
     if output.is_null() || !output.is_aligned() {
         return Err(NotaResult::InvalidArg);
@@ -239,16 +235,20 @@ unsafe fn stage<const INSTRUMENT: bool>(
     let id = unsafe { text(id) }?
         .parse()
         .map_err(|_| NotaResult::InvalidArg)?;
+    if !allow_vst2 && !matches!(id, PluginId::Vst3(_)) {
+        return Err(NotaResult::InvalidArg);
+    }
     let receipt = grant.stage(worker, artifact, id)?;
     unsafe { output.write(receipt) };
     Ok(())
 }
 
-unsafe fn approve<const INSTRUMENT: bool>(
+pub(super) unsafe fn approve<const INSTRUMENT: bool>(
     grant: &mut Permission<INSTRUMENT>,
     id: *const c_char,
     receipt: *const RackInstrumentSelection,
     rate: u32,
+    remember: bool,
 ) -> Result<Arc<Approved>, NotaResult> {
     if receipt.is_null() || !receipt.is_aligned() {
         return Err(NotaResult::InvalidArg);
@@ -256,7 +256,7 @@ unsafe fn approve<const INSTRUMENT: bool>(
     let id = unsafe { text(id) }?
         .parse()
         .map_err(|_| NotaResult::InvalidArg)?;
-    grant.approve(unsafe { receipt.read() }, id, rate)
+    grant.approve(unsafe { receipt.read() }, id, rate, remember)
 }
 
 /// Stages one explicit VST3 instrument selection without loading the binary.
@@ -282,6 +282,7 @@ pub unsafe extern "C" fn ndms_pluginhost_stage_rack_instrument(
                 artifact,
                 id,
                 output,
+                false,
             )
         }
     })
@@ -302,7 +303,23 @@ pub unsafe extern "C" fn ndms_pluginhost_approve_rack_instrument(
             return Err(NotaResult::InvalidArg);
         }
         let rate = engine.sample_rate();
-        let approved = unsafe { approve(&mut engine.hosted.rack_instrument, id, receipt, rate) }?;
+        let remember = cfg!(any(
+            test,
+            target_os = "linux",
+            all(
+                windows,
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ));
+        let approved = unsafe {
+            approve(
+                &mut engine.hosted.rack_instrument,
+                id,
+                receipt,
+                rate,
+                remember,
+            )
+        }?;
         super::rack_editor::capture_grant(engine, true);
         engine.hosted.rack_instrument.install(approved)?;
         engine.hosted.refresh_rack_instrument();
@@ -353,7 +370,16 @@ pub unsafe extern "C" fn ndms_pluginhost_stage_rack_effect(
         if engine.runtime.running() {
             return Err(NotaResult::InvalidArg);
         }
-        unsafe { stage(&mut engine.hosted.rack_effect, worker, artifact, id, output) }
+        unsafe {
+            stage(
+                &mut engine.hosted.rack_effect,
+                worker,
+                artifact,
+                id,
+                output,
+                false,
+            )
+        }
     })
 }
 
@@ -377,7 +403,7 @@ pub unsafe extern "C" fn ndms_pluginhost_approve_rack_effect(
             return Err(NotaResult::InvalidArg);
         }
         let rate = engine.sample_rate();
-        let approved = unsafe { approve(&mut engine.hosted.rack_effect, id, receipt, rate) }?;
+        let approved = unsafe { approve(&mut engine.hosted.rack_effect, id, receipt, rate, true) }?;
         super::rack_editor::capture_grant(engine, false);
         engine.hosted.rack_effect.install(approved)?;
         engine.hosted.refresh_rack_effect();

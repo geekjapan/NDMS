@@ -82,6 +82,9 @@ fn asynchronous_playback_restores_native_state_before_ready() {
         wait_for_event(&mut control),
         PluginEvent::StateRestored
     ));
+    assert!(audio.is_ready());
+    drop(control);
+    assert!(!audio.is_ready());
 }
 
 #[test]
