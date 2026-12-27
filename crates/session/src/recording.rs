@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod performance;
+
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
@@ -11,7 +13,8 @@ use crate::{NoteId, SessionError};
 pub(crate) fn inspect(
     current: &ProjectDocument,
     saved: &ProjectDocument,
-    current_ids: &Identities,
+    mut ids: Identities,
+    mut changed: bool,
 ) -> Result<(Value, Identities), SessionError> {
     if saved.root().as_os_str().is_empty() || saved.root() == current.root() {
         return Err(SessionError::SavedDocumentMismatch);
@@ -24,8 +27,6 @@ pub(crate) fn inspect(
     if old.len() != next.len() {
         return Err(SessionError::SavedDocumentMismatch);
     }
-    let mut changed = false;
-    let mut ids = current_ids.clone();
     for ((old, next), ids) in old.iter().zip(next).zip(&mut ids.0) {
         match old["type"].as_u64().unwrap_or(0) {
             0 => {
@@ -44,29 +45,7 @@ pub(crate) fn inspect(
                     truncate(old, next, key, count)?;
                 }
             }
-            1 => {
-                let before = items(&old["midiClips"]);
-                let after = items(&next["midiClips"]);
-                if after.len() < before.len() {
-                    return Err(SessionError::SavedDocumentMismatch);
-                }
-                for clip in &after[before.len()..] {
-                    validate_midi_clip(clip)?;
-                    ids.midi.push(ClipIdentity::from_clip(clip));
-                    changed = true;
-                }
-                if let Some(after) = next.get_mut("midiClips").and_then(Value::as_array_mut) {
-                    for ((before, after), id) in before.iter().zip(after).zip(&mut ids.midi) {
-                        if before == after {
-                            continue;
-                        }
-                        let new_notes = validate_extended_midi(before, after)?;
-                        id.notes.extend((0..new_notes).map(|_| NoteId::new()));
-                        changed = true;
-                    }
-                }
-                truncate(old, next, "midiClips", before.len())?;
-            }
+            1 => changed |= inspect_midi(old, next, &mut ids.midi)?,
             _ => {}
         }
     }
@@ -77,6 +56,36 @@ pub(crate) fn inspect(
         ));
     }
     Ok((baseline, ids))
+}
+
+fn inspect_midi(
+    old: &Value,
+    next: &mut Value,
+    midi: &mut Vec<ClipIdentity>,
+) -> Result<bool, SessionError> {
+    let mut changed = false;
+    let before = items(&old["midiClips"]);
+    let after = items(&next["midiClips"]);
+    if after.len() < before.len() {
+        return Err(SessionError::SavedDocumentMismatch);
+    }
+    for clip in &after[before.len()..] {
+        validate_midi_clip(clip)?;
+        midi.push(ClipIdentity::from_clip(clip));
+        changed = true;
+    }
+    if let Some(after) = next.get_mut("midiClips").and_then(Value::as_array_mut) {
+        for ((before, after), id) in before.iter().zip(after).zip(&mut *midi) {
+            if before == after {
+                continue;
+            }
+            let new_notes = validate_extended_midi(before, after)?;
+            id.notes.extend((0..new_notes).map(|_| NoteId::new()));
+            changed = true;
+        }
+    }
+    truncate(old, next, "midiClips", before.len())?;
+    Ok(changed)
 }
 
 fn restore_recorded_tempo(old: &Value, saved: &mut Value) -> Result<bool, SessionError> {

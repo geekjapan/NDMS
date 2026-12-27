@@ -5,7 +5,7 @@
 
 use std::fs::File;
 
-use ndms_media::{Audio, WavReader};
+use ndms_media::WavReader;
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
@@ -411,13 +411,22 @@ pub(crate) fn audio_geometry(
         .as_str()
         .ok_or(SessionError::MalformedField("sample"))?;
     let path = document.resolve_sample(sample)?;
-    let audio = Audio::read(&path)?;
-    if audio.frames.is_empty() {
+    // Reuse an exact playback grant, otherwise validate the WAV without retaining its PCM.
+    let (frames, sample_rate) = if let Some((audio, _)) = document.resident_sample(&path) {
+        (audio.frames.len(), audio.sample_rate)
+    } else if let Some(audio) = document.streamed_sample(&path) {
+        (audio.frames, audio.sample_rate)
+    } else {
+        let mut reader = WavReader::open(File::open(path)?)?;
+        reader.validate_samples()?;
+        (reader.len(), reader.sample_rate())
+    };
+    if frames == 0 {
         return Err(SessionError::InvalidEdit("audio file contains no frames"));
     }
     Ok(AudioGeometry {
-        frames: audio.frames.len() as u64,
-        sample_rate: audio.sample_rate,
+        frames: frames as u64,
+        sample_rate,
     })
 }
 

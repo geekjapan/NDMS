@@ -5,7 +5,7 @@
 mod clips;
 mod lanes;
 
-pub use clips::slice_session_audio;
+pub use clips::Media as SessionMedia;
 pub(crate) use clips::{AudioPlacement, audio_placement};
 
 use serde_json::{Value, json};

@@ -5,6 +5,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use ndms_media::Audio;
+use ndms_session::SessionMedia;
 use serde_json::{Value, json};
 
 use super::{AudioLane, LoopWindow, MidiLane, Take};
@@ -249,6 +250,14 @@ pub(super) fn place(
         let clips = track_clips(engine, &mut timeline_edits, track, "midiClips");
         place_midi_lane(clips, take, lane, stop_beat)?;
     }
+    let map = match &tempo {
+        Some(points) => ndms_transport::TempoMap::from_manifest(&json!({
+            "master": {"automation": [{"target":6,"points":points}]}
+        }))
+        .map_err(|_| NotaResult::InvalidArg)?,
+        None => take.tempo.clone(),
+    };
+    let mut media = SessionMedia::new(engine.document(), map);
     for (track, span) in spans {
         if rows
             .iter()
@@ -258,6 +267,7 @@ pub(super) fn place(
         }
         place_span(
             engine,
+            &mut media,
             &mut timeline_edits,
             track,
             take,
@@ -611,8 +621,31 @@ fn track_clips<'a>(
     })
 }
 
+fn overwrite_performance(
+    media: &mut SessionMedia<'_>,
+    kind: ndms_session::ClipKind,
+    clips: &mut Vec<Value>,
+    start: f64,
+    end: f64,
+) -> Result<(), NotaResult> {
+    let mut next = Vec::with_capacity(clips.len());
+    for clip in clips.drain(..) {
+        if let Some(pieces) = media
+            .overwrite_remainders(&clip, kind, start, end)
+            .map_err(|_| NotaResult::InvalidArg)?
+        {
+            next.extend(pieces);
+        } else {
+            next.push(clip);
+        }
+    }
+    *clips = next;
+    Ok(())
+}
+
 fn place_span(
     engine: &Engine,
+    media: &mut SessionMedia<'_>,
     edits: &mut TimelineEdits,
     track: usize,
     take: &Take,
@@ -635,9 +668,18 @@ fn place_span(
     let start = span.wire.start_beat;
     let end = span.wire.end_beat;
     if slot["audio"].is_object() {
-        let replacements = span_audio(engine, slot, span, length, loops)?;
+        let mut clip = slot["audio"].clone();
+        clip["active"] = json!(true);
+        clip["gain"] = json!(number(&clip, "gain", 1.0) * f64::from(span.gain));
+        clip["name"] = slot["name"].clone();
+        let placements = super::performance::repetitions(span.wire, length, loops)?
+            .into_iter()
+            .map(|at| (at, at.max(start), (at + length).min(end)));
+        let replacements = media
+            .slice_session_audio(&clip, placements)
+            .map_err(|_| NotaResult::InvalidArg)?;
         let clips = track_clips(engine, edits, track, "audioClips");
-        *clips = crate::clips::overwrite_arrangement(engine, "audioClips", clips, start, end)?;
+        overwrite_performance(media, ndms_session::ClipKind::Audio, clips, start, end)?;
         clips.extend(replacements);
         sort_clips(clips);
     } else if slot["notes"].is_array() || slot["controllers"].is_array() {
@@ -692,87 +734,11 @@ fn place_span(
             expressions.push(points);
         }
         let clips = track_clips(engine, edits, track, "midiClips");
-        *clips = crate::clips::overwrite_arrangement(engine, "midiClips", clips, start, end)?;
+        overwrite_performance(media, ndms_session::ClipKind::Midi, clips, start, end)?;
         clips.push(clip);
         sort_clips(clips);
     }
     Ok(())
-}
-
-fn span_audio(
-    engine: &Engine,
-    slot: &Value,
-    span: super::performance::Span,
-    length: f64,
-    loops: bool,
-) -> Result<Vec<Value>, NotaResult> {
-    let clip = &slot["audio"];
-    if span.wire.warped != 0 {
-        let mut piece = clip.clone();
-        piece["active"] = json!(true);
-        piece["gain"] = json!(number(clip, "gain", 1.0) * f64::from(span.gain));
-        piece["name"] = slot["name"].clone();
-        let mut result = Vec::new();
-        for at in super::performance::repetitions(span.wire, length, loops)? {
-            piece["startBeat"] = json!(at);
-            let begin = at.max(span.wire.start_beat);
-            let end = (at + length).min(span.wire.end_beat).min(
-                crate::clips::arrangement_clip_end(engine, "audioClips", &piece)
-                    .ok_or(NotaResult::InvalidArg)?,
-            );
-            if end - begin > 1e-6 {
-                result.push(crate::clips::slice_arrangement(
-                    engine,
-                    "audioClips",
-                    &piece,
-                    begin,
-                    end,
-                )?);
-            }
-        }
-        return Ok(result);
-    }
-    let asset = clip["sample"]
-        .as_str()
-        .and_then(|path| engine.sample_by_path(Path::new(path)))
-        .ok_or(NotaResult::InvalidArg)?;
-    let speed = 2.0f64.powf(number(clip, "pitchSemitones", 0.0) / 12.0);
-    let frames_per_second = f64::from(asset.sample_rate()) * speed;
-    let clip_start = number(clip, "sourceOffsetFrames", 0.0);
-    let available = (asset.frame_count() as f64 - clip_start).max(0.0);
-    let retained = number(clip, "lengthFrames", 0.0);
-    let limit = if retained > 0.0 {
-        available.min(retained)
-    } else {
-        available
-    };
-    let gain = number(clip, "gain", 1.0) * f64::from(span.gain);
-    let mut result = Vec::new();
-    for at in super::performance::repetitions(span.wire, length, loops)? {
-        let begin = at.max(span.wire.start_beat);
-        let end = (at + length).min(span.wire.end_beat);
-        let seconds_at = |beat| engine.seconds_at_beat(beat) - engine.seconds_at_beat(at);
-        let first = (seconds_at(begin) * frames_per_second).clamp(0.0, limit);
-        let last = (seconds_at(end) * frames_per_second).clamp(first, limit);
-        let frames = (last - first).round() as i64;
-        if frames == 0 {
-            continue;
-        }
-        let mut rendered = clip.clone();
-        let source_offset = if clip["reversed"] == true {
-            limit - last
-        } else {
-            first
-        };
-        rendered["startBeat"] = json!(begin);
-        rendered["sourceOffsetFrames"] = json!(clip_start + source_offset);
-        rendered["lengthFrames"] = json!(frames);
-        rendered["active"] = json!(true);
-        rendered["gain"] = json!(gain);
-        rendered["name"] = slot["name"].clone();
-        result.push(rendered);
-    }
-    Ok(result)
 }
 
 fn number(value: &Value, key: &str, fallback: f64) -> f64 {

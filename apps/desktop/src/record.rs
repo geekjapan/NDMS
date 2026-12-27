@@ -16,10 +16,12 @@ use ndms_project::ProjectDocument;
 use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
-use self::capture::{Capture, CaptureReport, Settings};
+use self::capture::{AudioSource, Capture, CaptureReport, Settings};
 use crate::playback::{AsioInput, Playback};
 use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
+
+const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(crate) struct RecordingState {
@@ -77,7 +79,7 @@ struct Finished {
 
 struct Saved {
     review: Box<Review>,
-    document: Result<(ProjectDocument, Option<f64>), RecordingError>,
+    document: Result<(ProjectDocument, ndms_session::RecordedPass), RecordingError>,
 }
 
 #[derive(Clone, Copy)]
@@ -328,8 +330,16 @@ impl Desktop {
         let stamp = workspace.session.stamp();
         let hardware = match intent {
             Intent::Existing => {
-                !self.recording.settings.session_slots
-                    && capture::has_armed_hardware(&workspace.session)
+                if self.recording.settings.session_slots {
+                    false
+                } else {
+                    capture::arrangement_bus(
+                        &workspace.session,
+                        &self.recording.settings,
+                        self.playback.beat,
+                    )?;
+                    capture::has_armed_hardware(&workspace.session)
+                }
             }
             Intent::Slot { track, scene } => {
                 self.plan_slot(track, scene)?.kind == ndms_session::SessionTakeKind::Audio
@@ -407,6 +417,12 @@ impl Desktop {
                 return Err("Stop playback before starting recording from the playhead.".into());
             }
             let monitor_rate = self.playback.record_monitor_rate();
+            let bus = capture::arrangement_bus(&workspace.session, &self.recording.settings, beat)?
+                .map(|source| {
+                    self.playback
+                        .prepare_arrangement_bus(&workspace.session, source)
+                })
+                .transpose()?;
             let (mut capture, monitor) = Capture::start(
                 &root,
                 origin,
@@ -414,9 +430,13 @@ impl Desktop {
                 beat,
                 &self.recording.settings,
                 monitor_rate,
+                bus,
             )?;
             if let Some(monitor) = monitor {
                 capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
+            }
+            if let Some((frame, beat)) = capture.arrangement_bus_start() {
+                self.playback.start_arrangement_bus(frame, beat);
             }
             capture
         };
@@ -476,6 +496,9 @@ impl Desktop {
         self.poll_session_capture();
         self.poll_slot_recording();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
+            if !self.playback.playing {
+                capture.arrangement_output_stopped(self.playback.error.as_deref());
+            }
             if capture.tick() {
                 let Phase::Capturing(capture) = std::mem::take(&mut self.recording.phase) else {
                     unreachable!();
@@ -487,6 +510,12 @@ impl Desktop {
                 {
                     capture.monitor_result(Err(error));
                 }
+                if let Some((frame, beat)) = capture.arrangement_bus_start() {
+                    self.playback.stop_arrangement_bus(frame, beat);
+                    if let Some(retry) = &mut self.recording.retry {
+                        retry.await_output_stop();
+                    }
+                }
                 let finalize = capture.stop_streams();
                 let (send, receive) = mpsc::channel();
                 let ctx = ctx.clone();
@@ -497,6 +526,17 @@ impl Desktop {
                 self.recording.phase = Phase::Finishing(receive, journal);
             }
             ctx.request_repaint_after(Duration::from_millis(12));
+        }
+
+        if matches!(self.recording.phase, Phase::Finishing(..))
+            && self.recording.retry.as_ref().is_some_and(|retry| {
+                retry.defers_restart(std::time::Instant::now(), || {
+                    self.playback.arrangement_callback_playing()
+                })
+            })
+        {
+            ctx.request_repaint_after(Duration::from_millis(12));
+            return;
         }
 
         match &self.recording.phase {
@@ -586,11 +626,10 @@ impl Desktop {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let snapshot = ProjectSession::new(review.origin.document.clone());
-            let document = review.recording.commit_with_opening_tempo(
-                &snapshot,
-                snapshot.stamp(),
-                &destination,
-            );
+            let document =
+                review
+                    .recording
+                    .save_for_adoption(&snapshot, snapshot.stamp(), &destination);
             let _ = send.send(Saved { review, document });
             ctx.request_repaint();
         });
@@ -599,7 +638,7 @@ impl Desktop {
     }
 
     fn finish_recording_save(&mut self, ctx: &Context, saved: Saved) {
-        let (document, opening_bpm) = match saved.document {
+        let (document, pass) = match saved.document {
             Ok(document) => document,
             Err(error) => {
                 self.recording.message = Some(format!("Could not save recording. {error}"));
@@ -611,10 +650,15 @@ impl Desktop {
         let adopted = if let Some(workspace) = &mut self.workspace {
             workspace
                 .session
-                .commit_recorded_pass(saved.review.origin.stamp, document, opening_bpm)
+                .adopt_recorded_pass(saved.review.origin.stamp, document, &pass)
                 .map(|_| {
                     workspace.assets.refresh(workspace.session.document(), ctx);
                     workspace.refresh();
+                    workspace.arrangement.select_recorded(
+                        &workspace.session,
+                        &workspace.song,
+                        &pass,
+                    );
                     self.playback.update_graph(ctx, &workspace.session);
                 })
                 .map_err(|error| error.to_string())
@@ -745,6 +789,7 @@ impl RecordingState {
 
         let manifest = workspace.session.document().manifest();
         let mut audio_armed = false;
+        let mut physical_armed = false;
         let mut midi_armed = false;
         let mut error = None;
         for track in &workspace.song.tracks {
@@ -770,22 +815,29 @@ impl RecordingState {
                     }
                     ui.label(secondary(track.kind));
                     if track.kind == "Audio" {
-                        let problem = draw_channels(ui, track.id, data, available, actions);
-                        let mut monitor = data["monitor"].as_bool().unwrap_or(false);
-                        if ui
-                            .checkbox(&mut monitor, "Monitor on record")
-                            .on_hover_text(
-                                "Monitor this input through the connected output while recording",
-                            )
-                            .changed()
-                        {
-                            actions.push(Action::Commands(vec![Command::SetInputMonitor {
-                                track: track.id,
-                                value: monitor,
-                            }]));
+                        let (source, problem) =
+                            draw_channels(ui, track.id, index, data, workspace, available, actions);
+                        let physical = matches!(source, Some(AudioSource::Physical(..)));
+                        if physical || matches!(source, Some(AudioSource::Bus(ndms_engine::NodeId::Track(_)))) {
+                            let mut monitor = data["monitor"].as_bool().unwrap_or(false);
+                            if ui
+                                .checkbox(&mut monitor, "Monitor on record")
+                                .on_hover_text(if physical {
+                                    "Monitor this input through the connected output while recording"
+                                } else {
+                                    "Monitor the source through this track during playback"
+                                })
+                                .changed()
+                            {
+                                actions.push(Action::Commands(vec![Command::SetInputMonitor {
+                                    track: track.id,
+                                    value: monitor,
+                                }]));
+                            }
                         }
                         if armed {
                             audio_armed = true;
+                            physical_armed |= physical;
                             error = error.or(problem);
                         }
                     } else if armed {
@@ -800,7 +852,7 @@ impl RecordingState {
         if midi_armed {
             ui.label(secondary("With audio connected, play armed MIDI tracks from the computer keyboard before recording. See Settings for the note keys."));
         }
-        if audio_armed {
+        if physical_armed {
             ui.collapsing("Physical latency correction", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Calibrated input frames");
@@ -848,7 +900,7 @@ impl RecordingState {
             Some("Stop playback before recording from the playhead.")
         } else if !audio_armed && !midi_armed {
             Some("Arm an audio or MIDI track.")
-        } else if audio_armed && available.is_none() {
+        } else if physical_armed && available.is_none() {
             Some("Select an audio input device.")
         } else if midi_armed
             && !cfg!(any(
@@ -861,7 +913,9 @@ impl RecordingState {
         } else if midi_armed && self.settings.midi_device.is_none() {
             Some("Select a MIDI source.")
         } else {
-            error
+            error.or_else(|| {
+                capture::arrangement_bus(&workspace.session, &self.settings, playback.beat).err()
+            })
         };
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -1127,62 +1181,104 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
 fn draw_channels(
     ui: &mut Ui,
     track: TrackId,
+    index: usize,
     data: &serde_json::Value,
+    workspace: &Workspace,
     layout: Option<InputLayout<'_>>,
     actions: &mut Vec<Action>,
-) -> Option<&'static str> {
+) -> (Option<AudioSource>, Option<&'static str>) {
+    use ndms_engine::NodeId;
     use ndms_session::RecordInput;
 
-    let pick = capture::hardware_channels(data);
-    let mut selected = pick.ok();
+    let tracks = &workspace.song.tracks;
+    let pick = capture::audio_source(
+        data,
+        index,
+        workspace.session.document().manifest()["tracks"]
+            .as_array()
+            .map_or(0, Vec::len),
+    );
+    let current = pick.ok();
+    let mut selected = current;
     let caption = match selected {
-        Some((first, 2)) => format!("Inputs {} + {}", u32::from(first) + 1, u32::from(first) + 2),
-        Some((first, _)) => format!("Input {}", u32::from(first) + 1),
-        None => "Internal or invalid input".into(),
+        Some(AudioSource::Physical(first, 2)) => {
+            format!("Inputs {} + {}", u32::from(first) + 1, u32::from(first) + 2)
+        }
+        Some(AudioSource::Physical(first, _)) => format!("Input {}", u32::from(first) + 1),
+        Some(AudioSource::Bus(NodeId::Master)) => "Master output".into(),
+        Some(AudioSource::Bus(NodeId::Track(source))) => tracks
+            .iter()
+            .find(|track| track.number == source + 1)
+            .map_or_else(|| "Unavailable track".into(), |track| track.title.clone()),
+        None => "Invalid input".into(),
     };
     egui::ComboBox::from_id_salt("record_track_channels")
         .selected_text(caption)
         .show_ui(ui, |ui| {
-            if let Some(layout) = layout {
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    if let Some(layout) = layout {
                         for first in 0..layout.channels {
                             if !layout.allows(first, 1) {
                                 continue;
                             }
                             ui.selectable_value(
                                 &mut selected,
-                                Some((first, 1)),
+                                Some(AudioSource::Physical(first, 1)),
                                 format!("Input {}", first + 1),
                             );
                             if layout.allows(first, 2) {
                                 ui.selectable_value(
                                     &mut selected,
-                                    Some((first, 2)),
+                                    Some(AudioSource::Physical(first, 2)),
                                     format!("Stereo {} + {}", first + 1, first + 2),
                                 );
                             }
                         }
-                    });
-            } else {
-                ui.label(secondary("Select an audio input device."));
-            }
+                    } else {
+                        ui.label(secondary("Select a device to choose physical channels."));
+                    }
+                    ui.separator();
+                    ui.selectable_value(
+                        &mut selected,
+                        Some(AudioSource::Bus(NodeId::Master)),
+                        "Master output",
+                    )
+                    .on_hover_text("Capture Master after its fader, before device monitoring.");
+                    for source in tracks.iter().filter(|source| source.id != track) {
+                        ui.selectable_value(
+                            &mut selected,
+                            Some(AudioSource::Bus(NodeId::Track(source.number - 1))),
+                            &source.title,
+                        )
+                        .on_hover_text("Capture this track after its fader.");
+                    }
+                });
         });
-    if let Some((first, width)) = selected
-        && Some((first, width)) != pick.ok()
-    {
-        actions.push(Action::Commands(vec![Command::SetTrackRecordInput {
-            track,
-            input: RecordInput::Hardware {
+    if selected != current {
+        let input = match selected {
+            Some(AudioSource::Physical(first, width)) => Some(RecordInput::Hardware {
                 first: first + 1,
                 width,
-            },
-        }]));
+            }),
+            Some(AudioSource::Bus(NodeId::Master)) => Some(RecordInput::Master),
+            Some(AudioSource::Bus(NodeId::Track(index))) => workspace
+                .session
+                .track_id(index)
+                .map(|track| RecordInput::Track { track }),
+            None => None,
+        };
+        if let Some(input) = input {
+            actions.push(Action::Commands(vec![Command::SetTrackRecordInput {
+                track,
+                input,
+            }]));
+        }
     }
     let issue = match (pick, layout) {
         (Err(error), _) => Some(error),
-        (Ok((first, width)), Some(layout)) if !layout.allows(first, width) => {
+        (Ok(AudioSource::Physical(first, width)), Some(layout)) if !layout.allows(first, width) => {
             Some("An armed audio track needs an available channel on the selected device.")
         }
         _ => None,
@@ -1190,7 +1286,7 @@ fn draw_channels(
     if let Some(issue) = issue {
         ui.label(RichText::new(issue).color(DANGER));
     }
-    issue
+    (current, issue)
 }
 
 fn draw_saved_takes(

@@ -7,13 +7,13 @@ mod takes;
 use std::collections::HashMap;
 
 use ndms_project::ProjectDocument;
-use ndms_transport::TempoMap;
+use ndms_transport::{TempoMap, TempoPoint};
 use serde_json::{Value, json};
 
 use super::{END, EPSILON, Region, Remap, array, lanes, number};
 use crate::clip_edit::{AudioGeometry, audio_geometry, check_region};
 use crate::edit::{Candidate, object, set_number, validate_position, validate_span};
-use crate::identity::{ClipIdentity, NoteId};
+use crate::identity::ClipIdentity;
 use crate::{ClipId, ClipKind, SessionError};
 
 #[derive(Clone, Copy)]
@@ -36,13 +36,29 @@ pub(crate) struct AudioPlacement {
     retained: bool,
 }
 
-struct Media<'a> {
-    document: &'a ProjectDocument,
+/// Source geometry is validated once per sample for the whole edit.
+pub struct Media<'a> {
+    pub(crate) document: &'a ProjectDocument,
     files: HashMap<String, AudioGeometry>,
     tempo: TempoMap,
+    playback: Option<&'a TempoMap>,
 }
 
-impl Media<'_> {
+impl<'a> Media<'a> {
+    pub fn new(document: &'a ProjectDocument, tempo: TempoMap) -> Self {
+        Self {
+            document,
+            files: HashMap::new(),
+            tempo,
+            playback: None,
+        }
+    }
+
+    /// A manual tempo override changes played spans without editing the saved lane.
+    pub fn set_playback_clock(&mut self, clock: &'a TempoMap) {
+        self.playback = Some(clock);
+    }
+
     fn geometry(&mut self, clip: &Value) -> Result<&AudioGeometry, SessionError> {
         let sample = clip["sample"]
             .as_str()
@@ -61,11 +77,7 @@ pub(super) fn apply(
     remap: &Remap,
     remap_takes: bool,
 ) -> Result<(), SessionError> {
-    let mut media = Media {
-        document: &edit.document,
-        files: HashMap::new(),
-        tempo: TempoMap::from_manifest(&edit.manifest)?,
-    };
+    let mut media = Media::new(&edit.document, TempoMap::from_manifest(&edit.manifest)?);
     let mut take_ids = remap_takes.then(|| takes::Identities::new(&edit.manifest));
     let Some(tracks) = edit
         .manifest
@@ -124,10 +136,19 @@ pub(super) fn apply(
                             ));
                         }
                         if let Some((from, to)) = piece.trim {
-                            slice_audio(&mut row, audio, &media.tempo, from, to)?;
+                            slice_audio(
+                                &mut row,
+                                audio,
+                                &media.tempo,
+                                from,
+                                to,
+                                AudioSlice::Section,
+                            )?;
                         }
                     } else if let Some((from, to)) = piece.trim {
-                        notes = slice_midi(&mut row, id, start, from, to)?;
+                        notes = slice_midi(&mut row, start, from, to, false)?.map(|indices| {
+                            indices.into_iter().map(|index| id.notes[index]).collect()
+                        });
                     }
                     if piece.trim.is_some() || piece.shift != 0. {
                         let position = piece.start + piece.shift;
@@ -173,6 +194,61 @@ pub(super) fn apply(
         }
     }
     Ok(())
+}
+
+impl Media<'_> {
+    /// None leaves the clip and identity unchanged. An empty vector means full replacement.
+    pub fn overwrite_remainders(
+        &mut self,
+        clip: &Value,
+        kind: ClipKind,
+        start_beat: f64,
+        end_beat: f64,
+    ) -> Result<Option<Vec<Value>>, SessionError> {
+        checked_span(start_beat, end_beat - start_beat, None)?;
+        let start = number(clip, "startBeat", Some(0.))?;
+        validate_position(start)?;
+        if start >= end_beat - EPSILON && clip["retainedTiming"].is_null() {
+            return Ok(None);
+        }
+        let audio = if kind == ClipKind::Audio {
+            Some(audio_span(self, clip, start, false)?)
+        } else {
+            None
+        };
+        let span = match &audio {
+            Some(placement) => placement.span,
+            None => midi_span(clip, start)?,
+        };
+        if span.end <= start_beat + EPSILON || span.start >= end_beat - EPSILON {
+            return Ok(None);
+        }
+        let mut remainders = Vec::with_capacity(2);
+        for (from, to) in [(span.start, start_beat), (end_beat, span.end)] {
+            if to - from <= EPSILON {
+                continue;
+            }
+            let mut piece = clip.clone();
+            if let Some(placement) = &audio {
+                if !slice_audio(
+                    &mut piece,
+                    placement,
+                    &self.tempo,
+                    from,
+                    to,
+                    AudioSlice::Overwrite,
+                )? {
+                    continue;
+                }
+            } else {
+                // Nota's right carve retains onsets at or after the cut even beyond the clip end.
+                slice_midi(&mut piece, start, from, to, from > span.start)?;
+            }
+            set_number(&mut piece, "startBeat", from, 0.)?;
+            remainders.push(piece);
+        }
+        Ok(Some(remainders))
+    }
 }
 
 struct Piece {
@@ -264,11 +340,11 @@ fn checked_span(start: f64, length: f64, rate: Option<f64>) -> Result<Span, Sess
 
 fn slice_midi(
     clip: &mut Value,
-    identity: &ClipIdentity,
     start: f64,
     from: f64,
     to: f64,
-) -> Result<Option<Vec<NoteId>>, SessionError> {
+    keep_late_onsets: bool,
+) -> Result<Option<Vec<usize>>, SessionError> {
     let (from, to) = (from - start, to - start);
     set_number(clip, "lengthBeats", to - from, 0.)?;
     lanes::slice_envelope(clip, "volumeEnvelope", from, to)?;
@@ -300,19 +376,19 @@ fn slice_midi(
     }
     let notes = array(&clip["notes"], "notes")?;
     let mut selected = Vec::new();
-    let mut ids = Vec::new();
-    for (note, identity) in notes.iter().zip(&identity.notes) {
+    let mut indices = Vec::new();
+    for (index, note) in notes.iter().enumerate() {
         let beat = number(note, "start", Some(0.))?;
         // A note belongs to the slice containing its original onset.
-        if beat < to && (beat >= from || from == 0.) {
+        if (beat < to || keep_late_onsets) && (beat >= from || from == 0.) {
             let mut note = note.clone();
             set_number(&mut note, "start", beat - from, 0.)?;
             selected.push(note);
-            ids.push(*identity);
+            indices.push(index);
         }
     }
     clip["notes"] = Value::Array(selected);
-    Ok(Some(ids))
+    Ok(Some(indices))
 }
 
 fn audio_span(
@@ -341,7 +417,8 @@ pub(crate) fn audio_placement(
             .ok_or(SessionError::MalformedField("lengthFrames"))?
             .max(0) as u64
     };
-    check_region(offset, frames, geometry.frames)?;
+    // Playback keeps the fractional phase but counts frames from the integer index.
+    check_region(offset.floor(), frames, geometry.frames)?;
     let frames = if frames == 0 {
         geometry.frames - offset as u64
     } else {
@@ -414,47 +491,64 @@ impl AudioPlacement {
             ));
         }
         let mut piece = original.clone();
-        slice_audio(&mut piece, self, tempo, from, to)?;
+        slice_audio(&mut piece, self, tempo, from, to, AudioSlice::Section)?;
         set_number(&mut piece, "startBeat", from, 0.)?;
         Ok(piece)
     }
 }
 
-/// Slice the placed repetitions of a Session audio slot with the same source geometry
-/// and edge treatment as Arrangement sections.
-pub fn slice_session_audio(
-    document: &ProjectDocument,
-    tempo: &TempoMap,
-    slot: &Value,
-    placements: impl IntoIterator<Item = (f64, f64, f64)>,
-) -> Result<Vec<Value>, SessionError> {
-    let mut media = Media {
-        document,
-        files: HashMap::new(),
-        tempo: tempo.clone(),
-    };
-    let mut pieces = Vec::new();
-    for (origin, start, stop) in placements {
-        let audio = audio_span(&mut media, slot, origin, true)?;
-        let from = start.max(audio.span.start);
-        let to = stop.min(audio.span.end);
-        if to - from <= EPSILON
-            || audio.span.rate.is_some_and(|rate| {
-                audio.warp.is_none() && (tempo.seconds_at(to) - tempo.seconds_at(from)) * rate < 1.0
-            })
-        {
-            continue;
+impl Media<'_> {
+    pub(crate) fn validate_played_audio(
+        &mut self,
+        clip: &Value,
+        beats: &std::ops::Range<f64>,
+    ) -> Result<(), SessionError> {
+        let start = number(clip, "startBeat", None)?;
+        let geometry = *self.geometry(clip)?;
+        let tempo = self.playback.unwrap_or(&self.tempo);
+        let audio = audio_placement(clip, &geometry, tempo, start, false)?;
+        let excess = tempo.seconds_at(audio.end()) - tempo.seconds_at(beats.end);
+        if (audio.start() - start).abs() > EPSILON || excess * audio.source.rate > 1.0 + EPSILON {
+            return Err(SessionError::InvalidEdit(
+                "recorded audio outside its launch",
+            ));
         }
-        let mut piece = slot.clone();
-        slice_audio(&mut piece, &audio, tempo, from, to)?;
-        piece["startBeat"] = json!(from);
-        // The saved-recording boundary requires the asset's explicit nonzero extent.
-        if piece["lengthFrames"].as_u64().unwrap_or(0) == 0 {
-            piece["lengthFrames"] = json!(audio.source.frames);
-        }
-        pieces.push(piece);
+        Ok(())
     }
-    Ok(pieces)
+
+    /// Slice the placed repetitions of a Session audio slot with the same source geometry
+    /// and edge treatment as Arrangement sections.
+    pub fn slice_session_audio(
+        &mut self,
+        slot: &Value,
+        placements: impl IntoIterator<Item = (f64, f64, f64)>,
+    ) -> Result<Vec<Value>, SessionError> {
+        let geometry = *self.geometry(slot)?;
+        let tempo = self.playback.unwrap_or(&self.tempo);
+        let mut pieces = Vec::new();
+        for (origin, start, stop) in placements {
+            let audio = audio_placement(slot, &geometry, tempo, origin, true)?;
+            let from = start.max(audio.span.start);
+            let to = stop.min(audio.span.end);
+            if to - from <= EPSILON
+                || audio.span.rate.is_some_and(|rate| {
+                    audio.warp.is_none()
+                        && (tempo.seconds_at(to) - tempo.seconds_at(from)) * rate < 1.0
+                })
+            {
+                continue;
+            }
+            let mut piece = slot.clone();
+            slice_audio(&mut piece, &audio, tempo, from, to, AudioSlice::Section)?;
+            piece["startBeat"] = json!(from);
+            // The saved-recording boundary requires the asset's explicit nonzero extent.
+            if piece["lengthFrames"].as_u64().unwrap_or(0) == 0 {
+                piece["lengthFrames"] = json!(audio.source.frames);
+            }
+            pieces.push(piece);
+        }
+        Ok(pieces)
+    }
 }
 
 fn warp_window(clip: &Value) -> Result<Option<(f64, f64)>, SessionError> {
@@ -486,16 +580,23 @@ fn warp_window(clip: &Value) -> Result<Option<(f64, f64)>, SessionError> {
     Ok(Some((from, to)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioSlice {
+    Section,
+    Overwrite,
+}
+
 fn slice_audio(
     clip: &mut Value,
     audio: &AudioPlacement,
     tempo: &TempoMap,
     from: f64,
     to: f64,
-) -> Result<(), SessionError> {
+    mode: AudioSlice,
+) -> Result<bool, SessionError> {
     let span = audio.span;
-    let begin = from - span.start;
-    let finish = to - span.start;
+    let mut begin = from - span.start;
+    let mut finish = to - span.start;
     let cut_head = from > span.start;
     let cut_tail = to < span.end;
     let edges = clip["joinedEdges"].as_u64().unwrap_or(0);
@@ -511,35 +612,67 @@ fn slice_audio(
         }
         let original = number(&clip["loopTiming"], "offset", Some(0.))?;
         set_number(&mut clip["loopTiming"], "offset", original + begin, 0.)?;
-        return Ok(());
+        return Ok(true);
+    }
+    let mut source_start = tempo.seconds_at(span.start);
+    let from_seconds = tempo.seconds_at(from);
+    let to_seconds = tempo.seconds_at(to);
+    if mode == AudioSlice::Overwrite && audio.retained {
+        source_start = number(&clip["retainedTiming"], "startSeconds", None)?;
+        let original_warp = audio.warp.filter(|_| clip["warpSourceWindow"].is_null());
+        (begin, finish) = slice_retained_timing(
+            &mut clip["retainedTiming"],
+            cut_head.then_some(from_seconds),
+            cut_tail.then_some(to_seconds),
+            original_warp,
+        )?;
     }
     let reverse = clip["reversed"].as_bool().unwrap_or(false);
     if let Some((warp_begin, warp_end)) = audio.warp {
-        let (head, tail) = if reverse {
+        let (mut head, mut tail) = if reverse {
             (warp_end - finish, warp_end - begin)
         } else {
             (warp_begin + begin, warp_begin + finish)
         };
+        if mode == AudioSlice::Overwrite {
+            let (trim_head, trim_tail) = if reverse {
+                (cut_tail, cut_head)
+            } else {
+                (cut_head, cut_tail)
+            };
+            head = if trim_head {
+                head.max(warp_begin)
+            } else {
+                warp_begin
+            };
+            tail = if trim_tail {
+                tail.min(warp_end)
+            } else {
+                warp_end
+            };
+        }
         validate_span(head.max(0.), tail - head)?;
         clip["warpPlayStart"] = json!(head.max(0.));
         clip["warpPlayEnd"] = json!(tail);
     } else {
         let source = &audio.source;
-        let source_start = tempo.seconds_at(span.start);
-        let frame_at = |beat: f64| {
-            let frames = (tempo.seconds_at(beat) - source_start) * source.rate;
-            if (frames - frames.round()).abs() < 1e-7 {
+        let frame_at = |seconds: f64| {
+            let frames = (seconds - source_start) * source.rate;
+            if mode == AudioSlice::Section && (frames - frames.round()).abs() < 1e-7 {
                 frames.round() as u64
             } else {
                 frames as u64
             }
         };
-        let head = if cut_head { frame_at(from) } else { 0 };
+        let head = if cut_head { frame_at(from_seconds) } else { 0 };
         let tail = if cut_tail {
-            frame_at(to)
+            frame_at(to_seconds)
         } else {
             source.frames
         };
+        if mode == AudioSlice::Overwrite && head == tail {
+            return Ok(false);
+        }
         if head >= tail || tail > source.frames {
             return Err(SessionError::InvalidEdit(
                 "section boundary cannot split the source audio frames",
@@ -554,7 +687,9 @@ fn slice_audio(
         set_number(clip, "sourceOffsetFrames", offset, 0.)?;
         clip["lengthFrames"] = json!(tail - head);
     }
-    object(clip, "audio clip")?.remove("clipSourceId");
+    if mode == AudioSlice::Section {
+        object(clip, "audio clip")?.remove("clipSourceId");
+    }
     if let Some(adsr) = clip.get_mut("adsr").filter(|adsr| !adsr.is_null()) {
         if cut_head {
             for field in ["attack", "attackCurve", "decay", "decayCurve"] {
@@ -572,5 +707,60 @@ fn slice_audio(
         clip["joinedEdges"] = json!(clean);
     }
     lanes::slice_envelope(clip, "volumeEnvelope", begin, finish)?;
-    lanes::slice_envelope(clip, "panEnvelope", begin, finish)
+    lanes::slice_envelope(clip, "panEnvelope", begin, finish)?;
+    Ok(true)
 }
+
+fn slice_retained_timing(
+    timing: &mut Value,
+    from: Option<f64>,
+    to: Option<f64>,
+    warp_source: Option<(f64, f64)>,
+) -> Result<(f64, f64), SessionError> {
+    let original_beat = number(timing, "originalStartBeat", None)?;
+    let seconds = number(timing, "startSeconds", None)?;
+    let end = number(timing, "endSeconds", None)?;
+    let from = from.unwrap_or(seconds);
+    let to = to.unwrap_or(end);
+    if !(seconds <= from && to <= end && from < to) {
+        return Err(SessionError::InvalidEdit("invalid retained audio cut"));
+    }
+    let rows = array(&timing["tempoPoints"], "tempoPoints")?;
+    let clock = if rows.is_empty() {
+        TempoMap::constant(number(timing, "flatBpm", None)?)?
+    } else {
+        let points = rows
+            .iter()
+            .map(|point| {
+                Ok(TempoPoint {
+                    beat: number(point, "beat", Some(0.))?,
+                    bpm: f64::from(number(point, "value", Some(0.))? as f32),
+                    curve: f64::from(number(point, "curve", Some(0.))? as f32),
+                })
+            })
+            .collect::<Result<Vec<_>, SessionError>>()?;
+        TempoMap::from_points(&points)?
+    };
+    let local_at = |edge| {
+        if rows.is_empty() {
+            clock.beat_at_seconds(edge - seconds)
+        } else {
+            clock.beat_at_seconds(edge) - original_beat
+        }
+    };
+    let begin = if from == seconds { 0. } else { local_at(from) };
+    let finish = local_at(to);
+    if let Some((a, b)) = warp_source.filter(|_| timing["warpSource"].is_null()) {
+        timing["warpSource"] = json!({
+            "startSeconds": seconds, "originalStartBeat": original_beat,
+            "playStart": a, "playEnd": b,
+        });
+    }
+    set_number(timing, "originalStartBeat", original_beat + begin, 0.)?;
+    set_number(timing, "startSeconds", from, 0.)?;
+    set_number(timing, "endSeconds", to, 0.)?;
+    Ok((begin, finish))
+}
+
+#[cfg(test)]
+mod overwrite_tests;

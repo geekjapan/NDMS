@@ -438,6 +438,12 @@ impl Language {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct McpListenerPreferences {
+    pub(crate) port: u16,
+    pub(crate) toolsets: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -445,6 +451,7 @@ pub struct Preferences {
     pub classic: bool,
     pub stream_wav: bool,
     pub lookahead: bool,
+    pub(crate) mcp_listener: Option<McpListenerPreferences>,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
 }
 
@@ -780,7 +787,10 @@ impl Settings {
             draft.lookahead = self.current.lookahead;
         }
         if apply {
-            self.current = self.draft.take().unwrap();
+            self.current = Preferences {
+                mcp_listener: self.current.mcp_listener.take(),
+                ..self.draft.take().unwrap()
+            };
         } else if cancel || modal.should_close() {
             self.draft = None;
             theme::apply(ctx, self.current.classic);

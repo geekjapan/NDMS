@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::path::Path;
+use std::time::Instant;
 
 use ndms_mcp::{HostOutcome, HostRequest, HostRequestError, TakeRetryResult};
 use ndms_session::{Stamp, TrackId};
 
-use super::{Finished, Phase, RecordingState, Review};
+use super::{Finished, Phase, RECORDING_STOP_GRACE, RecordingState, Review};
 use crate::Desktop;
 
 #[derive(Clone, Copy)]
@@ -19,9 +20,26 @@ pub(super) struct Retry {
     stamp: Stamp,
     request: Option<HostRequest>,
     cancelled: bool,
+    output_stop_deadline: Option<Instant>,
 }
 
 impl Retry {
+    pub(super) fn await_output_stop(&mut self) {
+        self.output_stop_deadline = Some(Instant::now() + RECORDING_STOP_GRACE);
+    }
+
+    pub(super) fn defers_restart(
+        &self,
+        now: Instant,
+        callback_playing: impl FnOnce() -> bool,
+    ) -> bool {
+        self.output_stop_deadline
+            .is_some_and(|deadline| now < deadline)
+            && !self.cancelled
+            && !self.request.as_ref().is_some_and(HostRequest::is_cancelled)
+            && callback_playing()
+    }
+
     pub(super) fn finish_failed(self) {
         let stamp = self.stamp;
         self.finish(TakeRetryResult::Failed, stamp);
@@ -108,6 +126,7 @@ impl Desktop {
             stamp: workspace.session.stamp(),
             request,
             cancelled: false,
+            output_stop_deadline: None,
         });
         if let Some(active) = &self.recording.active_slot
             && active.boundary_queued
@@ -128,11 +147,17 @@ impl Desktop {
     }
 
     pub(super) fn finish_retry(&mut self, retry: Retry, finished: Finished, journal: &Path) {
+        let awaiting_stop = retry.output_stop_deadline.is_some();
         self.finish_retry_with(
             retry,
             finished,
             journal,
             |app, stamp, target| match target {
+                Destination::Arrangement { .. }
+                    if awaiting_stop && app.playback.arrangement_callback_playing() =>
+                {
+                    Err("The audio output did not acknowledge the transport stop.".into())
+                }
                 Destination::Arrangement { beat } => app.start_recording(stamp, beat).map(|()| {
                     app.playback.beat = beat;
                     TakeRetryResult::Arrangement
@@ -219,6 +244,48 @@ mod tests {
     use ndms_recording::{MidiMode, MidiRoute, RecordingConfig, RecordingError};
 
     #[test]
+    fn arrangement_bus_retry_waits_for_delayed_output_stop_with_a_deadline() {
+        use ndms_engine::Renderer;
+        use ndms_project::ProjectDocument;
+        use ndms_realtime::{GraphStamp, connect};
+
+        let document = ProjectDocument::new();
+        let session = ndms_session::ProjectSession::new(document);
+        let stamp = session.stamp();
+        let (mut control, mut output) = connect(
+            Renderer::prepare(session.document(), 48_000).unwrap(),
+            GraphStamp {
+                generation: stamp.generation,
+                revision: stamp.revision,
+            },
+        );
+        let mut retry = Retry {
+            target: Destination::Arrangement { beat: 0.0 },
+            stamp,
+            request: None,
+            cancelled: false,
+            output_stop_deadline: None,
+        };
+
+        control.play();
+        output.process(&mut [[0.0; 2]; 16]);
+        control.stop_at(0);
+        retry.await_output_stop();
+        let deadline = retry.output_stop_deadline.unwrap();
+        assert!(retry.defers_restart(deadline - RECORDING_STOP_GRACE, || {
+            control.snapshot().playing
+        }));
+        assert!(control.snapshot().playing);
+        assert!(!retry.defers_restart(deadline, || control.snapshot().playing));
+
+        output.process(&mut []);
+        assert!(!control.snapshot().playing);
+        assert!(!retry.defers_restart(deadline - RECORDING_STOP_GRACE, || {
+            control.snapshot().playing
+        }));
+    }
+
+    #[test]
     fn successful_retry_reports_previous_event_loss_and_keeps_the_journal() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("source.nota");
@@ -284,6 +351,7 @@ mod tests {
             stamp,
             request: None,
             cancelled: false,
+            output_stop_deadline: None,
         };
         app.finish_retry_with(retry, finished, &journal, |app, seen, target| {
             assert_eq!(seen, stamp);

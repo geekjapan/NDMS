@@ -252,6 +252,7 @@ pub struct Playback {
     hosted_workers: Vec<HostedWorker>,
     pub beat: f64,
     pub playing: bool,
+    arrangement_bus_recording: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
     pub preparing: bool,
@@ -803,7 +804,7 @@ impl Playback {
             return Ok(());
         }
 
-        let document = session.playback_document().map_err(|e| e.to_string())?;
+        let document = Playback::live_recording_document(session)?;
         let prepared = negotiation.and_then(|negotiation| {
             let renderer = Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
             Ok((negotiation, renderer))
@@ -1478,7 +1479,11 @@ impl Playback {
                         || tempo.beat_to_frame(end_beat, sample_rate),
                         |(_, duration)| duration,
                     );
-                if !session_active && end_frame > 0 && position >= end_frame {
+                if !self.arrangement_bus_recording
+                    && !session_active
+                    && end_frame > 0
+                    && position >= end_frame
+                {
                     self.stop();
                     self.seek(tempo.frame_to_beat(end_frame, sample_rate), tempo);
                 }
@@ -1890,10 +1895,7 @@ fn prepare_graph(
     previous: Vec<HostedWorker>,
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
-    let document = session
-        .playback_document()
-        .map_err(|e| e.to_string())?
-        .into_owned();
+    let document = Playback::live_recording_document(session)?.into_owned();
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),

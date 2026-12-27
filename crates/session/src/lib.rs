@@ -48,10 +48,11 @@ mod rack_transactions;
 mod session_take;
 pub use session_take::{SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, SessionTakePlan};
 mod recording;
+pub use recording::performance::RecordedPass;
 mod routing;
 pub use routing::validate_audio as validate_audio_routes;
 mod section_edit;
-pub use section_edit::slice_session_audio;
+pub use section_edit::SessionMedia;
 pub mod session_scenes;
 mod session_slots;
 pub use session_slots::{SessionAudioDuration, warped_audio_length};
@@ -592,10 +593,20 @@ impl ProjectSession {
         document: ProjectDocument,
         opening_bpm: Option<f64>,
     ) -> Result<Stamp, SessionError> {
+        self.adopt_recorded_pass(expected, document, &RecordedPass::new(opening_bpm))
+    }
+
+    /// Check the saved geometry against the worker’s span edits before changing the live history.
+    pub fn adopt_recorded_pass(
+        &mut self,
+        expected: Stamp,
+        document: ProjectDocument,
+        pass: &RecordedPass,
+    ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
         let mut before = self.current.clone();
-        if let Some(bpm) = opening_bpm {
+        if let Some(bpm) = pass.opening_bpm {
             let mut manifest = before.document.manifest().clone();
             let map = ndms_transport::TempoMap::from_manifest(&manifest)
                 .map_err(|_| SessionError::SavedDocumentMismatch)?;
@@ -610,8 +621,15 @@ impl ProjectSession {
                 before.document = Arc::new(before.document.with_manifest(manifest)?);
             }
         }
-        let (baseline, ids) = recording::inspect(&before.document, &document, &before.ids)?;
-        let rebase = assets::Rebase::from_baseline(&before.document, document, baseline)?;
+        let mut ids = (*before.ids).clone();
+        let projection = pass.project(&before.document, &document, &mut ids)?;
+        let (baseline, ids) = recording::inspect(
+            &projection,
+            &document,
+            ids,
+            projection.manifest() != before.document.manifest(),
+        )?;
+        let rebase = assets::Rebase::from_baseline(&projection, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::Snapshot(Snapshot {
                 document: Arc::new(rebase.apply(&snapshot.document, None)?),

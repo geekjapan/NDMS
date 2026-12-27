@@ -413,6 +413,10 @@ impl Desktop {
     ) -> Self {
         theme::install(ctx);
         let mut app = Self::empty(state_root.as_deref(), recent);
+        if let Some(listener) = &preferences.mcp_listener {
+            app.mcp.port = listener.port;
+            app.mcp.toolsets.clone_from(&listener.toolsets);
+        }
         app.settings.current = preferences;
         app.playback.set_streaming(app.settings.current.stream_wav);
         app.playback.set_lookahead(app.settings.current.lookahead);
@@ -1012,6 +1016,12 @@ impl Desktop {
                 self.mcp.server = Some(server);
                 self.status("Local MCP server running");
                 self.tick_mcp(ctx);
+                if self.mcp.server.is_some() {
+                    self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
+                        port: self.mcp.port,
+                        toolsets: self.mcp.toolsets.clone(),
+                    });
+                }
             }
             Err(error) => self.mcp.error = Some(error.to_string()),
         }
@@ -2238,6 +2248,7 @@ mod tests {
     use super::*;
 
     mod fullscreen;
+    mod p22_views;
     mod recovery;
 
     fn project_at(root: &Path) -> std::io::Result<PathBuf> {
@@ -2416,6 +2427,124 @@ mod tests {
         app.dispatch(Action::StopMcp, &ctx);
         assert!(app.mcp.server.is_none());
         assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(150)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_mcp_stop_disconnects_and_preserves_only_last_successful_listener_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        struct Storage<'a>(&'a Path);
+
+        impl eframe::Storage for Storage<'_> {
+            fn get_string(&self, key: &str) -> Option<String> {
+                std::fs::read_to_string(self.0.join(key)).ok()
+            }
+
+            fn set_string(&mut self, key: &str, value: String) {
+                std::fs::write(self.0.join(key), value).unwrap();
+            }
+
+            fn flush(&mut self) {}
+        }
+
+        let fixture = tempfile::tempdir()?;
+        let mut storage = Storage(fixture.path());
+        std::fs::write(fixture.path().join("preferences"), "(classic:true)")?;
+        let source = project_at(fixture.path())?;
+        let ctx = Context::default();
+        let reopen = || {
+            Desktop::initialize(
+                &ctx,
+                vec![],
+                Some(source.clone()),
+                None,
+                settings::Preferences::load(Some(&Storage(fixture.path()))),
+            )
+        };
+        let mut app = reopen();
+        assert!(app.settings.current.classic);
+        assert!(app.mcp.server.is_none());
+        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (0, "core"));
+
+        let fixed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        for (port, toolsets) in [(fixed_port, "mixer"), (0, "core, mixer")] {
+            app.mcp.port = port;
+            app.mcp.toolsets = toolsets.into();
+            app.mcp.allow_transport = true;
+            app.dispatch(Action::StartMcp, &ctx);
+            let endpoint = app.mcp.server.as_ref().expect("opt-in server").local_addr();
+            assert_eq!(endpoint.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            if port != 0 {
+                assert_eq!(endpoint.port(), port);
+            }
+
+            // Wait for the server to accept the request while withholding its body.
+            let timeout = Duration::from_secs(3);
+            let mut connection = TcpStream::connect_timeout(&endpoint, timeout)?;
+            connection.set_read_timeout(Some(timeout))?;
+            write!(
+                connection,
+                "POST /mcp HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+            )?;
+            let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+            connection.read_exact(&mut continued)?;
+            assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+            eframe::App::save(&mut app, &mut storage);
+            let restored = reopen();
+            assert!(restored.mcp.server.is_none());
+            assert!(!restored.mcp.allow_transport);
+            assert_eq!(
+                (restored.mcp.port, restored.mcp.toolsets.as_str()),
+                (port, toolsets)
+            );
+
+            app.dispatch(Action::StopMcp, &ctx);
+            assert!(app.mcp.server.is_none());
+            assert!(!app.mcp.allow_transport);
+            assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (port, toolsets));
+            match connection.read(&mut [0; 1]) {
+                Ok(0) => {}
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                result => panic!("expected the in-flight connection to close, got {result:?}"),
+            }
+            assert_eq!(
+                TcpStream::connect_timeout(&endpoint, timeout)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ConnectionRefused
+            );
+
+            let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            app.mcp.port = occupied.local_addr()?.port();
+            app.mcp.toolsets = "all".into();
+            app.dispatch(Action::StartMcp, &ctx);
+            assert!(app.mcp.server.is_none());
+            assert!(app.mcp.error.is_some());
+            app.mcp.port = 0;
+            app.mcp.toolsets = "not-a-toolset".into();
+            app.dispatch(Action::StartMcp, &ctx);
+            assert!(app.mcp.server.is_none());
+            assert!(app.mcp.error.is_some());
+
+            eframe::App::save(&mut app, &mut storage);
+            app = reopen();
+            assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (port, toolsets));
+            assert!(app.settings.current.classic);
+            assert!(app.mcp.server.is_none());
+            assert!(!app.mcp.allow_transport);
+            assert_eq!(
+                TcpStream::connect_timeout(&endpoint, timeout)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ConnectionRefused
+            );
+        }
         Ok(())
     }
 

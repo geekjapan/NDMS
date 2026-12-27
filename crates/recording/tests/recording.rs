@@ -1244,3 +1244,78 @@ fn project_loop_rebases_wrapped_midi_without_moving_authored_notes() {
         [(36, 5.75, 0.25), (60, 6.5, 1.5), (60, 4.0, 0.5)]
     );
 }
+
+#[test]
+fn armed_notes_and_controller_moves_join_the_slot_only_during_its_played_span() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,"transport":{"bpm":120},"sceneCount":1,
+        "tracks":[{"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4,
+            "notes":[{"start":1.5,"pitch":53,"length":0.5},{"start":3.75,"pitch":54,"length":0.25}]}],
+            "sessionSlots":[{"scene":0,"lengthBeats":2,"name":"performed",
+                "notes":[{"start":0.75,"pitch":70,"length":0.25}],
+                "controllers":[{"ctl":1,"channel":3,"beats":[0.0,1.5],"values":[0.25,0.25],"curves":[0,0]}]}]}]
+    })).unwrap());
+    let before = session.document().manifest().clone();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.session_slots = true;
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut streams, recorder) = open(scratch.path(), plan).unwrap();
+    assert!(streams.session.change(7, 24000, 0, Some(0)));
+    assert!(streams.session.change(7, 72000, 0, None));
+    let events = [
+        midi(6_000, 0, on(1, 60)),
+        midi(9_000, 0, off(1, 60)),
+        midi(30_000, 0, on(2, 61)),
+        midi(
+            42_000,
+            0,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value: 127,
+            },
+        ),
+        midi(72_000, 0, on(3, 62)),
+        midi(78_000, 0, off(2, 61)),
+        midi(81_000, 0, off(3, 62)),
+    ];
+    assert_eq!(streams.midi.push(7, 0, &events), events.len());
+    let take = recorder.finish(96_000).unwrap();
+    let path = scratch.path().join("input.nota");
+    let (saved, pass) = take
+        .save_for_adoption(&session, session.stamp(), &path)
+        .unwrap();
+    let clips = saved.manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips.len(), 3);
+    let pitches = |i: usize| {
+        clips[i]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["pitch"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pitches(0), [60]);
+    assert_eq!(pitches(1), [61, 70]);
+    assert_eq!(pitches(2), [54, 62]);
+    assert_eq!(clips[0]["lengthBeats"].as_f64(), Some(1.));
+    assert_eq!(clips[1]["notes"][0]["start"], 0.25);
+    assert_eq!(clips[1]["notes"][0]["length"], 1.75);
+    let curve = &clips[1]["controllers"][0];
+    assert_eq!(
+        ndms_recording::controller_value_at(curve, 0.25).unwrap(),
+        0.25
+    );
+    assert_eq!(ndms_recording::controller_value_at(curve, 1.).unwrap(), 1.);
+    let stamp = session
+        .adopt_recorded_pass(session.stamp(), saved, &pass)
+        .unwrap();
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest()["tracks"], before["tracks"]);
+}

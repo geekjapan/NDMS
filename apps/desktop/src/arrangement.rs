@@ -213,10 +213,50 @@ impl Arrangement {
         previous: Vec<(TrackId, Option<ClipId>)>,
         isolated: bool,
     ) {
-        let mut placed = previous.into_iter().filter_map(|(track, last)| {
+        let placed = previous.into_iter().filter_map(|(track, last)| {
             let (index, id) = last_consolidation_clip(session, song.track(track)?)?;
             (Some(id) != last).then_some((track, index, id))
         });
+        self.select_placed(placed, isolated);
+    }
+
+    pub(crate) fn select_recorded(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        pass: &ndms_session::RecordedPass,
+    ) {
+        let mut placed = pass
+            .played_clips()
+            .filter_map(|(row, kind, index)| {
+                let track = session.track_id(row)?;
+                let id = session.clip_id(track, kind, index)?;
+                let row = song.track(track)?;
+                let offset = if kind == ClipKind::Midi {
+                    row.clips
+                        .partition_point(|clip| matches!(clip.content, ClipContent::Audio { .. }))
+                } else {
+                    0
+                };
+                let index = index + offset;
+                (clip_id(session, row, index) == Some(id)).then_some((track, index, id))
+            })
+            .collect::<Vec<_>>();
+        if let Some(selection) = self.selection
+            && let Some(index) = placed
+                .iter()
+                .position(|(track, _, _)| *track == selection.track)
+        {
+            placed.swap(0, index);
+        }
+        self.select_placed(placed.into_iter(), true);
+    }
+
+    fn select_placed(
+        &mut self,
+        mut placed: impl Iterator<Item = (TrackId, usize, ClipId)>,
+        isolated: bool,
+    ) {
         if let Some((track, index, id)) = placed.next() {
             self.select(track);
             self.selection = Some(Selection {

@@ -434,3 +434,192 @@ fn adopting_a_scene_tempo_pass_preserves_existing_metadata_and_rejects_other_edi
         );
     }
 }
+
+#[test]
+fn played_ranges_replace_old_material_but_stops_and_neighboring_ids_survive() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = project(json!([]));
+    let mut manifest = base.document().manifest().clone();
+    let track = &mut manifest["tracks"][0];
+    track["mute"] = json!(true);
+    track["sessionSlots"][1]["notes"] = json!([]);
+    track["midiClips"] = json!([
+        {"startBeat":0,"lengthBeats":10,"clipSourceId":12,"active":false,"name":"original",
+         "notes":[{"start":1,"length":3,"pitch":61},{"start":2,"length":0.5,"pitch":62},
+                  {"start":4,"length":0.5,"pitch":63},{"start":6,"length":0.5,"pitch":64},
+                  {"start":7,"length":0.5,"pitch":65}]},
+        {"startBeat":10,"lengthBeats":2,"name":"untouched","notes":[{"start":0,"pitch":70,"length":1}]}
+    ]);
+    let mut session = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    let (mut stream, recorder) = open(scratch.path(), config(0)).unwrap();
+    for (beat, scene) in [(2, Some(0)), (4, None), (6, Some(1)), (7, None)] {
+        assert!(stream.session.change(GENERATION, beat * 24_000, 0, scene));
+    }
+    let take = recorder.finish(10 * 24_000).unwrap();
+    let path = scratch.path().join("punch.nota");
+    let stamp = session.stamp();
+    use ndms_session::{ClipKind::Midi, Command};
+    let track = session.track_id(0).unwrap();
+    let original = session.clip_id(track, Midi, 0).unwrap();
+    let old_note = session.note_id(original, 1).unwrap();
+    let neighbor = session.clip_id(track, Midi, 1).unwrap();
+    let neighbor_note = session.note_id(neighbor, 0).unwrap();
+    let stamp = session
+        .apply(
+            stamp,
+            &[Command::RenameTrack {
+                track,
+                name: "keep this edit".into(),
+            }],
+        )
+        .unwrap();
+    let before = session.document().manifest().clone();
+    // Desktop saves on a worker with a separate set of in-memory IDs.
+    let worker = ProjectSession::new(session.document().clone());
+    let (saved, pass) = take
+        .save_for_adoption(&worker, worker.stamp(), &path)
+        .unwrap();
+    assert_eq!(
+        pass.played_clips().collect::<Vec<_>>(),
+        [(0, Midi, 1), (0, Midi, 3)]
+    );
+    let clips = saved.manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap();
+    let geometry: Vec<_> = clips
+        .iter()
+        .map(|clip| {
+            (
+                clip["startBeat"].as_f64().unwrap_or(0.),
+                clip["lengthBeats"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        geometry,
+        [(0., 2.), (2., 2.), (4., 2.), (6., 1.), (7., 3.), (10., 2.)]
+    );
+    assert_eq!(clips[0]["notes"][0]["length"], 3);
+    for (index, pitch) in [(0, 61), (1, 60), (2, 63), (4, 65), (5, 70)] {
+        assert_eq!(clips[index]["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(clips[index]["notes"][0]["pitch"], pitch);
+    }
+    for index in [0, 2, 4] {
+        assert_eq!(clips[index]["active"], false);
+        assert!(clips[index]["clipSourceId"].is_null());
+    }
+    assert_eq!(clips[3]["notes"], json!([]));
+    assert_eq!(clips[1]["active"], true);
+    assert_eq!(clips[3]["active"], true);
+    assert_eq!(
+        ProjectDocument::open(&path).unwrap().manifest(),
+        saved.manifest()
+    );
+    assert!(
+        session
+            .commit_recorded_bundle(stamp, saved.clone())
+            .is_err()
+    );
+    let mut tampered = saved.manifest().clone();
+    tampered["tracks"][0]["volume"] = json!(0.2);
+    let unrelated = saved.with_manifest(tampered).unwrap();
+    assert!(
+        session
+            .adopt_recorded_pass(stamp, unrelated, &pass)
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    let committed = session
+        .adopt_recorded_pass(stamp, saved.clone(), &pass)
+        .unwrap();
+    let after_ids = (0..6)
+        .map(|i| session.clip_id(track, Midi, i).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        after_ids
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        6
+    );
+    assert!(!after_ids.contains(&original));
+    assert_eq!(after_ids[5], neighbor);
+    assert_eq!(session.note_id(neighbor, 0), Some(neighbor_note));
+    let undone = session.undo(committed).unwrap();
+    assert_eq!(session.clip_id(track, Midi, 0), Some(original));
+    assert_eq!(session.note_id(original, 1), Some(old_note));
+    assert_eq!(session.document().manifest()["tracks"], before["tracks"]);
+    let original_stamp = session.undo(undone).unwrap();
+    assert_ne!(
+        session.document().manifest()["tracks"][0]["name"],
+        "keep this edit"
+    );
+    let renamed = session.redo(original_stamp).unwrap();
+    session.redo(renamed).unwrap();
+    assert_eq!(session.document().manifest(), saved.manifest());
+    for (index, id) in after_ids.into_iter().enumerate() {
+        assert_eq!(session.clip_id(track, Midi, index), Some(id));
+    }
+}
+
+#[test]
+fn retained_audio_is_carved_at_the_projects_saved_scene_tempo() {
+    use ndms_media::Audio;
+    use ndms_session::ClipKind;
+    let temp = tempfile::tempdir().unwrap();
+    for (name, frames) in [
+        ("old.wav", vec![[0.25; 2]; 48_000]),
+        ("slot.wav", vec![[0.5; 2]; 6_000]),
+    ] {
+        Audio {
+            sample_rate: 48_000,
+            frames,
+        }
+        .write_wav(&temp.path().join(name))
+        .unwrap();
+    }
+    let doc = ProjectDocument::new().with_asset_roots(&[temp.path().to_owned()]).unwrap()
+        .with_manifest(json!({
+           "formatVersion":39,"transport":{"bpm":120},"sceneCount":1,
+           "tracks":[{"type":0,"audioClips":[{"name":"old","sample":"old.wav",
+              "startBeat":4,"sourceOffsetFrames":0,"lengthFrames":48000,
+              "retainedTiming":{"originalStartBeat":4,"flatBpm":120,"startSeconds":2,"endSeconds":3}}],
+              "sessionSlots":[{"name":"short","scene":0,"lengthBeats":2,
+                  "audio":{"sample":"slot.wav","sourceOffsetFrames":0,"lengthFrames":6000}}]}]
+        })).unwrap();
+    let mut session = ProjectSession::new(doc);
+    let (mut inputs, recorder) = open(temp.path(), config(0)).unwrap();
+    assert!(inputs.session.tempo(GENERATION, 48000, 2., 60., false));
+    assert!(inputs.session.change(GENERATION, 48000, 0, Some(0)));
+    assert!(inputs.session.change(GENERATION, 144000, 0, None));
+    let pass = recorder.finish(150000).unwrap();
+    let track = session.track_id(0).unwrap();
+    let old = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let path = temp.path().join("slower.nota");
+    let (saved, edits) = pass
+        .save_for_adoption(&session, session.stamp(), &path)
+        .unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let new_map = TempoMap::from_manifest(reopened.manifest()).unwrap();
+    assert!((new_map.beat_at_seconds(2.) - 3.).abs() < 1e-6);
+    let clips = reopened.manifest()["tracks"][0]["audioClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0]["name"], "short");
+    let applied = session
+        .adopt_recorded_pass(session.stamp(), saved, &edits)
+        .unwrap();
+    session.undo(applied).unwrap();
+    assert_eq!(session.clip_id(track, ClipKind::Audio, 0), Some(old));
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["name"],
+        "old"
+    );
+    assert!(
+        !TempoMap::from_manifest(session.document().manifest())
+            .unwrap()
+            .has_tempo_lane()
+    );
+}
