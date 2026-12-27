@@ -263,3 +263,9 @@ fn track_effect_vst_restores_exactly_approved_state_after_reset_and_reopen() {
 
 mod editor_state;
 mod playback;
+
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+mod portable_editor_reload;

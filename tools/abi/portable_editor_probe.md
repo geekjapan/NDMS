@@ -101,3 +101,27 @@ timeout -k 5 60 xvfb-run -a -s '-screen 0 1520x1000x24 -nolisten tcp' sh -ec '
 ```
 
 1 件の成功を確認する。別の窓をアクティブにしてから編集窓を開き、子窓への A の入力でタイトルが変わり、Alt+F4 で閉じた後に親窓が B を受け取るところまでを 2 回繰り返す。
+
+## VST2 と VST3 の編集結果をプロジェクトに保存する
+
+Linux arm64 と Windows x64 で、同じソースから作ったホストと試験用プラグインだけを使う。テストは専用の画面で直列に実行する。ワーカーの終了を検査するため、他のテストを同じプロセスで並行実行しない。
+
+Linux では Xvfb、xauth、xwininfo、xdotool を用意する。
+
+```sh
+set -eu
+fixtures=$(mktemp -d)
+sh apps/plugin-host/tests/fixtures/build-linux.sh --editor "$fixtures"
+cargo build --offline --locked --release -p ndms-plugin-host --bin ndms-plugin-host
+export NDMS_TEST_PLUGIN_HOST="$PWD/target/release/ndms-plugin-host"
+export NDMS_TEST_VST2_EDITOR="$fixtures/target/release/libndms_fixture_vst2.so"
+export NDMS_TEST_VST3_EDITOR="$fixtures/NDMS ゲイン.vst3"
+export NDMS_TEST_XVFB=1
+xvfb-run -a -s '-screen 0 1520x1000x24 -noreset -nolisten tcp' \
+  cargo test --offline --locked --release -p ndms-ffi --lib -- \
+  portable_track_effect_editors_restore_after_project_reload --ignored --test-threads=1
+```
+
+Windows x64 では隔離したデスクトップで `NDMS_TEST_PLUGIN_HOST` にホストの EXE、`NDMS_TEST_VST2_EDITOR` に DLL、`NDMS_TEST_VST3_EDITOR` にバンドルの絶対パスを指定する。両形式とも `editor` 機能を有効にしてビルドする。上の `cargo test` を単独で実行する。
+
+1 件の試験が両形式を順に検査する。編集窓でゲインを 0.5 から 0.25 に変えて保存し、エンジンを初期化する。再読込直後は無許可で起動できない。改めて承認して 0.25 の値と出力を確認し、開き直した窓から 0.75 に変える。終了時に子プロセスが残る場合も失敗になる。

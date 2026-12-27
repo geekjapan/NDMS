@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![cfg(target_os = "macos")]
+#![cfg(any(
+    target_os = "macos",
+    all(
+        any(target_os = "linux", windows),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 
 use std::{path::PathBuf, time::Duration};
 
