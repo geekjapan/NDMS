@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
 use crate::{
-    ClipId, ClipKind, Command, ExpressionDimension, NoteId, SessionError, TrackId, TrackKind,
-    routing,
+    ClipId, ClipKind, Command, DeviceKind, ExpressionDimension, NoteId, SessionError, TrackId,
+    TrackKind, routing,
 };
 
 mod consolidate;
@@ -205,7 +205,15 @@ impl<'a> Candidate<'a> {
                 kind,
                 name,
             } => self.create_track_with_id(*kind, name, Some(reservation.id()))?,
-            CreateInstrumentTrack { kind } => crate::track_authoring::instrument(self, *kind)?,
+            CreateReservedInstrumentTrack { reservation, kind } => {
+                if !DeviceKind::supports_builtin_instrument(*kind) {
+                    return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
+                }
+                crate::track_authoring::instrument(self, *kind, Some(reservation.id()))?;
+            }
+            CreateInstrumentTrack { kind } => {
+                crate::track_authoring::instrument(self, *kind, None)?
+            }
             GroupTracks { tracks } => crate::track_authoring::group(self, tracks)?,
             MoveTrack { track, index } => self.move_track(*track, *index)?,
             DeleteTrack { track } => self.delete_track(*track)?,
@@ -628,7 +636,7 @@ impl<'a> Candidate<'a> {
         self.create_track_with_id(kind, name, None)
     }
 
-    fn create_track_with_id(
+    pub(crate) fn create_track_with_id(
         &mut self,
         kind: TrackKind,
         name: &str,

@@ -2,7 +2,7 @@
 
 use eframe::egui::Context;
 use ndms_project::ProjectDocument;
-use ndms_scripts::{Cancellation, ScriptHost};
+use ndms_scripts::{Cancellation, ScriptHost, ScriptTransport};
 
 use super::*;
 use crate::scripting::{ScriptAction, installed_worker};
@@ -30,6 +30,7 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
         },
         &mut session,
         &ctx,
+        ScriptTransport::default(),
     ));
     let manual = &mut panel.draft.as_mut().unwrap().asset;
     manual.name = "Unsaved owner script".into();
@@ -68,6 +69,7 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
             },
             &mut session,
             &ctx,
+            ScriptTransport::default(),
         ));
     }
     assert!(panel.feedback.as_ref().unwrap().is_err());

@@ -26,7 +26,8 @@ mod syntax;
 const STACK_BYTES: usize = 128 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
 const MAX_LOG_BYTES: usize = 16 * 1024;
-const MAX_RESULT_BYTES: usize = 64 * 1024;
+// A complete factory preset listing fits within the existing bounded reply.
+const MAX_RESULT_BYTES: usize = MAX_RESPONSE / 2;
 const MAX_OPERATION_BYTES: usize = 512;
 
 /// Run a single framed job after the executable has entered its OS sandbox.
@@ -163,17 +164,31 @@ struct SessionNoteQuery {
     scene: i32,
 }
 
-fn execute<'js>(
-    ctx: &Ctx<'js>,
-    request: Request,
-    state: Rc<RefCell<Staging>>,
-) -> rquickjs::Result<serde_json::Value> {
-    {
-        let mut state = state.borrow_mut();
-        state.arrangement = request.arrangement;
-        state.project = request.project;
-        state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrackQuery {
+    track_id: u32,
+}
+
+fn track_argument<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<u32> {
+    let encoded = encoded_json(ctx, value)?;
+    if encoded.len() > MAX_OPERATION_BYTES {
+        return Err(Exception::throw_range(
+            ctx,
+            "track arguments exceed their size limit",
+        ));
     }
+    serde_json::from_str::<TrackQuery>(&encoded)
+        .map(|query| query.track_id)
+        .map_err(|_| Exception::throw_type(ctx, "expected a single trackId"))
+}
+
+// Drop the native binding frames before user code runs on the bounded QuickJS stack.
+fn install_bridge<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<Staging>>,
+    inspect_only: bool,
+) -> rquickjs::Result<Function<'js>> {
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
@@ -207,7 +222,7 @@ fn execute<'js>(
                 return Err(state.reject(&ctx, "invalid Nota edit arguments"));
             };
             if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
-                return Err(state.reject(&ctx, "clip edits require a change tool run"));
+                return Err(state.reject(&ctx, "this edit requires a change tool run"));
             }
             if let Some((kind, name)) = edit.new_track() {
                 if state.new_track_ids.is_none() {
@@ -219,8 +234,12 @@ fn execute<'js>(
                 let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
                     return Err(state.reject(&ctx, "track creation exceeds its limit"));
                 };
-                state.project.add_track(id, kind, name);
-                state.arrangement.add_track(id);
+                let instrument = match edit {
+                    Edit::AddInstrumentTrack { kind } => Some(kind),
+                    _ => None,
+                };
+                state.project.add_track(id, kind, name, instrument);
+                state.arrangement.add_track(id, kind);
                 state.edits.push(edit);
                 return id.into_js(&ctx);
             }
@@ -324,7 +343,22 @@ fn execute<'js>(
     })?;
     let get_transport = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.transport)?)
+        move |ctx: Ctx<'js>, overview: bool| {
+            let state = state.borrow();
+            let transport = &state.project.transport;
+            let value = if overview {
+                serialize(&serde_json::json!({
+                    "bpm": transport.bpm,
+                    "playing": transport.playing,
+                    "positionBeats": transport.position_beats,
+                    "masterTrackId": 0,
+                    "tempoAutomated": state.project.tempo_automated,
+                }))?
+            } else {
+                serialize(transport)?
+            };
+            ctx.json_parse(value)
+        }
     })?;
     let get_send = Function::new(ctx.clone(), {
         let state = state.clone();
@@ -339,6 +373,40 @@ fn execute<'js>(
             let query: SendQuery = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid get_send arguments"))?;
             Ok(state.borrow().project.send(query.track_id, query.bus))
+        }
+    })?;
+    let get_project_key = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.key)?)
+    })?;
+    let get_track_flag = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>, group: bool| -> rquickjs::Result<bool> {
+            let id = track_argument(&ctx, value)?;
+            let state = state.borrow();
+            let track = state
+                .project
+                .tracks
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| Exception::throw_range(&ctx, "unknown trackId"))?;
+            Ok(if group {
+                track.edit_link
+            } else {
+                track.piano_fold
+            })
+        }
+    })?;
+    let get_device_list = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>, midi: bool| {
+            let track_id = track_argument(&ctx, value)?;
+            let devices = state
+                .borrow()
+                .project
+                .list_devices(track_id, midi)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&devices)?)
         }
     })?;
     let get_clip_data = Function::new(ctx.clone(), {
@@ -416,21 +484,72 @@ fn execute<'js>(
             ctx.json_parse(serialize(&clips)?)
         }
     })?;
+    let definition = Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| {
+        let mut tool = crate::wire::operation_fields(&name)
+            .and_then(|_| ndms_mcp::Toolsets::default().definition(&name))
+            .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
+        if name == "consolidate_clips" {
+            tool["description"] =
+                "Consolidate simple MIDI clips within a beat range and keep the parts outside it."
+                    .into();
+        }
+        ctx.json_parse(serialize(&tool)?)
+    })?;
+    let reference = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, name: String, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            // Internal reference calls also carry theme JSON or DSP source.
+            // A tool's external invocation arguments retain their smaller wire limit.
+            if encoded.len() > MAX_RESPONSE {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "reference arguments too large",
+                ));
+            }
+            let args = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "invalid reference arguments"))?;
+            let result = ndms_mcp::Toolsets::default()
+                .bundled_reference(&name, args)
+                .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+            ctx.json_parse(serialize(&result)?)
+        },
+    )?;
     let commands = Object::new(ctx.clone())?;
+    commands.set("reference", reference)?;
+    commands.set("definition", definition)?;
     commands.set("stage", stage)?;
     commands.set("getTracks", get_tracks)?;
     commands.set("getTransport", get_transport)?;
     commands.set("getSend", get_send)?;
     commands.set("getClips", get_clips)?;
     commands.set("getClipData", get_clip_data)?;
+    commands.set("getProjectKey", get_project_key)?;
+    commands.set("getTrackFlag", get_track_flag)?;
+    commands.set("getDeviceList", get_device_list)?;
     commands.set("getSessionNotes", get_session_notes)?;
-    let finish: Function = prepare.call((
+    prepare.call((
         commands,
         write_log,
         declare,
         register,
         ctx.json_parse(operations)?,
-    ))?;
+        inspect_only,
+    ))
+}
+
+fn execute<'js>(
+    ctx: &Ctx<'js>,
+    request: Request,
+    state: Rc<RefCell<Staging>>,
+) -> rquickjs::Result<serde_json::Value> {
+    {
+        let mut state = state.borrow_mut();
+        state.arrangement = request.arrangement;
+        state.project = request.project;
+        state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
+    }
+    let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect))?;
     let _: Value = ctx.eval(strip_export(&request.source).as_ref())?;
     let given = request.arguments.as_object().ok_or(Error::Unknown)?;
     let handlers = {
@@ -584,4 +703,24 @@ fn format_error(ctx: &Ctx<'_>, error: Error) -> String {
         .and_then(|exception| exception.message())
         .map(|message| message.chars().take(512).collect())
         .unwrap_or_else(|| "JavaScript exception".into())
+}
+
+#[test]
+fn registered_argument_names_match_their_published_contracts() {
+    use std::collections::BTreeSet;
+    let catalog = ndms_mcp::Toolsets::default();
+    for &(name, fields) in EDIT_OPERATIONS.iter().chain(READ_OPERATIONS) {
+        let definition = catalog.definition(name).unwrap();
+        let keys = definition["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            fields.iter().copied().collect::<BTreeSet<_>>(),
+            keys,
+            "{name}"
+        );
+    }
 }

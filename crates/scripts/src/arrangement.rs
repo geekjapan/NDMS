@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ndms_session::SessionNote;
+use ndms_session::{SessionNote, TrackKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -135,12 +135,13 @@ impl Arrangement {
         }
     }
 
-    pub(crate) fn add_track(&mut self, id: u32) {
+    pub(crate) fn add_track(&mut self, id: u32, kind: TrackKind) {
         self.tracks.insert(
             id,
             ClipTrack {
                 order: self.tracks.len(),
                 slots: Some(BTreeMap::new()),
+                instrument: kind == TrackKind::Instrument,
                 ..ClipTrack::default()
             },
         );
@@ -430,6 +431,8 @@ impl Arrangement {
                 clip.length_beats = Some(new_length_beats.max(0.25));
                 Ok(EditResult::Void)
             }
+            Edit::SetProjectKey { key } => Ok(EditResult::Value(json!(key))),
+            Edit::SetGroupLink { .. } => Ok(EditResult::Value(json!(true))),
             _ => Ok(EditResult::Void),
         }
     }

@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use super::automation_owner;
 use crate::{
-    Command, DeviceId, DeviceKind, ProjectSession, SessionError, Snapshot, Stamp, TrackId,
-    identity::items,
+    Command, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot, Stamp,
+    TrackId, identity::items,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -97,8 +97,8 @@ impl ProjectSession {
     ) -> Result<Stamp, SessionError> {
         self.apply_with_overrides(
             expected,
-            commands,
             commands.iter().filter_map(ManualTarget::from_command),
+            |session| session.apply(expected, commands),
         )
     }
 
@@ -107,11 +107,22 @@ impl ProjectSession {
         expected: Stamp,
         commands: &[Command],
     ) -> Result<Stamp, SessionError> {
-        let targets = commands
+        if !commands
             .iter()
-            .filter(|command| matches!(command, Command::SetTempo { .. }))
-            .map(|_| ManualTarget::Tempo);
-        self.apply_with_overrides(expected, commands, targets)
+            .any(|command| matches!(command, Command::SetTempo { .. }))
+        {
+            return self.apply(expected, commands);
+        }
+        self.commit_tempo_preview(self.preview(expected, commands)?)
+    }
+
+    /// Commit an already validated manual tempo edit after its owner rechecks approval.
+    pub fn commit_tempo_preview(&mut self, preview: EditPreview) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(
+            preview.stamp,
+            std::iter::once(ManualTarget::Tempo),
+            |session| session.commit_preview(preview),
+        )
     }
 
     pub fn apply_manual_hosted_state(
@@ -132,14 +143,16 @@ impl ProjectSession {
         let targets = parameters
             .iter()
             .map(|&id| ManualTarget::HostedParameter(device, plugin, id));
-        self.apply_with_overrides(expected, std::slice::from_ref(state), targets)
+        self.apply_with_overrides(expected, targets, |session| {
+            session.apply(expected, std::slice::from_ref(state))
+        })
     }
 
     fn apply_with_overrides(
         &mut self,
         expected: Stamp,
-        commands: &[Command],
         targets: impl Iterator<Item = ManualTarget>,
+        commit: impl FnOnce(&mut Self) -> Result<Stamp, SessionError>,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let targets: Vec<_> = targets
@@ -150,7 +163,7 @@ impl ProjectSession {
         let next = (!targets.is_empty())
             .then(|| self.next_revision())
             .transpose()?;
-        self.apply(expected, commands)?;
+        commit(self)?;
         if let Some(next) = next {
             self.manual_automation.extend(
                 targets
@@ -211,6 +224,10 @@ impl ProjectSession {
             self.manual_automation.clear();
         }
         Ok(self.stamp)
+    }
+
+    pub fn tempo_automated(&self) -> bool {
+        !self.tempo_overridden() && ManualTarget::Tempo.locate(&self.current).is_some()
     }
 
     pub fn tempo_overridden(&self) -> bool {

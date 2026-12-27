@@ -573,7 +573,9 @@ impl ProjectSession {
         self.check_stamp(expected)?;
         let mut reserved = std::collections::HashSet::new();
         for command in commands {
-            if let Command::CreateReservedTrack { reservation, .. } = command {
+            if let Command::CreateReservedTrack { reservation, .. }
+            | Command::CreateReservedInstrumentTrack { reservation, .. } = command
+            {
                 self.check_stamp(reservation.stamp)?;
                 if !reserved.insert(reservation.id()) {
                     return Err(SessionError::InvalidEdit("duplicate track reservation"));

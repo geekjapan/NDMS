@@ -74,3 +74,33 @@ fn reserved_tracks_use_their_identity_once_at_the_captured_stamp() {
     assert_eq!(session.track_id(0), None);
     assert_ne!(session.reserve_track().id(), track);
 }
+
+#[test]
+fn reserved_instruments_share_the_stamp_and_identity_checks_for_reserved_tracks() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut other = ProjectSession::new(ProjectDocument::new());
+    let reservation = session.reserve_track();
+    let stamp = session.stamp();
+    let instrument = Command::CreateReservedInstrumentTrack {
+        reservation,
+        kind: 6,
+    };
+    let duplicate = Command::CreateReservedTrack {
+        reservation,
+        kind: TrackKind::Audio,
+        name: "Duplicate".into(),
+    };
+
+    assert!(serde_json::to_value(&instrument).is_err());
+    assert!(matches!(
+        other.apply(other.stamp(), std::slice::from_ref(&instrument)),
+        Err(SessionError::Stale { .. })
+    ));
+    assert!(matches!(
+        session.apply(stamp, &[instrument, duplicate]),
+        Err(SessionError::InvalidEdit("duplicate track reservation"))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.track_id(0).is_none());
+    assert!(!session.can_undo());
+}

@@ -329,10 +329,8 @@ fn insert(
                 "instrument position must be zero",
             ));
         }
-        if !matches!(builtin_kind, 3 | 4 | 19 | 20)
-            && !ndms_instruments::REGISTRATIONS
-                .iter()
-                .any(|entry| entry.kind == builtin_kind)
+        if builtin_kind != 20
+            && !u32::try_from(builtin_kind).is_ok_and(DeviceKind::supports_builtin_instrument)
         {
             return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
         }

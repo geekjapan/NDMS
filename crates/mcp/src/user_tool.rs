@@ -9,7 +9,7 @@ use ndms_session::Stamp;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::protocol;
+use crate::{TransportView, protocol};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserTool {
@@ -140,6 +140,8 @@ pub struct UserToolInvocation {
     pub(crate) name: String,
     pub(crate) arguments: Value,
     pub(crate) stamp: Stamp,
+    pub(crate) transport: TransportView,
+    pub(crate) loop_record_replace: bool,
     pub(crate) version: u64,
     pub(crate) publications: SharedPublications,
     pub(crate) owner_stamp: Arc<Mutex<Option<Stamp>>>,
@@ -153,6 +155,10 @@ impl UserToolInvocation {
 
     pub fn arguments(&self) -> &Value {
         &self.arguments
+    }
+
+    pub fn transport(&self) -> (TransportView, bool) {
+        (self.transport, self.loop_record_replace)
     }
 
     pub fn expected_stamp(&self) -> Stamp {

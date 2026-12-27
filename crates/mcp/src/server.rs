@@ -1145,6 +1145,12 @@ impl McpServer {
                             name,
                             arguments: pending.call.arguments,
                             stamp,
+                            transport,
+                            loop_record_replace: self
+                                .catalogs
+                                .lock()
+                                .expect("MCP catalog lock")
+                                .loop_record_replace,
                             version,
                             publications: self.publications.clone(),
                             owner_stamp: self.stamp.clone(),

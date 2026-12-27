@@ -144,7 +144,7 @@ fn chain(kind: DeviceKind) -> &'static str {
     }
 }
 
-pub(super) fn name_for(kind: DeviceKind, code: i32) -> Option<&'static str> {
+pub fn name_for(kind: DeviceKind, code: i32) -> Option<&'static str> {
     match kind {
         DeviceKind::Audio => AUDIO_NAMES.get(usize::try_from(code).ok()?).copied(),
         DeviceKind::Midi => MIDI_NAMES.get(usize::try_from(code).ok()?).copied(),
@@ -538,12 +538,7 @@ fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Va
     Ok(json!({"volume":rack.volume,"chains":chains,"mono":rack.mono,"glide":rack.glide}))
 }
 
-pub(super) fn query(
-    name: &str,
-    args: &Value,
-    session: &ProjectSession,
-    transport: crate::TransportView,
-) -> Result<Value, String> {
+pub(super) fn kinds(name: &str) -> Result<Value, String> {
     let definitions = |names: &[&str]| {
         names
             .iter()
@@ -551,6 +546,35 @@ pub(super) fn query(
             .map(|(kind, name)| json!({"kind":kind,"name":name}))
             .collect::<Vec<_>>()
     };
+    match name {
+        "list_device_kinds" => Ok(json!(
+            definitions(&AUDIO_NAMES)
+                .into_iter()
+                .enumerate()
+                .filter(|(kind, _)| is_supported_audio_insert(*kind as u32))
+                .map(|(_, definition)| definition)
+                .collect::<Vec<_>>()
+        )),
+        "list_midi_fx_kinds" => Ok(json!(definitions(&MIDI_NAMES))),
+        "list_instrument_kinds" => Ok(json!(
+            definitions(&INSTRUMENT_NAMES)
+                .into_iter()
+                .enumerate()
+                .filter(|(kind, _)| !matches!(kind, 0 | 7)
+                    && name_for(DeviceKind::Instrument, *kind as i32).is_some())
+                .map(|(_, definition)| definition)
+                .collect::<Vec<_>>()
+        )),
+        _ => Err("Unknown device catalog".into()),
+    }
+}
+
+pub(super) fn query(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+    transport: crate::TransportView,
+) -> Result<Value, String> {
     match name {
         "get_effect_rack_macros"
         | "get_midi_rack_macros"
@@ -575,39 +599,23 @@ pub(super) fn query(
         "get_instrument_sidechain" => instrument_sidechain_read(args, session),
         "list_sidechain_sources" => list_sidechain_sources(session),
         "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session),
-        "list_device_kinds" => Ok(json!(
-            definitions(&AUDIO_NAMES)
-                .into_iter()
-                .enumerate()
-                .filter(|(kind, _)| is_supported_audio_insert(*kind as u32))
-                .map(|(_, definition)| definition)
-                .collect::<Vec<_>>()
-        )),
-        "list_midi_fx_kinds" => Ok(json!(definitions(&MIDI_NAMES))),
-        "list_instrument_kinds" => Ok(json!(
-            definitions(&INSTRUMENT_NAMES)
-                .into_iter()
-                .enumerate()
-                .filter(|(kind, _)| !matches!(kind, 0 | 7)
-                    && name_for(DeviceKind::Instrument, *kind as i32).is_some())
-                .map(|(_, definition)| definition)
-                .collect::<Vec<_>>()
-        )),
+        "list_device_kinds" | "list_midi_fx_kinds" | "list_instrument_kinds" => kinds(name),
         "list_devices" | "list_midi_fx" => {
-            let (_, track) = track_at(session, args)?;
-            let (kind, key) = if name == "list_devices" {
-                (DeviceKind::Audio, "builtinKind")
+            let kind = if name == "list_devices" {
+                DeviceKind::Audio
             } else {
-                (DeviceKind::Midi, "kind")
+                DeviceKind::Midi
             };
-            Ok(json!(items(&track[chain(kind)]).iter().enumerate().map(|(index, device)| {
-                let code = builtin_kind(device, kind).unwrap_or(-1);
-                let name = device["name"].as_str().filter(|name| !name.is_empty())
-                    .or_else(|| name_for(kind, code)).unwrap_or_default();
-                let mut value = json!({"index":index,"name":name,"bypassed":device["bypassed"].as_bool().unwrap_or(false)});
-                value[key] = json!(code);
-                value
-            }).collect::<Vec<_>>()))
+            let devices = if args["trackId"].as_u64() == Some(0) {
+                if kind == DeviceKind::Midi {
+                    return Ok(json!([]));
+                }
+                &session.document().manifest()["master"]["devices"]
+            } else {
+                let (_, track) = track_at(session, args)?;
+                &track[chain(kind)]
+            };
+            Ok(json!(super::devices(devices, kind)))
         }
         "describe_device" => {
             if !args["group"].is_null() {
@@ -1184,4 +1192,33 @@ fn sidechain_edit(
     edits.push(Command::SetDeviceSidechain { device, source });
     session.apply(stamp, &edits).map_err(session_error)?;
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+#[test]
+fn device_lists_read_the_master_audio_chain_and_reject_unknown_tracks() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["master"] = json!({
+        "devices": [{"builtinKind": 1, "bypassed": true, "params": [0.1]}],
+        "midiEffects": [{"kind": 4}]
+    });
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let read = |name, track_id| {
+        query(
+            name,
+            &json!({"trackId": track_id}),
+            &session,
+            crate::TransportView::default(),
+        )
+    };
+    assert_eq!(
+        read("list_devices", json!(0)).unwrap(),
+        json!([{"index": 0, "builtinKind": 1, "name": "Compressor", "bypassed": true}])
+    );
+    assert_eq!(read("list_midi_fx", json!(0)).unwrap(), json!([]));
+    for id in [json!(1000), json!("0"), json!(-1)] {
+        assert!(read("list_devices", id.clone()).is_err());
+        assert!(read("list_midi_fx", id).is_err());
+    }
 }

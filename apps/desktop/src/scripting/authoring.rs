@@ -445,7 +445,7 @@ mod tests {
     use crate::scripting::{Review, ScriptAction};
     use eframe::egui::Context;
     use ndms_project::ProjectDocument;
-    use ndms_scripts::{ScriptHost, review_bundle_script};
+    use ndms_scripts::{ScriptHost, ScriptTransport, review_bundle_script};
     use std::fs;
 
     fn dispatch(panel: &mut ScriptPanel, session: &mut ProjectSession, intent: Intent) -> bool {
@@ -456,6 +456,7 @@ mod tests {
             },
             session,
             &Context::default(),
+            ScriptTransport::default(),
         )
     }
 

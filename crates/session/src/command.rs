@@ -20,6 +20,8 @@ pub enum TrackKind {
 }
 
 impl TrackKind {
+    pub const DEFAULT_INSTRUMENT_NAME: &str = "Instrument";
+
     pub(crate) fn code(self) -> u8 {
         match self {
             Self::Audio => 0,
@@ -174,6 +176,17 @@ pub enum DeviceKind {
     Audio,
     Midi,
     Instrument,
+}
+
+impl DeviceKind {
+    pub fn supports_builtin_instrument(kind: u32) -> bool {
+        matches!(kind, 3 | 4 | 19)
+            || i32::try_from(kind).is_ok_and(|kind| {
+                ndms_instruments::REGISTRATIONS
+                    .iter()
+                    .any(|entry| entry.kind == kind)
+            })
+    }
 }
 
 /// Authored properties of a Session MIDI note.
@@ -340,6 +353,11 @@ pub enum Command {
         reservation: TrackReservation,
         kind: TrackKind,
         name: String,
+    },
+    #[serde(skip)]
+    CreateReservedInstrumentTrack {
+        reservation: TrackReservation,
+        kind: u32,
     },
     /// Destination counts regular tracks only. Returns keep their order.
     MoveTrack {

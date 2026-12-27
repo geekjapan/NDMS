@@ -14,7 +14,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from inventory import collect, collect_vendored_notices, release_version, sha256, source
+from inventory import collect, collect_notices, release_version, sha256, source
 from native import command, inspect, text, version
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -96,7 +96,6 @@ def stage_package(triple, binaries, stage):
         (stage / "AppRun").chmod(0o755)
 
     third_party = collect(ROOT, triple, resources)
-    vendored_notices = collect_vendored_notices(ROOT, resources)
     if sha256(ROOT / "Cargo.lock") != source_inventory["cargo_lock_sha256"]:
         raise ValueError("Cargo.lock changed while collecting dependencies")
     manifest = resources / MANIFEST
@@ -107,7 +106,7 @@ def stage_package(triple, binaries, stage):
         "source": source_inventory,
         "dependencies": dependencies,
         "cargo_normal_and_build_dependencies": third_party,
-        "vendored_native_notices": vendored_notices,
+        **collect_notices(ROOT, resources),
         "signing_candidates": [
             (executable_dir / name).relative_to(stage).as_posix() for name in file_names(kind)
         ] + ([stage.name] if kind == "macos" else []),

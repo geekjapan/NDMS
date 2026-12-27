@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 use ndms_mcp::{ApprovedUserToolSource, McpServer, UserTool, UserToolInvocation};
-use ndms_scripts::{Cancellation, ScriptError, StagedRun, ToolAccess};
+use ndms_scripts::{Cancellation, ScriptError, ScriptTransport, StagedRun, ToolAccess};
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::json;
 
@@ -227,6 +227,7 @@ impl McpScripts {
             return Err("Another user tool is running.".into());
         }
         let host = publication.host.clone();
+        let (transport, loop_record_replace) = invocation.transport();
         let script = host
             .prepare_published_tool(
                 session,
@@ -234,6 +235,16 @@ impl McpScripts {
                 &publication.declaration,
                 invocation.arguments().clone(),
             )
+            .and_then(|run| {
+                run.with_transport(
+                    session,
+                    ScriptTransport {
+                        playing: transport.playing,
+                        position_beats: transport.position_beats,
+                        loop_record_replace,
+                    },
+                )
+            })
             .map_err(|error| error.to_string())?;
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();

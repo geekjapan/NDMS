@@ -94,7 +94,7 @@ def ndms_api(root):
     prelude = (source / "prelude.js").read_text(encoding="utf-8")
     require(prelude, "const [edits, reads] = operations;",
             "for (const [operation, fields] of edits)", "nota[operation] = args => stage(",
-            "Object.defineProperty(globalThis, 'nota', { value: Object.freeze(nota) })")
+            "Object.defineProperty(globalThis, 'nota', { value: freeze(inspectOnly ? create(null) : nota) })")
     edits, reads = (rust_entries(wire, catalog) for catalog in ("EDIT_OPERATIONS", "READ_OPERATIONS"))
     direct = list(DIRECT.finditer(prelude))
     direct_names = unique(match[1] for match in direct)

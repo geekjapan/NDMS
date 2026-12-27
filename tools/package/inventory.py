@@ -50,16 +50,21 @@ def source(repo):
     }
 
 
-def collect_vendored_notices(repo, resources):
-    vendor = repo / "crates/clip/vendor"
-    recorded = []
-    for name in SIGNALSMITH_NOTICES:
-        relative = Path("notices/signalsmith") / name
-        output = resources / relative
-        output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(vendor / name, output)
-        recorded.append(relative.as_posix())
-    return recorded
+def collect_notices(repo, resources):
+    def stage(source, directory, names):
+        target = resources / "notices" / directory
+        target.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (target / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / source / name, target / name)
+        return [(target / name).relative_to(resources).as_posix() for name in names]
+
+    return {
+        "vendored_native_notices": stage("crates/clip/vendor", "signalsmith", SIGNALSMITH_NOTICES),
+        "bundled_skill_notices": stage(
+            "crates/mcp/resources/skills", "skills", ("NOTICE.md", "CC-BY-4.0.txt")
+        ),
+    }
 
 
 def collect(repo, triple, resources):
@@ -199,7 +204,7 @@ if __name__ == "__main__":
         "target": args.target,
         "cargo_lock_sha256": sha256(repo / "Cargo.lock"),
         "cargo_normal_and_build_dependencies": collect(repo, args.target, args.resources),
-        "vendored_native_notices": collect_vendored_notices(repo, args.resources),
+        **collect_notices(repo, args.resources),
     }
     (args.resources / "notices.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"

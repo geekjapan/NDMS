@@ -59,6 +59,22 @@ fn tempo(session: &ProjectSession) -> f64 {
 }
 
 #[test]
+fn declaration_inspection_exposes_no_operations() {
+    let (_scratch, _bundle, session) = bundle(
+        "script",
+        r#"
+        if (Object.keys(nota).length || Object.isExtensible(nota)) throw Error("not empty");
+        tool({name:"Inspect only", can:"read", run() { return nota.get_transport(); }});
+        "#,
+    );
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let inspection = inspect(&host, &session, &review);
+    assert_eq!(inspection.tool.unwrap().name, "Inspect only");
+}
+
+#[test]
 fn inspection_runs_no_handler_and_published_tool_keeps_its_declared_contract() {
     let (_scratch, _bundle, mut session) = bundle(
         "script",
@@ -67,7 +83,7 @@ fn inspection_runs_no_handler_and_published_tool_keeps_its_declared_contract() {
 export  default  tool({
   name: " Set BPM! ",
   description: "Bounded tempo change",
-  can: nota.get_transport().bpm > 130 ? "read" : "change",
+  can: nota.get_transport && nota.get_transport().bpm > 130 ? "read" : "change",
   params: { target: number(80, 160, 111).describe("Tempo") },
   run({target}) { nota.set_tempo({bpm:target}); return target; }
 });

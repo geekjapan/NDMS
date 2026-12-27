@@ -50,7 +50,7 @@ fn frame(
         },
     );
     if let Some(action) = action {
-        panel.dispatch(action, session, ctx);
+        panel.dispatch(action, session, ctx, ScriptTransport::default());
     }
     panel.poll(session, ctx);
     output.platform_output.accesskit_update.unwrap().nodes

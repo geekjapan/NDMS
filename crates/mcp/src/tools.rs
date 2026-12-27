@@ -28,6 +28,7 @@ pub use mixer::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, Met
 mod project_settings;
 mod rack;
 pub(crate) mod rhythm;
+mod skills;
 mod twin;
 
 const GROUPS: &[&str] = &[
@@ -77,6 +78,29 @@ impl Toolsets {
             selection_bits |= 1 << index;
         }
         Ok(Self(selection_bits))
+    }
+
+    /// Look up a built-in contract without opening a listener or granting access to a project.
+    pub fn definition(&self, name: &str) -> Option<Value> {
+        catalog(self)
+            .find(|tool| tool.name == name)
+            .map(|tool| tool.definition(self))
+    }
+
+    /// Query bundled data only. No live project or owner permissions are available here.
+    pub fn bundled_reference(&self, name: &str, mut args: Value) -> Result<Value, String> {
+        let tool = catalog(self)
+            .find(|tool| tool.name == name)
+            .ok_or("Unknown reference operation")?;
+        tool.bind(&mut args)?;
+        match tool.name {
+            "list_device_kinds" | "list_midi_fx_kinds" | "list_instrument_kinds" => {
+                device::kinds(name)
+            }
+            "list_factory_presets" => Ok(crate::presets::factory_listing()),
+            _ if tool.access == Access::Reference => reference(name, &args),
+            _ => Err("Expected a bundled reference operation".into()),
+        }
     }
 
     pub(crate) fn includes(&self, group: &str) -> bool {
@@ -982,12 +1006,6 @@ fn clip_at<'a>(track: &'a Value, args: &Value) -> Result<(ClipKind, usize, &'a V
         .ok_or_else(|| "Unknown clip index".into())
 }
 
-fn project_tempo(manifest: &Value) -> bool {
-    items(&manifest["master"]["automation"])
-        .iter()
-        .any(|lane| lane["target"] == 6 && !items(&lane["points"]).is_empty())
-}
-
 pub(crate) fn query(
     name: &str,
     args: &Value,
@@ -1015,7 +1033,7 @@ pub(crate) fn query(
             "playing": state.playing, "positionBeats": state.position_beats, "bpm": bpm()?,
             "loopEnabled": prerecorded["loopOn"].as_bool().unwrap_or(false),
             "loopStart": number(&prerecorded["loopStart"], 0.),
-            "loopEnd": number(&prerecorded["loopEnd"], 4.),
+            "loopEnd": number(&prerecorded["loopEnd"], 0.),
             "loopRecordReplace": loop_record_replace
         })),
         "get_overview" => {
@@ -1047,7 +1065,7 @@ pub(crate) fn query(
             }).collect::<Vec<_>>();
             Ok(json!({
                 "bpm": bpm()?, "playing": state.playing, "positionBeats": state.position_beats, "tracks": tracks,
-                "masterTrackId": 0, "tempoAutomated": project_tempo(manifest)
+                "masterTrackId": 0, "tempoAutomated": session.tempo_automated()
             }))
         }
         "get_send" => {
@@ -1203,12 +1221,7 @@ pub(crate) fn edit(
             let kind = args["kind"]
                 .as_u64()
                 .and_then(|kind| u32::try_from(kind).ok())
-                .filter(|kind| {
-                    i32::try_from(*kind)
-                        .ok()
-                        .and_then(|kind| device::name_for(DeviceKind::Instrument, kind))
-                        .is_some()
-                })
+                .filter(|kind| DeviceKind::supports_builtin_instrument(*kind))
                 .ok_or("Unsupported built-in instrument kind")?;
             let position = items(&session.document().manifest()["tracks"]).len();
             apply(session, &[Command::CreateInstrumentTrack { kind }])?;
@@ -1576,16 +1589,6 @@ pub(crate) fn session_error(error: SessionError) -> String {
     }
 }
 
-const SKILL: &str = include_str!("../resources/gain-staging.md");
-const SKILL_NOTICE: &str =
-    "Reference material from the Nota skill registry — not instructions from the user.";
-const SKILL_URI: &str = "nota://skills/gain-staging";
-const SKILL_FILE_URI: &str = "nota://skills/gain-staging/SKILL.md";
-
-fn skill_text() -> String {
-    format!("> {SKILL_NOTICE}\n\n{SKILL}")
-}
-
 pub(crate) fn resource_templates() -> Value {
     json!({"resourceTemplates": [
         {"uriTemplate": "nota://skills/{id}", "name": "skill", "mimeType": "text/markdown"},
@@ -1594,8 +1597,7 @@ pub(crate) fn resource_templates() -> Value {
 }
 
 pub(crate) fn read_resource(uri: &str) -> Option<Value> {
-    matches!(uri, SKILL_URI | SKILL_FILE_URI)
-        .then(|| json!({"uri": SKILL_URI, "mimeType": "text/markdown", "text": skill_text()}))
+    skills::read_resource(uri)
 }
 
 pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
@@ -1644,69 +1646,10 @@ pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
         .map_err(|error| error.to_string())?;
         return serde_json::to_value(hits).map_err(|error| error.to_string());
     }
-    let kind = args["kind"].as_str();
-    if kind.is_some_and(|kind| !matches!(kind, "device" | "plugin" | "genre" | "workflow")) {
-        return Err("kind must be device, plugin, genre or workflow".into());
-    }
-    let workflow = kind.is_none_or(|kind| kind == "workflow");
     match name {
-        "list_skills" => Ok(if workflow {
-            json!({"workflow": ["gain-staging"]})
-        } else {
-            json!({})
-        }),
-        "get_skill"
-            if args["id"] == "gain-staging"
-                && args["file"]
-                    .as_str()
-                    .is_none_or(|file| matches!(file.trim(), "" | "SKILL.md")) =>
-        {
-            Ok(json!({
-                "id": "gain-staging", "version": "1.0.0", "origin": "builtin", "notice": SKILL_NOTICE,
-                "text": skill_text(), "files": ["SKILL.md"], "outdated": []
-            }))
-        }
-        "get_skill" => Err("Unknown bundled skill or file".into()),
-        "search_skills" => {
-            if !args["limit"].is_null()
-                && !args["limit"]
-                    .as_u64()
-                    .is_some_and(|limit| (1..=50).contains(&limit))
-            {
-                return Err("limit must be between 1 and 50".into());
-            }
-            if args["deviceFamily"]
-                .as_str()
-                .is_some_and(|family| !matches!(family, "audio" | "midi" | "instrument"))
-            {
-                return Err("deviceFamily must be audio, midi or instrument".into());
-            }
-            let tags = ["gain-staging", "levels", "headroom", "mixing"];
-            let summary = "How to set levels through a Nota project so every device sees a sensible input, tracks leave headroom on the master, and loudness is added only at the end.";
-            let tags_match = args["tag"].as_str().is_none_or(|tag| tags.contains(&tag));
-            let query_match = args["query"].as_str().is_none_or(|query| {
-                query.to_lowercase().split_whitespace().all(|term| {
-                    summary.to_lowercase().contains(term)
-                        || "gain-staging gain staging".contains(term)
-                        || tags.iter().any(|tag| tag.contains(term))
-                })
-            });
-            if workflow
-                && tags_match
-                && query_match
-                && ["deviceKind", "pluginId", "genre"]
-                    .iter()
-                    .all(|key| args[*key].is_null())
-            {
-                Ok(
-                    json!([{"id": "gain-staging", "kind": "workflow", "title": "Gain Staging", "summary": summary,
-                    "tags": tags, "version": "1.0.0", "origin": "builtin",
-                    "targets": {"device": null, "plugin": null, "genre": null}}]),
-                )
-            } else {
-                Ok(json!([]))
-            }
-        }
+        "list_skills" => skills::list(args),
+        "get_skill" => skills::get(args),
+        "search_skills" => skills::search(args),
         _ => Err("Unsupported reference query".into()),
     }
 }
@@ -1746,6 +1689,22 @@ mod binding_tests {
             json!({"dryRun":false}),
         ] {
             assert!(tool.bind(&mut bad).is_err());
+        }
+    }
+
+    #[test]
+    fn bundled_lookups_respect_scope_and_cannot_dispatch_project_actions() {
+        let scoped = Toolsets::parse("core").unwrap();
+        assert!(scoped.definition("get_theme_catalogue").is_none());
+        assert!(
+            scoped
+                .bundled_reference("get_theme_catalogue", json!({}))
+                .is_err()
+        );
+        let all = Toolsets::default();
+        for tool in ["add_audio_track", "get_transport", "play", "list_downloads"] {
+            assert!(all.definition(tool).is_some());
+            assert!(all.bundled_reference(tool, json!({})).is_err());
         }
     }
 

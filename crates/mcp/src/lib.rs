@@ -70,7 +70,9 @@ pub use project_history::{
 pub use sample_load::{PreparedSampleLoad, SampleDestination, SampleLoadRequest, SampleLoadWork};
 pub use server::McpServer;
 pub use theme_validation::{ThemeDraft, theme_template};
-pub use tools::device::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
+pub use tools::device::{
+    DeviceActionReadback, DeviceActionRequest, DeviceActionTarget, name_for as builtin_device_name,
+};
 pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,

@@ -89,7 +89,7 @@ impl AudioClipAnalysis {
         let preview = self.snapshot.build_preview(
             self.stamp,
             |edit| {
-                track_authoring::instrument(edit, 6)?;
+                track_authoring::instrument(edit, 6, None)?;
                 let index = edit.ids.0.len() - 1;
                 new_track = Some(edit.ids.0[index].id);
                 edit.insert_clip(

@@ -13,7 +13,8 @@ use ndms_catalog::{
 
 mod mcp;
 
-const BUNDLED_SKILL: &str = include_str!("../../../crates/mcp/resources/gain-staging.md");
+const BUNDLED_SKILL: &str =
+    include_str!("../../../crates/mcp/resources/skills/workflow/gain-staging.md");
 const BUNDLED_ID: &str = "gain-staging";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

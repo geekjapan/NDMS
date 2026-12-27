@@ -139,17 +139,16 @@ impl ScriptPanel {
         &mut self,
         session: &mut ProjectSession,
         ctx: &Context,
-        playing: bool,
-        beat: f64,
+        transport: ScriptTransport,
     ) {
         if let Some(watch) = &mut self.watch {
-            watch.observe(ctx, playing, beat);
+            watch.observe(ctx, transport.playing, transport.position_beats);
         }
         self.poll(session, ctx);
         if self.pending.is_none()
             && let Some(watch) = &mut self.watch
             && let Some(event) = watch.next.take()
-            && let Err(error) = self.run_event(session, ctx, event)
+            && let Err(error) = self.run_event(session, ctx, event, transport)
         {
             self.revoke_review();
             self.feedback = Some(Err(error));
@@ -162,6 +161,7 @@ impl ScriptPanel {
         session: &ProjectSession,
         ctx: &Context,
         event: TransportEvent,
+        transport: ScriptTransport,
     ) -> Result<(), String> {
         let host = self
             .verified_review(session)?
@@ -189,7 +189,8 @@ impl ScriptPanel {
                 session,
                 ctx,
                 host,
-                run,
+                run.with_transport(session, transport)
+                    .map_err(|error| error.to_string())?,
                 watch.listener.cancellation().clone(),
                 Purpose::Event,
             )?);

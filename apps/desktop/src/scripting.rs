@@ -7,8 +7,8 @@ use eframe::egui::{self, Context, ScrollArea, Ui};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     BundleScript, BundleScriptKind, Cancellation, ListenerSession, RunResult, ScriptError,
-    ScriptHost, ScriptInspection, ScriptRun, StagedRun, ToolAccess, ToolDeclaration,
-    review_session_script,
+    ScriptHost, ScriptInspection, ScriptRun, ScriptTransport, StagedRun, ToolAccess,
+    ToolDeclaration, review_session_script,
 };
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::Value;
@@ -712,6 +712,7 @@ impl ScriptPanel {
         action: ScriptAction,
         session: &mut ProjectSession,
         ctx: &Context,
+        transport: ScriptTransport,
     ) -> bool {
         self.sync_project(session);
         ctx.request_repaint();
@@ -728,7 +729,7 @@ impl ScriptPanel {
         let previous = session.stamp();
         self.feedback = None;
         self.authoring_notice = None;
-        if let Err(error) = self.handle(action.intent, session, ctx) {
+        if let Err(error) = self.handle(action.intent, session, ctx, transport) {
             self.feedback = Some(Err(error));
         }
         session.stamp() != previous
@@ -739,6 +740,7 @@ impl ScriptPanel {
         intent: Intent,
         session: &mut ProjectSession,
         ctx: &Context,
+        transport: ScriptTransport,
     ) -> Result<(), String> {
         match intent {
             Intent::New
@@ -820,6 +822,7 @@ impl ScriptPanel {
                         .map_err(|error| format!("Invalid script arguments. {error}"))?;
                     host.prepare_bundle(session, &review.bundle, arguments)
                 }
+                .and_then(|run| run.with_transport(session, transport))
                 .map_err(|error| error.to_string())?;
                 self.pending = Some(Pending::spawn(
                     session,

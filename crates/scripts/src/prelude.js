@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, getTracks, getTransport, getSend, getClips, getClipData, getSessionNotes}, logLine, declare, register, operations) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSessionNotes, getDeviceList, getProjectKey, getTrackFlag}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
@@ -16,13 +16,18 @@
     const tracks = getTracks();
     const overviewTracks = [];
     for (let i = 0; i < tracks.length; i++) {
-      const { sends, returnIndex, muteBeforeSolo, ...track } = tracks[i];
+      const { sends, returnIndex, muteBeforeSolo, audioDevices, midiEffects, editLink, pianoFold, ...track } = tracks[i];
+      define(track, 'devices', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, false) });
+      define(track, 'midiFx', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, true) });
       define(track, 'clips', { enumerable: true, get: () => getClips(track.id) });
       push(overviewTracks, freeze(track));
     }
-    return freeze({ bpm: getTransport().bpm, tracks: freeze(overviewTracks) });
+    return freeze({ ...getTransport(true), tracks: freeze(overviewTracks) });
   };
-  nota.get_transport = () => freeze(getTransport());
+  nota.get_transport = () => freeze(getTransport(false));
+  nota.get_project_key = () => getProjectKey();
+  nota.get_group_link = args => getTrackFlag(args, true);
+  nota.get_piano_fold = args => getTrackFlag(args, false);
   nota.list_returns = () => {
     const returns = [];
     const tracks = getTracks();
@@ -34,15 +39,54 @@
     }
     return freeze(returns);
   };
+  nota.get_theme_catalogue = args => reference('get_theme_catalogue', args ?? {});
+  nota.validate_theme = args => reference('validate_theme', args ?? {});
+  nota.list_dsp_library = args => reference('list_dsp_library', args ?? {});
+  nota.check_dsp = args => reference('check_dsp', args ?? {});
+  nota.list_patch_blocks = args => reference('list_patch_blocks', args ?? {});
+  nota.list_skills = args => reference('list_skills', args ?? {});
+  nota.get_skill = args => reference('get_skill', args ?? {});
+  nota.search_skills = args => reference('search_skills', args ?? {});
+  nota.list_device_kinds = args => reference('list_device_kinds', args ?? {});
+  nota.list_midi_fx_kinds = args => reference('list_midi_fx_kinds', args ?? {});
+  nota.list_devices = args => getDeviceList(args, false);
+  nota.list_midi_fx = args => getDeviceList(args, true);
+  nota.list_instrument_kinds = args => reference('list_instrument_kinds', args ?? {});
+  nota.list_factory_presets = args => reference('list_factory_presets', args ?? {});
   nota.get_send = getSend;
   nota.get_clip_notes = args => getClipData(args, false);
   nota.get_session_notes = getSessionNotes;
   nota.get_clip_controllers = args => getClipData(args, true);
-  nota.list = () => [
-    ...edits.map(([name]) => ({ name, safety: 'change' })),
-    ...reads.map(([name]) => ({ name, safety: 'read' })),
-  ];
-  Object.defineProperty(globalThis, 'nota', { value: Object.freeze(nota) });
+  nota.list = () => {
+    const catalog = [];
+    for (const [items, safety] of [[edits, 'change'], [reads, 'read']]) {
+      for (const [name] of items) push(catalog, { name, description: definition(name).description, safety });
+    }
+    return catalog;
+  };
+  nota.describe = name => definition(String(name)).inputSchema;
+  // NotaError identifies the operation even when a tool catches the failure.
+  const keys = Object.keys, isArray = Array.isArray, ErrorType = Error, textOf = String;
+  const noFields = new Set(reads.filter(([, fields]) => fields.length === 0).map(([op]) => op));
+  for (const [name, invoke] of Object.entries(nota)) {
+    const noArgs = noFields.has(name);
+    define(nota, name, {value(arg) {
+      const tool = name === 'describe' ? textOf(arg) : name;
+      try {
+        if (noArgs && arg != null && (typeof arg !== 'object' || isArray(arg) || keys(arg).length)) {
+          throw new ErrorType('Expected an empty object');
+        }
+        return invoke(name === 'describe' ? tool : arg);
+      } catch (error) {
+        if (error instanceof ErrorType) {
+          define(error, 'name', {value: 'NotaError'});
+          define(error, 'tool', {value: tool});
+        }
+        throw error;
+      }
+    }});
+  }
+  Object.defineProperty(globalThis, 'nota', { value: freeze(inspectOnly ? create(null) : nota) });
   let declaration;
   globalThis.tool = item => {
     if (declaration || !item || typeof item.run !== 'function') {
@@ -98,7 +142,7 @@
     };
   }
   Object.assign(globalThis, {
-    seed(value) { nextRandom = seededRandom(value); },
+    seed: value => { nextRandom = seededRandom(value); },
     jitter: amplitude => (nextRandom() * 2 - 1) * +amplitude,
     log: write,
     warn: write,

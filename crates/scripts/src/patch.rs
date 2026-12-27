@@ -248,6 +248,7 @@ impl<'a> Graph<'a> {
                     if matches!(
                         operation,
                         "add_audio_track"
+                            | "add_instrument_track"
                             | "add_return_track"
                             | "add_group_track"
                             | "set_session_clip"

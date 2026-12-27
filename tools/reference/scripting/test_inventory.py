@@ -38,7 +38,7 @@ nota.throws = () => {
 };
 nota.list = () => [];
 // nota.commented_out = () => {};
-Object.defineProperty(globalThis, 'nota', { value: Object.freeze(nota) });
+Object.defineProperty(globalThis, 'nota', { value: freeze(inspectOnly ? create(null) : nota) });
 globalThis.tool = declare;
 Object.assign(globalThis, {
   percent: parameter,

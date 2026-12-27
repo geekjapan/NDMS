@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ndms_session::{Command, SessionNote, SessionSlotPatch, TrackId, TrackKind};
+use ndms_session::{Command, DeviceKind, SessionNote, SessionSlotPatch, TrackId, TrackKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -70,6 +70,10 @@ pub(crate) struct Output {
 )]
 pub(crate) enum Edit {
     AddAudioTrack {},
+    AddInstrumentTrack {
+        #[serde(deserialize_with = "builtin_instrument_kind")]
+        kind: u32,
+    },
     AddReturnTrack {},
     AddGroupTrack {},
     RenameTrack {
@@ -103,6 +107,35 @@ pub(crate) enum Edit {
     },
     SetTempo {
         bpm: f64,
+    },
+    SetProjectKey {
+        #[serde(deserialize_with = "project_key")]
+        key: Option<ndms_project::ProjectKey>,
+    },
+    SetTimeSignature {
+        numerator: u8,
+        denominator: u8,
+    },
+    SetMetronome {
+        enabled: bool,
+    },
+    SetMasterVolume {
+        volume: f64,
+    },
+    SetMasterPan {
+        pan: f64,
+    },
+    SetTrackGroup {
+        track_id: u32,
+        group_id: i64,
+    },
+    SetGroupLink {
+        track_id: u32,
+        on: bool,
+    },
+    SetPianoFold {
+        track_id: u32,
+        on: bool,
     },
     SetLoop {
         enabled: bool,
@@ -224,8 +257,21 @@ impl SessionClipEdit {
     }
 }
 
+fn builtin_instrument_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let kind = u32::deserialize(deserializer)?;
+    if !DeviceKind::supports_builtin_instrument(kind) {
+        return Err(serde::de::Error::custom(
+            "unsupported built-in instrument kind",
+        ));
+    }
+    Ok(kind)
+}
+
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_audio_track", &[]),
+    ("add_instrument_track", &["kind"]),
     ("add_return_track", &[]),
     ("add_group_track", &[]),
     ("rename_track", &["trackId", "name"]),
@@ -236,6 +282,14 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_track_solo", &["trackId", "solo"]),
     ("set_send", &["trackId", "returnBus", "level"]),
     ("set_tempo", &["bpm"]),
+    ("set_project_key", &["key"]),
+    ("set_time_signature", &["numerator", "denominator"]),
+    ("set_metronome", &["enabled"]),
+    ("set_master_volume", &["volume"]),
+    ("set_master_pan", &["pan"]),
+    ("set_track_group", &["trackId", "groupId"]),
+    ("set_group_link", &["trackId", "on"]),
+    ("set_piano_fold", &["trackId", "on"]),
     ("set_loop", &["enabled", "startBeat", "endBeat"]),
     ("add_midi_clip", &["trackId", "startBeat", "lengthBeats"]),
     ("add_notes", &["trackId", "clipIndex", "notes"]),
@@ -285,8 +339,37 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("get_theme_catalogue", &[]),
+    ("validate_theme", &["theme"]),
+    ("list_dsp_library", &[]),
+    ("check_dsp", &["source"]),
+    ("list_patch_blocks", &["kind"]),
+    ("list_skills", &["kind"]),
+    ("get_skill", &["id", "file"]),
+    (
+        "search_skills",
+        &[
+            "query",
+            "kind",
+            "tag",
+            "deviceKind",
+            "pluginId",
+            "genre",
+            "limit",
+            "deviceFamily",
+        ],
+    ),
+    ("list_device_kinds", &[]),
+    ("list_midi_fx_kinds", &[]),
+    ("list_devices", &["trackId"]),
+    ("list_midi_fx", &["trackId"]),
+    ("list_instrument_kinds", &[]),
+    ("list_factory_presets", &[]),
     ("get_overview", &[]),
     ("get_transport", &[]),
+    ("get_project_key", &[]),
+    ("get_group_link", &["trackId"]),
+    ("get_piano_fold", &["trackId"]),
     ("list_returns", &[]),
     ("get_send", &["trackId", "bus"]),
     ("get_clip_notes", &["trackId", "clipIndex"]),
@@ -311,12 +394,23 @@ impl Edit {
                 | Self::SetSessionClip(_)
                 | Self::SessionSlotToArrangement { .. }
                 | Self::ConsolidateClips { .. }
+                | Self::SetProjectKey { .. }
+                | Self::SetTimeSignature { .. }
+                | Self::SetMetronome { .. }
+                | Self::SetMasterVolume { .. }
+                | Self::SetMasterPan { .. }
+                | Self::SetTrackGroup { .. }
+                | Self::SetPianoFold { .. }
+                | Self::SetGroupLink { .. }
         )
     }
 
     pub(crate) fn new_track(&self) -> Option<(TrackKind, &'static str)> {
         Some(match self {
             Self::AddAudioTrack {} => (TrackKind::Audio, ""),
+            Self::AddInstrumentTrack { .. } => {
+                (TrackKind::Instrument, TrackKind::DEFAULT_INSTRUMENT_NAME)
+            }
             Self::AddReturnTrack {} => (TrackKind::Return, "Return"),
             Self::AddGroupTrack {} => (TrackKind::Group, "Group"),
             _ => return None,
@@ -331,7 +425,10 @@ impl Edit {
                 .ok_or(ScriptError::Input("unknown trackId"))
         };
         Ok(match self {
-            Self::AddAudioTrack {} | Self::AddReturnTrack {} | Self::AddGroupTrack {} => {
+            Self::AddAudioTrack {}
+            | Self::AddInstrumentTrack { .. }
+            | Self::AddReturnTrack {}
+            | Self::AddGroupTrack {} => {
                 return Err(ScriptError::Input(
                     "track creation requires a reserved identity",
                 ));
@@ -378,6 +475,39 @@ impl Edit {
                 value: level.clamp(0., 1.),
             },
             Self::SetTempo { bpm } => Command::SetTempo { bpm },
+            Self::SetProjectKey { key } => Command::SetProjectKey { key },
+            Self::SetTimeSignature {
+                numerator,
+                denominator,
+            } => Command::SetTimeSignature {
+                numerator,
+                denominator,
+            },
+            Self::SetMetronome { enabled } => Command::SetMetronome { enabled },
+            Self::SetMasterVolume { volume } => {
+                if !(0.0..=1.0).contains(&volume) {
+                    return Err(ScriptError::Input("volume must be between 0 and 1"));
+                }
+                Command::SetMasterVolume { volume }
+            }
+            Self::SetMasterPan { pan } => Command::SetMasterPan { pan },
+            Self::SetTrackGroup { track_id, group_id } => Command::SetTrackGroup {
+                track: track(track_id)?,
+                group: match group_id {
+                    -1 => None,
+                    id => Some(track(
+                        u32::try_from(id).map_err(|_| ScriptError::Input("invalid groupId"))?,
+                    )?),
+                },
+            },
+            Self::SetGroupLink { track_id, on } => Command::SetGroupLink {
+                track: track(track_id)?,
+                on,
+            },
+            Self::SetPianoFold { track_id, on } => Command::SetPianoFold {
+                track: track(track_id)?,
+                on,
+            },
             Self::SetLoop {
                 enabled,
                 start_beat,
@@ -490,6 +620,20 @@ impl Edit {
             },
         })
     }
+}
+
+fn project_key<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ndms_project::ProjectKey>, D::Error> {
+    let text = Option::<String>::deserialize(d)?;
+    text.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            ndms_project::ProjectKey::parse(s)
+                .ok_or_else(|| serde::de::Error::custom("invalid project key"))
+        })
+        .transpose()
 }
 
 fn default_slot_length() -> f64 {

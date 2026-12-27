@@ -32,6 +32,7 @@ use ndms_export::{ExportError, ExportOptions};
 use ndms_history::{HistoryIndex, RecoveryInfo, RecoverySession, RecoveryStore};
 use ndms_mcp::{McpServer, Toolsets, TransportCommand, TransportView};
 use ndms_project::ProjectDocument;
+use ndms_scripts::ScriptTransport;
 use ndms_session::{Command, ProjectSession, TrackId, TrackKind};
 
 use arrangement::Arrangement;
@@ -1369,7 +1370,16 @@ impl Desktop {
             Action::OpenScripts => self.scripts_visible = true,
             Action::Script(action) => {
                 if let Some(workspace) = &mut self.workspace
-                    && self.scripts.dispatch(action, &mut workspace.session, ctx)
+                    && self.scripts.dispatch(
+                        action,
+                        &mut workspace.session,
+                        ctx,
+                        ScriptTransport {
+                            playing: self.playback.playing,
+                            position_beats: self.playback.beat,
+                            loop_record_replace: self.recording.loop_record_replace(),
+                        },
+                    )
                 {
                     self.revision_changed(ctx);
                 }
@@ -1559,8 +1569,11 @@ impl Desktop {
         self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
-            self.playback.playing,
-            self.playback.beat,
+            ScriptTransport {
+                playing: self.playback.playing,
+                position_beats: self.playback.beat,
+                loop_record_replace: self.recording.loop_record_replace(),
+            },
         );
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);

@@ -446,7 +446,7 @@ def bundled_reference(session):
     if "gain-staging" not in listing["workflow"]:
         raise ValueError("The workflow list omits gain-staging")
     matches = session.call("search_skills", query="gain staging", kind="workflow")
-    equal([row["id"] for row in matches], ["gain-staging"])
+    equal([row["id"] for row in matches[:1]], ["gain-staging"])
     skill = session.call("get_skill", id="gain-staging")
     equal(skill["id"], "gain-staging")
     equal(skill["files"], ["SKILL.md"])

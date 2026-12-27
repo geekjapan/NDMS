@@ -42,7 +42,12 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
             description: "Set a synthetic test project's tempo",
             can: "change",
             params: { target: number(60, 180, 120) },
-            run({target}) { nota.set_tempo({bpm: target}); return target; }
+            run({target}) {
+                const {tracks, ...overview} = nota.get_overview();
+                const transport = nota.get_transport();
+                nota.set_tempo({bpm: target});
+                return {overview, transport, stagedBpm: nota.get_transport().bpm};
+            }
         });"#,
     )
     .unwrap();
@@ -71,6 +76,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
             },
             &mut session,
             &ctx,
+            ScriptTransport::default(),
         );
     }
     let limit = Instant::now() + Duration::from_secs(3);
@@ -103,6 +109,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
         },
         &mut session,
         &ctx,
+        ScriptTransport::default(),
     );
     let mut scripts = McpScripts::default();
     scripts
@@ -110,6 +117,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
         .unwrap();
     assert!(read_tools());
     server.poll(&mut session);
+    server.set_loop_record_mode_view(true);
 
     let client = std::thread::spawn(move || {
         http(
@@ -122,13 +130,35 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
     });
     let limit = Instant::now() + Duration::from_secs(4);
     while !client.is_finished() && Instant::now() < limit {
-        server.poll_with_user_tools(&mut session, TransportView::default(), |session, call| {
-            scripts.submit(session, call, &ctx);
-        });
+        server.poll_with_user_tools(
+            &mut session,
+            TransportView {
+                playing: true,
+                position_beats: 9.5,
+            },
+            |session, call| scripts.submit(session, call, &ctx),
+        );
         scripts.finish(&mut session);
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(client.join().unwrap()["result"]["isError"], false);
+    let response = client.join().unwrap();
+    assert_eq!(response["result"]["isError"], false);
+    let outcome: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        outcome,
+        json!({
+            "overview": {
+                "bpm":120, "playing":true, "positionBeats":9.5,
+                "masterTrackId":0, "tempoAutomated":false
+            },
+            "transport": {
+                "bpm":120, "playing":true, "positionBeats":9.5,
+                "loopEnabled":false, "loopStart":0, "loopEnd":0, "loopRecordReplace":true
+            },
+            "stagedBpm":133
+        })
+    );
     assert_eq!(session.document().manifest()["transport"]["bpm"], 133.0);
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);

@@ -78,6 +78,7 @@ fn stale_intent_and_project_replacement_cannot_keep_a_review() {
         },
         &mut session,
         &ctx,
+        ScriptTransport::default(),
     );
     assert!(panel.review.is_none());
 
@@ -88,6 +89,7 @@ fn stale_intent_and_project_replacement_cannot_keep_a_review() {
         },
         &mut session,
         &ctx,
+        ScriptTransport::default(),
     );
     assert!(panel.review.is_some());
     assert!(panel.pending.is_none());
@@ -119,7 +121,14 @@ fn approval_waits_for_successful_verification_without_executing_the_script() {
     let mut panel = ScriptPanel::default();
     let ctx = Context::default();
     panel.sync_project(&session);
-    panel.handle(Intent::Review(0), &mut session, &ctx).unwrap();
+    panel
+        .handle(
+            Intent::Review(0),
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap();
     let fingerprint = panel.review.as_ref().unwrap().bundle.fingerprint();
     let stamp = session.stamp();
     let manifest = session.document().manifest().clone();
@@ -135,7 +144,11 @@ fn approval_waits_for_successful_verification_without_executing_the_script() {
     assert!(!panel.poll(&mut session, &ctx));
     assert!(panel.review.as_ref().unwrap().approval.is_none());
     assert!(!unapproved_host.is_approved(fingerprint));
-    assert!(panel.handle(Intent::Run, &mut session, &ctx).is_err());
+    assert!(
+        panel
+            .handle(Intent::Run, &mut session, &ctx, ScriptTransport::default())
+            .is_err()
+    );
     assert!(
         panel
             .begin_approval(&session, &ctx, || unreachable!())
@@ -160,7 +173,14 @@ fn failed_sandbox_verification_leaves_the_source_unapproved() {
     let mut panel = ScriptPanel::default();
     let ctx = Context::default();
     panel.sync_project(&session);
-    panel.handle(Intent::Review(0), &mut session, &ctx).unwrap();
+    panel
+        .handle(
+            Intent::Review(0),
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap();
     panel
         .begin_approval(&session, &ctx, || Err("sandbox unavailable".into()))
         .unwrap();
@@ -168,7 +188,11 @@ fn failed_sandbox_verification_leaves_the_source_unapproved() {
 
     assert!(panel.review.as_ref().unwrap().approval.is_none());
     assert!(matches!(&panel.feedback, Some(Err(error)) if error == "sandbox unavailable"));
-    assert!(panel.handle(Intent::Run, &mut session, &ctx).is_err());
+    assert!(
+        panel
+            .handle(Intent::Run, &mut session, &ctx, ScriptTransport::default())
+            .is_err()
+    );
 }
 
 #[test]
@@ -196,7 +220,14 @@ fn stale_results_cannot_approve_a_review() {
         let mut panel = ScriptPanel::default();
         let ctx = Context::default();
         panel.sync_project(&session);
-        panel.handle(Intent::Review(0), &mut session, &ctx).unwrap();
+        panel
+            .handle(
+                Intent::Review(0),
+                &mut session,
+                &ctx,
+                ScriptTransport::default(),
+            )
+            .unwrap();
         let fingerprint = panel.review.as_ref().unwrap().bundle.fingerprint();
         let host = ScriptHost::new(&path).unwrap();
         let unapproved_host = host.clone();
@@ -210,17 +241,38 @@ fn stale_results_cannot_approve_a_review() {
         match change {
             "source" => fs::write(&path, b"// changed").unwrap(),
             "selection" => {
-                panel.handle(Intent::Review(1), &mut session, &ctx).unwrap();
+                panel
+                    .handle(
+                        Intent::Review(1),
+                        &mut session,
+                        &ctx,
+                        ScriptTransport::default(),
+                    )
+                    .unwrap();
                 assert_eq!(panel.review.as_ref().unwrap().bundle.index(), 1);
             }
-            "reload" => panel.handle(Intent::Review(0), &mut session, &ctx).unwrap(),
+            "reload" => panel
+                .handle(
+                    Intent::Review(0),
+                    &mut session,
+                    &ctx,
+                    ScriptTransport::default(),
+                )
+                .unwrap(),
             "project edit" => {
                 session
                     .apply(session.stamp(), &[Command::SetTempo { bpm: 140.0 }])
                     .unwrap();
             }
             "project replacement" => session.replace(session.document().clone()),
-            "revocation" => panel.handle(Intent::Revoke, &mut session, &ctx).unwrap(),
+            "revocation" => panel
+                .handle(
+                    Intent::Revoke,
+                    &mut session,
+                    &ctx,
+                    ScriptTransport::default(),
+                )
+                .unwrap(),
             _ => unreachable!(),
         }
         release.send(Ok(host)).unwrap();
@@ -293,7 +345,11 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
         panel.pending.is_some(),
         "the worker has not finished stopping"
     );
-    assert!(panel.handle(Intent::Run, &mut session, &ctx).is_err());
+    assert!(
+        panel
+            .handle(Intent::Run, &mut session, &ctx, ScriptTransport::default())
+            .is_err()
+    );
 
     sender.send(Err(ScriptError::Cancelled)).unwrap();
     assert!(!panel.poll(&mut session, &ctx));
@@ -314,6 +370,71 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn desktop_run_reads_transport_at_dispatch() {
+    use crate::{Action, Desktop, Workspace};
+
+    let (_directory, _, session) = fixture(
+        br#"tool({can:"read", run() {
+            const {tracks, ...overview} = nota.get_overview();
+            return {overview, transport: nota.get_transport()};
+        }});"#,
+    );
+    let ctx = Context::default();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.workspace = Some(Workspace::new(session.document().clone(), &ctx, false));
+    let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+    let dispatch = |desktop: &mut Desktop, intent| {
+        desktop.dispatch(Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut desktop, Intent::Review(0));
+    dispatch(&mut desktop, Intent::Approve);
+    wait_for_approval(
+        &mut desktop.scripts,
+        &mut desktop.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+
+    desktop.playback.playing = true;
+    desktop.playback.beat = 12.75;
+    desktop.recording.set_loop_record_mode(true).unwrap();
+    dispatch(&mut desktop, Intent::Run);
+    desktop.playback.playing = false;
+    desktop.playback.beat = 16.0;
+    desktop.recording.set_loop_record_mode(false).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while desktop.scripts.pending.is_some() {
+        assert!(Instant::now() < deadline);
+        desktop.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let outcome = &desktop
+        .scripts
+        .feedback
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .outcome;
+    assert_eq!(
+        outcome.result,
+        json!({
+            "overview": {
+                "bpm":120, "playing":true, "positionBeats":12.75,
+                "masterTrackId":0, "tempoAutomated":false
+            },
+            "transport": {
+                "bpm":120, "playing":true, "positionBeats":12.75,
+                "loopEnabled":false, "loopStart":0, "loopEnd":0, "loopRecordReplace":true
+            }
+        })
+    );
+    assert_eq!(outcome.stamp, stamp);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
 fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     use std::time::{Duration, Instant};
 
@@ -324,11 +445,13 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
             nota.set_track_volume({trackId, volume: 0.25});
             nota.set_track_pan({trackId, pan: -0.5});
             nota.set_tempo({bpm: 150 + beat});
-            log('start');
+            const {playing, positionBeats, bpm, loopRecordReplace} = nota.get_transport();
+            log([beat, playing, positionBeats, bpm, loopRecordReplace]);
         });
-        on('transportStop', () => {
+        on('transportStop', ({beat}) => {
+            const {playing, positionBeats, bpm} = nota.get_overview();
+            log([beat, playing, positionBeats, bpm]);
             nota.set_tempo({bpm: 200});
-            log('stop');
         });
         "#,
     );
@@ -353,13 +476,19 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
             },
             session,
             &ctx,
+            ScriptTransport::default(),
         );
+    };
+    let transport = |playing, position_beats| ScriptTransport {
+        playing,
+        position_beats,
+        loop_record_replace: true,
     };
     let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession, playing| {
         let deadline = Instant::now() + Duration::from_secs(3);
         while panel.pending.is_some() {
             assert!(Instant::now() < deadline, "event worker did not stop");
-            panel.poll_with_transport(session, &ctx, playing, 0.0);
+            panel.poll_with_transport(session, &ctx, transport(playing, 0.0));
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -380,13 +509,17 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     wait(&mut panel, &mut session, false);
     dispatch(&mut panel, &mut session, Intent::StartWatch);
     assert!(panel.watch.is_some());
-    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
     assert!(panel.pending.is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, true, 2.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 2.0));
     assert!(panel.pending.is_some());
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(152.0));
+    assert!(matches!(
+        panel.feedback.as_ref(),
+        Some(Ok(result)) if result.outcome.log == ["[2,true,2,152,true]"]
+    ));
     assert_eq!(
         panel.mix_previews(&session),
         &[
@@ -396,24 +529,27 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     );
     assert_eq!(session.document().manifest(), &manifest);
 
-    panel.poll_with_transport(&mut session, &ctx, false, 4.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 4.0));
     assert!(panel.mix_previews(&session).is_empty());
     assert!(preview(&panel, &session).is_none());
     wait(&mut panel, &mut session, false);
-    assert!(matches!(panel.feedback.as_ref(), Some(Ok(result)) if result.outcome.log == ["stop"]));
+    assert!(matches!(
+        panel.feedback.as_ref(),
+        Some(Ok(result)) if result.outcome.log == ["[4,false,4,120]"]
+    ));
     assert!(preview(&panel, &session).is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, true, 1.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 1.0));
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(151.0));
     dispatch(&mut panel, &mut session, Intent::StopWatch);
     assert!(panel.watch.is_none());
-    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
     assert!(panel.pending.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
-    panel.poll_with_transport(&mut session, &ctx, true, 0.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 0.0));
     assert!(panel.pending.is_some());
     // Same call as closing the Scripts panel in the Desktop.
     panel.stop_event_watch();
@@ -422,15 +558,19 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     assert!(panel.feedback.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
-    panel.poll_with_transport(&mut session, &ctx, true, 7.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 7.0));
     assert!(panel.pending.is_some());
-    panel.poll_with_transport(&mut session, &ctx, false, 8.0);
-    panel.poll_with_transport(&mut session, &ctx, true, 9.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 8.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 9.0));
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(159.0));
+    assert!(matches!(
+        panel.feedback.as_ref(),
+        Some(Ok(result)) if result.outcome.log == ["[9,true,0,159,true]"]
+    ));
 
-    panel.poll_with_transport(&mut session, &ctx, false, 10.0);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 10.0));
     assert!(panel.pending.is_some());
     dispatch(&mut panel, &mut session, Intent::Revoke);
     wait(&mut panel, &mut session, false);
@@ -511,6 +651,7 @@ fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
             },
             session,
             &ctx,
+            ScriptTransport::default(),
         );
     }
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -526,6 +667,7 @@ fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
         },
         session,
         &ctx,
+        ScriptTransport::default(),
     );
     assert!(desktop.scripts.watch.is_some());
 

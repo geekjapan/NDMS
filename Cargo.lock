@@ -3377,6 +3377,7 @@ dependencies = [
 name = "ndms-scripts"
 version = "0.1.0"
 dependencies = [
+ "ndms-mcp",
  "ndms-project",
  "ndms-session",
  "rquickjs",

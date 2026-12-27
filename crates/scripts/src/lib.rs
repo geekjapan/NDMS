@@ -38,7 +38,7 @@ use thiserror::Error;
 
 use arrangement::Arrangement;
 use listeners::EventPermit;
-use project_view::{ProjectView, Track, Transport};
+use project_view::{DeviceChain, ProjectView, Track, Transport};
 use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode};
 
 pub struct CheckedJavaScript(String);
@@ -401,6 +401,12 @@ impl ScriptHost {
         }
         let mut ids = Vec::with_capacity(count);
         let mut views = Vec::with_capacity(count);
+        let mut device_budget = project_view::MAX_DEVICES;
+        let master_devices = DeviceChain::capture(
+            &session.document().manifest()["master"]["devices"],
+            "builtinKind",
+            &mut device_budget,
+        );
         for (index, track) in tracks.into_iter().flatten().enumerate() {
             let id = session
                 .track_id(index)
@@ -409,7 +415,15 @@ impl ScriptHost {
                 "track identity exceeds the script range",
             ))?;
             ids.push((public_id, id));
-            views.push(Track::new(public_id, track));
+            let mut view = Track::new(public_id, track);
+            view.group_id = track["groupId"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| session.track_id(index))
+                .and_then(script_track_id)
+                .map_or(-1, i64::from);
+            view.capture_devices(track, &mut device_budget);
+            views.push(view);
         }
         let arrangement = Arrangement::capture(
             &session.document().manifest()["sceneCount"],
@@ -418,6 +432,7 @@ impl ScriptHost {
                 .zip(tracks.into_iter().flatten())
                 .map(|(view, track)| (view.id, track)),
         );
+        let transport = Transport::capture(session, ScriptTransport::default())?;
         let mut reserved = Vec::new();
         let new_track_ids = matches!(mode, RunMode::Run | RunMode::Published { .. }).then(|| {
             let mut public_ids = Vec::new();
@@ -438,7 +453,10 @@ impl ScriptHost {
                 arguments,
                 project: ProjectView {
                     tracks: views,
-                    transport: Transport::new(&session.document().manifest()["transport"]),
+                    transport,
+                    tempo_automated: session.tempo_automated(),
+                    key: session.document().project_key(),
+                    master_devices,
                 },
                 arrangement,
                 new_track_ids,
@@ -496,14 +514,26 @@ impl ScriptHost {
                 let (public_id, reservation) = reserved
                     .next()
                     .ok_or(ScriptError::Input("track creation exceeds its limit"))?;
-                commands.push(Command::CreateReservedTrack {
-                    reservation,
-                    kind,
-                    name: name.into(),
+                commands.push(match edit {
+                    wire::Edit::AddInstrumentTrack { kind } => {
+                        let access = match &run.request.mode {
+                            RunMode::Published { expected } => Some(expected.can),
+                            _ => output.declaration.as_ref().map(|tool| tool.can),
+                        };
+                        if access == Some(ToolAccess::Read) {
+                            return Err(ScriptError::Input("edit needs change capability"));
+                        }
+                        Command::CreateReservedInstrumentTrack { reservation, kind }
+                    }
+                    _ => Command::CreateReservedTrack {
+                        reservation,
+                        kind,
+                        name: name.into(),
+                    },
                 });
                 ids.push((public_id, reservation.id()));
                 if validate_clip_edits {
-                    arrangement.add_track(public_id);
+                    arrangement.add_track(public_id, kind);
                 }
             } else {
                 if validate_clip_edits {
@@ -567,7 +597,15 @@ impl ScriptHost {
         }
         let approvals = self.approvals.lock().unwrap();
         check_approval(&approvals, staged.fingerprint, &staged.approval)?;
-        let stamp = session.commit_preview(preview)?;
+        let stamp = if staged
+            .commands
+            .iter()
+            .any(|op| matches!(op, Command::SetTempo { .. }))
+        {
+            session.commit_tempo_preview(preview)?
+        } else {
+            session.commit_preview(preview)?
+        };
         Ok(staged.into_result(stamp))
     }
 
@@ -614,6 +652,14 @@ struct RunSource {
     review: Option<BundleScript>,
 }
 
+/// Playback state supplied by the owner when dispatching a script.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScriptTransport {
+    pub playing: bool,
+    pub position_beats: f64,
+    pub loop_record_replace: bool,
+}
+
 pub struct ScriptRun {
     request: Request,
     stamp: Stamp,
@@ -623,6 +669,22 @@ pub struct ScriptRun {
     reserved: Vec<(u32, TrackReservation)>,
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
+}
+
+impl ScriptRun {
+    pub fn with_transport(
+        mut self,
+        session: &ProjectSession,
+        live: ScriptTransport,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != session.stamp() {
+            return Err(ScriptError::Input(
+                "the project changed before script dispatch",
+            ));
+        }
+        self.request.project.transport = Transport::capture(session, live)?;
+        Ok(self)
+    }
 }
 
 pub struct StagedRun {

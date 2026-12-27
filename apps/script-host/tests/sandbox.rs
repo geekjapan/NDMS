@@ -88,6 +88,136 @@ fn approved_nota_tool_edits_as_one_undoable_batch() {
 }
 
 #[test]
+fn reference_results_and_errors_match_the_published_interface() {
+    let host = host();
+    let mut session = session();
+    let source = r#"
+        tool({can:"read", run() {
+            for (const [name, call] of [
+                ["absent", () => nota.describe("absent")],
+                ["get_skill", () => nota.get_skill({id:"missing-skill"})],
+                ["get_overview", () => nota.get_overview([])],
+                ["get_transport", () => nota.get_transport({bogus:true})],
+                ["list_returns", () => nota.list_returns(1)],
+                ["check_dsp", () => nota.check_dsp({source:" ".repeat(65537)})],
+            ]) {
+                try { call(); } catch (error) {
+                    if (error.name === "NotaError" && error.tool === name) continue;
+                    throw Error("unexpected error for " + name);
+                }
+                throw Error("accepted " + name);
+            }
+            if (!nota.get_transport(null).bpm) throw Error("null args");
+            const dsp = "export default device({process(l, r) { return [l, r]; }});";
+            if (nota.check_dsp({source:dsp.padEnd(65536)}).length) throw Error("DSP");
+            if (nota.validate_theme({theme:"[]".padEnd(262144)}).valid) throw Error("theme");
+            return nota.list_factory_presets();
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let staged = host
+        .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+        .unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result.as_array().unwrap().len(), 1403);
+}
+
+#[test]
+fn read_tools_share_the_bundled_reference_catalog_without_opening_a_server() {
+    let host = host();
+    let mut session = session();
+    let stamp = session.stamp();
+    let source = r#"
+        tool({can:"read", run() {
+            const failed = [
+                () => nota.get_theme_catalogue({unknown: true}),
+                () => nota.check_dsp({}),
+                () => nota.get_skill({id: "unknown"}),
+                () => nota.search_skills({query: "gain", limit: -1}),
+            ];
+            for (const call of failed) {
+                try { call(); } catch { continue; }
+                throw Error("invalid reference request accepted");
+            }
+            const workflow = nota.list_skills({kind:"workflow"}).workflow.find(id => id === "gain-staging");
+            return {
+                workflow, file: nota.get_skill({id: workflow}).files[0],
+                match: nota.search_skills({query:"gain staging"})[0].id,
+                themes: nota.get_theme_catalogue().tokens.length,
+                valid: nota.validate_theme({theme:"[]"}).valid,
+                dsp: nota.list_dsp_library().find(x => x.name === "mix").args,
+                block: nota.list_patch_blocks().some(x => x.type === "audio.gain"),
+                check: nota.check_dsp({source:"export default device({process(l, r) { return [l, r]; }});"}),
+                kinds: [nota.list_device_kinds(), nota.list_instrument_kinds(), nota.list_midi_fx_kinds()]
+                    .every(items => items.length && items.every(x => typeof x.name === "string")),
+                presets: nota.list_factory_presets().length > 0,
+            };
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let staged = host
+        .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+        .unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "workflow":"gain-staging", "file":"SKILL.md", "match":"gain-staging",
+            "themes":122, "valid":false, "dsp":["a","b","amount"], "block":true,
+            "check":[], "kinds":true, "presets":true,
+        })
+    );
+    assert_eq!(session.stamp(), stamp);
+}
+
+#[test]
+fn catalog_describes_registered_operations_without_exposing_other_tools() {
+    let mut session = session();
+    let host = host();
+    let source = r#"
+        tool({can:"read", run() {
+            const operations = [0].map(() => nota.list())[0];
+            const schemas = operations.map(({name}) => nota.describe(name));
+            for (const [i, {name, description, safety}] of operations.entries()) {
+                if (typeof description !== "string" || !description.trim() || !safety) throw Error(name);
+                if (typeof nota[name] !== "function") throw Error("not registered: " + name);
+                const schema = schemas[i];
+                if (schema.type !== "object" || !schema.properties) throw Error(name);
+            }
+            for (const name of ["user_unapproved", "constructor", "__proto__", "absent"]) {
+                try { nota.describe(name); } catch { continue; }
+                throw Error("unexpected access: " + name);
+            }
+            const schema = nota.describe("set_track_volume");
+            schema.properties.volume.type = "text";
+            return {
+                safety: operations.find(op => op.name === "set_track_volume").safety,
+                mandatory: schema.required,
+                kind: nota.describe("set_track_volume").properties.volume.type,
+                controller: nota.describe("set_clip_controller").properties.points.type,
+                length: nota.describe("add_session_midi_clip").properties.lengthBeats.default,
+            };
+        }});
+    "#;
+    let stamp = session.stamp();
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let staged = host
+        .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+        .unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "safety":"change", "mandatory":["trackId", "volume"], "kind":"number", "controller":"array", "length":4,
+        })
+    );
+    assert_eq!(session.stamp(), stamp);
+}
+
+#[test]
 fn approved_mixer_tool_discovers_returns_and_stages_send_and_color_together() {
     let host = host();
     let mut session = session();
@@ -424,7 +554,7 @@ fn midi_script_creates_appends_reads_moves_and_trims_in_one_undo_step() {
                 created: nota.get_clip_notes({trackId, clipIndex}),
                 linked: nota.get_clip_notes({trackId:linked.id, clipIndex:0}),
                 tools: nota.list().filter(tool => ['get_clip_notes', 'add_notes', 'set_clip_notes']
-                    .includes(tool.name)),
+                    .includes(tool.name)).map(({name, safety}) => ({name, safety})),
             };
         } })
     "#;
@@ -603,7 +733,7 @@ fn script_controller_curves_follow_staged_edits_and_undo_without_touching_their_
                 created: nota.get_clip_controllers(created),
                 peer: nota.get_clip_controllers({...clip,trackId:peer.id}),
                 missing: [50,-1].map(clipIndex => nota.get_clip_controllers({...clip,clipIndex})),
-                tools: nota.list().filter(tool => tool.name.includes('controller')),
+                tools: nota.list().filter(tool => tool.name.includes('controller')).map(({name, safety}) => ({name, safety})),
             };
         }})
     "#;
@@ -821,7 +951,7 @@ fn track_creation_and_mixer_reads_follow_script_order_in_one_undo() {
                 transport: nota.get_transport(),
                 overviewBpm: now.bpm,
                 full,
-                creation: nota.list().filter(t => /^add_(audio|group|return)_track$/.test(t.name)),
+                creation: nota.list().filter(t => /^add_(audio|group|return)_track$/.test(t.name)).map(({name, safety}) => ({name, safety})),
             };
         }});
     "#;
@@ -851,7 +981,10 @@ fn track_creation_and_mixer_reads_follow_script_order_in_one_undo() {
             "duringSolo": [false, true],
             "returns": [["Room", 0], ["Return", 1], ["Return", 2], ["Return", 3]],
             "send": 0.75,
-            "transport": {"bpm": 135, "loopEnabled": true, "loopStart": 0, "loopEnd": 8},
+            "transport": {
+                "bpm": 135, "playing": false, "positionBeats": 0,
+                "loopEnabled": true, "loopStart": 0, "loopEnd": 8, "loopRecordReplace": false
+            },
             "overviewBpm": 135,
             "full": 0,
             "creation": [
@@ -932,4 +1065,98 @@ fn failed_or_cancelled_track_creation_preserves_project_and_redo() {
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
     assert!(session.can_redo());
+}
+
+#[test]
+fn script_transport_reads_dispatch_state_and_staged_changes() {
+    use ndms_scripts::ScriptTransport;
+
+    let host = host();
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["transport"] = json!({"bpm":120, "loopOn":true, "loopStart":4, "loopEnd":16});
+    manifest["master"]["automation"] = json!([{
+        "target": 6, "points": [{"beat":0,"value":100},{"beat":8,"value":144}]
+    }]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let source = r#"
+        tool({can: "change", run({edit}) {
+            const {tracks, ...before} = nota.get_overview();
+            const transport = nota.get_transport();
+            if (!edit) return {before, transport};
+            nota.set_tempo({bpm: 151});
+            nota.set_loop({enabled: false, startBeat: 3, endBeat: 7});
+            const {tracks: afterTracks, ...after} = nota.get_overview();
+            return {before, transport, after, stagedTransport: nota.get_transport()};
+        }})
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let run = |session: &mut ProjectSession, transport, edit| {
+        let run = host
+            .prepare(session, source, json!({"edit": edit}))
+            .unwrap()
+            .with_transport(session, transport)
+            .unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        host.commit(session, staged, &cancel).unwrap().result
+    };
+    let live = ScriptTransport {
+        playing: true,
+        position_beats: 8.0,
+        loop_record_replace: true,
+    };
+    let result = run(&mut session, live, true);
+    assert_eq!(
+        result,
+        json!({
+            "before": {
+                "bpm":144, "playing":true, "positionBeats":8,
+                "masterTrackId":0, "tempoAutomated":true
+            },
+            "transport": {
+                "bpm":144, "playing":true, "positionBeats":8,
+                "loopEnabled":true, "loopStart":4, "loopEnd":16, "loopRecordReplace":true
+            },
+            "after": {
+                "bpm":151, "playing":true, "positionBeats":8,
+                "masterTrackId":0, "tempoAutomated":false
+            },
+            "stagedTransport": {
+                "bpm":151, "playing":true, "positionBeats":8,
+                "loopEnabled":false, "loopStart":3, "loopEnd":7, "loopRecordReplace":true
+            }
+        })
+    );
+
+    let committed = run(&mut session, live, false);
+    assert_eq!(committed["before"], result["after"]);
+    assert_eq!(committed["transport"], result["stagedTransport"]);
+    assert_eq!(
+        session
+            .reenable_automation(session.stamp(), None, None)
+            .unwrap(),
+        1
+    );
+    let following = run(&mut session, live, false);
+    assert_eq!(following["before"]["bpm"], 144);
+    assert_eq!(following["before"]["tempoAutomated"], true);
+
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 129.0 }])
+        .unwrap();
+    let stopped = ScriptTransport {
+        position_beats: 2.5,
+        ..Default::default()
+    };
+    let result = run(&mut session, stopped, false);
+    assert_eq!(
+        result["before"],
+        json!({
+            "bpm":129, "playing":false, "positionBeats":2.5,
+            "masterTrackId":0, "tempoAutomated":false
+        })
+    );
+    assert_eq!(result["transport"]["bpm"], 129.0);
+    assert_eq!(result["transport"]["loopRecordReplace"], false);
 }

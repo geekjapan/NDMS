@@ -6,9 +6,10 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [features]
-worker = ["dep:rquickjs"]
+worker = ["dep:rquickjs", "dep:ndms-mcp"]
 
 [dependencies]
+ndms-mcp = { path = "../mcp", optional = true }
 ndms-project = { path = "../project" }
 ndms-session = { path = "../session" }
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std"], optional = true }

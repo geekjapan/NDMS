@@ -6,10 +6,23 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from inventory import collect, sha256, supplement_notices
+from inventory import collect, collect_notices, sha256, supplement_notices
 
 
 class LocalDependencyTest(unittest.TestCase):
+    def test_native_and_skill_notices_are_part_of_the_package(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as out:
+            files = collect_notices(root, Path(out))
+            self.assertEqual(len(files["vendored_native_notices"]), 3)
+            self.assertEqual(
+                files["bundled_skill_notices"],
+                ["notices/skills/NOTICE.md", "notices/skills/CC-BY-4.0.txt"],
+            )
+            for path in files["bundled_skill_notices"]:
+                original = root / "crates/mcp/resources/skills" / Path(path).name
+                self.assertEqual(sha256(Path(out) / path), sha256(original))
+
     def test_windows_arm_host_carries_upstream_licenses(self):
         root = Path(__file__).resolve().parents[2]
         name = "plughost-formats-winarm"
