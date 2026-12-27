@@ -8,52 +8,60 @@ use crate::edit::{Candidate, list, object, set_bool, set_number, validate_number
 use crate::identity::items;
 use crate::{Command, RecordInput, SessionError, TrackOutput};
 
-const RETURNS: usize = 4;
+pub(crate) const RETURNS: usize = 4;
 const SEND_AUTOMATION: u64 = 5;
 
 pub(crate) fn remap(manifest: &mut Value, positions: &[Option<usize>]) -> Result<(), SessionError> {
     let root = object(manifest, "project")?;
     for track in array(root, "tracks")? {
-        let track = object(track, "track")?;
-        remap_key(track, "groupId", 0, -1, positions)?;
-        remap_key(track, "mainOutput", 0, -1, positions)?;
-        remap_key(track, "midiFrom", 0, -1, positions)?;
-        let old_sources = array(track, "midiFromTracks")?;
-        let mut sources = Vec::with_capacity(old_sources.len());
-        for source in old_sources.iter() {
-            let index = source
-                .as_i64()
-                .ok_or(SessionError::MalformedField("midiFromTracks"))?;
-            if index < 0 {
-                return Err(SessionError::MalformedField("midiFromTracks"));
-            }
-            if let Some(new) = remap_index(index, "midiFromTracks", positions)? {
-                sources.push(json!(new));
-            }
-        }
-        if old_sources.len() != sources.len() && track.contains_key("midiFrom") {
-            track.insert(
-                "midiFrom".into(),
-                sources.first().cloned().unwrap_or(json!(-1)),
-            );
-        }
-        if let Some(Value::Array(values)) = track.get_mut("midiFromTracks") {
-            *values = sources;
-        }
-        if remap_key(track, "recordInput", 2, 0, positions)?
-            && track.get("monitor").and_then(Value::as_bool) == Some(true)
-        {
-            track.insert("monitor".into(), json!(false));
-        }
-        if let Some(instrument) = track.get_mut("instrument").filter(|value| !value.is_null()) {
-            remap_sidechain(instrument, "sidechainSource", "sidechainPart", positions)?;
-        }
-        remap_bus(track, positions)?;
+        remap_track(track, positions, positions)?;
     }
     if let Some(master) = root.get_mut("master").filter(|value| !value.is_null()) {
         remap_bus(object(master, "master")?, positions)?;
     }
     Ok(())
+}
+
+pub(crate) fn remap_track(
+    track: &mut Value,
+    positions: &[Option<usize>],
+    copied: &[Option<usize>],
+) -> Result<(), SessionError> {
+    let track = object(track, "track")?;
+    remap_key(track, "groupId", 0, -1, positions)?;
+    remap_key(track, "mainOutput", 0, -1, copied)?;
+    remap_key(track, "midiFrom", 0, -1, copied)?;
+    let old_sources = array(track, "midiFromTracks")?;
+    let mut sources = Vec::with_capacity(old_sources.len());
+    for source in old_sources.iter() {
+        let index = source
+            .as_i64()
+            .ok_or(SessionError::MalformedField("midiFromTracks"))?;
+        if index < 0 {
+            return Err(SessionError::MalformedField("midiFromTracks"));
+        }
+        if let Some(new) = remap_index(index, "midiFromTracks", copied)? {
+            sources.push(json!(new));
+        }
+    }
+    if old_sources.len() != sources.len() && track.contains_key("midiFrom") {
+        track.insert(
+            "midiFrom".into(),
+            sources.first().cloned().unwrap_or(json!(-1)),
+        );
+    }
+    if let Some(Value::Array(values)) = track.get_mut("midiFromTracks") {
+        *values = sources;
+    }
+    if remap_key(track, "recordInput", 2, 0, positions)?
+        && track.get("monitor").and_then(Value::as_bool) == Some(true)
+    {
+        track.insert("monitor".into(), json!(false));
+    }
+    if let Some(instrument) = track.get_mut("instrument").filter(|value| !value.is_null()) {
+        remap_sidechain(instrument, "sidechainSource", "sidechainPart", positions)?;
+    }
+    remap_bus(track, positions)
 }
 
 fn remap_bus(
@@ -144,7 +152,7 @@ fn array<'a>(
     }
 }
 
-fn return_slot(track: &Value, expected: usize) -> Result<usize, SessionError> {
+pub(crate) fn return_slot(track: &Value, expected: usize) -> Result<usize, SessionError> {
     if track["returnIndex"].is_null() || track["returnIndex"].as_i64() == Some(-1) {
         return Ok(expected);
     }
@@ -197,40 +205,49 @@ pub(crate) fn remove_return(
         return Err(SessionError::MalformedField("returnIndex"));
     }
     for track in tracks {
-        let track = object(track, "track")?;
-        for (key, default) in [("sends", json!(0)), ("sendPre", json!(false))] {
-            if let Some(slots) = track.get_mut(key).filter(|value| !value.is_null()) {
-                let slots = slots
-                    .as_array_mut()
-                    .ok_or(SessionError::MalformedField(key))?;
-                let mut moved = vec![default.clone(); slots.len().max(count).min(RETURNS)];
-                for (old, new) in remap.iter().enumerate() {
-                    if let (Some(new), Some(value)) = (*new, slots.get(old)) {
-                        moved[new] = value.clone();
-                    }
-                }
-                slots.splice(..slots.len().min(RETURNS), moved);
-            }
-        }
-        if let Some(automation) = track.get_mut("automation").filter(|value| !value.is_null()) {
-            let lanes = automation
+        remap_sends(track, &remap, count)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remap_sends(
+    track: &mut Value,
+    remap: &[Option<usize>; RETURNS],
+    count: usize,
+) -> Result<(), SessionError> {
+    let track = object(track, "track")?;
+    for (key, default) in [("sends", json!(0)), ("sendPre", json!(false))] {
+        if let Some(slots) = track.get_mut(key).filter(|value| !value.is_null()) {
+            let slots = slots
                 .as_array_mut()
-                .ok_or(SessionError::MalformedField("automation"))?;
-            let mut kept = Vec::with_capacity(lanes.len());
-            for mut lane in std::mem::take(lanes) {
-                if lane["target"].as_u64() == Some(SEND_AUTOMATION) && lane["chain"].is_null() {
-                    let old = lane["deviceIndex"]
-                        .as_u64()
-                        .and_then(|index| usize::try_from(index).ok())
-                        .and_then(|index| remap.get(index))
-                        .ok_or(SessionError::MalformedField("automation.deviceIndex"))?;
-                    let Some(new) = *old else { continue };
-                    lane["deviceIndex"] = json!(new);
+                .ok_or(SessionError::MalformedField(key))?;
+            let mut moved = vec![default.clone(); slots.len().max(count).min(RETURNS)];
+            for (old, new) in remap.iter().enumerate() {
+                if let (Some(new), Some(value)) = (*new, slots.get(old)) {
+                    moved[new] = value.clone();
                 }
-                kept.push(lane);
             }
-            *lanes = kept;
+            slots.splice(..slots.len().min(RETURNS), moved);
         }
+    }
+    if let Some(automation) = track.get_mut("automation").filter(|value| !value.is_null()) {
+        let lanes = automation
+            .as_array_mut()
+            .ok_or(SessionError::MalformedField("automation"))?;
+        let mut kept = Vec::with_capacity(lanes.len());
+        for mut lane in std::mem::take(lanes) {
+            if lane["target"].as_u64() == Some(SEND_AUTOMATION) && lane["chain"].is_null() {
+                let old = lane["deviceIndex"]
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| remap.get(index))
+                    .ok_or(SessionError::MalformedField("automation.deviceIndex"))?;
+                let Some(new) = *old else { continue };
+                lane["deviceIndex"] = json!(new);
+            }
+            kept.push(lane);
+        }
+        *lanes = kept;
     }
     Ok(())
 }

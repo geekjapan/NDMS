@@ -307,8 +307,22 @@ impl Desktop {
             .workspace
             .as_ref()
             .filter(|w| available && self.playback.studio_ready(&w.session));
+        let piano_preview = ready
+            .filter(|w| self.editor_visible || w.editor.is_floating())
+            .filter(|_| self.export.is_none())
+            .and_then(|w| {
+                let (edit, command) = w.editor.piano_preview()?;
+                Some((&w.session, edit, command))
+            });
         let typing = &mut self.playback.typing;
         let mut control = self.playback.output.as_mut().map(|output| output.control());
+        if let Err(error) =
+            self.playback
+                .piano_preview
+                .update(ctx, control.as_deref_mut(), piano_preview)
+        {
+            self.playback.error = Some(error);
+        }
         typing.bind(control.as_deref_mut(), ready.map(|w| &w.session), keys);
         if let Err(error) = typing.audition(control.as_deref_mut(), ready.and(audition)) {
             self.playback.error = Some(format!("Pattern audition was dropped. {error}"));

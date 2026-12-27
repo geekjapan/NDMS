@@ -196,6 +196,17 @@ impl Effect {
             ));
         }
         let name = self.string(OpCode::GetProductName, 0);
+        let mut bytes = [0u8; 256];
+        let vendor = if self.dispatch(OpCode::GetVendorName, 0, 0, bytes.as_mut_ptr().cast(), 0.0)
+            > 0
+            && let Ok(name) = CStr::from_bytes_until_nul(&bytes)
+        {
+            let value = name.to_string_lossy();
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        } else {
+            None
+        };
         Ok(PluginDescriptor {
             instrument: false,
             id: PluginId::Vst2(id),
@@ -204,6 +215,7 @@ impl Effect {
             } else {
                 name
             },
+            vendor,
             version: unsafe { addr_of!((*raw).version).read() } as u32,
         })
     }
@@ -232,7 +244,8 @@ impl Drop for Effect {
 }
 
 pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
-    Ok(vec![Effect::load(path, None, 48_000)?.descriptor()?])
+    let plugin = Effect::load(path, None, 48_000)?;
+    Ok(vec![plugin.descriptor()?])
 }
 
 pub struct Vst2Unit {

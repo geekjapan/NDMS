@@ -213,6 +213,8 @@ fn persisted_editing_setting_controls_rendered_split_fades() {
 
         app.settings.open();
         let tree = frame(&ctx, &mut app, None);
+        frame(&ctx, &mut app, Some(control(&tree, "Editing")));
+        let tree = frame(&ctx, &mut app, None);
         frame(&ctx, &mut app, Some(control(&tree, SPLIT_SETTING)));
         let tree = frame(&ctx, &mut app, None);
         frame(&ctx, &mut app, Some(control(&tree, "Apply")));

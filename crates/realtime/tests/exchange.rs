@@ -29,6 +29,9 @@ mod group_slots;
 #[path = "exchange/pan_law.rs"]
 mod pan_law;
 
+#[path = "exchange/piano_midi_preview.rs"]
+mod piano_midi_preview;
+
 const RATE: u32 = 48_000;
 const FIRST: GraphStamp = GraphStamp {
     generation: 1,

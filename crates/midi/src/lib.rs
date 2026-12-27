@@ -597,6 +597,80 @@ impl MidiTimeline {
         maximum
     }
 
+    /// Check that the fixed arrangement player can chase a changed timeline from any playhead.
+    pub fn fits_arrangement_chase(&self, frames: u32, seam_releases: usize) -> bool {
+        let frames = u64::from(frames.max(1));
+        let mut first = 0;
+        let mut window_max = 0;
+        let mut sounding = 0usize;
+        let mut chase_max = 0;
+        for (last, entry) in self.arrangement.iter().enumerate() {
+            while entry.frame - self.arrangement[first].frame >= frames {
+                first += 1;
+            }
+            window_max = window_max.max(last + 1 - first);
+            let (id, down) = match entry.event.kind {
+                MidiEventKind::NoteOn { note_id, .. } => (note_id, true),
+                MidiEventKind::NoteOff { note_id, .. } => (note_id, false),
+                _ => continue,
+            };
+            let Some(index) = self
+                .arrangement_notes
+                .get((id >> 32) as usize)
+                .copied()
+                .flatten()
+            else {
+                continue;
+            };
+            let note = &self.tracks[index.track].arrangements[index.clip].notes[index.note];
+            let expression = note
+                .expressions
+                .iter()
+                .filter(|points| !points.is_empty())
+                .count();
+            let switches = note
+                .articulation
+                .as_ref()
+                .filter(|articulation| articulation.momentary)
+                .map_or(0, |articulation| 1 + articulation.actions.len());
+            let cost = 1 + expression + switches;
+            if down {
+                sounding += cost;
+                chase_max = chase_max.max(sounding);
+            } else {
+                sounding = sounding.saturating_sub(cost);
+            }
+        }
+        let (releases, controls, latches) =
+            self.tracks
+                .iter()
+                .fold((0, 0, 0), |(releases, controls, latches), track| {
+                    let clip_controls = track
+                        .arrangements
+                        .iter()
+                        .filter(|clip| clip.active)
+                        .map(|clip| clip.controllers.len())
+                        .sum::<usize>();
+                    let latch = track
+                        .arrangements
+                        .iter()
+                        .filter(|clip| clip.active)
+                        .flat_map(|clip| &clip.notes)
+                        .filter_map(|note| note.articulation.as_ref())
+                        .filter(|articulation| !articulation.momentary)
+                        .map(|articulation| 1 + articulation.actions.len())
+                        .max()
+                        .unwrap_or(0);
+                    (
+                        releases + 2 * track.channels.count_ones() as usize,
+                        controls + track.controllers.len() + clip_controls,
+                        latches + latch,
+                    )
+                });
+        window_max + chase_max + releases.max(seam_releases) + controls + latches
+            <= MAX_BLOCK_EVENTS
+    }
+
     pub fn arrangement_note_length_beats(&self, note_id: u64) -> Option<f64> {
         let source = (note_id >> 32) as usize;
         let index = self.arrangement_notes.get(source).copied().flatten()?;

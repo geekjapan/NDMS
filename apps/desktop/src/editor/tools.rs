@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Note-tool behavior adapted from Nota's PianoRollView.Tools, Copyright (c) 2026 Nota DAW Team and contributors.
 
+mod generate;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{PointerButton, Response};
@@ -9,7 +11,7 @@ use ndms_session::SessionNote;
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Tool {
+pub(super) enum Tool {
     #[default]
     Select,
     Draw,
@@ -60,6 +62,7 @@ const STEPS: [(f64, &str); 5] = [
 ];
 
 pub(super) struct Tools {
+    pub(super) generate: generate::Generate,
     primary: Tool,
     secondary: Tool,
     secondary_held: bool,
@@ -106,6 +109,7 @@ struct PendingSelection {
 impl Default for Tools {
     fn default() -> Self {
         Self {
+            generate: generate::Generate::default(),
             primary: Tool::Select,
             secondary: Tool::Draw,
             secondary_held: false,
@@ -144,11 +148,15 @@ impl Tools {
 
     pub(super) fn reset_target(&mut self) {
         self.cancel();
+        self.generate.close();
         self.pending = None;
         self.note_mutes.0 = None;
     }
 
-    pub(super) fn note_mutes(&mut self, target: SelectedClip<'_>) -> &[bool] {
+    pub(super) fn note_render_state(
+        &mut self,
+        target: SelectedClip<'_>,
+    ) -> (&[bool], &generate::Generate) {
         let stamp = target.session.stamp();
         let (cached_stamp, muted) = &mut self.note_mutes;
         if *cached_stamp != Some(stamp) {
@@ -156,7 +164,26 @@ impl Tools {
             muted.clear();
             muted.extend(array(&target.data["notes"]).iter().map(is_muted));
         }
-        muted
+        (muted, &self.generate)
+    }
+
+    pub(super) fn lane_controls<'a>(
+        &self,
+        grid: EditGrid<'a>,
+        using_secondary: bool,
+    ) -> lanes::controller::gesture::Controls<'a> {
+        lanes::controller::gesture::Controls {
+            grid,
+            tool: if using_secondary {
+                self.secondary
+            } else {
+                self.primary
+            },
+            paint_step: self.paint_step,
+            line_step: self.line_step,
+            shape: Default::default(),
+            single_click_adds_point: false,
+        }
     }
 
     pub(super) fn using_secondary(&mut self, ui: &Ui, focused: bool) -> bool {

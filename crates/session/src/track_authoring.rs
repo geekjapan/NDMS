@@ -4,6 +4,9 @@
 
 use serde_json::json;
 
+mod clipboard;
+pub use clipboard::TrackSnapshot;
+
 use crate::edit::Candidate;
 use crate::{Command, DeviceKind, SessionError, TrackId, TrackKind};
 

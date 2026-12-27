@@ -89,13 +89,6 @@ impl Permissions {
     }
 }
 
-fn catalog_text(text: &str) -> bool {
-    !text.is_empty()
-        && !text
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}'))
-}
-
 fn permissions(op: impl FnOnce(&mut Permissions) -> Result<(), NotaResult>) -> NotaResult {
     guarded(NotaResult::Unknown, || {
         let Ok(mut state) = PERMISSIONS.lock() else {

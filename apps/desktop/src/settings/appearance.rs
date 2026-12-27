@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Rect, Stroke, StrokeKind, pos2, vec2};
+
+use super::{Language, Preferences};
+use crate::theme::{self, Accent, Appearance, ClipStyle, ColorMode, Palette};
+
+#[derive(Default)]
+pub(super) struct Editor {
+    hex: Option<String>,
+    error: Option<&'static str>,
+}
+
+impl Editor {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
+        let lang = draft.language;
+        let tr = |s: &'static str| lang.text(s);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Look"));
+            for (classic, label) in [(false, tr("Current")), (true, tr("Classic"))] {
+                let selected = draft.classic == classic;
+                let choice = ui.selectable_value(&mut draft.classic, classic, label);
+                choice.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        choice.enabled(),
+                        selected,
+                        label,
+                    )
+                });
+            }
+        });
+        let appearance = &mut draft.appearance;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Clips"));
+            for (style, label) in [
+                (ClipStyle::FollowLook, "Follow look"),
+                (ClipStyle::Solid, "Solid"),
+                (ClipStyle::Tinted, "Tinted"),
+            ] {
+                ui.selectable_value(&mut appearance.clip_style, style, tr(label));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Colour theme"));
+            for (mode, label) in [
+                (ColorMode::Dark, "Dark"),
+                (ColorMode::Light, "Light"),
+                (ColorMode::System, "Follow system"),
+            ] {
+                ui.selectable_value(&mut appearance.color_mode, mode, tr(label));
+            }
+        });
+        for (mode, palettes) in [
+            (ColorMode::Dark, Palette::DARK),
+            (ColorMode::Light, Palette::LIGHT),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                for palette in palettes {
+                    let pick = if palette.is_light() {
+                        appearance.light
+                    } else {
+                        appearance.dark.unwrap_or(Palette::StudioDark)
+                    };
+                    let selected = pick == palette
+                        && (appearance.color_mode == ColorMode::System
+                            || appearance.color_mode == mode);
+                    if palette_card(ui, palette, draft.classic, selected).clicked() {
+                        if palette.is_light() {
+                            appearance.light = palette;
+                        } else {
+                            appearance.dark = Some(palette);
+                        }
+                        if appearance.color_mode != ColorMode::System {
+                            appearance.color_mode = mode;
+                        }
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Accent"));
+            for (value, label) in Accent::OPTIONS {
+                ui.selectable_value(&mut appearance.accent, value, tr(label));
+            }
+        });
+        if appearance.accent == Accent::Custom {
+            self.custom_color(ui, appearance, lang);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(tr("Phrase lines"));
+            egui::ComboBox::from_id_salt("arrangement-phrase-lines")
+                .selected_text(tr(draft.phrase_bars.label()))
+                .show_ui(ui, |ui| {
+                    for (bars, name) in crate::edit_grid::PhraseBars::OPTIONS {
+                        ui.selectable_value(&mut draft.phrase_bars, bars, tr(name));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Interface scale"));
+            for scale in theme::SCALES {
+                ui.selectable_value(&mut appearance.scale, scale, format!("{scale}%"));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Text size"));
+            for (step, label) in theme::TEXT_STEPS {
+                ui.selectable_value(&mut appearance.text_step, step, tr(label));
+            }
+        });
+    }
+
+    fn custom_color(&mut self, ui: &mut egui::Ui, appearance: &mut Appearance, lang: Language) {
+        ui.horizontal(|ui| {
+            let label = ui.label(lang.text("Hex colour"));
+            let mut color = appearance.custom_accent;
+            if ui
+                .color_edit_button_srgb(&mut color)
+                .labelled_by(label.id)
+                .changed()
+            {
+                self.apply_color(appearance, color);
+                self.hex = None;
+            }
+            let current = appearance.custom_accent;
+            let hex = self.hex.get_or_insert_with(|| {
+                format!("#{:02X}{:02X}{:02X}", current[0], current[1], current[2])
+            });
+            let input = theme::text_edit(ui, egui::TextEdit::singleline(hex).desired_width(68.))
+                .labelled_by(label.id);
+            if input.lost_focus() {
+                if let Some(candidate) = parse_hex(hex) {
+                    self.apply_color(appearance, candidate);
+                } else {
+                    self.error = Some("Use three or six hexadecimal digits.");
+                }
+            }
+        });
+        if let Some(error) = self.error {
+            ui.label(lang.text(error));
+        }
+    }
+
+    fn apply_color(&mut self, appearance: &mut Appearance, color: [u8; 3]) {
+        self.error = theme::invalid_custom_accent(color);
+        if self.error.is_none() {
+            appearance.custom_accent = color;
+        }
+    }
+}
+
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let text = text.trim();
+    let text = text.strip_prefix('#').unwrap_or(text);
+    if !matches!(text.len(), 3 | 6) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let color = u32::from_str_radix(text, 16).ok()?;
+    if text.len() == 3 {
+        Some([
+            ((color >> 8) as u8 & 15) * 17,
+            ((color >> 4) as u8 & 15) * 17,
+            (color as u8 & 15) * 17,
+        ])
+    } else {
+        Some([(color >> 16) as u8, (color >> 8) as u8, color as u8])
+    }
+}
+
+fn palette_card(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    classic: bool,
+    selected: bool,
+) -> egui::Response {
+    let response =
+        ui.add(egui::Button::selectable(selected, palette.label()).min_size(vec2(142., 58.)));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            response.enabled(),
+            selected,
+            palette.label(),
+        )
+    });
+    let [base, canvas, panel, ink, accent, first, second] = palette.sample(classic);
+    let art = response.rect.shrink(4.);
+    let preview = Rect::from_min_max(art.min, pos2(art.right(), art.bottom() - 16.));
+    let painter = ui.painter();
+    painter.rect_filled(art, 3., base);
+    let sidebar = preview.left() + preview.width() * 0.21;
+    painter.rect_filled(
+        Rect::from_min_max(pos2(sidebar, preview.top() + 7.), preview.max),
+        0.,
+        canvas,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(preview.min, pos2(sidebar, preview.bottom())),
+        0.,
+        panel,
+    );
+    let start = sidebar + 8.;
+    let top = preview.top() + 9.;
+    painter.rect_filled(
+        Rect::from_min_size(pos2(start, top), vec2(42., 7.)),
+        2.,
+        first,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(pos2(start + 35., top + 9.), vec2(33., 7.)),
+        2.,
+        second,
+    );
+    painter.vline(start + 21., preview.y_range(), Stroke::new(1., accent));
+    painter.text(
+        pos2(art.center().x, art.bottom() - 7.),
+        egui::Align2::CENTER_CENTER,
+        palette.label(),
+        theme::readable(11.),
+        ink,
+    );
+    if selected || response.has_focus() {
+        let color = if response.has_focus() {
+            theme::color(theme::AMBER)
+        } else {
+            ui.visuals().selection.stroke.color
+        };
+        painter.rect_stroke(
+            response.rect,
+            4.,
+            Stroke::new(1., color),
+            StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_accent_accepts_hex_but_refuses_grey_and_state_colours() {
+        let mut appearance = Appearance::default();
+        let mut editor = Editor::default();
+        editor.apply_color(&mut appearance, parse_hex("#a3f").unwrap());
+        assert_eq!(appearance.custom_accent, [0xAA, 0x33, 0xFF]);
+        assert!(editor.error.is_none());
+
+        for invalid in ["#777777", "#F06A6E"] {
+            editor.apply_color(&mut appearance, parse_hex(invalid).unwrap());
+            assert!(editor.error.is_some());
+            assert_eq!(appearance.custom_accent, [0xAA, 0x33, 0xFF]);
+        }
+        for malformed in ["#1234", "#１12", "orange"] {
+            assert!(parse_hex(malformed).is_none());
+        }
+    }
+}

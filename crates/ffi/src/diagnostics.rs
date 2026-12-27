@@ -17,6 +17,16 @@ pub struct NotaStereoMeasure {
     correlation: f32,
 }
 
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NotaStereoMeasure>() == 20 && align_of::<NotaStereoMeasure>() == 4);
+    assert!(offset_of!(NotaStereoMeasure, balance) == 8);
+    assert!(offset_of!(NotaStereoMeasure, correlation) == 16);
+    assert!(offset_of!(NotaStereoMeasure, level_db) == 4);
+    assert!(offset_of!(NotaStereoMeasure, track_id) == 0);
+    assert!(offset_of!(NotaStereoMeasure, width) == 12);
+};
+
 impl NotaStereoMeasure {
     fn new(track_id: i32, sample: StereoMeasure) -> Self {
         Self {

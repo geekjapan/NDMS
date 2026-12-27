@@ -118,10 +118,7 @@ impl ToolDeclaration {
         Ok(())
     }
 
-    pub(crate) fn validate_arguments(
-        &self,
-        arguments: &Map<String, Value>,
-    ) -> Result<(), &'static str> {
+    pub fn validate_arguments(&self, arguments: &Map<String, Value>) -> Result<(), &'static str> {
         if arguments.iter().any(|(name, value)| {
             !self
                 .params

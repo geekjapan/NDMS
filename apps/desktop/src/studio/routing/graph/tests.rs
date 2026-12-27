@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+
+use eframe::egui::{self, accesskit};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, ProjectSession, SessionError};
+use serde_json::json;
+
+use crate::settings::Language;
+use crate::studio::{StudioInput, StudioState};
+
+fn project(tracks: serde_json::Value) -> ProjectDocument {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = tracks;
+    document.with_manifest(manifest).unwrap()
+}
+
+struct Surface {
+    ctx: egui::Context,
+    tree: accesskit::TreeUpdate,
+    studio: StudioState,
+}
+
+impl Surface {
+    fn new(session: &ProjectSession) -> Self {
+        Self::with_studio(session, StudioState::default())
+    }
+
+    fn with_studio(session: &ProjectSession, mut studio: StudioState) -> Self {
+        let ctx = egui::Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let (_, tree) = frame(&ctx, &mut studio, session, vec![]);
+        let mut surface = Self { ctx, tree, studio };
+        if !surface.studio.routing.open {
+            surface.click(session, "Routing graph");
+            surface.frame(session, vec![]);
+        }
+        surface
+    }
+
+    fn frame(&mut self, session: &ProjectSession, events: Vec<egui::Event>) -> StudioInput {
+        let (input, tree) = frame(&self.ctx, &mut self.studio, session, events);
+        self.tree = tree;
+        input
+    }
+
+    fn node(&self, name: &str) -> (accesskit::NodeId, &accesskit::Node) {
+        self.tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(name))
+            .map(|(id, node)| (*id, node))
+            .unwrap_or_else(|| panic!("missing graph control {name}"))
+    }
+
+    fn click(&mut self, session: &ProjectSession, name: &str) -> StudioInput {
+        let target = self.node(name).0;
+        self.frame(
+            session,
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                },
+            )],
+        )
+    }
+
+    fn bounds(&self, name: &str) -> egui::Rect {
+        let bounds = self.node(name).1.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    }
+
+    fn drag(&mut self, session: &ProjectSession, from: egui::Pos2, to: egui::Pos2) -> Vec<Command> {
+        let mut commands = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(from)],
+            vec![pointer(from, true)],
+            vec![egui::Event::PointerMoved(from.lerp(to, 0.5))],
+            vec![egui::Event::PointerMoved(to)],
+            vec![pointer(to, false)],
+        ] {
+            commands.extend(self.frame(session, events).commands);
+        }
+        commands
+    }
+
+    fn patch(&mut self, session: &ProjectSession, from: &str, to: &str) -> Vec<Command> {
+        self.drag(
+            session,
+            self.bounds(from).center(),
+            self.bounds(to).center(),
+        )
+    }
+}
+
+fn frame(
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    session: &ProjectSession,
+    events: Vec<egui::Event>,
+) -> (StudioInput, accesskit::TreeUpdate) {
+    let mut input = StudioInput::default();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1120.0, 860.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                input =
+                    studio.show_modular(ui, session, session.track_id(0), None, Language::English);
+            });
+        },
+    );
+    (input, output.platform_output.accesskit_update.unwrap())
+}
+
+fn pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn patches_main_send_and_sidechain_through_session_validation_and_undo() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":0, "name":"Source"},
+        {"type":0, "name":"Sink", "devices":[{"name":"Compressor", "builtinKind":1}]},
+        {"type":2, "name":"Room", "returnIndex":0}
+    ])));
+    let mut graph = Surface::new(&session);
+    assert!(graph.click(&session, "Sink · Output").select_track == session.track_id(1));
+    for (source, target, field, expected) in [
+        (
+            "Source · Output · Main out",
+            "Sink · Input · Audio in",
+            "/0/mainOutput",
+            json!(1),
+        ),
+        (
+            "Source · Output · Send out",
+            "Room · Input · Audio in",
+            "/0/sends/0",
+            json!(1.0),
+        ),
+        (
+            "Source · Output · Sidechain out",
+            "Compressor · Sidechain in",
+            "/1/devices/0/sidechainSource",
+            json!(0),
+        ),
+    ] {
+        graph.frame(&session, vec![]);
+        let before = session.document().manifest().clone();
+        let commands = graph.patch(&session, source, target);
+        assert_eq!(commands.len(), 1, "{source} → {target}");
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"].pointer(field),
+            Some(&expected)
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+
+    let commands = graph.patch(&session, "Source · Output · Main out", "Master · Audio in");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(session.document().manifest()["tracks"][0]["mainOutput"], -2);
+    session.undo(session.stamp()).unwrap();
+    graph.frame(&session, vec![]);
+
+    let commands = graph.patch(
+        &session,
+        "Source · Output · Send out",
+        "Sink · Input · Audio in",
+    );
+    assert!(commands.is_empty());
+    let commands = graph.patch(
+        &session,
+        "Source · Output · Main out",
+        "Sink · Input · Audio in",
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    graph.frame(&session, vec![]);
+    let commands = graph.patch(
+        &session,
+        "Sink · Output · Main out",
+        "Source · Input · Audio in",
+    );
+    let stamp = session.stamp();
+    assert_eq!(commands.len(), 1);
+    assert!(matches!(
+        session.apply(stamp, &commands),
+        Err(SessionError::InvalidEdit(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest()["tracks"][0]["mainOutput"], 1);
+}
+
+#[test]
+fn midi_patch_preserves_other_sources_and_can_be_disconnected() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":1, "name":"Keys", "midiEffects":[{"name":"Transpose","kind":0}]},
+        {"type":1, "name":"Pads"},
+        {"type":1, "name":"Lead", "instrument":{"kind":0,"name":"Lead voice"}, "midiFromTracks":[1]}
+    ])));
+    let mut graph = Surface::new(&session);
+    let source = "Transpose · MIDI out";
+    let target = "Lead voice · MIDI in";
+    let commands = graph.patch(&session, source, target);
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][2]["midiFromTracks"],
+        json!([1, 0])
+    );
+    graph.frame(&session, vec![]);
+    let pos = graph.bounds(source).center();
+    for pressed in [true, false] {
+        graph.frame(
+            &session,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Secondary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    graph.frame(&session, vec![]);
+    let disconnect = graph.click(&session, "Disconnect Lead voice");
+    assert_eq!(disconnect.commands.len(), 1);
+    session
+        .apply(session.stamp(), &disconnect.commands)
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][2]["midiFromTracks"],
+        json!([1])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][2]["midiFromTracks"],
+        json!([1, 0])
+    );
+}
+
+#[test]
+fn dragged_and_resized_node_is_cosmetic_and_follows_track_through_save_as() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let source = root.join("Input.nota");
+    let destination = root.join("Copy.nota");
+    let project = project(json!([{"name":"Guitar", "type":0}, {"name":"Keys", "type":0}]));
+    let saved = ndms_storage::save_as(&project, &source).unwrap();
+    fs::write(
+        source.join("modular-global-layout.json"),
+        br#"{"Nodes":{"0/-1/-1/5/-1":[205,45,3],"rack-future":[1,2]},"Scale":0.85,"PanX":12,"PanY":34,"Future":{"valid":true}}"#,
+    ).unwrap();
+    let ctx = egui::Context::default();
+    let mut desktop = crate::Desktop::empty(None, Vec::new());
+    desktop.replace(saved, &ctx);
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::MoveTrack { track, index: 1 }])
+        .unwrap();
+    let mut graph = Surface::with_studio(session, std::mem::take(&mut desktop.studio));
+    let stamp_before_layout = session.stamp();
+    let header = graph.bounds("Guitar · Output");
+    let grip = graph.bounds("Resize Guitar · Output").center();
+    let delta = egui::vec2(42.0, 20.0);
+    assert!(
+        graph
+            .drag(session, header.center(), header.center() + delta)
+            .is_empty()
+    );
+    let moved = graph.bounds("Guitar · Output");
+    assert_eq!(moved.min, header.min + delta);
+    let delta_size = egui::vec2(34.0, 16.0);
+    assert!(
+        graph
+            .drag(session, grip + delta, grip + delta + delta_size)
+            .is_empty()
+    );
+    let resized = graph.bounds("Guitar · Output");
+    assert_eq!(resized.width(), header.width() + delta_size.x);
+    assert_eq!(session.stamp(), stamp_before_layout);
+    desktop.studio = graph.studio;
+    assert!(desktop.save_to(&ctx, &destination, false));
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&fs::read(destination.join("modular-global-layout.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["Future"], json!({"valid":true}));
+    assert_eq!(sidecar["Nodes"]["rack-future"], json!([1, 2]));
+    assert_eq!(sidecar["Scale"], 0.85);
+    assert_eq!(sidecar["PanX"], 12);
+    assert!(sidecar["Nodes"]["0/-1/-1/5/-1"].is_null());
+    assert_eq!(sidecar["Nodes"]["1/-1/-1/5/-1"], json!([247.0, 65.0, 3]));
+
+    let reopened = ProjectSession::new(ProjectDocument::open(&destination).unwrap());
+    assert_eq!(
+        reopened.document().manifest()["tracks"][1]["name"],
+        "Guitar"
+    );
+    let reopen = Surface::new(&reopened);
+    assert_eq!(reopen.bounds("Guitar · Output"), resized);
+    assert!(!reopened.is_dirty());
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let unchanged = reopened.document().manifest().clone();
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        let mut graph = Surface::with_studio(session, std::mem::take(&mut desktop.studio));
+        let header = graph.bounds("Guitar · Output").center();
+        assert!(
+            graph
+                .drag(session, header, header + egui::vec2(30.0, 15.0))
+                .is_empty()
+        );
+        assert!(!session.is_dirty());
+        let expected = graph.bounds("Guitar · Output");
+        desktop.studio = graph.studio;
+        assert!(desktop.save_working_copy(&ctx));
+        let reopened = ProjectSession::new(ProjectDocument::open(&destination).unwrap());
+        assert_eq!(reopened.document().manifest(), &unchanged);
+        assert_eq!(Surface::new(&reopened).bounds("Guitar · Output"), expected);
+    }
+}
+
+#[test]
+fn invalid_layout_does_not_prevent_save_or_replace_the_original_sidecar() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("Input.nota");
+    let destination = root.path().join("Copy.nota");
+    let saved =
+        ndms_storage::save_as(&project(json!([{"name":"Guitar", "type":0}])), &source).unwrap();
+    let sidecar = "modular-global-layout.json";
+    let invalid = b"{broken sidecar";
+    fs::write(source.join(sidecar), invalid).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut desktop = crate::Desktop::empty(None, Vec::new());
+    desktop.replace(saved, &ctx);
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    let mut graph = Surface::new(session);
+    let header = graph.bounds("Guitar · Output").center();
+    assert!(
+        graph
+            .drag(session, header, header + egui::vec2(35.0, 0.0))
+            .is_empty()
+    );
+    desktop.studio = graph.studio;
+
+    assert!(desktop.save_to(&ctx, &destination, false));
+    assert!(
+        desktop
+            .notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("routing layout could not be saved")
+    );
+    assert_eq!(fs::read(source.join(sidecar)).unwrap(), invalid);
+    assert_eq!(fs::read(destination.join(sidecar)).unwrap(), invalid);
+    assert!(ProjectDocument::open(&destination).is_ok());
+}

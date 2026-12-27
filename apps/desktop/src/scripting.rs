@@ -9,8 +9,8 @@ use eframe::egui::{self, Context, ScrollArea, Ui};
 use ndms_mcp::{McpServer, SamplePublication, ThemeReadPublication};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
-    BundleScript, BundleScriptKind, Cancellation, ListenerSession, RunResult, ScriptError,
-    ScriptHost, ScriptInspection, ScriptRun, ScriptTransport, StagedRun, ToolAccess,
+    BundleScript, BundleScriptKind, Cancellation, Fingerprint, ListenerSession, RunResult,
+    ScriptError, ScriptHost, ScriptInspection, ScriptRun, ScriptTransport, StagedRun, ToolAccess,
     ToolDeclaration, review_session_script,
 };
 use ndms_session::{ProjectSession, Stamp};
@@ -51,6 +51,49 @@ pub(crate) struct ScriptAction {
     intent: Intent,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct PaletteTool {
+    pub(crate) title: String,
+    pub(crate) declaration: ToolDeclaration,
+    stamp: Stamp,
+    index: usize,
+    fingerprint: Fingerprint,
+}
+
+impl PaletteTool {
+    #[cfg(test)]
+    pub(crate) fn synthetic_form(session: &ProjectSession, declaration: ToolDeclaration) -> Self {
+        Self {
+            title: declaration.name.clone(),
+            declaration,
+            stamp: session.stamp(),
+            index: 0,
+            fingerprint: Fingerprint::of("// synthetic").unwrap(),
+        }
+    }
+
+    pub(crate) fn run(self, arguments: serde_json::Map<String, Value>) -> ScriptAction {
+        ScriptAction {
+            stamp: self.stamp,
+            intent: Intent::RunPalette {
+                tool: self,
+                arguments,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl ScriptAction {
+    pub(crate) fn synthetic_form_arguments(&self) -> Option<&serde_json::Map<String, Value>> {
+        if let Intent::RunPalette { arguments, .. } = &self.intent {
+            Some(arguments)
+        } else {
+            None
+        }
+    }
+}
+
 enum Intent {
     New,
     Edit(usize),
@@ -70,8 +113,15 @@ enum Intent {
     WithdrawKept(Arc<ScriptPublication>),
     ToggleSourceShare,
     Run,
+    RunPalette {
+        tool: PaletteTool,
+        arguments: serde_json::Map<String, Value>,
+    },
     Cancel,
-    ResolveDestroy { id: u64, confirm: bool },
+    ResolveDestroy {
+        id: u64,
+        confirm: bool,
+    },
     StartWatch,
     StopWatch,
 }
@@ -134,6 +184,7 @@ struct RunInputs {
     versions: Option<Weak<()>>,
     session: scene_capture::Snapshot,
     appearance: Option<ThemeReadPublication>,
+    expected_tool: Option<ToolDeclaration>,
 }
 
 struct Pending {
@@ -179,7 +230,17 @@ impl Pending {
                         }
                         None => Ok(run),
                     });
-                let _ = sender.send(result.and_then(|run| host.execute(run, &worker_cancel)));
+                let result = result
+                    .and_then(|run| host.execute(run, &worker_cancel))
+                    .and_then(|staged| {
+                        if let Some(expected) = &inputs.expected_tool
+                            && staged.declaration() != Some(expected)
+                        {
+                            return Err(ScriptError::Input("reviewed tool declaration changed"));
+                        }
+                        Ok(staged)
+                    });
+                let _ = sender.send(result);
                 wake.request_repaint();
             })
             .map_err(|error| error.to_string())?;
@@ -348,6 +409,26 @@ impl ScriptPanel {
             self.confirmation = None;
             self.feedback = None;
         }
+    }
+
+    pub(crate) fn palette_tool(&self, session: &ProjectSession) -> Option<PaletteTool> {
+        let review = self.review.as_ref()?;
+        let fingerprint = review.bundle.fingerprint();
+        let inspection = review.inspection.as_ref()?;
+        if self.busy()
+            || !review.approval.as_ref()?.is_approved(fingerprint)
+            || inspection.fingerprint != fingerprint
+            || review.verify(session).is_err()
+        {
+            return None;
+        }
+        Some(PaletteTool {
+            title: display_source(review.bundle.name()),
+            declaration: inspection.tool.clone()?,
+            stamp: session.stamp(),
+            index: review.bundle.index(),
+            fingerprint,
+        })
     }
 
     pub(crate) fn mcp_publications(&self) -> impl Iterator<Item = &Arc<ScriptPublication>> + Clone {
@@ -1162,21 +1243,33 @@ impl ScriptPanel {
                 host.verify_sandbox().map_err(|error| error.to_string())?;
                 Ok(host)
             })?,
-            Intent::Inspect | Intent::Run => {
+            Intent::Inspect | Intent::Run | Intent::RunPalette { .. } => {
                 if self.busy() {
                     return Err("Script approval, execution, or event watch is in progress.".into());
                 }
+                let inspect = matches!(intent, Intent::Inspect);
+                let (expected_tool, supplied_arguments) =
+                    if let Intent::RunPalette { tool, arguments } = intent {
+                        if self.palette_tool(session).as_ref() != Some(&tool) {
+                            return Err("The reviewed tool changed or its approval ended.".into());
+                        }
+                        tool.declaration.validate_arguments(&arguments)?;
+                        (Some(tool.declaration), Some(Value::Object(arguments)))
+                    } else {
+                        (None, None)
+                    };
                 let review = self.verified_review(session)?;
                 let host = review
                     .approval
                     .clone()
                     .ok_or("Approve these bytes first.")?;
-                let inspect = matches!(intent, Intent::Inspect);
                 let run = if inspect {
                     review.inspection = None;
                     review.publication = None;
                     review.share_source = false;
                     host.prepare_bundle_inspection(session, &review.bundle)
+                } else if let Some(arguments) = supplied_arguments {
+                    host.prepare_bundle(session, &review.bundle, arguments)
                 } else {
                     let arguments = serde_json::from_str(&review.arguments)
                         .map_err(|error| format!("Invalid script arguments. {error}"))?;
@@ -1203,8 +1296,14 @@ impl ScriptPanel {
                     if inspect {
                         RunInputs::default()
                     } else {
+                        let versions = if expected_tool.is_none() {
+                            review.share_versions.as_ref().map(Arc::downgrade)
+                        } else {
+                            None
+                        };
                         RunInputs {
-                            versions: review.share_versions.as_ref().map(Arc::downgrade),
+                            expected_tool,
+                            versions,
                             ..capture(session)
                         }
                     },

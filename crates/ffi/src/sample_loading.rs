@@ -100,6 +100,19 @@ pub struct NotaStreamingStats {
     rt_underruns: i64,
 }
 
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NotaStreamingStats>() == 64 && align_of::<NotaStreamingStats>() == 8);
+    assert!(offset_of!(NotaStreamingStats, active_streams) == 0);
+    assert!(offset_of!(NotaStreamingStats, pages_faulted) == 32);
+    assert!(offset_of!(NotaStreamingStats, pages_served_async) == 40);
+    assert!(offset_of!(NotaStreamingStats, pages_served_sync) == 48);
+    assert!(offset_of!(NotaStreamingStats, resident_sample_bytes) == 24);
+    assert!(offset_of!(NotaStreamingStats, rt_underruns) == 56);
+    assert!(offset_of!(NotaStreamingStats, stream_cache_bytes) == 16);
+    assert!(offset_of!(NotaStreamingStats, stream_threshold_bytes) == 8);
+};
+
 fn sample_usage(engine: &Engine) -> (u64, u64) {
     let mut seen = HashSet::new();
     let mut bytes = 0_u64;

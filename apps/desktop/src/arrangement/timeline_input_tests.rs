@@ -335,6 +335,7 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
 
     ui.app.settings.open();
     for label in [
+        "Editing",
         "Single click",
         "Label every note in the piano roll",
         "Open the detail panel when you select a track or clip",

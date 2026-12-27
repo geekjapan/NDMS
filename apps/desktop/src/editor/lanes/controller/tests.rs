@@ -202,6 +202,24 @@ fn text(output: &FullOutput, caption: &str) -> Rect {
         })
 }
 
+fn divider(output: &FullOutput, label: &str) -> Pos2 {
+    let picker = text(output, label);
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::LineSegment { points: [a, b], .. }
+                if b.x - a.x > 700.0 && a.y == b.y && a.y < picker.top() =>
+            {
+                Some(*a)
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap()
+        + vec2(40.0, 0.0)
+}
+
 fn graph(output: &FullOutput, name: &str) -> Rect {
     let caption = text(output, &format!("{name} controller lane"));
     output
@@ -238,7 +256,7 @@ fn controller_lanes_edit_hide_and_restore_independent_data_and_heights() {
         .unwrap();
     let edits = roll.click(at(brightness, 2.0, 0.5));
     assert!(
-        matches!(edits.as_slice(), [Command::SetControllerPoint { controller: 74, clip, .. }] if *clip == expected_clip)
+        matches!(edits.as_slice(), [Command::ReplaceClipControllerCurve { controller: 74, clip, .. }] if *clip == expected_clip)
     );
     roll.apply(edits);
 
@@ -251,7 +269,7 @@ fn controller_lanes_edit_hide_and_restore_independent_data_and_heights() {
         &clipped.shape, Shape::Circle(circle) if circle.center.distance(new) < 1.0 && circle.radius == 4.0
     )));
     let edits = roll.pointer(new, false);
-    assert_eq!(edits.len(), 2);
+    assert_eq!(edits.len(), 1);
     let before_move = roll.clip(0).clone();
     roll.apply(edits);
     let curves = &roll.clip(0)["controllers"];
@@ -271,23 +289,7 @@ fn controller_lanes_edit_hide_and_restore_independent_data_and_heights() {
         "one undo restores the whole gesture"
     );
 
-    // A lane's divider precedes its controller picker row.
-    let output = roll.frame(Vec::new()).0;
-    let picker = text(&output, MOD);
-    let grip = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            Shape::LineSegment { points: [a, b], .. }
-                if b.x - a.x > 700.0 && a.y == b.y && a.y < picker.top() =>
-            {
-                Some(*a)
-            }
-            _ => None,
-        })
-        .max_by(|a, b| a.y.total_cmp(&b.y))
-        .unwrap()
-        + vec2(40.0, 0.0);
+    let grip = divider(&roll.frame(Vec::new()).0, MOD);
     assert!(roll.pointer(grip, true).is_empty());
     let grown = grip - vec2(0.0, 25.0);
     assert!(roll.frame(vec![Event::PointerMoved(grown)]).1.is_empty());
@@ -402,14 +404,10 @@ fn controller_lanes_cancel_stale_gestures_and_delete_only_the_focused_controller
     let edits = roll.key(Key::Delete);
     assert!(matches!(
         edits.as_slice(),
-        [Command::SetControllerPoint {
-            controller: 1,
-            value: None,
-            ..
-        }]
+        [Command::ReplaceClipControllerCurve { controller: 1, points, .. }] if points.is_empty()
     ));
     roll.apply(edits);
-    assert_eq!(roll.clip(1)["controllers"][0]["beats"], json!([]));
+    assert_eq!(roll.clip(1)["controllers"], json!([]));
     assert_eq!(roll.clip(0)["controllers"][0], first["controllers"][0]);
 }
 
@@ -452,4 +450,193 @@ fn controller_lanes_scroll_in_a_short_piano_roll() {
     assert!(output.shapes.iter().all(|shape| {
         !matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == "+ lane")
     }));
+}
+
+fn drag(roll: &mut Roll, from: Pos2, via: &[Pos2], to: Pos2) -> Vec<Command> {
+    assert!(roll.pointer(from, true).is_empty());
+    for &pos in via.iter().chain([&to]) {
+        assert!(roll.frame(vec![Event::PointerMoved(pos)]).1.is_empty());
+    }
+    roll.pointer(to, false)
+}
+
+fn lane_data(roll: &Roll, cc: u16) -> &Value {
+    roll.clip(0)["controllers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["ctl"] == cc && lane["channel"] != 4)
+        .unwrap()
+}
+
+#[test]
+fn controller_lanes_bend_straighten_move_and_clear_clip_curves() {
+    let mut roll = Roll::new(Page::Expression, [806.0, 780.0]);
+    let clip = roll
+        .session
+        .clip_id(roll.selection.track, ClipKind::Midi, 0)
+        .unwrap();
+    roll.apply(vec![Command::ReplaceClipControllerCurve {
+        clip,
+        controller: 74,
+        points: vec![
+            (
+                1.0,
+                ndms_session::AutomationPoint {
+                    value: 0.2,
+                    curve: 0.0,
+                },
+            ),
+            (
+                3.0,
+                ndms_session::AutomationPoint {
+                    value: 0.8,
+                    curve: 0.0,
+                },
+            ),
+        ],
+    }]);
+    let rect = roll.lane(BRIGHTNESS);
+    let before = roll.clip(0).clone();
+    let edits = drag(&mut roll, at(rect, 2.0, 0.5), &[], at(rect, 2.0, 0.74));
+    assert_eq!(edits.len(), 1);
+    roll.apply(edits);
+    assert_eq!(lane_data(&roll, 74)["beats"], json!([1.0, 3.0]));
+    assert_eq!(lane_data(&roll, 74)["values"], json!([0.2, 0.8]));
+    let curve = lane_data(&roll, 74)["curves"][0].as_f64().unwrap();
+    assert!(curve > 0.5);
+    let bent = roll.clip(0).clone();
+    let edits = drag(&mut roll, at(rect, 1.0, 0.2), &[], at(rect, 0.5, 0.25));
+    roll.apply(edits);
+    assert_eq!(lane_data(&roll, 74)["curves"][0], json!(curve));
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.clip(0), &bent);
+    let midpoint = at(rect, 2.0, 0.74);
+    assert!(roll.click(midpoint).is_empty());
+    let edits = roll.click(midpoint);
+    roll.apply(edits);
+    assert_eq!(lane_data(&roll, 74)["curves"], json!([0.0, 0.0]));
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.clip(0), &bent);
+
+    roll.frame(vec![
+        Event::PointerMoved(midpoint),
+        Event::PointerButton {
+            pos: midpoint,
+            button: PointerButton::Secondary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    roll.frame(vec![Event::PointerButton {
+        pos: midpoint,
+        button: PointerButton::Secondary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    let output = roll.frame(Vec::new()).0;
+    let edits = roll.click(text(&output, "Clear controller").center());
+    roll.apply(edits);
+    assert_eq!(
+        roll.clip(0)["controllers"],
+        json!(&before["controllers"].as_array().unwrap()[..2])
+    );
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.clip(0), &bent);
+}
+
+#[test]
+fn controller_lanes_draw_move_resize_and_delete_pedal_blocks() {
+    let mut roll = Roll::new(Page::Expression, [806.0, 780.0]);
+    roll.button("+ lane");
+    roll.button("+ lane");
+    let rect = roll.lane("Sustain · CC 64");
+    let edits = drag(&mut roll, at(rect, 0.5, 0.5), &[], at(rect, 1.5, 0.5));
+    roll.apply(edits);
+    assert_eq!(lane_data(&roll, 64)["beats"], json!([0.0, 0.5, 1.5]));
+    assert_eq!(lane_data(&roll, 64)["values"], json!([0.0, 1.0, 0.0]));
+
+    let edits = drag(&mut roll, at(rect, 1.0, 0.5), &[], at(rect, 1.5, 0.5));
+    roll.apply(edits);
+    assert_eq!(lane_data(&roll, 64)["beats"], json!([0.0, 1.0, 2.0]));
+    let edits = drag(&mut roll, at(rect, 2.0, 0.5), &[], at(rect, 2.5, 0.5));
+    roll.apply(edits);
+    assert_eq!(lane_data(&roll, 64)["beats"], json!([0.0, 1.0, 2.5]));
+    let before_delete = roll.clip(0).clone();
+    assert!(roll.click(at(rect, 1.75, 0.5)).is_empty());
+    let edits = roll.key(Key::Delete);
+    roll.apply(edits);
+    assert!(
+        !roll.clip(0)["controllers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["ctl"] == 64
+                && p["values"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.as_f64().unwrap() >= 0.5))
+    );
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.clip(0), &before_delete);
+}
+
+#[test]
+fn controller_lanes_piano_tools_commit_curve_and_erasure_in_single_edits() {
+    let mut roll = Roll::new(Page::Clip, [980.0, 900.0]);
+    roll.button("Lanes");
+    let rect = roll.lane(BRIGHTNESS);
+    let point = at(rect, 1.0, 0.35);
+    assert!(roll.click(point).is_empty());
+    let edits = roll.click(point);
+    roll.apply(edits);
+    assert_eq!(lane_data(&roll, 74)["beats"], json!([1.0]));
+
+    assert!(roll.key(Key::Num4).is_empty());
+    roll.button("Curve");
+    let rect = roll.lane(BRIGHTNESS);
+    let edits = drag(&mut roll, at(rect, 2.0, 0.2), &[], at(rect, 3.5, 0.8));
+    roll.apply(edits);
+    assert_eq!(
+        &lane_data(&roll, 74)["curves"].as_array().unwrap()[2..],
+        &[json!(0.6), json!(0.0)]
+    );
+    let before_erase = roll.clip(0).clone();
+    assert!(roll.key(Key::Num5).is_empty());
+    let rect = roll.lane(BRIGHTNESS);
+    let edits = drag(&mut roll, at(rect, 1.5, 0.2), &[], at(rect, 2.4, 0.2));
+    roll.apply(edits);
+    assert_eq!(
+        lane_data(&roll, 74)["beats"].as_array().unwrap().len() + 1,
+        before_erase["controllers"][2]["beats"]
+            .as_array()
+            .unwrap()
+            .len()
+    );
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.clip(0), &before_erase);
+}
+
+#[test]
+fn controller_lanes_fold_with_the_divider_and_reopen_at_the_saved_height() {
+    let mut roll = Roll::new(Page::Clip, [980.0, 900.0]);
+    roll.button("Lanes");
+    let original = roll.lane(BRIGHTNESS).height();
+    let grip = divider(&roll.frame(Vec::new()).0, BRIGHTNESS);
+    assert!(drag(&mut roll, grip, &[], grip + vec2(0.0, original)).is_empty());
+    assert!(!roll.editor.controller_lanes.roll_open);
+
+    let mut preferences = Preferences::default();
+    preferences.controller_lanes = roll.editor.controller_lanes.clone();
+    let mut storage = Store::default();
+    eframe::set_value(&mut storage, "preferences", &preferences);
+    roll.editor = Editor {
+        page: Page::Clip,
+        controller_lanes: Preferences::load(Some(&storage)).controller_lanes,
+        ..Editor::default()
+    };
+    assert!(!roll.editor.controller_lanes.roll_open);
+    roll.button("▴");
+    assert_eq!(roll.lane(BRIGHTNESS).height(), original);
 }

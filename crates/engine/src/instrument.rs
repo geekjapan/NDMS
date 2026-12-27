@@ -23,6 +23,7 @@ use crate::{
 };
 
 const PLAYER_EVENTS: usize = 16_384;
+const PREVIEW_RELEASE_EVENTS_PER_TRACK: usize = 32;
 pub(crate) const MAX_MIDI_SOURCES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,6 +380,8 @@ pub(crate) struct MidiRender {
     pub timeline: MidiTimeline,
     pub player: MidiPlayer,
     mode: Schedule,
+    preview_capacity: bool,
+    preview_releases: Vec<MidiEvent>,
     dispatched_stops: bool,
     loop_releases: Option<Vec<MidiEvent>>,
     release_at_seam: bool,
@@ -397,6 +400,23 @@ pub(crate) struct MidiRender {
     pub(crate) routed_capture: RoutedMidiCapture,
 }
 
+pub(crate) fn input_capacity(
+    timeline: &MidiTimeline,
+    loop_releases: Option<&[MidiEvent]>,
+) -> Result<usize, RenderError> {
+    let seam_capacity = loop_releases
+        .unwrap_or_default()
+        .chunk_by(|left, right| left.track == right.track)
+        .map(<[_]>::len)
+        .max()
+        .unwrap_or(0);
+    timeline
+        .arrangement_max_track_events(MIX_FRAMES as u32 + 1)
+        .max(PLAYER_EVENTS)
+        .checked_add(LIVE_MIDI_CAPACITY + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK))
+        .ok_or(RenderError::MidiCapacity)
+}
+
 impl MidiRender {
     pub fn new(
         timeline: MidiTimeline,
@@ -407,19 +427,11 @@ impl MidiRender {
         (sources, loop_releases): (Vec<Vec<usize>>, Option<Vec<MidiEvent>>),
         key_sources: impl Iterator<Item = usize>,
     ) -> Result<Self, RenderError> {
-        let seam_capacity = loop_releases.as_ref().map_or(0, |releases| {
-            releases
-                .chunk_by(|left, right| left.track == right.track)
-                .map(<[_]>::len)
-                .max()
-                .unwrap_or(0)
-        });
-        let input = timeline
-            .arrangement_max_track_events(MIX_FRAMES as u32 + 1)
-            .max(PLAYER_EVENTS)
-            .checked_add(LIVE_MIDI_CAPACITY)
-            .and_then(|input| input.checked_add(seam_capacity))
-            .ok_or(RenderError::MidiCapacity)?;
+        let input = input_capacity(&timeline, loop_releases.as_deref())?;
+        let preview_capacity = timeline.fits_arrangement_chase(
+            MIX_FRAMES as u32 + 2,
+            loop_releases.as_ref().map_or(0, Vec::len),
+        );
         let player = if audio {
             timeline.new_player_with_audio()
         } else {
@@ -436,6 +448,12 @@ impl MidiRender {
             timeline,
             player,
             mode: Schedule::Indexed,
+            preview_capacity,
+            preview_releases: allocated(
+                tracks
+                    .len()
+                    .saturating_mul(PREVIEW_RELEASE_EVENTS_PER_TRACK),
+            )?,
             dispatched_stops: false,
             loop_releases,
             release_at_seam: false,
@@ -453,6 +471,37 @@ impl MidiRender {
             routes: MidiRoutes::new(sources, input.max(output), key_sources)?,
             routed_capture: RoutedMidiCapture::default(),
         })
+    }
+
+    pub(crate) fn can_swap_preview(&self, prepared: &crate::MidiPreview) -> bool {
+        self.mode != Schedule::Session
+            && (!prepared.preview
+                || self.preview_capacity && prepared.input_events <= self.input.capacity())
+    }
+
+    pub(crate) fn swap_preview(
+        &mut self,
+        prepared: &mut crate::MidiPreview,
+        frame: u64,
+        phase: f64,
+    ) {
+        use std::mem::swap;
+        if self.preview_releases.is_empty() {
+            self.timeline.release_events(|event| {
+                self.preview_releases.push(event);
+            });
+        }
+        swap(&mut self.timeline, &mut prepared.timeline);
+        swap(&mut self.player, &mut prepared.player);
+        swap(&mut self.loop_releases, &mut prepared.loop_releases);
+        self.live.reset(false);
+        if let Some(routes) = &mut self.routes {
+            routes.reset(false);
+        }
+        self.player.seek_with_phase(frame, phase);
+        self.mode = Schedule::Chase;
+        self.dispatched_stops = false;
+        self.release_at_seam = false;
     }
 
     pub(crate) fn start_session_only(&mut self, frame: u64) {
@@ -532,6 +581,7 @@ impl MidiRender {
 
     pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
         self.release_at_seam = false;
+        self.preview_releases.clear();
         self.live.reset(release);
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
@@ -1071,6 +1121,7 @@ impl MidiRender {
 
     pub fn finish_block(&mut self) {
         self.release_at_seam = false;
+        self.preview_releases.clear();
         if self.mode == Schedule::Chase && !self.player.has_articulation_holds() {
             self.mode = Schedule::Indexed;
         }
@@ -1090,6 +1141,15 @@ impl MidiRender {
         if self.live.preview {
             // The transport is stopped. Only the live input runs through this graph.
         } else if self.uses_player() {
+            let first = self
+                .preview_releases
+                .partition_point(|event| event.track < track);
+            for &event in self.preview_releases[first..]
+                .iter()
+                .take_while(|event| event.track == track)
+            {
+                overflow |= !push_bounded(&mut self.input, event);
+            }
             let first = self
                 .ordered
                 .partition_point(|(_, event)| event.track < track);

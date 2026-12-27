@@ -159,6 +159,142 @@ fn map_click_selects_and_drag_updates_pan_and_volume_in_one_undo() {
     assert!(!session.can_undo());
 }
 
+fn key(key: egui::Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn map_drag_changes_pcm_before_commit_and_escape_restores_it() {
+    use ndms_engine::MixTarget;
+
+    let ctx = context();
+    let session = ProjectSession::new(project());
+    let mut renderer = Renderer::prepare_with_sources(
+        session.document(),
+        48_000,
+        [(
+            0,
+            Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25, 0.25]; 4096],
+            }),
+            0,
+        )],
+        &Default::default(),
+        StreamingPolicy::Memory,
+        &Default::default(),
+    )
+    .unwrap();
+    let frame = |events| {
+        let time = ctx.input(|input| input.time) + 0.1;
+        plot_frame(&ctx, &session, None, input(events, time, Modifiers::NONE))
+    };
+    let render = |renderer: &mut Renderer| renderer.render(128, 64).unwrap().frames[127];
+    let original = render(&mut renderer);
+    assert!(original[0] > 0.05 && original[1] > 0.05);
+    let stamp = session.stamp();
+    let (output, _) = frame(vec![]);
+    let p = node_center(&output, "Stereo Map · Lead");
+    frame(vec![
+        Event::PointerMoved(p),
+        primary(p, true, Modifiers::NONE),
+    ]);
+    let target = p - vec2(570.0, 65.0);
+    let (_, drag) = frame(vec![Event::PointerMoved(target)]);
+    assert!(drag.commands.is_empty());
+
+    let node = NodeId::Track(0);
+    let track = session.track_id(0).unwrap();
+    let touches: Vec<_> = mix_previews(&ctx, stamp).collect();
+    assert_eq!(
+        touches,
+        [(Fader::Pan(track), -1.0), (Fader::Volume(track), 1.5)]
+    );
+    for (mix, (_, value)) in [MixTarget::Pan(node), MixTarget::Volume(node)]
+        .into_iter()
+        .zip(touches)
+    {
+        renderer.preview_mix(mix, Some(value as f32)).unwrap();
+    }
+    let preview = render(&mut renderer);
+    assert!(
+        (preview[0] - 0.375).abs() < 1e-6 && preview[1].abs() < 1e-6,
+        "{preview:?}"
+    );
+    assert!(!session.can_undo());
+
+    let (_, cancel) = frame(vec![key(egui::Key::Escape, Modifiers::NONE)]);
+    assert!(cancel.commands.is_empty());
+    assert_eq!(mix_previews(&ctx, stamp).count(), 0);
+    renderer.preview_mix(MixTarget::Pan(node), None).unwrap();
+    renderer.preview_mix(MixTarget::Volume(node), None).unwrap();
+    assert_eq!(render(&mut renderer), original);
+    let (_, release) = frame(vec![primary(target, false, Modifiers::NONE)]);
+    assert!(release.commands.is_empty());
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn option_click_types_pan_then_tabs_to_db_in_one_undo() {
+    let ctx = context();
+    let mut session = ProjectSession::new(project());
+    let frame = |session: &ProjectSession, events, modifiers| {
+        let time = ctx.input(|input| input.time) + 0.1;
+        plot_frame(&ctx, session, None, input(events, time, modifiers))
+    };
+    let (output, _) = frame(&session, vec![], Modifiers::NONE);
+    let p = node_center(&output, "Stereo Map · Lead");
+    frame(
+        &session,
+        vec![Event::PointerMoved(p), primary(p, true, Modifiers::ALT)],
+        Modifiers::ALT,
+    );
+    let (_, opened) = frame(
+        &session,
+        vec![primary(p, false, Modifiers::ALT)],
+        Modifiers::ALT,
+    );
+    assert!(opened.commands.is_empty());
+    assert!(egui::Popup::is_any_open(&ctx));
+    frame(&session, vec![Event::Text("L30".into())], Modifiers::NONE);
+    frame(
+        &session,
+        vec![key(egui::Key::Tab, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    frame(
+        &session,
+        vec![
+            key(egui::Key::A, Modifiers::COMMAND),
+            Event::Text("−6 dB".into()),
+        ],
+        Modifiers::COMMAND,
+    );
+    let (_, action) = frame(
+        &session,
+        vec![key(egui::Key::Enter, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert_eq!(action.commands.len(), 2);
+    session
+        .apply_manual(session.stamp(), &action.commands)
+        .unwrap();
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(track["pan"], -0.3);
+    assert!((track["volume"].as_f64().unwrap() - 0.501_187_233_627_272_2).abs() < 1e-12);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(track["pan"], 0.2);
+    assert_eq!(track["volume"], 0.8);
+}
+
 #[test]
 fn master_map_handle_selects_without_editing_at_its_linear_gain_position() {
     let ctx = context();

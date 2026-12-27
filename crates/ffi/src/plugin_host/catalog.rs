@@ -194,6 +194,24 @@ impl Catalog {
     }
 }
 
+fn catalog_text(text: &str) -> bool {
+    !text.is_empty()
+        && !text
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}'))
+}
+
+fn vendor_name(descriptor: &ndms_plugins::PluginDescriptor) -> &str {
+    if descriptor.id == ndms_plugins::PluginId::AppleLowPass {
+        return "Apple";
+    }
+    descriptor
+        .vendor
+        .as_deref()
+        .filter(|name| catalog_text(name))
+        .unwrap_or_default()
+}
+
 impl Entry {
     fn from_xml(text: &str, node: roxmltree::Node<'_, '_>) -> Option<Self> {
         let attr = |name| node.attribute(name).unwrap_or_default();
@@ -228,19 +246,21 @@ impl Entry {
 
     fn scanned(descriptor: ndms_plugins::PluginDescriptor, binary: Option<&Path>) -> Self {
         use ndms_plugins::PluginId;
-        let (format, vendor) = match descriptor.id {
-            PluginId::AppleLowPass => ("AudioUnit", "Apple"),
-            PluginId::Vst2(_) => ("VST2", ""),
-            PluginId::Vst3(_) => ("VST3", ""),
+        let format = match descriptor.id {
+            PluginId::AppleLowPass => "AudioUnit",
+            PluginId::Vst2(_) => "VST2",
+            PluginId::Vst3(_) => "VST3",
         };
+        let vendor = vendor_name(&descriptor).to_owned();
         let identifier = descriptor.id.to_string();
         let name = descriptor.name;
         let instrument = descriptor.instrument;
         let category = if instrument { "Instrument" } else { "Effect" };
         let path = binary.and_then(Path::to_str).unwrap_or("");
         let xml = format!(
-            "<PLUGIN name=\"{}\" format=\"{format}\" manufacturer=\"{vendor}\" category=\"{category}\" isInstrument=\"{}\" notaId=\"{identifier}\" version=\"{}\" file=\"{}\"/>",
+            "<PLUGIN name=\"{}\" format=\"{format}\" manufacturer=\"{}\" category=\"{category}\" isInstrument=\"{}\" notaId=\"{identifier}\" version=\"{}\" file=\"{}\"/>",
             escape(&name),
+            escape(&vendor),
             i32::from(instrument),
             descriptor.version,
             escape(path),
@@ -249,11 +269,36 @@ impl Entry {
             identifier,
             name,
             format: format.to_owned(),
-            vendor: vendor.to_owned(),
+            vendor,
             category: category.into(),
             instrument,
             xml: Some(xml),
         }
+    }
+}
+
+#[test]
+fn scanned_vendor_round_trips_as_an_xml_attribute_without_changing_identity() {
+    use ndms_plugins::{PluginDescriptor, PluginId};
+    for (vendor, expected) in [
+        (Some("Studio & \"音\" <A>"), "Studio & \"音\" <A>"),
+        (Some("bad\0name"), ""),
+        (None, ""),
+    ] {
+        let descriptor = PluginDescriptor {
+            instrument: false,
+            id: PluginId::Vst2(42),
+            name: "Gain".into(),
+            vendor: vendor.map(str::to_owned),
+            version: 1,
+        };
+        let entry = Entry::scanned(descriptor, None);
+        assert_eq!(entry.vendor, expected);
+        let text = entry.xml.unwrap();
+        let doc = roxmltree::Document::parse(&text).unwrap();
+        let restored = Entry::from_xml(&text, doc.root_element()).unwrap();
+        assert_eq!(restored.vendor, expected);
+        assert_eq!(restored.identifier, entry.identifier);
     }
 }
 
@@ -445,7 +490,7 @@ pub(super) fn remember_verified_binary(
             identifier,
             name: descriptor.name.clone(),
             format: format.into(),
-            vendor: String::new(),
+            vendor: vendor_name(descriptor).to_owned(),
             category: if descriptor.instrument {
                 "Instrument"
             } else {

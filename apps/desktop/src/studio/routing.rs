@@ -11,22 +11,18 @@ use crate::theme::{self, PANEL, WARNING};
 
 use super::{StudioInput, index, label, project_tracks, track_name};
 
+mod graph;
+
+pub(super) use graph::Editor as RoutingEditor;
+
 struct Strip<'a> {
     id: TrackId,
     name: String,
     data: &'a Value,
 }
 
-pub(super) fn show(
-    ui: &mut Ui,
-    session: &ProjectSession,
-    selected_track: Option<TrackId>,
-    cue_output: Option<&str>,
-    language: Language,
-) -> StudioInput {
-    let tr = |s: &'static str| language.text(s);
-    let mut input = StudioInput::default();
-    let strips = project_tracks(session)
+fn strips(session: &ProjectSession) -> Vec<Strip<'_>> {
+    project_tracks(session)
         .iter()
         .enumerate()
         .filter_map(|(index, data)| {
@@ -36,7 +32,20 @@ pub(super) fn show(
                 data,
             })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+pub(super) fn show(
+    editor: &mut RoutingEditor,
+    ui: &mut Ui,
+    session: &ProjectSession,
+    selected_track: Option<TrackId>,
+    cue_output: Option<&str>,
+    language: Language,
+) -> StudioInput {
+    let tr = |s: &'static str| language.text(s);
+    let mut input = StudioInput::default();
+    let strips = strips(session);
     let selected = selected_track.and_then(|id| strips.iter().find(|strip| strip.id == id));
     theme::panel(PANEL, 10, 7).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -45,8 +54,23 @@ pub(super) fn show(
                 let picker = ui.label(theme::secondary(tr("Track")));
                 track_picker(ui, picker.id, &strips, selected, &mut input);
             }
+            if ui
+                .selectable_label(editor.open, tr("Routing graph"))
+                .clicked()
+            {
+                if editor.open {
+                    editor.close();
+                } else {
+                    editor.open = true;
+                }
+            }
         });
     });
+
+    if editor.open {
+        editor.show(ui, session, &strips, selected_track, &mut input);
+        return input;
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("modular-routing")

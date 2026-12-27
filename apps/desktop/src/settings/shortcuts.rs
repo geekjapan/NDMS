@@ -119,7 +119,10 @@ impl Preferences {
     fn reset_conflicts(&self, id: Shortcut) -> Vec<(Shortcut, Slot)> {
         Slot::ALL
             .into_iter()
-            .filter_map(|slot| Some((slot, slot.default_binding(id)?)))
+            .filter_map(|slot| {
+                let binding = slot.default_binding(id)?;
+                (self.slot_binding(id, slot) != Some(binding)).then_some((slot, binding))
+            })
             .flat_map(|(slot, binding)| self.conflicts_for(id, slot, binding))
             .filter(|&(other, _)| id != other)
             .collect()
@@ -216,6 +219,7 @@ pub(super) enum Edit {
 #[derive(Default)]
 pub(super) struct Editor {
     pub(super) edit: Option<Edit>,
+    capture_row: Option<egui::Rect>,
     filter: String,
     edited_only: bool,
 }
@@ -225,18 +229,33 @@ impl Editor {
         self.edit.is_some()
     }
 
-    pub(super) fn capture(&mut self, ctx: &Context) {
-        if self.filter_focused(ctx) {
-            return;
-        }
-        let Some(Edit::Capture(id, slot, proposed)) = self.edit else {
+    pub(super) fn capture(&mut self, ctx: &Context, prefs: &mut Preferences) {
+        let Some(edit) = self.edit else {
             return;
         };
+        let Edit::Capture(id, slot, proposed) = edit else {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.edit = None;
+            }
+            return;
+        };
+        if self.filter_focused(ctx)
+            || ctx.input(|input| {
+                !input.focused
+                    || input.events.iter().any(|event| match event {
+                        Event::WindowFocused(false) => true,
+                        Event::PointerButton {
+                            pos, pressed: true, ..
+                        } => self.capture_row.is_some_and(|row| !row.contains(*pos)),
+                        _ => false,
+                    })
+            })
+        {
+            self.edit = None;
+            return;
+        }
         let ctx_has_focus = ctx.memory(|memory| memory.focused().is_some());
         let next = ctx.input_mut(|input| {
-            if !input.focused {
-                return None;
-            }
             let mut next = None;
             input.events.retain(|event| match event {
                 Event::Key {
@@ -251,14 +270,20 @@ impl Editor {
                             && !modifiers.command
                             && !modifiers.alt
                             && !modifiers.ctrl)
-                            || (*key == Key::Enter && ctx_has_focus))
+                            || (*key == Key::Enter
+                                && *modifiers == Modifiers::NONE
+                                && ctx_has_focus))
                     {
                         return true;
                     }
                     next.get_or_insert((*key, *modifiers));
                     false
                 }
-                Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) => false,
+                Event::Key { pressed: true, .. }
+                | Event::Text(_)
+                | Event::Copy
+                | Event::Cut
+                | Event::Paste(_) => false,
                 _ => true,
             });
             next
@@ -266,6 +291,18 @@ impl Editor {
         if let Some((key, modifiers)) = next {
             if key == Key::Escape && modifiers == Modifiers::NONE {
                 self.edit = None;
+                return;
+            }
+            if key == Key::Enter
+                && modifiers == Modifiers::NONE
+                && let Some(binding) = proposed
+                && binding.logical_key != Key::Enter
+            {
+                if valid_capture(id, slot, binding)
+                    && prefs.conflicts_for(id, slot, binding).is_empty()
+                {
+                    self.confirm(prefs);
+                }
                 return;
             }
             let normalized = Modifiers {
@@ -359,12 +396,14 @@ impl Editor {
                 ui.label(tr("Reset all shortcuts?"));
                 if ui.button(tr("Reset")).clicked() {
                     self.confirm(prefs);
+                    ui.ctx().request_repaint();
                 }
                 if ui.button(tr("Cancel")).clicked() {
                     self.edit = None;
                 }
             });
         }
+        self.capture_row = None;
         egui::ScrollArea::vertical().max_height(275.0).show(ui, |ui| {
             let mut shown = false;
             for (id, name, _) in commands() {
@@ -374,6 +413,7 @@ impl Editor {
                     continue;
                 }
                 shown = true;
+                let top = ui.cursor().top();
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label(tr(name));
                     for slot in Slot::ALL {
@@ -403,12 +443,22 @@ impl Editor {
                         let defaults = Slot::ALL.into_iter().filter_map(|slot| slot.default_binding(id))
                             .map(|binding| ui.ctx().format_shortcut(&binding)).collect::<Vec<_>>().join(" / ");
                         ui.colored_label(theme::WARNING, format!("• {} {defaults}", tr("Default")));
-                        if ui.button(tr("Reset")).clicked() {
+                        if !id.is_fixed() && ui.button(tr("Reset")).clicked() {
                             self.edit = Some(Edit::Reset(id));
+                            if prefs.reset_conflicts(id).is_empty() {
+                                self.confirm(prefs);
+                                ui.ctx().request_repaint();
+                            }
                         }
                     }
                 });
                 self.show_edit(ui, prefs, id);
+                if matches!(self.edit, Some(Edit::Capture(current, ..)) if current == id) {
+                    let mut row = ui.clip_rect();
+                    row.min.y = row.min.y.max(top);
+                    row.max.y = row.max.y.min(ui.min_rect().bottom());
+                    self.capture_row = Some(row);
+                }
             }
             if !self.edited_only {
                 for (name, keys) in [
@@ -496,12 +546,14 @@ impl Editor {
                 .clicked()
             {
                 self.confirm(prefs);
+                ui.ctx().request_repaint();
             }
             if ui.button(tr("Cancel")).clicked() {
                 self.edit = None;
             }
             if clear && ui.button(tr("Clear")).clicked() {
                 self.clear(prefs);
+                ui.ctx().request_repaint();
             }
         });
     }

@@ -62,6 +62,7 @@ mod session_slots;
 pub use session_slots::{SessionAudioDuration, warped_audio_length};
 mod studio;
 mod track_authoring;
+pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
 pub use clip_edit::audio_warp_editable;

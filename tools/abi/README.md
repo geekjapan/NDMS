@@ -131,18 +131,20 @@ C と固定版 .NET を別プロセスで実行する。コア試験も実行し
 
 Apple AULowpass と AppKit 専用の試験は Linux の対象外。ラックでは認可した VST3 Gain のパラメータ、状態と PCM を確認し、Note で音源を検査する。実際の窓の証拠は [編集窓プローブ](portable_editor_probe.md) で同じ SHA-256 のライブラリを別途検査して記録する。
 
-## Linux と Windows の公開 ABI を静的に監査する
+## 6 対象の公開 ABI を静的に監査する
 
-Linux の aarch64／x86-64 ELF と Windows x64／arm64 の PE を、Clang と LLVM のツールで調べる。各ターゲット向けの C 宣言 1,264 件と構造体 53 件の型・サイズ・整列・フィールド位置を、固定版 Nota ヘッダーの macOS arm64 向けコンパイル結果と照合する。元の C# のインポート名も固定版から読み取る。Linux と Windows で公開する NDMS 拡張は、スキャン 3 件、ラックエフェクト 4 件、ラックインストゥルメント 4 件、トラックエフェクト 4 件と、選択構造体 3 件を照合する。トラックエフェクトの選択型はラック音源の構造体に別名を付けている。
+macOS arm64／x86_64 の Mach-O、Linux aarch64／x86_64 の ELF、Windows x64／arm64 の PE を調べる。各ターゲット向けの C 宣言 1,264 件と構造体 53 件の型・サイズ・整列・フィールド位置を、固定版 Nota ヘッダーの macOS arm64 向けコンパイル結果と照合する。元の C# のインポート名も固定版から読み取る。macOS 向けの NDMS 拡張は、Apple 純正 AU の許可 1 件、ラックインストゥルメントとトラックエフェクト各 4 件、選択構造体 1 件を照合する。Linux と Windows で公開する NDMS 拡張は、スキャン 3 件、ラックエフェクト 4 件、ラックインストゥルメント 4 件、トラックエフェクト 4 件と、選択構造体 3 件を照合する。トラックエフェクトの選択型はラック音源の構造体に別名を付けている。
 
 ```bash
+python3 tools/abi/portable_contract.py --source ../nota \
+  --library "$mac_library" --target arm64-apple-darwin > "$out/mac-static.json"
 python3 tools/abi/portable_contract.py --source ../nota \
   --library "$linux_library" --target aarch64-unknown-linux-gnu > "$out/linux-static.json"
 python3 tools/abi/portable_contract.py --source ../nota \
   --library "$windows_library" --target x86_64-w64-windows-gnu > "$out/windows-static.json"
 ```
 
-Linux x86-64 では `x86_64-unknown-linux-gnu`、Windows MSVC では `x86_64-pc-windows-msvc` または `aarch64-pc-windows-msvc` を指定する。Arm64 の Rust ターゲット `aarch64-pc-windows-gnullvm` に対応する Clang の指定は `aarch64-w64-windows-gnu`。Clang、`llvm-nm`、`llvm-readobj` は `--clang`、`--nm`、`--coff-reader` で変更できる。公開名、宣言、構造体の欠落・追加・不一致があれば終了値 1、対象ファイルやツールが不正なら 2。JSON にはライブラリの SHA-256 と対象トリプルを記録する。
+macOS の検査には `nm -arch` が使える環境が必要。Intel 版は `x86_64-apple-darwin` を指定する。Linux x86-64 では `x86_64-unknown-linux-gnu`、Windows MSVC では `x86_64-pc-windows-msvc` または `aarch64-pc-windows-msvc` を指定する。Arm64 の Rust ターゲット `aarch64-pc-windows-gnullvm` に対応する Clang の指定は `aarch64-w64-windows-gnu`。Clang、`llvm-nm`、`llvm-readobj` は `--clang`、`--nm`、`--coff-reader` で変更できる。公開名、宣言、構造体の欠落・追加・不一致があれば終了値 1、対象ファイルやツールが不正なら 2。JSON にはライブラリの SHA-256 と対象トリプルを記録する。
 
 このコマンドの `static_complete` は、ファイルの公開名と C ヘッダーの検査結果を示す。PE の公開テーブルからは関数の実体や転送先を検証できない。C の構造体レイアウトを調べるため、ライブラリ内部の Rust 表現との照合には別の証拠が必要になる。`runtime` は `not_run` になり、C や .NET の呼出し証跡が必要な既存監査とは独立して使える。
 

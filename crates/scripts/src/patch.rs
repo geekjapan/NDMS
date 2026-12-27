@@ -8,7 +8,122 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::ScriptError;
-use crate::wire::{DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, READ_OPERATIONS, operation_fields};
+use crate::wire::{
+    DESTROY_OPERATIONS, EDIT_OPERATIONS, MAX_EDITS, MAX_SOURCE, READ_OPERATIONS, operation_fields,
+};
+
+pub const MAX_TOOL_PATCH_BLOCKS: usize = 512;
+pub const MAX_TOOL_PATCH_WIRES: usize = 2048;
+
+#[derive(Clone, Copy)]
+pub struct ToolPatchPorts {
+    pub event_input: bool,
+    pub event_outputs: &'static [&'static str],
+    pub value_inputs: &'static [&'static str],
+    pub value_outputs: &'static [&'static str],
+    pub inline_fields: &'static [&'static str],
+}
+
+const fn ports(
+    event_input: bool,
+    event_outputs: &'static [&'static str],
+    value_inputs: &'static [&'static str],
+    value_outputs: &'static [&'static str],
+    inline_fields: &'static [&'static str],
+) -> ToolPatchPorts {
+    ToolPatchPorts {
+        event_input,
+        event_outputs,
+        value_inputs,
+        value_outputs,
+        inline_fields,
+    }
+}
+
+const BINARY: ToolPatchPorts = ports(false, &[], &["a", "b"], &["out"], &[]);
+const OPERATOR: ToolPatchPorts = ports(false, &[], &["a", "b"], &["out"], &["op"]);
+const LITERAL: ToolPatchPorts = ports(false, &[], &[], &["out"], &["value"]);
+
+const BUILTIN_BLOCKS: &[(&str, ToolPatchPorts)] = &[
+    ("event.run", ports(false, &["fired"], &[], &[], &[])),
+    (
+        "logic.if",
+        ports(true, &["yes", "no"], &["value", "than"], &[], &["op"]),
+    ),
+    ("logic.print", ports(true, &["done"], &["value"], &[], &[])),
+    ("logic.math", OPERATOR),
+    ("logic.compare", OPERATOR),
+    ("logic.and", BINARY),
+    ("logic.or", BINARY),
+    ("logic.not", ports(false, &[], &["a"], &["out"], &[])),
+    (
+        "value.get",
+        ports(false, &[], &["from", "path"], &["out"], &[]),
+    ),
+    ("value.number", LITERAL),
+    ("value.text", LITERAL),
+    ("value.yesNo", LITERAL),
+    ("value.track", LITERAL),
+    (
+        "value.param",
+        ports(
+            false,
+            &[],
+            &[],
+            &["out"],
+            &["name", "kind", "min", "max", "default"],
+        ),
+    ),
+];
+
+const EVENTS: &[(&str, &[&str])] = &[
+    ("transportStart", &["onStop"]),
+    ("transportStop", &["onStop"]),
+    ("bar", &["onStop"]),
+    ("beat", &["onStop"]),
+    ("section", &["section", "onStop"]),
+    ("tempo", &["onStop"]),
+    ("macro", &["track", "param", "onStop"]),
+    ("param", &["track", "device", "param", "onStop"]),
+    ("midiNote", &["pitch", "onStop"]),
+    ("midiCc", &["cc", "onStop"]),
+    ("selection", &["onStop"]),
+    ("clipLaunch", &["onStop"]),
+    ("sceneLaunch", &["onStop"]),
+];
+
+/// Blocks supported by the inert Nota tool patch compiler.
+pub fn tool_patch_block_kinds() -> impl Iterator<Item = String> {
+    BUILTIN_BLOCKS
+        .iter()
+        .map(|(kind, _)| (*kind).to_owned())
+        .chain(EVENTS.iter().map(|(event, _)| format!("event.{event}")))
+        .chain(
+            EDIT_OPERATIONS
+                .iter()
+                .chain(DESTROY_OPERATIONS)
+                .chain(READ_OPERATIONS)
+                .chain(crate::theme::READ_OPERATIONS)
+                .map(|(operation, _)| format!("op.{operation}")),
+        )
+}
+
+/// Ports and parameters for authoring a supported block.
+pub fn tool_patch_ports(kind: &str) -> Option<ToolPatchPorts> {
+    if let Some((_, schema)) = BUILTIN_BLOCKS.iter().find(|(name, _)| *name == kind) {
+        return Some(*schema);
+    }
+    if let Some(event) = kind.strip_prefix("event.") {
+        let outputs = crate::listeners::event_fields(event)?;
+        let fields = EVENTS
+            .iter()
+            .find(|(name, _)| *name == event)
+            .map_or(&[][..], |(_, fields)| *fields);
+        return Some(ports(false, &["fired"], &[], outputs, fields));
+    }
+    operation_fields(kind.strip_prefix("op.")?)
+        .map(|fields| ports(true, &["done"], fields, &["result"], &[]))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,8 +175,17 @@ pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
 
 /// Check and name an inert tool patch without loading or evaluating JavaScript.
 pub fn validate_tool_patch(source: &str) -> Result<String, ScriptError> {
+    check(source).map(|(_, name)| name)
+}
+
+/// Lower a validated tool patch to JavaScript for display without running it.
+pub fn preview_tool_patch(source: &str) -> Result<String, ScriptError> {
+    check(source).map(|(script, _)| script)
+}
+
+fn check(source: &str) -> Result<(String, String), ScriptError> {
     crate::Fingerprint::of(source)?;
-    let (_, meta) = lower(source)?;
+    let (script, meta) = lower(source)?;
     let name = meta.name.trim();
     if name.encode_utf16().count() > 48
         || name.chars().any(char::is_control)
@@ -69,7 +193,10 @@ pub fn validate_tool_patch(source: &str) -> Result<String, ScriptError> {
     {
         return Err(ScriptError::Input("invalid patch name or description"));
     }
-    Ok(if name.is_empty() { "Patch tool" } else { name }.to_owned())
+    Ok((
+        script,
+        if name.is_empty() { "Patch tool" } else { name }.to_owned(),
+    ))
 }
 
 fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
@@ -77,7 +204,7 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
     if patch.format != "nota.patch" || patch.format_version != 1 || patch.kind != "tool" {
         return Err(ScriptError::Input("expected a Nota v1 tool patch"));
     }
-    if patch.blocks.len() > 512 || patch.wires.len() > 2048 {
+    if patch.blocks.len() > MAX_TOOL_PATCH_BLOCKS || patch.wires.len() > MAX_TOOL_PATCH_WIRES {
         return Err(ScriptError::Input("patch exceeds its block or wire limit"));
     }
     let mut graph = Graph {
@@ -114,14 +241,7 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
                     return Err(invalid(&block.id, "duplicate or excessive parameters"));
                 }
             }
-            "logic.print" | "logic.if" | "logic.math" | "logic.compare" | "logic.and"
-            | "logic.or" | "logic.not" | "value.get" | "value.number" | "value.text"
-            | "value.yesNo" | "value.track" => (),
-            other
-                if other
-                    .strip_prefix("op.")
-                    .and_then(operation_fields)
-                    .is_some() => {}
+            other if tool_patch_ports(other).is_some() => (),
             _ => return Err(invalid(&block.id, "unsupported block type")),
         }
     }
@@ -137,9 +257,13 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
         if source.0 == target.0 || !seen.insert((source, target)) {
             return Err(invalid(target.0, "duplicate or self-referencing wire"));
         }
-        if event_output(from, source.1) && target.1 == "run" && action(to) {
+        let outputs = tool_patch_ports(&from.kind).expect("validated block");
+        let inputs = tool_patch_ports(&to.kind).expect("validated block");
+        if outputs.event_outputs.contains(&source.1) && target.1 == "run" && inputs.event_input {
             graph.flow.entry(source).or_default().push(target.0);
-        } else if value_output(from, source.1) && value_input(to, target.1) {
+        } else if outputs.value_outputs.contains(&source.1)
+            && inputs.value_inputs.contains(&target.1)
+        {
             if graph.values.insert(target, source).is_some() {
                 return Err(invalid(target.0, "a value input has more than one wire"));
             }
@@ -633,45 +757,6 @@ fn endpoint(endpoint: &str) -> Result<Endpoint<'_>, ScriptError> {
         .rsplit_once('.')
         .filter(|(id, port)| !id.is_empty() && !port.is_empty())
         .ok_or(ScriptError::Input("invalid patch wire endpoint"))
-}
-
-fn action(block: &Block) -> bool {
-    block.kind.starts_with("op.") || matches!(block.kind.as_str(), "logic.print" | "logic.if")
-}
-
-fn event_output(block: &Block, port: &str) -> bool {
-    match block.kind.as_str() {
-        "logic.if" => matches!(port, "yes" | "no"),
-        kind if kind.starts_with("event.") => port == "fired",
-        _ => action(block) && port == "done",
-    }
-}
-
-fn value_input(block: &Block, port: &str) -> bool {
-    match block.kind.as_str() {
-        "logic.print" => port == "value",
-        "logic.if" => matches!(port, "value" | "than"),
-        "logic.math" | "logic.compare" | "logic.and" | "logic.or" => matches!(port, "a" | "b"),
-        "logic.not" => port == "a",
-        "value.get" => matches!(port, "from" | "path"),
-        kind => kind
-            .strip_prefix("op.")
-            .and_then(operation_fields)
-            .is_some_and(|fields| fields.contains(&port)),
-    }
-}
-
-fn value_output(block: &Block, port: &str) -> bool {
-    match block.kind.as_str() {
-        event if event != "event.run" && event.starts_with("event.") => {
-            crate::listeners::event_fields(&event[6..]).is_some_and(|fields| fields.contains(&port))
-        }
-        operation if operation.starts_with("op.") => port == "result",
-        kind if kind.starts_with("value.") || !action(block) => {
-            port == "out" && !kind.starts_with("event.")
-        }
-        _ => false,
-    }
 }
 
 fn invalid(id: &str, issue: &str) -> ScriptError {

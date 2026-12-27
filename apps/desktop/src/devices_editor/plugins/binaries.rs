@@ -458,6 +458,10 @@ mod tests {
                 .binaries
                 .mcp_catalog(session.stamp().generation);
             assert_eq!(catalog.len(), 1);
+            let detected = editor.browser_plugin_catalog(session.stamp().generation);
+            assert_eq!(detected.len(), 1);
+            assert_eq!(detected[0].id, id);
+            assert_eq!(detected[0].vendor.as_deref(), Some("NDMS"));
             let commands = click(&mut editor, &session, "Add NDMS VST3 Gain");
             assert!(matches!(commands.as_slice(),
                 [Command::InsertNamedHostedPlugin { plugin_id, .. }] if *plugin_id == id

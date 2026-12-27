@@ -14,6 +14,8 @@ class PortableContractTests(unittest.TestCase):
     def test_public_contract_rejects_missing_extra_and_drift(self):
         header = """
 #include <stdint.h>
+typedef int32_t NotaResult;
+typedef struct NotaEngine NotaEngine;
 typedef struct NotaEvent { uint32_t time; uint64_t duration; } NotaEvent;
 void nota_event(const NotaEvent *event);
 """
@@ -21,6 +23,8 @@ void nota_event(const NotaEvent *event);
             baseline = contract.clang_contract(header, "clang", portable_contract.BASELINE)
 
         for triple, kind in (
+            ("arm64-apple-darwin", "T"),
+            ("x86_64-apple-darwin", "T"),
             ("aarch64-unknown-linux-gnu", "T"),
             ("x86_64-unknown-linux-gnu", "T"),
             ("x86_64-w64-windows-gnu", "PE"),
@@ -29,29 +33,34 @@ void nota_event(const NotaEvent *event);
             ("aarch64-w64-windows-gnu", "PE"),
         ):
             with self.subTest(target=triple):
+                system = contract.target_key(triple)[1]
+                mac = system == "darwin"
                 declared = portable_contract.declare(header, "clang", triple)
                 managed = {"nota_event": {"path": "Imports.cs", "line": 1}}
                 exports = dict.fromkeys(declared[0], kind)
-                good = portable_contract.audit(baseline, declared, managed, exports, {kind})
+                good = portable_contract.audit(baseline, declared, managed, exports, system)
                 self.assertTrue(good["static_complete"])
                 self.assertEqual(good["runtime"], "not_run")
-                self.assertEqual(len(good["declarations"]), 16)
-                self.assertEqual(len(good["layouts"]), 4)
+                self.assertEqual(len(good["declarations"]), 10 if mac else 16)
+                self.assertEqual(len(good["layouts"]), 2 if mac else 4)
 
                 missing = "ndms_pluginhost_approve_scan_binary"
+                extra = "ndms_pluginhost_allow_stock_au"
+                if mac:
+                    missing, extra = extra, missing
                 del exports[missing]
-                exports["ndms_pluginhost_allow_stock_au"] = kind
-                bad = portable_contract.audit(baseline, declared, managed, exports, {kind})
+                exports[extra] = kind
+                bad = portable_contract.audit(baseline, declared, managed, exports, system)
                 self.assertFalse(bad["static_complete"])
                 self.assertEqual(bad["problems"]["exports_missing"], [missing])
                 self.assertEqual(
-                    bad["problems"]["exports_extra"], ["ndms_pluginhost_allow_stock_au"]
+                    bad["problems"]["exports_extra"], [extra]
                 )
 
                 bad_header = header.replace("uint64_t duration", "uint32_t duration")
                 changed = portable_contract.declare(bad_header, "clang", triple)
                 bad = portable_contract.audit(
-                    baseline, changed, managed, good["exports"], {kind}
+                    baseline, changed, managed, good["exports"], system
                 )
                 self.assertFalse(bad["static_complete"])
                 self.assertEqual(bad["problems"]["layouts_mismatch"], ["NotaEvent"])
@@ -72,7 +81,7 @@ void nota_event(const NotaEvent *event);
             with patch.object(portable_contract, "INCLUDE", include):
                 changed = portable_contract.declare(header, "clang", triple)
             bad = portable_contract.audit(
-                baseline, changed, managed, exports, {"T"}
+                baseline, changed, managed, exports, "linux"
             )
             self.assertFalse(bad["static_complete"])
             self.assertEqual(

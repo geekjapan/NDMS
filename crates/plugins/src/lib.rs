@@ -246,6 +246,8 @@ pub struct PluginDescriptor {
     pub instrument: bool,
     pub id: PluginId,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
     pub version: u32,
 }
 

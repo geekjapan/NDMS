@@ -419,3 +419,154 @@ fn vertical_clip_drag_follows_displayed_group_children() {
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(manifest(&ui), &before);
 }
+
+fn track_key(ui: &mut Harness, pressed: egui::Key, modifiers: Modifiers) {
+    ui.frame_with_modifiers(vec![key(pressed, modifiers, false)], modifiers);
+    ui.frame(vec![Event::Key {
+        key: pressed,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers,
+    }]);
+}
+
+fn names(ui: &Harness) -> Vec<&str> {
+    crate::song::array(&manifest(ui)["tracks"])
+        .iter()
+        .map(|track| track["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn header_selection_range_add_remove_and_select_all_drive_atomic_track_edits() {
+    let mut ui = project(json!([
+        {"type":1,"name":"Alpha"},
+        {"type":0,"name":"Bravo"},
+        {"type":1,"name":"Charlie"},
+        {"type":1,"name":"Delta"},
+        {"type":2,"name":"Room","returnIndex":0}
+    ]));
+    let initial = ui.frame(vec![]);
+    let before = manifest(&ui).clone();
+    click(&mut ui, title(row(&initial, "Alpha")), Modifiers::NONE);
+    click(
+        &mut ui,
+        title(row(&initial, "Charlie")),
+        Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        },
+    );
+    click(&mut ui, title(row(&initial, "Bravo")), command());
+    click(&mut ui, title(row(&initial, "Delta")), command());
+    track_key(&mut ui, egui::Key::D, command());
+    assert_eq!(
+        names(&ui),
+        [
+            "Alpha", "Bravo", "Charlie", "Delta", "Alpha", "Charlie", "Delta", "Room"
+        ],
+    );
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+    assert!(!ui.workspace().session.can_undo());
+
+    let output = ui.frame(vec![]);
+    click(&mut ui, title(row(&output, "Bravo")), Modifiers::NONE);
+    track_key(&mut ui, egui::Key::A, command());
+    track_key(&mut ui, egui::Key::Delete, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Room"]);
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+}
+
+#[test]
+fn header_copy_cut_paste_keep_focus_and_leave_clip_delete_on_its_own_path() {
+    let mut ui = project(json!([
+        {"type":3,"name":"Folder"},
+        {"type":1,"name":"Lead","groupId":0,"midiClips":[
+            {"name":"Phrase","startBeat":2,"lengthBeats":4,"notes":[]}
+        ]},
+        {"type":0,"name":"Anchor"}
+    ]));
+    let initial = ui.frame(vec![]);
+    let before = manifest(&ui).clone();
+    click(&mut ui, title(row(&initial, "Folder")), Modifiers::NONE);
+    ui.frame(vec![Event::Copy]);
+    assert!(!ui.workspace().session.can_undo());
+    click(&mut ui, title(row(&initial, "Anchor")), Modifiers::NONE);
+    ui.frame(vec![Event::Paste(String::new())]);
+    assert_eq!(names(&ui), ["Folder", "Lead", "Anchor", "Folder", "Lead"]);
+    assert_eq!(manifest(&ui)["tracks"][4]["groupId"], 3);
+    assert_eq!(
+        manifest(&ui)["tracks"][4]["midiClips"],
+        before["tracks"][1]["midiClips"]
+    );
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+
+    let restored = ui.frame(vec![]);
+    click(&mut ui, title(row(&restored, "Folder")), Modifiers::NONE);
+    track_key(&mut ui, egui::Key::X, command());
+    assert_eq!(names(&ui), ["Anchor"]);
+    track_key(&mut ui, egui::Key::V, command());
+    assert_eq!(names(&ui), ["Anchor", "Folder", "Lead"]);
+    assert_eq!(manifest(&ui)["tracks"][2]["groupId"], 1);
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(names(&ui), ["Anchor"]);
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+
+    let output = ui.frame(vec![]);
+    let (clip, node) = control(&output, "Phrase");
+    click(&mut ui, bounds(node).center(), Modifiers::NONE);
+    ui.frame(vec![Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            target: clip,
+            action: egui::accesskit::Action::Focus,
+            data: None,
+        },
+    )]);
+    track_key(&mut ui, egui::Key::Delete, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Folder", "Lead", "Anchor"]);
+    assert_eq!(manifest(&ui)["tracks"][1]["midiClips"], json!([]));
+}
+
+#[test]
+fn header_selection_context_menu_changes_the_selected_colors_in_one_undo() {
+    let mut ui = project(json!([
+        {"type":1,"name":"First"},
+        {"type":1,"name":"Second"},
+        {"type":0,"name":"Outside"}
+    ]));
+    let initial = ui.frame(vec![]);
+    let before = manifest(&ui).clone();
+    click(&mut ui, title(row(&initial, "First")), Modifiers::NONE);
+    let second = title(row(&initial, "Second"));
+    click(&mut ui, second, command());
+    for pressed in [true, false] {
+        ui.frame(vec![
+            Event::PointerMoved(second),
+            Event::PointerButton {
+                pos: second,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    let menu = ui.frame(vec![]);
+    let color = bounds(control(&menu, "Track color ⏵").1).center();
+    click(&mut ui, color, Modifiers::NONE);
+    let choices = ui.frame(vec![]);
+    let blue = bounds(control(&choices, "Blue").1).center();
+    click(&mut ui, blue, Modifiers::NONE);
+    assert_eq!(manifest(&ui)["tracks"][0]["colorIndex"], 1);
+    assert_eq!(manifest(&ui)["tracks"][1]["colorIndex"], 1);
+    assert_eq!(
+        manifest(&ui)["tracks"][2]["colorIndex"],
+        before["tracks"][2]["colorIndex"]
+    );
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+}

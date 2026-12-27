@@ -8,14 +8,18 @@ use eframe::egui::{
     Ui, WidgetInfo, WidgetType, pos2, scroll_area::ScrollSource, vec2,
 };
 use ndms_session::Command;
+
+pub(in crate::editor) mod gesture;
+use gesture::{Controls, LineShape};
 use serde::{Deserialize, Serialize};
 
 use super::super::{SelectedClip, source_cursor, source_length};
-use super::{GREEN, Graph, Lanes, MUTED, Plot, Point, PointEdit, SUBTLE, array, numeric, point};
+use super::{GREEN, Graph, Lanes, MUTED, Plot, Point, SUBTLE, array, numeric, point};
 
 const MIN_HEIGHT: f32 = 48.0;
 const DEFAULT_HEIGHT: f32 = 112.0;
 const MAX_HEIGHT: f32 = 480.0;
+const FOLD_BELOW: f32 = MIN_HEIGHT - 30.0;
 const COMMON: [u16; 6] = [64, 1, 128, 129, 11, 2];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -66,12 +70,17 @@ pub(in crate::editor) struct TimeView {
 }
 
 impl Lanes {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared MIDI lane layout and editing inputs"
+    )]
     pub(in crate::editor) fn controllers(
         &mut self,
         ui: &mut Ui,
         target: SelectedClip<'_>,
         preferences: &mut Preferences,
         view: Option<TimeView>,
+        mut controls: Controls<'_>,
         position: f64,
         out: &mut Vec<Command>,
     ) {
@@ -97,11 +106,24 @@ impl Lanes {
                 .on_hover_text("Add controller lane")
                 .clicked();
         });
+        if controls.tool == crate::editor::tools::Tool::Line {
+            ui.horizontal(|ui| {
+                for (shape, label) in [
+                    (LineShape::Line, "Line"),
+                    (LineShape::Curve, "Curve"),
+                    (LineShape::Steps, "Steps"),
+                ] {
+                    ui.selectable_value(&mut self.cc_line_shape, shape, label);
+                }
+            });
+            controls.shape = self.cc_line_shape;
+        }
         if add && let Some(cc) = available {
             preferences.controllers.push(cc);
         }
 
         let height = ui.available_height().max(0.0);
+        let mut fold = false;
         ScrollArea::vertical()
             .id_salt(if view.is_some() {
                 "piano-cc"
@@ -113,14 +135,16 @@ impl Lanes {
             .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
             .show(ui, |ui| {
                 let mut changes = None;
-                for &cc in &preferences.controllers {
+                for (index, &cc) in preferences.controllers.iter().enumerate() {
                     ui.push_id(cc, |ui| {
-                        let height = resize_height(
+                        let (height, folded) = resize_height(
                             ui,
                             cc,
                             &mut self.controller_resize,
                             &mut preferences.heights,
+                            view.is_some() && index == 0,
                         );
+                        fold |= folded;
                         let mut chosen = cc;
                         ui.horizontal(|ui| {
                             ComboBox::from_id_salt("controller")
@@ -193,6 +217,8 @@ impl Lanes {
                             let time = view.map_or([0.0, source_length(target)], |view| {
                                 [view.first, view.first + f64::from(width) / view.zoom]
                             });
+                            let mut lane_controls = controls;
+                            lane_controls.grid.zoom = f64::from(width) / (time[1] - time[0]);
                             let plot = Plot {
                                 time,
                                 range,
@@ -203,7 +229,7 @@ impl Lanes {
                                     .then(|| source_cursor(target, position)),
                             };
                             let points = points(target, cc);
-                            if let Some(edit) = self.graph(
+                            self.graph(
                                 ui,
                                 target,
                                 Graph::Controller(cc),
@@ -211,9 +237,8 @@ impl Lanes {
                                 plot,
                                 &points,
                                 None,
-                            ) {
-                                append_edit(target, cc, edit, out);
-                            }
+                                Some((lane_controls, out)),
+                            );
                         });
                         if add && Some(cc) == available {
                             ui.scroll_to_cursor(Some(Align::BOTTOM));
@@ -234,6 +259,10 @@ impl Lanes {
                     self.cancel_gestures();
                 }
             });
+        if fold {
+            preferences.roll_open = false;
+            self.cancel_gestures();
+        }
     }
 }
 
@@ -242,7 +271,8 @@ fn resize_height(
     cc: u16,
     resize: &mut Option<Resize>,
     heights: &mut BTreeMap<u16, f32>,
-) -> f32 {
+    collapsible: bool,
+) -> (f32, bool) {
     let height = heights.get(&cc).copied().unwrap_or(DEFAULT_HEIGHT);
     let (area, grip) =
         ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::click_and_drag());
@@ -264,14 +294,14 @@ fn resize_height(
         if resize.is_some_and(|active| active.controller == cc) {
             *resize = None;
         }
-        return height;
+        return (height, false);
     }
     if grip.has_focus() {
         for (key, delta) in [(Key::ArrowUp, 8.0), (Key::ArrowDown, -8.0)] {
             if ui.input_mut(|input| input.consume_key(Modifiers::NONE, key)) {
                 let new = (height + delta).clamp(MIN_HEIGHT, MAX_HEIGHT);
                 heights.insert(cc, new);
-                return new;
+                return (new, false);
             }
         }
     }
@@ -287,39 +317,25 @@ fn resize_height(
     if let Some(active) = resize.filter(|active| active.controller == cc)
         && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
     {
-        let new = (active.height + active.origin - pointer.y).clamp(MIN_HEIGHT, MAX_HEIGHT);
+        let raw = active.height + active.origin - pointer.y;
+        let new = raw.clamp(MIN_HEIGHT, MAX_HEIGHT);
         if grip.drag_stopped_by(PointerButton::Primary) {
             *resize = None;
+            if collapsible && raw < FOLD_BELOW {
+                return (height, true);
+            }
             heights.insert(cc, new);
         } else if !grip.dragged_by(PointerButton::Primary) {
             *resize = None;
-            return height;
+            return (height, false);
         }
-        return new;
+        return (new, false);
     }
-    height
-}
-
-fn append_edit(target: SelectedClip<'_>, cc: u16, edit: PointEdit, out: &mut Vec<Command>) {
-    let set = |beat, value| Command::SetControllerPoint {
-        clip: target.id,
-        controller: cc,
-        beat,
-        value,
-    };
-    match edit {
-        PointEdit::Delete(old) => out.push(set(old.time, None)),
-        PointEdit::Set { old, new } => {
-            if let Some(old) = old.filter(|old| old.time != new.time) {
-                out.push(set(old.time, None));
-            }
-            out.push(set(new.time, Some(new.value)));
-        }
-    }
+    (height, false)
 }
 
 fn controller_id(lane: &serde_json::Value) -> Option<u16> {
-    if !matches!(lane["channel"].as_u64(), None | Some(0 | 1)) {
+    if !lane["channel"].is_null() && !matches!(lane["channel"].as_u64(), Some(0 | 1)) {
         return None;
     }
     let cc = u16::try_from(lane["ctl"].as_u64()?).ok()?;
@@ -333,7 +349,7 @@ fn points(target: SelectedClip<'_>, cc: u16) -> Vec<Point> {
     else {
         return Vec::new();
     };
-    array(&lane["beats"])
+    let mut points: Vec<_> = array(&lane["beats"])
         .iter()
         .zip(array(&lane["values"]))
         .enumerate()
@@ -344,7 +360,17 @@ fn points(target: SelectedClip<'_>, cc: u16) -> Vec<Point> {
                 super::super::number(&lane["curves"][i], 0.0),
             )
         })
-        .collect()
+        .collect();
+    points.sort_by(|a, b| a.time.total_cmp(&b.time));
+    points.dedup_by(|later, earlier| {
+        if later.time == earlier.time {
+            *earlier = *later;
+            true
+        } else {
+            false
+        }
+    });
+    points
 }
 
 fn controller_automated(target: SelectedClip<'_>, cc: u16) -> bool {

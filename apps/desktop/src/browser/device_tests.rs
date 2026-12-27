@@ -289,18 +289,21 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
             id: PluginId::Vst3([42; 16]),
             name: "Synth Fixture".into(),
             instrument: true,
+            vendor: None,
             version: 1,
         },
         PluginDescriptor {
             id: PluginId::Vst2(42),
             name: "Unsupported Synth".into(),
             instrument: true,
+            vendor: None,
             version: 1,
         },
         PluginDescriptor {
             id: PluginId::Vst3([43; 16]),
             name: "Effect Fixture".into(),
             instrument: false,
+            vendor: None,
             version: 1,
         },
     ];
@@ -346,6 +349,114 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
     let instrument = &session.document().manifest()["tracks"][0]["instrument"];
     assert_eq!(instrument["pluginId"], plugins[0].id.to_string());
     assert_eq!(instrument["bypassed"], true);
+}
+
+#[test]
+fn device_index_collapses_source_sections_and_filters_plugins() {
+    let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut browser = BrowserState::default();
+    let session = ProjectSession::new(ProjectDocument::new());
+    let plugins = [
+        PluginDescriptor {
+            id: PluginId::Vst3([44; 16]),
+            name: "VST3 Compressor".into(),
+            instrument: false,
+            vendor: Some("Fixture Audio".into()),
+            version: 1,
+        },
+        PluginDescriptor {
+            id: PluginId::Vst2(45),
+            name: "VST2 Compressor".into(),
+            instrument: false,
+            vendor: None,
+            version: 1,
+        },
+        PluginDescriptor {
+            id: PluginId::AppleLowPass,
+            name: "AU Compressor".into(),
+            instrument: false,
+            vendor: None,
+            version: 1,
+        },
+    ];
+    let mut frame = |events| {
+        ctx.run(input(events, 360.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let commands = browser.show_with_target(
+                    ui,
+                    BrowserTarget {
+                        session: &session,
+                        selected_track: None,
+                        plugins: &plugins,
+                        master_selected: false,
+                        blocked: false,
+                    },
+                    0.0,
+                );
+                assert!(commands.is_empty());
+            });
+        })
+    };
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Audio Effects")]);
+    let output = frame(Vec::new());
+    let search = text_position(&output, "Search devices").unwrap();
+    frame(pointer(search, egui::PointerButton::Primary, true));
+    frame(pointer(search, egui::PointerButton::Primary, false));
+    frame(vec![Event::Text("Compress".into())]);
+    let mut output = frame(Vec::new());
+    for (heading, hidden, visible) in [
+        ("Built-in (1)", "Compressor", "VST3 Compressor"),
+        ("Plug-ins (3)", "VST3 Compressor", "Compressor"),
+    ] {
+        assert!(text_position(&output, hidden).is_some());
+        let header = text_position(&output, heading).unwrap();
+        frame(pointer(header, egui::PointerButton::Primary, true));
+        frame(pointer(header, egui::PointerButton::Primary, false));
+        output = frame(Vec::new());
+        assert!(
+            text_position(&output, hidden).is_none(),
+            "{heading} stayed expanded"
+        );
+        assert!(text_position(&output, visible).is_some());
+        let header = text_position(&output, heading).unwrap();
+        frame(pointer(header, egui::PointerButton::Primary, true));
+        frame(pointer(header, egui::PointerButton::Primary, false));
+        output = frame(Vec::new());
+        assert!(
+            text_position(&output, hidden).is_some(),
+            "{heading} stayed collapsed"
+        );
+    }
+
+    let mut choose_option = |menu: &str, option: &str| {
+        let mut output = frame(Vec::new());
+        if control(&output, option, accesskit::Action::Click).is_none() {
+            frame(vec![click(&output, menu)]);
+            output = frame(Vec::new());
+        }
+        frame(vec![click(&output, option)]);
+        frame(Vec::new())
+    };
+    let output = choose_option("Plug-in view", "Group plug-ins by vendor");
+    assert!(text_position(&output, "Apple").is_some());
+    assert!(text_position(&output, "Unknown vendor").is_some());
+    assert!(text_position(&output, "Fixture Audio").is_some());
+    let output = choose_option("Plug-in filters", "Fixture Audio");
+    assert!(text_position(&output, "VST3 Compressor").is_some());
+    assert!(text_position(&output, "VST2 Compressor").is_none());
+    let output = choose_option("Plug-in filters (active)", "Apple");
+    assert!(text_position(&output, "AU Compressor").is_some());
+    assert!(text_position(&output, "VST2 Compressor").is_none());
+    assert!(text_position(&output, "VST3 Compressor").is_none());
+    assert!(text_position(&output, "Compressor").is_some());
+
+    choose_option("Plug-in filters (active)", "All vendors");
+    let output = choose_option("Plug-in filters", "VST3");
+    assert!(text_position(&output, "AU Compressor").is_none());
+    assert!(text_position(&output, "VST2 Compressor").is_none());
+    assert!(text_position(&output, "VST3 Compressor").is_some());
 }
 
 #[test]

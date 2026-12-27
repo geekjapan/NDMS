@@ -187,41 +187,71 @@ fn take_paths(manifest: &mut Value) -> Vec<(AssetKind, String)> {
 
 fn visit_paths(manifest: &mut Value, visit: &mut impl FnMut(AssetKind, &mut String)) {
     for track in array(manifest, "tracks") {
-        for clip in array(track, "audioClips") {
-            field(clip, "sample", AssetKind::Sample, visit);
-        }
-        for take in array(track, "takes") {
-            field(take, "sample", AssetKind::Sample, visit);
-        }
-        for slot in array(track, "sessionSlots") {
-            if let Some(audio) = slot.get_mut("audio") {
-                field(audio, "sample", AssetKind::Sample, visit);
-            }
-        }
-        if let Some(instrument) = track.get_mut("instrument") {
-            if let Some(sampler) = instrument.get_mut("sampler") {
-                field(sampler, "sample", AssetKind::Sample, visit);
-            }
-            for table in ["voiceSamples", "mosaicSamples"] {
-                for sample in array(instrument, table) {
-                    field(sample, "sample", AssetKind::Sample, visit);
-                }
-            }
-            for sample in array(instrument, "wavetables") {
-                field(sample, "sample", AssetKind::Wavetable, visit);
-            }
-            field(instrument, "state", AssetKind::BundleFile, visit);
-            field(instrument, "preview", AssetKind::BundleFile, visit);
-        }
-        field(track, "frozenState", AssetKind::BundleFile, visit);
-        devices(track, visit);
-        for effect in array(track, "midiEffects") {
-            field(effect, "state", AssetKind::BundleFile, visit);
-        }
+        visit_track_paths(track, visit);
     }
     if let Some(master) = manifest.get_mut("master") {
         devices(master, visit);
     }
+}
+
+fn visit_track_paths(track: &mut Value, visit: &mut impl FnMut(AssetKind, &mut String)) {
+    for clip in array(track, "audioClips") {
+        field(clip, "sample", AssetKind::Sample, visit);
+    }
+    for take in array(track, "takes") {
+        field(take, "sample", AssetKind::Sample, visit);
+    }
+    for slot in array(track, "sessionSlots") {
+        if let Some(audio) = slot.get_mut("audio") {
+            field(audio, "sample", AssetKind::Sample, visit);
+        }
+    }
+    if let Some(instrument) = track.get_mut("instrument") {
+        if let Some(sampler) = instrument.get_mut("sampler") {
+            field(sampler, "sample", AssetKind::Sample, visit);
+        }
+        for table in ["voiceSamples", "mosaicSamples"] {
+            for sample in array(instrument, table) {
+                field(sample, "sample", AssetKind::Sample, visit);
+            }
+        }
+        for sample in array(instrument, "wavetables") {
+            field(sample, "sample", AssetKind::Wavetable, visit);
+        }
+        field(instrument, "state", AssetKind::BundleFile, visit);
+        field(instrument, "preview", AssetKind::BundleFile, visit);
+    }
+    field(track, "frozenState", AssetKind::BundleFile, visit);
+    devices(track, visit);
+    for effect in array(track, "midiEffects") {
+        field(effect, "state", AssetKind::BundleFile, visit);
+    }
+}
+
+pub(crate) fn check_track_assets(
+    source: &ProjectDocument,
+    destination: &ProjectDocument,
+    row: &mut Value,
+) -> Result<(), SessionError> {
+    let mut result = Ok(());
+    visit_track_paths(row, &mut |kind, reference| {
+        if result.is_err() || reference.is_empty() {
+            return;
+        }
+        let resolve = |document: &ProjectDocument| match kind {
+            AssetKind::Sample | AssetKind::Wavetable => document.resolve_sample(reference),
+            AssetKind::BundleFile => document.resolve_bundle_file(reference),
+        };
+        result = (|| {
+            if resolve(source)? != resolve(destination)? {
+                return Err(SessionError::InvalidEdit(
+                    "track clipboard asset resolves to a different file",
+                ));
+            }
+            Ok(())
+        })();
+    });
+    result
 }
 
 fn devices(value: &mut Value, visit: &mut impl FnMut(AssetKind, &mut String)) {

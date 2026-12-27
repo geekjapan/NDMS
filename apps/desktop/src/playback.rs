@@ -6,6 +6,7 @@ mod automation;
 mod device_actions;
 mod external_midi;
 mod mcp;
+mod piano_preview;
 mod recording;
 pub(crate) use recording::SlotCountIn;
 mod remote;
@@ -236,6 +237,7 @@ impl OutputMode {
 #[derive(Default)]
 pub struct Playback {
     typing: typing::Typing,
+    piano_preview: piano_preview::PianoPreview,
     remote_input: remote::Input,
     output: Option<Output>,
     dropout_baseline: u64,
@@ -1009,6 +1011,7 @@ impl Playback {
             self.startup_output_missing = None;
         }
         self.dropout_baseline = 0;
+        self.piano_preview = Default::default();
         self.hosted_workers = workers;
         self.click_sounds_dirty = self.click_sounds.iter().any(Option::is_some);
         self.render_extent = None;
@@ -2040,6 +2043,10 @@ impl Playback {
                 summary
             },
         )
+    }
+
+    pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
+        self.route.settings.cue_pair
     }
 
     pub fn cue_output(&self) -> Option<String> {

@@ -235,6 +235,27 @@ pub(crate) enum Command {
     DeviceAction(ndms_engine::BuiltinDeviceAction),
 }
 
+impl Command {
+    pub(crate) fn interrupts_midi_preview(self) -> bool {
+        matches!(
+            self,
+            Self::QueueScene(_)
+                | Self::QueueLandingScene { .. }
+                | Self::QueueSlotImmediate { .. }
+                | Self::QueueSlot { .. }
+                | Self::QueueSlotGroup { .. }
+                | Self::QueueSlotWithVelocity { .. }
+                | Self::StopSlot(_)
+                | Self::StopSlotGroup(_)
+                | Self::StopScene(_)
+                | Self::StopAllSession
+                | Self::ReturnToArrangement
+                | Self::ReturnTrackToArrangement(_)
+                | Self::StartPass
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Request {
     id: SessionRequestId,

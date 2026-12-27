@@ -18,6 +18,7 @@ const MAX_SCENES: usize = 65_536;
 #[derive(Default)]
 pub(crate) struct StudioState {
     grid: Option<(Stamp, launcher::SessionGrid)>,
+    routing: routing::RoutingEditor,
     held: Option<launcher::HeldSlot>,
     authoring: authoring::Editor,
     selection: Option<(Stamp, authoring::Target)>,
@@ -218,6 +219,19 @@ impl StudioState {
         self.held.take()?.release(session.stamp())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn routing_layout_changed(&self) -> bool {
+        self.routing.layout_changed()
+    }
+
+    pub(crate) fn load_routing_layout(&mut self, session: &ProjectSession) {
+        self.routing.load_layout(session);
+    }
+
+    pub(crate) fn save_routing_layout(&mut self, session: &ProjectSession) -> std::io::Result<()> {
+        self.routing.save_layout(session)
+    }
+
     pub(crate) fn show_modular(
         &mut self,
         ui: &mut egui::Ui,
@@ -228,7 +242,14 @@ impl StudioState {
     ) -> StudioInput {
         let stamp = session.stamp();
         ui.push_id(("modular", stamp.generation), |ui| {
-            routing::show(ui, session, selected_track, cue_output, language)
+            routing::show(
+                &mut self.routing,
+                ui,
+                session,
+                selected_track,
+                cue_output,
+                language,
+            )
         })
         .inner
     }

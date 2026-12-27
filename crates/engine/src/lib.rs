@@ -31,7 +31,9 @@ pub use live_midi::{
 mod midi_automation;
 mod midi_effects;
 mod midi_keys;
+mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
+pub use midi_preview::MidiPreview;
 pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod metronome;
 mod modulation;
@@ -253,6 +255,7 @@ pub struct Renderer {
     click_sounds: ClickSounds,
     tempo: ndms_transport::TempoMap,
     midi: Option<MidiRender>,
+    midi_preview: bool,
     faulted: bool,
     custom_fault: bool,
     loop_window: Option<prepare::LoopWindow>,
@@ -904,6 +907,7 @@ impl Renderer {
                 tracks,
                 tempo,
                 midi,
+                midi_preview,
                 sample_rate,
                 faulted,
                 custom_fault,
@@ -1004,6 +1008,7 @@ impl Renderer {
                                     let can_read_hybrid = hybrid.is_some()
                                         && !instrument.bypassed
                                         && !preview
+                                        && !*midi_preview
                                         && !midi.uses_player()
                                         && !midi.live.has_engaged_input();
                                     let events = midi.process(

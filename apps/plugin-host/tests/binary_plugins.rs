@@ -163,6 +163,7 @@ fn exercise(
     let catalog = scan_binary(scanner, &approval, TIMEOUT).unwrap();
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].id, id);
+    assert_eq!(catalog[0].vendor.as_deref(), Some("NDMS"));
     assert_eq!(catalog, scan_binary(scanner, &approval, TIMEOUT).unwrap());
     let info = probe_binary(scanner, id, &approval, TIMEOUT).unwrap();
     assert_eq!(info.descriptor, catalog[0]);
@@ -170,6 +171,7 @@ fn exercise(
     assert_eq!(info.latency_frames, 0);
 
     let mut original = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+    assert_eq!(original.info().descriptor, catalog[0]);
     let input = [[1.0, -0.5]; BLOCK_FRAMES];
     assert_eq!(original.parameter(0).unwrap(), 0.5);
     #[cfg(target_os = "linux")]

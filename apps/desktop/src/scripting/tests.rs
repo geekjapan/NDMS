@@ -941,3 +941,48 @@ fn desktop_stopped_capture_inserts_one_empty_scene() {
     session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
 }
+
+#[test]
+fn palette_refuses_run_without_current_review_approval_and_inspection() {
+    let (_directory, source, mut session) = fixture(b"// synthetic");
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    let tool = PaletteTool::synthetic_form(
+        &session,
+        serde_json::from_value(json!({
+            "name":"Synthetic", "can":"destroy"
+        }))
+        .unwrap(),
+    );
+    panel.sync_project(&session);
+    panel
+        .handle(
+            Intent::Review(0),
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap();
+    assert!(panel.palette_tool(&session).is_none());
+
+    let review = panel.review.as_mut().unwrap();
+    let inert = ScriptHost::new(&source).unwrap();
+    inert.approve(review.bundle.fingerprint());
+    review.approval = Some(inert);
+    assert!(
+        panel.palette_tool(&session).is_none(),
+        "approval alone cannot substitute for inspection"
+    );
+
+    let stamp = session.stamp();
+    panel.dispatch(
+        tool.run(serde_json::Map::new()),
+        &mut session,
+        &ctx,
+        ScriptTransport::default(),
+    );
+    assert!(panel.pending.is_none());
+    assert!(panel.confirmation.is_none());
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}

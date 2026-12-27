@@ -38,12 +38,11 @@ thread_local! {
     static MAPPING: RefCell<Option<BTreeMap<[u8; 4], Color32>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn color(stock: Color32) -> Color32 {
+pub(super) fn color_override(stock: Color32) -> Option<Color32> {
     MAPPING.with_borrow(|mapping| {
         mapping
             .as_ref()
             .and_then(|map| map.get(&stock.to_array()).copied())
-            .unwrap_or(stock)
     })
 }
 
@@ -118,39 +117,35 @@ impl SkinPreview {
         if !theme_accent {
             let classic = look == AppearanceLook::Classic;
             for stock in [AMBER, AMBER_WELL] {
-                let user = super::surface(stock, classic);
+                let user = super::worn_surface(stock, classic);
                 patch.colors.insert(stock.to_array(), user);
                 patch.colors.insert(user.to_array(), user);
             }
         }
         let previous = ctx.style();
-        MAPPING.with_borrow_mut(|mapping| *mapping = Some(patch.colors));
-        let mut style = (*previous).clone();
+        let shade = |stock: Color32| {
+            patch
+                .colors
+                .get(&stock.to_array())
+                .copied()
+                .unwrap_or(stock)
+        };
+        let mut style = super::appearance_style(ctx, look == AppearanceLook::Classic, false, shade);
         let v = &mut style.visuals;
-        v.override_text_color = v.override_text_color.map(color);
-        v.panel_fill = color(v.panel_fill);
-        v.window_fill = color(v.window_fill);
-        v.extreme_bg_color = color(v.extreme_bg_color);
-        v.faint_bg_color = color(v.faint_bg_color);
-        v.selection.bg_fill = color(v.selection.bg_fill);
-        let recolor = |stroke: &mut Stroke| stroke.color = color(stroke.color);
-        recolor(&mut v.window_stroke);
-        recolor(&mut v.selection.stroke);
+        v.window_stroke = Stroke::new(1.0, shade(LINE));
+        v.selection.stroke = Stroke::new(1.0, shade(AMBER));
         v.window_corner_radius = CornerRadius::same(patch.card);
-        let w = &mut v.widgets;
+        let widgets = &mut v.widgets;
         for widget in [
-            &mut w.noninteractive,
-            &mut w.inactive,
-            &mut w.hovered,
-            &mut w.active,
-            &mut w.open,
+            &mut widgets.noninteractive,
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
         ] {
-            widget.bg_fill = color(widget.bg_fill);
-            widget.weak_bg_fill = color(widget.weak_bg_fill);
-            recolor(&mut widget.bg_stroke);
-            recolor(&mut widget.fg_stroke);
             widget.corner_radius = CornerRadius::same(patch.field);
         }
+        MAPPING.with_borrow_mut(|mapping| *mapping = Some(patch.colors));
         ctx.set_style(style);
         Some(Self {
             id: theme.id().to_owned(),

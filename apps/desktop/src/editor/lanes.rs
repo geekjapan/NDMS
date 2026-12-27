@@ -27,8 +27,10 @@ enum AutomationControl {
 pub(super) struct Lanes {
     expression: usize,
     controller_resize: Option<controller::Resize>,
-    controller_press: Option<(Graph, Stamp)>,
-    controller_selection: Option<(Graph, Stamp, Point)>,
+    cc_gesture: Option<controller::gesture::State>,
+    cc_selection: Option<((ndms_session::ClipId, u16, Stamp), usize)>,
+    pub(super) cc_focus: Option<eframe::egui::Id>,
+    cc_line_shape: controller::gesture::LineShape,
     automation_control: AutomationControl,
     range_gesture: Option<RangeGesture>,
     automation_range: Option<[f64; 2]>,
@@ -60,8 +62,9 @@ impl Lanes {
     pub(super) fn cancel_gestures(&mut self) {
         self.graph_drag = None;
         self.controller_resize = None;
-        self.controller_press = None;
-        self.controller_selection = None;
+        self.cc_gesture = None;
+        self.cc_selection = None;
+        self.cc_focus = None;
         self.cancel_range_gesture();
     }
 
@@ -119,6 +122,7 @@ impl Lanes {
                 label,
                 geometry,
                 &points,
+                None,
                 None,
             ) {
                 let old = match edit {
@@ -299,6 +303,7 @@ impl Lanes {
             geometry,
             &points,
             Some((automation, out)),
+            None,
         ) {
             match edit {
                 PointEdit::Delete(old) => out.push(set(old.time, None)),
@@ -331,6 +336,7 @@ impl Lanes {
         plot: Plot,
         points: &[Point],
         automation: Option<(AutomationLane, &mut Vec<Command>)>,
+        controller_edit: Option<(controller::gesture::Controls<'_>, &mut Vec<Command>)>,
     ) -> Option<PointEdit> {
         let (area, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), plot.height),
@@ -339,6 +345,8 @@ impl Lanes {
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, label));
         let hint = if automation.is_some() {
             "Shift-drag to select a range, then drag inside to move its values. Hold Shift while moving for fine adjustment."
+        } else if controller_edit.is_some() {
+            "Drag to edit, double-click to add or remove a point, right-click for clear"
         } else {
             "Click to add, drag a breakpoint to move, right-click to delete"
         };
@@ -365,10 +373,7 @@ impl Lanes {
             let x = f64::from((position.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
             let y = f64::from((rect.bottom() - position.y) / rect.height()).clamp(0.0, 1.0);
             let beat = plot.time[0] + x * (plot.time[1] - plot.time[0]);
-            let mut time = ((beat * 1024.0).round() / 1024.0).clamp(plot.time[0], plot.time[1]);
-            if controller.is_some() {
-                time = time.min(super::source_length(target));
-            }
+            let time = ((beat * 1024.0).round() / 1024.0).clamp(plot.time[0], plot.time[1]);
             Point {
                 time,
                 value: plot.range[0] + y * (plot.range[1] - plot.range[0]),
@@ -396,8 +401,7 @@ impl Lanes {
         let current = automation.as_ref().map(|(lane, _)| lane.current);
         let held = automation
             .as_ref()
-            .is_some_and(|(lane, _)| lane.holds_between_points())
-            || controller.is_some_and(|cc| (64..=69).contains(&cc));
+            .is_some_and(|(lane, _)| lane.holds_between_points());
         let interaction = if let Some((lane, out)) = automation {
             let hot = |pos: Pos2| {
                 selection.is_some_and(|[from, to]| from < to && band(from, to).contains(pos))
@@ -428,7 +432,26 @@ impl Lanes {
             Interaction::Inactive
         };
         painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+        let preview = match (controller, controller_edit) {
+            (Some(cc), Some((controls, out))) => self.controller_edit(
+                ui, &response, target, cc, &plot, rect, points, controls, out,
+            ),
+            _ => None,
+        };
         let draw = |painter: &eframe::egui::Painter, points: &[Point], color: Color32| {
+            if controller.is_some_and(controller::gesture::pedal) {
+                for [from, to] in
+                    controller::gesture::pedal_spans(points, super::source_length(target))
+                {
+                    painter.rect_filled(
+                        band(from, to).shrink2(vec2(0.0, 4.0)),
+                        2.0,
+                        color.gamma_multiply(0.26),
+                    );
+                }
+                return;
+            }
+
             if let Some(current) = current {
                 let at = |time, value| {
                     screen(Point {
@@ -506,7 +529,12 @@ impl Lanes {
                 );
             }
         } else {
-            draw(&painter, points, plot.tone);
+            draw(&painter, preview.as_deref().unwrap_or(points), plot.tone);
+            if let Some(preview) = &preview
+                && let Some(point) = preview.iter().find(|p| !points.contains(p))
+            {
+                painter.circle_filled(screen(*point), 4.0, INK);
+            }
         }
         painter.text(
             area.right_top() - vec2(6.0, -2.0),
@@ -515,7 +543,7 @@ impl Lanes {
             readable(10.0),
             MUTED,
         );
-        if !matches!(interaction, Interaction::Inactive) {
+        if controller.is_some() || !matches!(interaction, Interaction::Inactive) {
             return None;
         }
         let nearby = |pointer: Pos2| {
@@ -531,12 +559,6 @@ impl Lanes {
         {
             self.graph_drag = None;
         }
-        if self
-            .controller_selection
-            .is_some_and(|(_, revision, _)| revision != stamp)
-        {
-            self.controller_selection = None;
-        }
         let focused = ui.input(|input| input.focused);
         let escape = (response.has_focus() || response.lost_focus())
             && super::shortcut_pressed(
@@ -549,58 +571,9 @@ impl Lanes {
             if self.graph_drag.is_some_and(|(active, _, _)| active == id) {
                 self.graph_drag = None;
             }
-            if self
-                .controller_selection
-                .is_some_and(|(active, _, _)| active == id)
-            {
-                self.controller_selection = None;
-            }
-            if self
-                .controller_press
-                .is_some_and(|(active, _)| active == id)
-            {
-                self.controller_press = None;
-            }
             return None;
-        }
-        if response.has_focus()
-            && let Some((active, _, point)) = self.controller_selection
-            && active == id
-        {
-            painter.circle_stroke(screen(point), 5.0, Stroke::new(1.0, INK));
-            if crate::arrangement::delete_pressed(ui) {
-                self.controller_selection = None;
-                return Some(PointEdit::Delete(point));
-            }
         }
         let primary = eframe::egui::PointerButton::Primary;
-        let press = if controller.is_some() {
-            if (response.is_pointer_button_down_on() || response.clicked() || response.secondary_clicked())
-                && ui.input(|input| input.events.iter().any(|event| matches!(event,
-                    eframe::egui::Event::PointerButton { pressed: true, pos, .. } if area.contains(*pos)
-                )))
-            {
-                self.controller_press = Some((id, stamp));
-                response.request_focus();
-            }
-            let valid = self.controller_press == Some((id, stamp));
-            if self
-                .controller_press
-                .is_some_and(|(active, _)| active == id)
-                && ui.input(|input| !input.pointer.any_down() || !input.pointer.has_pointer())
-            {
-                self.controller_press = None;
-            }
-            valid
-        } else {
-            true
-        };
-        if !press {
-            if self.graph_drag.is_some_and(|(active, _, _)| active == id) {
-                self.graph_drag = None;
-            }
-            return None;
-        }
         if response.drag_started_by(primary)
             && let Some(point) = ui.input(|i| i.pointer.press_origin()).and_then(nearby)
         {
@@ -631,21 +604,11 @@ impl Lanes {
         if response.secondary_clicked() {
             return nearby(pointer).map(PointEdit::Delete);
         }
-        if response.clicked() {
-            if let Some(point) = nearby(pointer) {
-                if controller.is_some() {
-                    if crate::workspace_ui::pointer_double_click(&response) {
-                        self.controller_selection = None;
-                        return Some(PointEdit::Delete(point));
-                    }
-                    self.controller_selection = Some((id, stamp, point));
-                }
-            } else {
-                return Some(PointEdit::Set {
-                    old: None,
-                    new: location(pointer, 0.0),
-                });
-            }
+        if response.clicked() && nearby(pointer).is_none() {
+            return Some(PointEdit::Set {
+                old: None,
+                new: location(pointer, 0.0),
+            });
         }
         None
     }

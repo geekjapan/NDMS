@@ -18,7 +18,10 @@ mod midi_roles;
 mod midi_routes;
 mod mosaic;
 mod patch;
-pub use patch::validate_tool_patch;
+pub use patch::{
+    MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolPatchPorts, preview_tool_patch,
+    tool_patch_block_kinds, tool_patch_ports, validate_tool_patch,
+};
 mod process;
 #[cfg(all(windows, feature = "worker"))]
 #[doc(hidden)]
@@ -1369,6 +1372,10 @@ pub struct StagedRun {
 }
 
 impl StagedRun {
+    pub fn declaration(&self) -> Option<&ToolDeclaration> {
+        self.declaration.as_ref()
+    }
+
     pub fn destructive_operations(&self) -> &[&'static str] {
         &self.destructive_operations
     }

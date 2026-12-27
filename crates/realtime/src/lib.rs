@@ -6,6 +6,7 @@ mod bus_capture;
 mod click;
 mod count_in;
 mod live_midi;
+mod midi_preview;
 mod mix;
 mod session;
 
@@ -440,6 +441,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
     let (live_control, live_audio) = live_midi::connect(&renderer);
+    let (preview_control, preview_audio) = midi_preview::connect();
     let (mix, previews) = mix::connect(&renderer);
     let graph = Graph {
         stamp,
@@ -481,6 +483,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             click: click_control,
             device_action_request: None,
             live: live_control,
+            midi_preview: preview_control,
             mix,
             shared: Arc::clone(&shared),
             intent,
@@ -496,6 +499,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             count_in: count_in_audio,
             click: click_audio,
             live: live_audio,
+            midi_preview: preview_audio,
             active: Some(Box::new(graph)),
             shared,
             seek_version: 0,
@@ -516,6 +520,7 @@ pub struct Control {
     click: click::Control,
     device_action_request: Option<SessionRequestId>,
     live: live_midi::LiveControl,
+    midi_preview: midi_preview::Control,
     mix: mix::Writer,
     shared: Arc<Shared>,
     intent: Intent,
@@ -555,6 +560,33 @@ impl Control {
 
     pub fn clear_mix_previews(&mut self) {
         self.mix.replace(&[]);
+    }
+
+    /// Preview Arrangement MIDI on the current graph without publishing a project revision.
+    pub fn preview_midi(
+        &mut self,
+        stamp: GraphStamp,
+        preview: ndms_engine::MidiPreview,
+    ) -> Result<(), PublishError> {
+        if !self.shared.accepting_graphs.load(Acquire) {
+            Err(PublishError::Closed)
+        } else if stamp != self.intent.stamp {
+            Err(PublishError::Stale)
+        } else if preview.sample_rate() != self.sample_rate {
+            Err(PublishError::SampleRateMismatch)
+        } else if self.midi_preview.submit(stamp, preview) {
+            Ok(())
+        } else {
+            Err(PublishError::Full)
+        }
+    }
+
+    pub fn cancel_midi_preview(&mut self) {
+        self.midi_preview.cancel();
+    }
+
+    pub fn midi_preview_rejected(&self) -> bool {
+        self.midi_preview.rejected()
     }
 
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
@@ -650,6 +682,7 @@ impl Control {
 
         match result {
             Ok(()) => {
+                self.midi_preview.cancel();
                 self.live.receipts = receipts;
                 let changed_generation = stamp.generation != self.intent.stamp.generation;
                 self.intent.stamp = stamp;
@@ -798,6 +831,7 @@ impl Control {
         }
         let version = self.intent.count_in_version.wrapping_add(1);
         self.count_in.request(version, mixer, slot)?;
+        self.midi_preview.cancel();
         self.click.preview(0, None);
         self.intent.count_in_version = version;
         self.intent.count_in_frames = frames;
@@ -1098,6 +1132,9 @@ impl Control {
         if stamp != self.intent.stamp {
             return Err(SessionSubmitError::Stale);
         }
+        if command.interrupts_midi_preview() {
+            self.midi_preview.cancel();
+        }
         self.session
             .submit(stamp, self.intent.seek_version, command)
     }
@@ -1162,6 +1199,7 @@ impl Control {
     pub fn reclaim(&mut self) -> usize {
         self.bus.reclaim();
         self.count_in.reclaim();
+        self.midi_preview.reclaim();
         let mut count = 0;
         while let Ok(retired) = self.retired.pop() {
             match retired {
@@ -1192,6 +1230,7 @@ pub struct AudioEndpoint {
     count_in: count_in::Audio,
     click: click::Audio,
     live: live_midi::LiveAudio,
+    midi_preview: midi_preview::Audio,
     active: Option<Box<Graph>>,
     shared: Arc<Shared>,
     seek_version: u64,
@@ -1350,6 +1389,7 @@ impl AudioEndpoint {
                 break;
             };
             let current = self.active.as_mut().expect("active graph");
+            self.midi_preview.restore(&mut current.renderer);
             let outgoing_position = current.renderer.position();
             let same_generation = current.stamp.generation == graph.stamp.generation;
             let continued_session = same_generation
@@ -1507,6 +1547,14 @@ impl AudioEndpoint {
             !self.playing && !self.count_in.is_active(),
         );
 
+        if let Some(graph) = &mut self.active {
+            self.midi_preview.sync(
+                graph.stamp,
+                &mut graph.renderer,
+                live_count == 0 && !self.count_in.is_active(),
+            );
+        }
+
         for _ in 0..requests {
             let Some(request) = self
                 .session
@@ -1527,6 +1575,10 @@ impl AudioEndpoint {
             {
                 SessionOutcome::RendererFaulted
             } else {
+                if request.command.interrupts_midi_preview() {
+                    let graph = self.active.as_mut().expect("active graph");
+                    self.midi_preview.restore(&mut graph.renderer);
+                }
                 let mut outcome = SessionOutcome::Closed;
                 let device_action_allowed =
                     matches!(request.command, SessionCommand::DeviceAction(_))

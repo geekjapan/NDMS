@@ -18,6 +18,8 @@ pub(crate) mod dock;
 mod export;
 pub(crate) use export::ExportForm;
 pub(crate) mod history;
+#[cfg(test)]
+mod mcp_config_tests;
 pub(crate) mod metronome;
 mod project_key;
 #[cfg(test)]
@@ -199,7 +201,7 @@ impl Desktop {
                 && !self.recording.busy()
                 && self.export.is_none();
             let previous = self.settings.current.stream_wav;
-            self.settings.show(ctx, can_switch);
+            self.settings_window(ctx, can_switch, actions);
             self.playback.set_lookahead(self.settings.current.lookahead);
             let enabled = self.settings.current.stream_wav;
             if previous != enabled {
@@ -209,6 +211,7 @@ impl Desktop {
                 }
             }
         }
+        self.show_palette(ctx, actions);
         self.dialog(ctx, actions);
     }
 
@@ -334,7 +337,7 @@ impl Desktop {
         egui::TopBottomPanel::top("project-bar")
             .exact_height(60.0)
             .frame(panel(
-                surface(PANEL, self.settings.preview().classic),
+                worn_surface(PANEL, self.settings.preview().classic),
                 16,
                 0,
             ))
@@ -385,6 +388,14 @@ impl Desktop {
                         }
                     });
                     ui.menu_button(tr("Tools"), |ui| {
+                        menu(
+                            ui,
+                            tr("Command palette…"),
+                            &crate::palette::shortcut_label(ctx),
+                            self.palette_available(),
+                            Action::TogglePalette,
+                            actions,
+                        );
                         if ui.button(tr("Settings…")).clicked() {
                             open_settings = true;
                             ui.close();
@@ -637,7 +648,11 @@ impl Desktop {
         let stacked = ctx.available_rect().width() < if overrides { 1640.0 } else { 1440.0 };
         egui::TopBottomPanel::top("transport")
             .exact_height(if stacked { 86.0 } else { 68.0 })
-            .frame(panel(surface(BASE, self.settings.preview().classic), 15, 0))
+            .frame(panel(
+                worn_surface(BASE, self.settings.preview().classic),
+                15,
+                0,
+            ))
             .show(ctx, |ui| {
                 let layout = Layout::left_to_right(Align::Center).with_main_wrap(stacked);
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -858,12 +873,12 @@ impl Desktop {
         };
         egui::CentralPanel::default()
             .frame(panel(
-                surface(CANVAS, self.settings.preview().classic),
+                worn_surface(CANVAS, self.settings.preview().classic),
                 0,
                 0,
             ))
             .show(ctx, |ui| {
-                panel(surface(BASE, self.settings.preview().classic), 11, 3).show(ui, |ui| {
+                panel(worn_surface(BASE, self.settings.preview().classic), 11, 3).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.view, View::Arrangement, tr("Arrangement"));
                         ui.selectable_value(&mut self.view, View::Session, tr("Session"));
@@ -958,7 +973,7 @@ impl Desktop {
                     return;
                 }
                 let compact = ui.available_width() < 580.0;
-                panel(surface(PANEL, self.settings.preview().classic), 13, 8).show(ui, |ui| {
+                panel(worn_surface(PANEL, self.settings.preview().classic), 13, 8).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(strong(tr("Tracks"), 15.0));
                         ui.add_space(8.0);
@@ -1044,6 +1059,9 @@ impl Desktop {
                         input.commands,
                     ));
                 }
+                if let Some((edit, tracks)) = input.track_edit {
+                    actions.push(Action::TrackEdit(stamp, edit, tracks));
+                }
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);
                 }
@@ -1106,7 +1124,11 @@ impl Desktop {
         let commands = browser_panel
             .exact_width(width)
             .resizable(false)
-            .frame(panel(surface(PANEL, self.settings.preview().classic), 4, 7))
+            .frame(panel(
+                worn_surface(PANEL, self.settings.preview().classic),
+                4,
+                7,
+            ))
             .show(ctx, |ui| {
                 let mut content = ui.new_child(egui::UiBuilder::new());
                 let commands = self.browser.show_with_target(
@@ -1192,7 +1214,11 @@ impl Desktop {
         egui::TopBottomPanel::bottom("clip-editor-dock")
             .resizable(false)
             .exact_height(height)
-            .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
+            .frame(panel(
+                worn_surface(BASE, self.settings.preview().classic),
+                13,
+                5,
+            ))
             .show(ctx, |panel| {
                 let ui = &mut panel.new_child(egui::UiBuilder::new());
                 ui.horizontal(|ui| {
@@ -1332,7 +1358,11 @@ impl Desktop {
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
             .exact_height(height)
-            .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
+            .frame(panel(
+                worn_surface(BASE, self.settings.preview().classic),
+                13,
+                5,
+            ))
             .show(ctx, |panel| {
                 let ui = &mut panel.new_child(egui::UiBuilder::new());
                 let rect = ui.max_rect();
@@ -1369,6 +1399,7 @@ impl Desktop {
                         self.playback.playing,
                         self.playback.mixer_stereo(&workspace.session),
                         self.playback.mixer_master_controls(&workspace.session),
+                        mixer::CueOutput::read(&self.playback),
                     );
                     take_mixer(result, workspace.session.stamp(), actions);
                 };
@@ -1430,6 +1461,7 @@ impl Desktop {
                     self.playback.playing,
                     self.playback.mixer_stereo(&workspace.session),
                     self.playback.mixer_master_controls(&workspace.session),
+                    mixer::CueOutput::read(&self.playback),
                 ),
                 workspace.session.stamp(),
                 actions,
@@ -1460,7 +1492,7 @@ impl Desktop {
                     detached_keys::transport(ctx, shortcuts, &mut window_actions);
                     egui::CentralPanel::default()
                         .frame(panel(
-                            surface(BASE, self.settings.preview().classic),
+                            worn_surface(BASE, self.settings.preview().classic),
                             13,
                             10,
                         ))
@@ -1554,7 +1586,7 @@ impl Desktop {
             .exact_width(254.0)
             .resizable(false)
             .frame(panel(
-                surface(PANEL, self.settings.preview().classic),
+                worn_surface(PANEL, self.settings.preview().classic),
                 14,
                 11,
             ))
@@ -1674,7 +1706,7 @@ impl Desktop {
         egui::TopBottomPanel::bottom("status")
             .exact_height(31.0)
             .frame(panel(
-                surface(PANEL, self.settings.preview().classic),
+                worn_surface(PANEL, self.settings.preview().classic),
                 13,
                 0,
             ))
@@ -1786,7 +1818,7 @@ impl Desktop {
         let tr = |s: &'static str| language.text(s);
         egui::CentralPanel::default()
             .frame(panel(
-                surface(CANVAS, self.settings.preview().classic),
+                worn_surface(CANVAS, self.settings.preview().classic),
                 0,
                 0,
             ))
@@ -2012,47 +2044,29 @@ impl Desktop {
         }
     }
 
+    fn settings_window(&mut self, ctx: &Context, can_switch: bool, actions: &mut Vec<Action>) {
+        let mcp = &mut self.mcp;
+        let can_start = self.workspace.is_some();
+        self.settings.show(ctx, can_switch, |ui, language| {
+            mcp.show(ui, can_start, language, actions);
+        });
+    }
+
     fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let mut visible = self.mcp.visible;
         if !visible {
             return;
         }
+        let language = self.settings.preview().language;
         egui::Window::new("Local MCP")
             .open(&mut visible)
             .default_width(445.0)
             .vscroll(true)
             .resizable(false)
             .show(ctx, |ui| {
-                let server = self.mcp.server.as_mut();
-                ui.label(strong(
-                    if server.is_some() {
-                        "Server running"
-                    } else {
-                        "Server stopped"
-                    },
-                    19.0,
-                ));
-                ui.label(secondary(
-                    "Local clients can read and edit the open project while the server is on.",
-                ));
-                ui.add_space(8.0);
-                if let Some(server) = server {
-                    let endpoint = format!("http://{}/mcp", server.local_addr());
-                    property(ui, "Toolsets", &self.mcp.toolsets);
-                    if self.mcp.allow_transport {
-                        ui.label(secondary("Playback commands allowed"));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(digits(&endpoint, 12.0))
-                            .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
-                        if ui.add(quiet_button("Copy endpoint")).clicked() {
-                            ctx.copy_text(endpoint);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if ui.add(quiet_button("Stop local server")).clicked() {
-                        actions.push(Action::StopMcp);
-                    }
+                self.mcp
+                    .show(ui, self.workspace.is_some(), language, actions);
+                if let Some(server) = self.mcp.server.as_mut() {
                     ui.separator();
                     ui.strong("Optional access for this connection");
                     self.mcp.host.show(ui, server);
@@ -2064,49 +2078,6 @@ impl Desktop {
                     }
                     self.analysis.mcp_sharing(ui, server);
                     self.downloads.mcp_sharing(ui, server);
-                } else {
-                    egui::Grid::new("mcp-settings-rows")
-                        .num_columns(2)
-                        .spacing([15.0, 8.0])
-                        .show(ui, |ui| {
-                            let label = ui.label(secondary("Port"));
-                            ui.add(egui::DragValue::new(&mut self.mcp.port))
-                                .labelled_by(label.id)
-                                .on_hover_text("Leave at 0 to choose an available port.");
-                            ui.end_row();
-                            let label = ui.label(secondary("Toolsets"));
-                            ui.horizontal(|ui| {
-                                crate::theme::text_edit(
-                                    ui,
-                                    egui::TextEdit::singleline(&mut self.mcp.toolsets)
-                                        .desired_width(145.0),
-                                )
-                                .labelled_by(label.id)
-                                .on_hover_text("Enter a comma-separated list of toolsets.");
-                                if ui.small_button("core").clicked() {
-                                    self.mcp.toolsets = "core".into();
-                                }
-                                if ui.small_button("all").clicked() {
-                                    self.mcp.toolsets = "all".into();
-                                }
-                            });
-                            ui.end_row();
-                        });
-                    ui.checkbox(&mut self.mcp.allow_transport, "Allow playback commands")
-                        .on_hover_text("Allow local clients to play, stop, and seek.");
-                    if ui
-                        .add_enabled(
-                            self.workspace.is_some(),
-                            primary_button("Start local server"),
-                        )
-                        .on_disabled_hover_text("Open or create a project first.")
-                        .clicked()
-                    {
-                        actions.push(Action::StartMcp);
-                    }
-                }
-                if let Some(error) = &self.mcp.error {
-                    ui.label(RichText::new(error).color(DANGER));
                 }
             });
         self.mcp.visible = visible;
@@ -2850,6 +2821,102 @@ pub(super) fn project_control_focused(ctx: &Context) -> bool {
     })
 }
 
+impl crate::McpSettings {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        can_start: bool,
+        language: Language,
+        actions: &mut Vec<Action>,
+    ) {
+        let tr = |s: &'static str| language.text(s);
+        ui.label(strong(
+            if self.server.is_some() {
+                "Server running"
+            } else {
+                "Server stopped"
+            },
+            19.0,
+        ));
+        ui.label(secondary(
+            "Local clients can read and edit the open project while the server is on.",
+        ));
+        ui.add_space(8.0);
+        let endpoint = if let Some(server) = &self.server {
+            let endpoint = format!("http://{}/mcp", server.local_addr());
+            property(ui, "Toolsets", &self.toolsets);
+            if self.allow_transport {
+                ui.label(secondary("Playback commands allowed"));
+            }
+            ui.horizontal(|ui| {
+                ui.label(digits(&endpoint, 12.0))
+                    .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
+                if ui.add(quiet_button("Copy endpoint")).clicked() {
+                    ui.ctx().copy_text(endpoint.clone());
+                }
+            });
+            ui.add_space(8.0);
+            if ui.add(quiet_button("Stop local server")).clicked() {
+                actions.push(Action::StopMcp);
+            }
+            Some(endpoint)
+        } else {
+            egui::Grid::new("mcp-settings-rows")
+                .num_columns(2)
+                .spacing([15.0, 8.0])
+                .show(ui, |ui| {
+                    let label = ui.label(secondary("Port"));
+                    ui.add(egui::DragValue::new(&mut self.port))
+                        .labelled_by(label.id)
+                        .on_hover_text("Leave at 0 to choose an available port.");
+                    ui.end_row();
+                    let label = ui.label(secondary("Toolsets"));
+                    ui.horizontal(|ui| {
+                        crate::theme::text_edit(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.toolsets).desired_width(145.0),
+                        )
+                        .labelled_by(label.id)
+                        .on_hover_text("Enter a comma-separated list of toolsets.");
+                        if ui.small_button("core").clicked() {
+                            self.toolsets = "core".into();
+                        }
+                        if ui.small_button("all").clicked() {
+                            self.toolsets = "all".into();
+                        }
+                    });
+                    ui.end_row();
+                });
+            ui.checkbox(&mut self.allow_transport, "Allow playback commands")
+                .on_hover_text("Allow local clients to play, stop, and seek.");
+            if ui
+                .add_enabled(can_start, primary_button("Start local server"))
+                .on_disabled_hover_text("Open or create a project first.")
+                .clicked()
+            {
+                actions.push(Action::StartMcp);
+            }
+            (self.port != 0).then(|| format!("http://127.0.0.1:{}/mcp", self.port))
+        };
+        if ui
+            .add_enabled(endpoint.is_some(), quiet_button(tr("Copy MCP client JSON")))
+            .on_disabled_hover_text(tr(
+                "Start the server to copy the automatically selected port.",
+            ))
+            .clicked()
+            && let Some(endpoint) = endpoint
+        {
+            let config = serde_json::json!({
+                "mcpServers": {"nota": {"type": "http", "url": endpoint}}
+            });
+            ui.ctx().copy_text(format!("{config:#}"));
+        }
+        if let Some(error) = &self.error {
+            ui.label(RichText::new(error).color(DANGER));
+        }
+    }
+}
+
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(WELL)
@@ -3269,7 +3336,19 @@ mod tests {
             }
 
             app.settings.open();
-            let settings = frame(&ctx, vec![], |ctx| app.settings.show(ctx, true));
+            let settings = frame(&ctx, vec![], |ctx| {
+                app.settings_window(ctx, true, &mut actions)
+            });
+            let shortcuts = control(&settings, language.text("Shortcuts"));
+            let settings = frame(
+                &ctx,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target: shortcuts,
+                    data: None,
+                })],
+                |ctx| app.settings_window(ctx, true, &mut actions),
+            );
             control(&settings, note);
 
             app.modal = Some(Modal::Rename {

@@ -118,7 +118,7 @@ fn draw(desktop: &mut Desktop, ctx: &Context, surface: ThemePreviewSurface) {
         TopBar => desktop.transport(ctx, &mut actions),
         Arrangement => desktop.timeline(ctx, &mut actions),
         Mixer => desktop.mixer_dock(ctx, &mut actions),
-        Preferences => desktop.settings.show(ctx, true),
+        Preferences => desktop.settings_window(ctx, true, &mut actions),
         Dialog => desktop.dialog(ctx, &mut actions),
         Menu => {
             egui::CentralPanel::default().show(ctx, |ui| {

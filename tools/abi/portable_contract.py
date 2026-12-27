@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Audit static C declarations, layouts and exports on 64-bit Linux and Windows."""
+"""Audit static C declarations, layouts and exports on 64-bit macOS, Linux and Windows."""
 
 import argparse
 import json
@@ -40,31 +40,42 @@ LAYOUTS = dict.fromkeys(
 
 def declare(header, compiler, triple):
     with tempfile.TemporaryDirectory(prefix="ndms-portable-abi-") as directory:
-        path = Path(directory) / "portable.c"
+        root = Path(directory)
+        extension_contract.write_header(root, header)
+        path = root / "portable.c"
         path.write_text(
-            header + "\n"
+            "#ifdef __APPLE__\n"
+            "#include <ndms/stock_au.h>\n"
+            "#else\n"
+            "#include <nota/nota_engine.h>\n"
             "#include <ndms/plugin_scan.h>\n"
             "#include <ndms/rack_effect.h>\n"
+            "#endif\n"
             "#include <ndms/rack_instrument.h>\n"
             "#include <ndms/track_plugin.h>\n"
             '_Static_assert(sizeof(void *) == 8, "64-bit pointer");\n',
             encoding="utf-8",
         )
         return contract.parse_clang(
-            *contract.read_clang(path, compiler, triple, "-I", INCLUDE),
+            *contract.read_clang(path, compiler, triple, "-I", root, "-I", INCLUDE),
             allow_extensions=True,
         )
 
 
-def audit(baseline, declared, managed, exported, export_kinds):
+def audit(baseline, declared, managed, exported, system):
     functions, layouts = baseline
     target_functions, target_layouts = declared
-    signatures = functions | SIGNATURES
+    export_kinds = {"darwin": {"T"}, "linux": {"T", "W"}, "windows": {"PE"}}[system]
+    extensions = extension_contract.SIGNATURES if system == "darwin" else SIGNATURES
+    signatures = functions | extensions
     target_signatures = {
-        name: row["type"] if name in SIGNATURES else row
+        name: row["type"] if name in extensions else row
         for name, row in target_functions.items()
     }
-    expected_layouts = layouts | LAYOUTS
+    expected_layouts = layouts | (
+        {extension_contract.RECORD: LAYOUTS[extension_contract.RECORD]}
+        if system == "darwin" else LAYOUTS
+    )
     problems = {
         "declarations_missing": sorted(signatures.keys() - target_signatures.keys()),
         "declarations_extra": sorted(target_signatures.keys() - signatures.keys()),
@@ -104,26 +115,29 @@ def main(argv=None):
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--target", required=True, help="Clang target triple")
     parser.add_argument("--clang", default="clang")
-    parser.add_argument("--nm", default="llvm-nm")
+    parser.add_argument("--nm")
     parser.add_argument("--coff-reader", default="llvm-readobj")
     args = parser.parse_args(argv)
     try:
         target = contract.target_key(args.target)
         if target not in {
+            ("aarch64", "darwin"),
+            ("x86_64", "darwin"),
             ("aarch64", "linux"),
             ("x86_64", "linux"),
             ("x86_64", "windows"),
             ("aarch64", "windows"),
         }:
             raise ValueError(f"unsupported portable ABI target: {args.target}")
+        nm = args.nm or ("nm" if target[1] == "darwin" else "llvm-nm")
         digest = contract.sha256(args.library)
         header = contract.pinned_header(args.source)
         report = audit(
             contract.clang_contract(header, args.clang, BASELINE),
             declare(header, args.clang, args.target),
             contract.managed_imports(args.source),
-            contract.exports(args.library, target, args.nm, args.coff_reader),
-            {"PE"} if target[1] == "windows" else {"T", "W"},
+            contract.exports(args.library, target, nm, args.coff_reader),
+            target[1],
         )
         if contract.sha256(args.library) != digest:
             raise ValueError("library changed during the audit")

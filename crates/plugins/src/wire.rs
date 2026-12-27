@@ -261,6 +261,7 @@ mod tests {
                 instrument: false,
                 id: PluginId::AppleLowPass,
                 name: "fixture".into(),
+                vendor: None,
                 version: 1,
             },
             sample_rate: 48_000.0,
@@ -272,6 +273,29 @@ mod tests {
         });
         let bytes = serde_json::to_string(&info).unwrap();
         assert!(bytes.contains(r#""sample_rate":48000,"#));
+    }
+
+    #[test]
+    fn catalog_vendor_is_compatible_with_older_worker_replies() {
+        let old =
+            r#"{"result":"catalog","data":[{"id":"vst2:0000002a","name":"Fixture","version":1}]}"#;
+        let mut frame = Vec::from(&MAGIC[..]);
+        frame.extend((old.len() as u32).to_le_bytes());
+        frame.extend(old.as_bytes());
+        let Some(Reply::Catalog(mut catalog)) = read(&mut frame.as_slice()).unwrap() else {
+            panic!("expected a catalog reply");
+        };
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].id, PluginId::Vst2(42));
+        assert_eq!(catalog[0].vendor, None);
+
+        catalog[0].vendor = Some("Fixture Audio".into());
+        frame.clear();
+        write(&mut frame, &Reply::Catalog(catalog)).unwrap();
+        let Some(Reply::Catalog(catalog)) = read(&mut frame.as_slice()).unwrap() else {
+            panic!("expected a catalog reply");
+        };
+        assert_eq!(catalog[0].vendor.as_deref(), Some("Fixture Audio"));
     }
 
     #[test]

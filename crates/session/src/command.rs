@@ -700,6 +700,13 @@ pub enum Command {
         start_beat: f64,
         length_beats: Option<f64>,
     },
+    /// Update scoped notes and append new notes or shaped copies as one edit.
+    #[serde(skip)]
+    TransformMidiNotes {
+        clip: ClipId,
+        changes: Vec<(NoteId, Option<SessionNote>)>,
+        additions: Vec<(Option<NoteId>, SessionNote)>,
+    },
     MoveNote {
         note: NoteId,
         start: f64,
@@ -978,6 +985,12 @@ pub enum Command {
         index: usize,
         controller: u16,
         points: Vec<(f64, f64)>,
+    },
+    /// Edit the selected MIDI clip's channel-one controller curve in source beats.
+    ReplaceClipControllerCurve {
+        clip: ClipId,
+        controller: u16,
+        points: Vec<(f64, AutomationPoint)>,
     },
     SetControllerPoint {
         clip: ClipId,

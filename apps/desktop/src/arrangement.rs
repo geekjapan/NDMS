@@ -12,7 +12,7 @@ use ndms_transport::{MeterMap, TempoMap};
 use crate::browser::BrowserAudio;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
-use crate::theme::*;
+use crate::theme::{color as themed, *};
 use serde_json::Value;
 
 pub(crate) mod add_track;
@@ -23,6 +23,7 @@ mod tempo_mapping;
 mod track_order;
 
 use track_order::Outline;
+pub(crate) use track_order::TrackEdit;
 
 use add_track::{AddTrack, TrackMenu};
 
@@ -160,6 +161,7 @@ pub struct ArrangementInput {
     pub commands: Vec<Command>,
     pub consolidate: bool,
     pub(crate) selection_detail: Option<SelectionDetail>,
+    pub(crate) track_edit: Option<(TrackEdit, Vec<TrackId>)>,
     pub(crate) add_track: Option<AddTrack>,
     pub midi_drop: Option<(crate::midi_drop::MidiDrop, Option<TrackId>, f64)>,
     pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
@@ -787,14 +789,18 @@ impl Arrangement {
         let scale = tempo_mapping.scale(initial);
         let canonical_scale = scale.with_clock(&song.tempo);
 
-        ui.painter().rect_filled(ruler, 0.0, PANEL);
+        ui.painter().rect_filled(ruler, 0.0, themed(PANEL));
         let controls = Rect::from_min_max(
             ruler.min + vec2(12.0, 0.0),
             pos2(ruler_canvas.left() - 12.0, ruler.bottom()),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(secondary("Tracks"));
+                let headers = ui.add(
+                    egui::Label::new(secondary(track_menu.language.text("Tracks")))
+                        .sense(Sense::click()),
+                );
+                self.headers.register_fallback(&headers);
                 self.grid_settings.control(
                     ui,
                     self.pixels_per_beat,
@@ -802,11 +808,15 @@ impl Arrangement {
                     false,
                 );
                 if let Some(error) = self.clipboard_error {
-                    ui.label(egui::RichText::new("Clip edit").size(10.0).color(WARNING))
-                        .on_hover_text(error);
+                    ui.label(
+                        egui::RichText::new("Clip edit")
+                            .size(10.0)
+                            .color(themed(WARNING)),
+                    )
+                    .on_hover_text(error);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(digits(song.tracks.len().to_string(), 11.0).color(MUTED));
+                    ui.label(digits(song.tracks.len().to_string(), 11.0).color(themed(MUTED)));
                 });
             });
         });
@@ -844,10 +854,10 @@ impl Arrangement {
                     pos2(playhead_x + 5.0, ruler.top()),
                     pos2(playhead_x, ruler.top() + 7.0),
                 ],
-                AMBER,
+                themed(AMBER),
                 Stroke::NONE,
             ));
-            ruler_painter.vline(playhead_x, ruler.y_range(), Stroke::new(1.0, AMBER));
+            ruler_painter.vline(playhead_x, ruler.y_range(), Stroke::new(1.0, themed(AMBER)));
         }
 
         if let Some(command) =
@@ -858,7 +868,7 @@ impl Arrangement {
         }
 
         let body = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(body, 0.0, CANVAS);
+        ui.painter().rect_filled(body, 0.0, themed(CANVAS));
         let body_canvas = Rect::from_min_max(pos2(origin, body.top()), body.max);
         grid.lines(
             &ui.painter().with_clip_rect(body_canvas),
@@ -868,7 +878,7 @@ impl Arrangement {
         ui.painter().rect_filled(
             Rect::from_min_max(body.min, pos2(origin, body.bottom())),
             0.0,
-            PANEL,
+            themed(PANEL),
         );
         let mut drag_preview = Vec::new();
         let selected_partners: Vec<_> = self
@@ -912,7 +922,11 @@ impl Arrangement {
                         &mut result,
                     );
                     let painter = ui.painter().with_clip_rect(lane);
-                    painter.hline(lane.x_range(), lane.bottom() - 0.5, Stroke::new(1.0, LINE));
+                    painter.hline(
+                        lane.x_range(),
+                        lane.bottom() - 0.5,
+                        Stroke::new(1.0, themed(LINE)),
+                    );
                     if index % 2 == 1 {
                         painter.rect_filled(
                             lane.shrink2(vec2(0.0, 1.0)),
@@ -972,7 +986,7 @@ impl Arrangement {
                                 pos2(scale.x(range.beats[1]), lane.bottom()),
                             ),
                             0.0,
-                            SOLO.linear_multiply(0.22),
+                            themed(SOLO).linear_multiply(0.22),
                         );
                     }
 
@@ -1146,11 +1160,16 @@ impl Arrangement {
         let painter = ui.painter().with_clip_rect(clip);
         loop_region.paint_lanes(&painter, clip, scale);
         for preview in drag_preview {
-            painter.rect_filled(preview, 4.0, AMBER.linear_multiply(0.22));
-            painter.rect_stroke(preview, 4.0, Stroke::new(1.0, AMBER), StrokeKind::Inside);
+            painter.rect_filled(preview, 4.0, themed(AMBER).linear_multiply(0.22));
+            painter.rect_stroke(
+                preview,
+                4.0,
+                Stroke::new(1.0, themed(AMBER)),
+                StrokeKind::Inside,
+            );
         }
         if clip.x_range().contains(playhead_x) {
-            painter.vline(playhead_x, clip.y_range(), Stroke::new(1.0, AMBER));
+            painter.vline(playhead_x, clip.y_range(), Stroke::new(1.0, themed(AMBER)));
         }
         self.show_master_lane(
             ui,
@@ -1174,12 +1193,12 @@ impl Arrangement {
         ui.painter().vline(
             origin,
             egui::Rangef::new(overview.top(), body.bottom()),
-            Stroke::new(1.0, LINE),
+            Stroke::new(1.0, themed(LINE)),
         );
         ui.painter().hline(
             ruler.x_range(),
             ruler.bottom() - 0.5,
-            Stroke::new(1.0, LINE),
+            Stroke::new(1.0, themed(LINE)),
         );
         result
     }
@@ -1265,8 +1284,8 @@ impl Arrangement {
 
     fn overview(&mut self, ui: &mut Ui, area: Rect, song: &Song, span: f64, position: f64) {
         let gutter = Rect::from_min_max(area.min, pos2(area.left() + HEADER, area.bottom()));
-        ui.painter().rect_filled(area, 0.0, WELL);
-        ui.painter().rect_filled(gutter, 0.0, PANEL);
+        ui.painter().rect_filled(area, 0.0, themed(WELL));
+        ui.painter().rect_filled(gutter, 0.0, themed(PANEL));
         let rect = Rect::from_min_max(
             pos2(gutter.right() + 8.0, area.top() + 5.0),
             area.right_bottom() - vec2(8.0, 5.0),
@@ -1295,7 +1314,7 @@ impl Arrangement {
                 .clamp(0.0, (length - span).max(0.0));
         }
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 3.0, CANVAS);
+        painter.rect_filled(rect, 3.0, themed(CANVAS));
         let row_height = rect.height() / song.tracks.len().max(5) as f32;
         for (index, track) in song.tracks.iter().enumerate() {
             let y = rect.top() + index as f32 * row_height;
@@ -1316,14 +1335,23 @@ impl Arrangement {
             pos2(x_at(self.first_beat + span), rect.bottom()),
         );
         painter.rect_filled(view, 3.0, Color32::from_white_alpha(13));
-        painter.rect_stroke(view, 3.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
-        painter.vline(x_at(position), rect.y_range(), Stroke::new(1.0, AMBER));
+        painter.rect_stroke(
+            view,
+            3.0,
+            Stroke::new(1.0, themed(SUBTLE)),
+            StrokeKind::Inside,
+        );
+        painter.vline(
+            x_at(position),
+            rect.y_range(),
+            Stroke::new(1.0, themed(AMBER)),
+        );
         ui.painter().text(
             gutter.left_center() + vec2(12.0, 0.0),
             Align2::LEFT_CENTER,
             "Overview",
             readable(11.0),
-            MUTED,
+            themed(MUTED),
         );
     }
 
@@ -1342,7 +1370,6 @@ impl Arrangement {
         track_menu: TrackMenu<'_>,
         result: &mut ArrangementInput,
     ) {
-        let commands = &mut result.commands;
         let selected = self
             .selection
             .is_some_and(|selection| selection.track == track.id)
@@ -1365,9 +1392,21 @@ impl Arrangement {
             self.start_header_drag(&response, ui, title, track.id, session.stamp());
         }
         if response.clicked() {
+            response.request_focus();
             self.header_clicked(ui, song, outline, track);
             result.selection_detail = Some(SelectionDetail::from_click(&response));
         }
+        if response.secondary_clicked() {
+            if !selected
+                || self
+                    .selection
+                    .is_some_and(|selection| selection.clip.is_some())
+            {
+                self.select(track.id);
+            }
+            response.request_focus();
+        }
+        self.headers.register_focus(&response);
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let group_link = (track.kind == "Group").then(|| {
             tracks
@@ -1376,6 +1415,13 @@ impl Arrangement {
         });
         let stamp = session.stamp();
         response.context_menu(|ui| {
+            let ids = self.header_selection(song, outline);
+            let targets = if ids.contains(&track.id) {
+                ids
+            } else {
+                vec![track.id]
+            };
+            self.track_edit_menu(ui, track_menu.language, session, song, &targets, result);
             if let Some(linked) = group_link {
                 let mut on = linked;
                 let changed = ui
@@ -1385,7 +1431,7 @@ impl Arrangement {
                     })
                     .inner;
                 if changed {
-                    commands.push(Command::SetGroupLink {
+                    result.commands.push(Command::SetGroupLink {
                         track: track.id,
                         on,
                     });
@@ -1394,10 +1440,11 @@ impl Arrangement {
             }
             track_menu.button(ui, Some(track.id), &mut result.add_track);
         });
+        let commands = &mut result.commands;
         let fill = if selected || response.hovered() {
-            SELECTED
+            themed(SELECTED)
         } else {
-            PANEL
+            themed(PANEL)
         };
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, fill);
@@ -1405,7 +1452,7 @@ impl Arrangement {
             painter.rect_stroke(
                 target.shrink(2.0),
                 3.0,
-                Stroke::new(1.0, AMBER),
+                Stroke::new(1.0, themed(AMBER)),
                 StrokeKind::Inside,
             );
         }
@@ -1414,13 +1461,17 @@ impl Arrangement {
             1.0,
             track_color(track.color),
         );
-        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
+        painter.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0, themed(LINE)),
+        );
         painter.text(
             rect.left_top() + vec2(12.0, 23.0),
             Align2::LEFT_CENTER,
             format!("{:02}", track.number),
             numeric(11.0),
-            SUBTLE,
+            themed(SUBTLE),
         );
         let indent = outline.depth(track).min(5) as f32 * 9.0;
         title(
@@ -1429,7 +1480,7 @@ impl Arrangement {
             &track.title,
             target.right() - rect.left() - 43.0 - indent,
             13.0,
-            INK,
+            themed(INK),
         );
         let track_kind = if link_root(tracks, track.number - 1).is_some() {
             format!("{} · Linked", track.kind)
@@ -1441,7 +1492,7 @@ impl Arrangement {
             Align2::LEFT_CENTER,
             track_kind,
             readable(11.0),
-            MUTED,
+            themed(MUTED),
         );
         if let Some(linked) = group_link {
             let key = Rect::from_min_size(
@@ -1552,6 +1603,7 @@ impl Arrangement {
         let range_context = response.secondary_clicked()
             && self.range_contains(session, track.number - 1, self.paste_cursor);
         if selecting && !range_context {
+            self.headers.reset_selection();
             let modifiers = ui.input(|input| input.modifiers);
             let add = modifiers.shift || modifiers.command;
             let additional = self
@@ -1827,25 +1879,32 @@ impl Arrangement {
                 commands.extend(edits);
             }
         }
+        let canvas = themed(CANVAS);
         let mut tone = track_color(track.color);
         if !clip.active || track.mute {
-            tone = mix(tone, CANVAS, 0.55);
+            tone = mix(tone, canvas, 0.55);
         }
         let painter = painter.with_clip_rect(shown);
         let outline = if response.has_focus() {
-            AMBER
+            themed(AMBER)
         } else if selected {
-            INK
+            themed(INK)
         } else if partner {
-            SOLO
+            themed(SOLO)
         } else {
             tone.gamma_multiply(0.68)
         };
-        painter.rect_filled(
-            rect,
-            4.0,
-            mix(CANVAS, tone, if response.hovered() { 0.30 } else { 0.18 }),
-        );
+        let solid = solid_clips();
+        let (body, title_fill, detail) = if solid {
+            (tone, mix(tone, Color32::BLACK, 0.32), contrast_ink(tone))
+        } else {
+            (
+                mix(canvas, tone, if response.hovered() { 0.30 } else { 0.18 }),
+                tone,
+                tone,
+            )
+        };
+        painter.rect_filled(rect, 4.0, body);
         painter.rect_stroke(
             rect,
             4.0,
@@ -1864,20 +1923,15 @@ impl Arrangement {
                 sw: 0,
                 se: 0,
             },
-            tone,
+            title_fill,
         );
-        let clip_ink = if tone.r() as u16 + tone.g() as u16 + tone.b() as u16 > 365 {
-            BASE
-        } else {
-            INK
-        };
         title(
             painter.clone(),
             pos2(band.left() + 5.0, band.center().y),
             &clip.title,
             band.width() - 10.0,
             10.0,
-            clip_ink,
+            contrast_ink(title_fill),
         );
         let waveform_area = Rect::from_min_max(
             pos2(rect.left() + 2.0, band.bottom() + 3.0),
@@ -1926,7 +1980,7 @@ impl Arrangement {
                                 - (note.pitch - low + 1.0) / (pitch_span + 2.0) * inner.height();
                             painter.line_segment(
                                 [pos2(left, y), pos2(right, y)],
-                                Stroke::new(2.0, tone),
+                                Stroke::new(2.0, detail),
                             );
                         }
                     }
@@ -1945,7 +1999,7 @@ impl Arrangement {
                             Align2::CENTER_CENTER,
                             "Reading",
                             readable(9.0),
-                            MUTED,
+                            themed(MUTED),
                         );
                     }
                     return;
@@ -1956,7 +2010,7 @@ impl Arrangement {
                         Align2::CENTER_CENTER,
                         "Missing",
                         readable(9.0),
-                        DANGER,
+                        themed(DANGER),
                     );
                     return;
                 };
@@ -1985,7 +2039,7 @@ impl Arrangement {
                 painter.hline(
                     inner.x_range(),
                     middle,
-                    Stroke::new(1.0, tone.gamma_multiply(0.27)),
+                    Stroke::new(1.0, detail.gamma_multiply(0.27)),
                 );
                 let mut x = inner.left();
                 while x < inner.right() {
@@ -1995,7 +2049,7 @@ impl Arrangement {
                     if maximum > minimum && level > 0.0 {
                         let y1 = middle - (maximum * level).min(1.0) * amplitude;
                         let y2 = middle - (minimum * level).max(-1.0) * amplitude;
-                        painter.line_segment([pos2(x, y1), pos2(x, y2)], Stroke::new(1.0, tone));
+                        painter.line_segment([pos2(x, y1), pos2(x, y2)], Stroke::new(1.0, detail));
                     }
                     x += 2.0;
                 }
@@ -2433,20 +2487,21 @@ pub fn title(painter: Painter, position: Pos2, label: &str, width: f32, size: f3
 }
 
 pub fn state_button(label: &'static str, active: bool, tone: Color32) -> Button<'static> {
-    let color = if active { tone } else { MUTED };
+    let tone = themed(tone);
+    let color = if active { tone } else { themed(MUTED) };
     Button::new(digits(label, 11.0).color(color))
         .selected(active)
         .fill(if active {
-            mix(WELL, tone, 0.22)
+            mix(themed(WELL), tone, 0.22)
         } else {
-            CONTROL
+            themed(CONTROL)
         })
         .stroke(Stroke::new(
             1.0,
             if active {
                 tone.gamma_multiply(0.65)
             } else {
-                LINE
+                themed(LINE)
             },
         ))
 }
@@ -2515,11 +2570,15 @@ impl Grid {
             painter.vline(
                 scale.x(*beat),
                 egui::Rangef::new(rect.bottom() - 5.0, rect.bottom()),
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, themed(LINE)),
             );
         }
         for beat in &self.0.phrases {
-            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, SUBTLE));
+            painter.vline(
+                scale.x(*beat),
+                rect.y_range(),
+                Stroke::new(2.0, themed(SUBTLE)),
+            );
         }
         let mut last_label = f32::NEG_INFINITY;
         for (bar, beat) in &self.0.bars {
@@ -2527,7 +2586,7 @@ impl Grid {
             painter.vline(
                 x,
                 egui::Rangef::new(rect.bottom() - 11.0, rect.bottom()),
-                Stroke::new(1.0, SUBTLE),
+                Stroke::new(1.0, themed(SUBTLE)),
             );
             if x > last_label + 29.0 && x >= rect.left() {
                 painter.text(
@@ -2535,7 +2594,7 @@ impl Grid {
                     Align2::LEFT_CENTER,
                     bar.to_string(),
                     numeric(11.0),
-                    MUTED,
+                    themed(MUTED),
                 );
                 last_label = x;
             }
@@ -2547,17 +2606,29 @@ impl Grid {
             painter.vline(
                 scale.x(*beat),
                 rect.y_range(),
-                Stroke::new(1.0, GRID.gamma_multiply(0.55)),
+                Stroke::new(1.0, themed(GRID).gamma_multiply(0.55)),
             );
         }
         for (_, beat) in &self.0.bars {
-            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(1.0, GRID));
+            painter.vline(
+                scale.x(*beat),
+                rect.y_range(),
+                Stroke::new(1.0, themed(GRID)),
+            );
         }
         for beat in &self.0.accents {
-            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, GRID));
+            painter.vline(
+                scale.x(*beat),
+                rect.y_range(),
+                Stroke::new(2.0, themed(GRID)),
+            );
         }
         for beat in &self.0.phrases {
-            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, SUBTLE));
+            painter.vline(
+                scale.x(*beat),
+                rect.y_range(),
+                Stroke::new(2.0, themed(SUBTLE)),
+            );
         }
     }
 }

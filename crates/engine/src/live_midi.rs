@@ -412,6 +412,10 @@ impl LiveMidi {
         })
     }
 
+    pub(crate) fn has_pressed_keys(&self) -> bool {
+        self.receipts.pressed.iter().any(|keys| keys.read() != 0)
+    }
+
     pub(crate) fn has_engaged_input(&self) -> bool {
         self.engaged
     }

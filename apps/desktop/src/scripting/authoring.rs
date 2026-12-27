@@ -14,21 +14,27 @@ use serde_json::Value;
 use super::{Intent, ScriptPanel, entries};
 use crate::theme;
 
+mod line_diff;
+mod patch_graph;
+#[cfg(test)]
+mod patch_graph_tests;
+
 pub(super) struct McpDraft {
     stamp: Stamp,
     draft: Draft,
     request: String,
 }
 
-struct JavaScriptReview {
+struct McpReview {
     stamp: Stamp,
     request: String,
 }
 
 pub(super) struct Draft {
     asset: ScriptAsset,
-    mcp_javascript: Option<JavaScriptReview>,
+    mcp_review: Option<McpReview>,
     original: Option<BundleScript>,
+    patch_graph: patch_graph::Editor,
     confirming_removal: bool,
 }
 
@@ -63,8 +69,9 @@ impl Draft {
                 author: None,
                 description: None,
             },
-            mcp_javascript: None,
+            mcp_review: None,
             original: None,
+            patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
         }
     }
@@ -94,8 +101,9 @@ impl Draft {
                 author: entry["author"].as_str().map(str::to_owned),
                 description: entry["description"].as_str().map(str::to_owned),
             },
-            mcp_javascript: None,
+            mcp_review: None,
             original: Some(original),
+            patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
         })
     }
@@ -140,10 +148,10 @@ impl Draft {
     pub(super) fn show(&mut self, ui: &mut Ui) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
-        let mcp_javascript = self.mcp_javascript.as_ref();
-        if let Some(review) = mcp_javascript {
+        let mcp_review = self.mcp_review.as_ref();
+        if let Some(review) = mcp_review {
             ui.label(format!(
-                "MCP JavaScript draft · {}",
+                "MCP draft · {}",
                 super::display_source(&review.request)
             ));
             ui.label("Review the source before saving. Running requires separate approval.");
@@ -155,7 +163,7 @@ impl Draft {
                 ui,
                 egui::TextEdit::singleline(&mut asset.name).desired_width(180.0),
             );
-            if is_existing || mcp_javascript.is_some() {
+            if is_existing || mcp_review.is_some() {
                 ui.label(kind_label(&asset.kind));
             } else {
                 egui::ComboBox::from_id_salt("script-draft-kind")
@@ -181,27 +189,46 @@ impl Draft {
             optional_text(ui, "Author", &mut asset.author);
             optional_text(ui, "Description", &mut asset.description);
         });
+        if mcp_review.is_some() {
+            let original = self.original.as_ref().map_or("", BundleScript::source);
+            line_diff::show(ui, original, &asset.source);
+        }
+        if asset.kind == ScriptAssetKind::ToolPatch {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.patch_graph.raw, false, "Patch graph");
+                ui.selectable_value(&mut self.patch_graph.raw, true, "JSON source");
+            });
+            if !self.patch_graph.raw {
+                self.patch_graph.show(ui, &mut asset.source, &asset.name);
+            }
+        }
         let hint = if asset.kind == ScriptAssetKind::ToolPatch {
             "Tool patch JSON"
         } else {
             "JavaScript source"
         };
-        ui.label(hint);
-        ScrollArea::vertical()
-            .id_salt(&asset.id)
-            .max_height(300.0)
-            .show(ui, |ui| {
-                crate::theme::text_edit(
-                    ui,
-                    egui::TextEdit::multiline(&mut asset.source)
-                        .code_editor()
-                        .hint_text(hint)
-                        .desired_rows(9)
-                        .desired_width(f32::INFINITY)
-                        .char_limit(256 * 1024),
-                )
-                .on_hover_text(hint);
-            });
+        if asset.kind != ScriptAssetKind::ToolPatch || self.patch_graph.raw {
+            ui.label(hint);
+            ScrollArea::vertical()
+                .id_salt(&asset.id)
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    if crate::theme::text_edit(
+                        ui,
+                        egui::TextEdit::multiline(&mut asset.source)
+                            .code_editor()
+                            .hint_text(hint)
+                            .desired_rows(9)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(256 * 1024),
+                    )
+                    .on_hover_text(hint)
+                    .changed()
+                    {
+                        self.patch_graph.source_changed();
+                    }
+                });
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.add(theme::primary_button("Save to project")).clicked() {
                 intent = Some(Intent::SaveDraft);
@@ -210,7 +237,7 @@ impl Draft {
                 intent = Some(Intent::DiscardDraft);
             }
             if is_existing
-                && mcp_javascript.is_none()
+                && mcp_review.is_none()
                 && ui.add(theme::quiet_button("Remove…")).clicked()
             {
                 self.confirming_removal = true;
@@ -231,9 +258,9 @@ impl Draft {
     }
 
     fn command(&self, session: &ProjectSession, remove: bool) -> Result<Command, String> {
-        if let Some(review) = &self.mcp_javascript {
+        if let Some(review) = &self.mcp_review {
             if remove {
-                return Err("An MCP JavaScript draft cannot remove a script.".into());
+                return Err("An MCP draft cannot remove a script.".into());
             }
             if review.stamp != session.stamp() {
                 return Err("The project changed since this MCP draft was opened.".into());
@@ -260,6 +287,12 @@ impl Draft {
             && script_slot_occupied(session.document(), &self.asset.id, &self.asset.kind)
         {
             return Err("This script ID is already in use. Close and reopen this draft.".into());
+        }
+        if self.asset.kind == ScriptAssetKind::ToolPatch
+            && (self.patch_graph.edited || self.mcp_review.is_some())
+        {
+            ndms_scripts::validate_tool_patch(&self.asset.source)
+                .map_err(|error| error.to_string())?;
         }
         Ok(Command::PutScript {
             asset: self.asset.clone(),
@@ -313,7 +346,7 @@ impl ScriptPanel {
             || self
                 .draft
                 .as_ref()
-                .is_some_and(|draft| draft.mcp_javascript.is_some())
+                .is_some_and(|draft| draft.mcp_review.is_some())
         {
             return Err("Review or discard the current MCP draft first.".into());
         }
@@ -354,8 +387,13 @@ impl ScriptPanel {
     ) -> Result<String, String> {
         self.sync_project(session);
         self.clear_mcp_draft_if_stale(Some(session.stamp()));
-        if self.mcp_draft.is_some() {
-            return Err("Review or discard the pending MCP tool patch first.".into());
+        if self.mcp_draft.is_some()
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.mcp_review.is_some())
+        {
+            return Err("Review or discard the current MCP draft first.".into());
         }
         let name = ndms_scripts::validate_tool_patch(patch).map_err(|error| error.to_string())?;
         let mut draft = if let Some(id) = id {
@@ -402,7 +440,7 @@ impl ScriptPanel {
             || self
                 .draft
                 .as_ref()
-                .is_some_and(|draft| draft.asset.id == id && draft.mcp_javascript.is_some())
+                .is_some_and(|draft| draft.asset.id == id && draft.mcp_review.is_some())
     }
 
     pub(super) fn show_mcp_draft(
@@ -493,9 +531,7 @@ impl ScriptPanel {
                     mut draft,
                     request,
                 } = self.mcp_draft.take().ok_or("No current MCP draft.")?;
-                if draft.asset.kind != ScriptAssetKind::ToolPatch {
-                    draft.mcp_javascript = Some(JavaScriptReview { stamp, request });
-                }
+                draft.mcp_review = Some(McpReview { stamp, request });
                 self.open_draft(draft, true);
             }
             Intent::DiscardMcpDraft => self.mcp_draft = None,

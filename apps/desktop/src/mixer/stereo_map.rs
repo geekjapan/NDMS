@@ -7,6 +7,7 @@ use eframe::egui::{
     Vec2, pos2, vec2,
 };
 use ndms_engine::{NodeId, StereoMeasure, StereoReadback};
+use ndms_remote::Fader;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use super::{MixerInput, MixerSelection, Song};
@@ -141,6 +142,22 @@ pub(crate) fn cancel_gesture(ctx: &Context) {
     ctx.data_mut(|data| data.remove::<Gesture>(Id::new(GESTURE)));
 }
 
+pub(crate) fn mix_previews(ctx: &Context, stamp: Stamp) -> impl Iterator<Item = (Fader, f64)> {
+    ctx.data(|data| data.get_temp::<Gesture>(Id::new(GESTURE)))
+        .filter(move |drag| drag.stamp == stamp)
+        .into_iter()
+        .flat_map(|drag| {
+            [
+                (drag.from.pan != drag.current.pan)
+                    .then_some((Fader::Pan(drag.track), drag.current.pan)),
+                (drag.from.volume != drag.current.volume)
+                    .then_some((Fader::Volume(drag.track), drag.current.volume)),
+            ]
+            .into_iter()
+            .flatten()
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -214,7 +231,8 @@ pub(super) fn show(
     let mut gesture = ui
         .data(|data| data.get_temp::<Gesture>(key))
         .filter(|gesture| gesture.stamp == stamp && session.track_index(gesture.track).is_some());
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+    let cancel_drag = ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape));
+    if cancel_drag {
         gesture = None;
     }
 
@@ -299,7 +317,9 @@ pub(super) fn show(
             input.selection = Some(item.selection());
         }
         if let Some(track) = item.track {
+            let mut type_value = false;
             if response.double_clicked_by(PointerButton::Primary) {
+                egui::Popup::close_id(ui.ctx(), response.id.with("entry"));
                 let alt = ui.input(|input| input.modifiers.alt);
                 let reset = if alt {
                     Position {
@@ -313,8 +333,11 @@ pub(super) fn show(
                     }
                 };
                 item.position.commit(reset, track, input);
+            } else if response.clicked_by(PointerButton::Primary) {
+                type_value = ui.input(|input| input.modifiers.alt);
             }
-            if response.drag_started_by(PointerButton::Primary)
+            if !cancel_drag
+                && response.drag_started_by(PointerButton::Primary)
                 && let Some(origin) = ui.input(|input| input.pointer.press_origin())
             {
                 gesture = Some(Gesture {
@@ -347,6 +370,10 @@ pub(super) fn show(
                 }
             }
             response.context_menu(|ui| {
+                if ui.button("Type value…").clicked() {
+                    type_value = true;
+                    ui.close();
+                }
                 if ui.button("Center pan").clicked() {
                     item.position.commit(
                         Position {
@@ -370,6 +397,9 @@ pub(super) fn show(
                     ui.close();
                 }
             });
+            if let Some(edited) = typed_position(ui, &response, stamp, item.position, type_value) {
+                item.position.commit(edited, track, input);
+            }
         }
         let point = position.point(plot);
         if selected {
@@ -421,6 +451,118 @@ pub(super) fn show(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(32));
     }
+}
+
+fn typed_position(
+    ui: &Ui,
+    response: &egui::Response,
+    stamp: Stamp,
+    position: Position,
+    open: bool,
+) -> Option<Position> {
+    let id = response.id.with("entry");
+    if !open && !egui::Popup::is_id_open(ui.ctx(), id) {
+        return None;
+    }
+    let initial = [
+        format!("{:.2}", position.pan),
+        if position.volume == 0.0 {
+            "−∞".into()
+        } else {
+            format!("{:.2}", 20.0 * position.volume.log10())
+        },
+    ];
+    let mut draft = ui
+        .data(|data| data.get_temp::<(Stamp, [String; 2])>(id))
+        .filter(|(owner, _)| *owner == stamp)
+        .map(|(_, draft)| draft);
+    if open {
+        draft = Some(initial.clone());
+    }
+    let Some(mut draft) = draft else {
+        egui::Popup::close_id(ui.ctx(), id);
+        return None;
+    };
+    let mut result = None;
+    egui::Popup::from_response(response)
+        .id(id)
+        .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            for (i, (value, label)) in draft.iter_mut().zip(["Pan", "Volume (dB)"]).enumerate() {
+                ui.horizontal(|ui| {
+                    let label = ui.label(label);
+                    let mut field = egui::TextEdit::singleline(value)
+                        .id(id.with(i))
+                        .desired_width(70.0)
+                        .show(ui);
+                    field.response = field.response.labelled_by(label.id);
+                    if open && i == 0 {
+                        field.response.request_focus();
+                        field
+                            .state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(value.chars().count()),
+                            )));
+                        field.state.store(ui.ctx(), field.response.id);
+                    }
+                });
+            }
+            let pan = if draft[0] == initial[0] {
+                Some(position.pan)
+            } else {
+                parse_pan(&draft[0])
+            };
+            let volume = if draft[1] == initial[1] {
+                Some(position.volume)
+            } else {
+                parse_gain(&draft[1])
+            };
+            let edit = pan
+                .zip(volume)
+                .map(|(pan, volume)| Position { pan, volume });
+            let apply = ui.add_enabled(edit.is_some(), egui::Button::new("Apply"));
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if (apply.clicked() || enter) && edit.is_some() {
+                result = edit;
+                ui.close();
+            }
+        });
+    let still_open = egui::Popup::is_id_open(ui.ctx(), id);
+    ui.data_mut(|data| {
+        if still_open {
+            data.insert_temp(id, (stamp, draft));
+        } else {
+            data.remove::<(Stamp, [String; 2])>(id);
+        }
+    });
+    result
+}
+
+fn parse_pan(text: &str) -> Option<f64> {
+    let text = text.trim().replace('−', "-").to_ascii_lowercase();
+    let value = if let Some(amount) = text.strip_prefix('l') {
+        -amount.trim().parse::<f64>().ok()? / 100.0
+    } else if let Some(amount) = text.strip_prefix('r') {
+        amount.trim().parse::<f64>().ok()? / 100.0
+    } else if text == "c" {
+        0.0
+    } else {
+        text.parse().ok()?
+    };
+    value.is_finite().then(|| value.clamp(-1.0, 1.0))
+}
+
+fn parse_gain(text: &str) -> Option<f64> {
+    let text = text.trim().replace('−', "-").to_ascii_lowercase();
+    let text = text.strip_suffix("db").unwrap_or(&text).trim();
+    if matches!(text, "-inf" | "-∞") {
+        return Some(0.0);
+    }
+    let db: f64 = text.parse().ok()?;
+    db.is_finite().then(|| 10f64.powf(db / 20.0).min(MAX_GAIN))
 }
 
 fn draw_grid(painter: &Painter, plot: Rect) {

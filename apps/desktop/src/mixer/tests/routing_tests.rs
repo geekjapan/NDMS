@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+fn has_text(output: &egui::FullOutput, text: &str) -> bool {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+}
+
+fn numeric_edit(output: &egui::FullOutput, control_name: &str, value: f64) -> egui::Event {
+    action(
+        control(output, control_name).0,
+        Action::SetValue,
+        Some(ActionData::NumericValue(value)),
+    )
+}
+
+fn reopen(dock: &Dock) -> Dock {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Mixer.nota");
+    ndms_storage::save_as(dock.session().document(), &bundle).unwrap();
+    Dock::new(ProjectDocument::open(&bundle).unwrap(), dock.screen.size())
+}
+
+#[test]
+fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([{ "type": 0, "name": "Guide" }]);
+    let document = project.with_manifest(manifest).unwrap();
+    for compact in [false, true] {
+        let mut dock = Dock::new(document.clone(), vec2(940.0, 620.0));
+        let mut frame = dock.frame(vec![]);
+        if compact {
+            dock.frame(vec![click(&frame, "Compact")]);
+            frame = dock.frame(vec![]);
+        }
+        assert!(!has_text(&frame, "Cue gain value"));
+        dock.frame(vec![click(&frame, "Cue Guide")]);
+        let shown = dock.frame(vec![]);
+        assert!(has_text(&shown, "No Cue output"));
+        assert!(has_text(&shown, "Guide"));
+        let gain = control(&shown, "Cue gain value").1;
+        assert_eq!(gain.numeric_value(), Some(1.0));
+        let master = control(&shown, "Master pan, left to right")
+            .1
+            .bounds()
+            .unwrap();
+        let gain = gain.bounds().unwrap();
+        assert!(master.x1 < gain.x0 && gain.x1 < 940.0, "{gain:?}");
+
+        dock.frame(vec![numeric_edit(&shown, "Cue gain value", 0.25)]);
+        let edited = dock.frame(vec![]);
+        assert_eq!(
+            control(&edited, "Cue gain value").1.numeric_value(),
+            Some(0.25)
+        );
+        assert_eq!(
+            dock.session().document().manifest()["transport"]["masterVolume"],
+            document.manifest()["transport"]["masterVolume"]
+        );
+        let mut reopened = reopen(&dock);
+        let restored = reopened.frame(vec![]);
+        assert_eq!(
+            control(&restored, "Cue gain value").1.numeric_value(),
+            Some(0.25)
+        );
+        assert_eq!(
+            control(&restored, "Cue Guide").1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+
+        dock.frame(vec![click(&edited, "Undo")]);
+        let restored = dock.frame(vec![]);
+        assert_eq!(
+            control(&restored, "Cue gain value").1.numeric_value(),
+            Some(1.0)
+        );
+        dock.frame(vec![click(&restored, "Undo")]);
+        assert!(!has_text(&dock.frame(vec![]), "Cue gain value"));
+        assert!(!dock.session().can_undo());
+    }
+}
+
+#[test]
+fn configured_cue_pair_is_shown_without_a_cued_track() {
+    let session = ProjectSession::new(ProjectDocument::new());
+    let song = Song::read(&session, &crate::song::Assets::empty(false));
+    let ctx = egui::Context::default();
+    install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.data_mut(|data| data.insert_temp(Id::new(VIEW), MixerView::StereoMap));
+    for (output, label) in [
+        (
+            CueOutput::Unavailable(ndms_io::ChannelPair { left: 2, right: 3 }),
+            "3/4 unavailable",
+        ),
+        (
+            CueOutput::Active("Interface · 3/4".to_owned()),
+            "Interface · 3/4",
+        ),
+    ] {
+        let mut output = Some(output);
+        let frame = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 300.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(output) = output.take() {
+                        let input = show_with_stereo(
+                            ui,
+                            &song,
+                            &session,
+                            None,
+                            (&[], None),
+                            false,
+                            None,
+                            None,
+                            output,
+                        );
+                        assert!(input.commands.is_empty());
+                    }
+                });
+            },
+        );
+        assert!(has_text(&frame, label));
+        assert!(has_text(&frame, "No cued tracks"));
+        let gain = control(&frame, "Cue gain value").1;
+        assert_eq!(gain.numeric_value(), Some(1.0));
+        let bounds = gain.bounds().unwrap();
+        assert!(bounds.x1 < 440.0, "{bounds:?}");
+    }
+}
+
+#[test]
+fn mixer_midi_sources_keep_legacy_routes_and_reject_cycles() {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([
+        { "type": 1, "name": "Keys" },
+        { "type": 1, "name": "Arp" },
+        { "type": 1, "name": "Lead", "midiFrom": 0 },
+        { "type": 0, "name": "Audio" },
+    ]);
+    let document = project.with_manifest(manifest).unwrap();
+    for compact in [false, true] {
+        let mut dock = Dock::new(document.clone(), vec2(940.0, 620.0));
+        let mut frame = dock.frame(vec![]);
+        if compact {
+            dock.frame(vec![click(&frame, "Compact")]);
+            frame = dock.frame(vec![]);
+        }
+        let launch = "MIDI from for Lead";
+        let source_picker = control(&frame, launch).1;
+        assert_eq!(source_picker.value(), Some("Keys"));
+        assert!(source_picker.bounds().unwrap().y1 < 620.0);
+
+        dock.frame(vec![click(&frame, launch)]);
+        let menu = dock.frame(vec![]);
+        assert_eq!(
+            control(&menu, "Keys as MIDI source for Lead").1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        assert!(!has_text(&menu, "Audio as MIDI source for Lead"));
+        dock.frame(vec![click(&menu, "Arp as MIDI source for Lead")]);
+        let combined = dock.frame(vec![]);
+        assert_eq!(control(&combined, launch).1.value(), Some("2 MIDI sources"));
+        assert_eq!(
+            dock.session().document().manifest()["tracks"][2]["midiFromTracks"],
+            json!([0, 1])
+        );
+        let stamp = dock.session().stamp();
+
+        dock.frame(vec![click(&combined, "MIDI from for Arp")]);
+        let cycle_menu = dock.frame(vec![]);
+        dock.frame(vec![click(&cycle_menu, "Lead as MIDI source for Arp")]);
+        assert!(
+            dock.app
+                .notice
+                .as_ref()
+                .is_some_and(|notice| { notice.error && notice.message.contains("cycle") })
+        );
+        assert_eq!(dock.session().stamp(), stamp);
+        assert_eq!(
+            dock.session().document().manifest()["tracks"][2]["midiFromTracks"],
+            json!([0, 1])
+        );
+
+        let mut reopened = reopen(&dock);
+        let restored = reopened.frame(vec![]);
+        assert_eq!(control(&restored, launch).1.value(), Some("2 MIDI sources"));
+        reopened.frame(vec![click(&restored, launch)]);
+        let menu = reopened.frame(vec![]);
+        reopened.frame(vec![click(&menu, "Keys as MIDI source for Lead")]);
+        assert_eq!(
+            control(&reopened.frame(vec![]), launch).1.value(),
+            Some("Arp")
+        );
+        assert_eq!(
+            reopened.session().document().manifest()["tracks"][2]["midiFromTracks"],
+            json!([1])
+        );
+
+        let current = dock.frame(vec![]);
+        dock.frame(vec![click(&current, "Undo")]);
+        assert_eq!(control(&dock.frame(vec![]), launch).1.value(), Some("Keys"));
+        assert!(!dock.session().can_undo());
+    }
+}
+
+#[test]
+fn missing_midi_source_stays_visible_until_the_user_clears_it() {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([{ "type": 1, "name": "Lead", "midiFromTracks": [6] }]);
+    let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), vec2(940.0, 620.0));
+    let start = dock.frame(vec![]);
+    let picker = "MIDI from for Lead";
+    assert_eq!(
+        control(&start, picker).1.value(),
+        Some("Missing MIDI source")
+    );
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["midiFromTracks"],
+        json!([6])
+    );
+    dock.frame(vec![click(&start, picker)]);
+    let menu = dock.frame(vec![]);
+    dock.frame(vec![click(&menu, "Clear MIDI track sources")]);
+    assert_eq!(
+        control(&dock.frame(vec![]), picker).1.value(),
+        Some("No MIDI source")
+    );
+}
+
+#[test]
+fn master_gain_edits_the_project_fader_and_undo_restores_the_default() {
+    let mut dock = Dock::new(ProjectDocument::new(), vec2(940.0, 620.0));
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![numeric_edit(&frame, "Master gain", 0.75)]);
+    let edited = dock.frame(vec![]);
+    assert_eq!(
+        control(&edited, "Master gain").1.numeric_value(),
+        Some(0.75)
+    );
+    assert_eq!(
+        dock.session().document().manifest()["transport"]["masterVolume"],
+        0.75
+    );
+    assert_eq!(
+        control(&reopen(&dock).frame(vec![]), "Master gain")
+            .1
+            .numeric_value(),
+        Some(0.75)
+    );
+    dock.frame(vec![click(&edited, "Undo")]);
+    assert_eq!(
+        control(&dock.frame(vec![]), "Master gain")
+            .1
+            .numeric_value(),
+        Some(1.0)
+    );
+    assert!(!dock.session().can_undo());
+}

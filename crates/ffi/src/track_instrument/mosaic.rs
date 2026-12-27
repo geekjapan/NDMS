@@ -33,6 +33,20 @@ pub(crate) struct NotaMosaicStatus {
     pub ram_bytes: i64,
 }
 
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NotaMosaicStatus>() == 48 && align_of::<NotaMosaicStatus>() == 8);
+    assert!(offset_of!(NotaMosaicStatus, disk_done) == 24);
+    assert!(offset_of!(NotaMosaicStatus, disk_total) == 32);
+    assert!(offset_of!(NotaMosaicStatus, files_done) == 4);
+    assert!(offset_of!(NotaMosaicStatus, files_total) == 8);
+    assert!(offset_of!(NotaMosaicStatus, missing) == 12);
+    assert!(offset_of!(NotaMosaicStatus, ram_bytes) == 40);
+    assert!(offset_of!(NotaMosaicStatus, serial) == 20);
+    assert!(offset_of!(NotaMosaicStatus, state) == 0);
+    assert!(offset_of!(NotaMosaicStatus, zones) == 16);
+};
+
 #[derive(Clone)]
 pub(crate) struct LoadedMosaic {
     program: Option<String>,

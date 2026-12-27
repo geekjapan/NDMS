@@ -45,10 +45,12 @@ fn load_module(path: &Path) -> Result<Rc<Module>, PluginError> {
 }
 
 fn descriptor(info: &plughost_core::PluginInfo) -> Result<PluginDescriptor, PluginError> {
+    let vendor = info.vendor.trim();
     Ok(PluginDescriptor {
         instrument: info.kind == PluginKind::Instrument,
         id: format!("vst3:{}", info.id.class_id()).parse()?,
         name: info.name.clone(),
+        vendor: (!vendor.is_empty()).then(|| vendor.to_owned()),
         version: info.version.parse().unwrap_or_default(),
     })
 }

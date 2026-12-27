@@ -18,6 +18,7 @@ mod midi_drop;
 mod midi_monitor;
 mod mixer;
 mod operation_progress;
+mod palette;
 mod playback;
 mod project_template;
 mod record;
@@ -235,6 +236,7 @@ enum Action {
     OpenClipEditor,
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
+    TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     HostedApproval(devices_editor::HostedApproval),
     #[cfg(any(
@@ -253,6 +255,9 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
+    TogglePalette,
+    RunPaletteTool(scripting::ScriptAction),
+    OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
     Script(scripting::ScriptAction),
     PlayStop,
     Stop,
@@ -420,6 +425,7 @@ struct Desktop {
     scripts: scripting::ScriptPanel,
     script_scene_capture: Option<scripting::SceneCapture>,
     scripts_visible: bool,
+    palette: Option<palette::Palette>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -454,7 +460,11 @@ impl Desktop {
         );
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
         app.recording.restore_loop_record_mode(creation.storage);
-        theme::apply(&creation.egui_ctx, app.settings.current.classic);
+        theme::apply_appearance(
+            &creation.egui_ctx,
+            app.settings.current.classic,
+            app.settings.current.appearance,
+        );
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
@@ -577,6 +587,7 @@ impl Desktop {
             scripts: scripting::ScriptPanel::default(),
             script_scene_capture: None,
             scripts_visible: false,
+            palette: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -675,11 +686,9 @@ impl Desktop {
         self.view = View::Arrangement;
         self.studio = studio::StudioState::default();
         self.scripts.reset();
-        self.workspace = Some(Workspace::new(
-            document,
-            ctx,
-            self.settings.current.stream_wav,
-        ));
+        let workspace = Workspace::new(document, ctx, self.settings.current.stream_wav);
+        self.studio.load_routing_layout(&workspace.session);
+        self.workspace = Some(workspace);
         self.inspector = Inspector::Selection;
         self.dirty_since = None;
         self.autosave_at = None;
@@ -872,7 +881,7 @@ impl Desktop {
             self.error("Could not save working copy", "The destination changed.");
             return false;
         };
-        if !workspace.session.is_dirty() {
+        if !workspace.session.is_dirty() && !self.studio.routing_layout_changed() {
             self.status("No unsaved changes");
             return true;
         }
@@ -1132,6 +1141,7 @@ impl Desktop {
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
                 self.playback.update_graph(ctx, &workspace.session);
+                let layout = self.studio.save_routing_layout(&workspace.session);
                 self.reset_connections();
                 let title = files::title(&path);
                 self.remember(path);
@@ -1140,6 +1150,12 @@ impl Desktop {
                     None => format!("Saved {title}"),
                 });
                 self.update_save_location(new_location);
+                if let Err(error) = layout {
+                    self.error(
+                        "Project saved, but routing layout could not be saved",
+                        error,
+                    );
+                }
                 true
             }
             Err(error) => {
@@ -1712,6 +1728,7 @@ impl Desktop {
                     | Action::ReenableAutomation
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
+                    | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::Save
                     | Action::SaveAs { .. }
@@ -1857,6 +1874,9 @@ impl Desktop {
                     Err(error) => self.status(error),
                 }
             }
+            Action::TrackEdit(stamp, edit, tracks) => {
+                self.edit_arrangement_tracks(ctx, stamp, edit, &tracks);
+            }
             Action::ConsolidateClips => self.begin_consolidation(ctx),
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
@@ -1920,6 +1940,23 @@ impl Desktop {
             }
             Action::Recording(action) => self.recording_action(action, ctx),
             Action::OpenScripts => self.scripts_visible = true,
+            Action::TogglePalette => self.toggle_palette(ctx),
+            Action::OpenPaletteTransform(stamp, clip, name) => {
+                self.open_palette_transform(stamp, clip, name, ctx);
+            }
+            Action::RunPaletteTool(action) => {
+                if self.palette_available() {
+                    self.scripts_visible = true;
+                    let id = egui::Id::new("Scripts").with("collapsing");
+                    let mut state =
+                        egui::collapsing_header::CollapsingState::load_with_default_open(
+                            ctx, id, true,
+                        );
+                    state.set_open(true);
+                    state.store(ctx);
+                    self.dispatch(Action::Script(action), ctx);
+                }
+            }
             Action::Script(action) => {
                 use ndms_scripts::ScriptSessionSelection;
                 self.sync_mcp_appearance_view();
@@ -2562,6 +2599,83 @@ impl Desktop {
         }
     }
 
+    fn edit_arrangement_tracks(
+        &mut self,
+        ctx: &Context,
+        stamp: ndms_session::Stamp,
+        edit: arrangement::TrackEdit,
+        tracks: &[TrackId],
+    ) {
+        use arrangement::TrackEdit::*;
+        let language = self.settings.current.language;
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        if workspace.session.stamp() != stamp {
+            self.status(language.text("The track selection changed."));
+            return;
+        }
+        if !matches!(edit, Paste) && tracks.is_empty() {
+            self.status(language.text("Select a track in the arrangement."));
+            return;
+        }
+        let clipboard = if matches!(edit, Copy | Cut) {
+            let snapshot = match workspace.session.copy_tracks(tracks) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    self.error(language.text("Could not copy tracks"), error);
+                    return;
+                }
+            };
+            if matches!(edit, Copy) {
+                workspace.arrangement.copy_track_snapshot(snapshot);
+                self.status(language.text("Tracks copied"));
+                return;
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        let pasted = if matches!(edit, Paste) {
+            let Some(snapshot) = workspace.arrangement.track_clipboard() else {
+                self.status(language.text("Copy tracks before pasting."));
+                return;
+            };
+            Some(snapshot.clone())
+        } else {
+            None
+        };
+        let mut selected = None;
+        let mut committed = false;
+        self.edit(ctx, |session| {
+            let next = match edit {
+                Cut | Delete => session.delete_tracks(stamp, tracks)?,
+                Paste | Duplicate => {
+                    let (next, ids) = match pasted.as_ref() {
+                        Some(snapshot) => {
+                            session.paste_tracks(stamp, snapshot, tracks.last().copied())?
+                        }
+                        None => session.duplicate_tracks(stamp, tracks)?,
+                    };
+                    selected = Some(ids);
+                    next
+                }
+                Copy => unreachable!(),
+            };
+            committed = true;
+            Ok(next)
+        });
+        if committed && let Some(workspace) = &mut self.workspace {
+            if let Some(clipboard) = clipboard {
+                workspace.arrangement.copy_track_snapshot(clipboard);
+            }
+            if let Some(selected) = selected {
+                workspace.arrangement.select_pasted_tracks(selected);
+            }
+            workspace.arrangement.focus_track_headers(ctx);
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         if self.modal.is_some()
             || self.operation_modal_active()
@@ -2573,6 +2687,13 @@ impl Desktop {
         }
         if self.settings.is_open() {
             self.settings.capture(ctx);
+            return;
+        }
+        if self.palette_available() && palette::shortcut(ctx) {
+            actions.push(Action::TogglePalette);
+            return;
+        }
+        if self.palette.is_some() {
             return;
         }
         use settings::Shortcut::*;
@@ -2592,6 +2713,11 @@ impl Desktop {
             self.browser.handle_shortcuts(ctx, shortcuts);
         }
         let browser_focused = self.browser_visible && self.browser.files_have_focus(ctx);
+        let track_headers_focused = self.view == View::Arrangement
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.arrangement.headers_focused(ctx));
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -2651,6 +2777,25 @@ impl Desktop {
                     && !browser_focused
                     && input.focused
                 {
+                    if track_headers_focused {
+                        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
+                            workspace
+                                .arrangement
+                                .select_all_headers(&workspace.session, &workspace.song);
+                        }
+                        if let Some(edit) = arrangement::TrackEdit::shortcut(input) {
+                            let tracks = workspace.arrangement.track_edit_targets(
+                                &workspace.session,
+                                &workspace.song,
+                                edit,
+                            );
+                            actions.push(Action::TrackEdit(
+                                workspace.session.stamp(),
+                                edit,
+                                tracks,
+                            ));
+                        }
+                    }
                     let ungroup = shortcuts.consume(input, UngroupTracks);
                     if ungroup || shortcuts.consume(input, GroupTracks) {
                         let commands = workspace.arrangement.group_selection(
@@ -2764,6 +2909,7 @@ fn focused_text(ctx: &Context) -> Option<egui::Id> {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.settings.sync_os_appearance(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         #[cfg(target_os = "macos")]
@@ -2865,6 +3011,9 @@ impl eframe::App for Desktop {
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
+            }
+            if !self.device_editing_blocked() {
+                previews.extend(mixer::map_mix_previews(ctx, workspace.session.stamp()));
             }
             let master_pan = mixer::take_master_pan_preview(ctx, workspace.session.stamp())
                 .filter(|_| !self.device_editing_blocked());

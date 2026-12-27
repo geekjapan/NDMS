@@ -17,8 +17,10 @@ use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+mod cue;
 pub(crate) mod group_link;
 mod levels;
+mod midi_input;
 mod stereo_map;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -34,7 +36,10 @@ pub(crate) fn map_selected(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<MixerView>(Id::new(VIEW))) == Some(MixerView::StereoMap)
 }
 
-pub(crate) use stereo_map::cancel_gesture as cancel_map_gesture;
+pub(crate) use cue::Output as CueOutput;
+pub(crate) use stereo_map::{
+    cancel_gesture as cancel_map_gesture, mix_previews as map_mix_previews,
+};
 
 pub(crate) fn view_selector(ui: &mut Ui) {
     let map_selected = map_selected(ui.ctx());
@@ -65,6 +70,13 @@ impl StripLayout {
         match self {
             Self::Full => 158.0,
             Self::Compact => 62.0,
+        }
+    }
+
+    fn output_room(self) -> f32 {
+        match self {
+            Self::Full => 126.0,
+            Self::Compact => 100.0,
         }
     }
 }
@@ -99,6 +111,7 @@ pub fn show(
         playing,
         None,
         None,
+        CueOutput::Disabled,
     )
 }
 
@@ -112,6 +125,7 @@ pub(crate) fn show_with_stereo(
     playing: bool,
     stereo: Option<&ndms_engine::StereoReadback>,
     master_controls: Option<[f32; 2]>,
+    cue_output: CueOutput,
 ) -> MixerInput {
     let mut input = MixerInput::default();
     let manifest = session.document().manifest();
@@ -141,12 +155,32 @@ pub(crate) fn show_with_stereo(
     });
     let stamp = session.stamp();
     let group_links = group_link::GroupLinks::read(session);
+    let cue_sources: Vec<_> = song
+        .tracks
+        .iter()
+        .filter(|track| {
+            session
+                .track_index(track.id)
+                .is_some_and(|index| routing.get(index).is_some_and(|route| route["cue"] == true))
+        })
+        .map(|track| track.title.as_str())
+        .collect();
+    let show_cue = !matches!(cue_output, CueOutput::Disabled) || !cue_sources.is_empty();
+    let map = map_selected(ui.ctx());
+    let min_track_width = if show_cue { 72.0 } else { 100.0 };
+    let min_map_width = if show_cue { 110.0 } else { 170.0 };
+    let full_map_width = min_map_width
+        + min_track_width
+        + 2.0 * StripLayout::Full.output_room()
+        + ui.spacing().item_spacing.x;
+    let output_layout = if map && show_cue && ui.available_width() < full_map_width {
+        StripLayout::Compact
+    } else {
+        layout
+    };
+    let output_room = output_layout.output_room() * if show_cue { 2.0 } else { 1.0 };
     let show_strips = |ui: &mut Ui, input: &mut MixerInput| {
-        let master_room = match layout {
-            StripLayout::Full => 126.0,
-            StripLayout::Compact => 100.0,
-        };
-        let track_width = (ui.available_width() - master_room).max(100.0);
+        let track_width = (ui.available_width() - output_room).max(min_track_width);
         ui.allocate_ui_with_layout(
             vec2(track_width, 155.0),
             Layout::top_down(Align::Min),
@@ -171,6 +205,8 @@ pub(crate) fn show_with_stereo(
                                             layout,
                                             track,
                                             route,
+                                            session,
+                                            song,
                                             &returns,
                                             meters.0.get(index).copied().flatten(),
                                             stamp,
@@ -190,18 +226,34 @@ pub(crate) fn show_with_stereo(
         ui.separator();
         master(
             ui,
-            layout,
+            output_layout,
             session.stamp(),
-            master_position[0],
+            master_position,
             meters.1,
             playing,
             input,
         );
+        if show_cue {
+            ui.separator();
+            cue::strip(
+                ui,
+                output_layout,
+                &manifest["mixer"],
+                &cue_output,
+                &cue_sources,
+                input,
+            );
+        }
     };
-    if map_selected(ui.ctx()) {
+    if map {
         let width = ui.available_width();
-        let strip_width = (width * 0.40).clamp(230.0, 440.0);
-        let map_width = (width - strip_width - ui.spacing().item_spacing.x).max(170.0);
+        let min_strip_width = if show_cue {
+            min_track_width + output_room
+        } else {
+            230.0
+        };
+        let strip_width = (width * 0.40).clamp(min_strip_width, 440.0);
+        let map_width = (width - strip_width - ui.spacing().item_spacing.x).max(min_map_width);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 vec2(map_width, 155.0),
@@ -265,6 +317,8 @@ fn strip(
     layout: StripLayout,
     track: &Track,
     routing: &Value,
+    session: &ProjectSession,
+    song: &Song,
     returns: &[Option<&Track>; 4],
     meter: Option<MixerLevel>,
     stamp: Stamp,
@@ -359,11 +413,16 @@ fn strip(
                     }
                 });
             }
-            let gain_label = ui.label(if compact {
-                secondary("Gain")
+            let gain_id = ui.id().with("track-gain");
+            if track.kind == "MIDI" {
+                midi_input::show(ui, track, routing, session, song, input);
             } else {
-                secondary("Gain · linear")
-            });
+                ui.label(if compact {
+                    secondary("Gain")
+                } else {
+                    secondary("Gain · linear")
+                });
+            }
             let gain_name = format!("{} gain, linear multiplier", track.title);
             if let Some(value) = slider(
                 ui,
@@ -371,7 +430,7 @@ fn strip(
                 track.volume,
                 0.0..=1.5,
                 " ×",
-                gain_label.id,
+                gain_id,
                 &gain_name,
             ) {
                 input.commands.push(Command::SetVolume {
@@ -775,6 +834,25 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, stamp: Stamp, pan: f64) -> Optio
     if ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
         return None;
     }
+    let secondary = egui::PointerButton::Secondary;
+    let menu_click =
+        response.contains_pointer() && ui.input(|input| input.pointer.button_clicked(secondary));
+    let center = egui::Popup::context_menu(&response)
+        .open_memory(menu_click.then_some(egui::SetOpenCommand::Bool(true)))
+        .show(|ui| {
+            let clicked = ui.button("Center pan").clicked();
+            if clicked {
+                ui.close();
+            }
+            clicked
+        })
+        .is_some_and(|menu| menu.inner);
+    if center {
+        return (pan != 0.0).then_some(0.0);
+    }
+    if ui.input(|input| input.pointer.button_down(secondary) || menu_click) {
+        return None;
+    }
     if response.dragged() {
         let drag = previous.or_else(|| {
             response.drag_started().then_some(MasterPanDrag {
@@ -802,7 +880,7 @@ fn master(
     ui: &mut Ui,
     layout: StripLayout,
     stamp: Stamp,
-    pan: f64,
+    [pan, volume]: [f64; 2],
     reading: Option<MixerLevel>,
     playing: bool,
     input: &mut MixerInput,
@@ -817,7 +895,13 @@ fn master(
         if let Some(pan) = master_pan(ui, layout, stamp, pan) {
             input.commands.push(Command::SetMasterPan { pan });
         }
-        let (rect, _) = ui.allocate_exact_size(vec2(width - 4.0, 90.0), Sense::hover());
+        ui.horizontal(|ui| {
+            ui.label(secondary("Gain"));
+            if let Some(volume) = number(ui, volume, 0.0..=4.0, 0.01, 2, "Master gain") {
+                input.commands.push(Command::SetMasterVolume { volume });
+            }
+        });
+        let (rect, _) = ui.allocate_exact_size(vec2(width - 4.0, 70.0), Sense::hover());
         let meter = Rect::from_min_size(
             rect.left_top() + vec2(meter_left, 3.0),
             vec2(rail_stride + rail_width + 3.0, rect.height() - 8.0),
@@ -883,6 +967,7 @@ mod tests {
     use super::*;
 
     mod group_link_tests;
+    mod routing_tests;
 
     #[test]
     fn send_and_cue_controls_edit_shared_routing_at_both_window_sizes() {
@@ -1323,6 +1408,36 @@ mod tests {
     }
 
     #[test]
+    fn master_pan_menu_centers_pan_in_one_undo() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["master"]["pan"] = json!(0.65);
+        let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), vec2(940.0, 620.0));
+        let output = dock.frame(vec![]);
+        let bounds = control(&output, "Master pan, left to right")
+            .1
+            .bounds()
+            .unwrap();
+        let pos = pos2(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        );
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        dock.frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+        let menu = dock.frame(vec![pointer(false)]);
+        let edited = dock.frame(vec![click(&menu, "Center pan")]);
+        assert_eq!(dock.session().document().manifest()["master"]["pan"], 0.0);
+        dock.frame(vec![click(&edited, "Undo")]);
+        assert_eq!(dock.session().document().manifest()["master"]["pan"], 0.65);
+        assert!(!dock.session().can_undo());
+    }
+
+    #[test]
     fn master_pan_is_editable_in_both_strip_layouts_and_takes_over_automation() {
         let project = ProjectDocument::new();
         let mut manifest = project.manifest().clone();
@@ -1374,6 +1489,7 @@ mod tests {
                 dock.frame(vec![click(&frame, "Compact")]);
                 frame = dock.frame(vec![]);
             }
+            assert!(has_bal_badge(&frame));
             let (field, value) = control(&frame, "Master pan, left to right value");
             assert_eq!(value.numeric_value(), Some(0.25));
             let bounds = value.bounds().unwrap();
@@ -1395,6 +1511,24 @@ mod tests {
             );
             let left = pcm(&dock);
             assert!((left[0] - right[1]).abs() < 1e-7 && left[1].abs() < 1e-7);
+            if compact {
+                let dir = tempfile::tempdir().unwrap();
+                let bundle = dir.path().join("Master.nota");
+                ndms_storage::save_as(dock.session().document(), &bundle).unwrap();
+                let mut reopened =
+                    Dock::new(ProjectDocument::open(&bundle).unwrap(), vec2(940.0, 620.0));
+                let frame = reopened.frame(vec![]);
+                assert_eq!(
+                    control(&frame, "Master pan, left to right value")
+                        .1
+                        .numeric_value(),
+                    Some(-1.0)
+                );
+                assert_eq!(
+                    reopened.session().document().manifest()["master"]["automation"][0]["target"],
+                    1
+                );
+            }
 
             dock.frame(vec![click(&edited, "Undo")]);
             let undone = dock.frame(vec![]);

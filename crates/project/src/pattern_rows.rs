@@ -284,6 +284,60 @@ impl PatternRows {
         Ok(())
     }
 
+    pub(crate) fn copy_from(
+        &mut self,
+        source: &Self,
+        positions: &[Option<usize>],
+    ) -> Result<(), ProjectError> {
+        self.check_layout()?;
+        source.check_layout()?;
+        let mut copies = Vec::new();
+        let mut destinations = BTreeSet::new();
+        let entries = source
+            .content
+            .json()
+            .and_then(|value| value["tracks"].as_array());
+        for entry in entries.into_iter().flatten() {
+            let Some(new) = track_index(entry)
+                .and_then(|index| positions.get(index))
+                .copied()
+                .flatten()
+            else {
+                continue;
+            };
+            if !known_track(entry) || !destinations.insert(new) {
+                return Err(invalid("copied track has unsupported Pattern metadata"));
+            }
+            let mut entry = entry.clone();
+            entry["index"] = json!(new);
+            copies.push(entry);
+        }
+        if !copies.is_empty() {
+            let mut value = self
+                .content
+                .json()
+                .cloned()
+                .unwrap_or_else(|| json!({"version":1, "tracks":[]}));
+            let tracks = value
+                .as_object_mut()
+                .unwrap()
+                .entry("tracks")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            if tracks
+                .iter()
+                .filter_map(track_index)
+                .any(|index| destinations.contains(&index))
+            {
+                return Err(invalid("copied Pattern metadata would replace a track"));
+            }
+            tracks.extend(copies);
+            self.content = PatternContent::Json(Arc::new(value));
+        }
+        Ok(())
+    }
+
     fn check_layout(&self) -> Result<(), ProjectError> {
         if self.unverified_layout || matches!(self.content, PatternContent::Opaque(_)) {
             return Err(invalid(

@@ -386,6 +386,70 @@ fn locate<'a>(
     Ok(position)
 }
 
+pub(crate) fn replace_controller(
+    edit: &mut Candidate<'_>,
+    clip: ClipId,
+    number: u16,
+    points: &[(f64, AutomationPoint)],
+) -> Result<(), SessionError> {
+    let pos = edit.clip_position(clip)?;
+    if pos.kind != ClipKind::Midi || matches!(number, 6 | 38 | 96..=101 | 120..=127 | 130..) {
+        return Err(SessionError::InvalidEdit(
+            "unknown or reserved MIDI controller",
+        ));
+    }
+    let min = if number == 128 { -1.0 } else { 0.0 };
+    // Recorded points can live outside the visible clip, including before beat zero.
+    if points.iter().any(|(beat, point)| {
+        !(-100_000_000.0..=100_000_000.0).contains(beat)
+            || !(min..=1.0).contains(&point.value)
+            || !(-1.0..=1.0).contains(&point.curve)
+    }) || points.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    {
+        return Err(SessionError::InvalidEdit("invalid MIDI controller points"));
+    }
+    let original = edit.clip(pos);
+    let index = items(&original["controllers"]).iter().position(|curve| {
+        curve["ctl"] == number
+            && (curve["channel"].is_null() || matches!(curve["channel"].as_u64(), Some(0 | 1)))
+    });
+    if index.is_none() && points.is_empty() {
+        return Ok(());
+    }
+    let clip = edit.clip_mut(pos)?;
+    if clip["controllers"].is_null() {
+        clip["controllers"] = json!([]);
+    }
+    let curves = list(clip, "controllers")?;
+    if points.is_empty() {
+        if let Some(index) = index {
+            curves.remove(index);
+        }
+        return Ok(());
+    }
+    let index = index.unwrap_or_else(|| {
+        curves.push(json!({"ctl": number}));
+        curves.len() - 1
+    });
+    let curve = &mut curves[index];
+    curve["beats"] = json!(points.iter().map(|(beat, _)| beat).collect::<Vec<_>>());
+    curve["values"] = json!(
+        points
+            .iter()
+            .map(|(_, point)| point.value)
+            .collect::<Vec<_>>()
+    );
+    if !curve["curves"].is_null() || points.iter().any(|(_, point)| point.curve != 0.0) {
+        curve["curves"] = json!(
+            points
+                .iter()
+                .map(|(_, point)| point.curve)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn controller(
     edit: &mut Candidate<'_>,
     clip: ClipId,

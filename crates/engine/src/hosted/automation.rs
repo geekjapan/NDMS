@@ -137,6 +137,7 @@ mod tests {
             descriptor: PluginDescriptor {
                 id: PluginId::Vst2(77),
                 name: "Synthetic EQ".into(),
+                vendor: None,
                 version: 1,
                 instrument: false,
             },

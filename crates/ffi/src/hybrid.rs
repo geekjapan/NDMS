@@ -49,6 +49,20 @@ pub struct NotaHybridBufferStats {
     pub drop_ticks: i64,
 }
 
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NotaHybridBufferStats>() == 56 && align_of::<NotaHybridBufferStats>() == 8);
+    assert!(offset_of!(NotaHybridBufferStats, active) == 0);
+    assert!(offset_of!(NotaHybridBufferStats, anticipative_tracks) == 8);
+    assert!(offset_of!(NotaHybridBufferStats, cache_hits) == 24);
+    assert!(offset_of!(NotaHybridBufferStats, cache_misses) == 32);
+    assert!(offset_of!(NotaHybridBufferStats, chunk_frames) == 16);
+    assert!(offset_of!(NotaHybridBufferStats, drop_ticks) == 48);
+    assert!(offset_of!(NotaHybridBufferStats, invalidations) == 40);
+    assert!(offset_of!(NotaHybridBufferStats, live_tracks) == 4);
+    assert!(offset_of!(NotaHybridBufferStats, lookahead_frames) == 12);
+};
+
 impl From<HybridStatistics> for NotaHybridBufferStats {
     fn from(stats: HybridStatistics) -> Self {
         Self {

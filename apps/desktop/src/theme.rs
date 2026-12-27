@@ -5,9 +5,14 @@ use eframe::egui::{
     RichText, Stroke, TextStyle, Vec2, Visuals,
 };
 
+mod builtin;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
 mod preview;
+pub(crate) use builtin::{
+    Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, contrast_ink,
+    invalid_custom_accent, solid_clips,
+};
 pub(crate) use preview::{SkinPreview, templates};
 
 pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
@@ -45,35 +50,31 @@ fn display_family() -> FontFamily {
 }
 
 pub fn readable(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    FontId::new(size + builtin::text_step(), FontFamily::Proportional)
 }
 
 pub fn display(size: f32) -> FontId {
-    FontId::new(size, display_family())
+    FontId::new(size + builtin::text_step(), display_family())
 }
 
 pub fn numeric(size: f32) -> FontId {
-    FontId::monospace(size)
+    FontId::monospace(size + builtin::text_step())
 }
 
 pub fn strong(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text)
-        .font(display(size))
-        .color(preview::color(INK))
+    RichText::new(text).font(display(size)).color(color(INK))
 }
 
 pub fn secondary(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(12.0).color(preview::color(MUTED))
+    RichText::new(text).font(readable(12.0)).color(color(MUTED))
 }
 
 pub fn digits(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text)
-        .font(numeric(size))
-        .color(preview::color(INK))
+    RichText::new(text).font(numeric(size)).color(color(INK))
 }
 
 pub fn track_color(index: usize) -> Color32 {
-    preview::color(TRACKS[index % TRACKS.len()])
+    color(TRACKS[index % TRACKS.len()])
 }
 
 pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
@@ -87,7 +88,7 @@ pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
 
 pub fn panel(fill: Color32, horizontal: i8, vertical: i8) -> Frame {
     Frame::new()
-        .fill(preview::color(fill))
+        .fill(color(fill))
         .inner_margin(Margin::symmetric(horizontal, vertical))
 }
 
@@ -96,8 +97,9 @@ pub fn quiet_button(label: impl Into<String>) -> Button<'static> {
 }
 
 pub fn primary_button(label: impl Into<String>) -> Button<'static> {
-    Button::new(strong(label, 13.0).color(Color32::from_rgb(34, 24, 16)))
-        .fill(preview::color(AMBER))
+    let fill = color(AMBER);
+    Button::new(strong(label, 13.0).color(contrast_ink(fill)))
+        .fill(fill)
         .stroke(Stroke::NONE)
         .min_size(Vec2::new(0.0, 30.0))
 }
@@ -207,8 +209,14 @@ pub fn surface(fill: Color32, classic: bool) -> Color32 {
     }
 }
 
+pub(crate) fn color(stock: Color32) -> Color32 {
+    preview::color_override(stock).unwrap_or_else(|| builtin::color(stock).unwrap_or(stock))
+}
+
 pub(crate) fn worn_surface(fill: Color32, classic: bool) -> Color32 {
-    preview::color(surface(fill, classic))
+    preview::color_override(fill)
+        .or_else(|| builtin::color(fill))
+        .unwrap_or_else(|| surface(fill, classic))
 }
 
 pub(crate) fn corner_radii(classic: bool) -> (u8, u8) {
@@ -216,10 +224,37 @@ pub(crate) fn corner_radii(classic: bool) -> (u8, u8) {
 }
 
 pub fn apply(ctx: &egui::Context, classic: bool) {
+    apply_appearance(ctx, classic, Appearance::default());
+}
+
+pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: Appearance) {
+    let palette = appearance.active(ctx.system_theme());
+    let light = palette.is_some_and(Palette::is_light);
+    builtin::wear(classic, appearance, palette);
+    ctx.set_theme(if light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
+    ctx.set_zoom_factor(f32::from(appearance.scale) / 100.0);
+    let style = appearance_style(ctx, classic, light, |stock| worn_surface(stock, classic));
+    ctx.set_style(style);
+    ctx.request_repaint();
+}
+
+fn appearance_style(
+    ctx: &egui::Context,
+    classic: bool,
+    light: bool,
+    shade: impl Fn(Color32) -> Color32,
+) -> egui::Style {
     let (card, field) = corner_radii(classic);
-    let shade = |fill| surface(fill, classic);
     let mut style = (*ctx.style()).clone();
-    style.visuals = Visuals::dark();
+    style.visuals = if light {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
     style.text_styles.insert(TextStyle::Body, readable(13.0));
     style.text_styles.insert(TextStyle::Button, readable(13.0));
     style.text_styles.insert(TextStyle::Heading, display(20.0));
@@ -234,12 +269,12 @@ pub fn apply(ctx: &egui::Context, classic: bool) {
     visuals.override_text_color = Some(shade(INK));
     visuals.panel_fill = shade(BASE);
     visuals.window_fill = shade(PANEL);
-    visuals.window_stroke = Stroke::new(1.0, LINE);
+    visuals.window_stroke = Stroke::new(1.0, builtin::color(LINE).unwrap_or(LINE));
     visuals.window_corner_radius = CornerRadius::same(card);
     visuals.extreme_bg_color = shade(WELL);
     visuals.faint_bg_color = shade(CANVAS);
     visuals.selection.bg_fill = shade(AMBER_WELL);
-    visuals.selection.stroke = Stroke::new(1.0, AMBER);
+    visuals.selection.stroke = Stroke::new(1.0, builtin::color(AMBER).unwrap_or(AMBER));
     let widgets = &mut visuals.widgets;
     for (widget, fill, outline, ink) in [
         (&mut widgets.noninteractive, PANEL, LINE, MUTED),
@@ -255,7 +290,7 @@ pub fn apply(ctx: &egui::Context, classic: bool) {
         widget.corner_radius = CornerRadius::same(field);
         widget.expansion = 0.0;
     }
-    ctx.set_style(style);
+    style
 }
 
 // AccessKit presses can arrive without a pointer position. egui otherwise misses text focus.

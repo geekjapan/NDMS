@@ -15,10 +15,14 @@ struct Roll {
 
 impl Roll {
     fn new() -> Self {
+        Self::with_chord(false)
+    }
+
+    fn with_chord(chord: bool) -> Self {
         let (source, ctx) = fixture();
         ctx.enable_accesskit();
         let mut manifest = source.document().manifest().clone();
-        let first = json!({
+        let mut first = json!({
             "startBeat": 0, "lengthBeats": 4, "clipSourceId": 7, "notes": [
                 {"pitch": 60, "start": 0.5, "length": 1.0, "velocity": 0.8, "extension": {"tag": 5},
                  "mpe": {"bend": [0.0, 0.0, 1.0, 0.8], "pressure": [0.25, 0.4, 0.75, 0.6],
@@ -27,6 +31,13 @@ impl Roll {
                 {"pitch": 62, "start": 2.75, "length": 0.5, "velocity": 0.7}
             ]
         });
+        if chord {
+            first["notes"][1]["start"] = json!(1.26);
+            first["notes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pitch": 64, "start": 0.5, "length": 1.0, "velocity": 0.8}));
+        }
         let mut second = first.clone();
         second["startBeat"] = json!(4);
         second["notes"][0]["extension"] = json!({"tag": 6});
@@ -213,6 +224,45 @@ impl Roll {
         })]);
         assert!(edits.is_empty());
         output.platform_output.accesskit_update.unwrap()
+    }
+
+    fn control(&mut self, label: &str) -> (egui::FullOutput, Vec<Command>) {
+        let tree = self
+            .frame(Vec::new())
+            .0
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {label}: {:?}",
+                    tree.nodes
+                        .iter()
+                        .filter_map(|(_, node)| node.label())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .0;
+        self.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target,
+            action: Action::Click,
+            data: None,
+        })])
+    }
+
+    fn generate(&mut self, tool: &str, transform: bool) -> egui::FullOutput {
+        assert!(self.control("Generate").1.is_empty());
+        if transform {
+            assert!(self.control("Transforms").1.is_empty());
+        }
+        assert!(self.control("Choose tool").1.is_empty());
+        let (output, commands) = self.control(tool);
+        assert!(commands.is_empty());
+        output
     }
 
     fn focus_grid(&mut self) {
@@ -530,4 +580,343 @@ fn select_note_placement_respects_click_preference_and_keeps_selection_gestures(
     let edits = roll.click(roll.at(1.75, 59), Modifiers::NONE);
     roll.apply(&edits);
     assert_eq!(roll.notes(0).len(), 4);
+}
+
+#[test]
+fn generate_preview_cancel_and_selected_span_commit_hold_linked_note_identity() {
+    let mut roll = Roll::new();
+    let stamp = roll.session.stamp();
+    let first = roll.notes(0).to_vec();
+    let second = roll.notes(1).to_vec();
+    let ids = [roll.ids(0), roll.ids(1)];
+    roll.focus_grid();
+    assert!(roll.click(roll.at(0.75, 60), Modifiers::NONE).is_empty());
+    assert_eq!(roll.editor.selected_notes, BTreeSet::from([ids[0][0]]));
+
+    roll.generate("Span", true);
+    let output = roll.frame(Vec::new()).0;
+    assert!(roll.editor.tools.generate.active());
+    let colored: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Rect(shape) if shape.fill == AMBER_WELL => Some(shape.rect),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        colored.iter().any(|rect| rect.width() > 200.0),
+        "{colored:?}"
+    );
+    assert_eq!(roll.notes(0), first);
+    assert_eq!(roll.notes(1), second);
+    assert_eq!(roll.session.stamp(), stamp);
+    roll.choose(Key::Escape);
+    let cancelled = roll.frame(Vec::new()).0;
+    assert!(
+        !cancelled.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, Shape::Rect(shape) if shape.fill == AMBER_WELL && shape.rect.width() > 200.0)
+        }),
+        "Escape left the note preview visible"
+    );
+    assert!(!roll.session.can_undo());
+    assert_eq!(roll.notes(0), first);
+
+    let before = cancelled.platform_output.accesskit_update.unwrap();
+    assert!(
+        !before
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Apply"))
+    );
+    let (reopened, commands) = roll.control("Generate");
+    assert!(commands.is_empty());
+    let controls = reopened.platform_output.accesskit_update.unwrap();
+    assert!(
+        controls
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Apply")),
+        "{:?}",
+        controls
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .collect::<Vec<_>>()
+    );
+    assert!(roll.control("Choose tool").1.is_empty());
+    assert!(roll.control("Span").1.is_empty());
+    let (_, edits) = roll.control("Apply");
+    assert!(matches!(
+        edits.as_slice(),
+        [Command::TransformMidiNotes { .. }]
+    ));
+    roll.apply(&edits);
+
+    for (index, originals) in [&first, &second].into_iter().enumerate() {
+        let notes = roll.notes(index);
+        close(&notes[0]["length"], 3.5);
+        assert_eq!(notes[0]["extension"], originals[0]["extension"]);
+        let mpe = &notes[0]["mpe"];
+        assert_eq!(mpe["bend"], json!([0.0, 0.0, 3.5, 0.8]));
+        assert_eq!(mpe["pressure"], json!([0.875, 0.4, 2.625, 0.6]));
+        assert_eq!(mpe["bendRoute"], originals[0]["mpe"]["bendRoute"]);
+        assert_eq!(mpe["liltSettings"], originals[0]["mpe"]["liltSettings"]);
+        assert_eq!(mpe["extra"], originals[0]["mpe"]["extra"]);
+        assert_eq!(&notes[1..], &originals[1..]);
+        assert_eq!(roll.ids(index), ids[index]);
+    }
+    assert!(roll.control("Apply").1.is_empty());
+    roll.undo();
+    assert_eq!(roll.notes(0), first);
+    assert_eq!(roll.notes(1), second);
+    assert_eq!(roll.ids(0), ids[0]);
+    assert_eq!(roll.ids(1), ids[1]);
+}
+
+#[test]
+fn generated_preview_sounds_in_transport_and_escape_restores_linked_material() {
+    use ndms_engine::{MidiPreview, Renderer};
+    use ndms_realtime::{GraphStamp, connect};
+
+    let mut roll = Roll::new();
+    let original = roll.session.document().manifest().clone();
+    let stamp = roll.session.stamp();
+    let graph = GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let mut renderer = Renderer::prepare(roll.session.document(), 48_000).unwrap();
+    let readback = renderer.observe_instruments().unwrap().unwrap();
+    let (mut control, mut endpoint) = connect(renderer, graph);
+    let mut block = [[0.0; 2]; 128];
+    roll.generate("Euclidean", false);
+    let (_, command) = roll.editor.piano_preview().unwrap();
+    let candidate = roll
+        .session
+        .preview(stamp, std::slice::from_ref(command))
+        .unwrap();
+    let preview = MidiPreview::prepare(candidate.document(), 48_000.0).unwrap();
+    control.preview_midi(graph, preview).unwrap();
+    endpoint.process(&mut block);
+    assert!(block.iter().flatten().all(|&sample| sample == 0.0));
+    control.play();
+    endpoint.process(&mut block);
+    assert!(block.iter().flatten().any(|sample| sample.abs() > 1e-3));
+    assert_eq!(readback.sounding_notes(0), Some([1 << 36, 0]));
+    control.seek(96_000);
+    endpoint.process(&mut block);
+    assert_eq!(readback.sounding_notes(0), Some([1 << 36, 0]));
+
+    roll.choose(Key::Escape);
+    assert!(roll.editor.piano_preview().is_none());
+    control.cancel_midi_preview();
+    endpoint.process(&mut block);
+    assert_eq!(readback.sounding_notes(0), Some([0, 0]));
+    assert_eq!(control.snapshot().position, 96_256);
+    control.seek(108_001);
+    endpoint.process(&mut block);
+    assert_eq!(readback.sounding_notes(0), Some([1 << 60, 0]));
+    assert!(block.iter().flatten().any(|sample| sample.abs() > 1e-3));
+    assert_eq!(control.snapshot().stamp, graph);
+    assert_eq!(roll.session.stamp(), stamp);
+    assert_eq!(roll.session.document().manifest(), &original);
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
+fn euclidean_add_preserves_existing_notes_and_cancel_discards_a_new_seed() {
+    let mut roll = Roll::new();
+    let original = roll.notes(0).to_vec();
+    let ids = roll.ids(0);
+    roll.generate("Euclidean", false);
+    assert!(roll.control("New seed").1.is_empty());
+    assert!(roll.control("Cancel").1.is_empty());
+    assert_eq!(roll.notes(0), original);
+    assert!(!roll.session.can_undo());
+
+    assert!(roll.control("Generate").1.is_empty());
+    assert!(roll.control("Choose tool").1.is_empty());
+    assert!(roll.control("Euclidean").1.is_empty());
+    assert!(roll.control("Add").1.is_empty());
+    let (_, commands) = roll.control("Apply");
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::TransformMidiNotes { .. }]
+    ));
+    roll.apply(&commands);
+    assert_eq!(&roll.notes(0)[..3], original);
+    assert_eq!(&roll.ids(0)[..3], ids);
+    let notes = &roll.notes(0)[3..];
+    assert_eq!(notes.len(), 5);
+    for (note, start) in notes.iter().zip([0.0, 1.0, 1.75, 2.5, 3.25]) {
+        assert_eq!(note["pitch"], 36);
+        close(&note["start"], start);
+        close(&note["length"], 0.125);
+        close(&note["velocity"], 0.85);
+    }
+    assert_eq!(&roll.notes(1)[3..], notes);
+    assert!(scheduled_pitches(&roll.session).contains(&36));
+    roll.undo();
+    assert_eq!(roll.notes(0), original);
+    assert!(!scheduled_pitches(&roll.session).contains(&36));
+}
+
+#[test]
+fn generate_discards_stale_preview_before_applying() {
+    let mut roll = Roll::new();
+    roll.generate("Span", true);
+    let note = roll.ids(0)[0];
+    roll.session
+        .apply(
+            roll.session.stamp(),
+            &[Command::SetNoteVelocity {
+                note,
+                velocity: 0.42,
+            }],
+        )
+        .unwrap();
+    assert!(roll.control("Apply").1.is_empty());
+    close(&roll.notes(0)[0]["velocity"], 0.42);
+    close(&roll.notes(0)[0]["length"], 1.0);
+    roll.undo();
+}
+
+#[test]
+fn every_generate_tool_edits_the_roll_through_apply_and_undo() {
+    let catalog = [
+        ("Rhythm", false),
+        ("Seed", false),
+        ("Stacks", false),
+        ("Euclidean", false),
+        ("Melodic Steps", false),
+        ("Shape", false),
+        ("Arpeggiate", true),
+        ("Connect", true),
+        ("Ornament", true),
+        ("Quantize", true),
+        ("Randomize", true),
+        ("Recombine", true),
+        ("Span", true),
+        ("Strum", true),
+        ("Time Warp", true),
+        ("Velocity Shaper", true),
+    ];
+    for (tool, transform) in catalog {
+        let mut roll = Roll::with_chord(true);
+        let original = roll.notes(0).to_vec();
+        roll.generate(tool, transform);
+        let (_, commands) = roll.control("Apply");
+        assert!(
+            matches!(commands.as_slice(), [Command::TransformMidiNotes { .. }]),
+            "{tool}"
+        );
+        assert_eq!(
+            roll.notes(0),
+            original,
+            "{tool} preview changed the project"
+        );
+        roll.apply(&commands);
+
+        let notes = roll.notes(0);
+        assert_ne!(notes, original, "{tool}");
+        for note in notes {
+            let start = note["start"].as_f64().unwrap();
+            let length = note["length"].as_f64().unwrap();
+            assert!(
+                start >= 0.0 && length > 0.0 && start + length <= 4.0 + 1e-9,
+                "{tool}: {note}"
+            );
+            assert!(
+                (0..=127).contains(&note["pitch"].as_u64().unwrap()),
+                "{tool}: {note}"
+            );
+        }
+        let at = |pitch: u8, start: f64| {
+            notes
+                .iter()
+                .find(|note| {
+                    note["pitch"] == pitch && (note["start"].as_f64().unwrap() - start).abs() < 1e-6
+                })
+                .unwrap_or_else(|| panic!("{tool} did not produce pitch {pitch} at {start}"))
+        };
+        match tool {
+            "Rhythm" => close(&at(36, 0.0)["velocity"], 0.85),
+            "Seed" => {
+                at(60, 0.5);
+            }
+            "Stacks" => {
+                at(67, 0.5);
+            }
+            "Euclidean" => assert_eq!(notes.len(), 5),
+            "Melodic Steps" => assert!(
+                notes
+                    .iter()
+                    .all(|note| note["pitch"].as_u64().unwrap() >= 60)
+            ),
+            "Shape" => {
+                at(66, 0.0);
+            }
+            "Arpeggiate" => {
+                at(60, 0.5);
+                at(64, 0.75);
+            }
+            "Connect" => {
+                at(62, 1.01);
+                at(60, 1.135);
+            }
+            "Ornament" => {
+                at(61, 0.5);
+                at(60, 0.625);
+            }
+            "Quantize" => {
+                at(58, 1.25);
+            }
+            "Randomize" => assert_eq!(notes.len(), 4),
+            "Recombine" => assert_eq!(notes.len(), 4),
+            "Span" => close(&at(60, 0.5)["length"], 0.76),
+            "Strum" => close(&at(64, 0.625)["length"], 0.875),
+            "Time Warp" => {
+                at(58, 0.5 + (0.76_f64 / 2.75).powf(2.2) * 2.75);
+            }
+            "Velocity Shaper" => close(
+                &at(60, 0.5)["velocity"],
+                0.7 + 0.35 * std::f64::consts::FRAC_1_SQRT_2,
+            ),
+            _ => unreachable!(),
+        }
+        roll.undo();
+        assert_eq!(roll.notes(0), original, "{tool}");
+    }
+}
+
+#[test]
+fn transform_batch_rejects_invalid_note_with_no_partial_delete_or_history() {
+    let mut roll = Roll::new();
+    let snapshot = roll.session.document().manifest().clone();
+    let ids = roll.ids(0);
+    let peer_ids = roll.ids(1);
+    let stamp = roll.session.stamp();
+    let clip = roll
+        .session
+        .clip_id(roll.selection.track, ClipKind::Midi, 0)
+        .unwrap();
+    let invalid = ndms_session::SessionNote {
+        pitch: 128,
+        start: 1.0,
+        length: 0.5,
+        velocity: 0.8,
+        articulation: 0,
+    };
+    let edit = Command::TransformMidiNotes {
+        clip,
+        changes: vec![(ids[0], None), (ids[1], Some(invalid))],
+        additions: Vec::new(),
+    };
+    assert!(roll.session.apply(stamp, &[edit]).is_err());
+    assert_eq!(roll.session.stamp(), stamp);
+    assert!(!roll.session.can_undo());
+    assert_eq!(roll.session.document().manifest(), &snapshot);
+    assert_eq!(roll.ids(0), ids);
+    assert_eq!(roll.ids(1), peer_ids);
 }

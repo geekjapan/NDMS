@@ -18,6 +18,7 @@ use crate::{
 
 mod consolidate;
 mod note_split;
+mod note_transform;
 
 // A candidate shares stable IDs with its base until an edit changes the layout.
 pub(crate) struct CandidateIds {
@@ -105,7 +106,7 @@ impl<'a> Candidate<'a> {
         Ok((self.document, self.manifest, self.ids.shared))
     }
 
-    fn sync_pattern_tracks(&mut self) -> Result<(), SessionError> {
+    pub(crate) fn sync_pattern_tracks(&mut self) -> Result<(), SessionError> {
         if !self.document.has_pattern_rows_sidecar() {
             return Ok(());
         }
@@ -567,6 +568,11 @@ impl<'a> Candidate<'a> {
                     self.move_clip(clip, *track, *start_beat)?;
                 }
             }
+            TransformMidiNotes {
+                clip,
+                changes,
+                additions,
+            } => note_transform::apply(self, *clip, changes, additions)?,
             MoveNote { note, start } => {
                 let (position, index) = self.note_position(*note)?;
                 self.move_note_at(position, index, *start)?;
@@ -738,6 +744,11 @@ impl<'a> Candidate<'a> {
                 controller,
                 points,
             } => self.replace_midi_controller(*track, *index, *controller, points)?,
+            ReplaceClipControllerCurve {
+                clip,
+                controller,
+                points,
+            } => crate::curves::replace_controller(self, *clip, *controller, points)?,
             SetControllerPoint {
                 clip,
                 controller,
@@ -851,7 +862,7 @@ impl<'a> Candidate<'a> {
         items(&self.manifest["tracks"])
     }
 
-    fn tracks_mut(&mut self) -> Result<&mut Vec<Value>, SessionError> {
+    pub(crate) fn tracks_mut(&mut self) -> Result<&mut Vec<Value>, SessionError> {
         list(&mut self.manifest, "tracks")
     }
 
@@ -1451,26 +1462,28 @@ pub(crate) fn unchanged_note_moves(
     true
 }
 
+const NOTE_EXPRESSION_TIME_FIELDS: [&str; 8] = [
+    "bend",
+    "pressure",
+    "slide",
+    "bendRoute",
+    "liltVibrato",
+    "liltExpression",
+    "liltRelease",
+    "liltDrift",
+];
+
 pub(crate) fn validate_note_expression_length(
     note: &Value,
     length: f64,
 ) -> Result<(), SessionError> {
     if note["mpe"].as_object().is_some_and(|mpe| {
         mpe.iter().any(|(field, points)| {
-            matches!(
-                field.as_str(),
-                "bend"
-                    | "pressure"
-                    | "slide"
-                    | "bendRoute"
-                    | "liltVibrato"
-                    | "liltExpression"
-                    | "liltRelease"
-                    | "liltDrift"
-            ) && items(points)
-                .iter()
-                .step_by(2)
-                .any(|beat| beat.as_f64().is_some_and(|beat| beat > length))
+            NOTE_EXPRESSION_TIME_FIELDS.contains(&field.as_str())
+                && items(points)
+                    .iter()
+                    .step_by(2)
+                    .any(|beat| beat.as_f64().is_some_and(|beat| beat > length))
         })
     }) {
         return Err(SessionError::InvalidEdit(

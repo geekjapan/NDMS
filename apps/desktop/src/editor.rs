@@ -78,6 +78,7 @@ pub(crate) struct Editor {
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
     tools: tools::Tools,
+    palette_transform: Option<(Stamp, ClipId, &'static str)>,
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +133,7 @@ impl Editor {
             || self.drag.is_some()
             || self.note_press.is_some()
             || self.tools.active()
+            || self.tools.generate.active()
             || self.note_copy.is_some()
             || self.selected_notes.is_empty()
         {
@@ -159,6 +161,10 @@ impl Editor {
         self.floating
     }
 
+    pub(crate) fn piano_preview(&self) -> Option<(u64, &Command)> {
+        self.tools.generate.audition()
+    }
+
     pub(crate) fn take_pattern_audition(&mut self) -> Option<(usize, u8)> {
         self.pattern.audition.take()
     }
@@ -174,7 +180,29 @@ impl Editor {
         self.drag = None;
         self.warp_drag = None;
         self.tools.cancel();
+        self.tools.generate.close();
         self.lanes.cancel_gestures();
+    }
+
+    pub(crate) fn palette_target(
+        session: &ProjectSession,
+        song: &Song,
+        selection: Option<Selection>,
+    ) -> Option<ClipId> {
+        let selection = selection?;
+        let track = song.track(selection.track)?;
+        let index = selection.clip?;
+        matches!(track.clips.get(index)?.content, ClipContent::Midi(_))
+            .then(|| clip_id(session, track, index))?
+    }
+
+    pub(crate) fn queue_palette_transform(
+        &mut self,
+        stamp: Stamp,
+        clip: ClipId,
+        name: &'static str,
+    ) {
+        self.palette_transform = Some((stamp, clip, name));
     }
 
     pub(crate) fn show(
@@ -330,6 +358,13 @@ impl Editor {
             self.note_press = None;
             self.drag = None;
         }
+        if let Some((stamp, clip, name)) = self.palette_transform.take()
+            && stamp == session.stamp()
+            && clip == id
+            && midi
+        {
+            self.open_palette_transform(name);
+        }
         let previous_selection_size = self.selected_notes.len();
         self.update_note_index(target);
         let selection_changed = self.selected_notes.len() != previous_selection_size;
@@ -380,6 +415,11 @@ impl Editor {
                 {
                     self.lanes.cancel_gestures();
                 }
+                if midi && self.page == Page::Clip {
+                    ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
+                        self.tools.generate.toggle(ui);
+                    });
+                }
                 if !self.floating
                     && ui
                         .button("Float")
@@ -394,6 +434,7 @@ impl Editor {
             }
             if self.page != Page::Clip || !midi {
                 self.tools.cancel();
+                self.tools.generate.close();
                 self.note_press = None;
                 self.drag = None;
             }
@@ -424,11 +465,20 @@ impl Editor {
                         .note
                         .map(|id| (id, &target.data["notes"][self.note_index]));
                     self.lanes.expression(ui, target, note, &mut commands);
+                    let controls = lanes::controller::gesture::Controls {
+                        grid: self.edit_grid(target),
+                        tool: tools::Tool::Select,
+                        paint_step: 0.25,
+                        line_step: 0.25,
+                        shape: Default::default(),
+                        single_click_adds_point: true,
+                    };
                     self.lanes.controllers(
                         ui,
                         target,
                         &mut self.controller_lanes,
                         None,
+                        controls,
                         position,
                         &mut commands,
                     );
@@ -533,8 +583,9 @@ impl Editor {
             None
         };
         let grid_id = ui.id().with("piano-roll-grid");
-        let keyboard = ui.memory(|memory| memory.has_focus(grid_id))
-            && ui.input(|input| input.focused)
+        let keyboard = ui.memory(|memory| {
+            memory.has_focus(grid_id) || self.lanes.cc_focus.is_some_and(|id| memory.has_focus(id))
+        }) && ui.input(|input| input.focused)
             && !egui::Popup::is_any_open(ui.ctx());
         let using_secondary = self.tools.using_secondary(ui, keyboard);
         if keyboard && self.drag.is_none() && self.note_press.is_none() && !self.tools.active() {
@@ -589,10 +640,17 @@ impl Editor {
             if ui.button("+").on_hover_text("Zoom in piano roll").clicked() {
                 editor.zoom *= 1.45;
             }
-            add_note = ui.button("Add note").clicked();
+            add_note = ui
+                .add_enabled(
+                    !editor.tools.generate.active(),
+                    egui::Button::new("Add note"),
+                )
+                .clicked();
             duplicate = ui
                 .add_enabled(
-                    editor.note.is_some() && editor.drag.is_none(),
+                    editor.note.is_some()
+                        && editor.drag.is_none()
+                        && !editor.tools.generate.active(),
                     egui::Button::new("Duplicate notes"),
                 )
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
@@ -635,10 +693,27 @@ impl Editor {
             });
             return;
         }
+        let fresh_preview = self.show_generate(ui, target, out);
+        let previewing = self.tools.generate.active();
+        let preview_rows;
+        let row_notes = if folded && previewing {
+            preview_rows = notes
+                .iter()
+                .map(|note| Note {
+                    pitch: note.pitch,
+                    start: note.start,
+                    end: note.end,
+                })
+                .chain(self.tools.generate.preview_notes())
+                .collect::<Vec<_>>();
+            preview_rows.as_slice()
+        } else {
+            notes
+        };
         let pitches = PitchRows::new(
             folded,
             self.scale_highlight,
-            notes,
+            row_notes,
             pads.as_deref().map(Vec::as_slice),
         );
         let pad_rows = pads.as_ref().filter(|pads| !pads.is_empty());
@@ -652,9 +727,9 @@ impl Editor {
         if add_note {
             out.push(self.create_note(target, self.anchor, insertion));
         }
-        if !compact_tools && self.note.is_some() {
+        if !compact_tools && !previewing && self.note.is_some() {
             self.note_properties(ui, target, out);
-        } else if !compact_tools {
+        } else if !compact_tools && !previewing {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(if self.single_click_adds_note {
@@ -752,6 +827,10 @@ impl Editor {
         let rows = ((canvas.height() / PITCH_ROW).floor().max(1.0) as usize).min(pitches.len());
         let max_top = pitches.len() - rows;
         let mut top = pitches.near(self.high).min(max_top);
+        if fresh_preview && let Some(note) = self.tools.generate.preview_notes().next() {
+            top = keep_pitch_visible(&pitches, top, rows, note.pitch as u8);
+            self.high = pitches.pitch(top);
+        }
         let fit = (f64::from(canvas.width()) / length).clamp(4.0, 524_288.0);
         self.zoom = if self.zoom <= 0.0 {
             fit
@@ -866,6 +945,9 @@ impl Editor {
         }
 
         if self.controller_lanes.roll_open {
+            let controls = self
+                .tools
+                .lane_controls(self.edit_grid(target), using_secondary);
             self.lanes.controllers(
                 ui,
                 target,
@@ -875,9 +957,30 @@ impl Editor {
                     zoom: grid.zoom,
                     gutter,
                 }),
+                controls,
                 position,
                 out,
             );
+        } else {
+            let handle = ui
+                .put(
+                    Rect::from_center_size(
+                        pos2(area.center().x, area.bottom() - 6.0),
+                        vec2(56.0, 12.0),
+                    ),
+                    egui::Button::new("▴")
+                        .frame(false)
+                        .sense(Sense::click_and_drag()),
+                )
+                .on_hover_text("Expand controller lanes");
+            handle.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Expand controller lanes")
+            });
+            if handle.clicked()
+                || handle.dragged_by(egui::PointerButton::Primary) && handle.drag_delta().y < -8.0
+            {
+                self.controller_lanes.roll_open = true;
+            }
         }
 
         let button = egui::PointerButton::Primary;
@@ -900,7 +1003,7 @@ impl Editor {
         let mut marquee_hits = Vec::new();
         let mut hit = None;
         let color = track_color(target.track.color).gamma_multiply(0.8);
-        let note_mutes = self.tools.note_mutes(target);
+        let (note_mutes, generate) = self.tools.note_render_state(target);
         let map = &target.track_data["articulationMap"];
         let entries: std::collections::BTreeMap<_, _> = array(&map["articulations"])
             .iter()
@@ -920,6 +1023,9 @@ impl Editor {
                 hit = Some((index, rect));
             }
             let id = ids.get(index);
+            if id.is_some_and(|&id| generate.hides(id)) {
+                continue;
+            }
             if drag_stopped
                 && marquee.is_some_and(|marquee| marquee.intersects(rect))
                 && let Some(&id) = id
@@ -955,6 +1061,10 @@ impl Editor {
             if selected && self.selected_notes.len() > 1 && index == self.note_index {
                 body.rect_stroke(rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
             }
+        }
+        if previewing {
+            generate.paint(&body, grid);
+            return;
         }
         if !map.is_null() && !self.tools.active() {
             let open = if response.secondary_clicked() {
@@ -3143,7 +3253,7 @@ mod tests {
         }
         assert!(
             matches!(edits.as_slice(), [Command::SetNoteExpression { note: chosen, .. },
-            Command::SetControllerPoint { clip, controller: 74, .. }] if *chosen == note && *clip == id)
+            Command::ReplaceClipControllerCurve { clip, controller: 74, .. }] if *chosen == note && *clip == id)
         );
         let unchanged =
             session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][1].clone();

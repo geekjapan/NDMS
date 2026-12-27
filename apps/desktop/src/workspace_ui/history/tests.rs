@@ -404,8 +404,14 @@ fn f0100_recording_preference_controls_project_saves_and_keeps_existing_history(
     assert_eq!(initial.versions.len(), 1);
 
     app.settings.open();
-    let mut run = |events| frame(&ctx, events, |ctx| app.settings.show(ctx, true));
+    let mut run = |events| {
+        frame(&ctx, events, |ctx| {
+            app.settings_window(ctx, true, &mut Vec::new())
+        })
+    };
     let _ = run(vec![]);
+    let output = run(vec![]);
+    let _ = run(vec![click(&output, "Library")]);
     let output = run(vec![]);
     let _ = run(vec![action(
         &output,

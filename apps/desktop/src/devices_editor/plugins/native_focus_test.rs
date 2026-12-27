@@ -194,6 +194,7 @@ fn approve_fixture(
                     instrument: false,
                     id: PLUGIN,
                     name: "NDMS VST3 Gain".into(),
+                    vendor: None,
                     version: 1,
                 },
                 binary.clone(),

@@ -4,6 +4,7 @@ use eframe::egui::{self, Context, Event, InputState, Key, KeyboardShortcut, Modi
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod appearance;
 mod shortcuts;
 use shortcuts::Slot;
 
@@ -301,6 +302,39 @@ impl Language {
             "Reset browser width" => "ブラウザー幅をリセット",
             "Reset mixer height" => "ミキサーの高さをリセット",
             "Reset clip editor height" => "クリップエディターの高さをリセット",
+            "Look" => "外観スタイル",
+            "Clips" => "クリップ",
+            "Follow look" => "外観に合わせる",
+            "Solid" => "単色",
+            "Tinted" => "淡色",
+            "Colour theme" => "配色テーマ",
+            "Dark" => "ダーク",
+            "Light" => "ライト",
+            "Follow system" => "システムに合わせる",
+            "Accent" => "アクセント色",
+            "Orange" => "オレンジ",
+            "Lime" => "ライム",
+            "Aqua" => "アクア",
+            "Sky" => "スカイ",
+            "Violet" => "バイオレット",
+            "Magenta" => "マゼンタ",
+            "Pink" => "ピンク",
+            "Custom colour" => "カスタム色",
+            "Hex colour" => "16 進カラーコード",
+            "Interface scale" => "表示倍率",
+            "Text size" => "文字サイズ",
+            "Smaller" => "小",
+            "Larger" => "大",
+            "Largest" => "最大",
+            "Audio engine" => "オーディオエンジン",
+            "Shortcuts" => "ショートカット",
+            "Use three or six hexadecimal digits." => "16 進数 3 桁または 6 桁を入力してください。",
+            "Choose a colour with more saturation." => "彩度の高い色を選んでください。",
+            "This colour is too close to a record, mute, solo or meter colour." => {
+                "録音、ミュート、ソロ、メーターの色と似すぎています。"
+            }
+
+            "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
             "4 bars" => "4 小節",
             "8 bars" => "8 小節",
@@ -354,6 +388,26 @@ impl Language {
             "Cut clip" => "クリップを切り取る",
             "Copy clip" => "クリップをコピー",
             "Clip copied" => "クリップをコピーしました",
+            "Copy tracks" => "トラックをコピー",
+            "Cut tracks" => "トラックを切り取る",
+            "Paste tracks" => "トラックを貼り付ける",
+            "Duplicate tracks" => "トラックを複製",
+            "Delete tracks" => "トラックを削除",
+            "Group tracks" => "トラックをグループ化",
+            "Track color" => "トラックの色",
+            "Automatic" => "自動",
+            "Teal" => "青緑",
+            "Blue" => "青",
+            "Rose" => "ローズ",
+            "Peach" => "ピーチ",
+            "Olive" => "オリーブ",
+            "Green" => "緑",
+            "Coral" => "コーラル",
+            "Tracks copied" => "トラックをコピーしました",
+            "Could not copy tracks" => "トラックをコピーできませんでした",
+            "The track selection changed." => "トラックの選択が変わりました。",
+            "Select a track in the arrangement." => "アレンジメントでトラックを選択してください。",
+            "Copy tracks before pasting." => "貼り付けるトラックを先にコピーしてください。",
             "Paste at playhead" => "再生位置に貼り付ける",
             "Paste linked at playhead" => "再生位置にリンクして貼り付ける",
             "Consolidate clips" => "クリップを結合",
@@ -634,6 +688,12 @@ impl Language {
             "Import SF2 or SFZ instrument…" => "SF2 または SFZ 音源を読み込む…",
             "Local MCP · Running" => "ローカル MCP · 実行中",
             "Local MCP…" => "ローカル MCP…",
+            "Remote control" => "リモート操作",
+            "AI control (MCP)" => "AI 操作 (MCP)",
+            "Copy MCP client JSON" => "MCP クライアント設定 JSON をコピー",
+            "Start the server to copy the automatically selected port." => {
+                "自動選択されたポートをコピーするにはサーバーを起動してください。"
+            }
             "Remote Control · Running" => "リモート操作 · 実行中",
             "Remote Control…" => "リモート操作…",
             "Cancelling…" => "キャンセル中…",
@@ -757,6 +817,7 @@ impl SessionGridOrientation {
 pub struct Preferences {
     pub language: Language,
     pub classic: bool,
+    pub(crate) appearance: theme::Appearance,
     pub stream_wav: bool,
     pub(crate) record_version_history: bool,
     pub lookahead: bool,
@@ -792,6 +853,7 @@ impl Default for Preferences {
         Self {
             language: Language::default(),
             classic: false,
+            appearance: Default::default(),
             stream_wav: false,
             record_version_history: true,
             lookahead: false,
@@ -836,6 +898,7 @@ impl Preferences {
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
         prefs.controller_lanes.normalize();
+        prefs.appearance.normalize();
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.
         let displaced = prefs.shortcuts.iter().find_map(|(&id, &binding)| {
             (id != Fullscreen
@@ -1071,10 +1134,136 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Appearance,
+    Layout,
+    Language,
+    Editing,
+    Library,
+    Shortcuts,
+    AudioEngine,
+    Mcp,
+}
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Layout => "Layout",
+            Self::Language => "Language",
+            Self::Editing => "Editing",
+            Self::Library => "Library",
+            Self::Shortcuts => "Shortcuts",
+            Self::AudioEngine => "Audio engine",
+            Self::Mcp => "AI control (MCP)",
+        }
+    }
+    fn show(
+        self,
+        ui: &mut egui::Ui,
+        draft: &mut Preferences,
+        appearance_editor: &mut appearance::Editor,
+        shortcut_editor: &mut shortcuts::Editor,
+        can_change_storage: bool,
+        mcp_panel: impl FnOnce(&mut egui::Ui, Language),
+    ) {
+        let lang = draft.language;
+        let tr = |s: &'static str| lang.text(s);
+        match self {
+            Page::Appearance => appearance_editor.show(ui, draft),
+            Page::Mcp => mcp_panel(ui, lang),
+            Page::Layout => draft.dock_placement.show(ui, lang),
+            Page::Language => {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Language"));
+                    ui.selectable_value(&mut draft.language, Language::English, "English");
+                    ui.selectable_value(&mut draft.language, Language::Japanese, "日本語");
+                });
+            }
+            Page::AudioEngine => {
+                ui.add_enabled(
+                    can_change_storage,
+                    egui::Checkbox::new(
+                        &mut draft.stream_wav,
+                        tr("Stream arrangement WAVs from disk"),
+                    ),
+                );
+                ui.small(tr("Switch while stopped. This disconnects audio output. Warp, clip loops and Session audio require memory playback."));
+                ui.separator();
+                ui.add_enabled(
+                    can_change_storage && !draft.stream_wav,
+                    egui::Checkbox::new(
+                        &mut draft.lookahead,
+                        tr("Lookahead for eligible audio tracks"),
+                    ),
+                );
+                ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
+            }
+            Page::Editing => {
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr("Session grid"));
+                    egui::ComboBox::from_id_salt("session-grid-orientation")
+                        .selected_text(tr(draft.session_grid.label()))
+                        .show_ui(ui, |ui| {
+                            for orientation in
+                                [SessionGridOrientation::Down, SessionGridOrientation::Across]
+                            {
+                                ui.selectable_value(
+                                    &mut draft.session_grid,
+                                    orientation,
+                                    tr(orientation.label()),
+                                );
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("Add a note with"));
+                    ui.selectable_value(
+                        &mut draft.piano_roll_single_click_adds_note,
+                        false,
+                        tr("Double click"),
+                    );
+                    ui.selectable_value(
+                        &mut draft.piano_roll_single_click_adds_note,
+                        true,
+                        tr("Single click"),
+                    );
+                });
+                ui.checkbox(
+                    &mut draft.piano_roll_label_all_notes,
+                    tr("Label every note in the piano roll"),
+                );
+                ui.checkbox(
+                    &mut draft.fade_audio_on_split,
+                    tr("Fade audio clips when splitting"),
+                );
+                ui.checkbox(
+                    &mut draft.open_detail_on_select,
+                    tr("Open the detail panel when you select a track or clip"),
+                );
+            }
+            Page::Library => {
+                ui.checkbox(
+                    &mut draft.record_version_history,
+                    tr("Record a version on save"),
+                );
+                ui.small(tr("Turning this off keeps existing versions."));
+            }
+            Page::Shortcuts => shortcut_editor.show(ui, draft),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub current: Preferences,
     draft: Option<Preferences>,
+    page: Page,
+    appearance_editor: appearance::Editor,
     shortcut_editor: shortcuts::Editor,
     mcp_preview: Option<theme::SkinPreview>,
 }
@@ -1083,6 +1272,7 @@ impl Settings {
     pub fn open(&mut self) {
         self.revert_mcp_theme();
         self.draft = Some(self.current.clone());
+        self.appearance_editor = appearance::Editor::default();
         self.shortcut_editor = shortcuts::Editor::default();
     }
 
@@ -1107,7 +1297,7 @@ impl Settings {
         }
         self.revert_mcp_theme();
         self.current.classic = look == ndms_mcp::AppearanceLook::Classic;
-        theme::apply(ctx, self.current.classic);
+        theme::apply_appearance(ctx, self.current.classic, self.current.appearance);
         true
     }
 
@@ -1133,112 +1323,94 @@ impl Settings {
         self.mcp_preview = None;
     }
 
-    pub fn capture(&mut self, ctx: &Context) {
-        self.shortcut_editor.capture(ctx);
+    pub(crate) fn sync_os_appearance(&self, ctx: &Context) {
+        let prefs = self.preview();
+        if self.mcp_preview.is_none() && prefs.appearance.color_mode == theme::ColorMode::System {
+            let light = prefs
+                .appearance
+                .active(ctx.system_theme())
+                .is_some_and(theme::Palette::is_light);
+            if light != (ctx.theme() == egui::Theme::Light) {
+                theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
+            }
+        }
     }
 
-    pub fn show(&mut self, ctx: &Context, can_change_storage: bool) {
+    pub fn capture(&mut self, ctx: &Context) {
+        if let Some(draft) = self.draft.as_mut() {
+            self.shortcut_editor.capture(ctx, draft);
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        can_change_storage: bool,
+        mut mcp_panel: impl FnMut(&mut egui::Ui, Language),
+    ) {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        let before = draft.classic;
+        let before = (draft.classic, draft.appearance);
         let mut apply = false;
         let mut cancel = false;
         let modal = egui::Modal::new("ndms.settings".into()).show(ctx, |ui| {
             let lang = draft.language;
             let tr = |s: &'static str| lang.text(s);
-            ui.set_width(398.0);
+            let width = (ctx.content_rect().width() - 48.0).clamp(330., 590.);
+            ui.set_width(width);
             ui.heading(tr("Settings"));
-            ui.horizontal(|ui| {
-                ui.label(tr("Appearance"));
-                for (classic, label) in [(false, tr("Current")), (true, tr("Classic"))] {
-                    let selected = draft.classic == classic;
-                    let choice = ui.selectable_value(&mut draft.classic, classic, label);
-                    choice.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            choice.enabled(),
-                            selected,
-                            label,
-                        )
-                    });
-                }
-            });
-            ui.horizontal(|ui| {
-                let label = ui.label(tr("Phrase lines"));
-                egui::ComboBox::from_id_salt("arrangement-phrase-lines")
-                    .selected_text(tr(draft.phrase_bars.label()))
-                    .show_ui(ui, |ui| {
-                        for (bars, name) in crate::edit_grid::PhraseBars::OPTIONS {
-                            ui.selectable_value(&mut draft.phrase_bars, bars, tr(name));
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(108.);
+                    for (group, pages) in [
+                        ("Devices", &[Page::AudioEngine][..]),
+                        (
+                            "General",
+                            &[
+                                Page::Appearance,
+                                Page::Layout,
+                                Page::Language,
+                                Page::Editing,
+                                Page::Library,
+                                Page::Shortcuts,
+                            ][..],
+                        ),
+                        ("Remote control", &[Page::Mcp][..]),
+                    ] {
+                        ui.strong(tr(group));
+                        for &page in pages {
+                            ui.add_enabled_ui(!self.shortcut_editor.editing(), |ui| {
+                                ui.selectable_value(&mut self.page, page, tr(page.label()));
+                            });
                         }
-                    })
-                    .response
-                    .labelled_by(label.id);
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(width - 132.);
+                    ui.heading(tr(self.page.label()));
+                    egui::ScrollArea::vertical()
+                        .id_salt(tr(self.page.label()))
+                        .max_height((ctx.content_rect().height() - 168.).clamp(100., 425.))
+                        .show(ui, |ui| {
+                            self.page.show(
+                                ui,
+                                draft,
+                                &mut self.appearance_editor,
+                                &mut self.shortcut_editor,
+                                can_change_storage,
+                                &mut mcp_panel,
+                            )
+                        });
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label(tr("Language"));
-                ui.selectable_value(&mut draft.language, Language::English, "English");
-                ui.selectable_value(&mut draft.language, Language::Japanese, "日本語");
-            });
-            ui.separator();
-            ui.add_enabled(can_change_storage, egui::Checkbox::new(&mut draft.stream_wav, tr("Stream arrangement WAVs from disk")));
-            ui.small(tr("Switch while stopped. This disconnects audio output. Warp, clip loops and Session audio require memory playback."));
-            ui.separator();
-            ui.add_enabled(can_change_storage && !draft.stream_wav, egui::Checkbox::new(&mut draft.lookahead, tr("Lookahead for eligible audio tracks")));
-            ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
-            ui.separator();
-            ui.strong(tr("Layout"));
-            draft.dock_placement.show(ui, lang);
-            ui.separator();
-            ui.strong(tr("Editing"));
-            ui.horizontal(|ui| {
-                let label = ui.label(tr("Session grid"));
-                egui::ComboBox::from_id_salt("session-grid-orientation")
-                    .selected_text(tr(draft.session_grid.label()))
-                    .show_ui(ui, |ui| {
-                        for orientation in [SessionGridOrientation::Down, SessionGridOrientation::Across] {
-                            ui.selectable_value(&mut draft.session_grid, orientation, tr(orientation.label()));
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr("Add a note with"));
-                ui.selectable_value(
-                    &mut draft.piano_roll_single_click_adds_note,
-                    false,
-                    tr("Double click"),
-                );
-                ui.selectable_value(
-                    &mut draft.piano_roll_single_click_adds_note,
-                    true,
-                    tr("Single click"),
-                );
-            });
-            ui.checkbox(
-                &mut draft.piano_roll_label_all_notes,
-                tr("Label every note in the piano roll"),
-            );
-            ui.checkbox(
-                &mut draft.fade_audio_on_split,
-                tr("Fade audio clips when splitting"),
-            );
-            ui.checkbox(
-                &mut draft.open_detail_on_select,
-                tr("Open the detail panel when you select a track or clip"),
-            );
-            ui.separator();
-            ui.strong(tr("Library"));
-            ui.checkbox(&mut draft.record_version_history, tr("Record a version on save"));
-            ui.small(tr("Turning this off keeps existing versions."));
-            ui.separator();
-            self.shortcut_editor.show(ui, draft);
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(tr("Restore defaults")).clicked() {
                     *draft = Preferences::default();
+                    self.appearance_editor = appearance::Editor::default();
                     self.shortcut_editor = shortcuts::Editor::default();
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
@@ -1250,9 +1422,8 @@ impl Settings {
                     .clicked();
             });
         });
-        if before != draft.classic {
-            theme::apply(ctx, draft.classic);
-            ctx.request_repaint();
+        if before != (draft.classic, draft.appearance) {
+            theme::apply_appearance(ctx, draft.classic, draft.appearance);
         }
         if !can_change_storage {
             draft.stream_wav = self.current.stream_wav;
@@ -1267,8 +1438,7 @@ impl Settings {
             };
         } else if cancel || modal.should_close() {
             self.draft = None;
-            theme::apply(ctx, self.current.classic);
-            ctx.request_repaint();
+            theme::apply_appearance(ctx, self.current.classic, self.current.appearance);
         }
     }
 }

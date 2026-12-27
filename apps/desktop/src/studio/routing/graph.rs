@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::io;
+
+use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use ndms_session::{ProjectSession, Stamp, TrackId};
+
+use super::{Strip, StudioInput};
+use crate::theme;
+
+mod layout;
+mod model;
+#[cfg(test)]
+mod tests;
+
+use layout::{COORDINATE_LIMIT, Layout, MAX_SIZE, MIN_SIZE, Placement};
+use model::{Graph, Jack, Node, NodeId, Port};
+
+const HEADER: f32 = 26.0;
+const JACK_RADIUS: f32 = 8.0;
+
+#[derive(Default)]
+pub(in crate::studio) struct Editor {
+    pub(super) open: bool,
+    layout: Option<Layout>,
+    projection: Option<(Stamp, Graph)>,
+    patch: Option<(Stamp, Port)>,
+    front: Option<NodeId>,
+}
+
+impl Editor {
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.patch = None;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(in crate::studio) fn layout_changed(&self) -> bool {
+        self.layout.as_ref().is_some_and(|layout| layout.changed)
+    }
+
+    pub(in crate::studio) fn load_layout(&mut self, session: &ProjectSession) {
+        self.layout = Some(Layout::load(session.document().root(), || {
+            Graph::read(session, &super::strips(session))
+        }));
+    }
+
+    pub(in crate::studio) fn save_layout(&mut self, session: &ProjectSession) -> io::Result<()> {
+        if let Some(layout) = self
+            .layout
+            .as_mut()
+            .filter(|layout| layout.changed || !layout.positions.is_empty())
+        {
+            layout.save(
+                session.document().root(),
+                &Graph::read(session, &super::strips(session)),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        strips: &[Strip<'_>],
+        selected: Option<TrackId>,
+        input: &mut StudioInput,
+    ) {
+        let stamp = session.stamp();
+        if self
+            .projection
+            .as_ref()
+            .is_none_or(|(old, _)| *old != stamp)
+        {
+            if self
+                .projection
+                .as_ref()
+                .is_some_and(|(old, _)| old.generation != stamp.generation)
+            {
+                self.layout = None;
+                self.front = None;
+            }
+            self.patch = None;
+            self.projection = Some((stamp, Graph::read(session, strips)));
+        }
+        if self.layout.is_none() {
+            self.load_layout(session);
+        }
+        let (_, graph) = self
+            .projection
+            .as_ref()
+            .expect("current routing projection");
+        let layout = self.layout.as_mut().expect("current routing layout");
+        let mut nodes: Vec<_> = graph
+            .nodes
+            .iter()
+            .map(|node| {
+                let placement = layout
+                    .positions
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or_else(|| Placement::default_for(node));
+                (node, placement)
+            })
+            .collect();
+        nodes.sort_by_key(|(node, _)| self.front == Some(node.id));
+
+        let (min, max) =
+            nodes
+                .iter()
+                .fold((Vec2::ZERO, Vec2::ZERO), |(min, max), (_, placement)| {
+                    let position = placement.position.to_vec2();
+                    (
+                        min.min(position - Vec2::splat(12.0)),
+                        max.max(position + placement.size),
+                    )
+                });
+        let available = ui.available_size();
+        let viewport = egui::ScrollArea::both()
+            .id_salt("routing-graph-scroll")
+            .auto_shrink([false, false])
+            .scroll_offset(layout.scroll)
+            .show(ui, |ui| {
+                let size = (max - min + Vec2::splat(16.0)).max(available);
+                let (_, canvas) = ui.allocate_space(size);
+                let origin = canvas.min - min;
+                let painter = ui.painter();
+                painter.rect_filled(canvas, 0.0, theme::WELL);
+
+                let positioned: BTreeMap<_, _> = nodes
+                    .iter()
+                    .map(|(node, placement)| {
+                        (
+                            node.id,
+                            (
+                                *node,
+                                Rect::from_min_size(
+                                    origin + placement.position.to_vec2(),
+                                    placement.size,
+                                ),
+                            ),
+                        )
+                    })
+                    .collect();
+                let anchor = |port: Port, output: bool| {
+                    let (node, rect) = positioned.get(&port.0)?;
+                    port_anchor(node, *rect, port.1, output)
+                };
+
+                for wire in &graph.wires {
+                    if let (Some(from), Some(to)) =
+                        (anchor(wire.from, true), anchor(wire.to, false))
+                    {
+                        let color = if wire.editable {
+                            wire.from.1.color()
+                        } else {
+                            theme::LINE
+                        };
+                        cable(painter, from, to, color);
+                    }
+                }
+
+                for (node, placement) in &nodes {
+                    let rect = positioned[&node.id].1;
+                    if !ui.is_rect_visible(rect.expand(JACK_RADIUS)) {
+                        continue;
+                    }
+                    let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
+                    let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
+                    let header_response = ui.interact(
+                        header,
+                        ui.id().with((node.id, "header")),
+                        Sense::click_and_drag(),
+                    );
+                    header_response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &node.title)
+                    });
+                    let grip_response = ui
+                        .interact(grip, ui.id().with((node.id, "resize")), Sense::drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+                    grip_response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Other,
+                            true,
+                            format!("Resize {}", node.title),
+                        )
+                    });
+
+                    let painter = ui.painter();
+                    let active = selected.is_some() && node.owner == selected;
+                    painter.rect_filled(rect, 6.0, theme::PANEL);
+                    painter.rect_filled(
+                        header,
+                        6.0,
+                        if active {
+                            theme::SELECTED
+                        } else {
+                            theme::CONTROL
+                        },
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        6.0,
+                        Stroke::new(1.0, if active { theme::SOLO } else { theme::LINE }),
+                        egui::StrokeKind::Inside,
+                    );
+                    let text = painter.with_clip_rect(header.shrink2(egui::vec2(8.0, 0.0)));
+                    text.text(
+                        header.left_center() + egui::vec2(10.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        &node.title,
+                        theme::readable(13.0),
+                        theme::INK,
+                    );
+                    for step in [5.0, 9.0, 13.0] {
+                        painter.line_segment(
+                            [
+                                rect.right_bottom() - egui::vec2(step, 2.0),
+                                rect.right_bottom() - egui::vec2(2.0, step),
+                            ],
+                            Stroke::new(1.0, theme::SUBTLE),
+                        );
+                    }
+
+                    if header_response.clicked() {
+                        input.select_track = node.owner;
+                    }
+                    let moved = header_response.drag_delta();
+                    let resized = grip_response.drag_delta();
+                    if moved != Vec2::ZERO || resized != Vec2::ZERO {
+                        let position = placement.position + moved;
+                        layout.positions.insert(
+                            node.id,
+                            Placement {
+                                position: position.clamp(
+                                    egui::pos2(-COORDINATE_LIMIT, -COORDINATE_LIMIT),
+                                    egui::pos2(COORDINATE_LIMIT, COORDINATE_LIMIT),
+                                ),
+                                size: (placement.size + resized).clamp(MIN_SIZE, MAX_SIZE),
+                            },
+                        );
+                        layout.changed = true;
+                        self.front = Some(node.id);
+                        ui.ctx().request_repaint();
+                    }
+
+                    for (outputs, jacks) in [(false, node.inputs), (true, node.outputs)] {
+                        for &jack in jacks {
+                            let port = (node.id, jack);
+                            let center = anchor(port, outputs).expect("jack has a node");
+                            let hit =
+                                Rect::from_center_size(center, Vec2::splat(2.0 * JACK_RADIUS));
+                            let compatible = !outputs
+                                && self.patch.is_some_and(|(_, from)| {
+                                    graph.command(session, strips, from, port, true).is_some()
+                                });
+                            let painter = ui.painter();
+                            painter.circle_filled(
+                                center,
+                                if compatible { 6.5 } else { 4.5 },
+                                jack.color(),
+                            );
+                            painter.text(
+                                center + egui::vec2(if outputs { -10.0 } else { 10.0 }, 0.0),
+                                if outputs {
+                                    Align2::RIGHT_CENTER
+                                } else {
+                                    Align2::LEFT_CENTER
+                                },
+                                jack.name(),
+                                theme::readable(11.0),
+                                theme::MUTED,
+                            );
+
+                            if outputs && graph.can_patch(node, jack) {
+                                let response = ui
+                                    .interact(hit, ui.id().with(port), Sense::click_and_drag())
+                                    .on_hover_cursor(egui::CursorIcon::Crosshair);
+                                let title = format!("{} · {} out", node.title, jack.name());
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        &title,
+                                    )
+                                });
+                                if response.drag_started_by(egui::PointerButton::Primary) {
+                                    self.patch = Some((stamp, port));
+                                }
+                                response.context_menu(|ui| {
+                                    let mut connected = false;
+                                    for wire in graph
+                                        .wires
+                                        .iter()
+                                        .filter(|wire| wire.editable && wire.from == port)
+                                    {
+                                        let Some((to, _)) = positioned.get(&wire.to.0) else {
+                                            continue;
+                                        };
+                                        connected = true;
+                                        if ui.button(format!("Disconnect {}", to.title)).clicked() {
+                                            input
+                                                .commands
+                                                .extend(graph.command(
+                                                    session, strips, port, wire.to, false,
+                                                ));
+                                            ui.close();
+                                        }
+                                    }
+                                    if !connected {
+                                        ui.label("No connection");
+                                    }
+                                });
+                            } else if !outputs {
+                                let title = format!("{} · {} in", node.title, jack.name());
+                                ui.interact(hit, ui.id().with((port, "input")), Sense::hover())
+                                    .widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Other,
+                                            true,
+                                            &title,
+                                        )
+                                    });
+                            }
+                        }
+                    }
+                }
+
+                if let Some((_, from)) = self.patch {
+                    let (position, released, held) = ui.input(|i| {
+                        (
+                            i.pointer.interact_pos(),
+                            i.pointer.button_released(egui::PointerButton::Primary),
+                            i.pointer.primary_down(),
+                        )
+                    });
+                    let cancelled =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    if let Some(pointer) = position {
+                        if let Some(start) = anchor(from, true) {
+                            cable(ui.painter(), start, pointer, from.1.color());
+                        }
+                        if released && !cancelled && ui.clip_rect().contains(pointer) {
+                            let target = nodes.iter().rev().find_map(|(node, _)| {
+                                node.inputs.iter().find_map(|&jack| {
+                                    let port = (node.id, jack);
+                                    let center = anchor(port, false)?;
+                                    (center.distance(pointer) <= JACK_RADIUS).then_some(port)
+                                })
+                            });
+                            if let Some(to) = target {
+                                input
+                                    .commands
+                                    .extend(graph.command(session, strips, from, to, true));
+                            }
+                        }
+                    }
+                    if released || !held || cancelled {
+                        self.patch = None;
+                    }
+                }
+            });
+        if viewport.state.offset != layout.scroll {
+            layout.scroll = viewport.state.offset;
+            layout.changed = true;
+        }
+    }
+}
+
+fn port_anchor(node: &Node, rect: Rect, jack: Jack, output: bool) -> Option<Pos2> {
+    let jacks = if output { node.outputs } else { node.inputs };
+    let row = jacks.iter().position(|item| *item == jack)?;
+    Some(egui::pos2(
+        if output { rect.right() } else { rect.left() },
+        rect.top() + HEADER + 15.0 + 21.0 * row as f32,
+    ))
+}
+
+fn cable(painter: &egui::Painter, from: Pos2, to: Pos2, color: egui::Color32) {
+    let bend = egui::vec2((to.x - from.x).abs().mul_add(0.45, 25.0), 0.0);
+    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+        [from, from + bend, to - bend, to],
+        false,
+        egui::Color32::TRANSPARENT,
+        Stroke::new(2.0, color),
+    ));
+}

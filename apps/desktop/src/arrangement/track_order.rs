@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use ndms_session::TrackSnapshot;
 
 pub(super) struct Outline {
     pub(super) rows: Vec<usize>,
@@ -157,6 +158,40 @@ pub(super) struct Headers {
     selected: Vec<TrackId>,
     anchor: Option<TrackId>,
     drag: Option<HeaderDrag>,
+    focus: Option<egui::Id>,
+    fallback: Option<egui::Id>,
+    pub(crate) clipboard: Option<TrackSnapshot>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TrackEdit {
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Delete,
+}
+
+impl TrackEdit {
+    pub(crate) fn shortcut(input: &mut egui::InputState) -> Option<Self> {
+        if let Some(edit) = clipboard_shortcut(input) {
+            return match edit {
+                ClipClipboardAction::Copy => Some(Self::Copy),
+                ClipClipboardAction::Cut => Some(Self::Cut),
+                ClipClipboardAction::Paste => Some(Self::Paste),
+                ClipClipboardAction::PasteLinked => None,
+            };
+        }
+        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::D) {
+            Some(Self::Duplicate)
+        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+            || input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+        {
+            Some(Self::Delete)
+        } else {
+            None
+        }
+    }
 }
 
 impl Headers {
@@ -168,9 +203,186 @@ impl Headers {
     pub(super) fn selected(&self, track: TrackId) -> bool {
         self.selected.contains(&track)
     }
+
+    pub(super) fn register_focus(&mut self, response: &egui::Response) {
+        if response.has_focus() {
+            self.focus = Some(response.id);
+        }
+    }
+
+    pub(super) fn register_fallback(&mut self, response: &egui::Response) {
+        self.fallback = Some(response.id);
+        if response.clicked() {
+            response.request_focus();
+        }
+        self.register_focus(response);
+    }
 }
 
 impl Arrangement {
+    pub(crate) fn headers_focused(&self, ctx: &egui::Context) -> bool {
+        self.headers
+            .focus
+            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+    }
+
+    pub(crate) fn focus_track_headers(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.headers.fallback {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            self.headers.focus = Some(id);
+        }
+    }
+
+    pub(crate) fn track_clipboard(&self) -> Option<&TrackSnapshot> {
+        self.headers.clipboard.as_ref()
+    }
+
+    pub(crate) fn copy_track_snapshot(&mut self, snapshot: TrackSnapshot) {
+        self.headers.clipboard = Some(snapshot);
+    }
+
+    pub(crate) fn select_pasted_tracks(&mut self, tracks: Vec<TrackId>) {
+        if let Some(&first) = tracks.first() {
+            self.select_added_track(first);
+            self.headers.anchor = Some(first);
+            self.headers.selected = tracks;
+        }
+    }
+
+    pub(crate) fn select_all_headers(&mut self, session: &ProjectSession, song: &Song) {
+        let outline = Outline::new(session, song);
+        let ids: Vec<_> = outline.rows[..outline.regular_count]
+            .iter()
+            .map(|&index| song.tracks[index].id)
+            .collect();
+        let Some(&first) = ids.first() else {
+            return;
+        };
+        let primary = self
+            .selection
+            .map(|selection| selection.track)
+            .filter(|id| ids.contains(id))
+            .unwrap_or(first);
+        self.select(primary);
+        self.headers.anchor = Some(primary);
+        self.headers.selected = ids;
+    }
+
+    pub(super) fn header_selection(&self, song: &Song, outline: &Outline) -> Vec<TrackId> {
+        let primary = self.selection.filter(|selection| selection.clip.is_none());
+        outline.rows[..outline.regular_count]
+            .iter()
+            .filter_map(|&index| {
+                let id = song.tracks[index].id;
+                (self.headers.selected(id)
+                    || primary.is_some_and(|selection| selection.track == id))
+                .then_some(id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn track_edit_targets(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        edit: TrackEdit,
+    ) -> Vec<TrackId> {
+        let outline = Outline::new(session, song);
+        let mut ids = self.header_selection(song, &outline);
+        if ids.is_empty()
+            && matches!(edit, TrackEdit::Delete)
+            && let Some(track) = self
+                .selection
+                .filter(|selection| selection.clip.is_none())
+                .and_then(|selection| song.track(selection.track))
+                .filter(|track| track.kind == "Return")
+        {
+            ids.push(track.id);
+        }
+        ids
+    }
+
+    pub(super) fn track_edit_menu(
+        &self,
+        ui: &mut Ui,
+        language: crate::settings::Language,
+        session: &ProjectSession,
+        song: &Song,
+        targets: &[TrackId],
+        result: &mut ArrangementInput,
+    ) {
+        let regular = targets
+            .iter()
+            .all(|&id| song.track(id).is_some_and(|track| track.kind != "Return"));
+        for (edit, label, enabled) in [
+            (TrackEdit::Copy, "Copy tracks", regular),
+            (TrackEdit::Cut, "Cut tracks", regular),
+            (
+                TrackEdit::Paste,
+                "Paste tracks",
+                self.track_clipboard().is_some(),
+            ),
+            (TrackEdit::Duplicate, "Duplicate tracks", regular),
+            (TrackEdit::Delete, "Delete tracks", true),
+        ] {
+            if ui
+                .add_enabled(enabled, egui::Button::new(language.text(label)))
+                .clicked()
+            {
+                let ids = if regular || !matches!(edit, TrackEdit::Paste) {
+                    targets.to_vec()
+                } else {
+                    Vec::new()
+                };
+                result.track_edit = Some((edit, ids));
+                ui.close();
+            }
+        }
+        if regular && ui.button(language.text("Group tracks")).clicked() {
+            result
+                .commands
+                .extend(self.group_selection(session, song, false));
+            ui.close();
+        }
+        ui.menu_button(language.text("Track color"), |ui| {
+            let rows = crate::song::array(&session.document().manifest()["tracks"]);
+            let matches_color = |color: i32| {
+                targets.iter().all(|&id| {
+                    session.track_index(id).is_some_and(|index| {
+                        rows[index]["colorIndex"].as_i64().unwrap_or(-1) == i64::from(color)
+                    })
+                })
+            };
+            let mut choice = ui
+                .selectable_label(matches_color(-1), language.text("Automatic"))
+                .clicked()
+                .then_some(-1);
+            for (index, name) in [
+                "Teal", "Blue", "Violet", "Rose", "Peach", "Olive", "Sky", "Green", "Coral",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let label = egui::RichText::new(language.text(name)).color(track_color(index));
+                if ui
+                    .selectable_label(matches_color(index as i32), label)
+                    .clicked()
+                {
+                    choice = Some(index as i32);
+                }
+            }
+            if let Some(color_index) = choice {
+                result.commands.extend(
+                    targets
+                        .iter()
+                        .map(|&track| Command::SetTrackColor { track, color_index }),
+                );
+                ui.close();
+            }
+        });
+        ui.separator();
+    }
+
     pub(super) fn header_clicked(
         &mut self,
         ui: &Ui,

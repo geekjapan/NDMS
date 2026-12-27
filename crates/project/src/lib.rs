@@ -598,6 +598,15 @@ impl ProjectDocument {
         self.pattern_rows.remap(positions, new_count)
     }
 
+    /// Copy exact Pattern metadata into newly inserted track slots.
+    pub fn copy_pattern_rows_from(
+        &mut self,
+        source: &Self,
+        positions: &[Option<usize>],
+    ) -> Result<(), ProjectError> {
+        self.pattern_rows.copy_from(&source.pattern_rows, positions)
+    }
+
     /// Keep this bundle's source metadata and use the historical snapshot's desired rows.
     pub fn rebase_pattern_rows(&mut self, historical: &Self) {
         self.pattern_rows.rebase(&historical.pattern_rows);

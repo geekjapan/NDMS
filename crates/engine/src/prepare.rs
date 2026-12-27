@@ -554,6 +554,7 @@ pub(crate) fn renderer(
         click_sounds: Default::default(),
         tempo,
         midi,
+        midi_preview: false,
         faulted: false,
         custom_fault: false,
         loop_armed: loop_window.is_some(),
