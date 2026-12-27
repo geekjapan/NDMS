@@ -13,6 +13,9 @@ use std::{
 use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
 
+#[path = "process_benchmark/p18.rs"]
+mod p18;
+
 struct CountingAllocator;
 
 thread_local! {
