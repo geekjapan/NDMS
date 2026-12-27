@@ -44,7 +44,7 @@ pub(crate) fn install_factory_kit(
             .sample_files()
             .any(|(_, file)| file == asset.path())
         {
-            candidate.introduced_factory_samples.insert(path.to_owned());
+            candidate.sample_prune_candidates.insert(path.to_owned());
         }
         document = document.with_prepared_audio_asset(asset.clone())?;
     }

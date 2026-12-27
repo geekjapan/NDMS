@@ -529,3 +529,262 @@ fn separated_take_stems_can_be_copied_without_changing_the_source_comp() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &initial);
 }
+
+#[test]
+fn range_cut_preserves_remainder_ids_and_moves_only_covered_automation() {
+    let note = |pitch, start: f64| {
+        json!({
+            "pitch":pitch, "start":start, "length":0.5, "velocity":0.8,
+            "mpe":{"pressure":[0,0.25]}, "futureNoteField":19
+        })
+    };
+    let lane = json!({"target":0,"points":[
+        {"beat":1,"value":0.2},{"beat":3,"value":0.4,"curve":0.5,"extra":true},
+        {"beat":5,"value":0.6},{"beat":7,"value":0.8}
+    ]});
+    let source = json!({
+        "startBeat":0,"lengthBeats":8,"name":"Range","active":true,"clipSourceId":17,
+        "notes":[note(60,1.),note(62,3.),note(65,6.),note(64,7.)]
+    });
+    let mut peer = source.clone();
+    peer["startBeat"] = json!(32);
+    let mut session = fixture(json!([{"type":1,"midiClips":[source,peer],"automation":[lane]}]));
+    let track = session.track_id(0).unwrap();
+    let id = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let first_note = session.note_id(id, 0).unwrap();
+    let kept_note = session.note_id(id, 2).unwrap();
+    let peer_id = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let saved = session.copy_arrangement_range(&[track], [2., 6.]).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+
+    let carve = |cut| Command::CarveClipRange {
+        tracks: vec![track],
+        bounds: [2., 6.],
+        cut,
+        manual_tempo: None,
+    };
+    apply(&mut session, &[carve(false)]);
+    let row = &session.document().manifest()["tracks"][0];
+    assert_eq!(row["automation"][0], lane);
+    assert_eq!(row["midiClips"][0]["lengthBeats"], 2.);
+    assert_eq!(row["midiClips"][1]["startBeat"], 6.);
+    assert_eq!(row["midiClips"][1]["notes"][0]["start"], 0.);
+    assert_eq!(row["midiClips"][2], peer);
+    assert_eq!(session.clip_id(track, ClipKind::Midi, 0), Some(id));
+    assert_eq!(session.note_id(id, 0), Some(first_note));
+    let right = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    assert_ne!(right, id);
+    assert_eq!(session.note_id(right, 0), Some(kept_note));
+    assert_eq!(session.clip_id(track, ClipKind::Midi, 2), Some(peer_id));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    apply(&mut session, &[carve(true)]);
+    let cut = session.document().manifest().clone();
+    assert_eq!(
+        cut["tracks"][0]["automation"][0]["points"],
+        json!([
+            {"beat":1,"value":0.2},{"beat":7,"value":0.8}
+        ])
+    );
+    apply(
+        &mut session,
+        &[Command::PasteClipRange {
+            clips: vec![(track, 20., saved[0].clone())],
+            manual_tempo: None,
+        }],
+    );
+    let row = &session.document().manifest()["tracks"][0];
+    let posted = &row["midiClips"][3];
+    assert_eq!(posted["startBeat"], 20.);
+    assert_eq!(posted["lengthBeats"], 4.);
+    assert_eq!(posted["notes"], json!([note(62, 1.)]));
+    assert!(posted["clipSourceId"].is_null());
+    assert_eq!(
+        row["automation"][0]["points"][2],
+        json!({"beat":21.,"value":0.4,"curve":0.5,"extra":true})
+    );
+    assert_eq!(
+        row["automation"][0]["points"][3],
+        json!({"beat":23.,"value":0.6})
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &cut);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn range_paste_overwrites_only_the_slice_landing_after_source_deletion() {
+    let mut session = fixture(json!([
+        {"type":1,"midiClips":[{"startBeat":4,"lengthBeats":4,"name":"Lift","active":true}]},
+        {"type":1,"midiClips":[{"startBeat":0,"lengthBeats":24,"active":true}]}
+    ]));
+    let source = session.track_id(0).unwrap();
+    let target = session.track_id(1).unwrap();
+    let saved = session.copy_arrangement_range(&[source], [2., 6.]).unwrap();
+    apply(&mut session, &[Command::DeleteTrack { track: source }]);
+    let before = session.document().manifest().clone();
+    apply(
+        &mut session,
+        &[Command::PasteClipRange {
+            clips: vec![(target, 18., saved[0].clone())],
+            manual_tempo: None,
+        }],
+    );
+    let clips = session.document().manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        clips
+            .iter()
+            .map(|clip| (
+                clip["startBeat"].as_f64().unwrap(),
+                clip["lengthBeats"].as_f64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [(0., 18.), (20., 4.), (18., 2.)]
+    );
+    assert_eq!(clips[2]["name"], "Lift");
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn reversed_audio_range_keeps_exact_source_frames_and_authored_outer_fades() {
+    let root = Scratch::new();
+    let canonical = root.0.canonicalize().unwrap();
+    let wav = canonical.join("backward.wav");
+    let channel = |i: usize| ((i % 59) as f32 / 59. - 0.5) * 0.4;
+    Audio {
+        sample_rate: 8_000,
+        frames: (0..9_000).map(|i| [channel(i); 2]).collect(),
+    }
+    .write_wav_with_channels(&wav, 1)
+    .unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&canonical, &wav)
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "sample":wav,"startBeat":0,"sourceOffsetFrames":100,"lengthFrames":8000,
+        "reversed":true,"active":true,"adsr":{
+            "attack":0.125,"attackCurve":0.25,"sustain":1.0,"release":0.125,"releaseCurve":-0.5
+        }
+    }]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let render = |document: &ProjectDocument| {
+        ndms_engine::Renderer::prepare(document, 8_000)
+            .unwrap()
+            .render(8_000, 127)
+            .unwrap()
+            .frames
+    };
+    let before = render(session.document());
+    let saved = session
+        .copy_arrangement_range(&[track], [0.5, 1.5])
+        .unwrap();
+    apply(
+        &mut session,
+        &[Command::CarveClipRange {
+            tracks: vec![track],
+            bounds: [0.5, 1.5],
+            cut: true,
+            manual_tempo: None,
+        }],
+    );
+    let after = render(session.document());
+    let edge_fade = 24; // 3 ms at the rendered 8 kHz.
+    assert!(
+        before[..2_000 - edge_fade] == after[..2_000 - edge_fade],
+        "the left side changed"
+    );
+    assert!(after[2_000..6_000].iter().all(|frame| *frame == [0.; 2]));
+    assert!(
+        before[6_000 + edge_fade..] == after[6_000 + edge_fade..],
+        "the right side changed"
+    );
+    let clips = &session.document().manifest()["tracks"][0]["audioClips"];
+    assert_eq!(clips[0]["sourceOffsetFrames"], 6100.);
+    assert_eq!(clips[0]["lengthFrames"], 2000);
+    assert_eq!(clips[0]["adsr"]["attackCurve"], 0.25);
+    assert_eq!(clips[0]["adsr"]["release"], 0.);
+    assert_eq!(clips[1]["sourceOffsetFrames"], 100);
+    assert_eq!(clips[1]["lengthFrames"], 2000);
+    assert_eq!(clips[1]["adsr"]["attack"], 0.);
+    assert_eq!(clips[1]["adsr"]["releaseCurve"], -0.5);
+    apply(
+        &mut session,
+        &[Command::PasteClipRange {
+            clips: vec![(track, 0.5, saved[0].clone())],
+            manual_tempo: None,
+        }],
+    );
+    let pasted = render(session.document());
+    let body = 2_000 + edge_fade..6_000 - edge_fade;
+    assert!(
+        pasted[body.clone()] == before[body],
+        "pasting back changed the source PCM"
+    );
+    let clip = &session.document().manifest()["tracks"][0]["audioClips"][2];
+    assert_eq!(clip["sourceOffsetFrames"], 2100.);
+    assert_eq!(clip["lengthFrames"], 4000);
+}
+
+#[test]
+fn range_paste_preflights_identical_devices_with_different_identities() {
+    use ndms_session::{AutomationPoint, AutomationTarget, DeviceKind};
+
+    let mut session = fixture(json!([{
+        "type":1, "midiClips":[{"startBeat":0,"lengthBeats":8,"active":true}]
+    }]));
+    let track = session.track_id(0).unwrap();
+    for index in 0..2 {
+        apply(
+            &mut session,
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 4,
+                index,
+            }],
+        );
+    }
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    apply(
+        &mut session,
+        &[Command::SetAutomationPoint {
+            target: AutomationTarget::Device { device, param: 0 },
+            beat: 3.,
+            point: Some(AutomationPoint {
+                value: 0.5,
+                curve: 0.,
+            }),
+        }],
+    );
+    let clipboard = session.copy_arrangement_range(&[track], [2., 6.]).unwrap();
+    let paste = Command::PasteClipRange {
+        clips: vec![(track, 12., clipboard[0].clone())],
+        manual_tempo: None,
+    };
+    session
+        .preview(session.stamp(), std::slice::from_ref(&paste))
+        .unwrap();
+    let devices = session.document().manifest()["tracks"][0]["devices"].clone();
+    apply(&mut session, &[Command::MoveDevice { device, index: 1 }]);
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    assert_eq!(before["tracks"][0]["devices"], devices);
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 1), Some(device));
+    assert!(session.apply(stamp, &[paste]).is_err());
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.stamp(), stamp);
+}

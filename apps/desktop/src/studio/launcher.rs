@@ -32,6 +32,7 @@ pub(super) struct SessionGrid {
     scenes: BTreeMap<usize, Scene>,
     audio_scenes: BTreeSet<usize>,
     tracks: Vec<TrackColumn>,
+    group_members: BTreeMap<TrackId, Vec<usize>>,
 }
 
 struct Scene {
@@ -42,11 +43,29 @@ struct Scene {
 struct TrackColumn {
     id: TrackId,
     name: String,
-    midi: bool,
-    audio: bool,
+    kind: TrackKind,
+    ancestors: Vec<TrackId>,
     armed: bool,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TrackKind {
+    Audio,
+    Midi,
+    Return,
+    Group,
+}
+
+impl TrackKind {
+    fn editable(self) -> bool {
+        matches!(self, Self::Audio | Self::Midi)
+    }
+
+    fn playable(self, runtime: &StudioLaunch) -> bool {
+        self == Self::Midi || self == Self::Audio && runtime.audio_slots
+    }
 }
 
 struct ClipSlot {
@@ -115,13 +134,25 @@ impl SessionGrid {
         let config = &manifest["session"];
         let scene_count = scene_count(session);
         let mut audio_scenes = BTreeSet::new();
-        let tracks = project_tracks(session)
+        let source = project_tracks(session);
+        let tracks: Vec<_> = source
             .iter()
             .enumerate()
             .filter_map(|(track_index, track)| {
                 let id = session.track_id(track_index)?;
-                let slots = array(&track["sessionSlots"])
+                let kind = match track["type"].as_i64().unwrap_or(0) {
+                    0 => TrackKind::Audio,
+                    1 => TrackKind::Midi,
+                    3 => TrackKind::Group,
+                    _ => TrackKind::Return,
+                };
+                let source_slots = array(&track["sessionSlots"]);
+                if track["type"] == 2 && source_slots.is_empty() {
+                    return None;
+                }
+                let slots = source_slots
                     .iter()
+                    .filter(|_| kind != TrackKind::Group)
                     .filter_map(|slot| {
                         let scene = index(&slot["scene"]).unwrap_or(0);
                         if scene >= scene_count {
@@ -139,17 +170,11 @@ impl SessionGrid {
                         Some((scene, ClipSlot { title, audio, held }))
                     })
                     .collect();
-                if matches!(track["type"].as_i64(), Some(2 | 3))
-                    && array(&track["sessionSlots"]).is_empty()
-                {
-                    return None;
-                }
-                let kind = track["type"].as_i64().unwrap_or(0);
                 Some(TrackColumn {
                     id,
                     name: track_name(track, track_index),
-                    midi: kind == 1,
-                    audio: kind == 0,
+                    kind,
+                    ancestors: ancestors(session, source, track_index),
                     armed: track["armed"] == true,
                     slots,
                     no_stop: array(&track["sessionNoStop"])
@@ -159,6 +184,14 @@ impl SessionGrid {
                 })
             })
             .collect();
+        let mut group_members = BTreeMap::<_, Vec<_>>::new();
+        for (index, track) in tracks.iter().enumerate() {
+            if track.kind.editable() {
+                for &group in &track.ancestors {
+                    group_members.entry(group).or_default().push(index);
+                }
+            }
+        }
         Self {
             scene_count,
             launch_quant: config["launchQuant"].as_f64().unwrap_or(4.0),
@@ -171,7 +204,26 @@ impl SessionGrid {
                 .collect(),
             audio_scenes,
             tracks,
+            group_members,
         }
+    }
+
+    fn members(&self, track: &TrackColumn) -> &[usize] {
+        self.group_members.get(&track.id).map_or(&[], Vec::as_slice)
+    }
+
+    fn can_play_group(&self, track: &TrackColumn, runtime: &StudioLaunch) -> bool {
+        let members = self.members(track);
+        let mut playable = false;
+        for &index in members {
+            let member = &self.tracks[index];
+            if member.kind.playable(runtime) {
+                playable = true;
+            } else if !member.slots.is_empty() {
+                return false;
+            }
+        }
+        playable
     }
 
     pub(super) fn show(
@@ -315,6 +367,15 @@ impl SessionGrid {
             return input;
         }
 
+        let fold_id = ui.make_persistent_id("session-folded-groups");
+        let folded = ui
+            .data(|data| data.get_temp::<BTreeSet<TrackId>>(fold_id))
+            .unwrap_or_default();
+        let visible: Vec<_> = self
+            .tracks
+            .iter()
+            .filter(|track| track.ancestors.iter().all(|id| !folded.contains(id)))
+            .collect();
         egui::ScrollArea::horizontal()
             .id_salt("session-tracks")
             .auto_shrink([false, false])
@@ -324,9 +385,20 @@ impl SessionGrid {
                         [SCENE_WIDTH, 28.0],
                         Label::new(theme::strong(tr("Scene"), 13.0)),
                     );
-                    for track in &self.tracks {
-                        ui.push_id(track.id, |ui| {
-                            show_track(ui, track, launch, &mut input, track_menu)
+                    for &track in &visible {
+                        let revision = (track.kind == TrackKind::Group).then_some(stamp.revision);
+                        ui.push_id((track.id, revision), |ui| {
+                            let group_playable =
+                                launch.is_some_and(|runtime| self.can_play_group(track, runtime));
+                            show_track(
+                                ui,
+                                track,
+                                launch,
+                                group_playable,
+                                &mut input,
+                                track_menu,
+                                (fold_id, &folded),
+                            )
                         });
                     }
                 });
@@ -351,11 +423,17 @@ impl SessionGrid {
                                             *edit = Some(Target::Scene(scene));
                                         }
                                     });
-                                    for track in &self.tracks {
+                                    for &track in &visible {
                                         ui.push_id(track.id, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                                                let editable = track.midi || track.audio;
+                                                if track.kind == TrackKind::Group {
+                                                    self.show_group_slot(
+                                                        ui, track, scene, launch, &mut input, stamp,
+                                                    );
+                                                    return;
+                                                }
+                                                let editable = track.kind.editable();
                                                 let width = if editable {
                                                     TRACK_WIDTH - EDIT_WIDTH - EDIT_GAP
                                                 } else {
@@ -394,6 +472,116 @@ impl SessionGrid {
                     });
             });
         input
+    }
+
+    fn show_group_slot(
+        &self,
+        ui: &mut Ui,
+        track: &TrackColumn,
+        scene: usize,
+        launch: Option<&StudioLaunch>,
+        input: &mut StudioInput,
+        stamp: Stamp,
+    ) {
+        let members = self.members(track);
+        let live = launch.and_then(|runtime| runtime.slots.as_ref());
+        let mut filled = 0;
+        let mut queued = false;
+        let mut active = false;
+        let mut colors = Vec::with_capacity(members.len());
+        for &index in members {
+            let member = &self.tracks[index];
+            let has_clip = member.slots.contains_key(&scene);
+            filled += usize::from(has_clip);
+            let cell = state(
+                scene,
+                live.and_then(|slots| slot_at(&slots.pending, member.id)),
+                live.and_then(|slots| slot_at(&slots.active, member.id)),
+            );
+            queued |= cell == LaunchState::Queued;
+            active |= cell == LaunchState::Active;
+            colors.push(match cell {
+                LaunchState::Queued => AMBER,
+                LaunchState::Active => GREEN,
+                LaunchState::Ready if has_clip => MUTED,
+                LaunchState::Ready => theme::LINE,
+            });
+        }
+        let (state, suffix) = if queued {
+            (LaunchState::Queued, " · Queued")
+        } else if active {
+            (LaunchState::Active, " · Active")
+        } else {
+            (LaunchState::Ready, "")
+        };
+        let summary = format!("{filled} of {}", members.len());
+        let action = if filled == 0 && !queued {
+            "Stop"
+        } else {
+            "Launch"
+        };
+        let tooltip = format!(
+            "{action} {} in scene {} ({summary}{suffix})",
+            track.name,
+            scene + 1
+        );
+        let can_play =
+            live.is_some() && launch.is_some_and(|runtime| self.can_play_group(track, runtime));
+        let response = launch_button(
+            ui,
+            (stamp.revision, queued),
+            TRACK_WIDTH,
+            format!("{summary}{suffix}"),
+            state,
+            can_play || queued,
+            &tooltip,
+        );
+        if !colors.is_empty() {
+            let width = (response.rect.width() - 12.0) / colors.len() as f32;
+            for (index, color) in colors.into_iter().enumerate() {
+                let start = egui::pos2(
+                    response.rect.left() + 6.0 + index as f32 * width,
+                    response.rect.bottom() - 5.0,
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(start, egui::vec2(width * 0.85, 2.0)),
+                    0.0,
+                    color,
+                );
+            }
+        }
+        let mut cancel = queued && response.clicked() && ui.input(|input| input.modifiers.alt);
+        if queued {
+            response.context_menu(|ui| {
+                if ui.button("Cancel launch").clicked() {
+                    cancel = true;
+                    ui.close();
+                }
+            });
+        }
+        let action = if cancel {
+            StudioPlayback::CancelSlot {
+                track: track.id,
+                scene,
+            }
+        } else if !queued && response.clicked() {
+            if filled == 0 {
+                StudioPlayback::StopSlot(track.id)
+            } else {
+                StudioPlayback::LaunchSlot {
+                    track: track.id,
+                    scene,
+                }
+            }
+        } else {
+            return;
+        };
+        input.select_track = Some(track.id);
+        input.selection = Some(Target::Slot {
+            track: track.id,
+            scene,
+        });
+        input.playback = Some(action);
     }
 
     fn show_scene(
@@ -461,6 +649,25 @@ impl SessionGrid {
     }
 }
 
+fn ancestors(session: &ProjectSession, tracks: &[Value], child: usize) -> Vec<TrackId> {
+    let mut ancestors = Vec::new();
+    let mut parent = index(&tracks[child]["groupId"]);
+    while let Some(group) = parent {
+        let Some(track) = tracks.get(group).filter(|track| track["type"] == 3) else {
+            break;
+        };
+        let Some(id) = session.track_id(group) else {
+            break;
+        };
+        if group == child || ancestors.contains(&id) {
+            break;
+        }
+        ancestors.push(id);
+        parent = index(&track["groupId"]);
+    }
+    ancestors
+}
+
 impl Scene {
     fn read(value: &Value, scene: usize) -> Self {
         Self {
@@ -483,7 +690,7 @@ fn show_slot(
     let launch = runtime.launch.as_ref().ok();
     let another_recording = runtime.session_recording;
     let slot = track.slots.get(&scene);
-    if slot.is_none() && track.armed && (track.midi || track.audio) {
+    if slot.is_none() && track.armed && track.kind.editable() {
         let recording = launch
             .and_then(|launch| launch.recording_slot)
             .filter(|&(target, row, _)| target == track.id && row == scene);
@@ -518,7 +725,7 @@ fn show_slot(
         return;
     }
     let live = launch
-        .filter(|runtime| track.midi || track.audio && runtime.audio_slots)
+        .filter(|runtime| track.kind.playable(runtime))
         .and_then(|runtime| runtime.slots.as_ref());
     let slot_state = state(
         scene,
@@ -533,7 +740,8 @@ fn show_slot(
             (slot.title.as_str(), reason)
         }
         None if !track.no_stop.contains(&scene)
-            && (track.midi || track.audio && live.is_some()) =>
+            && (track.kind == TrackKind::Midi
+                || track.kind == TrackKind::Audio && live.is_some()) =>
         {
             ("Stop track", None)
         }
@@ -647,15 +855,40 @@ fn show_track(
     ui: &mut Ui,
     track: &TrackColumn,
     launch: Option<&StudioLaunch>,
+    group_playable: bool,
     input: &mut StudioInput,
     track_menu: TrackMenu<'_>,
+    (fold_id, folded): (egui::Id, &BTreeSet<TrackId>),
 ) {
     let language = track_menu.language;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
+        let mut header_width = TRACK_WIDTH - 49.0;
+        if track.kind == TrackKind::Group {
+            header_width -= 26.0;
+            let folded_group = folded.contains(&track.id);
+            let action = if folded_group { "Expand" } else { "Collapse" };
+            let label = format!("{action} {}", track.name);
+            let response = ui
+                .add_sized(
+                    [22.0, 28.0],
+                    Button::new(if folded_group { "▸" } else { "▾" }),
+                )
+                .on_hover_text(&label);
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+            if response.clicked() {
+                ui.data_mut(|data| {
+                    let groups = data.get_temp_mut_or_default::<BTreeSet<TrackId>>(fold_id);
+                    if !groups.remove(&track.id) {
+                        groups.insert(track.id);
+                    }
+                });
+            }
+        }
         let header = ui
             .add_sized(
-                [TRACK_WIDTH - 49.0, 28.0],
+                [header_width, 28.0],
                 Button::new(theme::strong(&track.name, 13.0)).truncate(),
             )
             .on_hover_text(format!("Select {}", track.name));
@@ -666,7 +899,7 @@ fn show_track(
         let stop = ui
             .add_enabled_ui(
                 launch.is_some_and(|runtime| {
-                    runtime.slots.is_some() && (track.midi || track.audio && runtime.audio_slots)
+                    runtime.slots.is_some() && (group_playable || track.kind.playable(runtime))
                 }),
                 |ui| ui.add_sized([45.0, 28.0], Button::new(language.text("Stop"))),
             )

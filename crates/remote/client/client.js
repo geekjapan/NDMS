@@ -15,6 +15,8 @@ const major = [0, 2, 4, 5, 7, 9, 11];
 const minor = [0, 2, 3, 5, 7, 8, 10];
 const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
 const keysPrefsStorage = 'ndms-remote-keys';
+const sessionGridStorage = 'ndms-remote-session-grid';
+const openGroupsStorage = 'ndms-remote-open-groups';
 
 const model = {
   socket: null,
@@ -26,6 +28,8 @@ const model = {
   transport: null,
   mix: null,
   scene: null,
+  sessionGrid: restoreSessionGrid(),
+  openGroups: restoreOpenGroups(),
   clips: new Map(),
   macros: null,
   macroFrame: null,
@@ -407,10 +411,11 @@ function receive(message) {
       break;
     case 'clips': {
       const changed = readClips(message);
-      if (model.screen === 'Scenes') {
+      if (model.screen === 'Scenes' && changed.size) {
+        const rows = sceneRows(), tracks = sceneTracks();
         for (const key of changed) {
           const slot = sceneSlots.get(key);
-          if (slot) updateSceneSlot(slot);
+          if (slot && rows.has(Number(slot.dataset.slot))) updateSceneSlot(slot, rows, tracks);
         }
       }
       return;
@@ -566,11 +571,12 @@ function refresh() {
   if (!live()) return;
 
   const mixShape = model.mix?.ch.map(row => row[0]);
-  const sceneShape = model.scene?.tr.map(row => [row.id, row.c?.length, row.k?.length]);
+  const sceneShape = model.scene?.tr.map(row => [row.id, row.k, row.partial]);
   const macro = macros();
   const view = model.screen;
-  const shape = view === 'Mixer' ? [mixShape, Boolean(model.mix?.m), project.tracks] :
-    view === 'Scenes' ? [sceneShape, model.scene?.n, items] :
+  const shape = view === 'Mixer' ? [mixShape, Boolean(model.mix?.m), project.tracks, [...model.openGroups]] :
+    view === 'Scenes' ? [sceneShape, model.scene?.n, scenesAcross(), [...model.openGroups],
+      project.tracks.map(({ id, kind, grp, name, color }) => [id, kind, grp, name, color])] :
     view === 'Macros' ? [macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
     view === 'XY' ? [current?.id, xyShape(model.xy)] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
@@ -581,7 +587,10 @@ function refresh() {
     surfaceKey = nextKey;
     if (view === 'Keys') clearPresses(true);
     clearTapPresses();
-    const focusKey = surface.contains(document.activeElement) && document.activeElement.dataset.ccFocus;
+    const focus = surface.contains(document.activeElement) ? document.activeElement.dataset : {};
+    if (clipResize) {
+      for (const canvas of surface.querySelectorAll('.clip-preview')) clipResize.unobserve(canvas);
+    }
     surface.replaceChildren();
     sceneSlots.clear();
     if (view === 'Mixer') buildMixer();
@@ -590,13 +599,17 @@ function refresh() {
     else if (view === 'XY') buildXy();
     else if (view === 'CC') {
       buildCc();
-      if (focusKey) {
+      if (focus.ccFocus) {
         [...surface.querySelectorAll('[data-cc-focus]')]
-          .find(control => control.dataset.ccFocus === focusKey)?.focus({ preventScroll: true });
+          .find(control => control.dataset.ccFocus === focus.ccFocus)?.focus({ preventScroll: true });
       }
     }
     else if (view === 'Keys' && midiTrack()) buildKeys();
     else buildNotes(view, current);
+    if (focus.trackGroup) {
+      [...surface.querySelectorAll('[data-track-group]')]
+        .find(control => control.dataset.trackGroup === focus.trackGroup)?.focus({ preventScroll: true });
+    }
   }
   updateSurface();
   updateLights();
@@ -1439,10 +1452,13 @@ function buildMixer() {
     group.append(label, undo, mixReadout('Master'));
     surface.append(group);
   }
+  const trackMap = sceneTracks();
+  const groups = new Set(model.mix.ch.map(([id]) => id).filter(id => trackMap.get(id)?.kind === 'group'));
   for (const [id] of model.mix.ch) {
+    const track = trackMap.get(id);
+    if (track && !groupTrackVisible(track, trackMap, groups)) continue;
     const row = node('div', undefined, 'mix-row');
     row.dataset.mix = id;
-    const track = model.project.tracks.find(item => item.id === id);
     const name = track?.name ?? `Track ${id}`;
     const [volume, fader] = makeRange('Level', 0, 1.5, { t: 'vol', id });
     const [pan, slider] = makeRange('Pan', -1, 1, { t: 'pan', id });
@@ -1458,7 +1474,8 @@ function buildMixer() {
       toggle.disabled = !canControl();
       toggles.append(toggle);
     }
-    row.append(node('strong', name), volume, pan, mixReadout(name), toggles);
+    const heading = groups.has(id) ? foldGroupButton(track) : node('strong', name);
+    row.append(heading, volume, pan, mixReadout(name), toggles);
     surface.append(row);
   }
 }
@@ -1517,6 +1534,75 @@ function bindTapHold(control, tap, hold, holdMs = 500) {
   });
 }
 
+function restoreSessionGrid() {
+  try {
+    const saved = localStorage.getItem(sessionGridStorage);
+    if (saved === 'down' || saved === 'across') return saved;
+  } catch { /* Defaults suffice. */ }
+  return 'nota';
+}
+
+function restoreOpenGroups() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(openGroupsStorage));
+    if (Array.isArray(saved)) return new Set(saved.filter(Number.isSafeInteger).slice(0, 128));
+  } catch { /* Groups start folded. */ }
+  return new Set();
+}
+
+function foldGroupButton({ id, name }) {
+  const control = button(name, () => toggleTrackGroup(id));
+  control.dataset.trackGroup = String(id);
+  control.setAttribute('aria-expanded', String(model.openGroups.has(id)));
+  return control;
+}
+
+function toggleTrackGroup(id) {
+  if (!live()) return;
+  if (model.screen === 'Mixer') finishGestures(true);
+  if (model.openGroups.has(id)) model.openGroups.delete(id);
+  else model.openGroups.add(id);
+  try { localStorage.setItem(openGroupsStorage, JSON.stringify([...model.openGroups])); } catch { /* Keep in memory. */ }
+  refresh();
+}
+
+function bindSessionGrid(select) {
+  select.value = model.sessionGrid;
+  select.addEventListener('change', () => {
+    model.sessionGrid = ['down', 'across'].includes(select.value) ? select.value : 'nota';
+    try { localStorage.setItem(sessionGridStorage, model.sessionGrid); } catch { /* Keep in memory. */ }
+    refresh();
+  });
+}
+
+const scenesAcross = () => model.sessionGrid === 'across' ||
+  (model.sessionGrid === 'nota' && model.scene?.ax === 'across');
+const sceneRows = () => new Map((model.scene?.tr ?? []).map(row => [row.id, row]));
+const sceneTracks = () => new Map((model.project?.tracks ?? []).map(track => [track.id, track]));
+
+function groupTrackVisible(track, tracks, groups) {
+  const ancestors = new Set([track.id]);
+  for (let parent = track.grp; parent > 0 && !ancestors.has(parent); parent = tracks.get(parent)?.grp) {
+    if (groups.has(parent) && !model.openGroups.has(parent)) return false;
+    ancestors.add(parent);
+  }
+  return true;
+}
+
+function sceneLanes(rows, tracks) {
+  const groups = new Set([...rows.values()].filter(row =>
+    Array.isArray(row.k) && tracks.get(row.id)?.kind === 'group').map(row => row.id));
+  return [...rows.values()].filter(row => groups.has(row.id) || (tracks.has(row.id) && playable(tracks.get(row.id))))
+    .flatMap(row => {
+      const track = tracks.get(row.id);
+      if (!groupTrackVisible(track, tracks, groups)) return [];
+      const members = groups.has(row.id)
+        ? [...new Set(row.k.filter(id => rows.has(id) && tracks.has(id) && playable(tracks.get(id))))]
+        : null;
+      return [{ track, members }];
+    });
+}
+
 const slotLabels = ['Empty', 'Ready', 'Queued', 'Playing', 'Recording', 'Recording'];
 const slotQueued = (entry, i) => entry?.w === i || entry?.c?.[i]?.[0] === 2;
 const sceneQueued = i => model.scene?.q?.includes(i) ??
@@ -1526,15 +1612,16 @@ function sceneButton(label, action, queued, cancel) {
   const control = button(label);
   control.disabled = !canControl();
   bindTapHold(control, () => edit(action), queued && (() => {
-    if (!queued()) return false;
-    edit(cancel);
-    return true;
+    return queued() && edit(cancel);
   }));
   return control;
 }
 
 const sceneSlots = new Map();
-const previewsDrawn = new WeakMap();
+const previewInputs = new WeakMap();
+const clipResize = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+  for (const { target } of entries) drawClip(target);
+}) : null;
 const clipKey = (id, index) => `${id}:${index}`;
 const boundedInt = (number, min, max) => Number.isInteger(number) && min <= number && number <= max;
 
@@ -1578,94 +1665,221 @@ function readClips(message) {
   return changed;
 }
 
-function paintClip(slot, clip) {
-  if (previewsDrawn.get(slot) === clip) return;
-  previewsDrawn.set(slot, clip);
-  slot.querySelector('canvas')?.remove();
-  if (!(clip?.n?.length || clip?.p?.length)) return;
-  const image = node('canvas');
-  image.width = 64;
-  image.height = 20;
-  image.setAttribute('aria-hidden', 'true');
-  const ctx = image.getContext('2d');
+function drawClip(canvas) {
+  const input = previewInputs.get(canvas);
+  const { width, height } = canvas.getBoundingClientRect();
+  if (!input || width <= 0 || height <= 0) return;
+  const style = getComputedStyle(canvas);
+  const ink = style.color;
+  const radius = parseFloat(style.getPropertyValue('--radius-fine')) / 2 || 0;
+  const dpr = window.devicePixelRatio || 1;
+  if (input.width === width && input.height === height && input.dpr === dpr &&
+      input.ink === ink && input.radius === radius) return;
+  Object.assign(input, { width, height, dpr, ink, radius });
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext('2d');
   if (!ctx) return;
-  ctx.fillStyle = clip.col;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = ink;
+  const bar = (x, y, w, h) => {
+    if (radius > 0 && typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, Math.min(radius, w / 2, h / 2));
+      ctx.fill();
+    } else {
+      ctx.fillRect(x, y, w, h);
+    }
+  };
+  const { clip } = input;
   if (clip.k === 'n') {
     const pitches = clip.n.map(([, , pitch]) => pitch);
     const low = Math.min(...pitches), high = Math.max(...pitches);
+    const noteHeight = Math.min(3, height);
     for (const [start, length, pitch] of clip.n) {
-      const y = high === low ? 9 : Math.round(17 * (high - pitch) / (high - low));
-      ctx.fillRect(start, y, length, 3);
+      bar(start * width / 64, (high - pitch) / Math.max(1, high - low) * (height - noteHeight),
+        Math.max(1.5, length * width / 64), noteHeight);
     }
   } else {
-    const step = 64 / clip.p.length;
+    const step = width / clip.p.length;
     for (const [index, peak] of clip.p.entries()) {
-      const height = Math.max(1, peak * 20 / 99);
-      ctx.fillRect(index * step, (20 - height) / 2, Math.max(1, step - 0.5), height);
+      const h = Math.max(1, peak * height / 99);
+      bar(index * step, (height - h) / 2, Math.max(1, step * .62), h);
     }
   }
-  slot.append(image);
 }
 
-function updateSceneSlot(slot) {
-  const id = Number(slot.dataset.slot);
-  const index = Number(slot.dataset.row);
-  const entry = model.scene?.tr.find(row => row.id === id);
-  const [state, , progress] = entry?.c?.[index] ?? [0, 0, 0];
-  const queued = slotQueued(entry, index);
-  const label = queued ? 'Queued' : slotLabels[state] ?? 'Empty';
-  const row = model.project?.tracks.find(item => item.id === id);
-  const clip = state ? model.clips.get(clipKey(id, index)) : undefined;
-  const title = `${clip?.nm || row?.name || `Track ${id}`} · ${label}`;
-  const caption = slot.firstElementChild;
-  if (caption.textContent !== title) caption.textContent = title;
-  const color = clip?.col ?? row?.color;
-  if (validColor(color)) slot.style.setProperty('--clip-color', color);
-  else slot.style.removeProperty('--clip-color');
-  const fill = state === 3 && Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
-  slot.style.setProperty('--clip-progress', `${fill * 100}%`);
+function paintClip(slot, clip, state, color, themeChanged) {
+  let canvas = slot.querySelector('canvas');
+  if (!(clip?.n?.length || clip?.p?.length)) {
+    if (canvas) {
+      clipResize?.unobserve(canvas);
+      canvas.remove();
+    }
+    return;
+  }
+  if (!canvas) {
+    canvas = node('canvas', undefined, 'clip-preview');
+    canvas.setAttribute('aria-hidden', 'true');
+    slot.lastElementChild.append(canvas);
+    clipResize?.observe(canvas);
+  }
+  const previous = previewInputs.get(canvas);
+  if (previous?.clip !== clip || previous.state !== state || previous.color !== color) {
+    previewInputs.set(canvas, { clip, state, color });
+  } else if (!themeChanged) {
+    return;
+  }
+  drawClip(canvas);
+}
+
+function clipLength(beats) {
+  if (!Number.isFinite(beats) || beats <= 0) return '';
+  const bars = beats / 4;
+  if (Number.isInteger(bars)) return bars === 1 ? '1 bar' : `${bars} bars`;
+  return beats === 1 ? '1 beat' : `${Math.round(beats * 100) / 100} beats`;
+}
+
+function sceneColor(control, property, color) {
+  if (validColor(color)) control.style.setProperty(property, color);
+  else control.style.removeProperty(property);
+}
+
+function setSceneState(slot, id, index, state, queued) {
   slot.dataset.state = state;
+  slot.dataset.queued = String(queued);
   slot.disabled = !canControl() || !state;
   slot.setAttribute('aria-pressed', String(queued || state >= 2));
   slot.setAttribute('aria-current', String(model.scene?.sel?.id === id && model.scene.sel.i === index));
   slot.title = queued ? 'Hold to cancel' : '';
-  paintClip(slot, clip);
+}
+
+function updateSceneSlot(slot, rows, tracks, themeChanged) {
+  const id = Number(slot.dataset.slot);
+  const index = Number(slot.dataset.row);
+  const entry = rows.get(id);
+  const track = tracks.get(id);
+  const [state, beats, progress] = entry?.c?.[index] ?? [0, 0, 0];
+  const queued = slotQueued(entry, index);
+  const clip = state ? model.clips.get(clipKey(id, index)) : undefined;
+  const name = clip?.nm || track.name;
+  const label = queued ? 'Queued' : slotLabels[state] ?? 'Empty';
+  const caption = slot.firstElementChild;
+  const title = state ? name : '';
+  if (caption.textContent !== title) caption.textContent = title;
+  slot.setAttribute('aria-label', `${name} · ${label}`);
+  const length = state === 4 || state === 5 ? 'Rec' : state ? clipLength(clip?.len ?? beats) : '';
+  const detail = caption.nextElementSibling;
+  if (detail.textContent !== length) detail.textContent = length;
+  slot.setAttribute('aria-description', [length, queued && 'Hold to cancel'].filter(Boolean).join('. '));
+  const color = clip?.col ?? track.color;
+  sceneColor(slot, '--clip-color', color);
+  sceneColor(slot, '--clip-ink', validColor(color) ? remoteTheme.trackInk(color) : null);
+  const fill = state === 3 && Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
+  slot.style.setProperty('--clip-progress', `${fill * 100}%`);
+  setSceneState(slot, id, index, state, queued);
+  paintClip(slot, clip, state, color, themeChanged);
+}
+
+function updateGroupSlot(slot, rows, tracks) {
+  const id = Number(slot.dataset.slot);
+  const index = Number(slot.dataset.row);
+  const bars = slot.children[1].children;
+  let count = 0, playing = false, queued = false;
+  for (const bar of bars) {
+    const member = Number(bar.dataset.member);
+    const row = rows.get(member);
+    const state = row?.c?.[index]?.[0] ?? 0;
+    if (state) count++;
+    if (state === 3) playing = true;
+    if (slotQueued(row, index)) queued = true;
+    bar.dataset.state = state;
+    sceneColor(bar, '--member-color', tracks.get(member)?.color);
+  }
+  slot.firstElementChild.textContent = count ? `${count} of ${bars.length}` : '';
+  slot.setAttribute('aria-label', `${tracks.get(id).name} · scene ${index + 1}: ${count} of ${bars.length} tracks${playing ? ', playing' : ''}${queued ? ', queued' : ''}`);
+  setSceneState(slot, id, index, playing ? 3 : count ? 1 : 0, queued);
+  if (rows.get(id).partial) {
+    slot.disabled = true;
+    slot.title = 'Some group tracks are unavailable on this remote';
+  }
+  slot.setAttribute('aria-description', slot.title);
 }
 
 function buildScenes() {
-  const bar = node('div', undefined, 'section-bar');
-  bar.append(node('h2', 'Scenes'), sceneButton('Stop clips', { t: 'stopAll' }));
-  surface.append(bar);
+  surface.append(node('h2', 'Scenes'));
   const session = model.scene;
-  if (!session || !session.n) {
+  if (!session?.n) {
     surface.append(node('p', 'No scenes from the host.', 'empty'));
     return;
   }
-  const names = new Map((model.project?.tracks ?? []).filter(playable).map(item => [item.id, item.name]));
-  const rows = session.tr.filter(entry => names.has(entry.id));
+  const rows = sceneRows();
+  const trackMap = sceneTracks();
+  const lanes = sceneLanes(rows, trackMap);
+  const across = scenesAcross();
+  const scroll = node('div', undefined, 'scene-scroll');
+  const grid = node('div', undefined, 'scene-grid');
+  grid.dataset.axis = across ? 'across' : 'down';
+  const columns = across ? session.n : lanes.length;
+  grid.style.gridTemplateColumns = columns ? `8rem repeat(${columns}, minmax(7.5rem, 1fr))` : '8rem';
+
+  function place(control, row, column, pin = '') {
+    const cell = node('div', undefined, `scene-cell ${pin}`);
+    cell.style.gridArea = `${row + 1} / ${column + 1}`;
+    cell.append(control);
+    grid.append(cell);
+    return cell;
+  }
+
+  const stopAll = sceneButton('Stop clips', { t: 'stopAll' });
+  place(across ? stopAll : node('span', 'Scene'), 0, 0, 'scene-top scene-left');
   for (let i = 0; i < session.n; i++) {
-    const row = node('div', undefined, 'scene-row');
     const launch = sceneButton(`Scene ${i + 1}`, { t: 'scene', i },
       () => sceneQueued(i), { t: 'cancelScene', i });
     launch.dataset.scene = i;
-    row.append(launch);
-    for (const { id, c } of rows) {
-      if (!c?.[i]) continue;
-      const slot = sceneButton('', { t: 'launch', id, i },
-        () => slotQueued(model.scene?.tr.find(entry => entry.id === id), i), { t: 'cancel', id, i });
+    place(launch, across ? 0 : i + 1, across ? i + 1 : 0, across ? 'scene-top' : 'scene-left');
+  }
+
+  for (const [laneIndex, { track, members }] of lanes.entries()) {
+    const { id, name } = track;
+    const lane = laneIndex + 1;
+    const header = members ? foldGroupButton(track) : node('span', name);
+    header.className = 'scene-track-name';
+    sceneColor(header, '--track-color', track.color);
+    const head = place(header, across ? lane : 0, across ? 0 : lane, across ? 'scene-left' : 'scene-top');
+    if (!members || (members.length && !rows.get(id).partial)) {
+      const stop = sceneButton(`Stop ${name}`, { t: 'stopSlot', id });
+      if (across) head.append(stop);
+      else place(stop, session.n + 1, lane, 'scene-bottom');
+    }
+    for (let i = 0; i < session.n; i++) {
+      const targets = members ?? [id];
+      const queued = () => targets.some(member => slotQueued(model.scene?.tr.find(row => row.id === member), i));
+      const slot = sceneButton('', { t: 'launch', id, i }, queued, { t: 'cancel', id, i });
       slot.dataset.slot = id;
       slot.dataset.row = i;
-      slot.append(node('span'));
+      slot.append(node('span', undefined, 'clip-name'));
+      if (members) {
+        slot.classList.add('scene-group-slot');
+        sceneColor(slot, '--clip-color', track.color);
+        const bars = node('span', undefined, 'scene-bars');
+        bars.setAttribute('aria-hidden', 'true');
+        for (const id of members) {
+          const bar = node('span');
+          bar.dataset.member = id;
+          bars.append(bar);
+        }
+        slot.append(bars);
+      } else {
+        slot.append(node('span', undefined, 'clip-length'), node('span', undefined, 'clip-picture'));
+      }
       sceneSlots.set(clipKey(id, i), slot);
-      row.append(slot);
+      place(slot, across ? lane : i + 1, across ? i + 1 : lane);
     }
-    surface.append(row);
   }
-  const stops = node('div', undefined, 'scene-row');
-  for (const { id } of rows) {
-    stops.append(sceneButton(`Stop ${names.get(id)}`, { t: 'stopSlot', id }));
-  }
-  surface.append(stops);
+  if (!across) place(stopAll, session.n + 1, 0, 'scene-bottom scene-left');
+  scroll.append(grid);
+  surface.append(scroll);
 }
 
 const macroWidth = 128;
@@ -1778,7 +1992,7 @@ function buildMacros() {
   }
 }
 
-function updateSurface() {
+function updateSurface(themeChanged = false) {
   if (model.screen === 'XY' || model.screen === 'Macros') {
     const color = track()?.color;
     if (validColor(color)) {
@@ -1814,7 +2028,11 @@ function updateSurface() {
       launch.setAttribute('aria-current', String(model.scene.sel?.row === index));
       launch.title = queued ? 'Hold to cancel' : '';
     }
-    for (const slot of sceneSlots.values()) updateSceneSlot(slot);
+    const rows = sceneRows(), tracks = sceneTracks();
+    for (const slot of sceneSlots.values()) {
+      if (slot.classList.contains('scene-group-slot')) updateGroupSlot(slot, rows, tracks);
+      else updateSceneSlot(slot, rows, tracks, themeChanged);
+    }
   } else if (model.screen === 'XY') {
     updateXy();
   } else if (model.screen === 'Macros') {
@@ -1950,7 +2168,8 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-remoteTheme.bind(byId('theme-mode'), updateSurface);
+remoteTheme.bind(byId('theme-mode'), () => updateSurface(true));
+bindSessionGrid(byId('session-grid'));
 
 const fragment = new URLSearchParams(location.hash.slice(1));
 const code = fragment.get('p');

@@ -9,7 +9,7 @@ use eframe::egui::{
 use ndms_engine::{NodeId, StereoMeasure, StereoReadback};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
-use super::{MixerInput, Song};
+use super::{MixerInput, MixerSelection, Song};
 use crate::{theme::*, workspace_ui::project_focus};
 
 const MAX_GAIN: f64 = 1.5;
@@ -86,8 +86,9 @@ impl Item<'_> {
             .filter(|m| !self.muted && m.level_db >= QUIET_DB)
     }
 
-    fn selected(&self, selected: Option<TrackId>) -> bool {
-        self.track.is_some() && self.track == selected
+    fn selection(&self) -> MixerSelection {
+        self.track
+            .map_or(MixerSelection::Master, MixerSelection::Track)
     }
 
     fn tooltip(&self) -> String {
@@ -145,10 +146,11 @@ pub(super) fn show(
     ui: &mut Ui,
     song: &Song,
     session: &ProjectSession,
-    selected: Option<TrackId>,
+    selected: Option<MixerSelection>,
     stereo: Option<&StereoReadback>,
     peaks: &[[f32; 2]],
     playing: bool,
+    master_position: [f64; 2],
     input: &mut MixerInput,
 ) {
     let master_measure = stereo.and_then(|stereo| stereo.measure(NodeId::Master));
@@ -161,10 +163,8 @@ pub(super) fn show(
             .unwrap_or("Master"),
         tone: AMBER,
         position: Position {
-            pan: manifest["master"]["pan"].as_f64().unwrap_or(0.0),
-            volume: manifest["transport"]["masterVolume"]
-                .as_f64()
-                .unwrap_or(1.0),
+            pan: master_position[0],
+            volume: master_position[1],
         },
         measure: master_measure,
         muted: false,
@@ -201,8 +201,8 @@ pub(super) fn show(
         .collect();
     items.sort_by(|a, b| {
         let level = |item: &Item<'_>| item.measure.map_or(f32::NEG_INFINITY, |m| m.level_db);
-        a.selected(selected)
-            .cmp(&b.selected(selected))
+        (Some(a.selection()) == selected)
+            .cmp(&(Some(b.selection()) == selected))
             .then(level(a).total_cmp(&level(b)))
     });
     let stamp = session.stamp();
@@ -269,7 +269,7 @@ pub(super) fn show(
                 Sense::click()
             },
         );
-        let selected = item.selected(selected);
+        let selected = Some(item.selection()) == selected;
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::Button,
@@ -287,10 +287,14 @@ pub(super) fn show(
             response.clone().on_hover_text(item.tooltip());
         }
         let mut position = current.map_or(item.position, |gesture| gesture.current);
+        if response.clicked()
+            || (item.track.is_none()
+                && response.is_pointer_button_down_on()
+                && ui.input(|input| input.pointer.button_pressed(PointerButton::Primary)))
+        {
+            input.selection = Some(item.selection());
+        }
         if let Some(track) = item.track {
-            if response.clicked() {
-                input.selection = Some(track);
-            }
             if response.double_clicked_by(PointerButton::Primary) {
                 let alt = ui.input(|input| input.modifiers.alt);
                 let reset = if alt {

@@ -336,6 +336,14 @@ pub struct MidiTimeline {
 }
 
 impl MidiTimeline {
+    /// Empty audio tracks have no Session renderer and cannot have a clip to stop.
+    pub fn group_slot_target(&self, track: usize) -> bool {
+        self.tracks.get(track).is_some_and(|track| {
+            track.kind != TrackKind::Other
+                && (track.kind != TrackKind::Audio || !track.slots.is_empty())
+        })
+    }
+
     pub fn prepare(
         doc: &ProjectDocument,
         tempo: &TempoMap,

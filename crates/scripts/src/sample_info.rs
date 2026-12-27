@@ -5,6 +5,7 @@ use ndms_session::{ProjectSession, SampleInstrumentKind, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) mod import;
 #[cfg(feature = "worker")]
 pub(crate) mod library;
 pub(crate) mod publication;
@@ -14,6 +15,11 @@ pub(crate) const MAX_SAMPLE_INFO_TRACKS: usize = 128;
 #[derive(Deserialize, Serialize)]
 pub(crate) enum SampleSnapshot {
     Unavailable,
+    ImportTarget {
+        occupied: bool,
+        loop_enabled: bool,
+        loop_from_params: bool,
+    },
     Loaded {
         info: SampleInfo,
         loop_from_params: bool,
@@ -96,7 +102,14 @@ impl SampleSnapshot {
 
     #[cfg(feature = "worker")]
     pub(crate) fn stage_loop(&mut self, value: f64) {
-        if let Self::Loaded {
+        if let Self::ImportTarget {
+            loop_enabled,
+            loop_from_params: true,
+            ..
+        } = self
+        {
+            *loop_enabled = value as f32 >= 0.25;
+        } else if let Self::Loaded {
             info,
             loop_from_params: true,
         } = self
@@ -147,7 +160,12 @@ pub(crate) fn query(
     };
     if project.native_instrument_kind(track_id) == Some(kind) {
         match project.sample_infos.get(&track_id) {
-            Some(SampleSnapshot::Unavailable) => return Err("sample metadata is unavailable"),
+            Some(
+                SampleSnapshot::Unavailable | SampleSnapshot::ImportTarget { occupied: true, .. },
+            ) => return Err("sample metadata is unavailable"),
+            Some(SampleSnapshot::ImportTarget {
+                occupied: false, ..
+            }) => {}
             Some(SampleSnapshot::Loaded { info, .. }) => {
                 let mut result =
                     serde_json::to_value(info).map_err(|_| "sample metadata is unavailable")?;

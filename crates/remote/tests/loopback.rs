@@ -1055,42 +1055,162 @@ fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
 }
 
 #[test]
-fn group_slot_cancel_requires_control_and_an_existing_scene() {
+fn group_slot_wire_and_commands_target_only_current_playable_lanes() {
     let document = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39, "sceneCount": 2,
-            "tracks": [{"type": 3}, {"type": 1, "groupId": 0}]
+            "tracks": [
+                {"type": 3}, {"type": 1, "groupId": 0}, {"type": 3, "groupId": 0},
+                {"type": 2, "groupId": 2}, {"type": 0, "groupId": 2}, {"type": 1},
+                {"type": 3}
+            ]
         }))
         .unwrap();
     let mut session = ProjectSession::new(document);
     let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
-    let group = session.track_id(0).unwrap();
+    let [group, direct, nested, returns, audio, other, empty] =
+        std::array::from_fn(|index| session.track_id(index).unwrap());
+    let generation = session.stamp().generation;
     let mut hub = RemoteHub::new();
     let mut client = Socket::open(start(&mut hub, &mut session, &mut transport));
     let welcome = client.pair(&hub);
     let id = welcome["id"].as_str().unwrap();
 
-    let cancel = json!({"t":"cancel","id":group,"i":1});
-    client.send(cancel.clone());
-    client.received();
     let mut actions = Vec::new();
+    let launch = json!({"t":"launch","id":group,"i":1,"g":generation});
+    let stop = json!({"t":"stopSlot","id":group,"g":generation});
+    let cancel = json!({"t":"cancel","id":group,"i":1,"g":generation});
+    for command in [&launch, &stop, &cancel] {
+        client.send(command.clone());
+        client.until(|p| p["t"] == "toast");
+    }
+    client.received();
     hub.tick(&mut session, &mut transport, |event| {
         actions.push(event.action)
     });
     assert!(actions.is_empty());
 
+    let project = client.until(|p| p["t"] == "proj");
+    assert_eq!(project["tracks"][1]["grp"], json!(group));
+    assert_eq!(project["tracks"][4]["grp"], json!(nested));
+    let fallback = client.until(|p| p["t"] == "ses");
+    assert!(fallback.get("ax").is_none());
+    let rows = &fallback["tr"];
+    assert_eq!(rows[0], json!({"id":group,"c":[],"k":[direct,audio]}));
+    assert_eq!(rows[2], json!({"id":nested,"c":[],"k":[audio]}));
+    assert_eq!(rows[5], json!({"id":empty,"c":[],"k":[]}));
+    assert!(
+        !rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == json!(returns))
+    );
+
+    hub.set_presentation(
+        generation,
+        &[json!({
+            "t":"ses","n":2,"q":[1],"sel":{"id":direct,"i":1},"ax":"across",
+            "tr":[{"id":group,"c":[]},{"id":direct,"c":[[1,4.0,0.0],[2,4.0,0.0]],"w":1},
+                  {"id":nested,"c":[]},{"id":audio,"c":[[0,0.0,0.0],[0,0.0,0.0]]},
+                  {"id":other,"c":[[0,0.0,0.0],[0,0.0,0.0]]},{"id":empty,"c":[]}]
+        })],
+    );
+    hub.tick(&mut session, &mut transport, |_| {});
+    let shown = client.until(|p| p["t"] == "ses" && p["ax"] == "across");
+    assert_eq!(shown["tr"][0], rows[0]);
+    assert_eq!(shown["tr"][1]["w"], 1);
+    assert_eq!(shown["tr"][2], rows[2]);
+    assert_eq!(shown["q"], json!([1]));
+    assert_eq!(shown["sel"], json!({"id":direct,"i":1}));
+
     assert!(hub.set_access(id, Access::Control));
-    client.send(json!({"t":"cancel","id":group,"i":2}));
-    client.send(json!({"t":"launch","id":group,"i":1}));
-    client.send(cancel);
+    for command in [
+        json!({"t":"launch","id":group,"i":2}),
+        json!({"t":"cancel","id":group,"i":2}),
+        json!({"t":"launch","id":group,"i":1,"g":generation + 1}),
+        json!({"t":"launch","id":returns,"i":1}),
+        json!({"t":"stopSlot","id":returns}),
+        json!({"t":"cancel","id":returns,"i":1}),
+        json!({"t":"stopSlot","id":empty}),
+    ] {
+        client.send(command);
+    }
     client.received();
     hub.tick(&mut session, &mut transport, |event| {
         actions.push(event.action)
     });
-    assert!(matches!(
-        actions.as_slice(),
-        [HostAction::Cancel { track, scene: 1 }] if *track == group
-    ));
+    assert!(actions.is_empty());
+
+    client.send(launch.clone());
+    client.received();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetVolume {
+                track: other,
+                value: 0.8,
+            }],
+        )
+        .unwrap();
+    hub.tick(&mut session, &mut transport, |event| {
+        actions.push(event.action)
+    });
+    assert!(actions.is_empty());
+
+    for command in [launch, stop, cancel] {
+        client.send(command);
+    }
+    client.received();
+    hub.tick(&mut session, &mut transport, |event| {
+        actions.push(event.action)
+    });
+    assert!(matches!(actions.as_slice(), [
+        HostAction::Launch { track: launched, scene: 1 },
+        HostAction::StopSlot { track: stopped },
+        HostAction::Cancel { track: canceled, scene: 1 },
+    ] if *launched == group && *stopped == group && *canceled == group));
+}
+
+#[test]
+fn group_slot_commands_cannot_reach_descendants_beyond_the_remote_track_limit() {
+    let mut tracks = vec![json!({"type":0}); 129];
+    tracks[0] = json!({"type":3});
+    tracks[1] = json!({"type":1,"groupId":0});
+    tracks[128] = json!({"type":1,"groupId":0});
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"sceneCount":1,"tracks":tracks}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let group = session.track_id(0).unwrap();
+    let shown = session.track_id(1).unwrap();
+    let mut hub = RemoteHub::new();
+    let mut client = Socket::open(start(&mut hub, &mut session, &mut transport));
+    let welcome = client.pair(&hub);
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let fallback = client.until(|p| p["t"] == "ses");
+    assert_eq!(fallback["tr"].as_array().unwrap().len(), 128);
+    assert_eq!(fallback["tr"][0]["k"], json!([shown]));
+    assert_eq!(fallback["tr"][0]["partial"], true);
+
+    for action in [
+        json!({"t":"launch","id":group,"i":0}),
+        json!({"t":"stopSlot","id":group}),
+        json!({"t":"cancel","id":group,"i":0}),
+        json!({"t":"launch","id":shown,"i":0}),
+    ] {
+        client.send(action);
+    }
+    client.received();
+    let mut actions = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| {
+        actions.push(event.action)
+    });
+    assert!(
+        matches!(actions.as_slice(), [HostAction::Launch { track, scene: 0 }] if *track == shown)
+    );
 }
 
 #[test]

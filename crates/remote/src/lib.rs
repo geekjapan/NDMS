@@ -1390,7 +1390,7 @@ impl Core {
                     value: on,
                 },
             ),
-            A::Launch { id, i } if i < self.catalog.scenes && self.catalog.playable(id) => {
+            A::Launch { id, i } if i < self.catalog.scenes && self.catalog.session_target(id) => {
                 return Some(HostAction::Launch {
                     track: id,
                     scene: i,
@@ -1399,11 +1399,11 @@ impl Core {
             A::Scene { i } if i < self.catalog.scenes => {
                 return Some(HostAction::Scene { scene: i });
             }
-            A::StopSlot { id } if self.catalog.playable(id) => {
+            A::StopSlot { id } if self.catalog.session_target(id) => {
                 return Some(HostAction::StopSlot { track: id });
             }
             A::StopAll => return Some(HostAction::StopAll),
-            A::Cancel { id, i } if i < self.catalog.scenes && self.catalog.can_cancel_slot(id) => {
+            A::Cancel { id, i } if i < self.catalog.scenes && self.catalog.session_target(id) => {
                 return Some(HostAction::Cancel {
                     track: id,
                     scene: i,

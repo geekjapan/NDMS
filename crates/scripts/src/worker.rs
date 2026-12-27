@@ -74,6 +74,8 @@ fn evaluate(request: Request) -> Outcome {
             .is_some_and(|snapshot| {
                 !matches!(request.mode, RunMode::Run) || snapshot.len() > crate::theme::MAX_BYTES
             })
+        || (request.project.sample_import.is_some()
+            && (!matches!(request.mode, RunMode::Run) || request.project.shared_samples.is_none()))
         || request.project.tracks.len() > MAX_TRACKS
         || request.project.mosaics.len() > crate::mosaic::MAX_TRACKS
         || request.project.rhythms.len() > crate::rhythm::MAX_RHYTHM_TRACKS
@@ -162,6 +164,7 @@ struct Staging {
     rejected: Option<&'static str>,
     allow_edits: bool,
     staged_kit_pads: usize,
+    sample_frames: usize,
     local_run: bool,
     accepting_declarations: bool,
     listener: bool,
@@ -274,6 +277,39 @@ fn stage_edit<'js>(
         Edit::ApplyFactoryPreset { .. } | Edit::ApplyFactoryPresetInPlace { .. }
     ) {
         return stage_factory_preset(ctx, state, edit);
+    }
+    if let Some(assignment) = crate::sample_info::import::Assignment::parse(&edit)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        if !state.local_run
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            )
+        {
+            return Err(state.reject(&ctx, "sample import requires a local change tool"));
+        }
+        let new = assignment.track.is_none();
+        let Some(track) = assignment
+            .track
+            .or_else(|| state.new_track_ids.as_mut().and_then(Iterator::next))
+        else {
+            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+        };
+        assignment
+            .stage(
+                &mut state.project,
+                &mut state.arrangement,
+                track,
+                &mut state.sample_frames,
+            )
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return ctx.json_parse(if new {
+            track.to_string()
+        } else {
+            "true".into()
+        });
     }
     if let Some(kit) = crate::factory_kits::KitTrack::from_edit(&edit)
         .map_err(|reason| state.reject(&ctx, reason))?
@@ -910,7 +946,16 @@ fn install_bridge<'js>(
     } else {
         &[]
     };
-    let edits: Vec<_> = EDIT_OPERATIONS.iter().chain(local_kits).collect();
+    let imports = if samples_shared && state.borrow().project.sample_import.is_some() {
+        crate::sample_info::import::OPERATIONS
+    } else {
+        &[]
+    };
+    let edits: Vec<_> = EDIT_OPERATIONS
+        .iter()
+        .chain(local_kits)
+        .chain(imports)
+        .collect();
     let operations = serialize(&(edits, reads, DESTROY_OPERATIONS))?;
     let read_insert_macros = Function::new(ctx.clone(), {
         let state = state.clone();
@@ -1345,6 +1390,10 @@ fn install_bridge<'js>(
             || (!theme_list_available && name == "list_themes")
             || (!theme_file_available && name == "get_theme")
             || (!samples_available && project_samples::description(&name).is_some())
+            || (imports.is_empty()
+                && crate::sample_info::import::OPERATIONS
+                    .iter()
+                    .any(|(operation, _)| *operation == name))
             || (local_kits.is_empty()
                 && crate::factory_kits::OPERATIONS
                     .iter()
@@ -1506,6 +1555,14 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     if let Some(description) = project_samples::description(name) {
         let mut tool = catalog.definition(name)?;
         tool["description"] = description.into();
+        return Some(tool);
+    }
+    if crate::sample_info::import::OPERATIONS
+        .iter()
+        .any(|(operation, _)| *operation == name)
+    {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = "Load the single sample reference approved for this run. Use the opaque path returned by search_samples. Adding a track returns its ID; loading an instrument returns true.".into();
         return Some(tool);
     }
     if crate::factory_kits::OPERATIONS
@@ -1759,6 +1816,7 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(project_samples::READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
         .chain(crate::factory_kits::OPERATIONS)
+        .chain(crate::sample_info::import::OPERATIONS)
         .chain(DESTROY_OPERATIONS)
     {
         let definition = script_definition(&catalog, name).unwrap();

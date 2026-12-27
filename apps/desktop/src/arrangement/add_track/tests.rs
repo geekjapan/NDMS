@@ -276,7 +276,7 @@ impl eframe::Storage for MemoryStorage {
 fn f0366_recent_is_persisted_deduplicated_and_accepts_only_available_instruments() {
     let mut ui = Ui::new(1440.);
     let hosted = PluginId::Vst3([17; 16]);
-    for kind in [0, 6, 7, 8, 9, 10, 6] {
+    for kind in [1, 2, 6, 8, 9, 10, 6, 0, 7] {
         ui.app.dispatch(
             Action::Commands(vec![Command::CreateInstrumentTrack { kind }]),
             &ui.ctx,
@@ -305,6 +305,8 @@ fn f0366_recent_is_persisted_deduplicated_and_accepts_only_available_instruments
                 Instrument::Hosted(hosted),
                 Instrument::Builtin(6),
                 Instrument::Builtin(6),
+                Instrument::Builtin(0),
+                Instrument::Builtin(7),
                 Instrument::Builtin(u32::MAX)
             ],
             |_| None

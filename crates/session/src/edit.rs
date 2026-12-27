@@ -46,8 +46,8 @@ pub(crate) struct Candidate<'a> {
     pub(crate) original_ids: &'a Identities,
     pattern_track_ids: Option<Vec<TrackId>>,
     pub(crate) prepared_samples: Vec<PreparedAudio>,
-    introduced_states: BTreeSet<String>,
-    pub(crate) introduced_factory_samples: BTreeSet<String>,
+    pub(crate) state_prune_candidates: BTreeSet<String>,
+    pub(crate) sample_prune_candidates: BTreeSet<String>,
     pub(crate) validate_audio_routes: bool,
     pub(crate) validate_midi_routes: bool,
     pub(crate) grouping_budget: Option<ndms_racks::RackReadBudget>,
@@ -65,8 +65,8 @@ impl<'a> Candidate<'a> {
             original_ids: ids,
             pattern_track_ids: None,
             prepared_samples: Vec::new(),
-            introduced_states: BTreeSet::new(),
-            introduced_factory_samples: BTreeSet::new(),
+            state_prune_candidates: BTreeSet::new(),
+            sample_prune_candidates: BTreeSet::new(),
             validate_audio_routes: false,
             validate_midi_routes: false,
             grouping_budget: None,
@@ -76,7 +76,7 @@ impl<'a> Candidate<'a> {
     pub(crate) fn stage_tracked_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
         let (document, reference, introduced) = self.document.with_retained_plugin_state(bytes)?;
         if introduced {
-            self.introduced_states.insert(reference.clone());
+            self.state_prune_candidates.insert(reference.clone());
         }
         self.document = Cow::Owned(document);
         Ok(reference)
@@ -92,15 +92,15 @@ impl<'a> Candidate<'a> {
             routing::validate_midi(&self.manifest)?;
         }
         self.sync_pattern_tracks()?;
-        if !self.introduced_states.is_empty() {
+        if !self.state_prune_candidates.is_empty() {
             self.document
                 .to_mut()
-                .prune_staged_plugin_states(&self.manifest, self.introduced_states);
+                .prune_staged_plugin_states(&self.manifest, self.state_prune_candidates);
         }
-        if !self.introduced_factory_samples.is_empty() {
+        if !self.sample_prune_candidates.is_empty() {
             self.document
                 .to_mut()
-                .prune_prepared_audio(&self.manifest, self.introduced_factory_samples);
+                .prune_prepared_audio(&self.manifest, self.sample_prune_candidates);
         }
         Ok((self.document, self.manifest, self.ids.shared))
     }
@@ -306,6 +306,15 @@ impl<'a> Candidate<'a> {
             } => {
                 kit.create_reserved_track(self, *reservation, *rhythm)?;
             }
+            CreateReservedSampleTrack {
+                reservation,
+                sample,
+            } => {
+                let track = reservation.id();
+                crate::track_authoring::instrument(self, sample.kind_code(), Some(track))?;
+                sample.install(self, track)?;
+            }
+            LoadInstrumentSample { track, sample } => sample.install(self, *track)?,
             CreateInstrumentTrack { kind } => {
                 crate::track_authoring::instrument(self, *kind, None)?
             }
@@ -405,6 +414,20 @@ impl<'a> Candidate<'a> {
             DeleteClip { clip } => {
                 let position = self.clip_position(*clip)?;
                 self.remove_clip(position)?;
+            }
+            CarveClipRange {
+                tracks,
+                bounds,
+                cut,
+                manual_tempo,
+            } => {
+                crate::clipboard::carve_range(self, tracks, *bounds, *cut, *manual_tempo)?;
+            }
+            PasteClipRange {
+                clips,
+                manual_tempo,
+            } => {
+                crate::clipboard::paste_range(self, clips, *manual_tempo)?;
             }
             CreateSessionMidiClip { .. }
             | ReplaceSessionNotes { .. }

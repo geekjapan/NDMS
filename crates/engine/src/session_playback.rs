@@ -282,6 +282,58 @@ impl Renderer {
         Ok(scheduled)
     }
 
+    /// Queue every playable group descendant at this callback boundary.
+    /// Validate all targets before changing the Session clock or any launch.
+    pub fn queue_slot_group(
+        &mut self,
+        group: usize,
+        scene: usize,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        self.validate_slot_group(group, Some(scene))?;
+        let midi = self.midi.as_mut().ok_or(SceneError::Unavailable)?;
+        let mut first = u64::MAX;
+        for &track in self.mixer.group_descendants(group) {
+            if midi.timeline.group_slot_target(track) {
+                let at = midi.queue_slot(self.position, track, scene, 1.0, arrangement_running)?;
+                first = first.min(at);
+            }
+        }
+        self.arrangement_running &= arrangement_running;
+        Ok(first)
+    }
+
+    pub fn stop_slot_group(&mut self, group: usize, playing: bool) -> Result<u64, SceneError> {
+        self.validate_slot_group(group, None)?;
+        let midi = self.midi.as_mut().ok_or(SceneError::Unavailable)?;
+        // A no-op stop must not establish an Arrangement clock ahead of a Session-only launch.
+        if !playing && !midi.player.has_active_or_pending_slots() {
+            return Ok(self.position);
+        }
+        let mut first = u64::MAX;
+        for &track in self.mixer.group_descendants(group) {
+            if midi.timeline.group_slot_target(track) {
+                first = first.min(midi.stop_slot(self.position, track)?);
+            }
+        }
+        Ok(first)
+    }
+
+    fn validate_slot_group(&self, group: usize, scene: Option<usize>) -> Result<(), SceneError> {
+        let midi = self.midi.as_ref().ok_or(SceneError::Unavailable)?;
+        let mut found = false;
+        for &track in self.mixer.group_descendants(group) {
+            if midi.timeline.group_slot_target(track) {
+                self.validate_slot_track(track)?;
+                midi.player
+                    .validate_slot_target(&midi.timeline, track, scene)
+                    .map_err(scene_error)?;
+                found = true;
+            }
+        }
+        found.then_some(()).ok_or(SceneError::InvalidTrack(group))
+    }
+
     pub fn release_slot(&mut self, track: usize, scene: usize) -> Result<Option<u64>, SceneError> {
         self.validate_slot_track(track)?;
         self.midi
@@ -340,6 +392,12 @@ impl Renderer {
         self.midi
             .as_mut()
             .is_some_and(|midi| midi.player.cancel_slots_if_pending(scene, tracks))
+    }
+
+    pub fn has_active_or_pending_slots(&self) -> bool {
+        self.midi
+            .as_ref()
+            .is_some_and(|midi| midi.uses_player() && midi.player.has_active_or_pending_slots())
     }
 
     pub fn pending_slot(&self, track: usize) -> Option<usize> {

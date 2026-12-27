@@ -6,6 +6,8 @@ use serde_json::json;
 
 use super::*;
 
+mod groups;
+
 const TRACK_MENU: TrackMenu<'static> = TrackMenu {
     language: Language::English,
     recent: &[],

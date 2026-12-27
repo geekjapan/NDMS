@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,6 +18,9 @@ use crate::{HistoryError, fs as io};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod annotation;
+mod changes;
+
+pub use changes::{VersionChanges, VersionSidecar};
 
 const INDEX: &str = ".history/versions.json";
 const MANIFEST: &str = "project.json";
@@ -729,10 +731,19 @@ fn read_object(root: &Path, hash: &str, budget: u64) -> Result<Vec<u8>, HistoryE
     if file.metadata().map_err(|e| io::io_at(&path, e))?.len() > MAX_COMPRESSED {
         return Err(HistoryError::SizeLimit(path));
     }
-    let decoder = brotli::Decompressor::new(file.take(MAX_COMPRESSED + 1), 16 * 1024);
-    let bytes = io::read_bounded(decoder, &path, budget)?;
+    decode_object(file.take(MAX_COMPRESSED + 1), &path, hash, budget)
+}
+
+fn decode_object(
+    reader: impl Read,
+    path: &Path,
+    hash: &str,
+    budget: u64,
+) -> Result<Vec<u8>, HistoryError> {
+    let decoder = brotli::Decompressor::new(reader, 16 * 1024);
+    let bytes = io::read_bounded(decoder, path, budget)?;
     if blob_hash(&bytes) != hash {
-        return Err(HistoryError::InvalidObject(path));
+        return Err(HistoryError::InvalidObject(path.to_owned()));
     }
     Ok(bytes)
 }

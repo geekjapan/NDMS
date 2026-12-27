@@ -2,7 +2,7 @@
 // Sampler program timing follows Nota SamplerState.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use ndms_project::{PreparedAudio, PreparedAudioInfo, ProjectDocument};
 use ndms_racks::{EmbeddedSample, Payload, RackKind};
@@ -17,6 +17,71 @@ use crate::{
 
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
 const MAX_FRAMES: usize = 16_000_000;
+
+#[derive(Clone)]
+pub struct InstrumentSample {
+    kind: SampleInstrumentKind,
+    asset: PreparedAudio,
+    root: u8,
+    name: String,
+}
+
+impl std::fmt::Debug for InstrumentSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstrumentSample")
+            .field("kind", &self.kind)
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for InstrumentSample {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.asset.path() == other.asset.path()
+            && self.root == other.root
+            && self.name == other.name
+    }
+}
+
+impl InstrumentSample {
+    pub(crate) fn new(
+        kind: SampleInstrumentKind,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self {
+            kind,
+            asset,
+            root,
+            name,
+        }
+    }
+
+    pub(crate) fn kind_code(&self) -> u32 {
+        code(self.kind) as u32
+    }
+
+    pub(crate) fn install(
+        &self,
+        candidate: &mut Candidate<'_>,
+        track: TrackId,
+    ) -> Result<(), SessionError> {
+        assign(
+            candidate,
+            PreparedSampleTarget::Instrument {
+                track,
+                kind: self.kind,
+            },
+            self.asset.clone(),
+            self.root,
+            &self.name,
+        )?;
+        candidate.prepared_samples.push(self.asset.clone());
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreparedSampleTarget {
@@ -74,10 +139,16 @@ struct Receipt {
     program_loop: Option<bool>,
 }
 
+impl PreparedSampleInfo {
+    pub fn id_for(source: PreparedAudioInfo) -> u64 {
+        let hash = u64::from_be_bytes(source.digest[..8].try_into().expect("fixed digest size"));
+        (hash & ((1_u64 << 53) - 1)).max(1)
+    }
+}
+
 impl Receipt {
     fn new(name: &str, source: PreparedAudioInfo, program_loop: Option<bool>) -> Self {
-        let hash = u64::from_be_bytes(source.digest[..8].try_into().expect("fixed digest size"));
-        let sample_id = (hash & ((1_u64 << 53) - 1)).max(1);
+        let sample_id = PreparedSampleInfo::id_for(source);
         Self {
             sample_id,
             name: name.to_owned(),
@@ -170,7 +241,7 @@ pub(crate) fn info(
     }
     let receipt: Receipt = serde_json::from_value(sampler[SAMPLE_METADATA].clone())
         .map_err(|_| SessionError::MalformedField("sampler.ndmsPreparedSample"))?;
-    let actual = if let Some(asset) = document.prepared_audio(std::path::Path::new(reference)) {
+    let actual = if let Some(asset) = document.prepared_audio(Path::new(reference)) {
         asset.info()
     } else {
         if reference.as_str() != ndms_project::sample_reference(&receipt.digest)
@@ -410,6 +481,20 @@ fn assign_top(
             "prepared sample has non-UTF-8 reference",
         ))?
         .to_owned();
+    if let Some(previous) = instrument["sampler"]["sample"].as_str()
+        && candidate
+            .document
+            .prepared_audio(Path::new(previous))
+            .is_some()
+    {
+        candidate
+            .sample_prune_candidates
+            .insert(previous.to_owned());
+    }
+    if let Some(previous) = instrument["state"].as_str() {
+        candidate.state_prune_candidates.insert(previous.to_owned());
+    }
+    candidate.sample_prune_candidates.insert(reference.clone());
     let mut state = device::read_native_state_from(&candidate.document, instrument)?;
     let (program_changed, program_loop) = if kind == SampleInstrumentKind::Sampler
         && let Some(state) = &mut state
@@ -420,13 +505,15 @@ fn assign_top(
         (false, None)
     };
     let receipt = Receipt::new(name, asset.info(), program_loop);
-    let mut document = candidate.document.with_prepared_audio_asset(asset)?;
+    candidate.document = Cow::Owned(candidate.document.with_prepared_audio_asset(asset)?);
+    let state_reference = if program_changed {
+        Some(candidate.stage_tracked_state(state.as_deref().expect("changed program has state"))?)
+    } else {
+        None
+    };
     let instrument = &mut candidate.manifest["tracks"][track]["instrument"];
-    if program_changed {
-        let (staged, reference) =
-            document.with_plugin_state(state.as_deref().expect("changed program has state"))?;
-        document = staged;
-        instrument["state"] = json!(reference);
+    if let Some(state_reference) = state_reference {
+        instrument["state"] = json!(state_reference);
     }
     let sampler = object(instrument, "instrument")?
         .entry("sampler")
@@ -439,13 +526,43 @@ fn assign_top(
     sampler.insert("rootNote".into(), json!(root));
     sampler.insert(SAMPLE_METADATA.into(), json!(receipt));
     ndms_instruments::Instrument::prepare_with_state(
-        &document,
+        &candidate.document,
         instrument,
         state.as_deref(),
         48_000,
     )?;
-    candidate.document = Cow::Owned(document);
     Ok(())
+}
+
+impl crate::CommandSnapshot {
+    /// Loop state inherited by a replacement, and whether it follows parameter edits.
+    pub fn sampler_replacement_loop(&self, track: TrackId) -> Result<(bool, bool), SessionError> {
+        let index = self
+            .current
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let document = &self.current.document;
+        let instrument = &document.manifest()["tracks"][index]["instrument"];
+        matching(instrument, SampleInstrumentKind::Sampler)?;
+        if instrument["state"]
+            .as_str()
+            .is_some_and(|p| !p.is_empty() && !p.replace('\\', "/").starts_with("plugin-states/"))
+        {
+            return Err(SessionError::InvalidEdit("invalid Sampler state reference"));
+        }
+        // SLC2 has a fixed header, at most 63 cuts and 64 warp markers, then normalized controls.
+        if let Some(mut state) = device::read_native_state_with_limit(document, instrument, 4096)?
+            && !state.is_empty()
+            && let (_, Some(enabled)) = edit_sampler_program(document, &mut state, false)?
+        {
+            return Ok((enabled, false));
+        }
+        Ok((
+            ndms_instruments::sampler_parameter_values(&instrument["sampler"])?[7] >= 0.25,
+            true,
+        ))
+    }
 }
 
 fn edit_sampler_program(
@@ -468,6 +585,11 @@ fn edit_sampler_program(
     let end = header + cuts * 8 + warps * 16;
     let mut changed = cuts > 0 || warps > 0 || bpm != 0.;
     if changed {
+        // SamplerState.cpp drops Sync when the source timing it depends on is removed.
+        let shift = if header == 24 { 2 } else { 3 };
+        if (bytes[4] >> shift) & 3 == 2 {
+            bytes[4] = (bytes[4] & !(3 << shift)) | (1 << shift);
+        }
         bytes[12..24].fill(0);
         if header == 48 {
             bytes[28..32].fill(0);

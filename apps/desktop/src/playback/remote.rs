@@ -60,11 +60,12 @@ impl Playback {
         &mut self,
         session: &ProjectSession,
         touches: &[(Fader, f64)],
+        master_pan: Option<f32>,
     ) {
         if let Some(output) = &mut self.output {
             let control = output.control();
             // Keep the audible touch until its committed graph arrives, unless preparation failed.
-            if !preview_mix(control, session, touches) && self.pending.is_none() {
+            if !preview_mix(control, session, touches, master_pan) && self.pending.is_none() {
                 control.clear_mix_previews();
             }
         }
@@ -77,7 +78,12 @@ impl Playback {
     }
 }
 
-fn preview_mix(control: &mut Control, session: &ProjectSession, touches: &[(Fader, f64)]) -> bool {
+fn preview_mix(
+    control: &mut Control,
+    session: &ProjectSession,
+    touches: &[(Fader, f64)],
+    master_pan: Option<f32>,
+) -> bool {
     let values = touches
         .iter()
         .filter_map(|&(target, value)| {
@@ -90,6 +96,7 @@ fn preview_mix(control: &mut Control, session: &ProjectSession, touches: &[(Fade
             };
             Some((target, value as f32))
         })
+        .chain(master_pan.map(|pan| (MixTarget::Pan(NodeId::Master), pan)))
         .collect::<Vec<_>>();
     control.preview_mix(stamp(session), &values)
 }
@@ -148,7 +155,7 @@ mod tests {
         .unwrap();
         assert!(render(&mut audio, 4) > 1e-3);
         for fader in [Fader::Volume(track), Fader::MasterVolume] {
-            assert!(preview_mix(&mut control, &session, &[(fader, 0.0)]));
+            assert!(preview_mix(&mut control, &session, &[(fader, 0.0)], None));
             assert_eq!(render(&mut audio, 2), 0.0);
             control.clear_mix_previews();
             assert!(render(&mut audio, 2) > 1e-3);
@@ -157,16 +164,17 @@ mod tests {
         // the touch restores the script; stopping the script restores the project.
         let script = (Fader::Volume(track), 0.0);
         let finger = (Fader::Volume(track), 0.8);
-        assert!(preview_mix(&mut control, &session, &[script, finger]));
+        assert!(preview_mix(&mut control, &session, &[script, finger], None));
         assert!(render(&mut audio, 2) > 1e-3);
-        assert!(preview_mix(&mut control, &session, &[script]));
+        assert!(preview_mix(&mut control, &session, &[script], None));
         assert_eq!(render(&mut audio, 2), 0.0);
-        assert!(preview_mix(&mut control, &session, &[]));
+        assert!(preview_mix(&mut control, &session, &[], None));
         assert!(render(&mut audio, 2) > 1e-3);
         assert!(preview_mix(
             &mut control,
             &session,
-            &[(Fader::Pan(track), -1.0)]
+            &[(Fader::Pan(track), -1.0)],
+            None,
         ));
         let mut frames = [[0.0; 2]; 128];
         audio.process(&mut frames);

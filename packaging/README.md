@@ -83,6 +83,14 @@ nix-shell packaging/nix/shell.nix -I nixpkgs=/path/to/pinned/nixpkgs
 
 `package.json` に対象、版、実行ファイルの依存、ソースのコミットと作業差分の有無、Cargo.lock と各ファイルの SHA-256 を記録する。対象の Cargo 通常依存とビルド依存、取得済み告知、組み込みフォント候補を記録し、Signalsmith Stretch と Linear の MIT 告知を同梱する。入力されたバイナリとソースの対応確認、Cargo 配布物に告知ファイルがない依存の確認、AppImage ランタイムの告知確認、対応ソースの提供は出荷前の残作業となる。
 
+ステージまたは展開済みの配布物は、記録済みの `package.json` の SHA-256 と、組み立て時のソースチェックアウトを指定して照合する。ステージのディレクトリ名には、対象に応じて `NDMS.app`、`NDMS`、`NDMS.AppDir` を使う。Cargo の依存ソースと対象形式の検査ツールをローカルに用意する。
+
+```sh
+python3 -B tools/package/check_distribution.py aarch64-apple-darwin "$stage" "$manifest_sha256" "$source_checkout"
+```
+
+実行ファイルを起動せず、ネイティブ依存と収録ファイル、Cargo の依存一覧と告知、デスクトップに埋め込まれたフォント候補とスキル資料を照合する。ローカル更新の名前空間と対象を記録する。差異があれば終了コード 1 を返す。照合できた項目と未解決の項目を JSON に記録した場合は終了コード 2 を返す。告知の配布条件の確認、バイナリのビルド来歴、対応ソースの提供、公開更新先の確認には別途証拠が必要となる。
+
 Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
 
 ピッチ・音源分離を利用するときは、対象 OS と CPU 向けに固定された ONNX Runtime 1.23.2 と承認済みモデルを分析用フォルダーに用意する。これらは配布物に同梱していない。ONNX Runtime は分析時に動的ロードされるため、ELF、PE、Mach-O の依存一覧とは別に読み込みを確認する。

@@ -13,7 +13,7 @@ use eframe::egui::Context;
 use ndms_engine::{Renderer, StreamingPolicy};
 use ndms_media::{Audio, WavReader};
 use ndms_project::ProjectDocument;
-use ndms_session::{ProjectSession, TrackId, warped_audio_length};
+use ndms_session::{ProjectSession, SessionMedia, TrackId};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
@@ -99,33 +99,15 @@ impl Song {
                     let start = number(&clip["startBeat"], 0.0);
                     let reference = clip["sample"].as_str().unwrap_or_default();
                     let source_start = number(&clip["sourceOffsetFrames"], 0.0).max(0.0) as usize;
-                    let requested_frames = clip["lengthFrames"].as_u64().unwrap_or(0);
-                    let wave = assets
+                    let source = assets
                         .waveforms
                         .get(reference)
-                        .and_then(|wave| wave.as_ref().ok());
-                    let warp_length = (clip["warpEnabled"].as_i64().unwrap_or(0) != 0)
-                        .then(|| {
-                            warped_audio_length(clip, wave.map(|wave| wave.frames as u64)).ok()
-                        })
-                        .flatten();
-                    let end = if let Some(length) = warp_length {
-                        start + length
-                    } else if let Some(wave) = wave {
-                        let available = wave.frames.saturating_sub(source_start);
-                        let frames = if requested_frames == 0 {
-                            available
-                        } else {
-                            available.min(requested_frames as usize)
-                        };
-                        let pitch_ratio = (number(&clip["pitchSemitones"], 0.0) / 12.0).exp2();
-                        tempo.beat_at_seconds(
-                            tempo.seconds_at(start)
-                                + frames as f64 / (f64::from(wave.sample_rate) * pitch_ratio),
-                        )
-                    } else {
-                        start
-                    };
+                        .and_then(|wave| wave.as_ref().ok())
+                        .map(|wave| (wave.frames as u64, wave.sample_rate));
+                    let (start, end) = SessionMedia::arrangement_audio_extent(clip, &tempo, source)
+                        .ok()
+                        .flatten()
+                        .map_or((start, start), |beats| (beats.start, beats.end));
                     let title = name(&clip["name"]).map(str::to_owned).unwrap_or_else(|| {
                         let source = name(&clip["source"]).unwrap_or(reference);
                         Path::new(source)

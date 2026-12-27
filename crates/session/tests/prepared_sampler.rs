@@ -216,7 +216,8 @@ fn slc2() -> Vec<u8> {
 
 #[test]
 fn existing_sampler_keeps_program_and_json_outside_sample_timing() {
-    let original = slc2();
+    let mut original = slc2();
+    original[4] = 2 << 3; // Sync depends on the old sample timing.
     let base = ProjectDocument::new();
     let (base, reference) = base.with_plugin_state(&original).unwrap();
     let mut manifest = base.manifest().clone();
@@ -253,6 +254,7 @@ fn existing_sampler_keeps_program_and_json_outside_sample_timing() {
     )
     .unwrap();
     let mut intended = original.clone();
+    intended[4] = 1 << 3; // Stretch
     intended[12..24].fill(0);
     intended[28..32].fill(0);
     intended.drain(48..72);

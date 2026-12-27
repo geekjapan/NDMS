@@ -27,6 +27,7 @@ pub(super) struct Reviews {
 
 struct Source {
     path: PathBuf,
+    generation: u64,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
     index: Option<HistoryIndex>,
@@ -56,15 +57,18 @@ impl Reviews {
         server: &mut McpServer,
         session: &ProjectSession,
     ) -> io::Result<()> {
-        if !self.share {
+        if !self.share || !server.has_toolset("project") {
             self.source = None;
             return server.set_project_history(None);
         }
+        let stamp = session.stamp();
         let root = session.document().root();
+        #[cfg(unix)]
+        let identity = bundle_identity(root);
         if self
             .source
             .as_ref()
-            .is_none_or(|source| source.path != root)
+            .is_none_or(|source| source.path != root || source.generation != stamp.generation)
         {
             let index = if root.as_os_str().is_empty() {
                 Some(HistoryIndex::default())
@@ -75,16 +79,29 @@ impl Reviews {
             let versions = index
                 .iter()
                 .flat_map(|index| {
-                    index
+                    let versions: Vec<_> = index
                         .versions
                         .iter()
-                        .filter_map(move |version| summary(index, version, max_format))
+                        .filter_map(|version| {
+                            summary(index, version, max_format)
+                                .map(|entry| (version.id.as_str(), entry))
+                        })
+                        .collect();
+                    let mut changes = index.summarize_versions(
+                        root,
+                        versions.iter().rev().map(|(id, _)| *id),
+                        max_format,
+                    );
+                    versions.into_iter().map(move |(id, version)| {
+                        version.with_changes(changes.remove(id).map(public_changes))
+                    })
                 })
                 .collect();
             self.source = Some(Source {
                 path: root.to_owned(),
+                generation: stamp.generation,
                 #[cfg(unix)]
-                identity: bundle_identity(root),
+                identity,
                 index,
                 versions,
             });
@@ -92,9 +109,17 @@ impl Reviews {
         let view = self
             .source
             .as_ref()
-            .filter(|source| source.index.is_some())
+            .filter(|source| {
+                #[cfg(unix)]
+                if !root.as_os_str().is_empty()
+                    && (source.identity.is_none() || source.identity != bundle_identity(root))
+                {
+                    return false;
+                }
+                source.index.is_some()
+            })
             .map(|source| ProjectHistoryView {
-                stamp: session.stamp(),
+                stamp,
                 saved: !root.as_os_str().is_empty(),
                 allow_requests: self.allow_requests,
                 allow_annotation: cfg!(any(target_os = "macos", target_os = "linux")),
@@ -133,18 +158,50 @@ fn summary(index: &HistoryIndex, version: &Version, max_format: u32) -> Option<P
     })
 }
 
-fn version_summary(index: &HistoryIndex, id: &str) -> Result<ProjectVersion, HostRequestError> {
-    index
+fn public_changes(changes: ndms_history::VersionChanges) -> ndms_mcp::VersionChanges {
+    ndms_mcp::VersionChanges {
+        first: changes.first,
+        track_count: changes.track_count,
+        tracks_added: changes.tracks_added,
+        tracks_removed: changes.tracks_removed,
+        tracks_renamed: changes.tracks_renamed,
+        tempo_from: changes.tempo_from,
+        tempo_to: changes.tempo_to,
+        meter_from: changes.meter_from,
+        meter_to: changes.meter_to,
+        edited: changes.edited,
+        sound: changes.sound,
+        mix: changes.mix,
+        new_audio: changes.new_audio,
+        other: changes
+            .other
+            .into_iter()
+            .map(|kind| match kind {
+                ndms_history::VersionSidecar::Sections => ndms_mcp::VersionSidecar::Sections,
+                ndms_history::VersionSidecar::MidiMap => ndms_mcp::VersionSidecar::MidiMap,
+                ndms_history::VersionSidecar::ModularLayout => {
+                    ndms_mcp::VersionSidecar::ModularLayout
+                }
+                ndms_history::VersionSidecar::Freeze => ndms_mcp::VersionSidecar::Freeze,
+            })
+            .collect(),
+    }
+}
+
+fn version_summary(
+    root: &Path,
+    index: &HistoryIndex,
+    id: &str,
+) -> Result<ProjectVersion, HostRequestError> {
+    let max_format = ProjectDocument::new().original_version();
+    let version = index
         .versions
         .iter()
         .find(|version| version.id == id)
-        .and_then(|version| summary(index, version, ProjectDocument::new().original_version()))
-        .ok_or(HostRequestError::Failed)
-}
-
-fn current_summary(index: &HistoryIndex) -> Result<ProjectVersion, HostRequestError> {
-    let id = index.head.as_deref().ok_or(HostRequestError::Failed)?;
-    version_summary(index, id)
+        .and_then(|version| summary(index, version, max_format))
+        .ok_or(HostRequestError::Failed)?;
+    let mut changes = index.summarize_versions(root, [id], max_format);
+    Ok(version.with_changes(changes.remove(id).map(public_changes)))
 }
 
 impl Desktop {
@@ -312,7 +369,10 @@ impl Desktop {
                 .as_mut()
                 .ok_or(HostRequestError::Unavailable)?;
             let path = workspace.session.document().root();
-            if reviewed.path != path || path.as_os_str().is_empty() {
+            if reviewed.path != path
+                || reviewed.generation != stamp.generation
+                || path.as_os_str().is_empty()
+            {
                 return Err(HostRequestError::Unavailable);
             }
             #[cfg(unix)]
@@ -351,9 +411,10 @@ impl Desktop {
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let update = annotate();
                 let updated = update.map_err(|_| HostRequestError::Failed)?;
+                let receipt = version_summary(path, &updated, &version_id)?;
                 self.mcp.host.history.source = None;
                 self.status("Updated version annotation");
-                return Ok((version_summary(&updated, &version_id)?, stamp));
+                return Ok((receipt, stamp));
             }
 
             let destination = destination.ok_or(HostRequestError::Denied)?;
@@ -378,7 +439,8 @@ impl Desktop {
             .map_err(|_| HostRequestError::Failed)?;
             let index = ndms_history::read_history(document.root())
                 .map_err(|_| HostRequestError::Failed)?;
-            let receipt = current_summary(&index)?;
+            let id = index.head.as_deref().ok_or(HostRequestError::Failed)?;
+            let receipt = version_summary(document.root(), &index, id)?;
             retired = self.mcp.server.take();
             if save {
                 if !self.adopt_saved_copy(ctx, document, None) {

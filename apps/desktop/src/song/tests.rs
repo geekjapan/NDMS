@@ -137,3 +137,71 @@ fn assets_discards_pending_validation_when_storage_mode_changes() {
     assert!(obsolete.load(Ordering::Relaxed));
     assert_eq!(wait_validation(&mut assets), &Ok(6000));
 }
+
+#[test]
+fn arrangement_projection_uses_the_played_loop_remainders_and_retained_bounds() {
+    use ndms_session::Command;
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let canonical = root.path().canonicalize().unwrap();
+    let wav = canonical.join("loop.wav");
+    let sample = Audio {
+        sample_rate: 8_000,
+        frames: vec![[0.; 2]; 32_000],
+    };
+    sample.write_wav_with_channels(&wav, 1).unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&canonical, &wav)
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["tracks"] = json!([
+        {"type":0,"audioClips":[{"sample":wav,"startBeat":0,"lengthFrames":32000,
+            "active":true,"loop":{"begin":0,"end":2,"offset":0,"duration":8}}]},
+        {"type":0,"audioClips":[{"sample":wav,"startBeat":16,"lengthFrames":8000,"active":true,
+            "retainedTiming":{"originalStartBeat":16,"flatBpm":120,"startSeconds":5,"endSeconds":6}}]}
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let spans = |session: &ProjectSession, assets: &Assets| {
+        Song::read(session, assets)
+            .tracks
+            .iter()
+            .map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .map(|clip| (clip.start, clip.end))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut assets = Assets::empty(false);
+    assert_eq!(spans(&session, &assets), [vec![(0., 8.)], vec![(10., 12.)]]);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CarveClipRange {
+                tracks: vec![track],
+                bounds: [2., 6.],
+                cut: true,
+                manual_tempo: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        spans(&session, &assets),
+        [vec![(0., 2.), (6., 8.)], vec![(10., 12.)]]
+    );
+    assets.waveforms.insert(
+        wav.to_str().unwrap().into(),
+        Ok(Arc::new(Waveform::from_audio(sample))),
+    );
+    assert_eq!(
+        spans(&session, &assets),
+        [vec![(0., 2.), (6., 8.)], vec![(10., 12.)]]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(spans(&session, &assets), [vec![(0., 8.)], vec![(10., 12.)]]);
+}

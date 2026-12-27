@@ -37,6 +37,7 @@ struct Track {
     row: Value,
     mixer: Value,
     slots: Value,
+    group_complete: bool,
 }
 
 impl Catalog {
@@ -46,10 +47,10 @@ impl Catalog {
             .as_u64()
             .unwrap_or(8)
             .min(MAX_SCENES as u64) as usize;
-        let tracks = manifest["tracks"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let sources = manifest["tracks"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut groups = group_members(session, sources);
+        let tracks = sources
+            .iter()
             .take(MAX_TRACKS)
             .enumerate()
             .filter_map(|(index, source)| {
@@ -99,8 +100,13 @@ impl Catalog {
                         slots[index] = (1, length, 0.0);
                     }
                 }
+                let (members, group_complete) = groups.remove(&index).unwrap_or_default();
                 let slots = if kind == "group" {
-                    json!({"id":id,"k":[],"c":[]})
+                    let mut row = json!({"id":id,"k":members,"c":[]});
+                    if !group_complete {
+                        row["partial"] = json!(true);
+                    }
+                    row
                 } else {
                     json!({"id":id,"c":slots})
                 };
@@ -110,6 +116,7 @@ impl Catalog {
                     row,
                     mixer: mixer(id, source),
                     slots,
+                    group_complete,
                 })
             })
             .collect();
@@ -142,10 +149,15 @@ impl Catalog {
             .any(|track| track.id == id && Self::plays(track))
     }
 
-    pub(crate) fn can_cancel_slot(&self, id: TrackId) -> bool {
-        self.tracks
-            .iter()
-            .any(|track| track.id == id && (Self::plays(track) || track.kind == "group"))
+    pub(crate) fn session_target(&self, id: TrackId) -> bool {
+        self.tracks.iter().any(|track| {
+            track.id == id
+                && (Self::plays(track)
+                    || (track.group_complete
+                        && track.slots["k"]
+                            .as_array()
+                            .is_some_and(|ids| !ids.is_empty())))
+        })
     }
 
     pub(crate) fn choose_track(
@@ -186,6 +198,56 @@ impl Catalog {
             .map(|entry| entry.id)
             .or(track)
     }
+}
+
+// A group command applies to all its playable descendants. If the wire limit
+// hides any of them, leave the visible summary available but reject the command.
+fn group_members(
+    session: &ProjectSession,
+    tracks: &[Value],
+) -> BTreeMap<usize, (Vec<TrackId>, bool)> {
+    let mut groups: BTreeMap<_, _> = tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .enumerate()
+        .filter(|(_, track)| track["type"] == 3)
+        .map(|(index, _)| (index, (Vec::new(), true)))
+        .collect();
+    if groups.is_empty() {
+        return groups;
+    }
+    for (index, track) in tracks.iter().enumerate() {
+        if matches!(track["type"].as_i64(), Some(2 | 3)) {
+            continue;
+        }
+        let id = (index < MAX_TRACKS)
+            .then(|| session.track_id(index))
+            .flatten();
+        let mut child = track;
+        for _ in 0..tracks.len() {
+            let Some(parent) = child["groupId"]
+                .as_u64()
+                .and_then(|id| usize::try_from(id).ok())
+            else {
+                break;
+            };
+            let Some(parent_track) = tracks.get(parent).filter(|track| track["type"] == 3) else {
+                break;
+            };
+            if let Some((members, complete)) = groups.get_mut(&parent) {
+                if let Some(id) = id {
+                    if members.last() == Some(&id) {
+                        break;
+                    }
+                    members.push(id);
+                } else {
+                    *complete = false;
+                }
+            }
+            child = parent_track;
+        }
+    }
+    groups
 }
 
 fn instrument_supports_mpe(instrument: &Value) -> bool {
@@ -403,6 +465,27 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         "ls":loop_start,"le":loop_end,"can":session.can_undo()});
     let mix = json!({"t":"mix","ch":mixer_rows,"m":master});
     let ses = json!({"t":"ses","n":core.catalog.scenes,"tr":slots,"q":[],"sel":null});
+    let mut presentation_session = core
+        .extras
+        .iter()
+        .find(|extra| extra["t"] == "ses")
+        .cloned();
+    if let Some(rows) = presentation_session
+        .as_mut()
+        .and_then(|ses| ses["tr"].as_array_mut())
+    {
+        for row in rows {
+            if let Some(group) = slots
+                .iter()
+                .find(|slots| slots.get("k").is_some() && slots["id"] == row["id"])
+            {
+                row["k"] = group["k"].clone();
+                if group["partial"] == true {
+                    row["partial"] = json!(true);
+                }
+            }
+        }
+    }
     let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for peer in core.connections.values() {
         if let Some(device) = peer
@@ -455,7 +538,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             who.clone(),
             json!({"t":"lit","id":track,"n":lit}),
         ];
-        if !core.extras.iter().any(|extra| extra["t"] == "ses") {
+        if presentation_session.is_none() {
             packets.push(ses.clone());
         }
         packets.extend(
@@ -472,7 +555,13 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                     Some("clips") => peer.selection.screen == "Scenes",
                     _ => true,
                 })
-                .cloned(),
+                .map(|extra| {
+                    if extra["t"] == "ses" {
+                        presentation_session.as_ref().unwrap_or(extra).clone()
+                    } else {
+                        extra.clone()
+                    }
+                }),
         );
         let mut macro_frame = None;
         if core.controls.stamp == Some(stamp) {

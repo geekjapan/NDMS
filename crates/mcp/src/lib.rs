@@ -66,7 +66,8 @@ pub use mosaic_import::{
 };
 pub use plugin_tools::{ApprovedPlugin, PluginAddress, PluginEditorAction, PluginPermissions};
 pub use project_history::{
-    ProjectHistoryAction, ProjectHistoryView, ProjectVersion, VersionMetadata,
+    ProjectHistoryAction, ProjectHistoryView, ProjectVersion, VersionChanges, VersionMetadata,
+    VersionSidecar,
 };
 pub use sample_load::{PreparedSampleLoad, SampleDestination, SampleLoadRequest, SampleLoadWork};
 pub use server::McpServer;

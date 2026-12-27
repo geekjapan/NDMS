@@ -8,8 +8,12 @@ use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_number, validate_position, validate_span};
-use crate::identity::items;
+use crate::identity::{ClipPosition, items};
 use crate::{ClipId, ClipKind, ProjectSession, SessionError, TrackId};
+
+mod range;
+
+pub(crate) use range::{carve_range, paste_range};
 
 /// An arrangement clip captured from this project generation, independent of its source clip.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +28,7 @@ struct ClipboardData {
     articulation_map: Option<Value>,
     sample: Option<Sample>,
     take: Option<(Value, Sample)>,
+    range_automation: Option<range::AutomationSlice>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -58,8 +63,17 @@ impl ProjectSession {
             .ids
             .clip_position(clip)
             .ok_or(SessionError::UnknownClip(clip))?;
+        let clip = &self.document().manifest()["tracks"][pos.track][pos.kind.field()][pos.index];
+        self.capture_clip(pos, clip, None)
+    }
+
+    fn capture_clip(
+        &self,
+        pos: ClipPosition,
+        clip: &Value,
+        range_automation: Option<range::AutomationSlice>,
+    ) -> Result<ClipSnapshot, SessionError> {
         let track = &self.document().manifest()["tracks"][pos.track];
-        let clip = &track[pos.kind.field()][pos.index];
         let articulation_map = (pos.kind == ClipKind::Midi
             && items(&clip["notes"])
                 .iter()
@@ -80,6 +94,7 @@ impl ProjectSession {
             articulation_map,
             sample,
             take,
+            range_automation,
         })))
     }
 }

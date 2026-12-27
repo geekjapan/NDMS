@@ -44,6 +44,7 @@ pub struct Arrangement {
     pub pixels_per_beat: f64,
     pub follow: bool,
     pub selection: Option<Selection>,
+    pub(crate) master_selected: bool,
     removed_track_selection: Option<TrackId>,
     reveal_track: Option<TrackId>,
     initial_view: bool,
@@ -56,6 +57,7 @@ pub struct Arrangement {
     snap: bool,
     grid_bar_stride: u32,
     clipboard: Vec<ClipClipboard>,
+    range_clipboard: bool,
     clipboard_error: Option<&'static str>,
     paste_cursor: f64,
     playhead: f64,
@@ -69,6 +71,7 @@ impl Default for Arrangement {
             pixels_per_beat: 28.0,
             follow: false,
             selection: None,
+            master_selected: false,
             removed_track_selection: None,
             reveal_track: None,
             initial_view: true,
@@ -81,6 +84,7 @@ impl Default for Arrangement {
             snap: true,
             grid_bar_stride: 1,
             clipboard: Vec::new(),
+            range_clipboard: false,
             clipboard_error: None,
             paste_cursor: 0.0,
             playhead: 0.0,
@@ -147,7 +151,16 @@ pub(crate) struct ConsolidationSelection {
 
 impl Arrangement {
     pub fn select(&mut self, track: TrackId) {
-        self.selection = Some(Selection { track, clip: None });
+        self.select_track_or_master(Some(track));
+    }
+
+    pub(crate) fn select_master(&mut self) {
+        self.select_track_or_master(None);
+    }
+
+    fn select_track_or_master(&mut self, track: Option<TrackId>) {
+        self.selection = track.map(|track| Selection { track, clip: None });
+        self.master_selected = track.is_none();
         self.removed_track_selection = None;
         self.selected_clip = None;
         self.picked_alone = false;
@@ -311,45 +324,42 @@ impl Arrangement {
         })
     }
 
-    fn clipboard_scope<'a>(
+    fn range_tracks<'a>(
         &self,
         session: &ProjectSession,
         song: &'a Song,
-    ) -> Result<Vec<ClipTarget<'a>>, &'static str> {
-        let Some(range) = self.time_range else {
-            return Ok(self.selected_scope(session, song));
-        };
+        range: TimeRange,
+    ) -> Result<Vec<&'a Track>, &'static str> {
+        if range.stamp != session.stamp() {
+            return Err("The selected range has changed.");
+        }
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
-        let [start, end] = range.beats;
-        let mut result = Vec::new();
-        for (_, track) in song
+        Ok(song
             .tracks
             .iter()
-            .enumerate()
-            .filter(|(row, _)| range.covers(tracks, *row))
-        {
-            for (index, clip) in track
-                .clips
-                .iter()
-                .enumerate()
-                .filter(|(_, clip)| clip.start < end && clip.end > start)
-            {
-                if clip.start < start || clip.end > end {
-                    return Err(
-                        "Split the clips at the range edges before copying, cutting or deleting this range.",
-                    );
-                }
-                let id = clip_id(session, track, index)
-                    .ok_or("A clip in the selected range is no longer available.")?;
-                result.push(ClipTarget {
-                    id,
-                    index,
-                    track,
-                    clip,
+            .filter(|track| track.kind != "Return" && range.covers(tracks, track.number - 1))
+            .collect())
+    }
+
+    fn delete_range(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        range: TimeRange,
+        commands: &mut Vec<Command>,
+    ) {
+        match self.range_tracks(session, song, range) {
+            Ok(tracks) => {
+                commands.push(Command::CarveClipRange {
+                    tracks: clip_tracks(&tracks),
+                    bounds: range.beats,
+                    cut: false,
+                    manual_tempo: session.manual_tempo_bpm(),
                 });
+                self.clipboard_error = None;
             }
+            Err(error) => self.clipboard_error = Some(error),
         }
-        Ok(result)
     }
 
     pub(crate) fn has_clip_or_range_selection(&self) -> bool {
@@ -366,7 +376,8 @@ impl Arrangement {
             }
             ClipClipboardAction::Paste => !self.clipboard.is_empty() && self.selection.is_some(),
             ClipClipboardAction::PasteLinked => {
-                !self.clipboard.is_empty()
+                !self.range_clipboard
+                    && !self.clipboard.is_empty()
                     && self.selection.is_some()
                     && self
                         .clipboard
@@ -388,22 +399,68 @@ impl Arrangement {
             .track(selection.track)
             .ok_or("The selected track is no longer available.")?;
         if matches!(action, ClipClipboardAction::Cut | ClipClipboardAction::Copy) {
-            let targets = self.clipboard_scope(session, song)?;
+            let cut = action == ClipClipboardAction::Cut;
+            if let Some(range) = self.time_range {
+                let covered = self.range_tracks(session, song, range)?;
+                let anchor = covered
+                    .first()
+                    .ok_or("Select a track in the arrangement.")?;
+                let tracks = clip_tracks(&covered);
+                let snapshots = session
+                    .copy_arrangement_range(&tracks, range.beats)
+                    .map_err(
+                        |_| "The selected range could not be copied without losing clip data.",
+                    )?;
+                if snapshots.is_empty() {
+                    return Err("Select a clip to copy or cut.");
+                }
+                let clipboard = snapshots
+                    .into_iter()
+                    .map(|snapshot| {
+                        let track = song
+                            .track(snapshot.source_track())
+                            .ok_or("A clip in the selected range is no longer available.")?;
+                        Ok(ClipClipboard {
+                            source: None,
+                            row_offset: track.number - anchor.number,
+                            beat_offset: (snapshot.start_beat() - range.beats[0]).max(0.0),
+                            snapshot,
+                        })
+                    })
+                    .collect::<Result<_, &'static str>>()?;
+                let commands = if cut {
+                    vec![Command::CarveClipRange {
+                        tracks,
+                        bounds: range.beats,
+                        cut: true,
+                        manual_tempo: session.manual_tempo_bpm(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                if cut {
+                    session.preview(session.stamp(), &commands).map_err(
+                        |_| "The selected range could not be cut without losing clip data.",
+                    )?;
+                }
+                self.selection = Some(Selection {
+                    track: anchor.id,
+                    clip: None,
+                });
+                self.clipboard = clipboard;
+                self.range_clipboard = true;
+                return Ok(commands);
+            }
+            let targets = self.selected_scope(session, song);
             let first_row = targets
                 .iter()
                 .map(|target| target.track.number)
                 .min()
                 .ok_or("Select a clip to copy or cut.")?;
-            let first_beat = self.time_range.map_or_else(
-                || {
-                    targets
-                        .iter()
-                        .map(|target| target.clip.start)
-                        .fold(f64::INFINITY, f64::min)
-                },
-                |range| range.beats[0],
-            );
-            let cut = action == ClipClipboardAction::Cut;
+            let first_beat = targets
+                .iter()
+                .map(|target| target.clip.start)
+                .fold(f64::INFINITY, f64::min);
             self.clipboard = targets
                 .iter()
                 .map(|target| {
@@ -418,6 +475,7 @@ impl Arrangement {
                     })
                 })
                 .collect::<Result<_, &'static str>>()?;
+            self.range_clipboard = false;
             return Ok(targets
                 .iter()
                 .filter(|_| cut)
@@ -428,21 +486,29 @@ impl Arrangement {
             return Err("Copy a clip before pasting.");
         }
         let start = self.snap_beat(song, beat);
-        self.clipboard
-            .iter()
-            .map(|saved| {
-                let track = song
-                    .tracks
-                    .get(track.number - 1 + saved.row_offset)
-                    .ok_or("There are not enough arrangement tracks below the paste position.")?;
-                if !matches!(
-                    (saved.snapshot.kind(), track.kind),
-                    (ClipKind::Audio, "Audio") | (ClipKind::Midi, "MIDI")
-                ) {
-                    return Err("The paste needs matching arrangement track types.");
-                }
-                let start_beat = start + saved.beat_offset;
-                if action == ClipClipboardAction::PasteLinked {
+        let placements =
+            self.clipboard
+                .iter()
+                .map(|saved| {
+                    let track = song.tracks.get(track.number - 1 + saved.row_offset).ok_or(
+                        "There are not enough arrangement tracks below the paste position.",
+                    )?;
+                    if !matches!(
+                        (saved.snapshot.kind(), track.kind),
+                        (ClipKind::Audio, "Audio") | (ClipKind::Midi, "MIDI")
+                    ) {
+                        return Err("The paste needs matching arrangement track types.");
+                    }
+                    Ok((track.id, start + saved.beat_offset, saved))
+                })
+                .collect::<Result<Vec<_>, &'static str>>()?;
+        if action == ClipClipboardAction::PasteLinked {
+            if self.range_clipboard {
+                return Err("Linked paste requires copied MIDI clips.");
+            }
+            return placements
+                .into_iter()
+                .map(|(track, start_beat, saved)| {
                     let clip =
                         saved
                             .source
@@ -461,19 +527,30 @@ impl Arrangement {
                     }
                     Ok(Command::DuplicateClip {
                         clip,
-                        track: track.id,
+                        track,
                         start_beat,
                         linked: true,
                     })
-                } else {
-                    Ok(Command::PasteClip {
-                        track: track.id,
-                        start_beat,
-                        clip: saved.snapshot.clone(),
-                    })
-                }
+                })
+                .collect();
+        }
+        if self.range_clipboard {
+            return Ok(vec![Command::PasteClipRange {
+                clips: placements
+                    .into_iter()
+                    .map(|(track, start, saved)| (track, start, saved.snapshot.clone()))
+                    .collect(),
+                manual_tempo: session.manual_tempo_bpm(),
+            }]);
+        }
+        Ok(placements
+            .into_iter()
+            .map(|(track, start_beat, saved)| Command::PasteClip {
+                track,
+                start_beat,
+                clip: saved.snapshot.clone(),
             })
-            .collect()
+            .collect())
     }
 
     fn apply_clipboard(
@@ -818,18 +895,11 @@ impl Arrangement {
                             }
                         }
                     }
-                    if empty.has_focus() && self.time_range.is_some() && delete_pressed(ui) {
-                        match self.clipboard_scope(session, song) {
-                            Ok(targets) => {
-                                result.commands.extend(
-                                    targets
-                                        .into_iter()
-                                        .map(|target| Command::DeleteClip { clip: target.id }),
-                                );
-                                self.clipboard_error = None;
-                            }
-                            Err(error) => self.clipboard_error = Some(error),
-                        }
+                    if empty.has_focus()
+                        && let Some(range) = self.time_range
+                        && delete_pressed(ui)
+                    {
+                        self.delete_range(session, song, range, &mut result.commands);
                     }
                     if empty.has_focus()
                         && let Some(action) = clipboard_shortcut(ui)
@@ -844,6 +914,12 @@ impl Arrangement {
                     }
                     empty.context_menu(|ui| {
                         self.consolidation_menu(ui, &mut result.consolidate);
+                        if let Some(range) = self.time_range
+                            && ui.button("Delete selection").clicked()
+                        {
+                            self.delete_range(session, song, range, &mut result.commands);
+                            ui.close();
+                        }
                         for (action, label) in [
                             (ClipClipboardAction::Copy, "Copy selection"),
                             (ClipClipboardAction::Cut, "Cut selection"),
@@ -1256,6 +1332,7 @@ impl Arrangement {
                     self.picked_alone = modifiers.alt || alone.unwrap_or(false);
                 }
                 self.selected_clip = Some(id);
+                self.master_selected = false;
                 self.selection = Some(Selection {
                     track: track.id,
                     clip: Some(index),
@@ -1307,12 +1384,16 @@ impl Arrangement {
                 }
             }
             if delete_pressed(ui) {
-                commands.extend(
-                    self.selected_scope(session, song)
-                        .into_iter()
-                        .map(|target| Command::DeleteClip { clip: target.id }),
-                );
-                self.select(track.id);
+                if let Some(range) = self.time_range {
+                    self.delete_range(session, song, range, commands);
+                } else {
+                    commands.extend(
+                        self.selected_scope(session, song)
+                            .into_iter()
+                            .map(|target| Command::DeleteClip { clip: target.id }),
+                    );
+                    self.select(track.id);
+                }
             }
         }
         response.context_menu(|ui| {
@@ -1346,7 +1427,11 @@ impl Arrangement {
                     ui.close();
                 }
             }
-            if range {
+            if let Some(range) = self.time_range {
+                if ui.button("Delete selection").clicked() {
+                    self.delete_range(session, song, range, commands);
+                    ui.close();
+                }
                 return;
             }
             if matches!(clip.content, ClipContent::Midi(_)) {
@@ -1673,6 +1758,14 @@ struct ClipDrag {
     stamp: Stamp,
     edge: Option<TrimEdge>,
     anchor_beat: f64,
+}
+
+fn clip_tracks(tracks: &[&Track]) -> Vec<TrackId> {
+    tracks
+        .iter()
+        .filter(|track| matches!(track.kind, "Audio" | "MIDI"))
+        .map(|track| track.id)
+        .collect()
 }
 
 fn clipboard_shortcut(ui: &Ui) -> Option<ClipClipboardAction> {
@@ -2438,7 +2531,56 @@ mod tests {
     }
 
     #[test]
-    fn grouped_clipboard_and_partial_range_protect_all_source_clips() {
+    fn linked_paste_is_available_for_clip_copy_and_unavailable_for_whole_range_copy() {
+        let (session, ctx) = groups_fixture();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let track = song.tracks[4].id;
+        let mut arrangement = Arrangement {
+            selection: Some(Selection {
+                track,
+                clip: Some(0),
+            }),
+            ..Default::default()
+        };
+        arrangement
+            .clipboard_commands(&session, &song, 0., ClipClipboardAction::Copy)
+            .unwrap();
+        assert!(arrangement.clipboard_enabled(ClipClipboardAction::PasteLinked));
+        assert!(matches!(
+            arrangement
+                .clipboard_commands(&session, &song, 8., ClipClipboardAction::PasteLinked)
+                .unwrap()
+                .as_slice(),
+            [Command::DuplicateClip { linked: true, .. }]
+        ));
+
+        arrangement.time_range = Some(TimeRange {
+            rows: [4, 4],
+            beats: [2., 4.],
+            bypass: false,
+            stamp: session.stamp(),
+        });
+        arrangement
+            .clipboard_commands(&session, &song, 0., ClipClipboardAction::Copy)
+            .unwrap();
+        assert!(!arrangement.clipboard_enabled(ClipClipboardAction::PasteLinked));
+        assert!(
+            arrangement
+                .clipboard_commands(&session, &song, 8., ClipClipboardAction::PasteLinked)
+                .is_err()
+        );
+        assert!(matches!(
+            arrangement
+                .clipboard_commands(&session, &song, 8., ClipClipboardAction::Paste)
+                .unwrap()
+                .as_slice(),
+            [Command::PasteClipRange { .. }]
+        ));
+    }
+
+    #[test]
+    fn grouped_range_cut_keeps_outside_material_and_pastes_both_slices() {
         let (mut session, ctx) = groups_fixture();
         let assets = Assets::load(session.document(), &ctx);
         let song = Song::read(&session, &assets);
@@ -2453,24 +2595,31 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(
-            arrangement
-                .clipboard_commands(&session, &song, 0.0, ClipClipboardAction::Cut)
-                .is_err()
-        );
-        for row in [2, 3, 4] {
-            assert_eq!(array_of_clips(&session, row).len(), 1);
-        }
-        arrangement.time_range.as_mut().unwrap().beats = [2.0, 4.0];
+        let before = session.document().manifest().clone();
+        let commands = arrangement
+            .clipboard_commands(&session, &song, 0.0, ClipClipboardAction::Copy)
+            .unwrap();
+        assert!(commands.is_empty());
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!arrangement.clipboard_enabled(ClipClipboardAction::PasteLinked));
         let commands = arrangement
             .clipboard_commands(&session, &song, 0.0, ClipClipboardAction::Cut)
             .unwrap();
-        assert_eq!(commands.len(), 2);
         session.apply(session.stamp(), &commands).unwrap();
-        assert!(array_of_clips(&session, 2).is_empty() && array_of_clips(&session, 3).is_empty());
-        assert_eq!(array_of_clips(&session, 4).len(), 1);
+        for row in [2, 3] {
+            let [clip] = array_of_clips(&session, row) else {
+                panic!("expected one remainder")
+            };
+            assert_eq!(clip["startBeat"], 2);
+            assert_eq!(clip["lengthBeats"], 0.25);
+        }
+        assert_eq!(
+            array_of_clips(&session, 4)[0],
+            before["tracks"][4]["midiClips"][0]
+        );
         session.undo(session.stamp()).unwrap();
-        assert!(array_of_clips(&session, 2).len() == 1 && array_of_clips(&session, 3).len() == 1);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
         arrangement.select(song.tracks[4].id);
         assert!(
             arrangement
@@ -2483,7 +2632,9 @@ mod tests {
             .unwrap();
         session.apply(session.stamp(), &commands).unwrap();
         for row in [2, 3] {
-            assert_eq!(array_of_clips(&session, row)[1]["startBeat"], 6.0);
+            let clip = &array_of_clips(&session, row)[1];
+            assert_eq!(clip["startBeat"], 6.0);
+            assert_eq!(clip["lengthBeats"], 1.75);
         }
         session.undo(session.stamp()).unwrap();
         assert!(array_of_clips(&session, 2).len() == 1 && array_of_clips(&session, 3).len() == 1);

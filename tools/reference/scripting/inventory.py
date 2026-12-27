@@ -92,11 +92,13 @@ def ndms_api(root):
     source = Path(root, "crates/scripts/src")
     wire = (source / "wire.rs").read_text(encoding="utf-8")
     worker = (source / "worker.rs").read_text(encoding="utf-8")
-    require(worker, 'ctx.eval(include_str!("prelude.js"))',
+    require(" ".join(worker.split()), 'ctx.eval(include_str!("prelude.js"))',
             "state.local_run && state.project.shared_versions.is_some()", "let reads: Vec<_> = READ_OPERATIONS",
             'history_shared || *name != "list_versions"', 'commands.set("historyShared", history_shared)?',
             "let local_kits = if state.borrow().local_run", "crate::factory_kits::OPERATIONS",
-            "let edits: Vec<_> = EDIT_OPERATIONS.iter().chain(local_kits).collect()",
+            "let imports = if samples_shared && state.borrow().project.sample_import.is_some()",
+            "crate::sample_info::import::OPERATIONS",
+            "let edits: Vec<_> = EDIT_OPERATIONS .iter() .chain(local_kits) .chain(imports) .collect()",
             "serialize(&(edits, reads, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
             '"get_theme" => theme_file_available')
@@ -130,7 +132,8 @@ def ndms_api(root):
             or themes != {"list_themes", "get_theme"} or "get_session_selection" not in reads):
         raise ValueError("Unrecognized conditional read table")
     reads = unique([*reads, *computed])
-    edits = unique([*changes, *destroys, *kits])
+    imports = rust_entries((source / "sample_info/import.rs").read_text(encoding="utf-8"), "OPERATIONS")
+    edits = unique([*changes, *destroys, *kits, *imports])
     direct = list(DIRECT.finditer(prelude))
     registrations = unique([*(match[1] for match in direct), *computed])
     if edits & (reads | registrations):
@@ -151,6 +154,8 @@ def ndms_api(root):
     entries["get_session_selection"]["requires"] = "local run with session selection"
     entries["list_themes"]["requires"] = "local run with shared built-in appearance"
     entries["get_theme"]["requires"] = "local run with shared built-in theme templates"
+    for name in imports:
+        entries[name].update(source="crates/scripts/src/sample_info/import.rs", requires="sample approved for one local run")
     for name in kits:
         entries[name].update(source="crates/scripts/src/factory_kits.rs", requires="local run with factory kits")
     for name in samples:

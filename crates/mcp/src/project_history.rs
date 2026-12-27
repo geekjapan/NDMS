@@ -24,7 +24,7 @@ pub enum ProjectHistoryAction {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectVersion {
     id: String,
@@ -35,7 +35,53 @@ pub struct ProjectVersion {
     starred: bool,
     current: bool,
     can_open: bool,
-    changes: Option<()>,
+    changes: Option<VersionChanges>,
+}
+
+/// Public counts and known change categories from a shared history snapshot.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionChanges {
+    pub first: bool,
+    pub track_count: usize,
+    pub tracks_added: usize,
+    pub tracks_removed: usize,
+    pub tracks_renamed: usize,
+    pub tempo_from: Option<f64>,
+    pub tempo_to: Option<f64>,
+    #[serde(serialize_with = "serialize_meter")]
+    pub meter_from: Option<(u32, u32)>,
+    #[serde(serialize_with = "serialize_meter")]
+    pub meter_to: Option<(u32, u32)>,
+    pub edited: usize,
+    pub sound: usize,
+    pub mix: usize,
+    pub new_audio: usize,
+    pub other: Vec<VersionSidecar>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum VersionSidecar {
+    #[serde(rename = "sections")]
+    Sections,
+    #[serde(rename = "MIDI map")]
+    MidiMap,
+    #[serde(rename = "modular layout")]
+    ModularLayout,
+    #[serde(rename = "freeze")]
+    Freeze,
+}
+
+fn serialize_meter<S: serde::Serializer>(
+    meter: &Option<(u32, u32)>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match meter {
+        Some((numerator, denominator)) => {
+            serializer.collect_str(&format_args!("{numerator}/{denominator}"))
+        }
+        None => serializer.serialize_none(),
+    }
 }
 
 pub struct VersionMetadata<'a> {
@@ -50,6 +96,11 @@ pub struct VersionMetadata<'a> {
 }
 
 impl ProjectVersion {
+    pub fn with_changes(mut self, changes: Option<VersionChanges>) -> Self {
+        self.changes = changes;
+        self
+    }
+
     /// Publish only opaque identities and safe display text, never the bundle or asset paths.
     pub fn from_metadata(metadata: VersionMetadata<'_>) -> Option<Self> {
         if !is_id(metadata.id) || metadata.parent.is_some_and(|id| !is_id(id)) {
@@ -231,6 +282,7 @@ mod tests {
             can_open: true,
         })
         .unwrap();
+        assert!(json!(version)["changes"].is_null());
         let mut view = ProjectHistoryView {
             stamp: Stamp {
                 generation: 1,

@@ -243,6 +243,7 @@ enum Action {
     PlayStop,
     Stop,
     Seek(f64),
+    TapTempo(f64),
     Undo,
     Redo,
     AddTrack(ndms_session::Stamp, arrangement::add_track::AddTrack),
@@ -251,6 +252,7 @@ enum Action {
     ReenableAutomation,
     DeviceEditorEdit(devices_editor::DeviceEditorEdit),
     SelectTrack(TrackId),
+    SelectMixerMaster(u64),
     Rename,
     DeviceWindow,
     Recovery,
@@ -346,12 +348,15 @@ struct Desktop {
     show_welcome: bool,
     consolidation: Option<PendingConsolidation>,
     playback: Playback,
+    tap_tempo: ndms_transport::TapTempo,
+    tap_tempo_until: f64,
     devices: Devices,
     midi_monitor: midi_monitor::Monitor,
     recovery: Option<RecoverySession>,
     recovery_offer: Option<RecoveryInfo>,
     autosave_at: Option<Instant>,
-    recent: Vec<PathBuf>,
+    recent: Vec<workspace_ui::RecentProject>,
+    recent_selection: usize,
     modal: Option<Modal>,
     inspector: Inspector,
     notice: Option<Notice>,
@@ -496,12 +501,18 @@ impl Desktop {
             workspace: None,
             show_welcome: false,
             playback: Playback::default(),
+            tap_tempo: ndms_transport::TapTempo::default(),
+            tap_tempo_until: 0.0,
             devices: Devices::default(),
             midi_monitor: midi_monitor::Monitor::default(),
             recovery: None,
             recovery_offer: None,
             autosave_at: None,
-            recent,
+            recent: recent
+                .into_iter()
+                .map(workspace_ui::RecentProject::new)
+                .collect(),
+            recent_selection: 0,
             modal: None,
             inspector: Inspector::default(),
             notice: None,
@@ -585,9 +596,11 @@ impl Desktop {
     }
 
     fn remember(&mut self, path: PathBuf) {
-        self.recent.retain(|entry| entry != &path);
-        self.recent.insert(0, path);
-        self.recent.truncate(8);
+        self.recent.retain(|entry| entry.path != path);
+        self.recent
+            .insert(0, workspace_ui::RecentProject::new(path));
+        self.recent.truncate(10);
+        self.recent_selection = 0;
     }
 
     fn replace(&mut self, document: ProjectDocument, ctx: &Context) {
@@ -609,6 +622,8 @@ impl Desktop {
             export.cancel();
         }
         self.playback.replace_project();
+        self.tap_tempo.reset();
+        self.tap_tempo_until = 0.0;
         self.browser.cancel_or_reset();
         self.device_editor.reset_project();
         self.reset_connections();
@@ -1105,6 +1120,19 @@ impl Desktop {
             self.autosave_at = None;
             self.clear_snapshot();
         }
+    }
+
+    fn can_tap_tempo(&self) -> bool {
+        self.workspace.is_some()
+            && !self.show_welcome
+            && !self.exit_approved
+            && self.modal.is_none()
+            && self.pending_project_save.is_none()
+            && !self.settings.is_open()
+            && !self.ime_active
+            && !self.ime_input
+            && !self.recording.capturing()
+            && self.after_export.is_none()
     }
 
     fn play_ready(&self) -> bool {
@@ -1864,6 +1892,30 @@ impl Desktop {
                     workspace.arrangement.select_added_track(track);
                 }
             }
+            Action::TapTempo(time) => {
+                if !self.can_tap_tempo() {
+                    return;
+                }
+                if time >= self.tap_tempo_until {
+                    self.tap_tempo.reset();
+                }
+                self.tap_tempo_until = time + 3.0;
+                let bpm = self.tap_tempo.tap(time * 1000.0);
+                ctx.request_repaint();
+                if let Some(bpm) = bpm {
+                    let mut applied = false;
+                    self.edit(ctx, |session| {
+                        let result =
+                            session.apply_manual(session.stamp(), &[Command::SetTempo { bpm }]);
+                        applied = result.is_ok();
+                        result
+                    });
+                    if applied {
+                        let label = self.settings.preview().language.text("Tap tempo");
+                        self.status(format!("{label} · {bpm:.0} BPM"));
+                    }
+                }
+            }
             Action::Commands(commands) => {
                 if !commands.is_empty() {
                     self.edit(ctx, |session| {
@@ -1890,6 +1942,12 @@ impl Desktop {
                     });
                     if !accepted {
                         self.reject_duplicate(&commands);
+                    } else if let [Command::MoveDeviceToTrack { track, .. }] = commands.as_slice()
+                        && let Some(workspace) = &mut self.workspace
+                    {
+                        workspace.arrangement.select(*track);
+                        self.device_editor.close_window();
+                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
                     }
                 }
             }
@@ -1915,6 +1973,14 @@ impl Desktop {
                 {
                     workspace.arrangement.select(track);
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
+                }
+            }
+            Action::SelectMixerMaster(generation) => {
+                if let Some(workspace) = &mut self.workspace
+                    && workspace.session.stamp().generation == generation
+                {
+                    workspace.arrangement.select_master();
+                    ctx.request_repaint();
                 }
             }
             Action::Rename => {
@@ -2514,8 +2580,10 @@ impl eframe::App for Desktop {
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
             }
+            let master_pan = mixer::take_master_pan_preview(ctx, workspace.session.stamp())
+                .filter(|_| !self.device_editing_blocked());
             self.playback
-                .apply_mix_previews(&workspace.session, &previews);
+                .apply_mix_previews(&workspace.session, &previews, master_pan);
         }
         #[cfg(any(
             target_os = "macos",
@@ -2580,7 +2648,8 @@ impl eframe::App for Desktop {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, "recent", &self.recent);
+        let recent: Vec<_> = self.recent.iter().map(|project| &project.path).collect();
+        eframe::set_value(storage, "recent", &recent);
         eframe::set_value(storage, "preferences", &self.settings.current);
         eframe::set_value(
             storage,

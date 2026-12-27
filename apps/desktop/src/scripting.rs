@@ -87,6 +87,7 @@ struct Review {
     share_source: bool,
     share_versions: Option<Arc<()>>,
     share_samples: Option<Arc<SamplePublication>>,
+    sample_import: Option<samples::Selection>,
 }
 
 pub(crate) struct SourceShare<'a> {
@@ -258,6 +259,7 @@ impl Review {
             share_source: false,
             share_versions: None,
             share_samples: None,
+            sample_import: None,
         })
     }
 
@@ -283,6 +285,7 @@ impl Review {
         self.share_source = false;
         self.share_versions = None;
         self.share_samples = None;
+        self.sample_import = None;
         if let Some(host) = self.approval.take() {
             host.revoke(self.bundle.fingerprint());
         }
@@ -334,12 +337,13 @@ impl ScriptPanel {
             self.reset();
             self.scope = Some((generation, root.to_path_buf()));
         }
-        if self.review.as_mut().is_some_and(|review| {
-            review
+        if let Some(review) = &mut self.review
+            && review
                 .share_samples
                 .take_if(|scope| !scope.is_current())
                 .is_some()
-        }) {
+        {
+            review.sample_import = None;
             self.stop_event_watch();
             self.confirmation = None;
             self.feedback = None;
@@ -421,11 +425,10 @@ impl ScriptPanel {
     pub(crate) fn suspend_interaction(&mut self) {
         self.stop_event_watch();
         self.confirmation = None;
-        if self
-            .review
-            .as_mut()
-            .is_some_and(|review| review.share_samples.take().is_some())
+        if let Some(review) = &mut self.review
+            && review.share_samples.take().is_some()
         {
+            review.sample_import = None;
             self.feedback = None;
         }
         if let Some(run) = &mut self.pending
@@ -455,6 +458,7 @@ impl ScriptPanel {
         session: &ProjectSession,
         mcp_scripting_available: bool,
         mcp_server: Option<&McpServer>,
+        analysis: &crate::analysis::AnalysisPanel,
     ) -> Option<ScriptAction> {
         self.sync_project(session);
         if !self.kept.is_empty() {
@@ -671,12 +675,18 @@ impl ScriptPanel {
                         .on_hover_text("Applies to local runs and event watches. Only shared labels, metadata and opaque references are returned.")
                         .changed()
                     {
+                        review.sample_import = None;
                         review.share_samples = share.then(|| Arc::new(publication));
                         if !share {
                             self.watch = None;
                             self.confirmation = None;
                             self.feedback = None;
                         }
+                    }
+                    if let Some(scope) = &review.share_samples {
+                        ui.add_enabled_ui(enabled && !busy, |ui| {
+                            samples::choose(ui, scope, analysis, &mut review.sample_import);
+                        });
                     }
                 }
             }
@@ -1172,6 +1182,10 @@ impl ScriptPanel {
                         .map_err(|error| format!("Invalid script arguments. {error}"))?;
                     host.prepare_bundle(session, &review.bundle, arguments)
                         .and_then(|run| samples::attach(run, review.share_samples.as_ref()))
+                        .and_then(|run| match review.sample_import.take() {
+                            Some(selection) => selection.attach(run),
+                            None => Ok(run),
+                        })
                 }
                 .and_then(|run| run.with_transport(session, transport))
                 .map_err(|error| error.to_string())?;

@@ -25,6 +25,9 @@ impl ScriptRun {
         snapshot: String,
         is_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, ScriptError> {
+        if self.sample_import.is_some() {
+            return Err(ScriptError::Input("sample approval is tied to its catalog"));
+        }
         if !supports_samples(&self.request.mode) {
             return Err(ScriptError::Input(
                 "sample catalog is unavailable for this script run",

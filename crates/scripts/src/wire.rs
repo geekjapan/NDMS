@@ -175,6 +175,10 @@ pub(crate) enum Edit {
         edit: ndms_session::twin::TwinEdit,
     },
     AddAudioTrack {},
+    AddSamplerTrack(crate::sample_info::import::Args),
+    AddGrainTrack(crate::sample_info::import::Args),
+    LoadSamplerSample(crate::sample_info::import::Args),
+    LoadGrainSample(crate::sample_info::import::Args),
     AddDrumKitTrack {
         kit_id: String,
     },
@@ -1656,6 +1660,10 @@ impl Edit {
             self,
             Self::ApplyFactoryPreset { .. }
                 | Self::ApplyFactoryPresetInPlace { .. }
+                | Self::AddSamplerTrack(_)
+                | Self::AddGrainTrack(_)
+                | Self::LoadSamplerSample(_)
+                | Self::LoadGrainSample(_)
                 | Self::AddDrumKitTrack { .. }
                 | Self::AddRhythmKitTrack { .. }
                 | Self::CreateMidiOutputRole { .. }
@@ -1916,6 +1924,10 @@ impl Edit {
             Self::SetExternalMidiRole { .. } => {
                 unreachable!("handled External MIDI role assignment")
             }
+            Self::AddSamplerTrack(_)
+            | Self::AddGrainTrack(_)
+            | Self::LoadSamplerSample(_)
+            | Self::LoadGrainSample(_) => unreachable!("handled sample assignment"),
             Self::AddDrumKitTrack { .. } | Self::AddRhythmKitTrack { .. } => {
                 unreachable!("handled factory kit track edit")
             }

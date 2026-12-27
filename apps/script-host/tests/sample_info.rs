@@ -463,3 +463,193 @@ fn ungrouping_embedded_pcm_never_reports_a_missing_or_stale_prepared_sample() {
         assert_eq!(session.document().manifest(), &before);
     }
 }
+
+fn shared_catalog() -> String {
+    json!([[{"id":"a1","name":"Sample 1","kind":"Unknown","bpm":0.0,"key":null,"duration_sec":0.1,"bpm_source":"Unknown","timbre":null}],0]).to_string()
+}
+
+fn approved_import(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    source: &str,
+    current: impl Fn() -> bool + Send + 'static,
+) -> ndms_scripts::ScriptRun {
+    host.approve(Fingerprint::of(source).unwrap());
+    host.prepare(session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), current)
+        .unwrap()
+        .with_sample_import("ndms-sample:a1".into(), Some(53), || {
+            Ok(audio(1, 48_000, 4800))
+        })
+        .unwrap()
+}
+
+#[test]
+fn local_sample_assignment_shares_only_one_reference_and_undoes_the_complete_run() {
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([])));
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change', run() {
+            const {path} = nota.search_samples({}).samples[0];
+            const a = nota.add_sampler_track({path, rootNote:41});
+            const b = nota.add_grain_track({path, detectRoot:true});
+            const sampler = () => nota.get_sampler_info({trackId:a});
+            const grain = () => nota.get_grain_info({trackId:b});
+            const before = [sampler(), grain()];
+            if (!nota.load_sampler_sample({trackId:a, path, detectRoot:true}) ||
+                !nota.load_grain_sample({trackId:b, path, rootNote:47})) throw Error('load failed');
+            return {before, names:nota.get_overview().tracks.map(t => t.name), after:[sampler(),grain()], safety:nota.list().filter(t =>
+                ['add_sampler_track','load_sampler_sample','add_grain_track','load_grain_sample'].includes(t.name)
+            ).map(t=>t.safety), fields:nota.describe('add_sampler_track').required};
+        }});
+    "#;
+    let original = session.document().manifest().clone();
+    let run = approved_import(&host, &session, source, || true);
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    let result = host.commit(&mut session, staged, &cancel).unwrap().result;
+    assert_eq!(result["before"][0]["rootNote"], 41);
+    assert_eq!(result["before"][1]["rootNote"], 53);
+    assert_eq!(
+        result["safety"],
+        json!(["change", "change", "change", "change"])
+    );
+    assert_eq!(result["fields"], json!(["path"]));
+    for (index, kind, root) in [
+        (0, SampleInstrumentKind::Sampler, 53),
+        (1, SampleInstrumentKind::Grain, 47),
+    ] {
+        let saved = session
+            .sample_instrument_info(session.track_id(index).unwrap(), kind)
+            .unwrap()
+            .unwrap();
+        let report = &result["after"][index];
+        assert_eq!(
+            result["names"][index],
+            session.document().manifest()["tracks"][index]["name"]
+        );
+        assert_eq!(saved.root, root);
+        assert_eq!(report["rootNote"], root);
+        assert_eq!(report["sampleId"], saved.sample_id);
+        assert_eq!(report["loop"], saved.loop_enabled);
+        assert_eq!(report["frames"], 4800);
+        assert_eq!(report["name"], if index == 0 { "Sample 1" } else { "" });
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn script_sample_loading_requires_current_per_run_audio_approval_and_valid_destinations() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([])));
+    let cancel = Cancellation::default();
+    let stamp = session.stamp();
+    let source = r#"tool({can:'change', run() {
+        if (typeof nota.add_sampler_track === 'undefined')
+            return nota.list().some(t=>t.name === 'load_grain_sample');
+        return nota.add_sampler_track({path:'ndms-sample:a1'});
+    }});"#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let run = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), || true)
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result,
+        false
+    );
+    let unknown = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), || true)
+        .unwrap();
+    assert!(
+        unknown
+            .with_sample_import("ndms-sample:absent".into(), None, || unreachable!())
+            .is_err()
+    );
+    let approved = approved_import(&host, &session, source, || true);
+    assert!(
+        approved
+            .with_shared_samples(shared_catalog(), || true)
+            .is_err()
+    );
+    for extra in [
+        "nota.add_sampler_track({path:'ndms-sample:unknown'})",
+        "nota.load_sampler_sample({trackId:id,path:'/private/file.wav'})",
+        "nota.load_grain_sample({trackId:id,path})",
+        "nota.add_grain_track({path,rootNote:128})",
+        "nota.add_sampler_track({path,trackId:id})",
+        "nota.load_sampler_sample({path})",
+        "nota.add_grain_track({path,unexpected:1})",
+    ] {
+        let body = format!(
+            "tool({{can:'change',run(){{const path='ndms-sample:a1'; const id=nota.add_sampler_track({{path}});try{{{extra}}}catch{{}}}}}});"
+        );
+        let run = approved_import(&host, &session, &body, || true);
+        assert!(host.execute(run, &cancel).is_err(), "{extra}");
+    }
+    let current = Arc::new(AtomicBool::new(true));
+    let lease = current.clone();
+    let run = approved_import(&host, &session, source, move || {
+        lease.load(Ordering::Acquire)
+    });
+    let staged = host.execute(run, &cancel).unwrap();
+    current.store(false, Ordering::Release);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn replacing_legacy_and_empty_stateful_samplers_reads_the_new_receipt_and_actual_loop() {
+    let host = host();
+    let mut state = vec![0; 24 + 8 * 4];
+    state[..4].copy_from_slice(b"SLC1");
+    state[24 + 7 * 4..].copy_from_slice(&0.5_f32.to_le_bytes());
+    let (song, reference) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+    let original = audio(1, 48_000, 128);
+    let song = song.with_prepared_audio_asset(original.clone()).unwrap();
+    let mut manifest = song.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"instrument":{"kind":1,"sampler":{"sample":original.path(),"loop":true}}},
+        {"type":1,"instrument":{"kind":1,"state":reference}}
+    ]);
+    let mut session = ProjectSession::new(song.with_manifest(manifest).unwrap());
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change', run(){
+            const {path} = nota.search_samples({}).samples[0];
+            const results = [];
+            for (const {id:trackId} of nota.get_overview().tracks) {
+                nota.load_sampler_sample({trackId,path});
+                results.push(nota.get_sampler_info({trackId}));
+            }
+            return results;
+        }});
+    "#;
+    let staged = host
+        .execute(approved_import(&host, &session, source, || true), &cancel)
+        .unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap().result;
+    for i in 0..2 {
+        let saved = session
+            .sample_instrument_info(session.track_id(i).unwrap(), SampleInstrumentKind::Sampler)
+            .unwrap()
+            .unwrap();
+        assert!(saved.loop_enabled);
+        assert_eq!(result[i]["loop"], saved.loop_enabled);
+        assert_eq!(result[i]["sampleId"], saved.sample_id);
+        assert_eq!(result[i]["frames"], 4800);
+    }
+}

@@ -45,6 +45,7 @@ pub struct Snapshot {
     pub sample_rate: u32,
     pub playing: bool,
     pub peak: [f32; 2],
+    pub master_controls: [f32; 2],
     pub rejected: u64,
     /// A panic stopped the endpoint. Rebuild the endpoint to resume.
     pub faulted: bool,
@@ -55,6 +56,7 @@ pub struct Snapshot {
     pub active_scene: Option<usize>,
     pub pending_scene_frame: Option<u64>,
     pub session_audio_available: bool,
+    pub session_slots_active: bool,
     pub session_available: bool,
     pub scene_readiness: Result<(), SceneError>,
     pub session_beat: f64,
@@ -124,6 +126,7 @@ impl Graph {
             sample_rate: renderer.sample_rate(),
             playing,
             peak,
+            master_controls: renderer.master_controls(),
             rejected: 0,
             faulted,
             render_faulted,
@@ -144,6 +147,7 @@ impl Graph {
                 None
             },
             session_audio_available: session_valid && renderer.session_audio_available(),
+            session_slots_active: session_valid && renderer.has_active_or_pending_slots(),
             session_available: session_valid && renderer.session_available(),
             scene_readiness: if session_valid {
                 renderer.scene_readiness()
@@ -202,7 +206,7 @@ impl Graph {
 }
 
 impl Snapshot {
-    fn words(self) -> [u64; 16] {
+    fn words(self) -> [u64; 17] {
         let packed_meter = self.session_meter.map_or(0, |meter| {
             (u64::from(meter.numerator) << 16) | (u64::from(meter.denominator) << 24)
         });
@@ -217,6 +221,7 @@ impl Snapshot {
             | (u64::from(self.session_available) << 8)
             | (u64::from(self.scene_readiness.is_ok()) << 9)
             | (u64::from(self.scene_readiness == Err(SceneError::IncompatibleClock)) << 10)
+            | (u64::from(self.session_slots_active) << 11)
             | packed_meter;
         [
             self.stamp.generation,
@@ -235,10 +240,12 @@ impl Snapshot {
             self.hosted_underruns,
             self.hosted_late_blocks,
             self.hosted_pipeline_frames,
+            u64::from(self.master_controls[0].to_bits())
+                | (u64::from(self.master_controls[1].to_bits()) << 32),
         ]
     }
 
-    fn update_from_words(&mut self, words: [u64; 16]) {
+    fn update_from_words(&mut self, words: [u64; 17]) {
         let [
             generation,
             revision,
@@ -256,6 +263,7 @@ impl Snapshot {
             hosted_underruns,
             hosted_late_blocks,
             hosted_pipeline_frames,
+            master_controls,
         ] = words;
         self.stamp = GraphStamp {
             generation,
@@ -263,12 +271,17 @@ impl Snapshot {
         };
         self.position = position;
         self.peak = [f32::from_bits(left as u32), f32::from_bits(right as u32)];
+        self.master_controls = [
+            f32::from_bits(master_controls as u32),
+            f32::from_bits((master_controls >> 32) as u32),
+        ];
         self.playing = flags & 1 != 0;
         self.faulted = flags & 2 != 0;
         self.render_faulted = flags & 32 != 0;
         self.session_audio_available = flags & 64 != 0;
         self.hosted_callback_exceeds_pipeline = flags & 128 != 0;
         self.session_available = flags & 256 != 0;
+        self.session_slots_active = flags & 2048 != 0;
         self.scene_readiness = if flags & 512 != 0 {
             Ok(())
         } else if flags & 1024 != 0 {
@@ -401,7 +414,7 @@ impl Intent {
 
 struct Shared {
     intent: Mailbox<8>,
-    snapshot: Mailbox<16>,
+    snapshot: Mailbox<17>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
     session_closed: AtomicBool,
@@ -823,6 +836,32 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueSlot { track, scene })
     }
 
+    pub fn queue_slot_group(
+        &mut self,
+        stamp: GraphStamp,
+        group: usize,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::QueueSlotGroup { group, scene })
+    }
+
+    /// Drain all receipts first. A later stop or cancellation can withdraw the last launch.
+    pub fn play_after_group_launch(&mut self, stamp: GraphStamp) -> bool {
+        let Some((accepted, seek)) = self.session.take_group_start() else {
+            return false;
+        };
+        if self.intent.playing
+            || stamp != accepted
+            || self.intent.stamp != accepted
+            || self.intent.seek_version != seek
+            || !self.shared.accepting_graphs.load(Acquire)
+        {
+            return false;
+        }
+        self.play();
+        true
+    }
+
     pub fn queue_slot_with_velocity(
         &mut self,
         stamp: GraphStamp,
@@ -874,6 +913,14 @@ impl Control {
         track: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         self.submit_session(stamp, SessionCommand::StopSlot(track))
+    }
+
+    pub fn stop_slot_group(
+        &mut self,
+        stamp: GraphStamp,
+        group: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::StopSlotGroup(group))
     }
 
     pub fn stop_scene(
@@ -1005,6 +1052,7 @@ impl Control {
             snapshot.pending_scene_frame = None;
             snapshot.session_audio_available = false;
             snapshot.session_available = false;
+            snapshot.session_slots_active = false;
             snapshot.scene_readiness = Err(SceneError::Unavailable);
             snapshot.session_beat = 0.0;
             snapshot.session_bpm = 0.0;
@@ -1389,7 +1437,13 @@ impl AudioEndpoint {
                 });
                 outcome
             };
-            self.session.acknowledge(request, outcome);
+            let has_stopped_slots = !self.playing
+                && !self.faulted
+                && self.active.as_ref().is_some_and(|graph| {
+                    !graph.renderer.faulted() && graph.renderer.has_active_or_pending_slots()
+                });
+            self.session
+                .acknowledge(request, outcome, has_stopped_slots);
             if self.faulted {
                 break;
             }

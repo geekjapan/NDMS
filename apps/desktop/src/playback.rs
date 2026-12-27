@@ -1507,7 +1507,7 @@ impl Playback {
         if let Some(action) = &self.device_action {
             action.cancel_if_stale(output.control(), session);
         }
-        poll_studio(
+        if poll_studio(
             output.control(),
             session,
             &mut self.studio_requests,
@@ -1515,7 +1515,10 @@ impl Playback {
             &mut self.scene_snapshot,
             &mut self.slots,
             &mut self.error,
-        );
+        ) {
+            self.external_midi.playing(true);
+            self.playing = true;
+        }
         request_slot_state(output.control(), session, snapshot, &mut self.slot_cursor);
         let Snapshot {
             playing,
@@ -1587,7 +1590,8 @@ impl Playback {
             self.peak = [0.0; 2];
         } else if self.playing {
             if playing {
-                let session_active = snapshot.active_scene.is_some()
+                let session_active = snapshot.session_slots_active
+                    || snapshot.active_scene.is_some()
                     || snapshot.pending_scene.is_some()
                     || self
                         .slots
@@ -1686,6 +1690,12 @@ impl Playback {
         self.stereo_gate.set_enabled(enabled);
     }
 
+    pub(crate) fn mixer_master_controls(&self, session: &ProjectSession) -> Option<[f32; 2]> {
+        self.studio_ready(session)
+            .then_some(self.snapshot?)
+            .map(|snapshot| snapshot.master_controls)
+    }
+
     pub(crate) fn mixer_stereo(&self, session: &ProjectSession) -> Option<&StereoReadback> {
         let (graph, stereo) = self.stereo.as_ref()?;
         (*graph == stamp(session)
@@ -1762,10 +1772,18 @@ impl Playback {
             }
             return Err("Wait for a current audio graph before sending Session actions.".into());
         }
+        let is_group = |index: usize| session.document().manifest()["tracks"][index]["type"] == 3;
+        let mut start_on_submit = matches!(action, StudioPlayback::LaunchScene(_));
         let request = match action {
             StudioPlayback::LaunchScene(scene) => control.queue_scene(expected, scene),
             StudioPlayback::LaunchSlot { track, scene } => {
-                control.queue_slot(expected, map_track(track)?, scene)
+                let index = map_track(track)?;
+                if is_group(index) {
+                    control.queue_slot_group(expected, index, scene)
+                } else {
+                    start_on_submit = true;
+                    control.queue_slot(expected, index, scene)
+                }
             }
             StudioPlayback::CancelScene(scene) => control.cancel_scene_if_pending(expected, scene),
             StudioPlayback::CancelSlot { track, scene } => {
@@ -1775,17 +1793,19 @@ impl Playback {
             StudioPlayback::ReleaseSlot { track, scene } => {
                 control.release_slot(expected, map_track(track)?, scene)
             }
-            StudioPlayback::StopSlot(track) => control.stop_slot(expected, map_track(track)?),
+            StudioPlayback::StopSlot(track) => {
+                let index = map_track(track)?;
+                if is_group(index) {
+                    control.stop_slot_group(expected, index)
+                } else {
+                    control.stop_slot(expected, index)
+                }
+            }
             StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
         }
         .map_err(|error| error.to_string())?;
         self.studio_requests.insert(request, None);
-        if !current.playing
-            && matches!(
-                action,
-                StudioPlayback::LaunchScene(_) | StudioPlayback::LaunchSlot { .. }
-            )
-        {
+        if !current.playing && start_on_submit {
             self.external_midi.playing(true);
             control.play();
             self.playing = true;
@@ -2109,7 +2129,7 @@ fn poll_studio(
     scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
     error: &mut Option<String>,
-) {
+) -> bool {
     while let Some(receipt) = control.poll_session_receipt() {
         if device_actions::Pending::finish_if_matched(device_action, session, receipt) {
             continue;
@@ -2174,6 +2194,7 @@ fn poll_studio(
             _ => {}
         }
     }
+    control.play_after_group_launch(stamp(session))
 }
 
 fn request_slot_state(

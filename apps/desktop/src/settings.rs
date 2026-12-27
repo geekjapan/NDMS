@@ -320,6 +320,8 @@ impl Language {
             "Play needs a supported audio arrangement" => "再生には対応する音声アレンジが必要です",
             "Stop and rewind" => "停止して先頭に戻る",
             "Tempo" => "テンポ",
+            "Tap tempo" => "タップテンポ",
+            "Tap the beat to set the tempo" => "拍に合わせてタップしてテンポを設定",
             "Re-enable automation" => "オートメーションを再有効化",
             "Beat" => "拍",
             "Add track" => "トラックを追加",
@@ -339,6 +341,7 @@ impl Language {
                 "Nota プロジェクトを選ぶと、アレンジとミックスを表示できます。"
             }
             "Recent projects" => "最近のプロジェクト",
+            "No recent projects" => "最近のプロジェクトはありません",
             "Project format" => "プロジェクト形式",
             "Arrangement clips" => "アレンジのクリップ",
             "Bundle" => "バンドル",

@@ -20,6 +20,9 @@ mod count_in;
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
 
+#[path = "exchange/group_slots.rs"]
+mod group_slots;
+
 #[path = "exchange/pan_law.rs"]
 mod pan_law;
 
@@ -1089,6 +1092,41 @@ fn live_faders_override_a_block_and_return_to_the_prepared_mix_without_allocatin
     control.publish(revision(1), prepare()).unwrap();
     assert!(!control.preview_mix(FIRST, &[(track, 0.0)]));
     assert_eq!(process(&mut control), original);
+}
+
+#[test]
+fn master_pan_preview_and_readback_follow_the_automation_until_canceled() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    manifest["master"]["automation"] =
+        json!([{"target": 1, "points": [{"beat": 0.0, "value": 1.0}]}]);
+    let document = source.with_manifest(manifest).unwrap();
+    let renderer = Renderer::prepare(&document, RATE).unwrap();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    let mut frames = [[0.0; 2]; 576];
+    control.play();
+    let mut process = |control: &mut ndms_realtime::Control| {
+        control.seek(0);
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        (
+            [frames[257][0], frames[513][1]],
+            control.snapshot().master_controls,
+        )
+    };
+    let (right, controls) = process(&mut control);
+    assert_eq!(controls, [1.0, 1.0]);
+    assert!(right[0].abs() < 1e-7 && right[1] < 0.0);
+
+    let master_pan = MixTarget::Pan(NodeId::Master);
+    assert!(control.preview_mix(FIRST, &[(master_pan, -1.0)]));
+    let (left, controls) = process(&mut control);
+    assert_eq!(controls, [-1.0, 1.0]);
+    assert!(left[0] > 0.0 && left[1].abs() < 1e-7);
+    assert!(!control.preview_mix(FIRST, &[(master_pan, 1.5)]));
+    assert_eq!(process(&mut control), (left, controls));
+
+    control.clear_mix_previews();
+    assert_eq!(process(&mut control), (right, [1.0, 1.0]));
 }
 
 #[test]

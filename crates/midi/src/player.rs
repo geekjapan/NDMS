@@ -674,6 +674,18 @@ impl MidiPlayer {
         scheduled
     }
 
+    pub fn validate_slot_target(
+        &self,
+        timeline: &MidiTimeline,
+        track: usize,
+        scene: Option<usize>,
+    ) -> Result<(), MidiError> {
+        if let Some(scene) = scene.filter(|&scene| scene >= self.scene_count) {
+            return Err(MidiError::Scene(scene));
+        }
+        self.launchable_track(timeline, track).map(|_| ())
+    }
+
     fn launchable_track<'a>(
         &self,
         timeline: &'a MidiTimeline,
@@ -932,6 +944,17 @@ impl MidiPlayer {
     pub fn wrap_arrangement(&mut self, landing: u64, indexed_seam: Option<u64>) {
         self.seek(landing);
         self.indexed_seam = indexed_seam;
+    }
+
+    pub fn has_active_or_pending_slots(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source, Source::Slot { .. }))
+            || self
+                .launches
+                .iter()
+                .flatten()
+                .any(|launch| launch.slot.is_some())
     }
 
     pub fn has_session_source(&self) -> bool {

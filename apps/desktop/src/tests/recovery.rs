@@ -502,21 +502,33 @@ fn shortcut(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
 }
 
 fn paints_text(output: &egui::FullOutput, expected: &str) -> bool {
-    fn contains(shape: &egui::Shape, expected: &str, clip: egui::Rect) -> bool {
+    painted_text_rect(output, |text| text == expected).is_some()
+}
+
+fn painted_text_rect(
+    output: &egui::FullOutput,
+    text_matches: impl Fn(&str) -> bool,
+) -> Option<egui::Rect> {
+    fn find(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        text_matches: &impl Fn(&str) -> bool,
+    ) -> Option<egui::Rect> {
         match shape {
-            egui::Shape::Text(text) => {
-                text.galley.text() == expected
-                    && !text.galley.elided
-                    && clip.contains_rect(text.visual_bounding_rect())
+            egui::Shape::Text(text) if !text.galley.elided && text_matches(text.galley.text()) => {
+                let rect = text.visual_bounding_rect();
+                clip.contains_rect(rect).then_some(rect)
             }
-            egui::Shape::Vec(group) => group.iter().any(|shape| contains(shape, expected, clip)),
-            _ => false,
+            egui::Shape::Vec(group) => group
+                .iter()
+                .find_map(|shape| find(shape, clip, text_matches)),
+            _ => None,
         }
     }
     output
         .shapes
         .iter()
-        .any(|shape| contains(&shape.shape, expected, shape.clip_rect))
+        .find_map(|shape| find(&shape.shape, shape.clip_rect, &text_matches))
 }
 
 fn assert_gain(output: &egui::FullOutput, value: f64) {
@@ -755,6 +767,168 @@ fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error
     let opened = desktop_frame(&ctx, &mut app, Default::default());
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     assert_gain(&opened, 0.5);
+    Ok(())
+}
+
+#[test]
+fn f0109_welcome_single_click_selects_and_double_click_opens()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let missing = root.path().join("Missing.nota");
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![missing, source.clone()],
+        None,
+        None,
+        Default::default(),
+    );
+    let frame = desktop_frame(&ctx, &mut app, Default::default());
+    assert_eq!(
+        control(&frame, "Missing").1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    let current = painted_text_rect(&frame, |text| text == "Current")
+        .expect("recent project is visible")
+        .center();
+    let click = |time| egui::RawInput {
+        time: Some(time),
+        events: std::iter::once(Event::PointerMoved(current))
+            .chain([true, false].map(|pressed| Event::PointerButton {
+                pos: current,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }))
+            .collect(),
+        ..Default::default()
+    };
+    let selected = desktop_frame(&ctx, &mut app, click(1.0));
+    assert!(app.path().is_none());
+    assert_eq!(
+        control(&selected, "Current").1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    desktop_frame(&ctx, &mut app, click(1.1));
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    Ok(())
+}
+
+#[test]
+fn f0109_welcome_arrows_and_return_open_the_selected_project()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![
+            root.path().join("Missing first.nota"),
+            source.clone(),
+            root.path().join("Missing last.nota"),
+        ],
+        None,
+        None,
+        Default::default(),
+    );
+    let welcome = desktop_frame(&ctx, &mut app, Default::default());
+    assert_eq!(
+        control(&welcome, "Missing first").1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    for key in [
+        egui::Key::ArrowDown,
+        egui::Key::ArrowDown,
+        egui::Key::ArrowUp,
+    ] {
+        desktop_frame(&ctx, &mut app, shortcut(key, egui::Modifiers::NONE));
+        assert!(app.path().is_none());
+    }
+    desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![source.clone()], None, None, Default::default());
+    desktop_frame(&ctx, &mut app, Default::default());
+    desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    Ok(())
+}
+
+#[test]
+fn f0112_welcome_dates_use_the_manifest_and_menu_tracks_recent_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::UNIX_EPOCH;
+
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let folder = root.path().join("Older entry.nota");
+    fs::create_dir(&folder)?;
+    fs::File::open(source.join("project.json"))?
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![folder, source.clone()],
+        None,
+        None,
+        Default::default(),
+    );
+    let frame = desktop_frame(&ctx, &mut app, Default::default());
+    let date_on_row = |name| {
+        let project = painted_text_rect(&frame, |text| text == name).expect("project label");
+        let (_, node) = control(&frame, name);
+        let description = node.description().expect("accessible date and path");
+        let formatted = description.get(..16).expect("formatted save date");
+        assert_eq!(formatted.as_bytes()[2], b'/');
+        assert_eq!(formatted.as_bytes()[5], b'/');
+        assert_eq!(formatted.as_bytes()[10], b' ');
+        assert_eq!(formatted.as_bytes()[13], b':');
+        let metadata =
+            painted_text_rect(&frame, |text| text == formatted).expect("visible save date");
+        assert!((project.center().y - metadata.center().y).abs() < 4.0);
+        assert!(project.right() < metadata.left());
+        (project.top(), formatted)
+    };
+    let (folder_y, _) = date_on_row("Older entry");
+    let (current_y, current_date) = date_on_row("Current");
+    assert!(folder_y < current_y);
+    assert_eq!(current_date.get(6..10), Some("2001"));
+
+    desktop_frame(&ctx, &mut app, activate(&frame, "Current", None));
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    let edit = desktop_frame(&ctx, &mut app, Default::default());
+    desktop_frame(&ctx, &mut app, activate(&edit, "File", None));
+    let menu = desktop_frame(&ctx, &mut app, Default::default());
+    let recent_label = menu
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .find(|label| *label == "Open recent" || label.starts_with("Open recent "))
+        .expect("recent submenu");
+    desktop_frame(
+        &ctx,
+        &mut app,
+        activate(&menu, recent_label.trim_end(), None),
+    );
+    let recent = desktop_frame(&ctx, &mut app, Default::default());
+    let current = painted_text_rect(&recent, |text| text == "Current").expect("recent menu entry");
+    let older = painted_text_rect(&recent, |text| text == "Older entry").expect("older menu entry");
+    assert!(current.top() < older.top());
     Ok(())
 }
 

@@ -66,7 +66,7 @@ def collect_notices(repo, resources):
     }
 
 
-def collect(repo, triple, resources):
+def collect(repo, triple, resources, *, font_sources=None):
     metadata = json.loads(text(
         "cargo", "metadata", "--format-version=1", "--locked", "--offline", "--filter-platform", triple, cwd=repo
     ))
@@ -109,6 +109,11 @@ def collect(repo, triple, resources):
             group, entry = exact_sources[key]
             record.update(supplement_notices(package, group, entry, notice_store, resources))
         dependencies.append(record)
+        if font_sources is not None:
+            for asset in record["embedded_font_candidates"]:
+                label = f"{key[0]} {key[1]}: {asset['path']}"
+                path = Path(package["manifest_path"]).parent / asset["path"]
+                font_sources[label] = (path, asset["sha256"])
     return dependencies
 
 

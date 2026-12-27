@@ -35,8 +35,15 @@ fn instrument_picker_replaces_in_one_undo_and_preserves_indexed_controls() {
             json!({"kind":6,"bypassed":true}),
             "Replace instrument",
             "Volt",
-            "Synth",
-            0,
+            "Aurora",
+            5,
+        ),
+        (
+            json!({"kind":7,"bypassed":true}),
+            "Replace instrument",
+            "Bass",
+            "Volt",
+            6,
         ),
     ] {
         let ctx = test_context();
@@ -95,6 +102,12 @@ fn instrument_picker_replaces_in_one_undo_and_preserves_indexed_controls() {
             Some(Pos2::new(10.0, 10.0)),
         );
         assert!(click(&mut editor, &session, picker).is_empty());
+        if old_title == "Volt" {
+            let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+            for legacy in ["Synth", "Bass"] {
+                assert!(find_text_position(&shapes, legacy).is_none());
+            }
+        }
         let commands = click(&mut editor, &session, new_title);
         assert!(
             matches!(commands.as_slice(), [Command::ReplaceBuiltinInstrument {

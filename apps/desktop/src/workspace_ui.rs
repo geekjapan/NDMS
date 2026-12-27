@@ -5,6 +5,7 @@ use eframe::egui::{
     ViewportClass, ViewportId, pos2, vec2,
 };
 use ndms_session::Command;
+use std::path::PathBuf;
 
 use crate::settings::{Language, Preferences, Shortcut};
 use crate::song::ClipContent;
@@ -14,10 +15,28 @@ use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, file
 mod export;
 pub(crate) use export::ExportForm;
 pub(crate) mod history;
+#[cfg(test)]
+mod tap_tempo_tests;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
 pub(crate) use theme_offscreen::render_theme;
+
+pub(super) struct RecentProject {
+    pub(super) path: PathBuf,
+    title: String,
+    modified: Option<String>,
+}
+
+impl RecentProject {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            title: files::title(&path),
+            modified: ndms_history::project_modified_date(&path),
+            path,
+        }
+    }
+}
 
 impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -139,20 +158,21 @@ impl Desktop {
             Action::OpenPicker,
             actions,
         );
-        if !self.recent.is_empty() {
-            let recent = ui.menu_button(tr("Open recent"), |ui| {
-                for path in &self.recent {
-                    let response = ui
-                        .button(files::title(path))
-                        .on_hover_text(path.to_string_lossy());
-                    if project_focus(ui, response).clicked() {
-                        actions.push(Action::Transition(Transition::Open(path.clone())));
-                        ui.close();
-                    }
+        let recent = ui.menu_button(tr("Open recent"), |ui| {
+            if self.recent.is_empty() {
+                ui.add_enabled(false, Button::new(tr("No recent projects")));
+            }
+            for project in &self.recent {
+                let response = ui
+                    .button(&project.title)
+                    .on_hover_text(project.path.to_string_lossy());
+                if project_focus(ui, response).clicked() {
+                    actions.push(Action::Transition(Transition::Open(project.path.clone())));
+                    ui.close();
                 }
-            });
-            project_focus(ui, recent.response);
-        }
+            }
+        });
+        project_focus(ui, recent.response);
         menu(
             ui,
             tr("Import audio…"),
@@ -479,8 +499,17 @@ impl Desktop {
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         let play_ready = self.play_ready();
+        let tap_ready = self.can_tap_tempo() && !egui::Popup::is_any_open(ctx);
+        let time = ctx.input(|input| input.time);
         let Some(workspace) = &mut self.workspace else {
             return;
+        };
+        let remaining = self.tap_tempo_until - time;
+        let taps = if remaining > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            self.tap_tempo.count()
+        } else {
+            0
         };
         let playing = self.playback.playing;
         let beat = self.playback.beat;
@@ -572,6 +601,9 @@ impl Desktop {
                         }
                         ui.label(secondary("BPM"));
                     });
+                    if tap_tempo_button(ui, tap_ready, taps, language) {
+                        actions.push(Action::TapTempo(time));
+                    }
                     if workspace.session.has_automation_overrides()
                         && ui.button(tr("Re-enable automation")).clicked()
                     {
@@ -971,6 +1003,7 @@ impl Desktop {
                         &workspace.session,
                         mcp_scripting_available,
                         self.mcp.server.as_ref(),
+                        &self.analysis,
                     ) {
                         actions.push(Action::Script(action));
                     }
@@ -1015,10 +1048,7 @@ impl Desktop {
                         }
                     });
                 });
-                let selected = workspace
-                    .arrangement
-                    .selection
-                    .map(|selection| selection.track);
+                let selected = mixer_selection(workspace);
                 let result = mixer::show_with_stereo(
                     ui,
                     &workspace.song,
@@ -1027,6 +1057,7 @@ impl Desktop {
                     self.playback.mixer_meters(&workspace.session),
                     self.playback.playing,
                     self.playback.mixer_stereo(&workspace.session),
+                    self.playback.mixer_master_controls(&workspace.session),
                 );
                 take_mixer(result, workspace.session.stamp(), actions);
             });
@@ -1039,10 +1070,7 @@ impl Desktop {
             .workspace
             .as_ref()
             .expect("a mixer requires a workspace");
-        let selected = workspace
-            .arrangement
-            .selection
-            .map(|selection| selection.track);
+        let selected = mixer_selection(workspace);
         let mut dock = false;
         let shortcuts = (!self.device_editing_blocked()).then_some(&self.settings.current);
         let mut content = |ui: &mut Ui| {
@@ -1078,6 +1106,7 @@ impl Desktop {
                     self.playback.mixer_meters(&workspace.session),
                     self.playback.playing,
                     self.playback.mixer_stereo(&workspace.session),
+                    self.playback.mixer_master_controls(&workspace.session),
                 ),
                 workspace.session.stamp(),
                 actions,
@@ -1135,7 +1164,7 @@ impl Desktop {
         visible
     }
 
-    fn device_editing_blocked(&self) -> bool {
+    pub(super) fn device_editing_blocked(&self) -> bool {
         self.modal.is_some()
             || self.settings.is_open()
             || self.recording.capturing()
@@ -1458,28 +1487,126 @@ impl Desktop {
                             .animated(false)
                             .max_height((right.height() - 54.0).max(64.0))
                             .show(ui, |ui| {
-                                for path in &self.recent {
-                                    let full = path.to_string_lossy();
-                                    let response = ui.add_sized(
-                                        [ui.available_width(), 30.0],
-                                        Button::new(strong(files::title(path), 14.0)).truncate(),
-                                    );
-                                    let response = response.on_hover_text(full.as_ref());
-                                    if response.gained_focus() {
-                                        response.scroll_to_me(None);
-                                    }
-                                    if project_focus(ui, response).clicked() {
-                                        actions.push(Action::Transition(Transition::Open(
-                                            path.clone(),
-                                        )));
-                                    }
-                                    ui.add(egui::Label::new(secondary(full)).truncate());
-                                    ui.add_space(8.0);
-                                }
+                                self.welcome_recent_projects(ui, actions);
                             });
                     });
                 }
             });
+    }
+
+    fn welcome_recent_projects(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let ctx = ui.ctx();
+        let interactive =
+            self.modal.is_none() && !self.settings.is_open() && !egui::Popup::is_any_open(ctx);
+        let row_id = |index| egui::Id::new(("welcome-recent-project", index));
+        let focused = ui.memory(|memory| memory.focused());
+        let list_has_focus = (0..self.recent.len()).any(|index| focused == Some(row_id(index)));
+        let mut open = None;
+        if interactive && (focused.is_none() || list_has_focus) {
+            let direction = ui.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                    1
+                } else if input.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                    -1
+                } else {
+                    0
+                }
+            });
+            if direction != 0 {
+                self.recent_selection = self
+                    .recent_selection
+                    .saturating_add_signed(direction)
+                    .min(self.recent.len() - 1);
+                ui.memory_mut(|memory| {
+                    memory.move_focus(egui::FocusDirection::None);
+                    memory.request_focus(row_id(self.recent_selection));
+                });
+            }
+            if focused.is_none()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter))
+            {
+                open = Some(self.recent_selection);
+            }
+        }
+
+        let rows: Vec<_> = self
+            .recent
+            .iter()
+            .enumerate()
+            .map(|(index, project)| {
+                let date = project.modified.as_deref().unwrap_or_default();
+                egui::AtomLayout::new((
+                    strong(&project.title, 14.0),
+                    egui::Atom::grow(),
+                    secondary(date).monospace(),
+                ))
+                .id(row_id(index))
+                .sense(Sense::click())
+                .wrap_mode(egui::TextWrapMode::Truncate)
+                .min_size(vec2(ui.available_width(), 28.0))
+                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)))
+                .allocate(ui)
+            })
+            .collect();
+        if interactive {
+            let previous_selection = self.recent_selection;
+            for (index, row) in rows.iter().enumerate() {
+                let response = &row.response;
+                if response.clicked_by(egui::PointerButton::Primary) {
+                    if response.double_clicked() && previous_selection == index {
+                        open = Some(index);
+                    }
+                    response.request_focus();
+                } else if response.clicked() {
+                    open = Some(index);
+                }
+                if response.has_focus() {
+                    self.recent_selection = index;
+                }
+                if response.gained_focus() {
+                    response.scroll_to_me(None);
+                }
+            }
+        }
+        for (index, (project, mut row)) in self.recent.iter().zip(rows).enumerate() {
+            let full = project.path.to_string_lossy();
+            let date = project.modified.as_deref().unwrap_or_default();
+            let response = row.response.clone().on_hover_text(full.as_ref());
+            let selected = self.recent_selection == index;
+            let visuals = ui.style().interact_selectable(&response, selected);
+            row.frame = row.frame.fill(visuals.weak_bg_fill).corner_radius(4.0);
+            row.paint(ui);
+            if selected {
+                let left = response.rect.left() + 2.0;
+                ui.painter().vline(
+                    left,
+                    response.rect.shrink(6.0).y_range(),
+                    Stroke::new(2.0, AMBER),
+                );
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    interactive,
+                    selected,
+                    &project.title,
+                )
+            });
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_description(if date.is_empty() {
+                    full.into_owned()
+                } else {
+                    format!("{date} · {full}")
+                });
+            });
+            project_focus(ui, response);
+        }
+
+        if let Some(index) = open {
+            actions.push(Action::Transition(Transition::Open(
+                self.recent[index].path.clone(),
+            )));
+        }
     }
 
     fn connections_windows(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1944,9 +2071,23 @@ pub(crate) fn pointer_double_click(response: &egui::Response) -> bool {
     })
 }
 
+fn mixer_selection(workspace: &Workspace) -> Option<mixer::MixerSelection> {
+    workspace
+        .selected_track()
+        .map(mixer::MixerSelection::Track)
+        .or(workspace
+            .arrangement
+            .master_selected
+            .then_some(mixer::MixerSelection::Master))
+}
+
 fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mut Vec<Action>) {
-    if let Some(track) = input.selection {
-        actions.push(Action::SelectTrack(track));
+    match input.selection {
+        Some(mixer::MixerSelection::Track(track)) => actions.push(Action::SelectTrack(track)),
+        Some(mixer::MixerSelection::Master) => {
+            actions.push(Action::SelectMixerMaster(stamp.generation))
+        }
+        None => {}
     }
     if !input.commands.is_empty() {
         actions.push(Action::PanelCommands(stamp, input.commands));
@@ -2090,6 +2231,58 @@ fn menu(
         actions.push(action);
         ui.close();
     }
+}
+
+fn tap_tempo_button(ui: &mut Ui, enabled: bool, taps: usize, language: Language) -> bool {
+    let dots_id = ui.id().with("tap-dots");
+    let dots = egui::Atom::custom(dots_id, vec2(22.0, 4.0));
+    let button = Button::new((dots, secondary("TAP"))).min_size(vec2(0.0, 28.0));
+    let drawn = ui.add_enabled_ui(enabled, |ui| button.atom_ui(ui)).inner;
+    if let Some(rect) = drawn.rect(dots_id) {
+        let lit = taps.checked_sub(1).map_or(0, |count| count % 4 + 1);
+        for dot in 0..4 {
+            let color = if dot < lit { AMBER } else { SUBTLE };
+            ui.painter().circle_filled(
+                pos2(rect.left() + 2.0 + dot as f32 * 6.0, rect.center().y),
+                2.0,
+                color,
+            );
+        }
+    }
+    let response = project_focus(ui, drawn.response)
+        .on_hover_text(language.text("Tap the beat to set the tempo"));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled,
+            language.text("Tap tempo"),
+        )
+    });
+
+    let primary = egui::PointerButton::Primary;
+    let pointer_on_button = response.is_pointer_button_down_on() || response.clicked_by(primary);
+    let key_focused = response.has_focus();
+    response.enabled()
+        && ui.input(|input| {
+            if !input.focused {
+                return false;
+            }
+            // Measure on press, including a press and release delivered in the same frame.
+            (pointer_on_button && input.pointer.button_pressed(primary))
+                || (key_focused
+                    && input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: Key::Enter | Key::Space,
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            }
+                        )
+                    }))
+                || input.has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
+        })
 }
 
 const PROJECT_FOCUS: &str = "project-file-control-focus";

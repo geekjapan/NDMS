@@ -25,6 +25,7 @@ mod racks;
 #[cfg(test)]
 #[path = "devices_editor/replacement_tests.rs"]
 mod replacement_tests;
+mod transfer;
 mod window;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
@@ -67,6 +68,7 @@ pub(crate) struct DeviceEditor {
     location: window::EditorLocation,
     compare: Compare,
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
+    instrument_transfer: Option<transfer::InstrumentTransfer>,
     instrument_values: Option<InstrumentValues>,
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
@@ -468,6 +470,7 @@ impl DeviceEditor {
             selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
         else {
             self.racks.cancel_confirmation();
+            self.cancel_instrument_transfer();
             ui.label(theme::secondary("Select a track to edit its devices."));
             return;
         };
@@ -554,6 +557,9 @@ impl DeviceEditor {
         if ui.is_enabled() {
             self.racks
                 .show_confirmation(ui.ctx(), session, track, commands);
+            self.show_instrument_transfer(ui.ctx(), session, track, commands);
+        } else {
+            self.cancel_instrument_transfer();
         }
     }
 
@@ -668,7 +674,15 @@ impl DeviceEditor {
                 }
 
                 ui.horizontal_wrapped(|ui| {
-                    if card.stage != DeviceKind::Instrument {
+                    if card.stage == DeviceKind::Instrument {
+                        for (label, copy) in [("Move to track…", false), ("Copy to track…", true)]
+                        {
+                            if ui.button(label).clicked() {
+                                self.instrument_transfer =
+                                    Some(transfer::InstrumentTransfer::new(card, chain, copy));
+                            }
+                        }
+                    } else {
                         for (label, slot) in [
                             ("Move up", card.slot.checked_sub(1)),
                             (
@@ -1080,14 +1094,21 @@ fn unsupported(card: Card<'_>) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn authoring_instruments()
+-> impl Iterator<Item = &'static ndms_instruments::Registration> {
+    // Nota folded Synth and Bass into Volt for new devices. Saved cards keep their original DSP.
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .filter(|entry| !matches!(entry.kind, 0 | 7))
+}
+
 fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
     let mut available: Vec<_> = match stage {
         DeviceKind::Audio => (0..)
             .map_while(|id| registered_slug(stage, id).map(|slug| (id, slug)))
             .filter(|(id, _)| ndms_effects::builtin_is_supported(*id as u32))
             .collect(),
-        DeviceKind::Instrument => ndms_instruments::REGISTRATIONS
-            .iter()
+        DeviceKind::Instrument => authoring_instruments()
             .map(|registration| (registration.kind, registration.slug))
             .collect(),
         DeviceKind::Midi => ndms_midi_effects::MidiEffectKind::ALL

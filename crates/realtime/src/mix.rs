@@ -23,7 +23,7 @@ pub(super) struct Writer {
 }
 
 pub(super) fn connect(renderer: &Renderer) -> (Writer, Arc<Previews>) {
-    let count = 1 + renderer.session_track_count() * 2;
+    let count = 2 + renderer.session_track_count() * 2;
     let shared = Arc::new(Previews {
         dirty: AtomicBool::new(false),
         values: (0..count).map(|_| AtomicU32::new(IDLE)).collect(),
@@ -44,17 +44,18 @@ impl Writer {
             return true;
         }
         self.next.fill(IDLE);
-        let tracks = self.next.len() / 2;
+        let tracks = (self.next.len() - 2) / 2;
         for &(target, value) in values {
             let index = match target {
                 MixTarget::Volume(NodeId::Master) if (0.0..=1.5).contains(&value) => 0,
+                MixTarget::Pan(NodeId::Master) if (-1.0..=1.0).contains(&value) => 1,
                 MixTarget::Volume(NodeId::Track(i))
                     if i < tracks && (0.0..=1.5).contains(&value) =>
                 {
-                    1 + i * 2
+                    2 + i * 2
                 }
                 MixTarget::Pan(NodeId::Track(i)) if i < tracks && (-1.0..=1.0).contains(&value) => {
-                    2 + i * 2
+                    3 + i * 2
                 }
                 _ => return false,
             };
@@ -83,7 +84,8 @@ impl Previews {
         for (index, slot) in self.values.iter().enumerate() {
             let target = match index {
                 0 => MixTarget::Volume(NodeId::Master),
-                i if i % 2 == 1 => MixTarget::Volume(NodeId::Track(i / 2)),
+                1 => MixTarget::Pan(NodeId::Master),
+                i if i % 2 == 0 => MixTarget::Volume(NodeId::Track(i / 2 - 1)),
                 i => MixTarget::Pan(NodeId::Track(i / 2 - 1)),
             };
             let bits = slot.load(Relaxed);

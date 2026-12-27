@@ -229,14 +229,7 @@ fn scene_packet(session: &ProjectSession, status: &SceneStatus) -> Value {
             continue;
         }
         if kind == 3 {
-            let members: Vec<_> = tracks
-                .iter()
-                .take(MAX_TRACKS)
-                .enumerate()
-                .filter(|(_, child)| child["groupId"].as_u64() == Some(index as u64))
-                .filter_map(|(index, _)| session.track_id(index))
-                .collect();
-            rows.push(json!({"id":id,"k":members,"c":[]}));
+            rows.push(json!({"id":id,"c":[]}));
             continue;
         }
         let waiting = status
@@ -720,7 +713,8 @@ mod tests {
         assert_eq!(packet["q"], json!([1]));
         assert_eq!(packet["sel"], json!({"id":track,"i":1}));
         assert_eq!(packet["tr"].as_array().unwrap().len(), 2);
-        assert_eq!(packet["tr"][0]["k"], json!([track]));
+        assert_eq!(packet["tr"][0]["c"], json!([]));
+        assert!(packet.get("ax").is_none());
         assert_eq!(packet["tr"][1]["w"], 1);
         assert_eq!(
             packet["tr"][1]["c"],

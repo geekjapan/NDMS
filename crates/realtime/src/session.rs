@@ -53,6 +53,8 @@ pub struct SessionReceipt {
     pub id: SessionRequestId,
     pub stamp: GraphStamp,
     pub outcome: SessionOutcome,
+    pub(crate) seek_version: u64,
+    has_stopped_slots: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,12 @@ pub enum SessionOutcome {
     SlotQueued {
         track: usize,
         scene: usize,
+        frame: u64,
+    },
+    SlotGroupQueued {
+        frame: u64,
+    },
+    SlotGroupStopped {
         frame: u64,
     },
     SlotCanceled {
@@ -198,6 +206,10 @@ pub(crate) enum Command {
         track: usize,
         scene: usize,
     },
+    QueueSlotGroup {
+        group: usize,
+        scene: usize,
+    },
     QueueSlotWithVelocity {
         track: usize,
         scene: usize,
@@ -213,6 +225,7 @@ pub(crate) enum Command {
         scene: usize,
     },
     StopSlot(usize),
+    StopSlotGroup(usize),
     StopScene(usize),
     StopAllSession,
     CaptureActiveSlots,
@@ -234,6 +247,7 @@ pub(crate) struct SessionControl {
     requests: Producer<Request>,
     receipts: Consumer<SessionReceipt>,
     outstanding: VecDeque<(SessionRequestId, GraphStamp)>,
+    group_start: Option<(GraphStamp, u64)>,
     events: Consumer<SessionEvent>,
     event_loss: Arc<AtomicU64>,
     closed_through: Arc<AtomicU64>,
@@ -260,6 +274,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             requests: request_out,
             receipts: receipt_in,
             outstanding: VecDeque::with_capacity(REQUEST_CAPACITY),
+            group_start: None,
             events: event_in,
             event_loss: Arc::clone(&event_loss),
             closed_through: Arc::clone(&closed_through),
@@ -311,10 +326,23 @@ impl SessionControl {
         Ok(id)
     }
 
+    pub fn take_group_start(&mut self) -> Option<(GraphStamp, u64)> {
+        if self.outstanding.is_empty() {
+            self.group_start.take()
+        } else {
+            None
+        }
+    }
+
     pub fn receipt(&mut self, closed: bool) -> Option<SessionReceipt> {
         if let Ok(receipt) = self.receipts.pop() {
             let key = self.outstanding.pop_front();
             debug_assert_eq!(key, Some((receipt.id, receipt.stamp)));
+            if !receipt.has_stopped_slots {
+                self.group_start = None;
+            } else if matches!(receipt.outcome, SessionOutcome::SlotGroupQueued { .. }) {
+                self.group_start = Some((receipt.stamp, receipt.seek_version));
+            }
             return Some(receipt);
         }
 
@@ -326,6 +354,8 @@ impl SessionControl {
                     id,
                     stamp,
                     outcome: SessionOutcome::Closed,
+                    seek_version: 0,
+                    has_stopped_slots: false,
                 })
         } else {
             None
@@ -379,12 +409,19 @@ impl SessionAudio {
         self.requests.pop().ok()
     }
 
-    pub fn acknowledge(&mut self, request: Request, outcome: SessionOutcome) {
+    pub fn acknowledge(
+        &mut self,
+        request: Request,
+        outcome: SessionOutcome,
+        has_stopped_slots: bool,
+    ) {
         self.receipts
             .push(SessionReceipt {
                 id: request.id,
                 stamp: request.stamp,
                 outcome,
+                seek_version: request.seek_version,
+                has_stopped_slots,
             })
             .expect("reserved Session receipt slot");
     }
@@ -568,6 +605,12 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
+            Command::QueueSlotGroup { group, scene } => {
+                match renderer.queue_slot_group(group, scene, arrangement_running) {
+                    Ok(frame) => SessionOutcome::SlotGroupQueued { frame },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
             Command::QueueSlotWithVelocity {
                 track,
                 scene,
@@ -603,6 +646,10 @@ impl SessionAudio {
             },
             Command::StopSlot(track) => match renderer.stop_slot(track) {
                 Ok(frame) => SessionOutcome::SlotStopped { track, frame },
+                Err(error) => SessionOutcome::Rejected(error),
+            },
+            Command::StopSlotGroup(group) => match renderer.stop_slot_group(group, playing) {
+                Ok(frame) => SessionOutcome::SlotGroupStopped { frame },
                 Err(error) => SessionOutcome::Rejected(error),
             },
             Command::StopScene(scene) => match renderer.stop_scene(scene) {

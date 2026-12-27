@@ -75,7 +75,23 @@ fn plot_frame(
     let output = ctx.run(input, |ctx| {
         actions = MixerInput::default();
         egui::CentralPanel::default().show(ctx, |ui| {
-            show(ui, &song, session, None, stereo, &[], true, &mut actions);
+            let manifest = session.document().manifest();
+            show(
+                ui,
+                &song,
+                session,
+                None,
+                stereo,
+                &[],
+                true,
+                [
+                    manifest["master"]["pan"].as_f64().unwrap_or(0.0),
+                    manifest["transport"]["masterVolume"]
+                        .as_f64()
+                        .unwrap_or(1.0),
+                ],
+                &mut actions,
+            );
         });
     });
     (output, actions)
@@ -114,7 +130,7 @@ fn map_click_selects_and_drag_updates_pan_and_volume_in_one_undo() {
         vec![Event::PointerMoved(p), primary(p, true, Modifiers::NONE)],
     );
     let (_, action) = frame(&session, vec![primary(p, false, Modifiers::NONE)]);
-    assert_eq!(action.selection, Some(track));
+    assert_eq!(action.selection, Some(MixerSelection::Track(track)));
     assert!(action.commands.is_empty());
     frame(
         &session,
@@ -141,6 +157,43 @@ fn map_click_selects_and_drag_updates_pan_and_volume_in_one_undo() {
     assert_eq!(original["pan"], 0.2);
     assert_eq!(original["volume"], 0.8);
     assert!(!session.can_undo());
+}
+
+#[test]
+fn master_map_handle_selects_without_editing_at_its_linear_gain_position() {
+    let ctx = context();
+    let document = project();
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["pan"] = json!(-0.5);
+    manifest["transport"]["masterVolume"] = json!(0.75);
+    manifest["tracks"][0]["volume"] = json!(1.5);
+    manifest["tracks"][1]["volume"] = json!(0.0);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let frame = |events| {
+        let time = ctx.input(|input| input.time) + 0.1;
+        plot_frame(&ctx, &session, None, input(events, time, Modifiers::NONE))
+    };
+    let (output, _) = frame(vec![]);
+    let lead = node_center(&output, "Stereo Map · Lead");
+    let room = node_center(&output, "Stereo Map · Room");
+    let master = node_center(&output, "Stereo Map · Master");
+    assert!((master.y - (lead.y + room.y) * 0.5).abs() < 0.01);
+    assert!(master.x < lead.x && lead.x < room.x);
+
+    for movement in [Vec2::ZERO, vec2(80.0, 20.0)] {
+        let (_, press) = frame(vec![
+            Event::PointerMoved(master),
+            primary(master, true, Modifiers::NONE),
+        ]);
+        assert_eq!(press.selection, Some(MixerSelection::Master));
+        assert!(press.commands.is_empty());
+        let target = master + movement;
+        let (_, drag) = frame(vec![Event::PointerMoved(target)]);
+        assert!(drag.commands.is_empty());
+        let (released, release) = frame(vec![primary(target, false, Modifiers::NONE)]);
+        assert!(release.commands.is_empty());
+        assert_eq!(node_center(&released, "Stereo Map · Master"), master);
+    }
 }
 
 #[test]
@@ -341,6 +394,18 @@ fn map_and_compact_mode_follow_the_actual_mixer_between_dock_and_window() {
         frame(None)
     };
     assert!(node(&detached, "Stereo Map · Lead").is_some());
+    frame(Some(action(&detached, "Stereo Map · Lead")));
+    let detached = frame(None);
+    frame(Some(action(&detached, "Stereo Map · Master")));
+    let detached = frame(None);
+    let master_ring = |output: &FullOutput| {
+        let center = node_center(output, "Stereo Map · Master");
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Circle(circle)
+                if circle.center == center && circle.radius == 11.0 && circle.stroke.color == AMBER)
+        })
+    };
+    assert!(master_ring(&detached));
     assert_eq!(
         node(&detached, "Compact").unwrap().1.toggled(),
         Some(accesskit::Toggled::True)
@@ -348,6 +413,7 @@ fn map_and_compact_mode_follow_the_actual_mixer_between_dock_and_window() {
     frame(Some(action(&detached, "Dock mixer")));
     let redocked = frame(None);
     assert!(node(&redocked, "Stereo Map · Lead").is_some());
+    assert!(master_ring(&redocked));
     let strips = frame(Some(action(&redocked, "Strips")));
     assert!(node(&strips, "Stereo Map · Lead").is_none());
     assert_eq!(

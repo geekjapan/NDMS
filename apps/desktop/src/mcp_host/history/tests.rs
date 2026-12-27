@@ -99,7 +99,7 @@ fn fixture(root: &Path) -> (PathBuf, String, String) {
     }
     let mut manifest = ProjectDocument::new().manifest().clone();
     manifest["tracks"] = json!([{
-        "name":"Track","type":0,"volume":0.75,
+        "name":"historical-secret-track","type":0,"volume":0.75,
         "audioClips":[{"startBeat":0,"lengthFrames":2,"sample":SAMPLE_A}]
     }]);
     fs::write(input.join("project.json"), manifest.to_string()).unwrap();
@@ -110,6 +110,8 @@ fn fixture(root: &Path) -> (PathBuf, String, String) {
     let a_id = ndms_history::read_history(a.root()).unwrap().head.unwrap();
     manifest = a.manifest().clone();
     manifest["tracks"][0]["volume"] = json!(0.25);
+    manifest["transport"]["bpm"] = json!(126);
+    manifest["transport"]["timeSigNumerator"] = json!(3);
     manifest["tracks"][0]["audioClips"][0]["sample"] = json!(SAMPLE_B);
     let second = root.join("second.nota");
     ndms_history::save_version(
@@ -172,6 +174,18 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     assert!(visible["versions"][0]["note"].is_null());
     assert_eq!(visible["versions"][1]["parent"], a_id);
     assert_eq!(visible["versions"][1]["current"], true);
+    assert_eq!(visible["versions"][0]["changes"]["first"], true);
+    assert_eq!(visible["versions"][0]["changes"]["trackCount"], 1);
+    let second_changes = &visible["versions"][1]["changes"];
+    assert_eq!(second_changes["edited"], 1);
+    assert_eq!(second_changes["mix"], 1);
+    assert_eq!(second_changes["newAudio"], 1);
+    assert_eq!(second_changes["tempoFrom"].as_f64(), Some(120.0));
+    assert_eq!(second_changes["tempoTo"].as_f64(), Some(126.0));
+    assert_eq!(second_changes["meterFrom"], "4/4");
+    assert_eq!(second_changes["meterTo"], "3/4");
+    assert!(!visible.to_string().contains("historical-secret-track"));
+    assert!(!visible.to_string().contains(SAMPLE_B));
     assert!(!visible.to_string().contains("private"));
     assert!(!visible.to_string().contains(source.to_str().unwrap()));
 
@@ -199,6 +213,7 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     assert_eq!(annotated["label"], "Label");
     assert!(annotated["note"].is_null());
     assert_eq!(annotated["starred"], true);
+    assert_eq!(&annotated["changes"], second_changes);
     let persisted = ndms_history::read_history(&source).unwrap();
     let version = persisted
         .versions
@@ -240,6 +255,7 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     ));
     assert_eq!(saved["id"], b_id);
     assert_eq!(saved["note"], "New note");
+    assert_eq!(&saved["changes"], second_changes);
     assert_eq!(
         ndms_history::read_history(&target).unwrap().versions.len(),
         2
@@ -329,6 +345,7 @@ fn switch_needs_discard_and_owner_then_opens_a_fresh_editable_branch() {
         Decision::Apply(Some(&target)),
     ));
     assert_eq!(switched["id"], a_id);
+    assert_eq!(switched["changes"]["first"], true);
     assert!(app.mcp.server.is_none());
     assert_eq!(app.path().unwrap(), target.canonicalize().unwrap());
     assert!(!app.dirty());
@@ -375,6 +392,9 @@ fn switch_needs_discard_and_owner_then_opens_a_fresh_editable_branch() {
     ));
     assert_eq!(saved["parent"], a_id);
     assert_ne!(saved["id"], b_id);
+    assert_eq!(saved["changes"]["mix"], 1);
+    assert_eq!(saved["changes"]["edited"], 0);
+    assert_eq!(saved["changes"]["newAudio"], 0);
     let index = ndms_history::read_history(&branch).unwrap();
     assert_eq!(index.versions.len(), 3);
     assert_eq!(index.head.as_deref(), saved["id"].as_str());
@@ -389,4 +409,37 @@ fn switch_needs_discard_and_owner_then_opens_a_fresh_editable_branch() {
         source_index
     );
     assert_media(&source, SAMPLE_B);
+}
+
+#[test]
+fn invalid_history_object_cannot_publish_an_index_supplied_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, _, _) = fixture(temp.path());
+    let path = source.join(".history/versions.json");
+    let mut index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let object = |i: usize| {
+        let hash = index["versions"][i]["files"]["project.json"]
+            .as_str()
+            .unwrap();
+        source.join(format!(".history/objects/{}/{}.br", &hash[..2], &hash[2..]))
+    };
+    fs::copy(object(0), object(1)).unwrap();
+    index["versions"][1]["changes"] = json!({"edited": ["private-index-change"]});
+    fs::write(path, index.to_string()).unwrap();
+
+    let ctx = Context::default();
+    let mut app = open(&ctx, &source);
+    start(&mut app, &ctx, true, false);
+    let reply = call(&mut app, &ctx, "list_versions", json!({}), Decision::None);
+    let result = http_tests::result(&reply);
+    assert_eq!(result["versions"][0]["changes"]["first"], true);
+    assert!(result["versions"][1]["changes"].is_null());
+    assert!(!result.to_string().contains("private-index-change"));
+
+    app.mcp.host.history.share = false;
+    assert_history_tools(&mut app, false, false);
+    assert_eq!(
+        call(&mut app, &ctx, "list_versions", json!({}), Decision::None)["error"]["code"],
+        -32602
+    );
 }

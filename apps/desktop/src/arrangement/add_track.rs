@@ -29,8 +29,7 @@ impl Instrument {
             Self::Builtin(VOLT) => Some("Nota Volt".into()),
             Self::Builtin(3) => Some("Instrument Rack".into()),
             Self::Builtin(4) => Some("Drum Rack".into()),
-            Self::Builtin(kind) => ndms_instruments::REGISTRATIONS
-                .iter()
+            Self::Builtin(kind) => crate::devices_editor::authoring_instruments()
                 .find(|entry| u32::try_from(entry.kind).ok() == Some(kind))
                 .map(|entry| crate::devices_editor::device_name(entry.slug)),
             Self::Hosted(id) => approved(id),

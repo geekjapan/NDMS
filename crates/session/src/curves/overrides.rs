@@ -17,6 +17,7 @@ use crate::{
 pub(crate) enum ManualTarget {
     Volume(TrackId),
     Pan(TrackId),
+    MasterPan,
     Parameter(DeviceId, usize),
     HostedParameter(DeviceId, crate::PluginId, u32),
     Tempo,
@@ -27,6 +28,7 @@ impl ManualTarget {
         match *command {
             Command::SetVolume { track, .. } => Some(Self::Volume(track)),
             Command::SetPan { track, .. } => Some(Self::Pan(track)),
+            Command::SetMasterPan { .. } => Some(Self::MasterPan),
             Command::SetDeviceParameter { device, index, .. } => {
                 Some(Self::Parameter(device, index))
             }
@@ -40,6 +42,7 @@ impl ManualTarget {
         let (track, target, device, parameter) = match self {
             Self::Volume(track) => (Some(snapshot.ids.track_index(track)?), 0, -1, -1),
             Self::Pan(track) => (Some(snapshot.ids.track_index(track)?), 1, -1, -1),
+            Self::MasterPan => (None, 1, -1, -1),
             Self::Tempo => (None, 6, -1, -1),
             Self::HostedParameter(device, plugin, parameter) => {
                 let pos = snapshot.ids.device_position(device)?;

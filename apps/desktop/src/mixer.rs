@@ -8,7 +8,7 @@ use std::ops::RangeInclusive;
 use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
-use ndms_session::{Command, ProjectSession, TrackId};
+use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
@@ -66,9 +66,15 @@ impl StripLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MixerSelection {
+    Track(TrackId),
+    Master,
+}
+
 #[derive(Default)]
 pub struct MixerInput {
-    pub selection: Option<TrackId>,
+    pub(crate) selection: Option<MixerSelection>,
     pub commands: Vec<Command>,
 }
 
@@ -81,21 +87,43 @@ pub fn show(
     meters: (&[[f32; 2]], [f32; 2]),
     playing: bool,
 ) -> MixerInput {
-    show_with_stereo(ui, song, session, selected, meters, playing, None)
+    show_with_stereo(
+        ui,
+        song,
+        session,
+        selected.map(MixerSelection::Track),
+        meters,
+        playing,
+        None,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_with_stereo(
     ui: &mut Ui,
     song: &Song,
     session: &ProjectSession,
-    selected: Option<TrackId>,
+    selected: Option<MixerSelection>,
     meters: (&[[f32; 2]], [f32; 2]),
     playing: bool,
     stereo: Option<&ndms_engine::StereoReadback>,
+    master_controls: Option<[f32; 2]>,
 ) -> MixerInput {
     let mut input = MixerInput::default();
     let manifest = session.document().manifest();
     let routing = array(&manifest["tracks"]);
+    let stereo_pan = manifest["mixer"]["panLaw"].as_str() == Some("stereo");
+    let master_position = master_controls
+        .map(|[pan, volume]| [f64::from(pan), f64::from(volume)])
+        .unwrap_or_else(|| {
+            [
+                manifest["master"]["pan"].as_f64().unwrap_or(0.0),
+                manifest["transport"]["masterVolume"]
+                    .as_f64()
+                    .unwrap_or(1.0),
+            ]
+        });
     let layout_id = Id::new("mixer-strip-layout");
     let layout = ui.data(|data| data.get_temp::<StripLayout>(layout_id).unwrap_or_default());
     let returns: [Option<&Track>; 4] = std::array::from_fn(|bus| {
@@ -140,7 +168,8 @@ pub(crate) fn show_with_stereo(
                                             route,
                                             &returns,
                                             meters.0.get(index).copied().unwrap_or_default(),
-                                            selected == Some(track.id),
+                                            selected == Some(MixerSelection::Track(track.id)),
+                                            stereo_pan,
                                             input,
                                         );
                                     });
@@ -151,7 +180,15 @@ pub(crate) fn show_with_stereo(
             },
         );
         ui.separator();
-        master(ui, layout, meters.1, playing);
+        master(
+            ui,
+            layout,
+            session.stamp(),
+            master_position[0],
+            meters.1,
+            playing,
+            input,
+        );
     };
     if map_selected(ui.ctx()) {
         let width = ui.available_width();
@@ -163,7 +200,15 @@ pub(crate) fn show_with_stereo(
                 Layout::top_down(Align::Min),
                 |ui| {
                     stereo_map::show(
-                        ui, song, session, selected, stereo, meters.0, playing, &mut input,
+                        ui,
+                        song,
+                        session,
+                        selected,
+                        stereo,
+                        meters.0,
+                        playing,
+                        master_position,
+                        &mut input,
                     );
                 },
             );
@@ -215,6 +260,7 @@ fn strip(
     returns: &[Option<&Track>; 4],
     peak: [f32; 2],
     selected: bool,
+    stereo_pan: bool,
     input: &mut MixerInput,
 ) {
     let compact = layout == StripLayout::Compact;
@@ -255,7 +301,7 @@ fn strip(
                     )
                 });
                 if project_focus(ui, title).clicked() {
-                    input.selection = Some(track.id);
+                    input.selection = Some(MixerSelection::Track(track.id));
                 }
                 if !compact {
                     sends(ui, track, routing, returns, input, [63.0, 22.0]);
@@ -291,11 +337,20 @@ fn strip(
                     value,
                 });
             }
-            let pan_label = ui.label(if compact {
-                secondary("Pan")
-            } else {
-                secondary("Pan · L / R")
-            });
+            let pan_label = ui
+                .horizontal(|ui| {
+                    let label = ui.label(if compact {
+                        secondary("Pan")
+                    } else {
+                        secondary("Pan · L / R")
+                    });
+                    if stereo_pan && track.kind == "Group" {
+                        ui.label(secondary("BAL"))
+                            .on_hover_text("Groups keep balance with unity gain at center.");
+                    }
+                    label
+                })
+                .inner;
             let pan_name = format!("{} pan, left to right", track.title);
             if let Some(value) = slider(
                 ui,
@@ -525,50 +580,60 @@ fn slider(
     let mut value = ui
         .data(|data| data.get_temp::<f64>(key))
         .unwrap_or(original);
-    let response = ui
-        .horizontal(|ui| {
-            if layout == StripLayout::Compact {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.spacing_mut().slider_width = 24.0;
-                ui.spacing_mut().interact_size.x = 36.0;
-                ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
-            } else {
-                ui.spacing_mut().slider_width = 86.0;
-            }
-            ui.spacing_mut().slider_rail_height = 3.0;
-            let slider = egui::Slider::new(&mut value, range.clone())
-                .clamping(egui::SliderClamping::Edits)
-                .trailing_fill(true)
-                .fixed_decimals(2)
-                .show_value(false);
-            let slider = ui.add(if layout == StripLayout::Compact {
-                slider.step_by(0.01)
-            } else {
-                slider
-            });
-            let field = ui.add(
-                egui::DragValue::new(&mut value)
-                    .range(range)
-                    .clamp_existing_to_range(false)
-                    .update_while_editing(false)
-                    .fixed_decimals(2)
-                    .speed(0.01)
-                    .suffix(suffix),
-            );
-            slider.widget_info(|| {
-                let mut info = egui::WidgetInfo::slider(true, value, name);
-                info.current_text_value = Some(format!("{value:.2}{suffix}"));
-                info
-            });
-            field.widget_info(|| {
-                let mut info = egui::WidgetInfo::drag_value(true, value);
-                info.label = Some(format!("{name} value"));
-                info
-            });
-            slider.union(field)
-        })
-        .inner;
+    let response = slider_widget(ui, layout, &mut value, range, suffix, name);
     finish_gesture(ui, key, original, value, &response)
+}
+
+fn slider_widget(
+    ui: &mut Ui,
+    layout: StripLayout,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    suffix: &str,
+    name: &str,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        if layout == StripLayout::Compact {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().slider_width = 24.0;
+            ui.spacing_mut().interact_size.x = 36.0;
+            ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+        } else {
+            ui.spacing_mut().slider_width = (ui.available_width() - 50.0).clamp(24.0, 86.0);
+        }
+        ui.spacing_mut().slider_rail_height = 3.0;
+        let slider = egui::Slider::new(value, range.clone())
+            .clamping(egui::SliderClamping::Edits)
+            .trailing_fill(true)
+            .fixed_decimals(2)
+            .show_value(false);
+        let slider = ui.add(if layout == StripLayout::Compact {
+            slider.step_by(0.01)
+        } else {
+            slider
+        });
+        let field = ui.add(
+            egui::DragValue::new(value)
+                .range(range)
+                .clamp_existing_to_range(false)
+                .update_while_editing(false)
+                .fixed_decimals(2)
+                .speed(0.01)
+                .suffix(suffix),
+        );
+        slider.widget_info(|| {
+            let mut info = egui::WidgetInfo::slider(true, *value, name);
+            info.current_text_value = Some(format!("{value:.2}{suffix}"));
+            info
+        });
+        field.widget_info(|| {
+            let mut info = egui::WidgetInfo::drag_value(true, *value);
+            info.label = Some(format!("{name} value"));
+            info
+        });
+        slider.union(field)
+    })
+    .inner
 }
 
 pub fn number(
@@ -620,7 +685,78 @@ fn finish_gesture(
         .then_some(value)
 }
 
-fn master(ui: &mut Ui, layout: StripLayout, peak: [f32; 2], playing: bool) {
+const MASTER_PAN_PREVIEW: &str = "master-pan-preview";
+
+pub(crate) fn take_master_pan_preview(ctx: &egui::Context, stamp: Stamp) -> Option<f32> {
+    ctx.data_mut(|data| {
+        let key = Id::new(MASTER_PAN_PREVIEW);
+        let preview = data.get_temp::<(Stamp, f32)>(key);
+        data.remove::<(Stamp, f32)>(key);
+        preview
+            .filter(|(owner, _)| *owner == stamp)
+            .map(|(_, pan)| pan)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct MasterPanDrag {
+    stamp: Stamp,
+    from: f64,
+    pan: f64,
+}
+
+fn master_pan(ui: &mut Ui, layout: StripLayout, stamp: Stamp, pan: f64) -> Option<f64> {
+    let key = ui.label(secondary("Pan")).id.with("master-pan-drag");
+    let previous = ui.data_mut(|data| {
+        let drag = data.get_temp::<MasterPanDrag>(key);
+        data.remove::<MasterPanDrag>(key);
+        drag.filter(|drag| drag.stamp == stamp)
+    });
+    let mut value = previous.map_or(pan, |drag| drag.pan);
+    let response = slider_widget(
+        ui,
+        layout,
+        &mut value,
+        -1.0..=1.0,
+        "",
+        "Master pan, left to right",
+    );
+    let response = project_focus(ui, response);
+    if ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
+        return None;
+    }
+    if response.dragged() {
+        let drag = previous.or_else(|| {
+            response.drag_started().then_some(MasterPanDrag {
+                stamp,
+                from: pan,
+                pan,
+            })
+        })?;
+        ui.data_mut(|data| {
+            data.insert_temp(key, MasterPanDrag { pan: value, ..drag });
+            data.insert_temp(Id::new(MASTER_PAN_PREVIEW), (stamp, value as f32));
+        });
+        return None;
+    }
+    if response.drag_stopped() {
+        return previous
+            .filter(|drag| drag.from != value)
+            .filter(|_| ui.input(|input| input.pointer.primary_released()))
+            .map(|_| value);
+    }
+    (response.changed() && value != pan).then_some(value)
+}
+
+fn master(
+    ui: &mut Ui,
+    layout: StripLayout,
+    stamp: Stamp,
+    pan: f64,
+    peak: [f32; 2],
+    playing: bool,
+    input: &mut MixerInput,
+) {
     ui.vertical(|ui| {
         let (width, meter_left, rail_width, rail_stride) = match layout {
             StripLayout::Full => (98.0, 20.0, 15.0, 20.0),
@@ -628,6 +764,9 @@ fn master(ui: &mut Ui, layout: StripLayout, peak: [f32; 2], playing: bool) {
         };
         ui.set_width(width);
         ui.label(strong("Master", 13.0));
+        if let Some(pan) = master_pan(ui, layout, stamp, pan) {
+            input.commands.push(Command::SetMasterPan { pan });
+        }
         let (rect, _) = ui.allocate_exact_size(vec2(width - 4.0, 90.0), Sense::hover());
         let painter = ui.painter();
         let meter = Rect::from_min_size(
@@ -844,6 +983,8 @@ mod tests {
                     action,
                     crate::Action::PanelCommands(..)
                         | crate::Action::SelectTrack(_)
+                        | crate::Action::SelectMixerMaster(_)
+                        | crate::Action::ReenableAutomation
                         | crate::Action::Undo
                 ));
                 self.app.dispatch(action, &self.ctx);
@@ -990,6 +1131,136 @@ mod tests {
                     .numeric_value(),
                 Some(1.0)
             );
+        }
+    }
+
+    #[test]
+    fn master_pan_drag_previews_then_commits_once_or_cancels() {
+        let mut dock = Dock::new(ProjectDocument::new(), vec2(940.0, 620.0));
+        let (left, right) = {
+            let frame = dock.frame(vec![]);
+            let bounds = control(&frame, "Master pan, left to right")
+                .1
+                .bounds()
+                .unwrap();
+            let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+            (
+                pos2(bounds.x0 as f32 + 2.0, y),
+                pos2(bounds.x1 as f32 - 2.0, y),
+            )
+        };
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let stamp = dock.session().stamp();
+        dock.frame(vec![egui::Event::PointerMoved(left), pointer(left, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(right)]);
+        assert!(take_master_pan_preview(&dock.ctx, stamp).unwrap() > 0.5);
+        assert!(!dock.session().can_undo());
+        dock.frame(vec![key(egui::Key::Escape)]);
+        assert_eq!(take_master_pan_preview(&dock.ctx, stamp), None);
+        dock.frame(vec![pointer(right, false)]);
+        assert_eq!(dock.session().stamp(), stamp);
+
+        dock.frame(vec![egui::Event::PointerMoved(right), pointer(right, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(left)]);
+        let preview = take_master_pan_preview(&dock.ctx, stamp).unwrap();
+        assert!(preview < -0.5);
+        assert_eq!(dock.session().stamp(), stamp);
+        dock.frame(vec![pointer(left, false)]);
+        let edited = dock.frame(vec![]);
+        let pan = dock.session().document().manifest()["master"]["pan"]
+            .as_f64()
+            .unwrap();
+        assert!((pan - f64::from(preview)).abs() < 1e-6);
+        dock.frame(vec![click(&edited, "Undo")]);
+        assert!(!dock.session().can_undo());
+        assert!(dock.session().document().manifest()["master"]["pan"].is_null());
+    }
+
+    #[test]
+    fn master_pan_is_editable_in_both_strip_layouts_and_takes_over_automation() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([{ "type": 0, "name": "Clip" }, { "type": 3, "name": "Group" }]);
+        manifest["master"] = json!({
+            "pan": 0.25,
+            "automation": [{"target": 1, "points": [{"beat": 0, "value": 1}]}],
+        });
+        manifest["mixer"] = json!({ "panLaw": "stereo" });
+        let source = ndms_project::PreparedAudio::stage(
+            std::sync::Arc::new(ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.1, 0.1]; 512],
+            }),
+            2,
+        )
+        .unwrap();
+        let (document, _) = project
+            .with_manifest(manifest)
+            .unwrap()
+            .with_prepared_audio_clip(0, source, 0.0)
+            .unwrap();
+        let mut dock = Dock::new(document, vec2(940.0, 620.0));
+        let pcm = |dock: &Dock| {
+            let document = dock.session().playback_document().unwrap();
+            ndms_engine::Renderer::prepare(&document, 48_000)
+                .unwrap()
+                .render(256, 64)
+                .unwrap()
+                .frames[192]
+        };
+        let has_bal_badge = |output: &egui::FullOutput| {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "BAL")
+            })
+        };
+        let frame = dock.frame(vec![]);
+        assert!(has_bal_badge(&frame));
+        dock.frame(vec![click(&frame, "Balance")]);
+        let balance = dock.frame(vec![]);
+        assert!(!has_bal_badge(&balance));
+        dock.frame(vec![click(&balance, "Undo")]);
+        let right = pcm(&dock);
+        assert!(right[0].abs() < 1e-7 && right[1] > 0.05);
+
+        for compact in [false, true] {
+            let mut frame = dock.frame(vec![]);
+            if compact {
+                dock.frame(vec![click(&frame, "Compact")]);
+                frame = dock.frame(vec![]);
+            }
+            let (field, value) = control(&frame, "Master pan, left to right value");
+            assert_eq!(value.numeric_value(), Some(0.25));
+            let bounds = value.bounds().unwrap();
+            assert!(bounds.x1 <= 940.0 && bounds.y1 <= 620.0);
+            dock.frame(vec![action(
+                field,
+                Action::SetValue,
+                Some(ActionData::NumericValue(-1.0)),
+            )]);
+            let edited = dock.frame(vec![]);
+            let master = &dock.session().document().manifest()["master"];
+            assert_eq!(master["pan"], -1.0);
+            assert_eq!(master["automation"][0]["points"][0]["value"], 1.0);
+            assert_eq!(
+                control(&edited, "Master pan, left to right value")
+                    .1
+                    .numeric_value(),
+                Some(-1.0)
+            );
+            let left = pcm(&dock);
+            assert!((left[0] - right[1]).abs() < 1e-7 && left[1].abs() < 1e-7);
+
+            dock.frame(vec![click(&edited, "Undo")]);
+            let undone = dock.frame(vec![]);
+            assert_eq!(dock.session().document().manifest()["master"]["pan"], 0.25);
+            assert!(!dock.session().can_undo());
+            dock.frame(vec![click(&undone, "Re-enable automation")]);
+            assert_eq!(pcm(&dock), right);
         }
     }
 

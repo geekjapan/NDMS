@@ -117,7 +117,7 @@ fn creates_all_rack_kinds_and_edits_chains_in_egui() {
         };
         assert!(click(&ctx, &mut editor, &session, track, chain).is_empty());
         let (insert, child) = match kind {
-            RackKind::Instrument | RackKind::Drum => ("Add chain instrument", "Synth"),
+            RackKind::Instrument | RackKind::Drum => ("Add chain instrument", "Volt"),
             RackKind::Audio => ("Add chain audio effect", "Utility"),
             RackKind::Midi => ("Add chain MIDI effect", "Velocity"),
         };
@@ -128,7 +128,7 @@ fn creates_all_rack_kinds_and_edits_chains_in_egui() {
         let state = session.rack_state(rack).unwrap();
         let authored = &state.chains[added];
         match kind {
-            RackKind::Instrument | RackKind::Drum => assert_eq!(authored.instrument.kind, 0),
+            RackKind::Instrument | RackKind::Drum => assert_eq!(authored.instrument.kind, 6),
             RackKind::Audio => assert_eq!(authored.effects[0].kind, 4),
             RackKind::Midi => assert_eq!(authored.midi[0].kind, 4),
         }

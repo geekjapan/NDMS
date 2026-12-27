@@ -6,7 +6,7 @@ mod clips;
 mod lanes;
 
 pub use clips::Media as SessionMedia;
-pub(crate) use clips::{AudioPlacement, audio_placement};
+pub(crate) use clips::{ArrangementClip, AudioPlacement, audio_placement};
 
 use serde_json::{Value, json};
 

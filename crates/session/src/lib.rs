@@ -1022,6 +1022,7 @@ impl Snapshot {
             if let Command::CreateReservedTrack { reservation, .. }
             | Command::CreateReservedInstrumentTrack { reservation, .. }
             | Command::CreateReservedFactoryKitTrack { reservation, .. }
+            | Command::CreateReservedSampleTrack { reservation, .. }
             | Command::GroupReservedTracks { reservation, .. } = command
             {
                 expected.check(reservation.stamp)?;

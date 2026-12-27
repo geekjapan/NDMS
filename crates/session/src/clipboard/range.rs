@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Arrangement range behavior follows Nota ClipClipboardOps.cpp and ClipRangeOps.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::BTreeSet;
+
+use ndms_transport::TempoMap;
+use serde_json::{Value, json};
+
+use super::{ClipSnapshot, paste};
+use crate::edit::{Candidate, list, set_number, validate_span};
+use crate::identity::{ClipIdentity, ClipPosition, TrackIdentity};
+use crate::section_edit::{ArrangementClip, SessionMedia};
+use crate::{ClipId, ClipKind, DeviceId, ProjectSession, SessionError, TrackId, TrackKind};
+
+const EDGE: f64 = 1e-6;
+
+#[derive(Debug, PartialEq)]
+pub(super) struct AutomationSlice {
+    lanes: Vec<Value>,
+    bindings: Option<AutomationBindings>,
+    rounding_seconds: f64,
+}
+
+impl AutomationSlice {
+    fn lanes_for(&self, same_track: bool) -> impl Iterator<Item = &Value> {
+        self.lanes
+            .iter()
+            .filter(move |lane| same_track || mixer_lane(lane))
+    }
+
+    fn validate_landing(
+        &self,
+        bounds: [f64; 2],
+        same_track: bool,
+        clock: &TempoMap,
+    ) -> Result<(), SessionError> {
+        let rounded_end = clock
+            .beat_at_seconds(clock.seconds_at(bounds[1]) + self.rounding_seconds)
+            .max(bounds[1]);
+        for lane in self.lanes_for(same_track) {
+            let mut previous = None;
+            for point in rows(&lane["points"], "automation points")? {
+                let beat = bounds[0] + point_beat(point)?;
+                if !in_range(beat, [bounds[0], rounded_end]) {
+                    return Err(SessionError::InvalidEdit(
+                        "clipboard automation extends beyond the tempo-mapped landing",
+                    ));
+                }
+                let beat = beat.clamp(bounds[0], bounds[1]);
+                if previous.is_some_and(|previous| previous >= beat) {
+                    return Err(SessionError::InvalidEdit(
+                        "clipboard automation points collide at the landing",
+                    ));
+                }
+                previous = Some(beat);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct AutomationBindings {
+    layout: [Value; 3],
+    instrument: Option<DeviceId>,
+    audio_devices: Vec<DeviceId>,
+    midi_devices: Vec<DeviceId>,
+    returns: Option<Vec<TrackId>>,
+}
+
+impl AutomationBindings {
+    fn capture(manifest: &Value, ids: &[TrackIdentity], track: usize, sends: bool) -> Self {
+        let row = &manifest["tracks"][track];
+        let id = &ids[track];
+        Self {
+            layout: ["instrument", "devices", "midiEffects"].map(|field| row[field].clone()),
+            instrument: id.instrument,
+            audio_devices: id.audio_devices.clone(),
+            midi_devices: id.midi_devices.clone(),
+            returns: sends.then(|| {
+                ids.iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        manifest["tracks"][index]["type"].as_u64()
+                            == Some(u64::from(TrackKind::Return.code()))
+                    })
+                    .map(|(_, track)| track.id)
+                    .collect()
+            }),
+        }
+    }
+}
+
+impl ProjectSession {
+    /// Capture intersecting clips and their automation without editing the originals.
+    pub fn copy_arrangement_range(
+        &self,
+        tracks: &[TrackId],
+        bounds: [f64; 2],
+    ) -> Result<Vec<ClipSnapshot>, SessionError> {
+        validate_bounds(bounds)?;
+        let clock = self.playback_tempo()?;
+        let mut media = SessionMedia::new(self.document(), clock);
+        let manifest = self.document().manifest();
+        let mut saved = Vec::new();
+        for track in tracks.iter().copied().collect::<BTreeSet<_>>() {
+            let track = self
+                .track_index(track)
+                .ok_or(SessionError::UnknownTrack(track))?;
+            let row = &manifest["tracks"][track];
+            let kind = track_kind(row)?;
+            for (index, clip) in rows(&row[kind.field()], kind.field())?.iter().enumerate() {
+                let Some((span, from, to)) = intersection(&mut media, clip, kind, bounds)? else {
+                    continue;
+                };
+                ensure_unfrozen(row)?;
+                let (piece, _) = media.arrangement_slice(clip, &span, from, to, false)?;
+                let rounding = media.arrangement_rounding_seconds(&piece, &span, from, to);
+                let automation =
+                    capture_automation(manifest, &self.current.ids.0, track, from, to, rounding)?;
+                let pos = ClipPosition { track, kind, index };
+                saved.push(self.capture_clip(pos, &piece, Some(automation))?);
+            }
+        }
+        Ok(saved)
+    }
+}
+
+pub(crate) fn carve_range(
+    edit: &mut Candidate<'_>,
+    tracks: &[TrackId],
+    bounds: [f64; 2],
+    cut: bool,
+    manual_tempo: Option<f64>,
+) -> Result<(), SessionError> {
+    validate_bounds(bounds)?;
+    let clock = tempo(&edit.manifest, manual_tempo)?;
+    let mut media = SessionMedia::new(&edit.document, clock);
+    let indices = tracks
+        .iter()
+        .map(|track| edit.track_index(*track))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for track in indices {
+        let row = &mut edit.manifest["tracks"][track];
+        let kind = track_kind(row)?;
+        carve_track(
+            row,
+            kind,
+            edit.ids.0[track].clips_mut(kind),
+            &mut media,
+            bounds,
+            cut,
+            &BTreeSet::new(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn paste_range(
+    edit: &mut Candidate<'_>,
+    clips: &[(TrackId, f64, ClipSnapshot)],
+    manual_tempo: Option<f64>,
+) -> Result<(), SessionError> {
+    let clock = tempo(&edit.manifest, manual_tempo)?;
+    let mut inserted = BTreeSet::new();
+    let mut landings = Vec::with_capacity(clips.len());
+    for (track, start, clip) in clips {
+        let automation = clip
+            .0
+            .range_automation
+            .as_ref()
+            .ok_or(SessionError::InvalidEdit(
+                "range paste expects range clipboard data",
+            ))?;
+        let index = edit.track_index(*track)?;
+        ensure_unfrozen(&edit.manifest["tracks"][index])?;
+        let same_track = clip.source_track() == *track;
+        if same_track
+            && let Some(bindings) = &automation.bindings
+            && *bindings
+                != AutomationBindings::capture(
+                    &edit.manifest,
+                    &edit.ids.0,
+                    index,
+                    bindings.returns.is_some(),
+                )
+        {
+            return Err(SessionError::InvalidEdit(
+                "clipboard automation target layout changed",
+            ));
+        }
+        let kind = clip.kind();
+        paste(edit, *track, *start, clip)?;
+        let id = edit.ids.0[index].clips(kind).last().unwrap().id;
+        inserted.insert(id);
+        landings.push((index, kind, id, *start, same_track, automation));
+    }
+    let mut media = SessionMedia::new(&edit.document, clock.clone());
+    let mut automations = Vec::with_capacity(landings.len());
+    for (track, kind, id, start, same_track, automation) in landings {
+        let pos = edit.ids.clip_position(id).unwrap();
+        let row = &mut edit.manifest["tracks"][track];
+        let pasted = &row[kind.field()][pos.index];
+        let span = media
+            .arrangement_clip(pasted, kind, f64::INFINITY)?
+            .unwrap();
+        if (span.start - start).abs() > EDGE {
+            return Err(SessionError::InvalidEdit(
+                "pasted clip has a different timeline start",
+            ));
+        }
+        let bounds = [start, span.end];
+        automation.validate_landing(bounds, same_track, &clock)?;
+        carve_track(
+            row,
+            kind,
+            edit.ids.0[track].clips_mut(kind),
+            &mut media,
+            bounds,
+            false,
+            &inserted,
+        )?;
+        automations.push((track, bounds, same_track, automation));
+    }
+    for clear in [true, false] {
+        for &(track, bounds, same_track, automation) in &automations {
+            land_automation(
+                &mut edit.manifest["tracks"][track],
+                bounds,
+                same_track,
+                automation,
+                clear,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn carve_track(
+    track: &mut Value,
+    kind: ClipKind,
+    ids: &mut Vec<ClipIdentity>,
+    media: &mut SessionMedia<'_>,
+    bounds: [f64; 2],
+    cut: bool,
+    ignored: &BTreeSet<ClipId>,
+) -> Result<(), SessionError> {
+    let mut replacements = Vec::new();
+    for (index, clip) in rows(&track[kind.field()], kind.field())?.iter().enumerate() {
+        let id = &ids[index];
+        if ignored.contains(&id.id) {
+            continue;
+        }
+        let Some((span, from, to)) = intersection(media, clip, kind, bounds)? else {
+            continue;
+        };
+        ensure_unfrozen(track)?;
+        if cut {
+            span.validate_clipboard(clip, from, to)?;
+        }
+        let mut pieces = Vec::new();
+        for (a, b) in [(span.start, from), (to, span.end)] {
+            if b <= a {
+                continue;
+            }
+            let (piece, indices) = media.arrangement_slice(clip, &span, a, b, true)?;
+            let identity = ClipIdentity {
+                id: if pieces.is_empty() {
+                    id.id
+                } else {
+                    ClipId::new()
+                },
+                notes: match indices {
+                    Some(indices) => indices.into_iter().map(|i| id.notes[i]).collect(),
+                    None if pieces.is_empty() => id.notes.clone(),
+                    None => (0..id.notes.len()).map(|_| crate::NoteId::new()).collect(),
+                },
+            };
+            pieces.push((piece, identity));
+        }
+        replacements.push((index, [from, to], pieces));
+    }
+    for (index, bounds, pieces) in replacements.into_iter().rev() {
+        let (pieces, identities): (Vec<_>, Vec<_>) = pieces.into_iter().unzip();
+        list(track, kind.field())?.splice(index..=index, pieces);
+        ids.splice(index..=index, identities);
+        if cut && !track["automation"].is_null() {
+            for lane in list(track, "automation")? {
+                if !lane["points"].is_null() {
+                    clear_points(list(lane, "points")?, bounds)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_bounds([start, end]: [f64; 2]) -> Result<(), SessionError> {
+    validate_span(start, end - start)?;
+    if end <= start + 1e-9 {
+        return Err(SessionError::InvalidEdit("invalid arrangement range"));
+    }
+    Ok(())
+}
+
+fn tempo(manifest: &Value, manual: Option<f64>) -> Result<TempoMap, SessionError> {
+    Ok(match manual {
+        Some(bpm) => TempoMap::constant(bpm)?,
+        None => TempoMap::from_manifest(manifest)?,
+    })
+}
+
+fn track_kind(track: &Value) -> Result<ClipKind, SessionError> {
+    match track["type"].as_u64().unwrap_or(0) {
+        0 => Ok(ClipKind::Audio),
+        1 => Ok(ClipKind::Midi),
+        _ => Err(SessionError::InvalidEdit(
+            "range edit requires an arrangement clip track",
+        )),
+    }
+}
+
+fn ensure_unfrozen(track: &Value) -> Result<(), SessionError> {
+    if track["frozenState"]
+        .as_str()
+        .is_some_and(|state| !state.is_empty())
+    {
+        return Err(SessionError::InvalidEdit(
+            "range edit cannot change frozen track audio",
+        ));
+    }
+    Ok(())
+}
+
+fn rows<'a>(node: &'a Value, field: &'static str) -> Result<&'a [Value], SessionError> {
+    if node.is_null() {
+        return Ok(&[]);
+    }
+    node.as_array()
+        .map(Vec::as_slice)
+        .ok_or(SessionError::MalformedField(field))
+}
+
+fn intersection(
+    media: &mut SessionMedia<'_>,
+    clip: &Value,
+    kind: ClipKind,
+    [start, end]: [f64; 2],
+) -> Result<Option<(ArrangementClip, f64, f64)>, SessionError> {
+    let Some(span) = media.arrangement_clip(clip, kind, end)? else {
+        return Ok(None);
+    };
+    if span.end <= start + EDGE || span.start >= end - EDGE {
+        return Ok(None);
+    }
+    let from = if start > span.start + EDGE {
+        start
+    } else {
+        span.start
+    };
+    let to = if end < span.end - EDGE { end } else { span.end };
+    Ok(Some((span, from, to)))
+}
+
+fn point_beat(point: &Value) -> Result<f64, SessionError> {
+    point["beat"]
+        .as_f64()
+        .filter(|beat| beat.is_finite())
+        .ok_or(SessionError::MalformedField("automation beat"))
+}
+
+fn in_range(beat: f64, [from, to]: [f64; 2]) -> bool {
+    beat >= from - EDGE && beat <= to + EDGE
+}
+
+fn clear_points(points: &mut Vec<Value>, bounds: [f64; 2]) -> Result<(), SessionError> {
+    for point in points.iter() {
+        point_beat(point)?;
+    }
+    points.retain(|point| !in_range(point["beat"].as_f64().unwrap(), bounds));
+    Ok(())
+}
+
+fn mixer_lane(lane: &Value) -> bool {
+    matches!(lane["target"].as_i64().unwrap_or(0), 0 | 1)
+        && lane["chain"].is_null()
+        && lane["slot"].is_null()
+}
+
+fn capture_automation(
+    manifest: &Value,
+    ids: &[TrackIdentity],
+    track: usize,
+    from: f64,
+    to: f64,
+    rounding_seconds: f64,
+) -> Result<AutomationSlice, SessionError> {
+    let track_row = &manifest["tracks"][track];
+    let mut lanes = Vec::new();
+    for lane in rows(&track_row["automation"], "automation")? {
+        let mut points = Vec::new();
+        for point in rows(&lane["points"], "automation points")? {
+            let beat = point_beat(point)?;
+            if in_range(beat, [from, to]) {
+                let mut point = point.clone();
+                set_number(&mut point, "beat", beat - from, 0.)?;
+                points.push(point);
+            }
+        }
+        if !points.is_empty() {
+            let mut lane = lane.clone();
+            lane["points"] = json!(points);
+            lanes.push(lane);
+        }
+    }
+    let bindings = lanes.iter().any(|lane| !mixer_lane(lane)).then(|| {
+        let sends = lanes.iter().any(|lane| lane["target"].as_i64() == Some(5));
+        AutomationBindings::capture(manifest, ids, track, sends)
+    });
+    Ok(AutomationSlice {
+        lanes,
+        bindings,
+        rounding_seconds,
+    })
+}
+
+fn lane_matches(left: &Value, right: &Value) -> bool {
+    let number = |lane: &Value, key: &str, fallback: i64| lane[key].as_i64().unwrap_or(fallback);
+    let target = number(left, "target", 0);
+    if target != number(right, "target", 0)
+        || left["chain"] != right["chain"]
+        || left["slot"] != right["slot"]
+    {
+        return false;
+    }
+    match target {
+        0 | 1 => true,
+        3 if !left["pluginParamId"].is_null() => {
+            left["pluginParamId"] == right["pluginParamId"]
+                && number(left, "deviceIndex", -1) == number(right, "deviceIndex", -1)
+        }
+        _ => {
+            number(left, "deviceIndex", -1) == number(right, "deviceIndex", -1)
+                && number(left, "paramIndex", -1) == number(right, "paramIndex", -1)
+        }
+    }
+}
+
+fn land_automation(
+    track: &mut Value,
+    bounds: [f64; 2],
+    same_track: bool,
+    automation: &AutomationSlice,
+    clear: bool,
+) -> Result<(), SessionError> {
+    for source in automation.lanes_for(same_track) {
+        let mut matching = rows(&track["automation"], "automation")?
+            .iter()
+            .enumerate()
+            .filter(|(_, lane)| lane_matches(source, lane));
+        let index = matching.next().map(|(index, _)| index);
+        if matching.next().is_some() {
+            return Err(SessionError::InvalidEdit(
+                "clipboard automation has ambiguous lanes",
+            ));
+        }
+        if clear {
+            if let Some(index) = index {
+                let lane = &mut list(track, "automation")?[index];
+                if !lane["points"].is_null() {
+                    clear_points(list(lane, "points")?, bounds)?;
+                }
+            }
+            continue;
+        }
+        if track["automation"].is_null() {
+            track["automation"] = json!([]);
+        }
+        let lanes = list(track, "automation")?;
+        let index = index.unwrap_or_else(|| {
+            let mut lane = source.clone();
+            lane["points"] = json!([]);
+            lanes.push(lane);
+            lanes.len() - 1
+        });
+        let lane = &mut lanes[index];
+        if lane["points"].is_null() {
+            lane["points"] = json!([]);
+        }
+        let points = list(lane, "points")?;
+        for point in rows(&source["points"], "automation points")? {
+            let beat = bounds[0] + point_beat(point)?;
+            let beat = beat.clamp(bounds[0], bounds[1]);
+            let mut point = point.clone();
+            set_number(&mut point, "beat", beat, 0.)?;
+            if let Some(existing) = points
+                .iter()
+                .find(|point| point["beat"].as_f64() == Some(beat))
+            {
+                if *existing != point {
+                    return Err(SessionError::InvalidEdit(
+                        "clipboard automation points collide at the landing",
+                    ));
+                }
+            } else {
+                points.push(point);
+            }
+        }
+        points.sort_by(|a, b| {
+            a["beat"]
+                .as_f64()
+                .unwrap()
+                .total_cmp(&b["beat"].as_f64().unwrap())
+        });
+    }
+    Ok(())
+}

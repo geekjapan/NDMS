@@ -251,6 +251,167 @@ impl Media<'_> {
     }
 }
 
+pub(crate) struct ArrangementClip {
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+    audio: Option<AudioPlacement>,
+}
+
+impl ArrangementClip {
+    pub(crate) fn validate_clipboard(
+        &self,
+        clip: &Value,
+        from: f64,
+        to: f64,
+    ) -> Result<(), SessionError> {
+        if self.audio.as_ref().is_some_and(|audio| audio.retained)
+            && (from != self.start
+                || to != self.end
+                || (number(clip, "startBeat", Some(0.))? - self.start).abs() > EPSILON)
+        {
+            return Err(SessionError::InvalidEdit(
+                "retained audio timing cannot be preserved on a clipboard landing",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Media<'_> {
+    /// Arrangement placement from cached source geometry, without loading the sample.
+    pub fn arrangement_audio_extent(
+        clip: &Value,
+        tempo: &TempoMap,
+        source: Option<(u64, u32)>,
+    ) -> Result<Option<std::ops::Range<f64>>, SessionError> {
+        let start = number(clip, "startBeat", Some(0.))?;
+        validate_position(start)?;
+        if let Some((frames, sample_rate)) = source {
+            let audio = audio_placement(
+                clip,
+                &AudioGeometry {
+                    frames,
+                    sample_rate,
+                },
+                tempo,
+                start,
+                false,
+            )?;
+            return Ok(Some(audio.start()..audio.end()));
+        }
+        let Some((start, duration)) =
+            audio_timing_override(clip, tempo, start, warp_window(clip)?)?
+        else {
+            return Ok(None);
+        };
+        let span = checked_span(start, duration, None)?;
+        Ok(Some(span.start..span.end))
+    }
+
+    pub(crate) fn arrangement_rounding_seconds(
+        &self,
+        slice: &Value,
+        span: &ArrangementClip,
+        from: f64,
+        to: f64,
+    ) -> f64 {
+        let Some(audio) = &span.audio else {
+            return 0.;
+        };
+        if (from == span.start && to == span.end)
+            || audio.warp.is_some()
+            || audio.retained
+            || !slice["loop"].is_null()
+        {
+            return 0.;
+        }
+        let clock = self.playback.unwrap_or(&self.tempo);
+        let rate = audio.source.rate;
+        let actual_seconds = slice["lengthFrames"].as_u64().unwrap_or(0) as f64 / rate;
+        let requested_seconds = clock.seconds_at(to) - clock.seconds_at(from);
+        (requested_seconds - actual_seconds).clamp(0., 1. / rate)
+    }
+
+    pub(crate) fn arrangement_clip(
+        &mut self,
+        clip: &Value,
+        kind: ClipKind,
+        before: f64,
+    ) -> Result<Option<ArrangementClip>, SessionError> {
+        let start = number(clip, "startBeat", Some(0.))?;
+        validate_position(start)?;
+        if start >= before - EPSILON && clip["retainedTiming"].is_null() {
+            return Ok(None);
+        }
+        let audio = if kind == ClipKind::Audio {
+            let geometry = *self.geometry(clip)?;
+            let tempo = self.playback.unwrap_or(&self.tempo);
+            Some(audio_placement(clip, &geometry, tempo, start, false)?)
+        } else {
+            None
+        };
+        let span = match &audio {
+            Some(audio) => audio.span,
+            None => midi_span(clip, start)?,
+        };
+        Ok(Some(ArrangementClip {
+            start: span.start,
+            end: span.end,
+            audio,
+        }))
+    }
+
+    pub(crate) fn arrangement_slice(
+        &self,
+        original: &Value,
+        span: &ArrangementClip,
+        from: f64,
+        to: f64,
+        remainder: bool,
+    ) -> Result<(Value, Option<Vec<usize>>), SessionError> {
+        checked_span(from, to - from, None)?;
+        if !remainder {
+            span.validate_clipboard(original, from, to)?;
+        }
+        let mut piece = original.clone();
+        let mut notes = None;
+        if from != span.start || to != span.end {
+            if let Some(audio) = &span.audio {
+                if let Some((low, high)) = audio.warp
+                    && !audio.retained
+                    && piece["loop"].is_null()
+                    && piece["warpSourceWindow"].is_null()
+                {
+                    piece["warpSourceWindow"] = json!({
+                        "playStart":low, "playEnd":high, "startBeat":span.start
+                    });
+                }
+                let mode = if audio.retained {
+                    AudioSlice::Overwrite
+                } else {
+                    AudioSlice::Section
+                };
+                let tempo = self.playback.unwrap_or(&self.tempo);
+                if !slice_audio(&mut piece, audio, tempo, from, to, mode)? {
+                    return Err(SessionError::InvalidEdit(
+                        "range boundary cannot split the source audio frames",
+                    ));
+                }
+            } else {
+                notes = slice_midi(
+                    &mut piece,
+                    span.start,
+                    from,
+                    to,
+                    remainder && to == span.end,
+                )?;
+            }
+            set_number(&mut piece, "startBeat", from, 0.)?;
+        }
+        Ok((piece, notes))
+    }
+}
+
 struct Piece {
     start: f64,
     shift: f64,
@@ -435,21 +596,13 @@ pub(crate) fn audio_placement(
         rate,
     };
     let warp = warp_window(clip)?;
-    let retained = &clip["retainedTiming"];
-    let start = if retained.is_null() {
-        start
-    } else {
-        tempo.beat_at_seconds(number(retained, "startSeconds", None)?)
-    };
-    let duration = if !clip["loop"].is_null() {
-        number(&clip["loop"], "duration", None)?
-    } else if !retained.is_null() {
-        let end = number(retained, "endSeconds", None)?;
-        tempo.beat_at_seconds(end) - start
-    } else if let Some((from, to)) = warp {
-        to - from
-    } else {
-        tempo.beat_at_seconds(tempo.seconds_at(start) + frames as f64 / rate) - start
+    let retained = !clip["retainedTiming"].is_null();
+    let (start, duration) = match audio_timing_override(clip, tempo, start, warp)? {
+        Some(placement) => placement,
+        None => (
+            start,
+            tempo.beat_at_seconds(tempo.seconds_at(start) + frames as f64 / rate) - start,
+        ),
     };
     let span = if virtual_origin && start < 0.0 && start.is_finite() {
         checked_span(0.0, duration, Some(rate))?;
@@ -465,8 +618,32 @@ pub(crate) fn audio_placement(
         span,
         source,
         warp,
-        retained: !retained.is_null(),
+        retained,
     })
+}
+
+fn audio_timing_override(
+    clip: &Value,
+    tempo: &TempoMap,
+    start: f64,
+    warp: Option<(f64, f64)>,
+) -> Result<Option<(f64, f64)>, SessionError> {
+    let retained = &clip["retainedTiming"];
+    let start = if retained.is_null() {
+        start
+    } else {
+        tempo.beat_at_seconds(number(retained, "startSeconds", None)?)
+    };
+    let duration = if !clip["loop"].is_null() {
+        number(&clip["loop"], "duration", None)?
+    } else if !retained.is_null() {
+        tempo.beat_at_seconds(number(retained, "endSeconds", None)?) - start
+    } else if let Some((from, to)) = warp {
+        to - from
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((start, duration)))
 }
 
 impl AudioPlacement {

@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Sampler/Grain script contracts adapted from Nota DAW Team and contributors (2026).
+
+use ndms_project::PreparedAudio;
+use ndms_session::{PreparedSampleInfo, SampleInstrumentKind, TrackKind};
+use serde::{Deserialize, Serialize};
+
+use super::{SampleInfo, SampleSnapshot};
+use crate::{
+    ScriptError, ScriptRun,
+    arrangement::Arrangement,
+    project_view::ProjectView,
+    wire::{Edit, RunMode},
+};
+
+#[cfg(feature = "worker")]
+pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
+    ("add_sampler_track", &["path", "rootNote", "detectRoot"]),
+    ("add_grain_track", &["path", "rootNote", "detectRoot"]),
+    (
+        "load_sampler_sample",
+        &["trackId", "path", "rootNote", "detectRoot"],
+    ),
+    (
+        "load_grain_sample",
+        &["trackId", "path", "rootNote", "detectRoot"],
+    ),
+];
+
+pub(crate) struct Grant {
+    reference: String,
+    name: String,
+    detected: Option<u8>,
+    prepare: Box<dyn FnOnce() -> Result<PreparedAudio, ScriptError> + Send>,
+}
+
+impl ScriptRun {
+    /// Grant one shared reference for this local invocation only. Audio stays in the owner process.
+    pub fn with_sample_import(
+        mut self,
+        reference: String,
+        detected: Option<u8>,
+        prepare: impl FnOnce() -> Result<PreparedAudio, ScriptError> + Send + 'static,
+    ) -> Result<Self, ScriptError> {
+        if !matches!(self.request.mode, RunMode::Run)
+            || self.sample_publication.is_none()
+            || self.sample_import.is_some()
+            || !reference.strip_prefix("ndms-sample:").is_some_and(|id| {
+                (1..=64).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            || detected.is_some_and(|n| n > 127)
+        {
+            return Err(ScriptError::Input(
+                "expected one shared sample for a local run",
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Label<'a> {
+            id: &'a str,
+            name: &'a str,
+        }
+        let invalid = ScriptError::Input("sample is not in the shared catalog");
+        let Some(snapshot) = &self.request.project.shared_samples else {
+            return Err(invalid);
+        };
+        let (rows, _): (Vec<Label<'_>>, usize) = serde_json::from_str(snapshot)?;
+        let mut matched = rows
+            .iter()
+            .filter(|row| Some(row.id) == reference.strip_prefix("ndms-sample:"));
+        let Some(Label { name, .. }) = matched.next() else {
+            return Err(invalid);
+        };
+        if matched.next().is_some()
+            || !name
+                .strip_prefix("Sample ")
+                .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n > 0 && n.to_string() == s))
+        {
+            return Err(invalid);
+        }
+        let name = (*name).to_owned();
+        self.sample_import = Some(Grant {
+            reference,
+            name,
+            detected,
+            prepare: Box::new(prepare),
+        });
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Descriptor {
+    reference: String,
+    name: String,
+    detected: Option<u8>,
+    sample_id: u64,
+    channels: u16,
+    frames: usize,
+    sample_rate: u32,
+}
+
+impl Grant {
+    pub(crate) fn prepare(
+        self,
+        project: &mut ProjectView,
+        snapshot: &ndms_session::CommandSnapshot,
+        ids: &[(u32, ndms_session::TrackId)],
+        check: impl Fn() -> Result<(), ScriptError>,
+    ) -> Result<PreparedAudio, ScriptError> {
+        // Old samples may lack receipts. Preserve their loop settings without sharing their names or contents.
+        for &(id, track) in ids {
+            if project.native_instrument_kind(id) != Some(1)
+                || matches!(
+                    project.sample_infos.get(&id),
+                    Some(SampleSnapshot::Loaded { .. })
+                )
+            {
+                continue;
+            }
+            check()?;
+            let occupied = project.sample_infos.contains_key(&id);
+            let target = match snapshot.sampler_replacement_loop(track) {
+                Ok((loop_enabled, loop_from_params)) => SampleSnapshot::ImportTarget {
+                    occupied,
+                    loop_enabled,
+                    loop_from_params,
+                },
+                Err(_) => SampleSnapshot::Unavailable,
+            };
+            project.sample_infos.insert(id, target);
+        }
+        let audio = (self.prepare)()?;
+        if audio.audio().frames.len() > 16_000_000 {
+            return Err(ScriptError::Input("sample exceeds the frame limit"));
+        }
+        let info = audio.info();
+        project.sample_import = Some(Descriptor {
+            reference: self.reference,
+            name: self.name,
+            detected: self.detected,
+            sample_id: PreparedSampleInfo::id_for(info),
+            channels: info.channels,
+            frames: info.frames,
+            sample_rate: info.sample_rate,
+        });
+        Ok(audio)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Args {
+    path: String,
+    #[serde(default)]
+    track_id: Option<u32>,
+    #[serde(default = "middle_c")]
+    root_note: u8,
+    #[serde(default)]
+    detect_root: bool,
+}
+fn middle_c() -> u8 {
+    60
+}
+
+pub(crate) struct Assignment<'a> {
+    args: &'a Args,
+    pub(crate) kind: SampleInstrumentKind,
+    pub(crate) track: Option<u32>,
+}
+impl<'a> Assignment<'a> {
+    pub(crate) fn parse(edit: &'a Edit) -> Result<Option<Self>, &'static str> {
+        use SampleInstrumentKind::{Grain, Sampler};
+        let (args, kind, new) = match edit {
+            Edit::AddSamplerTrack(args) => (args, Sampler, true),
+            Edit::AddGrainTrack(args) => (args, Grain, true),
+            Edit::LoadSamplerSample(args) => (args, Sampler, false),
+            Edit::LoadGrainSample(args) => (args, Grain, false),
+            _ => return Ok(None),
+        };
+        if new != args.track_id.is_none() || args.root_note > 127 {
+            return Err("invalid sample destination or root note");
+        }
+        Ok(Some(Self {
+            args,
+            kind,
+            track: args.track_id,
+        }))
+    }
+
+    pub(crate) fn stage(
+        &self,
+        project: &mut ProjectView,
+        arrangement: &mut Arrangement,
+        track: u32,
+        used: &mut usize,
+    ) -> Result<(u8, String), &'static str> {
+        let source = project
+            .sample_import
+            .as_ref()
+            .filter(|s| s.reference == self.args.path)
+            .ok_or("sample is not approved for this local run")?;
+        // Each assignment prepares the instrument again, including repeated references.
+        *used = used.saturating_add(source.frames);
+        if *used > 16_000_000 {
+            return Err("sample assignments exceed the frame limit");
+        }
+        let root = source
+            .detected
+            .filter(|_| self.args.detect_root)
+            .unwrap_or(self.args.root_note);
+        let sampler = self.kind == SampleInstrumentKind::Sampler;
+        let code = if sampler { 1 } else { 10 };
+        let name = source.name.clone();
+        let mut info = SampleInfo {
+            has_sample: true,
+            sample_id: source.sample_id,
+            root_note: root,
+            loop_enabled: false,
+            channels: source.channels,
+            frames: source.frames,
+            sample_rate: source.sample_rate,
+            name: name.clone(),
+        };
+        if self.track.is_none() {
+            project.add_track(
+                track,
+                TrackKind::Instrument,
+                TrackKind::DEFAULT_INSTRUMENT_NAME,
+                Some(code),
+            );
+            arrangement.add_track(track, TrackKind::Instrument);
+        } else if project.native_instrument_kind(track) != Some(code as i32) {
+            return Err("sample needs a matching native instrument");
+        }
+        let mut loop_from_params = sampler;
+        if sampler {
+            match project.sample_infos.get(&track) {
+                Some(SampleSnapshot::Unavailable) => {
+                    return Err("the previous Sampler loop state is unavailable");
+                }
+                Some(SampleSnapshot::ImportTarget {
+                    loop_enabled,
+                    loop_from_params: previous,
+                    ..
+                }) => {
+                    info.loop_enabled = *loop_enabled;
+                    loop_from_params = *previous;
+                }
+                Some(SampleSnapshot::Loaded {
+                    info: old,
+                    loop_from_params: previous,
+                }) => {
+                    info.loop_enabled = old.loop_enabled;
+                    loop_from_params = *previous;
+                }
+                None => {
+                    info.loop_enabled = project
+                        .tracks
+                        .iter()
+                        .find(|row| row.id == track)
+                        .and_then(|row| row.parameter_instrument.as_ref())
+                        .and_then(|device| device.parameters.as_ref())
+                        .and_then(|values| values.get(7))
+                        .is_some_and(|v| *v as f32 >= 0.25);
+                }
+            }
+        }
+        project.sample_infos.insert(
+            track,
+            SampleSnapshot::Loaded {
+                info,
+                loop_from_params,
+            },
+        );
+        Ok((root, name))
+    }
+}

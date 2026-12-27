@@ -584,7 +584,8 @@ impl ScriptHost {
         });
         let midi_roles = midi_roles::MidiRoles::capture(session, &views);
         Ok(ScriptRun {
-            kit_source: matches!(mode, RunMode::Run).then(|| session.command_snapshot()),
+            sample_import: None,
+            command_source: matches!(mode, RunMode::Run).then(|| session.command_snapshot()),
             request: Request {
                 mode,
                 source: code,
@@ -609,6 +610,7 @@ impl ScriptHost {
                     shared_versions: None,
                     shared_appearance: None,
                     shared_samples: None,
+                    sample_import: None,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     instrument_copy_bytes: 0,
@@ -632,7 +634,11 @@ impl ScriptHost {
     }
 
     /// Evaluate away from the UI and audio threads. The session is never shared with the worker.
-    pub fn execute(&self, run: ScriptRun, cancel: &Cancellation) -> Result<StagedRun, ScriptError> {
+    pub fn execute(
+        &self,
+        mut run: ScriptRun,
+        cancel: &Cancellation,
+    ) -> Result<StagedRun, ScriptError> {
         let check = || {
             if cancel.is_cancelled() {
                 return Err(ScriptError::Cancelled);
@@ -645,6 +651,16 @@ impl ScriptHost {
                 run.fingerprint,
                 &run.approval,
             )
+        };
+        check()?;
+        let sample = if let Some(grant) = run.sample_import.take() {
+            let snapshot = run
+                .command_source
+                .as_ref()
+                .ok_or(ScriptError::Input("sample import requires a local run"))?;
+            Some(grant.prepare(&mut run.request.project, snapshot, &run.ids, check)?)
+        } else {
+            None
         };
         check()?;
         let outcome = process::evaluate(&self.executable, &run.request, check)?;
@@ -684,6 +700,7 @@ impl ScriptHost {
         let mut reserved = run.reserved.into_iter();
         let mut commands = Vec::with_capacity(output.edits.len());
         let mut staged_kit_pads = 0;
+        let mut sample_frames = 0;
         for mut edit in output.edits {
             project.sidechains.observe_edit(&edit);
             if let Some((edit, _)) = project
@@ -713,6 +730,42 @@ impl ScriptHost {
                     })
                     .map_err(ScriptError::Input)?;
                 staged.append_commands(&mut ids, reservation, &mut commands)?;
+            } else if let Some(assignment) =
+                sample_info::import::Assignment::parse(&edit).map_err(ScriptError::Input)?
+            {
+                let asset = sample
+                    .as_ref()
+                    .ok_or(ScriptError::Input("sample import requires owner approval"))?;
+                let (track, reservation) = match assignment.track {
+                    Some(track) => (track, None),
+                    None => {
+                        let (id, reserved) = reserved
+                            .next()
+                            .ok_or(ScriptError::Input("track creation exceeds its limit"))?;
+                        (id, Some(reserved))
+                    }
+                };
+                let (root, name) = assignment
+                    .stage(&mut project, &mut arrangement, track, &mut sample_frames)
+                    .map_err(ScriptError::Input)?;
+                commands.push(if let Some(reservation) = reservation {
+                    ids.push((track, reservation.id()));
+                    Command::create_reserved_sample_track(
+                        reservation,
+                        assignment.kind,
+                        asset.clone(),
+                        root,
+                        name,
+                    )
+                } else {
+                    Command::load_instrument_sample(
+                        track_order::resolve_track(&ids, track)?,
+                        assignment.kind,
+                        asset.clone(),
+                        root,
+                        name,
+                    )
+                });
             } else if let Some(kit) =
                 factory_kits::KitTrack::from_edit(&edit).map_err(ScriptError::Input)?
             {
@@ -1020,13 +1073,13 @@ impl ScriptHost {
                 return Err(ScriptError::Input("too many staged commands"));
             }
         }
-        // Kit previewing verifies WAVs and serializes rack state. Keep both off the UI thread.
-        let prepared = if staged_kit_pads == 0 {
+        // Verifying backing WAVs and serializing rack state must stay off the UI thread.
+        let prepared = if staged_kit_pads == 0 && sample_frames == 0 {
             None
         } else {
             check()?;
-            let source = run.kit_source.ok_or(ScriptError::Input(
-                "factory kit creation requires a local tool run",
+            let source = run.command_source.ok_or(ScriptError::Input(
+                "audio preparation requires a local tool run",
             ))?;
             let preview = source.preview(&commands)?;
             check()?;
@@ -1233,7 +1286,8 @@ pub enum ScriptSessionSelection {
 }
 
 pub struct ScriptRun {
-    kit_source: Option<CommandSnapshot>,
+    command_source: Option<CommandSnapshot>,
+    sample_import: Option<sample_info::import::Grant>,
     request: Request,
     stamp: Stamp,
     fingerprint: Fingerprint,

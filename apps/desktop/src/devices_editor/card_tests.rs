@@ -16,7 +16,10 @@ fn stock_processor_cards_edit_a_parameter_and_undo_through_egui() {
                 .collect::<Vec<_>>(),
         ),
         (DeviceKind::Midi, (0..=5).collect()),
-        (DeviceKind::Instrument, (0..=2).chain(5..=18).collect()),
+        (
+            DeviceKind::Instrument,
+            (1..=2).chain(5..=6).chain(8..=18).collect(),
+        ),
     ] {
         let stock: Vec<_> = available_devices(stage)
             .into_iter()
@@ -28,6 +31,14 @@ fn stock_processor_cards_edit_a_parameter_and_undo_through_egui() {
         for (kind, slug) in stock {
             check_card(stage, kind, &device_name(slug));
         }
+    }
+}
+
+#[test]
+fn legacy_synth_and_bass_cards_still_edit_and_undo_in_saved_tracks() {
+    for kind in [0, 7] {
+        let slug = registered_slug(DeviceKind::Instrument, kind).unwrap();
+        check_card(DeviceKind::Instrument, kind, &device_name(slug));
     }
 }
 

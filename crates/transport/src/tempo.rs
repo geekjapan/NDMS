@@ -338,6 +338,10 @@ pub struct TapTempo {
 }
 
 impl TapTempo {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
     pub fn reset(&mut self) {
         self.count = 0;
     }

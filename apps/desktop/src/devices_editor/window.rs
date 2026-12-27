@@ -43,6 +43,7 @@ impl DeviceEditor {
     pub(crate) fn close_window(&mut self) {
         self.location = EditorLocation::Docked;
         self.racks.cancel_confirmation();
+        self.cancel_instrument_transfer();
     }
 
     pub(crate) fn show_dock(
@@ -109,6 +110,7 @@ impl DeviceEditor {
         }
         if button.clicked() {
             self.racks.cancel_confirmation();
+            self.cancel_instrument_transfer();
             self.selected = Some(card.id);
             self.location = EditorLocation::Opening(target);
             ui.ctx().request_repaint();
@@ -124,6 +126,9 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         mut shortcuts: impl FnMut(&Context),
     ) {
+        if blocked {
+            self.cancel_instrument_transfer();
+        }
         let (target, focus_dock) = match self.location {
             EditorLocation::Docked => return,
             EditorLocation::Returning(_) => {
@@ -219,6 +224,7 @@ impl DeviceEditor {
                 if open && !dock && !blocked {
                     self.racks
                         .show_confirmation(ctx, session, target.track, commands);
+                    self.show_instrument_transfer(ctx, session, target.track, commands);
                     if class != ViewportClass::Embedded {
                         shortcuts(ctx);
                     }

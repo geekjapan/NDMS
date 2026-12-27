@@ -19,7 +19,7 @@ class InventoryTest(unittest.TestCase):
         self.source = self.root / "crates/scripts/src"
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
-        for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "factory_kits.rs", "sample_info/library.rs"):
+        for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "factory_kits.rs", "sample_info/library.rs", "sample_info/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
     def test_current_conditional_registrations(self):
@@ -33,6 +33,8 @@ class InventoryTest(unittest.TestCase):
         for name in ("add_drum_kit_track", "add_rhythm_kit_track"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertEqual(inventory[name]["requires"], "local run with factory kits")
+        for name in ("add_sampler_track", "add_grain_track", "load_sampler_sample", "load_grain_sample"):
+            self.assertEqual(inventory[name]["requires"], "sample approved for one local run")
 
     def test_keeps_advertised_only_and_throwing_operations_out_of_matches(self):
         script = self.source / "prelude.js"
@@ -60,6 +62,7 @@ class InventoryTest(unittest.TestCase):
             ("prelude.js", "name === 'get_session_selection'", "true"),
             ("prelude.js", "nota.get_theme_catalogue =", "nota.get_theme ="),
             ("worker.rs", "let local_kits = if state.borrow().local_run", "let local_kits = if true"),
+            ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),
         ):
             with self.subTest(before=before):

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_project::ProjectKey;
+use ndms_project::{PreparedAudio, ProjectKey};
 use serde::{Deserialize, Serialize};
 
+use crate::prepared_sample::InstrumentSample;
 use crate::{SessionScenePatch, SessionSlotPatch};
 
 use crate::{
@@ -344,6 +345,16 @@ pub enum Command {
         kit: crate::PreparedFactoryKit,
     },
     #[serde(skip)]
+    CreateReservedSampleTrack {
+        reservation: TrackReservation,
+        sample: InstrumentSample,
+    },
+    #[serde(skip)]
+    LoadInstrumentSample {
+        track: TrackId,
+        sample: InstrumentSample,
+    },
+    #[serde(skip)]
     EditPatternRows {
         track: TrackId,
         edit: crate::PatternRowEdit,
@@ -505,6 +516,13 @@ pub enum Command {
     DeleteClip {
         clip: ClipId,
     },
+    #[serde(skip)]
+    CarveClipRange {
+        tracks: Vec<TrackId>,
+        bounds: [f64; 2],
+        cut: bool,
+        manual_tempo: Option<f64>,
+    },
     CreateSessionMidiClip {
         track: TrackId,
         scene: usize,
@@ -610,6 +628,11 @@ pub enum Command {
         track: TrackId,
         start_beat: f64,
         clip: ClipSnapshot,
+    },
+    #[serde(skip)]
+    PasteClipRange {
+        clips: Vec<(TrackId, f64, ClipSnapshot)>,
+        manual_tempo: Option<f64>,
     },
     DuplicateClip {
         clip: ClipId,
@@ -1025,6 +1048,34 @@ pub enum Command {
 }
 
 impl Command {
+    /// Create a native sample instrument with a staged, owner-approved audio asset.
+    pub fn create_reserved_sample_track(
+        reservation: TrackReservation,
+        kind: SampleInstrumentKind,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self::CreateReservedSampleTrack {
+            reservation,
+            sample: InstrumentSample::new(kind, asset, root, name),
+        }
+    }
+
+    /// Replace the sample on a matching native instrument with staged, owner-approved audio.
+    pub fn load_instrument_sample(
+        track: TrackId,
+        kind: SampleInstrumentKind,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self::LoadInstrumentSample {
+            track,
+            sample: InstrumentSample::new(kind, asset, root, name),
+        }
+    }
+
     pub(crate) fn is_note_move(&self) -> bool {
         matches!(self, Self::MoveNote { .. } | Self::MoveNotes { .. })
     }

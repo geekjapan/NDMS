@@ -392,6 +392,41 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Stop clips', exact: true }).tap();
     await expectEdits({ t: 'stopSlot', id: 5 }, { t: 'stopSlot', id: 8 }, { t: 'stopAll' });
 
+    tracks[0].grp = tracks[1].grp = 12;
+    revision++;
+    project(peer);
+    publish(peer, 'ses', { n: 1, ax: 'across', tr: [
+      { id: 12, k: [5, 8], c: [] }, ...scenes.tr.slice(0, 2),
+    ] });
+    const fold = page.locator('[data-track-group="12"]');
+    await page.locator('.scene-grid[data-axis="across"]').waitFor();
+    assert.equal(await fold.getAttribute('aria-expanded'), 'false');
+    assert.equal(await synthClip.count(), 0);
+    await page.locator('[data-slot="12"]').tap();
+    await page.getByRole('button', { name: 'Stop Test Group' }).tap();
+    await expectEdits({ t: 'launch', id: 12, i: 0 }, { t: 'stopSlot', id: 12 });
+    publish(peer, 'ses', { n: 1, ax: 'across', tr: [
+      { id: 12, k: [5, 8], partial: true, c: [] }, ...scenes.tr.slice(0, 2),
+    ] });
+    await page.locator('[data-slot="12"]:disabled').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Stop Test Group' }).count(), 0);
+    await fold.tap();
+    await synthClip.waitFor();
+    const options = page.locator('#appearance-options summary');
+    await options.tap();
+    const gridPreference = page.getByLabel('Session grid', { exact: true });
+    await gridPreference.selectOption('down');
+    await page.locator('.scene-grid[data-axis="down"]').waitFor();
+    await gridPreference.selectOption('nota');
+    await page.locator('.scene-grid[data-axis="across"]').waitFor();
+    await options.tap();
+    await page.getByRole('button', { name: 'Mixer', exact: true }).tap();
+    assert.equal(await fold.getAttribute('aria-expanded'), 'true');
+    delete tracks[0].grp;
+    delete tracks[1].grp;
+    revision++;
+    project(peer);
+
     await page.getByRole('button', { name: 'Keys', exact: true }).click();
     await page.getByRole('button', { name: 'Keyboard', exact: true }).click();
     const white = page.locator('.keys-white');
@@ -899,7 +934,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.unroute('**/client.js');
     await until(() => resumed, 'reload in the same tab re-authenticates');
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
-    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), ['ndms-remote-cc-sliders', 'ndms-remote-keys']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), [
+      'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-open-groups', 'ndms-remote-session-grid',
+    ]);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-open-groups'))), [12]);
+    assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-session-grid')), 'nota');
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage).sort()), ['ndms-remote-pairing', 'ndms-remote-theme']);
     assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('ndms-remote-theme'))), {
       theme: {
