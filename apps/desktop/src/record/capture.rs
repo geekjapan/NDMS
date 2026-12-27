@@ -1030,7 +1030,10 @@ mod tests {
                 .commit(&snapshot, snapshot.stamp(), &destination);
             assert!(document.is_ok(), "{:?}", document.err());
             app.finish_recording_save(&ctx, Saved { review, document });
-            assert_eq!(app.path(), Some(destination.as_path()));
+            assert_eq!(
+                app.path(),
+                Some(destination.canonicalize().unwrap().as_path())
+            );
             let workspace = app.workspace.as_mut().unwrap();
             assert!(workspace.working_copy.is_some());
             workspace.session.undo(workspace.session.stamp()).unwrap();

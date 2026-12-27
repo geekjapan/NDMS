@@ -733,3 +733,70 @@ export default tool({
         })
     );
 }
+
+#[test]
+fn destructive_patch_is_local_and_needs_confirmation_for_each_batch() {
+    let mut patch = json!({
+        "format":"nota.patch", "formatVersion":1, "kind":"tool",
+        "meta":{"name":"Temporary effect"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"add","type":"op.add_audio_track"},
+            {"id":"insert","type":"op.add_device","params":{"kind":4}},
+            {"id":"remove","type":"op.remove_device","params":{"deviceIndex":0}}
+        ],
+        "wires":[
+            {"from":"start.fired","to":"add.run"},
+            {"from":"add.done","to":"insert.run"},
+            {"from":"insert.done","to":"remove.run"},
+            {"from":"add.result","to":"insert.trackId"},
+            {"from":"add.result","to":"remove.trackId"}
+        ]
+    });
+    let (_scratch, _, mut session) = bundle("toolPatch", &patch.to_string());
+    let before = session.document().manifest().clone();
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let tool = inspect(&host, &session, &review).tool.unwrap();
+    assert_eq!(tool.can, ToolAccess::Destroy);
+    assert!(
+        host.prepare_published_tool(&session, &review, &tool, json!({}))
+            .is_err()
+    );
+    let stage = |session: &ProjectSession, cancel: &Cancellation| {
+        let run = host.prepare_bundle(session, &review, json!({})).unwrap();
+        host.execute(run, cancel).unwrap()
+    };
+    let cancel = Cancellation::default();
+    let staged = stage(&session, &cancel);
+    assert_eq!(staged.destructive_operations(), ["remove_device"]);
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    session.undo(result.stamp).unwrap();
+    let staged = stage(&session, &cancel);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    let staged = stage(&session, &cancel);
+    cancel.cancel();
+    assert!(matches!(
+        host.commit_with_destroy_confirmation(&mut session, staged, &cancel),
+        Err(ScriptError::Cancelled)
+    ));
+    let cancel = Cancellation::default();
+    let staged = stage(&session, &cancel);
+    host.revoke(review.fingerprint());
+    assert!(
+        host.commit_with_destroy_confirmation(&mut session, staged, &cancel)
+            .is_err()
+    );
+    assert_eq!(session.document().manifest(), &before);
+    assert!(session.can_redo());
+
+    patch["blocks"] = json!([
+        {"id":"start","type":"event.bar"},
+        {"id":"remove","type":"op.remove_device","params":{"trackId":1,"deviceIndex":0}}
+    ]);
+    patch["wires"] = json!([{"from":"start.fired","to":"remove.run"}]);
+    assert!(ndms_scripts::validate_tool_patch(&patch.to_string()).is_err());
+}

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Context, ScrollArea, Ui};
@@ -20,6 +22,7 @@ mod event_watch;
 
 const PAGE_BYTES: usize = 4096;
 const OUTPUT_LIMIT: usize = 8192;
+static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(crate) struct ScriptPanel {
@@ -27,6 +30,7 @@ pub(crate) struct ScriptPanel {
     review: Option<Review>,
     pending_approval: Option<PendingApproval>,
     pending: Option<Pending>,
+    confirmation: Option<DestroyConfirmation>,
     watch: Option<event_watch::EventWatch>,
     feedback: Option<Result<Completion, String>>,
     draft: Option<authoring::Draft>,
@@ -57,6 +61,7 @@ enum Intent {
     ToggleSourceShare,
     Run,
     Cancel,
+    ResolveDestroy { id: u64, confirm: bool },
     StartWatch,
     StopWatch,
 }
@@ -94,7 +99,14 @@ struct Completion {
 enum Purpose {
     Inspect,
     Run,
+    ClosedRun,
     Event,
+}
+
+struct DestroyConfirmation {
+    id: u64,
+    run: Pending,
+    staged: StagedRun,
 }
 
 struct PendingApproval {
@@ -311,8 +323,19 @@ impl ScriptPanel {
         }
     }
 
+    pub(crate) fn suspend_interaction(&mut self) {
+        self.stop_event_watch();
+        self.confirmation = None;
+        if let Some(run) = &mut self.pending
+            && run.purpose == Purpose::Run
+        {
+            run.purpose = Purpose::ClosedRun;
+        }
+    }
+
     pub(crate) fn revoke_review(&mut self) {
         self.stop_event_watch();
+        self.confirmation = None;
         if let Some(approval) = &mut self.pending_approval {
             approval.cancelled = true;
         }
@@ -380,6 +403,7 @@ impl ScriptPanel {
                                     if ui
                                         .add_enabled(
                                             self.pending.is_none()
+                                                && self.confirmation.is_none()
                                                 && self.watch.is_none()
                                                 && supported.is_ok(),
                                             theme::quiet_button(if selected {
@@ -545,6 +569,38 @@ impl ScriptPanel {
                     ui.label("Stopping event watch…");
                 }
             });
+            if let Some(confirmation) = &self.confirmation {
+                let operations = confirmation.staged.destructive_operations();
+                ui.colored_label(
+                    theme::DANGER,
+                    format!("Destructive operations in this run: {}", operations.len()),
+                );
+                let mut counts = BTreeMap::new();
+                for &operation in operations {
+                    *counts.entry(operation).or_insert(0) += 1;
+                }
+                for (operation, count) in counts {
+                    ui.label(format!("{operation} × {count}"));
+                }
+                ui.label(theme::secondary(
+                    "Confirm to apply the entire run in one undo step.",
+                ));
+                ui.push_id(confirmation.id, |ui| {
+                    ui.horizontal(|ui| {
+                        for (confirm, label) in [
+                            (true, "Confirm destructive edits"),
+                            (false, "Cancel destructive run"),
+                        ] {
+                            if ui.add(theme::quiet_button(label)).clicked() {
+                                intent = Some(Intent::ResolveDestroy {
+                                    id: confirmation.id,
+                                    confirm,
+                                });
+                            }
+                        }
+                    });
+                });
+            }
             if let Some(inspection) = review
                 .inspection
                 .as_ref()
@@ -753,7 +809,7 @@ impl ScriptPanel {
                 self.author(intent, session)?;
             }
             Intent::Review(index) => {
-                if self.pending.is_some() || self.watch.is_some() {
+                if self.pending.is_some() || self.confirmation.is_some() || self.watch.is_some() {
                     return Err(
                         "Stop the current run or event watch before reviewing a script.".into(),
                     );
@@ -769,6 +825,30 @@ impl ScriptPanel {
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
                 }
+            }
+            Intent::ResolveDestroy { id, confirm } => {
+                let DestroyConfirmation { run, staged, .. } = self
+                    .confirmation
+                    .take_if(|pending| pending.id == id)
+                    .ok_or("This run is no longer awaiting confirmation.")?;
+                if !confirm {
+                    return Err("Script run cancelled.".into());
+                }
+                if run.stamp != session.stamp() {
+                    return Err("Run discarded because the project changed.".into());
+                }
+                let host = self
+                    .verified_review(session)?
+                    .approval
+                    .as_ref()
+                    .ok_or("Script approval was revoked.")?;
+                let outcome = host
+                    .commit_with_destroy_confirmation(session, staged, &run.cancel)
+                    .map_err(|error| error.to_string())?;
+                self.feedback = Some(Ok(Completion {
+                    outcome,
+                    edited: session.stamp() != run.stamp,
+                }));
             }
             Intent::Unpublish => self.clear_mcp_publication(),
             Intent::ToggleSourceShare => {
@@ -906,7 +986,10 @@ impl ScriptPanel {
     }
 
     fn busy(&self) -> bool {
-        self.pending_approval.is_some() || self.pending.is_some() || self.watch.is_some()
+        self.pending_approval.is_some()
+            || self.pending.is_some()
+            || self.confirmation.is_some()
+            || self.watch.is_some()
     }
 
     fn verified_review(&mut self, session: &ProjectSession) -> Result<&mut Review, String> {
@@ -940,6 +1023,25 @@ impl ScriptPanel {
             self.revoke_review();
             self.feedback = Some(Err(format!("{error} Review the source again.")));
             ctx.request_repaint();
+        }
+        if let Some(confirmation) = &self.confirmation {
+            let stale = if confirmation.run.stamp != stamp {
+                Err("Run discarded because the project changed.".into())
+            } else {
+                self.verified_review(session)
+                    .and_then(|review| {
+                        review
+                            .approval
+                            .as_ref()
+                            .ok_or("Script approval was revoked.".into())
+                    })
+                    .map(|_| ())
+            };
+            if let Err(error) = stale {
+                self.confirmation = None;
+                self.feedback = Some(Err(error));
+                ctx.request_repaint();
+            }
         }
         let Some(pending) = &self.pending else {
             return false;
@@ -981,6 +1083,18 @@ impl ScriptPanel {
                     host.finish_inspection(staged, &pending.cancel)
                         .map_err(|error| error.to_string())?,
                 );
+                Ok(None)
+            } else if !staged.destructive_operations().is_empty() {
+                if pending.purpose != Purpose::Run {
+                    return Err(
+                        "Destructive run discarded. Start a new run to confirm its edits.".into(),
+                    );
+                }
+                self.confirmation = Some(DestroyConfirmation {
+                    id: NEXT_CONFIRMATION.fetch_add(1, Ordering::Relaxed),
+                    run: pending,
+                    staged,
+                });
                 Ok(None)
             } else {
                 host.commit(session, staged, &pending.cancel)

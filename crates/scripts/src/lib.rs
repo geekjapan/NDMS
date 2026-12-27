@@ -13,6 +13,7 @@ mod process;
 #[doc(hidden)]
 pub use process::windows::serve_windows_worker;
 mod project_view;
+mod sections;
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
 };
@@ -427,6 +428,7 @@ impl ScriptHost {
         }
         let arrangement = Arrangement::capture(
             &session.document().manifest()["sceneCount"],
+            &session.document().manifest()["sections"],
             views
                 .iter()
                 .zip(tracks.into_iter().flatten())
@@ -489,20 +491,30 @@ impl ScriptHost {
         if output.edits.len() > MAX_EDITS {
             return Err(ScriptError::Input("too many staged edits"));
         }
-        let validate_clip_edits = output.edits.iter().any(wire::Edit::requires_change_tool);
+        let destructive_operations: Vec<_> = output
+            .edits
+            .iter()
+            .filter_map(wire::Edit::destructive_operation)
+            .collect();
+        let destructive = !destructive_operations.is_empty();
+        let validate_clip_edits =
+            destructive || output.edits.iter().any(wire::Edit::requires_change_tool);
         if validate_clip_edits {
             let allowed = match &run.request.mode {
-                RunMode::Run => {
-                    output.declaration.as_ref().map(|tool| tool.can) == Some(ToolAccess::Change)
-                }
+                RunMode::Run => match output.declaration.as_ref().map(|tool| tool.can) {
+                    Some(ToolAccess::Destroy) => true,
+                    Some(ToolAccess::Change) => !destructive,
+                    _ => false,
+                },
                 RunMode::Published { expected } => {
-                    expected.can == ToolAccess::Change
+                    !destructive
+                        && expected.can == ToolAccess::Change
                         && output.declaration.as_ref() == Some(expected)
                 }
                 _ => false,
             };
             if !allowed {
-                return Err(ScriptError::Input("clip edits require a change tool run"));
+                return Err(ScriptError::Input("edits exceed the tool capability"));
             }
         }
         let mut arrangement = run.request.arrangement;
@@ -549,6 +561,7 @@ impl ScriptHost {
             }
         }
         Ok(StagedRun {
+            destructive_operations,
             commands,
             stamp: run.stamp,
             fingerprint: run.fingerprint,
@@ -576,6 +589,24 @@ impl ScriptHost {
             return Err(ScriptError::Input(
                 "result requires its inspection or listener owner",
             ));
+        }
+        if !staged.destructive_operations.is_empty() {
+            return Err(ScriptError::Input(
+                "confirm this run's destructive edits first",
+            ));
+        }
+        self.commit_run(session, staged, cancel)
+    }
+
+    /// Apply this exact local batch once after the caller has confirmed its destructive edits.
+    pub fn commit_with_destroy_confirmation(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+    ) -> Result<RunResult, ScriptError> {
+        if !matches!(staged.mode, RunMode::Run) || staged.destructive_operations.is_empty() {
+            return Err(ScriptError::Input("expected a destructive local tool run"));
         }
         self.commit_run(session, staged, cancel)
     }
@@ -688,6 +719,7 @@ impl ScriptRun {
 }
 
 pub struct StagedRun {
+    destructive_operations: Vec<&'static str>,
     commands: Vec<Command>,
     event_permit: Option<EventPermit>,
     review: Option<BundleScript>,
@@ -704,6 +736,10 @@ pub struct StagedRun {
 }
 
 impl StagedRun {
+    pub fn destructive_operations(&self) -> &[&'static str] {
+        &self.destructive_operations
+    }
+
     fn into_result(self, stamp: Stamp) -> RunResult {
         RunResult {
             stamp,

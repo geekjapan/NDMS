@@ -179,6 +179,20 @@ pub enum DeviceKind {
 }
 
 impl DeviceKind {
+    pub fn supports_builtin_effect(self, kind: i32) -> bool {
+        match self {
+            Self::Audio => {
+                kind == 5 || u32::try_from(kind).is_ok_and(ndms_effects::builtin_is_supported)
+            }
+            Self::Midi => {
+                kind == 6
+                    || usize::try_from(kind)
+                        .is_ok_and(|kind| kind < ndms_midi_effects::MidiEffectKind::ALL.len())
+            }
+            Self::Instrument => false,
+        }
+    }
+
     pub fn supports_builtin_instrument(kind: u32) -> bool {
         matches!(kind, 3 | 4 | 19)
             || i32::try_from(kind).is_ok_and(|kind| {
@@ -186,6 +200,48 @@ impl DeviceKind {
                     .iter()
                     .any(|entry| entry.kind == kind)
             })
+    }
+}
+
+/// An ordered edit addressed by its position in the current built-in device chain.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BuiltinDeviceEdit {
+    Append {
+        chain: DeviceKind,
+        kind: i32,
+    },
+    Remove {
+        chain: DeviceKind,
+        index: usize,
+    },
+    MoveAudio {
+        from: usize,
+        to: usize,
+    },
+    SetBypass {
+        chain: DeviceKind,
+        index: usize,
+        bypassed: bool,
+    },
+}
+
+impl BuiltinDeviceEdit {
+    pub fn chain(self) -> DeviceKind {
+        match self {
+            Self::Append { chain, .. }
+            | Self::Remove { chain, .. }
+            | Self::SetBypass { chain, .. } => chain,
+            Self::MoveAudio { .. } => DeviceKind::Audio,
+        }
+    }
+
+    pub fn index(self) -> Option<usize> {
+        match self {
+            Self::Append { .. } => None,
+            Self::Remove { index, .. } | Self::SetBypass { index, .. } => Some(index),
+            Self::MoveAudio { from, .. } => Some(from),
+        }
     }
 }
 
@@ -520,6 +576,12 @@ pub enum Command {
         index: usize,
         notes: Vec<SessionNote>,
     },
+    /// Replace authored notes of an arrangement MIDI clip in the current candidate.
+    ReplaceMidiNotes {
+        track: TrackId,
+        index: usize,
+        notes: Vec<SessionNote>,
+    },
     /// Move a clip on its track by catalog index (MIDI first), or trim both edges if length is given.
     SetArrangementClipPlacement {
         track: TrackId,
@@ -665,6 +727,10 @@ pub enum Command {
         index: usize,
         expected: CvLinkIdentity,
         depth: f64,
+    },
+    EditBuiltinDevice {
+        track: TrackId,
+        action: BuiltinDeviceEdit,
     },
     InsertDevice {
         track: TrackId,

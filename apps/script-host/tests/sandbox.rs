@@ -553,7 +553,7 @@ fn midi_script_creates_appends_reads_moves_and_trims_in_one_undo_step() {
                 placed: nota.get_overview().tracks[0].clips[clipIndex],
                 created: nota.get_clip_notes({trackId, clipIndex}),
                 linked: nota.get_clip_notes({trackId:linked.id, clipIndex:0}),
-                tools: nota.list().filter(tool => ['get_clip_notes', 'add_notes', 'set_clip_notes']
+                tools: nota.list().filter(tool => ['get_clip_notes', 'add_notes']
                     .includes(tool.name)).map(({name, safety}) => ({name, safety})),
             };
         } })

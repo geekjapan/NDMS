@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::controller::{self, ControllerPoint};
+use crate::sections::Sections;
 use crate::wire::Edit;
 
 const MAX_CLIPS: usize = 2048;
@@ -27,6 +28,9 @@ type Controllers = BTreeMap<u16, Vec<ControllerPoint>>;
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
+    pub sections: Sections,
+    #[serde(skip)]
+    clips_need_refresh: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -76,6 +80,7 @@ pub(crate) struct ControllerInfo<'a> {
 impl Arrangement {
     pub(crate) fn capture<'a>(
         scene_count: &Value,
+        sections: &Value,
         tracks: impl Iterator<Item = (u32, &'a Value)>,
     ) -> Self {
         let mut clip_budget = MAX_CLIPS;
@@ -132,6 +137,8 @@ impl Arrangement {
         Self {
             tracks,
             scene_count,
+            sections: Sections::capture(sections),
+            clips_need_refresh: false,
         }
     }
 
@@ -176,6 +183,7 @@ impl Arrangement {
 
     #[cfg(feature = "worker")]
     pub(crate) fn clips(&self, track_id: u32) -> Result<Vec<ClipInfo<'_>>, &'static str> {
+        self.require_current_clips()?;
         let track = self.tracks.get(&track_id).ok_or("unknown trackId")?;
         if track.clips.len() != track.clip_count {
             return Err("clip overview exceeds its size limit");
@@ -200,6 +208,7 @@ impl Arrangement {
         track_id: u32,
         clip_index: usize,
     ) -> Result<&[SessionNote], &'static str> {
+        self.require_current_clips()?;
         let Some(track) = self.tracks.get(&track_id) else {
             return Ok(&[]);
         };
@@ -219,6 +228,7 @@ impl Arrangement {
         track_id: u32,
         clip_index: usize,
     ) -> Result<Vec<ControllerInfo<'_>>, &'static str> {
+        self.require_current_clips()?;
         let Some(track) = self.tracks.get(&track_id) else {
             return Ok(Vec::new());
         };
@@ -240,7 +250,34 @@ impl Arrangement {
             .collect())
     }
 
+    fn require_current_clips(&self) -> Result<(), &'static str> {
+        if self.clips_need_refresh {
+            return Err(
+                "run Arrangement clip operations before rearranging sections or in a new script run",
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn stage(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
+        if let Some((reply, remaps_content)) = self.sections.stage(edit)? {
+            self.clips_need_refresh |= remaps_content;
+            return Ok(reply);
+        }
+        if matches!(
+            edit,
+            Edit::AddMidiClip { .. }
+                | Edit::SessionSlotToArrangement { .. }
+                | Edit::ConsolidateClips { .. }
+                | Edit::AddNotes { .. }
+                | Edit::SetClipNotes { .. }
+                | Edit::ClearNotes { .. }
+                | Edit::SetClipController { .. }
+                | Edit::MoveClip { .. }
+                | Edit::TrimClip { .. }
+        ) {
+            self.require_current_clips()?;
+        }
         match edit {
             Edit::AddMidiClip {
                 track_id,
@@ -341,24 +378,44 @@ impl Arrangement {
                 clip_index,
                 notes,
             } => {
-                let clip = self.clip_mut(*track_id, *clip_index)?;
-                if !clip.is_midi {
-                    return Err("notes require a MIDI clip");
-                }
-                clip.append(notes);
-                if let Some(source) = clip.source {
-                    for (&id, track) in &mut self.tracks {
-                        for (index, peer) in track.clips.iter_mut().enumerate() {
-                            if (id, index) != (*track_id, *clip_index)
-                                && peer.is_midi
-                                && peer.source == Some(source)
-                            {
-                                peer.append(notes);
-                            }
-                        }
-                    }
-                }
+                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.append(notes))?;
                 Ok(EditResult::Void)
+            }
+            Edit::SetClipNotes {
+                track_id,
+                clip_index,
+                notes,
+            } => {
+                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.replace(notes))?;
+                Ok(EditResult::Value(Value::Null))
+            }
+            Edit::ClearNotes {
+                track_id,
+                clip_index,
+            } => {
+                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.replace(&[]))?;
+                Ok(EditResult::Value(Value::Null))
+            }
+            Edit::SetSessionNotes {
+                track_id,
+                scene,
+                notes,
+            } => {
+                self.validate_scene(*scene)?;
+                let track = self.tracks.get_mut(track_id).ok_or("unknown trackId")?;
+                if !track.instrument {
+                    return Err("notes require a MIDI slot");
+                }
+                let slot = track
+                    .slots_mut()?
+                    .get_mut(scene)
+                    .ok_or("session slot is empty")?;
+                if slot.notes.is_none() {
+                    return Err("slot notes exceed the script snapshot limit");
+                }
+                // The Session validator preserves metadata on retained rows.
+                slot.notes = Some(notes.clone());
+                Ok(EditResult::Value(Value::Null))
             }
             Edit::SetClipController {
                 track_id,
@@ -433,6 +490,12 @@ impl Arrangement {
             }
             Edit::SetProjectKey { key } => Ok(EditResult::Value(json!(key))),
             Edit::SetGroupLink { .. } => Ok(EditResult::Value(json!(true))),
+            Edit::SetLaunchQuant { .. }
+            | Edit::SetSessionFollow { .. }
+            | Edit::SetSessionRecordLength { .. }
+            | Edit::SetSessionSlotStopButton { .. }
+            | Edit::SetSessionSlotTakeLength { .. }
+            | Edit::SetSessionSlotLandingRule { .. } => Ok(EditResult::Value(Value::Null)),
             _ => Ok(EditResult::Void),
         }
     }
@@ -523,6 +586,32 @@ impl Arrangement {
         Ok(EditResult::Value(Value::Array(
             placed.into_iter().map(|(_, item)| item).collect(),
         )))
+    }
+
+    fn edit_arrangement_notes(
+        &mut self,
+        track_id: u32,
+        clip_index: usize,
+        apply: impl Fn(&mut Clip),
+    ) -> Result<(), &'static str> {
+        let clip = self.clip_mut(track_id, clip_index)?;
+        if !clip.is_midi {
+            return Err("notes require a MIDI clip");
+        }
+        apply(clip);
+        if let Some(source) = clip.source {
+            for (&id, track) in &mut self.tracks {
+                for (index, peer) in track.clips.iter_mut().enumerate() {
+                    if (id, index) != (track_id, clip_index)
+                        && peer.is_midi
+                        && peer.source == Some(source)
+                    {
+                        apply(peer);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn clip_mut(&mut self, track_id: u32, clip_index: usize) -> Result<&mut Clip, &'static str> {
@@ -726,6 +815,11 @@ impl Clip {
             notes: Some(notes),
             ..Self::midi(start, end - start)
         }
+    }
+
+    fn replace(&mut self, notes: &[SessionNote]) {
+        self.notes = (notes.len() <= MAX_NOTES_PER_CLIP).then(|| notes.to_vec());
+        self.has_note_playback_data = false;
     }
 
     fn append(&mut self, added: &[SessionNote]) {

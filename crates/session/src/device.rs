@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_bool, validate_number};
 use crate::identity::DevicePosition;
-use crate::{Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError};
+use crate::{
+    BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
+};
 
 pub mod preset;
 pub(crate) mod rhythm;
@@ -19,6 +21,7 @@ pub(crate) const SIDECHAIN_ROUTE_CAPACITY: usize = 16;
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
     match command {
+        EditBuiltinDevice { track, action } => edit_builtin(edit, *track, *action)?,
         InsertDevice {
             track,
             kind,
@@ -373,6 +376,60 @@ fn insert(
         crate::rack_edit::stage(edit, DevicePosition { track, kind, index }, &rack)?;
     }
     Ok(())
+}
+
+fn edit_builtin(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    action: BuiltinDeviceEdit,
+) -> Result<(), SessionError> {
+    let track = edit.track_index(track)?;
+    let chain = action.chain();
+    let devices = edit.ids.0[track].devices(chain);
+    if chain != DeviceKind::Audio && edit.manifest["tracks"][track]["type"].as_u64() != Some(1) {
+        return Err(SessionError::InvalidEdit(
+            "MIDI effects and instruments require an instrument track",
+        ));
+    }
+    if let BuiltinDeviceEdit::Append { kind, .. } = action {
+        if !chain.supports_builtin_effect(kind) {
+            return Err(SessionError::InvalidEdit("effect kind is unavailable"));
+        }
+        return insert(edit, track, chain, kind, devices.len());
+    }
+    let index = action.index().expect("non-append edit has a target");
+    let device = *devices
+        .get(index)
+        .ok_or(SessionError::InvalidEdit("unknown device index"))?;
+    let node = get(
+        edit,
+        DevicePosition {
+            track,
+            kind: chain,
+            index,
+        },
+    );
+    let kind = code(node, chain)?;
+    let supported = if chain == DeviceKind::Instrument {
+        matches!(action, BuiltinDeviceEdit::SetBypass { .. })
+            && u32::try_from(kind).is_ok_and(DeviceKind::supports_builtin_instrument)
+    } else {
+        chain.supports_builtin_effect(kind)
+    };
+    if !supported {
+        return Err(SessionError::InvalidEdit(
+            "device is not a supported built-in",
+        ));
+    }
+    let command = match action {
+        BuiltinDeviceEdit::Append { .. } => unreachable!(),
+        BuiltinDeviceEdit::Remove { .. } => Command::RemoveDevice { device },
+        BuiltinDeviceEdit::MoveAudio { to, .. } => Command::MoveDevice { device, index: to },
+        BuiltinDeviceEdit::SetBypass { bypassed, .. } => {
+            Command::SetDeviceBypass { device, bypassed }
+        }
+    };
+    apply(edit, &command)
 }
 
 fn defaults(kind: DeviceKind, code: i32) -> Option<Vec<f32>> {

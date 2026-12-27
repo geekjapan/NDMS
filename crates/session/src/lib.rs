@@ -54,9 +54,9 @@ pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
 pub use command::{
-    AutomationPoint, AutomationTarget, ClipAdsr, ClipKind, ClipLoop, ClipWarp, ClipWarpMode,
-    Command, DeviceKind, ExpressionDimension, HostedEffect, RecordInput, SessionNote, TrackKind,
-    TrackOutput, WarpMarker,
+    AutomationPoint, AutomationTarget, BuiltinDeviceEdit, ClipAdsr, ClipKind, ClipLoop, ClipWarp,
+    ClipWarpMode, Command, DeviceKind, ExpressionDimension, HostedEffect, RecordInput, SessionNote,
+    TrackKind, TrackOutput, WarpMarker,
 };
 pub use device::preset;
 pub use device::rhythm::{

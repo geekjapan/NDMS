@@ -14,8 +14,8 @@ use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
 use crate::project_view::ProjectView;
 use crate::wire::{
-    EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS,
-    Outcome, Output, READ_OPERATIONS, Request, RunMode,
+    DESTROY_OPERATIONS, EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE,
+    MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request, RunMode,
 };
 use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
 
@@ -221,6 +221,13 @@ fn install_bridge<'js>(
             let Ok(edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields)) else {
                 return Err(state.reject(&ctx, "invalid Nota edit arguments"));
             };
+            if edit.destructive_operation().is_some()
+                && (state.listener
+                    || state.accepting_declarations
+                    || state.declaration.as_ref().map(|tool| tool.can) != Some(ToolAccess::Destroy))
+            {
+                return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+            }
             if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
                 return Err(state.reject(&ctx, "this edit requires a change tool run"));
             }
@@ -242,6 +249,14 @@ fn install_bridge<'js>(
                 state.arrangement.add_track(id, kind);
                 state.edits.push(edit);
                 return id.into_js(&ctx);
+            }
+            if let Some((track_id, action)) = edit.device_edit() {
+                let result = state
+                    .project
+                    .stage_device_edit(track_id, action)
+                    .map_err(|reason| state.reject(&ctx, reason))?;
+                state.edits.push(edit);
+                return ctx.json_parse(serialize(&result)?);
             }
             let result = state
                 .arrangement
@@ -336,7 +351,7 @@ fn install_bridge<'js>(
         }
     })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-    let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS))?;
+    let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))?;
     let get_tracks = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.tracks)?)
@@ -373,6 +388,18 @@ fn install_bridge<'js>(
             let query: SendQuery = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid get_send arguments"))?;
             Ok(state.borrow().project.send(query.track_id, query.bus))
+        }
+    })?;
+    let get_sections = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>| {
+            let sections = state
+                .borrow()
+                .arrangement
+                .sections
+                .list()
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&sections)?)
         }
     })?;
     let get_project_key = Function::new(ctx.clone(), {
@@ -525,6 +552,7 @@ fn install_bridge<'js>(
     commands.set("getClips", get_clips)?;
     commands.set("getClipData", get_clip_data)?;
     commands.set("getProjectKey", get_project_key)?;
+    commands.set("getSections", get_sections)?;
     commands.set("getTrackFlag", get_track_flag)?;
     commands.set("getDeviceList", get_device_list)?;
     commands.set("getSessionNotes", get_session_notes)?;
@@ -709,8 +737,19 @@ fn format_error(ctx: &Ctx<'_>, error: Error) -> String {
 fn registered_argument_names_match_their_published_contracts() {
     use std::collections::BTreeSet;
     let catalog = ndms_mcp::Toolsets::default();
-    for &(name, fields) in EDIT_OPERATIONS.iter().chain(READ_OPERATIONS) {
+    for &(name, fields) in EDIT_OPERATIONS
+        .iter()
+        .chain(READ_OPERATIONS)
+        .chain(DESTROY_OPERATIONS)
+    {
         let definition = catalog.definition(name).unwrap();
+        assert_eq!(
+            definition["annotations"]["destructiveHint"],
+            DESTROY_OPERATIONS
+                .iter()
+                .any(|(operation, _)| *operation == name),
+            "{name}"
+        );
         let keys = definition["inputSchema"]["properties"]
             .as_object()
             .unwrap()

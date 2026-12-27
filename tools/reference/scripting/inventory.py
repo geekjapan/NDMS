@@ -90,19 +90,26 @@ def ndms_api(root):
     wire = (source / "wire.rs").read_text(encoding="utf-8")
     worker = (source / "worker.rs").read_text(encoding="utf-8")
     require(worker, 'ctx.eval(include_str!("prelude.js"))',
-            "serialize(&(EDIT_OPERATIONS, READ_OPERATIONS))", "ctx.json_parse(operations)?")
+            "serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?")
     prelude = (source / "prelude.js").read_text(encoding="utf-8")
-    require(prelude, "const [edits, reads] = operations;",
-            "for (const [operation, fields] of edits)", "nota[operation] = args => stage(",
+    require(prelude, "const [edits, reads, destructive] = operations;",
+            "for (const [operation, fields] of [...edits, ...destructive])", "nota[operation] = args => stage(",
             "Object.defineProperty(globalThis, 'nota', { value: freeze(inspectOnly ? create(null) : nota) })")
-    edits, reads = (rust_entries(wire, catalog) for catalog in ("EDIT_OPERATIONS", "READ_OPERATIONS"))
+    changes, destroys, reads = (
+        rust_entries(wire, name)
+        for name in ("EDIT_OPERATIONS", "DESTROY_OPERATIONS", "READ_OPERATIONS")
+    )
+    edits = unique([*changes, *destroys])
     direct = list(DIRECT.finditer(prelude))
     direct_names = unique(match[1] for match in direct)
     if edits & (reads | direct_names):
         raise ValueError("NDMS prelude shadows a generated edit")
     if len(re.findall(r'\bnota\[', prelude)) != 1:
         raise ValueError("Unrecognized computed nota registration")
-    entries = {name: {"kind": "change", "source": "crates/scripts/src/wire.rs"} for name in edits}
+    entries = {
+        name: {"kind": "destroy" if name in destroys else "change", "source": "crates/scripts/src/wire.rs"}
+        for name in edits
+    }
     entries.update({
         name: {"kind": "read" if name in reads else "helper", "source": "crates/scripts/src/prelude.js"}
         for name in direct_names

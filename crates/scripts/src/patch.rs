@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::ScriptError;
-use crate::wire::{MAX_EDITS, MAX_SOURCE, operation_fields};
+use crate::wire::{DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, operation_fields};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +51,7 @@ struct Graph<'a> {
     flow: BTreeMap<Endpoint<'a>, Vec<&'a str>>,
     values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
     visit_budget: usize,
+    destructive: bool,
 }
 
 pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
@@ -84,6 +85,7 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
         flow: BTreeMap::new(),
         values: BTreeMap::new(),
         visit_budget: MAX_EDITS * 4,
+        destructive: false,
     };
     let mut events = Vec::new();
     let mut parameters = Map::new();
@@ -152,15 +154,22 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
         } else {
             &patch.meta.name
         };
+        let mut body = String::new();
+        graph.follow((run, "fired"), run, &mut Vec::new(), &mut body)?;
+        let access = if graph.destructive {
+            "destroy"
+        } else {
+            "change"
+        };
         writeln!(
             output,
-            "tool({{name:{},description:{},can:'change',params:{},run(args){{",
+            "tool({{name:{},description:{},can:'{access}',params:{},run(args){{",
             json!(name),
             json!(patch.meta.description),
             Value::Object(parameters)
         )
         .unwrap();
-        graph.follow((run, "fired"), run, &mut Vec::new(), &mut output)?;
+        output.push_str(&body);
         output.push_str("}});\n");
     }
     for event in events {
@@ -245,30 +254,49 @@ impl<'a> Graph<'a> {
                         .ok_or_else(|| invalid(id, "unsupported action"))?;
                     let fields = operation_fields(operation)
                         .ok_or_else(|| invalid(id, "unknown operation"))?;
-                    if matches!(
-                        operation,
-                        "add_audio_track"
+                    let destructive = DESTROY_OPERATIONS
+                        .iter()
+                        .any(|(name, _)| *name == operation);
+                    self.destructive |= destructive;
+                    if self.block(event)?.kind != "event.run" {
+                        let issue = match operation {
+                            _ if destructive => Some("destructive edits require an On run block"),
+                            "add_audio_track"
                             | "add_instrument_track"
                             | "add_return_track"
-                            | "add_group_track"
-                            | "set_session_clip"
-                    ) && self.block(event)?.kind != "event.run"
-                    {
-                        let issue = if operation == "set_session_clip" {
-                            "session clip edits require an On run block"
-                        } else {
-                            "track creation requires an On run block"
+                            | "add_group_track" => Some("track creation requires an On run block"),
+                            "set_session_clip" => {
+                                Some("session clip edits require an On run block")
+                            }
+                            "set_launch_quant"
+                            | "set_session_follow"
+                            | "set_session_record_length"
+                            | "set_session_slot_stop_button"
+                            | "set_session_slot_take_length"
+                            | "set_session_slot_landing_rule" => {
+                                Some("session settings require an On run block")
+                            }
+                            _ => None,
                         };
-                        return Err(invalid(id, issue));
+                        if let Some(issue) = issue {
+                            return Err(invalid(id, issue));
+                        }
                     }
                     let mut arguments = Vec::new();
                     for field in fields {
                         if !self.values.contains_key(&(id, field))
                             && !block.params.contains_key(*field)
                         {
-                            if (operation, *field) == ("add_session_midi_clip", "lengthBeats")
-                                || (operation == "set_session_clip"
-                                    && !matches!(*field, "trackId" | "scene"))
+                            if matches!(
+                                (operation, *field),
+                                ("add_session_midi_clip", "lengthBeats")
+                                    | ("set_session_slot_take_length", "bars" | "beats")
+                                    | (
+                                        "set_session_slot_landing_rule",
+                                        "targetScene" | "quantBeats"
+                                    )
+                            ) || (operation == "set_session_clip"
+                                && !matches!(*field, "trackId" | "scene"))
                             {
                                 continue;
                             }

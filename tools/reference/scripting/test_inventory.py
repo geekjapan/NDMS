@@ -16,6 +16,9 @@ class InventoryTest(unittest.TestCase):
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("edit", &["field"]),
 ];
+pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("remove", &["index"]),
+];
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("read", &[]),
     ("advertised_only", &[]),
@@ -24,12 +27,12 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
 """, encoding="utf-8")
             (source / "worker.rs").write_text("""
 let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS))?;
+let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))?;
 prepare.call((ctx.json_parse(operations)?,))?;
 """, encoding="utf-8")
             (source / "prelude.js").write_text("""
-const [edits, reads] = operations;
-for (const [operation, fields] of edits) {
+const [edits, reads, destructive] = operations;
+for (const [operation, fields] of [...edits, ...destructive]) {
   nota[operation] = args => stage(operation, args);
 }
 nota.read = getRead;
@@ -48,14 +51,14 @@ Object.assign(globalThis, {
 
         nota = {
             name: {"kind": kind} for name, kind in (
-                ("edit", "change"), ("read", "read"), ("advertised_only", "read"),
+                ("edit", "change"), ("remove", "destroy"), ("read", "read"), ("advertised_only", "read"),
                 ("throws", "read"), ("list", "helper"), ("describe", "helper"),
             )
         }
         self.assertEqual(helpers, {"tool", "percent"})
         self.assertEqual(advertised, {"advertised_only"})
         self.assertEqual(compare(nota, ndms, unsupported), {
-            "name_matches": ["edit", "list", "read"],
+            "name_matches": ["edit", "list", "read", "remove"],
             "missing_from_ndms": ["advertised_only", "describe"],
             "ndms_only": [],
             "ndms_unsupported_stubs": ["throws"],

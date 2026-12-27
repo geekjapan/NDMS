@@ -183,7 +183,7 @@ mod tests {
             }
         };
         assert_eq!(missing(&bytes), 1);
-        let alias = directory.path().join("Alias.sf2");
+        let alias = path.with_file_name("Alias.sf2");
         std::os::unix::fs::symlink(&path, &alias).unwrap();
         let file = CString::new(alias.to_str().unwrap()).unwrap();
         let mut result = [0; 128];
@@ -197,6 +197,12 @@ mod tests {
             ndms_instruments::with_mosaic_program(None, &program.replace("sf2=0", "sf2=-1 sf2=0"))
                 .unwrap();
         assert_eq!(missing(&alias_state), 0);
+        let other = path.with_file_name("Other.sf2");
+        std::os::unix::fs::symlink(&path, &other).unwrap();
+        let unselected =
+            ndms_instruments::with_mosaic_program(None, &program.replace("Tone.sf2", "Other.sf2"))
+                .unwrap();
+        assert_eq!(missing(&unselected), 1);
         let canonical = CString::new(path.to_str().unwrap()).unwrap();
         unsafe {
             nota_sf2_import_preset(canonical.as_ptr(), 0, 5, -1, result.as_mut_ptr(), 128);

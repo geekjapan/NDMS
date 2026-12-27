@@ -864,8 +864,8 @@ impl Desktop {
                         actions.push(Action::Script(action));
                     }
                 });
-            if window.is_none_or(|window| window.inner.is_none()) {
-                self.scripts.stop_event_watch();
+            if !self.scripts_visible || window.is_none_or(|window| window.inner.is_none()) {
+                self.scripts.suspend_interaction();
             }
         }
     }

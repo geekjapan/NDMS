@@ -1675,7 +1675,7 @@ impl Desktop {
             || self.exit_approved
             || self.recording.capturing()
         {
-            self.scripts.stop_event_watch();
+            self.scripts.suspend_interaction();
         }
         if self.modal.is_some() || self.exit_approved || self.recording.capturing() {
             return;

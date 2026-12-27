@@ -8,7 +8,7 @@ use crate::{ScriptError, ScriptTransport};
 use serde_json::Value;
 
 #[cfg(feature = "worker")]
-use ndms_session::TrackKind;
+use ndms_session::{BuiltinDeviceEdit, DeviceKind, TrackKind};
 
 #[cfg(feature = "worker")]
 use crate::wire::{Edit, loop_range};
@@ -44,6 +44,7 @@ pub(crate) struct Track {
     pub edit_link: bool,
     instrument_kind: i32,
     instrument_off: bool,
+    editable_instrument: bool,
     midi_effects: DeviceChain,
     audio_devices: DeviceChain,
     return_index: Option<usize>,
@@ -88,6 +89,16 @@ impl Track {
             instrument_off: instrument
                 .and_then(|instrument| instrument["bypassed"].as_bool())
                 .unwrap_or(false),
+            editable_instrument: instrument.is_some_and(|node| {
+                node["pluginId"].is_null()
+                    && (node.is_object() || node.is_null())
+                    && node["kind"]
+                        .as_i64()
+                        .map_or(node["kind"].is_null(), |kind| {
+                            u32::try_from(kind)
+                                .is_ok_and(ndms_session::DeviceKind::supports_builtin_instrument)
+                        })
+            }),
             midi_effects: DeviceChain::default(),
             audio_devices: DeviceChain::default(),
             return_index: track["returnIndex"]
@@ -128,6 +139,7 @@ impl DeviceChain {
                         .as_i64()
                         .and_then(|value| i32::try_from(value).ok())
                         .unwrap_or(-1),
+                    hosted: !device["pluginId"].is_null(),
                     name: device["name"]
                         .as_str()
                         .filter(|name| !name.is_empty())
@@ -140,7 +152,6 @@ impl DeviceChain {
 
     #[cfg(feature = "worker")]
     fn list(&self, midi: bool) -> Result<Vec<Value>, &'static str> {
-        use ndms_session::DeviceKind;
         let (family, kind_field) = if midi {
             (DeviceKind::Midi, "kind")
         } else {
@@ -173,6 +184,7 @@ impl DeviceChain {
 #[serde(deny_unknown_fields)]
 struct Device {
     kind: i32,
+    hosted: bool,
     name: Option<String>,
     bypassed: bool,
 }
@@ -251,6 +263,88 @@ impl ProjectView {
         } else {
             track.audio_devices.list(false)
         }
+    }
+
+    pub(crate) fn stage_device_edit(
+        &mut self,
+        track_id: u32,
+        action: BuiltinDeviceEdit,
+    ) -> Result<Value, &'static str> {
+        if track_id == 0 {
+            return Err("master device edits are unavailable");
+        }
+        if matches!(action, BuiltinDeviceEdit::Append { .. }) {
+            let count = self
+                .tracks
+                .iter()
+                .flat_map(|track| [&track.audio_devices, &track.midi_effects])
+                .chain([&self.master_devices])
+                .filter_map(|chain| chain.0.as_ref())
+                .map(Vec::len)
+                .sum::<usize>();
+            if count >= MAX_DEVICES {
+                return Err("device list exceeds the script snapshot limit");
+            }
+        }
+        let track = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
+            .ok_or("unknown trackId")?;
+        let chain = action.chain();
+        if chain != DeviceKind::Audio && track.kind != "instrument" {
+            return Err("MIDI effects and instruments require an instrument track");
+        }
+        let devices = match chain {
+            DeviceKind::Audio => &mut track.audio_devices,
+            DeviceKind::Midi => &mut track.midi_effects,
+            DeviceKind::Instrument => {
+                if let BuiltinDeviceEdit::SetBypass { bypassed, .. } = action
+                    && track.editable_instrument
+                {
+                    track.instrument_off = bypassed;
+                    return Ok(Value::Null);
+                }
+                return Err("device is not a supported built-in");
+            }
+        };
+        let devices = devices
+            .0
+            .as_mut()
+            .ok_or("device list exceeds the script snapshot limit")?;
+        if let BuiltinDeviceEdit::Append { kind, .. } = action {
+            if !chain.supports_builtin_effect(kind) {
+                return Err("effect kind is unavailable");
+            }
+            let index = devices.len();
+            devices.push(Device {
+                kind,
+                hosted: false,
+                name: None,
+                bypassed: false,
+            });
+            return Ok(index.into());
+        }
+        let index = action.index().expect("non-append edit has a target");
+        let device = devices.get_mut(index).ok_or("unknown device index")?;
+        if device.hosted || !chain.supports_builtin_effect(device.kind) {
+            return Err("device is not a supported built-in");
+        }
+        match action {
+            BuiltinDeviceEdit::Append { .. } => unreachable!(),
+            BuiltinDeviceEdit::Remove { .. } => {
+                devices.remove(index);
+            }
+            BuiltinDeviceEdit::MoveAudio { to, .. } => {
+                if to >= devices.len() {
+                    return Err("device destination is out of bounds");
+                }
+                let device = devices.remove(index);
+                devices.insert(to, device);
+            }
+            BuiltinDeviceEdit::SetBypass { bypassed, .. } => device.bypassed = bypassed,
+        }
+        Ok(Value::Null)
     }
 
     pub(crate) fn return_count(&self) -> usize {

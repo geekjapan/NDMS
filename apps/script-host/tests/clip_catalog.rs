@@ -421,7 +421,7 @@ fn unsupported_and_stale_clip_edits_leave_project_untouched() {
     }
     let edit = r#"tool({run(){
         const trackId = nota.get_overview().tracks[0].id;
-        const destructive = ['set_clip_notes','clear_notes','set_session_notes','clear_session_slot',
+        const destructive = ['clear_session_slot',
             'copy_session_slot','duplicate_clip','split_clip','set_clip_loop'];
         if (destructive.some(name => typeof nota[name] !== 'undefined')) throw Error('unsafe catalogue');
         nota.add_session_midi_clip({trackId,scene:1});

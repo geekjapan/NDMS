@@ -552,7 +552,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     panel.poll_with_transport(&mut session, &ctx, transport(true, 0.0));
     assert!(panel.pending.is_some());
     // Same call as closing the Scripts panel in the Desktop.
-    panel.stop_event_watch();
+    panel.suspend_interaction();
     wait(&mut panel, &mut session, true);
     assert!(panel.watch.is_none());
     assert!(panel.feedback.is_none());
@@ -695,3 +695,6 @@ fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
     );
     assert!(desktop.scripts.watch.is_none());
 }
+
+#[cfg(target_os = "macos")]
+mod destroy_confirmation;

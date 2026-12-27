@@ -1303,33 +1303,31 @@ pub(crate) fn edit(
         }
         "add_notes" | "set_clip_notes" | "clear_notes" => {
             let (track, value) = track_at(session, args)?;
-            let (kind, index, value) = clip_at(value, args)?;
+            let (kind, index, _) = clip_at(value, args)?;
             if kind != ClipKind::Midi {
                 return Err("Clip does not contain MIDI notes".into());
             }
-            let clip = session
-                .clip_id(track, kind, index)
-                .ok_or("Unknown clip index")?;
-            let mut commands = Vec::new();
-            if name != "add_notes" {
-                for index in 0..items(&value["notes"]).len() {
-                    let note = session.note_id(clip, index).ok_or("Unknown note index")?;
-                    commands.push(Command::DeleteNote { note });
-                }
-            }
-            if name != "clear_notes" {
-                let notes = parse_notes(&args["notes"]).map_err(
+            let notes = if name == "clear_notes" {
+                Vec::new()
+            } else {
+                parse_notes(&args["notes"]).map_err(
                     |_| "Invalid note fields (pitch, start, length, velocity, articulation)",
-                )?;
-                if !notes.is_empty() {
-                    commands.push(Command::AppendMidiNotes {
-                        track,
-                        index,
-                        notes,
-                    });
+                )?
+            };
+            let command = if name == "add_notes" {
+                Command::AppendMidiNotes {
+                    track,
+                    index,
+                    notes,
                 }
-            }
-            apply(session, &commands)?;
+            } else {
+                Command::ReplaceMidiNotes {
+                    track,
+                    index,
+                    notes,
+                }
+            };
+            apply(session, &[command])?;
             Ok(Value::Null)
         }
         "add_automation_lane" | "remove_automation_lane" | "add_instrument_param_automation" => {

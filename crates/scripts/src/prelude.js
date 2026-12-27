@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSessionNotes, getDeviceList, getProjectKey, getTrackFlag}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSessionNotes, getDeviceList, getProjectKey, getTrackFlag, getSections}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
   const PromiseType = Promise;
-  const [edits, reads] = operations;
-  for (const [operation, fields] of edits) {
+  const [edits, reads, destructive] = operations;
+  for (const [operation, fields] of [...edits, ...destructive]) {
     nota[operation] = args => stage(operation, fields.length === 0 ? args ?? {} : args);
   }
   const freeze = Object.freeze;
@@ -16,7 +16,7 @@
     const tracks = getTracks();
     const overviewTracks = [];
     for (let i = 0; i < tracks.length; i++) {
-      const { sends, returnIndex, muteBeforeSolo, audioDevices, midiEffects, editLink, pianoFold, ...track } = tracks[i];
+      const { sends, returnIndex, muteBeforeSolo, audioDevices, midiEffects, editableInstrument, editLink, pianoFold, ...track } = tracks[i];
       define(track, 'devices', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, false) });
       define(track, 'midiFx', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, true) });
       define(track, 'clips', { enumerable: true, get: () => getClips(track.id) });
@@ -26,6 +26,7 @@
   };
   nota.get_transport = () => freeze(getTransport(false));
   nota.get_project_key = () => getProjectKey();
+  nota.list_sections = () => getSections();
   nota.get_group_link = args => getTrackFlag(args, true);
   nota.get_piano_fold = args => getTrackFlag(args, false);
   nota.list_returns = () => {
@@ -59,7 +60,7 @@
   nota.get_clip_controllers = args => getClipData(args, true);
   nota.list = () => {
     const catalog = [];
-    for (const [items, safety] of [[edits, 'change'], [reads, 'read']]) {
+    for (const [items, safety] of [[edits, 'change'], [destructive, 'destroy'], [reads, 'read']]) {
       for (const [name] of items) push(catalog, { name, description: definition(name).description, safety });
     }
     return catalog;

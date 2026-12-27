@@ -109,7 +109,7 @@ fn opening_a_corrupt_index_warns_without_touching_the_song() -> std::io::Result<
     fs::write(source.join("keep.wav"), b"unchanged")?;
     let ctx = Context::default();
     let app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
-    assert_eq!(app.path(), Some(source.as_path()));
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     let notice = app.notice.unwrap();
     assert!(
         notice.error && notice.message.contains("history"),
@@ -149,7 +149,10 @@ fn unchanged_save_as_moves_the_offer_and_clean_quit_retires_it()
         .recovery_offer
         .as_ref()
         .expect("crash candidate for the copy");
-    assert_eq!(offer.original_path.as_deref(), Some(copy.as_path()));
+    assert_eq!(
+        offer.original_path.as_deref(),
+        Some(copy.canonicalize()?.as_path())
+    );
     assert_eq!(
         ProjectDocument::open(offer.bundle_path())?.manifest()["tracks"][0]["volume"],
         0.25
@@ -233,7 +236,10 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
     let mut app = Desktop::initialize(&ctx, vec![], None, Some(state), Default::default());
     assert!(matches!(app.modal.take(), Some(Modal::Recovery)));
     let offer = app.recovery_offer.as_ref().unwrap();
-    assert_eq!(offer.original_path.as_deref(), Some(source.as_path()));
+    assert_eq!(
+        offer.original_path.as_deref(),
+        Some(source.canonicalize()?.as_path())
+    );
     assert_eq!(
         ProjectDocument::open(offer.bundle_path())?.manifest()["tracks"][0]["volume"],
         0.25

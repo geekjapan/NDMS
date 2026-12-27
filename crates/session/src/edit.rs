@@ -356,7 +356,13 @@ impl<'a> Candidate<'a> {
                 track,
                 index,
                 notes,
+            }
+            | ReplaceMidiNotes {
+                track,
+                index,
+                notes,
             } => {
+                let replace = matches!(command, ReplaceMidiNotes { .. });
                 let track = self.track_index(*track)?;
                 let position = ClipPosition {
                     track,
@@ -370,7 +376,9 @@ impl<'a> Candidate<'a> {
                 {
                     return Err(SessionError::InvalidEdit("unknown MIDI clip index"));
                 }
-                if !notes.is_empty() {
+                if !notes.is_empty()
+                    || (replace && !items(&self.clip(position)["notes"]).is_empty())
+                {
                     let notes = notes
                         .iter()
                         .map(|note| {
@@ -382,7 +390,12 @@ impl<'a> Candidate<'a> {
                             Ok(value)
                         })
                         .collect::<Result<Vec<_>, SessionError>>()?;
-                    self.edit_notes(position, NoteEdit::Append(&notes))?;
+                    let edit = if replace {
+                        NoteEdit::Replace(&notes)
+                    } else {
+                        NoteEdit::Append(&notes)
+                    };
+                    self.edit_notes(position, edit)?;
                 }
             }
             SetArrangementClipPlacement {
@@ -519,7 +532,8 @@ impl<'a> Candidate<'a> {
                 expected,
                 depth,
             } => crate::studio::set_cv_depth(self, *owner, *index, *expected, *depth)?,
-            InsertDevice { .. }
+            EditBuiltinDevice { .. }
+            | InsertDevice { .. }
             | MoveDevice { .. }
             | MoveDeviceToTrack { .. }
             | RemoveDevice { .. }
@@ -924,9 +938,15 @@ impl<'a> Candidate<'a> {
                         let notes = items(&original["notes"]);
                         let peer_notes = items(&clip["notes"]);
                         if notes.len() != peer_notes.len()
-                            || edit
-                                .index()
-                                .is_some_and(|index| !same_note(&notes[index], &peer_notes[index]))
+                            || match &edit {
+                                NoteEdit::Replace(_) => notes
+                                    .iter()
+                                    .zip(peer_notes)
+                                    .any(|(note, peer)| !same_note(note, peer)),
+                                _ => edit.index().is_some_and(|index| {
+                                    !same_note(&notes[index], &peer_notes[index])
+                                }),
+                            }
                         {
                             return Err(SessionError::InvalidEdit(
                                 "linked MIDI clips have different notes",
@@ -937,7 +957,7 @@ impl<'a> Candidate<'a> {
                 }
             }
         }
-        if let NoteEdit::Append(added) = &edit {
+        if let NoteEdit::Append(added) | NoteEdit::Replace(added) = &edit {
             for peer in &peers {
                 for note in *added {
                     if let Some(id) = note["articulation"].as_u64() {
@@ -954,6 +974,9 @@ impl<'a> Candidate<'a> {
                     .clip_mut(peer)
                     .notes
                     .extend((0..count).map(|_| NoteId::new())),
+                NoteIdentityChange::Replace(count) => {
+                    self.ids.clip_mut(peer).notes = (0..count).map(|_| NoteId::new()).collect();
+                }
                 NoteIdentityChange::Delete(index) => {
                     self.ids.clip_mut(peer).notes.remove(index);
                 }
@@ -1275,6 +1298,7 @@ enum NoteEdit<'a> {
         value: Value,
     },
     Append(&'a [Value]),
+    Replace(&'a [Value]),
     Move {
         index: usize,
         start: f64,
@@ -1296,13 +1320,14 @@ enum NoteEdit<'a> {
 enum NoteIdentityChange {
     Keep,
     Append(usize),
+    Replace(usize),
     Delete(usize),
 }
 
 impl NoteEdit<'_> {
     fn index(&self) -> Option<usize> {
         match self {
-            Self::Append(_) => None,
+            Self::Append(_) | Self::Replace(_) => None,
             Self::Move { index, .. }
             | Self::Field { index, .. }
             | Self::Duplicate { index, .. }
@@ -1334,6 +1359,11 @@ impl NoteEdit<'_> {
             Self::Append(added) => {
                 notes.extend_from_slice(added);
                 Ok(NoteIdentityChange::Append(added.len()))
+            }
+            Self::Replace(replacement) => {
+                notes.clear();
+                notes.extend_from_slice(replacement);
+                Ok(NoteIdentityChange::Replace(replacement.len()))
             }
             Self::Move { index, start } => {
                 set_number(&mut notes[index], "start", start, 0.)?;

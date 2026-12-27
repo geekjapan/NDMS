@@ -2,13 +2,17 @@
 
 use std::time::Duration;
 
-use ndms_session::{Command, DeviceKind, SessionNote, SessionSlotPatch, TrackId, TrackKind};
+use ndms_session::{
+    BuiltinDeviceEdit, Command, DeviceKind, SessionLandingRule, SessionNote, SessionSlotPatch,
+    SessionTakeLength, TrackId, TrackKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::arrangement::Arrangement;
 use crate::controller::{ControllerPoint, replacement};
 use crate::project_view::ProjectView;
+use crate::sections::SectionInput;
 use crate::{ListenerSpec, ScriptError, StopMode, ToolDeclaration};
 
 pub(crate) const MAX_SOURCE: usize = 256 * 1024;
@@ -142,6 +146,51 @@ pub(crate) enum Edit {
         start_beat: f64,
         end_beat: f64,
     },
+    AddDevice {
+        track_id: u32,
+        kind: i32,
+    },
+    RemoveDevice {
+        track_id: u32,
+        device_index: usize,
+    },
+    SetDeviceBypass {
+        track_id: u32,
+        device_index: i32,
+        bypassed: bool,
+    },
+    MoveDevice {
+        track_id: u32,
+        from_index: usize,
+        to_index: usize,
+    },
+    AddMidiFx {
+        track_id: u32,
+        kind: i32,
+    },
+    RemoveMidiFx {
+        track_id: u32,
+        index: usize,
+    },
+    SetMidiFxBypass {
+        track_id: u32,
+        index: usize,
+        bypassed: bool,
+    },
+    SetSections {
+        #[serde(deserialize_with = "crate::sections::section_arguments")]
+        sections: Vec<SectionInput>,
+    },
+    MoveSection {
+        index: usize,
+        to_boundary: usize,
+    },
+    DuplicateSectionWithContent {
+        index: usize,
+    },
+    DeleteSectionWithContent {
+        index: usize,
+    },
     AddMidiClip {
         track_id: u32,
         start_beat: f64,
@@ -150,6 +199,22 @@ pub(crate) enum Edit {
     AddNotes {
         track_id: u32,
         clip_index: usize,
+        #[serde(deserialize_with = "note_arguments")]
+        notes: Vec<SessionNote>,
+    },
+    SetClipNotes {
+        track_id: u32,
+        clip_index: usize,
+        #[serde(deserialize_with = "note_arguments")]
+        notes: Vec<SessionNote>,
+    },
+    ClearNotes {
+        track_id: u32,
+        clip_index: usize,
+    },
+    SetSessionNotes {
+        track_id: u32,
+        scene: usize,
         #[serde(deserialize_with = "note_arguments")]
         notes: Vec<SessionNote>,
     },
@@ -165,6 +230,38 @@ pub(crate) enum Edit {
         length_beats: f64,
     },
     SetSessionClip(SessionClipEdit),
+    SetLaunchQuant {
+        beats: f64,
+    },
+    SetSessionFollow {
+        on: bool,
+    },
+    SetSessionRecordLength {
+        beats: f64,
+    },
+    SetSessionSlotStopButton {
+        track_id: u32,
+        scene: usize,
+        on: bool,
+    },
+    SetSessionSlotTakeLength {
+        track_id: u32,
+        scene: usize,
+        mode: String,
+        #[serde(default)]
+        bars: i32,
+        #[serde(default)]
+        beats: i32,
+    },
+    SetSessionSlotLandingRule {
+        track_id: u32,
+        scene: usize,
+        action: String,
+        #[serde(default)]
+        target_scene: i32,
+        #[serde(default = "default_landing_quant")]
+        quant_beats: f64,
+    },
     SessionSlotToArrangement {
         track_id: u32,
         scene: i32,
@@ -291,8 +388,28 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_group_link", &["trackId", "on"]),
     ("set_piano_fold", &["trackId", "on"]),
     ("set_loop", &["enabled", "startBeat", "endBeat"]),
+    ("add_device", &["trackId", "kind"]),
+    ("set_device_bypass", &["trackId", "deviceIndex", "bypassed"]),
+    ("move_device", &["trackId", "fromIndex", "toIndex"]),
+    ("add_midi_fx", &["trackId", "kind"]),
+    ("set_midi_fx_bypass", &["trackId", "index", "bypassed"]),
+    ("set_sections", &["sections"]),
+    ("move_section", &["index", "toBoundary"]),
+    ("duplicate_section_with_content", &["index"]),
     ("add_midi_clip", &["trackId", "startBeat", "lengthBeats"]),
     ("add_notes", &["trackId", "clipIndex", "notes"]),
+    ("set_launch_quant", &["beats"]),
+    ("set_session_follow", &["on"]),
+    ("set_session_record_length", &["beats"]),
+    ("set_session_slot_stop_button", &["trackId", "scene", "on"]),
+    (
+        "set_session_slot_take_length",
+        &["trackId", "scene", "mode", "bars", "beats"],
+    ),
+    (
+        "set_session_slot_landing_rule",
+        &["trackId", "scene", "action", "targetScene", "quantBeats"],
+    ),
     (
         "set_clip_controller",
         &["trackId", "clipIndex", "ctl", "points"],
@@ -338,6 +455,15 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
 ];
 
+pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("remove_device", &["trackId", "deviceIndex"]),
+    ("remove_midi_fx", &["trackId", "index"]),
+    ("set_clip_notes", &["trackId", "clipIndex", "notes"]),
+    ("delete_section_with_content", &["index"]),
+    ("clear_notes", &["trackId", "clipIndex"]),
+    ("set_session_notes", &["trackId", "scene", "notes"]),
+];
+
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_theme_catalogue", &[]),
     ("validate_theme", &["theme"]),
@@ -367,6 +493,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("list_factory_presets", &[]),
     ("get_overview", &[]),
     ("get_transport", &[]),
+    ("list_sections", &[]),
     ("get_project_key", &[]),
     ("get_group_link", &["trackId"]),
     ("get_piano_fold", &["trackId"]),
@@ -380,18 +507,40 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
 pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
     EDIT_OPERATIONS
         .iter()
+        .chain(DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)
 }
 
 impl Edit {
+    pub(crate) fn destructive_operation(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::DeleteSectionWithContent { .. } => "delete_section_with_content",
+            Self::ClearNotes { .. } => "clear_notes",
+            Self::SetClipNotes { .. } => "set_clip_notes",
+            Self::SetSessionNotes { .. } => "set_session_notes",
+            Self::RemoveDevice { .. } => "remove_device",
+            Self::RemoveMidiFx { .. } => "remove_midi_fx",
+            _ => return None,
+        })
+    }
+
     pub(crate) fn requires_change_tool(&self) -> bool {
         matches!(
             self,
             Self::AddSessionMidiClip { .. }
+                | Self::SetClipNotes { .. }
+                | Self::ClearNotes { .. }
+                | Self::SetSessionNotes { .. }
                 | Self::SetSessionSlotLength { .. }
                 | Self::SetSessionClip(_)
+                | Self::SetLaunchQuant { .. }
+                | Self::SetSessionFollow { .. }
+                | Self::SetSessionRecordLength { .. }
+                | Self::SetSessionSlotStopButton { .. }
+                | Self::SetSessionSlotTakeLength { .. }
+                | Self::SetSessionSlotLandingRule { .. }
                 | Self::SessionSlotToArrangement { .. }
                 | Self::ConsolidateClips { .. }
                 | Self::SetProjectKey { .. }
@@ -402,7 +551,84 @@ impl Edit {
                 | Self::SetTrackGroup { .. }
                 | Self::SetPianoFold { .. }
                 | Self::SetGroupLink { .. }
+                | Self::AddDevice { .. }
+                | Self::SetDeviceBypass { .. }
+                | Self::MoveDevice { .. }
+                | Self::AddMidiFx { .. }
+                | Self::SetMidiFxBypass { .. }
+                | Self::SetSections { .. }
+                | Self::MoveSection { .. }
+                | Self::DuplicateSectionWithContent { .. }
+                | Self::DeleteSectionWithContent { .. }
         )
+    }
+
+    pub(crate) fn device_edit(&self) -> Option<(u32, BuiltinDeviceEdit)> {
+        use DeviceKind::{Audio, Instrument, Midi};
+        Some(match *self {
+            Self::AddDevice { track_id, kind } => {
+                (track_id, BuiltinDeviceEdit::Append { chain: Audio, kind })
+            }
+            Self::RemoveDevice {
+                track_id,
+                device_index,
+            } => (
+                track_id,
+                BuiltinDeviceEdit::Remove {
+                    chain: Audio,
+                    index: device_index,
+                },
+            ),
+            Self::SetDeviceBypass {
+                track_id,
+                device_index,
+                bypassed,
+            } => {
+                let (chain, index) = if device_index == -1 {
+                    (Instrument, 0)
+                } else {
+                    (Audio, usize::try_from(device_index).unwrap_or(usize::MAX))
+                };
+                (
+                    track_id,
+                    BuiltinDeviceEdit::SetBypass {
+                        chain,
+                        index,
+                        bypassed,
+                    },
+                )
+            }
+            Self::MoveDevice {
+                track_id,
+                from_index,
+                to_index,
+            } => (
+                track_id,
+                BuiltinDeviceEdit::MoveAudio {
+                    from: from_index,
+                    to: to_index,
+                },
+            ),
+            Self::AddMidiFx { track_id, kind } => {
+                (track_id, BuiltinDeviceEdit::Append { chain: Midi, kind })
+            }
+            Self::RemoveMidiFx { track_id, index } => {
+                (track_id, BuiltinDeviceEdit::Remove { chain: Midi, index })
+            }
+            Self::SetMidiFxBypass {
+                track_id,
+                index,
+                bypassed,
+            } => (
+                track_id,
+                BuiltinDeviceEdit::SetBypass {
+                    chain: Midi,
+                    index,
+                    bypassed,
+                },
+            ),
+            _ => return None,
+        })
     }
 
     pub(crate) fn new_track(&self) -> Option<(TrackKind, &'static str)> {
@@ -424,7 +650,20 @@ impl Edit {
                 .map(|(_, track)| *track)
                 .ok_or(ScriptError::Input("unknown trackId"))
         };
+        if let Some((track_id, action)) = self.device_edit() {
+            return Ok(Command::EditBuiltinDevice {
+                track: track(track_id)?,
+                action,
+            });
+        }
         Ok(match self {
+            Self::AddDevice { .. }
+            | Self::RemoveDevice { .. }
+            | Self::SetDeviceBypass { .. }
+            | Self::MoveDevice { .. }
+            | Self::AddMidiFx { .. }
+            | Self::RemoveMidiFx { .. }
+            | Self::SetMidiFxBypass { .. } => unreachable!("handled device edit"),
             Self::AddAudioTrack {}
             | Self::AddInstrumentTrack { .. }
             | Self::AddReturnTrack {}
@@ -520,6 +759,16 @@ impl Edit {
                     end_beat,
                 }
             }
+            Self::SetSections { sections } => Command::SetSections {
+                sections: sections.into_iter().map(Into::into).collect(),
+            },
+            Self::MoveSection { index, to_boundary } => {
+                Command::MoveSectionWithContent { index, to_boundary }
+            }
+            Self::DuplicateSectionWithContent { index } => {
+                Command::DuplicateSectionWithContent { index }
+            }
+            Self::DeleteSectionWithContent { index } => Command::DeleteSectionWithContent { index },
             Self::AddMidiClip {
                 track_id,
                 start_beat,
@@ -536,6 +785,32 @@ impl Edit {
             } => Command::AppendMidiNotes {
                 track: track(track_id)?,
                 index: clip_index,
+                notes,
+            },
+            Self::SetClipNotes {
+                track_id,
+                clip_index,
+                notes,
+            } => Command::ReplaceMidiNotes {
+                track: track(track_id)?,
+                index: clip_index,
+                notes,
+            },
+            Self::ClearNotes {
+                track_id,
+                clip_index,
+            } => Command::ReplaceMidiNotes {
+                track: track(track_id)?,
+                index: clip_index,
+                notes: Vec::new(),
+            },
+            Self::SetSessionNotes {
+                track_id,
+                scene,
+                notes,
+            } => Command::ReplaceSessionNotes {
+                track: track(track_id)?,
+                scene,
                 notes,
             },
             Self::AddSessionMidiClip {
@@ -561,6 +836,71 @@ impl Edit {
                 scene: edit.scene,
                 settings: edit.settings()?,
             },
+            Self::SetLaunchQuant { beats } => Command::SetSessionLaunchQuant {
+                beats: beats.max(0.),
+            },
+            Self::SetSessionFollow { on } => Command::SetSessionFollowEnabled { enabled: on },
+            Self::SetSessionRecordLength { beats } => Command::SetSessionRecordLength {
+                beats: beats.max(0.),
+            },
+            Self::SetSessionSlotStopButton {
+                track_id,
+                scene,
+                on,
+            } => Command::SetSessionSlotStopButton {
+                track: track(track_id)?,
+                scene,
+                enabled: on,
+            },
+            Self::SetSessionSlotTakeLength {
+                track_id,
+                scene,
+                mode,
+                bars,
+                beats,
+            } => {
+                let length = match mode.trim().to_ascii_lowercase().as_str() {
+                    "global" => SessionTakeLength::Global,
+                    "open" => SessionTakeLength::Open,
+                    "fixed" => SessionTakeLength::Fixed {
+                        bars: u8::try_from(bars).map_err(|_| ScriptError::Input("invalid bars"))?,
+                        beats: u8::try_from(beats)
+                            .map_err(|_| ScriptError::Input("invalid beats"))?,
+                    },
+                    _ => return Err(ScriptError::Input("choose global, open or fixed")),
+                };
+                Command::SetSessionSlotTakeLength {
+                    track: track(track_id)?,
+                    scene,
+                    length,
+                }
+            }
+            Self::SetSessionSlotLandingRule {
+                track_id,
+                scene,
+                action,
+                target_scene,
+                quant_beats,
+            } => {
+                if !quant_beats.is_finite() || quant_beats > 32.0 {
+                    return Err(ScriptError::Input("invalid landing quantization"));
+                }
+                let rule = match action.trim().to_ascii_lowercase().as_str() {
+                    "off" => SessionLandingRule::Off,
+                    "next_scene" => SessionLandingRule::NextScene { quant_beats },
+                    "scene" => SessionLandingRule::Scene {
+                        target: usize::try_from(target_scene)
+                            .map_err(|_| ScriptError::Input("invalid target scene"))?,
+                        quant_beats,
+                    },
+                    _ => return Err(ScriptError::Input("choose off, next_scene or scene")),
+                };
+                Command::SetSessionSlotLandingRule {
+                    track: track(track_id)?,
+                    scene,
+                    rule,
+                }
+            }
             Self::SessionSlotToArrangement {
                 track_id,
                 scene,
@@ -634,6 +974,10 @@ fn project_key<'de, D: serde::Deserializer<'de>>(
                 .ok_or_else(|| serde::de::Error::custom("invalid project key"))
         })
         .transpose()
+}
+
+fn default_landing_quant() -> f64 {
+    -1.
 }
 
 fn default_slot_length() -> f64 {
