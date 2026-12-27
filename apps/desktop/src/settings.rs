@@ -2,7 +2,10 @@
 
 use eframe::egui::{self, Context, Event, InputState, Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+mod shortcuts;
+use shortcuts::Slot;
 
 use crate::theme;
 
@@ -288,6 +291,16 @@ impl Language {
                 "停止中に切り替えると出力を切断します。ワープ、クリップ内ループ、Session 音声はメモリ再生が必要です。"
             }
             "Appearance" => "外観",
+            "Layout" => "レイアウト",
+            "Browser" => "ブラウザー",
+            "Detail panel" => "詳細パネル",
+            "Left" => "左",
+            "Right" => "右",
+            "Center" => "中央",
+            "Bottom" => "下部",
+            "Reset browser width" => "ブラウザー幅をリセット",
+            "Reset mixer height" => "ミキサーの高さをリセット",
+            "Reset clip editor height" => "クリップエディターの高さをリセット",
             "Phrase lines" => "フレーズ区切り線",
             "4 bars" => "4 小節",
             "8 bars" => "8 小節",
@@ -307,6 +320,23 @@ impl Language {
             "Press keys…" => "キーを入力…",
             "Already assigned to" => "割り当て済み",
             "Reserved shortcut" => "予約済みのキーです",
+            "Primary shortcut" => "主ショートカット",
+            "Alternative shortcut" => "代替ショートカット",
+            "Filter names or keys" => "名前またはキーで絞り込み",
+            "Edited only" => "変更済みのみ",
+            "Reset all shortcuts…" => "すべてのキー設定を初期化…",
+            "Reset all shortcuts?" => "すべてのキー設定を初期化しますか？",
+            "Reset" => "初期化",
+            "Default" => "初期値",
+            "Confirm" => "確定",
+            "Clear" => "解除",
+            "The same action already uses this key" => "この操作に同じキーが割り当てられています",
+            "No matching shortcuts." => "一致するショートカットがありません。",
+            "Text and list navigation" => "文字入力とリスト操作",
+            "Move through controls / dismiss a dialog" => "操作項目を移動 / ダイアログを閉じる",
+            "Navigate the file list / activate a row" => "ファイル一覧を移動 / 項目を開く",
+            "Arrange or edit with the mouse" => "マウスで配置・編集",
+            "Click / drag" => "クリック / ドラッグ",
             "New project" => "新規プロジェクト",
             "Open project…" => "プロジェクトを開く…",
             "Open…" => "開く…",
@@ -391,6 +421,27 @@ impl Language {
             "Stop local MCP" => "ローカル MCP を停止",
             "Untitled" => "名称未設定",
             "Audio output and MIDI ports" => "音声出力と MIDI ポート",
+            "Audio format" => "音声フォーマット",
+            "Audio settings…" => "音声設定…",
+            "Buffer size" => "バッファサイズ",
+            "Device default" => "デバイス既定",
+            "Driver settings…" => "ドライバー設定…",
+            "Sample rate and buffer size" => "サンプルレートとバッファサイズ",
+            "Stop recording to change the buffer size." => {
+                "録音を停止してからバッファサイズを変更してください。"
+            }
+            "Connect an audio output to change the buffer size." => {
+                "音声出力を接続してからバッファサイズを変更してください。"
+            }
+            "Exclusive mode uses the device's own buffer." => {
+                "排他モードではデバイスのバッファを使用します。"
+            }
+            "The ASIO driver controls the buffer size." => {
+                "ASIO ドライバーがバッファサイズを管理します。"
+            }
+            "Audio dropouts since the device started. Click to reset." => {
+                "デバイス起動以降の音切れ回数です。クリックしてリセットします。"
+            }
             "Return to start" => "先頭に戻る",
             "Play needs a supported audio arrangement" => "再生には対応する音声アレンジが必要です",
             "Stop and rewind" => "停止して先頭に戻る",
@@ -489,8 +540,24 @@ impl Language {
             "Recover as…" => "別名で復元…",
             "Save recovered project" => "復元したプロジェクトを保存",
             "Version history" => "版履歴",
-            "No saved versions. Use File → Save version as… to record one." => {
-                "保存済みの版がありません。「ファイル → 版を付けて保存…」で保存できます。"
+            "Library" => "ライブラリ",
+            "Record a version on save" => "保存時に版を記録する",
+            "Turning this off keeps existing versions." => "オフにしても既存の版は保持されます。",
+            "Version recording is off." => "版の記録はオフです。",
+            "No saved versions." => "保存済みの版はありません。",
+            "History options" => "版履歴のオプション",
+            "Remove unnamed versions…" => "名前のない版を削除…",
+            "Remove selected versions…" => "選択した版を削除…",
+            "The current version will be kept." => "現在の版は保持されます。",
+            "Remove these versions from the history? The current version and audio will be kept." => {
+                "これらの版を履歴から削除しますか？ 現在の版と音声素材は保持されます。"
+            }
+            "Remove versions" => "版を削除",
+            "versions selected" => "件の版を選択中",
+            "Removed versions from history" => "選択した版を履歴から削除しました",
+            "Could not remove versions" => "版を削除できませんでした",
+            "The project changed. Reopen version history." => {
+                "プロジェクトが変更されました。版履歴を開き直してください。"
             }
             "Saved version" => "保存済みの版",
             "Version" => "版",
@@ -571,6 +638,26 @@ impl Language {
             "Remote Control…" => "リモート操作…",
             "Cancelling…" => "キャンセル中…",
             "Cancel export" => "書き出しをキャンセル",
+            "Preparing export…" => "書き出しを準備中…",
+            "Rendering audio…" => "音声をレンダリング中…",
+            "Measuring audio peaks…" => "音声のピークを測定中…",
+            "Encoding audio…" => "音声をエンコード中…",
+            "Rendering stem" => "レンダリング中のステム",
+            "Finishing export…" => "書き出しを完了中…",
+            "Exporting audio…" => "音声を書き出し中…",
+            "Exporting stems…" => "ステムを書き出し中…",
+            "Could not export audio" => "音声を書き出せませんでした",
+            "Retry" => "再試行",
+            "Importing audio…" => "音声を読み込み中…",
+            "Audio conversion is in progress" => "音声を変換中です",
+            "Converting audio" => "音声を変換中",
+            "Analyzing audio" => "音声を解析中",
+            "Checking SHA-256" => "SHA-256 を確認中",
+            "Preparing audio" => "音声を準備中",
+            "Running the model" => "モデルを実行中",
+            "Preparing results" => "結果を準備中",
+            "Comparing samples" => "サンプルを比較中",
+            "Cancel operation" => "処理をキャンセル",
             "Save a new .nota bundle" => "新しい .nota バンドルを保存",
             "Open a .nota bundle" => ".nota バンドルを開く",
             "A WAV export is in progress" => "WAV を書き出し中です",
@@ -671,6 +758,7 @@ pub struct Preferences {
     pub language: Language,
     pub classic: bool,
     pub stream_wav: bool,
+    pub(crate) record_version_history: bool,
     pub lookahead: bool,
     pub piano_roll_single_click_adds_note: bool,
     pub piano_roll_label_all_notes: bool,
@@ -680,6 +768,8 @@ pub struct Preferences {
     pub transport_show_time: bool,
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
+    pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
+    pub(crate) dock_sizes: crate::workspace_ui::dock::Sizes,
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
@@ -689,7 +779,12 @@ pub struct Preferences {
     pub(crate) controller_lanes: crate::editor::ControllerLanePreferences,
     pub(crate) phrase_bars: crate::edit_grid::PhraseBars,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    alternate_shortcuts: BTreeMap<Shortcut, Option<KeyboardShortcut>>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    cleared_shortcuts: BTreeSet<Shortcut>,
 }
 
 impl Default for Preferences {
@@ -698,6 +793,7 @@ impl Default for Preferences {
             language: Language::default(),
             classic: false,
             stream_wav: false,
+            record_version_history: true,
             lookahead: false,
             piano_roll_single_click_adds_note: false,
             piano_roll_label_all_notes: false,
@@ -707,6 +803,8 @@ impl Default for Preferences {
             transport_show_time: false,
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
+            dock_placement: Default::default(),
+            dock_sizes: Default::default(),
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
             mcp_listener: None,
@@ -716,6 +814,8 @@ impl Default for Preferences {
             phrase_bars: crate::edit_grid::PhraseBars::Off,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
+            alternate_shortcuts: BTreeMap::new(),
+            cleared_shortcuts: BTreeSet::new(),
         }
     }
 }
@@ -740,8 +840,8 @@ impl Preferences {
         let displaced = prefs.shortcuts.iter().find_map(|(&id, &binding)| {
             (id != Fullscreen
                 && binding == FULLSCREEN_BINDING
-                && prefs.binding(Fullscreen) == FULLSCREEN_BINDING)
-                .then_some(id)
+                && prefs.slot_binding(Fullscreen, Slot::Primary) == Some(FULLSCREEN_BINDING))
+            .then_some(id)
         });
         if let Some(id) = displaced {
             prefs.shortcuts.remove(&id);
@@ -762,7 +862,7 @@ impl Preferences {
         .into_iter()
         .chain(displaced)
         {
-            if !prefs.shortcuts.contains_key(&id)
+            if !prefs.is_edited(id)
                 && prefs.shortcuts.iter().any(|(&other, &key)| {
                     key == prefs.binding(id) && !shares_loop_binding(id, other, key)
                 })
@@ -786,9 +886,17 @@ impl Preferences {
                 prefs.shortcuts.insert(id, fallback);
             }
         }
-        if prefs.conflict().is_some() {
-            prefs.shortcuts.clear();
-        }
+        prefs.shortcuts.retain(|&id, binding| {
+            Some(*binding) != Slot::Primary.default_binding(id)
+                && !id.is_fixed()
+                && valid_replacement(id, *binding)
+        });
+        prefs.alternate_shortcuts.retain(|&id, binding| {
+            !id.is_fixed()
+                && binding
+                    .is_none_or(|binding| shortcuts::valid_capture(id, Slot::Alternative, binding))
+        });
+        prefs.cleared_shortcuts.retain(|&id| !id.is_fixed());
         prefs
     }
 
@@ -801,20 +909,48 @@ impl Preferences {
         })
     }
 
-    pub fn piano_keys(&self) -> [Key; 17] {
-        PIANO.map(|(id, _, key)| self.shortcuts.get(&id).map_or(key, |b| b.logical_key))
+    pub fn piano_keys(&self) -> [Option<Key>; 34] {
+        std::array::from_fn(|index| {
+            self.slot_binding(PIANO[index % PIANO.len()].0, Slot::ALL[index / PIANO.len()])
+                .map(|binding| binding.logical_key)
+        })
     }
 
     pub fn label(&self, ctx: &Context, command: Shortcut) -> String {
-        ctx.format_shortcut(&self.binding(command))
+        Slot::ALL
+            .into_iter()
+            .find_map(|slot| self.slot_binding(command, slot))
+            .map_or_else(String::new, |binding| ctx.format_shortcut(&binding))
     }
 
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
-        let binding = self.binding(command);
+        self.consume_binding(input, command, false)
+    }
+
+    pub fn consume_file_command(
+        &self,
+        input: &mut InputState,
+        command: Shortcut,
+        text_focused: bool,
+    ) -> bool {
+        self.consume_binding(input, command, text_focused)
+    }
+
+    fn consume_binding(
+        &self,
+        input: &mut InputState,
+        command: Shortcut,
+        text_focused: bool,
+    ) -> bool {
+        let bindings = Slot::ALL.map(|slot| self.slot_binding(command, slot));
         let mut found = false;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
-                if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers));
+            if bindings.into_iter().flatten().any(|binding| {
+                (!text_focused || binding.modifiers.command)
+                    && *key == binding.logical_key
+                    && modifiers.matches_exact(binding.modifiers)
+            }));
             found |= matches
                 && !(matches!(
                     command,
@@ -835,29 +971,10 @@ impl Preferences {
     }
 
     pub(crate) fn consume_browser(&self, input: &mut InputState, command: Shortcut) -> bool {
-        if self.consume(input, command) {
-            return true;
-        }
-        if cfg!(target_os = "macos") || self.shortcuts.contains_key(&command) {
-            return false;
-        }
-        let key = match command {
-            BrowserBack => Key::ArrowLeft,
-            BrowserForward => Key::ArrowRight,
-            BrowserUp => Key::ArrowUp,
-            _ => return false,
-        };
-        let mut pressed = false;
-        input.events.retain(|event| {
-            let hit = matches!(event, Event::Key {
-                key: actual, pressed: true, modifiers, ..
-            } if *actual == key && modifiers.matches_exact(Modifiers::ALT));
-            pressed |= hit;
-            !hit
-        });
-        pressed
+        self.consume(input, command)
     }
 
+    #[cfg(test)]
     fn conflict(&self) -> Option<&'static str> {
         for (index, (id, _, default)) in commands().enumerate() {
             let binding = self.binding(id);
@@ -899,10 +1016,43 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
         return false;
     }
     if m.command {
+        if cfg!(target_os = "macos")
+            && !m.alt
+            && matches!(
+                (m.shift, key),
+                (false, Key::Space | Key::Backtick) | (true, Key::Num3 | Key::Num4 | Key::Num5)
+            )
+        {
+            return false;
+        }
+        if cfg!(target_os = "linux")
+            && m.alt
+            && !m.shift
+            && matches!(
+                key,
+                Key::F1
+                    | Key::F2
+                    | Key::F3
+                    | Key::F4
+                    | Key::F5
+                    | Key::F6
+                    | Key::F7
+                    | Key::F8
+                    | Key::F9
+                    | Key::F10
+                    | Key::F11
+                    | Key::F12
+            )
+        {
+            return false;
+        }
         return !matches!(
             key,
             Key::A | Key::C | Key::V | Key::X | Key::Q | Key::W | Key::H | Key::M
         );
+    }
+    if m.alt && !m.shift && key == Key::F4 && !cfg!(target_os = "macos") {
+        return false;
     }
     matches!(
         key,
@@ -925,17 +1075,15 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
 pub struct Settings {
     pub current: Preferences,
     draft: Option<Preferences>,
-    listening: Option<Shortcut>,
+    shortcut_editor: shortcuts::Editor,
     mcp_preview: Option<theme::SkinPreview>,
-    error: Option<String>,
 }
 
 impl Settings {
     pub fn open(&mut self) {
         self.revert_mcp_theme();
         self.draft = Some(self.current.clone());
-        self.listening = None;
-        self.error = None;
+        self.shortcut_editor = shortcuts::Editor::default();
     }
 
     pub fn preview(&self) -> &Preferences {
@@ -986,54 +1134,7 @@ impl Settings {
     }
 
     pub fn capture(&mut self, ctx: &Context) {
-        let (Some(command), Some(draft)) = (self.listening, &mut self.draft) else {
-            return;
-        };
-        let Some((key, modifiers)) = ctx.input_mut(|input| {
-            let index = input.events.iter().position(|e| {
-                matches!(
-                    e,
-                    Event::Key {
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    }
-                )
-            })?;
-            let Event::Key { key, modifiers, .. } = input.events.remove(index) else {
-                unreachable!()
-            };
-            Some((key, modifiers))
-        }) else {
-            return;
-        };
-        self.listening = None;
-        self.error = None;
-        if key == Key::Escape {
-            return;
-        }
-        let binding = KeyboardShortcut::new(
-            Modifiers {
-                command: modifiers.command,
-                alt: modifiers.alt,
-                shift: modifiers.shift,
-                ..Modifiers::NONE
-            },
-            key,
-        );
-        let text = |s: &'static str| draft.language.text(s);
-        if let Some((_, name, _)) =
-            commands().find(|(id, ..)| *id != command && draft.binding(*id) == binding)
-        {
-            self.error = Some(format!("{} · {}", text("Already assigned to"), text(name)));
-        } else if (!valid_replacement(command, binding)
-            && !commands().any(|(id, _, b)| id == command && b == binding))
-            || (cfg!(target_os = "macos") && modifiers.ctrl)
-        {
-            self.error = Some(text("Reserved shortcut").to_owned());
-        } else {
-            draft.shortcuts.insert(command, binding);
-        }
+        self.shortcut_editor.capture(ctx);
     }
 
     pub fn show(&mut self, ctx: &Context, can_change_storage: bool) {
@@ -1087,6 +1188,9 @@ impl Settings {
             ui.add_enabled(can_change_storage && !draft.stream_wav, egui::Checkbox::new(&mut draft.lookahead, tr("Lookahead for eligible audio tracks")));
             ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
             ui.separator();
+            ui.strong(tr("Layout"));
+            draft.dock_placement.show(ui, lang);
+            ui.separator();
             ui.strong(tr("Editing"));
             ui.horizontal(|ui| {
                 let label = ui.label(tr("Session grid"));
@@ -1126,46 +1230,21 @@ impl Settings {
                 tr("Open the detail panel when you select a track or clip"),
             );
             ui.separator();
-            ui.strong(tr("Keyboard shortcuts"));
-            egui::ScrollArea::vertical()
-                .max_height(275.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("shortcuts")
-                        .min_col_width(165.0)
-                        .show(ui, |ui| {
-                            for (id, name, _) in commands() {
-                                let label = ui.label(tr(name));
-                                let caption = if self.listening == Some(id) {
-                                    tr("Press keys…").to_owned()
-                                } else {
-                                    draft.label(ctx, id)
-                                };
-                                if ui
-                                    .add_enabled(!id.is_fixed(), egui::Button::new(caption))
-                                    .labelled_by(label.id)
-                                    .clicked()
-                                {
-                                    self.listening = Some(id);
-                                    self.error = None;
-                                }
-                                ui.end_row();
-                            }
-                        });
-                });
-            if let Some(error) = &self.error {
-                ui.colored_label(theme::WARNING, error);
-            }
+            ui.strong(tr("Library"));
+            ui.checkbox(&mut draft.record_version_history, tr("Record a version on save"));
+            ui.small(tr("Turning this off keeps existing versions."));
+            ui.separator();
+            self.shortcut_editor.show(ui, draft);
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(tr("Restore defaults")).clicked() {
                     *draft = Preferences::default();
-                    self.listening = None;
-                    self.error = None;
+                    self.shortcut_editor = shortcuts::Editor::default();
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
                 apply = ui
                     .add_enabled(
-                        self.listening.is_none() && self.error.is_none(),
+                        !self.shortcut_editor.editing(),
                         theme::primary_button(tr("Apply")),
                     )
                     .clicked();
@@ -1182,6 +1261,7 @@ impl Settings {
         if apply {
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
+                dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()
             };
@@ -1198,7 +1278,7 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Store(String);
+    pub(super) struct Store(String);
 
     impl eframe::Storage for Store {
         fn get_string(&self, _: &str) -> Option<String> {
@@ -1359,7 +1439,12 @@ mod tests {
         let bare = |key| KeyboardShortcut::new(Modifiers::NONE, key);
         let mut prefs = Preferences::default();
         assert_eq!(
-            prefs.piano_keys().map(|key| key.name()).concat(),
+            prefs
+                .piano_keys()
+                .into_iter()
+                .flatten()
+                .map(|key| key.name())
+                .collect::<String>(),
             "AWSEDFTGYHUJKZXCV"
         );
         assert!(prefs.conflict().is_none());
@@ -1375,7 +1460,7 @@ mod tests {
         assert!(prefs.conflict().is_none());
         let decoded: Preferences =
             serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
-        assert_eq!(decoded.piano_keys()[0], Key::R);
+        assert_eq!(decoded.piano_keys()[0], Some(Key::R));
     }
 
     #[test]
@@ -1384,13 +1469,18 @@ mod tests {
         let mut settings = Settings::default();
         settings.open();
         let mut capture = |key| {
-            settings.listening = Some(Open);
+            settings.shortcut_editor.edit =
+                Some(shortcuts::Edit::Capture(Open, Slot::Primary, None));
             let event = Event::Key {
                 key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: Modifiers::COMMAND,
+                modifiers: if key == Key::Escape {
+                    Modifiers::NONE
+                } else {
+                    Modifiers::COMMAND
+                },
             };
             let _ = ctx.run(
                 egui::RawInput {
@@ -1399,8 +1489,13 @@ mod tests {
                 },
                 |ctx| settings.capture(ctx),
             );
+            if key == Key::K {
+                settings
+                    .shortcut_editor
+                    .confirm(settings.draft.as_mut().unwrap());
+            }
             (
-                settings.error.is_some(),
+                settings.shortcut_editor.editing(),
                 settings.preview().binding(Open).logical_key,
             )
         };
@@ -1436,7 +1531,7 @@ mod tests {
         let migrated_rename = settings.current.binding(Rename);
 
         settings.open();
-        settings.listening = Some(Rename);
+        settings.shortcut_editor.edit = Some(shortcuts::Edit::Capture(Rename, Slot::Primary, None));
         let _ = ctx.run(
             egui::RawInput {
                 events: vec![Event::Key {
@@ -1450,10 +1545,7 @@ mod tests {
             },
             |ctx| settings.capture(ctx),
         );
-        assert_eq!(
-            settings.error.as_deref(),
-            Some("Already assigned to · Toggle full screen")
-        );
+        assert!(settings.shortcut_editor.editing());
         assert_eq!(settings.preview().binding(Rename), migrated_rename);
         assert_eq!(settings.preview().label(&ctx, Fullscreen), "F11");
     }
@@ -1465,7 +1557,8 @@ mod tests {
         let ctx = Context::default();
         assert!(!Fullscreen.is_fixed());
         for (command, key) in [(Fullscreen, Key::F8), (Rename, Key::F11)] {
-            settings.listening = Some(command);
+            settings.shortcut_editor.edit =
+                Some(shortcuts::Edit::Capture(command, Slot::Primary, None));
             let _ = ctx.run(
                 egui::RawInput {
                     events: vec![Event::Key {
@@ -1479,7 +1572,10 @@ mod tests {
                 },
                 |ctx| settings.capture(ctx),
             );
-            assert_eq!(settings.error, None);
+            settings
+                .shortcut_editor
+                .confirm(settings.draft.as_mut().unwrap());
+            assert!(!settings.shortcut_editor.editing());
         }
         let mut store = Store::default();
         eframe::set_value(&mut store, "preferences", settings.preview());

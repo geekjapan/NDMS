@@ -361,6 +361,7 @@ struct Intent {
     stop_version: u64,
     count_in_version: u64,
     count_in_frames: u64,
+    count_in_enabled: bool,
     position: SeekPosition,
     playing: bool,
 }
@@ -379,7 +380,9 @@ impl Intent {
             self.count_in_version,
             self.count_in_frames,
             position,
-            u64::from(self.playing) | (u64::from(by_beat) << 1),
+            u64::from(self.playing)
+                | (u64::from(by_beat) << 1)
+                | (u64::from(self.count_in_enabled) << 2),
         ]
     }
 
@@ -404,6 +407,7 @@ impl Intent {
             stop_version,
             count_in_version,
             count_in_frames,
+            count_in_enabled: flags & 4 != 0,
             position: if flags & 2 == 0 {
                 SeekPosition::Frame(position)
             } else {
@@ -449,6 +453,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         stop_version: 0,
         count_in_version: 0,
         count_in_frames: 0,
+        count_in_enabled: false,
         position: SeekPosition::Frame(snapshot.position),
         playing: false,
     };
@@ -729,7 +734,7 @@ impl Control {
     pub fn play(&mut self) {
         self.click.preview(0, None);
         self.intent.playing = true;
-        self.intent.count_in_frames = 0;
+        self.intent.count_in_enabled = false;
         self.shared.intent.write(self.intent.words());
     }
 
@@ -747,11 +752,50 @@ impl Control {
             self.play();
             return Ok(());
         }
+        self.schedule_count_in(frames, mixer, None)
+    }
+
+    /// Queue an empty Session recording on the first playback sample after the count-in.
+    /// A zero-length prefix still calls the mixer once to open the capture clock.
+    /// The mixer writes a unity-gain click to Main scratch for routing by the renderer.
+    pub fn play_after_session_count_in(
+        &mut self,
+        stamp: GraphStamp,
+        frame: u64,
+        slot: (usize, usize),
+        frames: u64,
+        mixer: Box<CountInMixer>,
+    ) -> Result<(), CountInError> {
+        if stamp != self.intent.stamp {
+            return Err(CountInError::Stale);
+        }
+        self.schedule_count_in(
+            frames,
+            mixer,
+            Some(count_in::Slot {
+                stamp,
+                frame,
+                track: slot.0,
+                scene: slot.1,
+            }),
+        )
+    }
+
+    fn schedule_count_in(
+        &mut self,
+        frames: u64,
+        mixer: Box<CountInMixer>,
+        slot: Option<count_in::Slot>,
+    ) -> Result<(), CountInError> {
+        if !self.shared.accepting_graphs.load(Acquire) {
+            return Err(CountInError::Closed);
+        }
         let version = self.intent.count_in_version.wrapping_add(1);
-        self.count_in.request(version, mixer)?;
+        self.count_in.request(version, mixer, slot)?;
         self.click.preview(0, None);
         self.intent.count_in_version = version;
         self.intent.count_in_frames = frames;
+        self.intent.count_in_enabled = true;
         self.intent.playing = true;
         self.shared.intent.write(self.intent.words());
         Ok(())
@@ -759,11 +803,18 @@ impl Control {
 
     /// Return the remaining count-in frames, including requests awaiting the next callback.
     pub fn count_in_remaining(&self) -> u64 {
-        if !self.shared.accepting_graphs.load(Acquire) {
+        if !self.intent.count_in_enabled || !self.shared.accepting_graphs.load(Acquire) {
             return 0;
         }
         self.count_in
             .remaining(self.intent.count_in_version, self.intent.count_in_frames)
+    }
+
+    /// A count-in may also be pending when its duration is zero.
+    pub fn count_in_pending(&self) -> bool {
+        self.intent.count_in_enabled
+            && self.shared.accepting_graphs.load(Acquire)
+            && self.count_in.pending(self.intent.count_in_version)
     }
 
     /// Stop and rewind at the next block boundary, even when the graph queue is full.
@@ -796,10 +847,10 @@ impl Control {
     }
 
     fn set_seek(&mut self, position: SeekPosition) {
-        if self.count_in_remaining() != 0 {
+        if self.count_in_pending() {
             self.intent.playing = false;
         }
-        self.intent.count_in_frames = 0;
+        self.intent.count_in_enabled = false;
         self.intent.position = position;
         self.intent.seek_version = self.intent.seek_version.wrapping_add(1);
         self.shared.intent.write(self.intent.words());
@@ -1412,9 +1463,12 @@ impl AudioEndpoint {
         let Some(intent) = intent else { return };
         let arrangement_running = self.playing && self.stop_version == intent.stop_version;
         if intent.stamp.generation == active.generation {
-            self.count_in
-                .sync(intent.count_in_version, intent.count_in_frames);
-            let playing = intent.playing && !self.count_in.is_active();
+            self.count_in.sync(
+                intent.count_in_version,
+                intent.count_in_frames,
+                intent.count_in_enabled,
+            );
+            let playing = intent.playing && !self.count_in.is_active() && !self.count_in.rejected;
             if self.seek_version != intent.seek_version {
                 if !self.run_renderer(|renderer, session, stamp, _| {
                     let frame = match intent.position {
@@ -1518,13 +1572,33 @@ impl AudioEndpoint {
         let graph = self.active.as_ref().expect("active graph");
         let (stamp, position) = (graph.stamp, graph.renderer.position());
         let prefix_len = self.count_in.prefix_len(frames.len());
-        if prefix_len != 0 && !self.faulted && self.shared.control_alive.load(Acquire) {
+        if !frames.is_empty()
+            && self.count_in.is_active()
+            && !self.faulted
+            && self.shared.control_alive.load(Acquire)
+        {
+            let slot = self.count_in.slot();
+            if slot.is_some_and(|slot| slot.stamp != stamp || slot.frame != position) {
+                self.count_in.reject();
+                self.playing = false;
+                frames.fill([0.0; 2]);
+                if let Some(cue) = cue {
+                    cue.fill([0.0; 2]);
+                }
+                return;
+            }
             let (prefix, tail) = frames.split_at_mut(prefix_len);
             let (mut cue_prefix, cue_tail) = cue.map_or((None, None), |cue| {
                 let (prefix, tail) = cue.split_at_mut(prefix_len);
                 (Some(prefix), Some(tail))
             });
-            if let Err(payload) = self.count_in.render(prefix, cue_prefix.as_deref_mut()) {
+            let click_output = slot.map(|_| graph.renderer.click_output());
+            let mix_cue = if click_output.is_none() {
+                cue_prefix.as_deref_mut()
+            } else {
+                None
+            };
+            if let Err(payload) = self.count_in.render(prefix, mix_cue) {
                 self.renderer_panicked(payload);
                 prefix.fill([0.0; 2]);
                 tail.fill([0.0; 2]);
@@ -1532,6 +1606,28 @@ impl AudioEndpoint {
                     cue.fill([0.0; 2]);
                 }
                 return;
+            }
+            if let Some((destination, gain)) = click_output {
+                use ndms_engine::ClickDestination;
+                for (index, frame) in prefix.iter_mut().enumerate() {
+                    *frame = frame.map(|sample| sample * gain);
+                    if destination != ClickDestination::Main
+                        && let Some(cue) = &mut cue_prefix
+                    {
+                        cue[index] = *frame;
+                    }
+                    if destination == ClickDestination::Cue {
+                        *frame = [0.0; 2];
+                    }
+                }
+            }
+            if slot.is_some()
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|graph| graph.renderer.has_live_preview())
+            {
+                self.mix_count_in_preview(prefix, cue_prefix.as_deref_mut());
             }
             sanitize_and_measure(prefix, peak);
             if let Some(cue) = cue_prefix {
@@ -1542,6 +1638,20 @@ impl AudioEndpoint {
                 sanitize_and_measure(prefix, &mut [0.0; 2]);
             }
             self.playing = !self.count_in.is_active();
+            if self.playing
+                && let Some(slot) = slot
+            {
+                let mut launched = false;
+                self.run_renderer(|renderer, _, _, _| {
+                    launched = renderer
+                        .queue_empty_recording(slot.track, slot.scene, true, true)
+                        .is_ok();
+                });
+                if !launched {
+                    self.count_in.reject();
+                    self.playing = false;
+                }
+            }
             if tail.is_empty() {
                 return;
             }
@@ -1556,6 +1666,34 @@ impl AudioEndpoint {
         {
             hook(stamp, position, self.playing, frames);
             sanitize_and_measure(frames, &mut [0.0; 2]);
+        }
+    }
+
+    fn mix_count_in_preview(&mut self, main: &mut [[f32; 2]], mut cue: Option<&mut [[f32; 2]]>) {
+        let mut live = [[0.0; 2]; SCRATCH_FRAMES];
+        let mut live_cue = [[0.0; 2]; SCRATCH_FRAMES];
+        for (chunk, frames) in main.chunks_mut(SCRATCH_FRAMES).enumerate() {
+            let live = &mut live[..frames.len()];
+            let cue = cue.as_deref_mut().map(|cue| {
+                let start = chunk * SCRATCH_FRAMES;
+                &mut cue[start..start + frames.len()]
+            });
+            let live_cue = &mut live_cue[..frames.len()];
+            if !self.run_renderer(|renderer, _, _, _| {
+                renderer.process_live_preview(live, cue.as_ref().map(|_| &mut *live_cue));
+            }) {
+                return;
+            }
+            for (output, live) in frames.iter_mut().zip(live) {
+                output[0] += live[0];
+                output[1] += live[1];
+            }
+            if let Some(cue) = cue {
+                for (output, live) in cue.iter_mut().zip(live_cue) {
+                    output[0] += live[0];
+                    output[1] += live[1];
+                }
+            }
         }
     }
 
@@ -1655,13 +1793,13 @@ impl AudioEndpoint {
     }
 
     fn end_block(&mut self, peak: [f32; 2], callback_frames: usize) {
-        self.count_in.report();
         let graph = self.active.as_ref().expect("active graph");
         self.shared.snapshot.write(
             graph
                 .snapshot(peak, self.playing, self.faulted, callback_frames)
                 .words(),
         );
+        self.count_in.report();
         if self.faulted {
             self.close_session();
         }

@@ -4,6 +4,8 @@ mod audition;
 #[cfg(test)]
 mod device_tests;
 mod devices;
+#[cfg(test)]
+mod import_progress_tests;
 mod library;
 mod navigation;
 mod presets;
@@ -94,6 +96,7 @@ enum Tab {
 
 #[derive(Default)]
 pub(crate) struct BrowserState {
+    pub(crate) side: crate::workspace_ui::dock::BrowserSide,
     tab: Tab,
     audition: Option<Audition>,
     state_root: Option<PathBuf>,
@@ -345,6 +348,12 @@ impl BrowserState {
         });
     }
 
+    pub(crate) fn importing_audio(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|job| job.destination.is_some())
+    }
+
     pub(crate) fn cancel_or_reset(&mut self) {
         self.requests.retain(|request| {
             !matches!(
@@ -414,8 +423,14 @@ impl BrowserState {
                 ui.set_min_height(ui.available_height());
             }
             ui.set_min_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                self.show_rail(ui);
+            let right = self.side == crate::workspace_ui::dock::BrowserSide::Right;
+            let layout = if right {
+                egui::Layout::right_to_left(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Min)
+            };
+            ui.allocate_ui_with_layout(ui.available_size_before_wrap(), layout, |ui| {
+                self.show_rail(ui, right);
                 ui.vertical(|ui| {
                     ui.set_min_width(ui.available_width());
                     if self.audition.is_some()
@@ -478,7 +493,7 @@ impl BrowserState {
                 input
                     .pointer
                     .hover_pos()
-                    .is_some_and(|p| scope.response.rect.contains(p))
+                    .is_some_and(|p| scope.response.rect.intersect(ui.clip_rect()).contains(p))
             })
         {
             let paths = ui.input(|input| {
@@ -507,63 +522,71 @@ impl BrowserState {
         commands
     }
 
-    fn show_rail(&mut self, ui: &mut Ui) {
-        ui.vertical(|ui| {
-            ui.set_width(40.0);
-            ui.spacing_mut().button_padding.x = 2.0;
-            ui.spacing_mut().item_spacing.y = 3.0;
-            egui::ScrollArea::vertical()
-                .id_salt("browser rail")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (tab, short, name) in [
-                        (Tab::Instruments, "Inst", "Instruments"),
-                        (Tab::AudioEffects, "FX", "Audio Effects"),
-                        (Tab::MidiEffects, "MIDI", "MIDI Effects"),
-                        (Tab::Files, "Files", "Files"),
-                        (Tab::Presets, "Presets", "Presets"),
-                        (Tab::Projects, "Projects", "Projects"),
-                        (Tab::Settings, "Settings", "Settings"),
-                        (Tab::TrackInspector, "Track", "Track inspector"),
-                    ] {
-                        if tab == Tab::Files {
-                            ui.separator();
-                        }
-                        let active = self.tab == tab;
-                        let response = ui
-                            .add_sized(
-                                [40.0, 24.0],
-                                egui::Button::new(egui::RichText::new(short).size(10.0))
-                                    .selected(active)
-                                    .truncate(),
-                            )
-                            .on_hover_text(name);
-                        let response = crate::workspace_ui::project_focus(ui, response);
-                        response.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
-                                true,
-                                active,
-                                name,
-                            )
-                        });
-                        if active {
-                            ui.painter().vline(
-                                response.rect.right() - 1.0,
-                                response.rect.y_range().shrink(2.0),
-                                Stroke::new(2.0, theme::AMBER),
-                            );
-                        }
-                        if response.clicked() {
-                            self.devices.clear_notice();
-                            self.tab = tab;
+    fn show_rail(&mut self, ui: &mut Ui, right: bool) {
+        ui.allocate_ui_with_layout(
+            vec2(40.0, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.spacing_mut().button_padding.x = 2.0;
+                ui.spacing_mut().item_spacing.y = 3.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("browser rail")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (tab, short, name) in [
+                            (Tab::Instruments, "Inst", "Instruments"),
+                            (Tab::AudioEffects, "FX", "Audio Effects"),
+                            (Tab::MidiEffects, "MIDI", "MIDI Effects"),
+                            (Tab::Files, "Files", "Files"),
+                            (Tab::Presets, "Presets", "Presets"),
+                            (Tab::Projects, "Projects", "Projects"),
+                            (Tab::Settings, "Settings", "Settings"),
+                            (Tab::TrackInspector, "Track", "Track inspector"),
+                        ] {
                             if tab == Tab::Files {
-                                self.files.focus_list = true;
+                                ui.separator();
+                            }
+                            let active = self.tab == tab;
+                            let response = ui
+                                .add_sized(
+                                    [40.0, 24.0],
+                                    egui::Button::new(egui::RichText::new(short).size(10.0))
+                                        .selected(active)
+                                        .truncate(),
+                                )
+                                .on_hover_text(name);
+                            let response = crate::workspace_ui::project_focus(ui, response);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    active,
+                                    name,
+                                )
+                            });
+                            if active {
+                                let x = if right {
+                                    response.rect.left() + 1.0
+                                } else {
+                                    response.rect.right() - 1.0
+                                };
+                                ui.painter().vline(
+                                    x,
+                                    response.rect.y_range().shrink(2.0),
+                                    Stroke::new(2.0, theme::AMBER),
+                                );
+                            }
+                            if response.clicked() {
+                                self.devices.clear_notice();
+                                self.tab = tab;
+                                if tab == Tab::Files {
+                                    self.files.focus_list = true;
+                                }
                             }
                         }
-                    }
-                });
-        });
+                    });
+            },
+        );
     }
 
     fn show_files(

@@ -1175,7 +1175,7 @@ fn show_slot(
             Some(_) => ("Stop recording", LaunchState::Active),
             None => ("Record slot", LaunchState::Ready),
         };
-        let able = launch.is_some_and(|launch| launch.playing && launch.slots.is_some());
+        let able = launch.is_some_and(|launch| launch.slots.is_some());
         let response = launch_button(
             ui,
             (stamp.revision, recording.is_some()),

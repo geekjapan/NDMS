@@ -1030,3 +1030,71 @@ fn custom_only_export_reports_revoked_approval_and_removes_staging() {
     assert!(!output.exists());
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), files_before);
 }
+
+#[test]
+fn export_progress_counts_rendered_and_encoded_frames_and_stops_on_cancel() {
+    use ndms_export::{ExportProgress::*, export_mix_with_progress, export_stems_with_progress};
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 2, FRAMES);
+    let options = ExportOptions {
+        range: Some(320..2_440),
+        normalize: true,
+        block_size: 128,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mix = root.path().join("observed.wav");
+    let prepare = |doc: &ProjectDocument, rate| Ok(Renderer::prepare(doc, rate)?);
+    let mut progress = Vec::new();
+    let report = export_mix_with_progress(&doc, &mix, &options, &cancel, prepare, |update| {
+        assert!(!mix.exists());
+        progress.push(update);
+    })
+    .unwrap();
+    assert_eq!(report.frames, 2_120);
+    assert_eq!(progress[0], Preparing);
+    assert!(progress.contains(&Rendering {
+        completed: 128,
+        total: 2_440
+    }));
+    assert!(progress.contains(&Rendering {
+        completed: 2_440,
+        total: 2_440
+    }));
+    assert!(progress.contains(&Encoding {
+        completed: 128,
+        total: 2_120
+    }));
+    assert_eq!(
+        progress[progress.len() - 2],
+        Encoding {
+            completed: 2_120,
+            total: 2_120
+        }
+    );
+    assert_eq!(progress.last(), Some(&Publishing));
+    assert!(mix.is_file());
+
+    let stems = root.path().join("observed-stems");
+    let error = export_stems_with_progress(&doc, &stems, &options, &cancel, prepare, |update| {
+        if let Stem {
+            number: 2,
+            count: 2,
+            completed: 128,
+            total: 2_440,
+        } = update
+        {
+            cancel.store(true, Ordering::Release);
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(error, ExportError::Cancelled));
+    assert!(!stems.exists());
+    assert!(fs::read_dir(root.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ndms-stems-")
+    }));
+}

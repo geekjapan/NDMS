@@ -17,6 +17,7 @@ mod mcp_scripts;
 mod midi_drop;
 mod midi_monitor;
 mod mixer;
+mod operation_progress;
 mod playback;
 mod project_template;
 mod record;
@@ -184,6 +185,10 @@ struct PendingProjectSave {
 enum Modal {
     Changes(Transition),
     Export(workspace_ui::ExportForm),
+    ExportFailed {
+        form: workspace_ui::ExportForm,
+        error: String,
+    },
     ExportBeforeTransition(Transition),
     Recovery,
     Rename {
@@ -271,6 +276,8 @@ enum Action {
     SelectMixerMaster(u64),
     Rename,
     DeviceWindow,
+    OutputBuffer(Option<u32>),
+    ResetDropouts,
     Recovery,
     History,
     Connect(playback::OutputRoute),
@@ -381,6 +388,7 @@ struct Desktop {
     articulation: editor::articulation::Panel,
     notice: Option<Notice>,
     export: Option<files::ExportJob>,
+    export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
     mosaic_import: mcp_host::mosaic_import::Imports,
@@ -537,6 +545,7 @@ impl Desktop {
             articulation: Default::default(),
             notice: None,
             export: None,
+            export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
@@ -625,7 +634,15 @@ impl Desktop {
     }
 
     fn replace(&mut self, document: ProjectDocument, ctx: &Context) {
-        if matches!(self.modal, Some(Modal::Changes(_))) {
+        if matches!(
+            self.modal,
+            Some(
+                Modal::Changes(_)
+                    | Modal::Export(_)
+                    | Modal::ExportFailed { .. }
+                    | Modal::ExportBeforeTransition(_)
+            )
+        ) {
             self.modal = None;
         }
         self.show_welcome = false;
@@ -642,9 +659,10 @@ impl Desktop {
         {
             self.pending_binary = None;
         }
-        if let Some(export) = &self.export {
-            export.cancel();
-        }
+        self.export = None;
+        self.export_form = None;
+        self.after_export = None;
+        self.analysis.discard_conversion();
         self.playback.replace_project();
         self.tap_tempo.reset();
         self.tap_tempo_until = 0.0;
@@ -809,6 +827,7 @@ impl Desktop {
                 }
             }
             Transition::Quit => {
+                self.analysis.discard_conversion();
                 self.browser.cancel_or_reset();
                 self.reset_connections();
                 self.scripts.reset();
@@ -857,7 +876,10 @@ impl Desktop {
             self.status("No unsaved changes");
             return true;
         }
-        let (saved, backup) = match target.save(workspace.session.document()) {
+        let (saved, backup) = match target.save_with_recording(
+            workspace.session.document(),
+            self.settings.current.record_version_history,
+        ) {
             Ok(saved) => saved,
             Err(error) => {
                 self.error("Could not save working copy", error);
@@ -1011,6 +1033,15 @@ impl Desktop {
     }
 
     fn save_as(&mut self, ctx: &Context, version: bool, transition: Option<Transition>) -> bool {
+        if version && !self.settings.current.record_version_history {
+            self.status(
+                self.settings
+                    .current
+                    .language
+                    .text("Version recording is off."),
+            );
+            return false;
+        }
         if self.pending_project_save.is_some() || self.after_export.is_some() {
             return false;
         }
@@ -1054,12 +1085,20 @@ impl Desktop {
             return false;
         };
         let document = workspace.session.document();
-        let saved = if version {
-            ndms_history::save_version(document, destination, None)
-                .map_err(|error| error.to_string())
-        } else {
-            ndms_storage::save_as(document, destination).map_err(|error| error.to_string())
-        };
+        if version && !self.settings.current.record_version_history {
+            self.status(
+                self.settings
+                    .current
+                    .language
+                    .text("Version recording is off."),
+            );
+            return false;
+        }
+        let saved = files::save_copy(
+            document,
+            destination,
+            self.settings.current.record_version_history,
+        );
         let document = match saved {
             Ok(document) => document,
             Err(error) => {
@@ -1219,7 +1258,7 @@ impl Desktop {
         let Some(workspace) = &self.workspace else {
             return Ok(false);
         };
-        if self.export.is_some() {
+        if self.operation_modal_active() {
             return Ok(false);
         }
         let options = draft.options_at(&workspace.song.tempo);
@@ -1258,6 +1297,7 @@ impl Desktop {
         .map_err(|error| error.to_string())?;
         self.export = Some(job);
         self.status("Exporting audio…");
+        ctx.request_repaint();
         Ok(true)
     }
 
@@ -1274,6 +1314,7 @@ impl Desktop {
             return;
         };
         let job = self.export.take().expect("export result belongs to a job");
+        let form = self.export_form.take();
         if let Some(workspace) = &self.workspace {
             self.mcp.host.finish_export(&result, &workspace.session);
         }
@@ -1290,7 +1331,18 @@ impl Desktop {
                 job.destination.display()
             )),
             Err(ExportError::Cancelled) => self.status("Audio export cancelled"),
-            Err(error) => self.error("Could not export audio", error),
+            Err(error) => {
+                self.error("Could not export audio", &error);
+                if self.modal.is_none()
+                    && self.after_export.is_none()
+                    && let Some(form) = form
+                {
+                    self.modal = Some(Modal::ExportFailed {
+                        form,
+                        error: error.to_string(),
+                    });
+                }
+            }
         }
         if let Some(transition) = self.after_export.take() {
             self.request_transition(transition, ctx);
@@ -2105,17 +2157,37 @@ impl Desktop {
                 }
             }
             Action::DeviceWindow => self.devices.open(),
+            Action::OutputBuffer(frames) => {
+                if self.recording.busy() {
+                    self.status("Finish recording before changing the audio output.");
+                } else if let Some(workspace) = &self.workspace {
+                    match self.playback.change_output_buffer(
+                        ctx,
+                        &workspace.session,
+                        &workspace.song.tempo,
+                        frames,
+                    ) {
+                        Ok(()) => self.notice = None,
+                        Err(error) => self.error("Could not change the audio buffer", error),
+                    }
+                }
+            }
+            Action::ResetDropouts => self.playback.reset_dropouts(),
             Action::Recovery => {
                 if self.recovery_offer.is_some() {
                     self.modal = Some(Modal::Recovery);
                 }
             }
             Action::History => {
-                let Some(path) = self.path() else { return };
+                let Some(workspace) = &self.workspace else {
+                    return;
+                };
+                let Some(path) = workspace.path() else { return };
                 match ndms_history::read_history(path) {
                     Ok(index) => {
                         self.modal = Some(Modal::Versions(Box::new(
-                            workspace_ui::history::HistoryBrowser::new(index),
+                            workspace_ui::history::HistoryBrowser::new(index)
+                                .for_project(path.to_owned(), workspace.session.stamp()),
                         )));
                     }
                     Err(error) => self.error("Could not read version history", error),
@@ -2492,6 +2564,7 @@ impl Desktop {
 
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         if self.modal.is_some()
+            || self.operation_modal_active()
             || self.pending_project_save.is_some()
             || self.ime_active
             || self.ime_input
@@ -2529,7 +2602,7 @@ impl Desktop {
                 (Quit, Action::Transition(Transition::Quit)),
             ] {
                 if (!self.show_welcome || matches!(id, New | Open | Quit))
-                    && shortcuts.consume(input, id)
+                    && shortcuts.consume_file_command(input, id, text_active.is_some())
                 {
                     actions.push(action);
                 }
@@ -2835,6 +2908,7 @@ impl eframe::App for Desktop {
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {
+        self.analysis.discard_conversion();
         self.playback.replace_project();
         self.reset_connections();
         if let Some(export) = self.export.take() {

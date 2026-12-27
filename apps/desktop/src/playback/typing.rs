@@ -9,6 +9,8 @@ use super::{array, stamp};
 use crate::{Desktop, focused_text};
 
 const CONTROL: u8 = 255;
+const PIANO_ACTIONS: usize = 17;
+const PIANO_KEYS: usize = 2 * PIANO_ACTIONS;
 const LOCAL: usize = 0;
 const EDITOR: usize = 1;
 const DETACHED: usize = 2;
@@ -72,8 +74,8 @@ pub(super) struct Typing {
     stamp: Option<GraphStamp>,
     armed: Vec<usize>,
     audition: Option<(usize, u8)>,
-    keys: Option<[Key; 17]>,
-    holds: [[Option<u8>; 17]; 3],
+    keys: Option<[Option<Key>; PIANO_KEYS]>,
+    holds: [[Option<u8>; PIANO_KEYS]; 3],
     detached_viewport: Option<ViewportId>,
     octave: i8,
     velocity: u8,
@@ -86,7 +88,7 @@ impl Default for Typing {
             armed: Vec::new(),
             audition: None,
             keys: None,
-            holds: [[None; 17]; 3],
+            holds: [[None; PIANO_KEYS]; 3],
             detached_viewport: None,
             octave: 0,
             velocity: 100,
@@ -99,7 +101,7 @@ impl Typing {
         &mut self,
         mut control: Option<&mut Control>,
         ready: Option<&ndms_session::ProjectSession>,
-        keys: [Key; 17],
+        keys: [Option<Key>; PIANO_KEYS],
     ) {
         let target = ready.map(stamp);
         if target != self.stamp || self.keys != Some(keys) {
@@ -218,7 +220,7 @@ impl Typing {
         if self.holds[hand][step].is_some() {
             return Ok(());
         }
-        let pitch = match step {
+        let pitch = match step % PIANO_ACTIONS {
             13 => {
                 self.octave = (self.octave - 1).max(-4);
                 CONTROL
@@ -235,8 +237,8 @@ impl Typing {
                 self.velocity = (self.velocity + 10).min(127);
                 CONTROL
             }
-            _ => {
-                let pitch = (60 + self.octave * 12 + step as i8) as u8;
+            note => {
+                let pitch = (60 + self.octave * 12 + note as i8) as u8;
                 if !self.holds.iter().flatten().any(|&p| p == Some(pitch)) {
                     self.send(control, None, pitch, true)?;
                 }
@@ -270,8 +272,12 @@ impl super::Playback {
         (!self.typing.armed.is_empty()).then(|| {
             format!(
                 "Keyboard {}–{}  ·  Octave {:+}  ·  Velocity {}",
-                keys[0].name(),
-                keys[12].name(),
+                keys[0]
+                    .or(keys[PIANO_ACTIONS])
+                    .map_or("—", |key| key.name()),
+                keys[12]
+                    .or(keys[PIANO_ACTIONS + 12])
+                    .map_or("—", |key| key.name()),
                 self.typing.octave,
                 self.typing.velocity
             )
@@ -292,6 +298,7 @@ impl Desktop {
             && !self.exit_approved
             && !self.show_welcome
             && self.modal.is_none()
+            && !self.operation_modal_active()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
             && !self.recording.busy()
@@ -306,9 +313,10 @@ impl Desktop {
         if let Err(error) = typing.audition(control.as_deref_mut(), ready.and(audition)) {
             self.playback.error = Some(format!("Pattern audition was dropped. {error}"));
         }
+        let claims = keys.map(|key| key.map(typing_key_token));
         let editor = self
             .device_editor
-            .editor_input(ctx, (!typing.armed.is_empty()).then_some(&keys));
+            .editor_input(ctx, (!typing.armed.is_empty()).then_some(&claims));
         let local = if available && detached.is_none() && !self.ime_active && !self.ime_input {
             TypingInput::read(ctx)
         } else {
@@ -333,7 +341,7 @@ impl Desktop {
         for (hand, input) in [(LOCAL, local), (DETACHED, detached)] {
             if let Some(input) = input {
                 for (key, down) in input.keys {
-                    if let Some(step) = keys.iter().position(|&k| k == key) {
+                    if let Some(step) = keys.iter().position(|&k| k == Some(key)) {
                         submit(hand, step, down);
                     }
                 }
@@ -341,10 +349,7 @@ impl Desktop {
         }
         if let Some(events) = editor {
             for event in events {
-                if let Some(step) = keys
-                    .iter()
-                    .position(|key| i32::from(key.name().as_bytes()[0]) == event.token)
-                {
+                if let Some(step) = claims.iter().position(|&token| token == Some(event.token)) {
                     submit(EDITOR, step, event.down);
                 }
             }
@@ -353,6 +358,10 @@ impl Desktop {
             ctx.request_repaint();
         }
     }
+}
+
+fn typing_key_token(key: Key) -> i32 {
+    i32::from(key.name().as_bytes()[0])
 }
 
 #[cfg(test)]
@@ -461,7 +470,7 @@ mod tests {
         let input = frame(
             true,
             Event::Key {
-                key: keys[0],
+                key: keys[0].unwrap(),
                 physical_key: None,
                 pressed: true,
                 repeat: false,
@@ -469,7 +478,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(input.keys, [(keys[0], true)]);
+        assert_eq!(input.keys, [(keys[0].unwrap(), true)]);
         typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
         peak(&mut audio, 1);
         assert_eq!(control.pressed_pitches(stamp(&session), 0), 0);
@@ -480,7 +489,7 @@ mod tests {
         assert_eq!(control.pressed_pitches(stamp(&session), 1), 0);
         typing.key(Some(&mut control), EDITOR, 12, true).unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
-        keys[12] = Key::R;
+        keys[12] = Some(Key::R);
         typing.bind(Some(&mut control), Some(&session), keys);
         assert!(peak(&mut audio, 1300) < 1e-6);
         for _ in 0..20 {

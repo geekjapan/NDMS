@@ -11,6 +11,8 @@ const title = pitch => noteNames[pitch % 12] + (Math.floor(pitch / 12) - 1);
 const isPitch = pitch => Number.isInteger(pitch) && pitch >= 0 && pitch <= 127;
 const keysModes = ['Keyboard', 'Scale', 'Chords'];
 const keysVelocity = 0.85;
+const padRates = [['1/4', 1], ['1/4T', 1.5], ['1/8', 2], ['1/8T', 3],
+  ['1/16', 4], ['1/16T', 6], ['1/32', 8], ['1/32T', 12]];
 const major = [0, 2, 4, 5, 7, 9, 11];
 const minor = [0, 2, 3, 5, 7, 8, 10];
 const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
@@ -60,9 +62,13 @@ let xyRevision;
 let xyHold = true;
 let taps = [];
 const presses = new Map();
+const padRolls = new Map();
+const padSlides = new Map();
+let padRepeat = false;
+let padRate = 4;
 const keyPointers = new Map();
-const keyExpression = new Map();
-let keyExpressionFrame;
+const noteExpression = new Map();
+let noteExpressionFrame;
 const gestures = new Map();
 const tapPresses = new Map();
 const ccControllers = Array.from({ length: 120 }, (_, cc) => cc)
@@ -115,6 +121,15 @@ function noteOn(key, pitches, velocity, target) {
     (held.includes(pitch) || send({ t: 'on', p: pitch, v: velocity })));
   if (sounding.length) {
     presses.set(key, { pitches: sounding, target });
+    if (model.screen === 'Pads' && padRepeat && key !== 'activation') {
+      const [pitch] = sounding;
+      if (!padRolls.has(pitch)) {
+        const roll = { target, velocity, rate: padRate, bend: 0, last: performance.now() };
+        padRolls.set(pitch, roll);
+        armPadRoll(pitch, roll);
+        showPadRoll(roll);
+      }
+    }
     updateLights();
   }
 }
@@ -123,10 +138,12 @@ function noteOff(key) {
   const press = presses.get(key);
   if (!press) return;
   presses.delete(key);
+  padSlides.delete(key);
   const held = heldPitches();
   for (const pitch of press.pitches) {
     if (held.includes(pitch)) continue;
-    for (let d = 0; d < 3; d++) keyExpression.delete(pitch * 4 + d);
+    stopPadRoll(pitch);
+    for (let d = 0; d < 3; d++) noteExpression.delete(pitch * 4 + d);
     send({ t: 'off', p: pitch });
   }
   updateLights();
@@ -135,10 +152,11 @@ function noteOff(key) {
 function clearPresses(release) {
   const pitches = heldPitches();
   presses.clear();
+  clearPadRolls();
   keyPointers.clear();
-  keyExpression.clear();
-  if (keyExpressionFrame !== undefined) cancelAnimationFrame(keyExpressionFrame);
-  keyExpressionFrame = undefined;
+  noteExpression.clear();
+  if (noteExpressionFrame !== undefined) cancelAnimationFrame(noteExpressionFrame);
+  noteExpressionFrame = undefined;
   if (release) {
     for (const pitch of pitches) send({ t: 'off', p: pitch });
   }
@@ -387,7 +405,7 @@ function receive(message) {
         notice('Host permission changed to note playing only.');
       }
       if (previous?.access !== message.access ||
-          (xyMotion?.kind === 'drag' && previous?.rev !== message.rev)) finishXy(false);
+          (xyMotion && xyMotion.kind !== 'return' && previous?.rev !== message.rev)) finishXy(false);
       model.project = message;
       if (previous?.rev !== message.rev || previous?.scenes !== message.scenes) pruneClips();
       model.fresh = true;
@@ -585,7 +603,7 @@ function refresh() {
   const nextKey = JSON.stringify([view, shape, canControl()]);
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
-    if (view === 'Keys') clearPresses(true);
+    if (view === 'Keys' || view === 'Pads') clearPresses(true);
     clearTapPresses();
     const focus = surface.contains(document.activeElement) ? document.activeElement.dataset : {};
     if (clipResize) {
@@ -615,6 +633,63 @@ function refresh() {
   updateLights();
 }
 
+// Schedule from the last due hit. A throttled timer starts a new grid without catch-up.
+function armPadRoll(pitch, roll) {
+  const bpm = model.transport?.bpm;
+  const step = 60000 / (Number.isFinite(bpm) ? Math.max(20, bpm) : 120) / padRates[roll.rate][1];
+  const due = roll.last + step;
+  clearTimeout(roll.timer);
+  roll.timer = setTimeout(() => {
+    if (!send({ t: 'off', p: pitch }) || !send({ t: 'on', p: pitch, v: roll.velocity })) {
+      stopPadRoll(pitch);
+      return;
+    }
+    noteExpression.delete(pitch * 4);
+    if (roll.bend) send({ t: 'x', p: pitch, d: 0, v: Math.round(roll.bend * 1000) / 1000 });
+    const now = performance.now();
+    roll.last = now - due < step / 2 ? due : now;
+    armPadRoll(pitch, roll);
+  }, Math.max(0, due - performance.now()));
+}
+
+function showPadRoll({ target, rate, bend }) {
+  target.querySelector('.pad-roll').textContent =
+    padRates[rate][0] + (bend ? ` · ${bend > 0 ? '+' : ''}${bend.toFixed(1)} st` : '');
+}
+
+function stopPadRoll(pitch) {
+  const roll = padRolls.get(pitch);
+  if (!roll) return;
+  clearTimeout(roll.timer);
+  padRolls.delete(pitch);
+  noteExpression.delete(pitch * 4);
+  roll.target.querySelector('.pad-roll').textContent = '';
+}
+
+function clearPadRolls() {
+  for (const pitch of padRolls.keys()) stopPadRoll(pitch);
+  padSlides.clear();
+}
+
+function slidePad(event, pitch) {
+  const slide = padSlides.get(`p${event.pointerId}`);
+  const roll = padRolls.get(pitch);
+  if (slide?.pitch !== pitch || !roll) return;
+  const rate = Math.min(padRates.length - 1, Math.max(0, slide.rate + Math.trunc((slide.y - event.clientY) / slide.h)));
+  const bend = track()?.mpe ? slideBend((event.clientX - slide.x) / slide.w, 1) : 0;
+  if (!Number.isFinite(rate) || !Number.isFinite(bend)) return;
+  if (rate === roll.rate && bend === roll.bend) return;
+  if (bend !== roll.bend) {
+    roll.bend = bend;
+    queueNoteExpression(pitch, 0, bend);
+  }
+  if (rate !== roll.rate) {
+    roll.rate = rate;
+    armPadRoll(pitch, roll);
+  }
+  showPadRoll(roll);
+}
+
 function buildNotes(view, current) {
   const heading = node('div', undefined, 'section-bar');
   heading.append(node('h2', view));
@@ -623,18 +698,52 @@ function buildNotes(view, current) {
     surface.append(node('p', 'Select an instrument or drum track to play notes.', 'empty'));
     return;
   }
+  if (view === 'Pads') {
+    const rate = button(padRates[padRate][0], () => {
+      padRate = (padRate + 1) % padRates.length;
+      rate.textContent = padRates[padRate][0];
+      rate.setAttribute('aria-label', `Repeat rate, ${rate.textContent}`);
+    });
+    rate.setAttribute('aria-label', `Repeat rate, ${rate.textContent}`);
+    const repeat = button('Repeat', () => {
+      padRepeat = !padRepeat;
+      repeat.setAttribute('aria-pressed', String(padRepeat));
+      if (!padRepeat) {
+        for (const [pitch, roll] of padRolls) {
+          if (roll.bend) send({ t: 'x', p: pitch, d: 0, v: 0 });
+        }
+        clearPadRolls();
+      }
+    });
+    repeat.setAttribute('aria-pressed', String(padRepeat));
+    heading.append(repeat, rate);
+  }
   const noteGrid = node('div', undefined, 'grid');
   const data = current.pads?.length ? current.pads :
     Array.from({ length: 16 }, (_, i) => [36 + i, String(i + 1)]);
   for (const [pitch, label] of data) {
     if (!isPitch(pitch)) continue;
     const pad = noteButton(label, 'note', [pitch], 0.8);
+    const rollReadout = node('span', undefined, 'pad-roll');
+    rollReadout.setAttribute('aria-hidden', 'true');
+    pad.append(rollReadout);
     pad.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || !pad.isConnected) return;
       event.preventDefault();
       try { pad.setPointerCapture(event.pointerId); } catch { /* Pointer may already be released. */ }
-      noteOn(`p${event.pointerId}`, [pitch], 0.8, pad);
+      const key = `p${event.pointerId}`;
+      const box = pad.getBoundingClientRect();
+      const velocity = Math.max(.2, Math.min(1, 1 - (event.clientY - box.top) / box.height + .15));
+      noteOn(key, [pitch], Number.isFinite(velocity) ? velocity : .8, pad);
+      const roll = padRolls.get(pitch);
+      if (presses.has(key) && roll) {
+        padSlides.set(key, {
+          pitch, rate: roll.rate, x: event.clientX, y: event.clientY,
+          w: Math.max(8, box.width), h: Math.max(12, box.height / 2),
+        });
+      }
     });
+    pad.addEventListener('pointermove', event => slidePad(event, pitch));
     pad.addEventListener('lostpointercapture', event => noteOff(`p${event.pointerId}`));
     noteGrid.append(pad);
   }
@@ -873,33 +982,38 @@ function releaseKeyPointer(event) {
   noteOff(id);
 }
 
+function slideBend(steps, semitones) {
+  const dead = 0.2;
+  const bend = Math.sign(steps) * Math.max(0, Math.abs(steps) - dead) * semitones / (semitones - dead);
+  return Math.max(-24, Math.min(24, bend));
+}
+
+function queueNoteExpression(pitch, dimension, value) {
+  if (!Number.isFinite(value)) return;
+  noteExpression.set(pitch * 4 + dimension, Math.round(value * 1000) / 1000);
+  if (noteExpressionFrame !== undefined) return;
+  noteExpressionFrame = requestAnimationFrame(() => {
+    noteExpressionFrame = undefined;
+    const held = heldPitches();
+    for (const [key, v] of noteExpression) {
+      const p = key >> 2;
+      if (held.includes(p)) send({ t: 'x', p, d: key & 3, v });
+    }
+    noteExpression.clear();
+  });
+}
+
 function expressKey(touch, event, first) {
   const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
   const { pitch, x, width, semitones, top, height } = touch;
-  const queue = (d, value) => {
-    if (Number.isFinite(value)) keyExpression.set(pitch * 4 + d, Math.round(value * 1000) / 1000);
-  };
   if (!first) {
     const steps = (event.clientX - x) / width * semitones;
-    const dead = 0.2;
-    const bend = Math.sign(steps) * Math.max(0, Math.abs(steps) - dead) * semitones / (semitones - dead);
-    queue(0, clamp(bend, -24, 24));
+    queueNoteExpression(pitch, 0, slideBend(steps, semitones));
   }
-  queue(2, clamp(1 - (event.clientY - top) / height, 0, 1));
+  queueNoteExpression(pitch, 2, clamp(1 - (event.clientY - top) / height, 0, 1));
   const pressure = event.pressure;
   if (first ? ![0, 0.5, 1].includes(pressure) : pressure !== touch.pressure) touch.force = true;
-  if (touch.force) queue(1, clamp(pressure, 0, 1));
-  if (keyExpressionFrame === undefined) {
-    keyExpressionFrame = requestAnimationFrame(() => {
-      keyExpressionFrame = undefined;
-      const held = heldPitches();
-      for (const [key, v] of keyExpression) {
-        const p = key >> 2;
-        if (held.includes(p)) send({ t: 'x', p, d: key & 3, v });
-      }
-      keyExpression.clear();
-    });
-  }
+  if (touch.force) queueNoteExpression(pitch, 1, clamp(pressure, 0, 1));
 }
 
 function restoreCcSliders() {
@@ -1202,10 +1316,10 @@ function finishGesture(pointer, release) {
   if (release && !gesture.blocked) gesture.sendPhase(2);
 }
 
-function finishGestures(release) {
+function finishGestures(release, keepTiltRequest = false) {
   clearTapPresses();
   for (const pointer of gestures.keys()) finishGesture(pointer, release);
-  finishXy(release);
+  if (!keepTiltRequest || xyMotion?.kind !== 'tilt-request') finishXy(release);
 }
 
 function syncRange(input, value) {
@@ -1234,14 +1348,64 @@ function awaitXySelection(key, value) {
   refresh();
 }
 
-function editXy(phase, [x, y], axis) {
-  return canMoveXy() && edit({ t: 'xy', v: x, v2: y, ph: phase, s: 'xy', i: axis });
+function editXy(phase, [x, y], axis, source = 'xy') {
+  return canMoveXy() && edit({ t: 'xy', v: x, v2: y, ph: phase, s: source, i: axis });
+}
+
+const tiltActive = () => xyMotion?.kind === 'tilt' || xyMotion?.kind === 'tilt-request';
+
+async function toggleTilt() {
+  if (tiltActive()) return finishXy(true);
+  const orientation = window.DeviceOrientationEvent;
+  if (!canMoveXy() || xyMotion?.kind === 'drag' || !window.isSecureContext || !orientation) return;
+  const request = { kind: 'tilt-request' };
+  xyMotion = request;
+  updateXy();
+  let granted = true;
+  try {
+    if (typeof orientation.requestPermission === 'function') {
+      granted = (await orientation.requestPermission()) === 'granted';
+    }
+  } catch {
+    granted = false;
+  }
+  if (xyMotion !== request) return;
+  if (!granted || document.hidden || !canMoveXy()) {
+    finishXy(false);
+    if (!granted) notice('Motion access was denied.');
+    return;
+  }
+
+  const motion = { kind: 'tilt', axis: 0, lastSend: -Infinity, began: false };
+  let base;
+  const sample = ({ beta, gamma }) => {
+    if (xyMotion !== motion || !canMoveXy() || !Number.isFinite(beta) || !Number.isFinite(gamma)) return;
+    const angle = ((window.screen?.orientation?.angle ?? window.orientation ?? 0) % 360 + 360) % 360;
+    const [lr, fb] = angle === 90 ? [beta, -gamma] : angle === 270 ? [-beta, gamma] : [gamma, beta];
+    if (base?.angle !== angle) base = { lr, fb, angle };
+    xyPoint = [clampXy(.5 + (lr - base.lr) / 60), clampXy(.5 - (fb - base.fb) / 50)];
+    const now = performance.now();
+    if (now - motion.lastSend >= 30) {
+      if (!editXy(motion.began ? 0 : 1, xyPoint, 0, 'tilt')) return finishXy(false);
+      motion.began = true;
+      motion.lastSend = now;
+    }
+    updateXy();
+  };
+  motion.stop = () => window.removeEventListener('deviceorientation', sample);
+  xyMotion = motion;
+  window.addEventListener('deviceorientation', sample);
+  updateXy();
 }
 
 function finishXy(release, glide = false) {
   const motion = xyMotion;
   if (!motion) return;
   xyMotion = undefined;
+  if (motion.kind === 'tilt') {
+    motion.stop();
+    if (release && motion.began) editXy(2, xyPoint, 0, 'tilt');
+  }
   if (motion.kind === 'drag' && release) {
     const hold = xyHold || motion.axis !== 0;
     editXy(2, hold ? xyPoint : motion.home, motion.axis);
@@ -1270,7 +1434,7 @@ function finishXy(release, glide = false) {
 }
 
 function startXy(event, point, axis) {
-  if (event.button !== 0 || xyMotion?.kind === 'drag' || point.some(value => !Number.isFinite(value)) ||
+  if (event.button !== 0 || xyMotion?.kind === 'drag' || tiltActive() || point.some(value => !Number.isFinite(value)) ||
       !editXy(1, point, axis)) return false;
   xyMotion = {
     kind: 'drag', pointer: event.pointerId, axis,
@@ -1338,7 +1502,7 @@ function buildXy() {
     input.addEventListener('lostpointercapture', lost);
     input.addEventListener('input', () => {
       if (!input.isConnected) return;
-      if (!canMoveXy()) return updateXy();
+      if (!canMoveXy() || tiltActive()) return updateXy();
       const point = [...xyPoint];
       point[index] = Number(input.value) / 100;
       if (xyMotion?.kind === 'drag') {
@@ -1357,13 +1521,16 @@ function buildXy() {
   const modes = node('div', undefined, 'xy-modes');
   for (const [label, hold] of [['Hold', true], ['Return', false]]) {
     const mode = button(label, () => {
-      if (!canMoveXy() || xyMotion?.kind === 'drag') return;
+      if (!canMoveXy() || xyMotion?.kind === 'drag' || tiltActive()) return;
       xyHold = hold;
       updateXy();
     });
     mode.dataset.xyHold = String(hold);
     modes.append(mode);
   }
+  const tilt = button('Tilt', toggleTilt);
+  tilt.dataset.xyTilt = '';
+  modes.append(tilt);
   const help = node('p', undefined, 'empty xy-help');
   panel.append(modes, help);
   layout.append(pad, panel);
@@ -1378,7 +1545,8 @@ function updateXy() {
   pad.style.setProperty('--y', `${100 * (1 - xyPoint[1])}%`);
   const color = track()?.color;
   pad.style.setProperty('--xy-color', validColor(color) ? color : 'var(--accent)');
-  pad.classList.toggle('moving', xyMotion?.kind === 'drag');
+  const finger = enabled && !tiltActive();
+  pad.classList.toggle('moving', xyMotion?.kind === 'drag' || xyMotion?.kind === 'tilt');
   pad.classList.toggle('unavailable', !enabled);
 
   for (const input of surface.querySelectorAll('[data-xy-axis]')) {
@@ -1386,20 +1554,28 @@ function updateXy() {
     const knob = index ? model.xy?.y : model.xy?.x;
     const value = xyPoint[index];
     const text = !xyMotion && value === knob?.v && knob.txt ? knob.txt : `${Math.round(value * 100)}%`;
-    input.disabled = !canControl() || model.xy?.ok !== true;
-    input.setAttribute('aria-disabled', String(!enabled));
+    input.disabled = !finger;
+    input.setAttribute('aria-disabled', String(!finger));
     input.value = String(Math.round(value * 100));
     input.setAttribute('aria-valuetext', text);
     input.closest('label').querySelector('.xy-value').textContent = text;
   }
   for (const mode of surface.querySelectorAll('[data-xy-hold]')) {
-    mode.disabled = !canControl() || model.xy?.ok !== true || xyMotion?.kind === 'drag';
-    mode.setAttribute('aria-disabled', String(!enabled || xyMotion?.kind === 'drag'));
+    mode.disabled = !finger || xyMotion?.kind === 'drag';
+    mode.setAttribute('aria-disabled', String(mode.disabled));
     mode.setAttribute('aria-pressed', String(xyHold === (mode.dataset.xyHold === 'true')));
+  }
+  const tilt = surface.querySelector('[data-xy-tilt]');
+  if (tilt) {
+    tilt.disabled = !enabled || xyMotion?.kind === 'drag' || !window.isSecureContext || !window.DeviceOrientationEvent;
+    tilt.setAttribute('aria-pressed', String(xyMotion?.kind === 'tilt'));
+    tilt.title = !window.isSecureContext ? 'Tilt requires a secure connection.'
+      : !window.DeviceOrientationEvent ? 'This browser does not provide motion sensors.' : '';
   }
   surface.querySelector('.xy-help').textContent = !model.xy || xyRevision !== model.project?.rev ? 'Waiting for XY controls…'
     : !model.xy.ok ? 'This track has no Auto Filter or Nota Flux XY controls.'
     : !enabled ? 'The host allows this device to play notes only.'
+    : tiltActive() ? 'Tilt moves the point. Tap Tilt again to apply it.'
     : xyHold ? 'The pad previews while you drag and applies the point on release.'
     : 'The pad previews while you drag and returns to its starting point on release.';
 }
@@ -2139,7 +2315,8 @@ for (const type of ['pointerup', 'pointercancel']) {
 }
 const xyLandscape = matchMedia('(orientation: landscape)');
 xyLandscape.addEventListener('change', () => {
-  finishXy(true);
+  if (!tiltActive()) finishXy(true);
+  if (model.screen === 'Pads') clearPresses(true);
   finishCc(true);
 });
 window.addEventListener('resize', () => {
@@ -2148,7 +2325,7 @@ window.addEventListener('resize', () => {
 window.addEventListener('keyup', event => noteOff(`k${event.code}`));
 window.addEventListener('blur', () => {
   clearPresses(true);
-  finishGestures(true);
+  finishGestures(true, true);
   finishCc(true);
 });
 window.addEventListener('pagehide', () => {

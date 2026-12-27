@@ -88,6 +88,7 @@ pub(super) struct Capture {
     generation: u64,
     timeline_start: u64,
     device_start: Option<i64>,
+    output_clock: Option<(super::RecordingClock, u32)>,
     routes: Vec<InputRoute>,
     monitor: Option<InputMonitor>,
     blocks: Option<BlockProducer>,
@@ -116,10 +117,15 @@ impl Capture {
             generation,
             timeline_start: start_frame,
             device_start: None,
+            output_clock: None,
             routes,
             monitor,
             blocks: None,
         })
+    }
+
+    pub(super) fn sync_to_output(&mut self, clock: super::RecordingClock, rate: u32) {
+        self.output_clock = Some((clock, rate));
     }
 
     pub(super) fn with_blocks(channels: u16, blocks: BlockProducer) -> Self {
@@ -129,6 +135,7 @@ impl Capture {
             generation: 0,
             timeline_start: 0,
             device_start: None,
+            output_clock: None,
             routes: Vec::new(),
             monitor: None,
             blocks: Some(blocks),
@@ -161,6 +168,55 @@ impl Capture {
             self.state.fail(InputProblem::CaptureClock);
             return;
         };
+        if let Some((clock, rate)) = &self.output_clock
+            && self.device_start.is_none()
+        {
+            match samples {
+                Ok(data) if data.len() == frames.saturating_mul(self.channels) => {}
+                Ok(_) => {
+                    self.state.fail(InputProblem::StreamInvalidated);
+                    return;
+                }
+                Err(status) => {
+                    self.state.native_error.store(status, Relaxed);
+                    self.state.fail(InputProblem::NativeRender);
+                    return;
+                }
+            }
+            let Some(output_host) = clock.host_time() else {
+                self.state.callback_frames.store(frames as u32, Relaxed);
+                self.state.callbacks.fetch_add(1, Relaxed);
+                return;
+            };
+            let offset = host_time
+                .filter(|host| *host != 0)
+                .and_then(|host| crate::midi_host_delta_frames(output_host, host, *rate).ok());
+            let Some(offset) = offset else {
+                self.state.fail(InputProblem::CaptureClock);
+                return;
+            };
+            let skip = offset.unsigned_abs().min(frames as u64) as usize;
+            if offset < 0 && skip == frames {
+                return;
+            }
+            let (device_frame, frames, samples, aligned_host) = if offset < 0 {
+                (
+                    device_frame.saturating_add(skip as i64),
+                    frames - skip,
+                    samples.map(|samples| samples.get(skip * self.channels..).unwrap_or_default()),
+                    Some(output_host),
+                )
+            } else {
+                (device_frame, frames, samples, host_time)
+            };
+            let Some(origin) = device_frame.checked_sub(offset.max(0)) else {
+                self.state.fail(InputProblem::CaptureClock);
+                return;
+            };
+            self.device_start = Some(origin);
+            self.process_samples(Some(device_frame), aligned_host, frames, samples, convert);
+            return;
+        }
         let origin = *self.device_start.get_or_insert(device_frame);
         let Some(start) = device_frame
             .checked_sub(origin)
@@ -289,6 +345,62 @@ mod tests {
 
     fn count_heap_operation() {
         let _ = CAPTURE_HEAP_OPS.try_with(|count| count.set(count.get().map(|count| count + 1)));
+    }
+
+    #[test]
+    fn session_count_in_audio_keeps_only_samples_after_the_output_boundary() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = RecordingConfig {
+            generation: 1,
+            sample_rate: 48_000,
+            start_frame: 0,
+            punch_in: Some(3),
+            punch_out: Some(5),
+            loop_frames: None,
+            project_loop: None,
+            audio: vec![AudioRoute {
+                track: 0,
+                channels: 1,
+                source: Source::Physical {
+                    input_frames: 1,
+                    output_frames: 1,
+                },
+            }],
+            midi: Vec::new(),
+            session_slots: false,
+            audio_queue_frames: 16,
+            event_queue_capacity: 16,
+        };
+        let (stream, recorder) = open(scratch.path(), config).unwrap();
+        let routes = stream
+            .audio
+            .into_iter()
+            .map(|sink| InputRoute {
+                channels: InputChannels::Mono(0),
+                sink,
+            })
+            .collect();
+        let clock = crate::RecordingClock::default();
+        let mut capture = Capture::new(1, 1, 0, routes, None).unwrap();
+        capture.sync_to_output(clock.clone(), 48_000);
+        capture.process(Some(100), Some(10_000), 4, Ok(&[1.; 4]));
+        assert_eq!(capture.state.status().next_frame, 0);
+
+        clock.start(20_000);
+        CAPTURE_HEAP_OPS.set(Some(0));
+        capture.process(Some(104), Some(20_000), 4, Ok(&[0.75; 4]));
+        capture.process(Some(108), None, 4, Ok(&[0.5, -0.25, 0.125, 0.75]));
+        assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
+        let status = capture.state.status();
+        assert_eq!(status.clock.unwrap().host_time, 20_000);
+        assert_eq!(status.next_frame, 8);
+        assert_eq!(status.device_lost_frames, 0);
+        let recording = recorder.finish(5).unwrap();
+        let take = &recording.takes()[recording.selected_take().unwrap()];
+        assert_eq!(take.frame_count, 2);
+        assert_eq!(take.audio[0].missing_frames, 0);
+        let audio = Audio::read(&take.audio[0].path).unwrap();
+        assert_eq!(audio.frames, [[-0.25; 2], [0.125; 2]]);
     }
 
     #[test]

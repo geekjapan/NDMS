@@ -229,3 +229,78 @@ fn queued_count_ins_are_latest_wins_and_close_reclaims_pending_mixers() {
         Err(CountInError::Closed)
     );
 }
+
+#[test]
+fn session_count_in_drops_canceled_and_superseded_launches_without_callback_heap_activity() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (mut control, mut audio) = connect(synth(), FIRST);
+    control
+        .play_after_session_count_in(FIRST, 0, (0, 0), 3, click(&drops))
+        .unwrap();
+    control.stop();
+    let mut buffer = [[1.0; 2]; 8];
+    assert_eq!(memory_operations(|| audio.process(&mut buffer)), (0, 0));
+    assert_eq!(buffer, [[0.0; 2]; 8]);
+    assert!(!control.snapshot().playing);
+
+    control
+        .play_after_session_count_in(FIRST, 0, (0, 0), 0, click(&drops))
+        .unwrap();
+    audio.process(&mut []);
+    assert!(!control.snapshot().playing);
+    assert!(control.count_in_pending());
+    control.seek(16);
+    assert_eq!(memory_operations(|| audio.process(&mut buffer)), (0, 0));
+    assert!(!control.snapshot().playing);
+    assert_eq!(control.snapshot().position, 16);
+
+    control
+        .play_after_session_count_in(FIRST, 16, (0, 0), 3, click(&drops))
+        .unwrap();
+    control.publish(revision(1), synth()).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut buffer)), (0, 0));
+    assert!(!control.snapshot().playing);
+    assert_eq!(control.snapshot().position, 16);
+    assert_eq!(buffer, [[0.0; 2]; 8]);
+    control.reclaim();
+    assert_eq!(drops.load(Relaxed), 3);
+
+    control
+        .play_after_session_count_in(revision(1), 16, (0, 0), 0, click(&drops))
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut buffer)), (0, 0));
+    assert!(control.snapshot().playing);
+    assert_eq!(control.snapshot().position, 24);
+}
+
+#[test]
+fn session_count_in_monitors_live_notes_while_the_playhead_waits() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let (mut control, mut audio) = connect(synth(), FIRST);
+    control
+        .play_after_session_count_in(FIRST, 0, (0, 0), 1024, Box::new(|_, _| {}))
+        .unwrap();
+    control
+        .enqueue_live_midi(
+            FIRST,
+            &[LiveMidiEvent::new(MidiWireEvent {
+                track: 0,
+                frame_offset: 0,
+                role: 0,
+                channel: 0,
+                kind: LiveMidiKind::NoteOn {
+                    note_id: 1 << 63,
+                    pitch: 64,
+                    velocity: 0.8,
+                },
+            })],
+        )
+        .unwrap();
+    let mut prefix = [[0.; 2]; 256];
+    assert_eq!(memory_operations(|| audio.process(&mut prefix)), (0, 0));
+    assert!(prefix.iter().any(|frame| frame[0].abs() > 0.001));
+    assert_eq!(control.snapshot().position, 0);
+    assert!(!control.snapshot().playing);
+    assert_eq!(control.count_in_remaining(), 768);
+}

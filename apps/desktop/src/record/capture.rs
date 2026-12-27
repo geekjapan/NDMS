@@ -51,6 +51,7 @@ pub(super) struct Settings {
     pub(super) punch_in: f64,
     pub(super) punch_out: f64,
     pub(super) session_slots: bool,
+    pub(super) count_in_bars: u8,
 }
 
 impl Default for Settings {
@@ -68,6 +69,7 @@ impl Default for Settings {
             punch_in: 0.0,
             punch_out: 4.0,
             session_slots: false,
+            count_in_bars: 0,
         }
     }
 }
@@ -376,7 +378,7 @@ enum Target {
         beat: f64,
         bus: Option<(u32, BusCapture)>,
     },
-    Slot(SessionTakePlan),
+    Slot(SessionTakePlan, Option<ndms_io::RecordingClock>),
 }
 
 struct Session {
@@ -415,6 +417,7 @@ impl Capture {
         plan: SessionTakePlan,
         settings: &Settings,
         monitor_rate: Option<u32>,
+        clock: Option<ndms_io::RecordingClock>,
     ) -> Result<(Self, Option<OutputMonitor>), String> {
         Self::start_request(
             root,
@@ -422,7 +425,7 @@ impl Capture {
             session,
             settings,
             monitor_rate,
-            Target::Slot(plan),
+            Target::Slot(plan, clock),
         )
     }
 
@@ -434,9 +437,9 @@ impl Capture {
         monitor_rate: Option<u32>,
         target: Target,
     ) -> Result<(Self, Option<OutputMonitor>), String> {
-        let (beat, slot, bus) = match target {
-            Target::Arrangement { beat, bus } => (beat, None, bus),
-            Target::Slot(plan) => (plan.start_beat, Some(plan), None),
+        let (beat, slot, bus, clock) = match target {
+            Target::Arrangement { beat, bus } => (beat, None, bus, None),
+            Target::Slot(plan, clock) => (plan.start_beat, Some(plan), None, clock),
         };
         let tracks = session.document().manifest()["tracks"]
             .as_array()
@@ -564,8 +567,8 @@ impl Capture {
         let span = if let Some(plan) = slot {
             Range {
                 start: plan.capture_frame,
-                punch_in: Some(plan.start_frame),
-                punch_out: plan.stop_frame,
+                punch_in: Some(plan.start_frame + plan.count_in_frames),
+                punch_out: plan.stop_frame.map(|end| end + plan.count_in_frames),
                 loop_frames: None,
                 project_loop: None,
             }
@@ -632,7 +635,8 @@ impl Capture {
                     tracks,
                     stream.midi,
                     span.start,
-                    slot.map(|plan| plan.start_frame),
+                    slot.and(span.punch_in),
+                    clock.clone(),
                 )
             })
             .transpose()
@@ -648,7 +652,9 @@ impl Capture {
             .map(|(channels, sink)| InputRoute { channels, sink })
             .collect();
         let input = device
-            .map(|device| device.start(generation, span.start, routes, input_monitor))
+            .map(|device| {
+                device.start_recording(generation, span.start, routes, input_monitor, clock)
+            })
             .transpose()
             .map_err(|error| {
                 format!(
@@ -1918,6 +1924,8 @@ mod tests {
             crate::Desktop::initialize(&ctx, vec![], Some(path), None, Default::default());
         let prior = root.path().join("before-recording.nota");
         assert!(app.save_to(&ctx, &prior, false));
+        let before_recording = ndms_history::read_history(&prior).unwrap();
+        assert_eq!(before_recording.versions.len(), 1);
         let session = &app.workspace.as_ref().unwrap().session;
         let stamp = session.stamp();
         let origin = Origin::from_session(session);
@@ -2002,11 +2010,16 @@ mod tests {
                 unreachable!()
             };
             let destination = root.path().join("take.nota");
-            let snapshot = ProjectSession::new(review.origin.document.clone());
-            let document =
-                review
-                    .recording
-                    .save_for_adoption(&snapshot, snapshot.stamp(), &destination);
+            let plain = root.path().join("take-no-history.nota");
+            review.save_to(&plain, false).unwrap();
+            assert_eq!(
+                ndms_history::read_history(&plain).unwrap(),
+                before_recording
+            );
+            let document = review.save_to(&destination, true);
+            let recorded = ndms_history::read_history(&destination).unwrap();
+            assert_eq!(recorded.versions.len(), 2);
+            assert_ne!(recorded.head, before_recording.head);
             assert!(document.is_ok(), "{:?}", document.err());
             app.finish_recording_save(&ctx, Saved { review, document });
             assert_eq!(
@@ -2022,18 +2035,25 @@ mod tests {
                 app.notice.as_ref().unwrap().message
             );
             assert!(!app.dirty());
-            assert!(
-                ndms_history::read_history(&prior)
-                    .unwrap()
-                    .versions
-                    .is_empty()
-            );
             assert_eq!(
-                ndms_history::read_history(&destination)
+                ndms_history::read_history(&prior).unwrap(),
+                before_recording
+            );
+            let undone = ndms_history::read_history(&destination).unwrap();
+            assert_eq!(undone.versions.len(), 3);
+            assert_eq!(undone.versions.last().unwrap().parent, recorded.head);
+            let restored = root.path().join("take-restored.nota");
+            let take = ndms_history::checkout_version(
+                &destination,
+                recorded.head.as_deref().unwrap(),
+                &restored,
+            )
+            .unwrap();
+            assert_eq!(
+                take.manifest()["tracks"],
+                ndms_project::ProjectDocument::open(&plain)
                     .unwrap()
-                    .versions
-                    .len(),
-                1
+                    .manifest()["tracks"]
             );
         }
     }

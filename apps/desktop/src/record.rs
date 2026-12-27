@@ -75,6 +75,24 @@ struct Review {
     report: CaptureReport,
 }
 
+impl Review {
+    fn save_to(
+        &self,
+        destination: &Path,
+        record_version: bool,
+    ) -> Result<(ProjectDocument, ndms_session::RecordedPass), String> {
+        let snapshot = ProjectSession::new(self.origin.document.clone());
+        let (project, pass) = self
+            .recording
+            .prepare_for_adoption(&snapshot, snapshot.stamp())
+            .map_err(|error| error.to_string())?;
+        Ok((
+            crate::files::save_copy(&project, destination, record_version)?,
+            pass,
+        ))
+    }
+}
+
 struct Finished {
     origin: Origin,
     recording: Result<Recording, RecordingError>,
@@ -83,7 +101,7 @@ struct Finished {
 
 struct Saved {
     review: Box<Review>,
-    document: Result<(ProjectDocument, ndms_session::RecordedPass), RecordingError>,
+    document: Result<(ProjectDocument, ndms_session::RecordedPass), String>,
 }
 
 #[derive(Clone, Copy)]
@@ -325,12 +343,8 @@ impl Desktop {
                 self.poll_session_capture();
                 if let Some(active) = &mut self.recording.active_slot
                     && let Phase::Capturing(capture) = &self.recording.phase
-                    && capture.before_start()
                 {
-                    active.cancelled = true;
-                    if active.boundary_queued {
-                        self.playback.cancel_recording_boundary(active.plan);
-                    }
+                    active.cancel_waiting(&mut self.playback, capture);
                 }
                 if let Phase::Capturing(capture) = &mut self.recording.phase {
                     capture.request_stop();
@@ -399,7 +413,7 @@ impl Desktop {
                 }
             }
             Intent::Slot { track, scene } => {
-                self.plan_slot(track, scene)?.kind == ndms_session::SessionTakeKind::Audio
+                self.plan_slot(track, scene)?.0.kind == ndms_session::SessionTakeKind::Audio
             }
         };
         if !hardware {
@@ -557,6 +571,11 @@ impl Desktop {
                 capture.arrangement_output_stopped(self.playback.error.as_deref());
             }
             if capture.tick() {
+                if let Some(active) = &mut self.recording.active_slot
+                    && active.count_in_clock.is_some()
+                {
+                    active.cancel_waiting(&mut self.playback, capture);
+                }
                 let Phase::Capturing(capture) = std::mem::take(&mut self.recording.phase) else {
                     unreachable!();
                 };
@@ -681,12 +700,9 @@ impl Desktop {
         let journal = review.recording.directory().to_owned();
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
+        let record_version = self.settings.current.record_version_history;
         std::thread::spawn(move || {
-            let snapshot = ProjectSession::new(review.origin.document.clone());
-            let document =
-                review
-                    .recording
-                    .save_for_adoption(&snapshot, snapshot.stamp(), &destination);
+            let document = review.save_to(&destination, record_version);
             let _ = send.send(Saved { review, document });
             ctx.request_repaint();
         });
@@ -828,6 +844,10 @@ impl RecordingState {
         actions: &mut Vec<Action>,
     ) {
         let playing = playback.playing;
+        ui.horizontal(|ui| {
+            ui.label("Session count-in bars");
+            ui.add(egui::DragValue::new(&mut self.settings.count_in_bars).range(0..=4));
+        });
         ui.checkbox(&mut self.settings.session_slots, "Record Session launches");
         if self.settings.session_slots {
             ui.label(secondary(

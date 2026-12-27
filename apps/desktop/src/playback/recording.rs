@@ -7,6 +7,54 @@ use serde_json::Value;
 
 use super::Playback;
 
+#[derive(Clone, Copy)]
+pub(crate) struct SlotCountIn {
+    meter: ndms_transport::MeterMarker,
+    pulse_frames: f64,
+    pub(crate) frames: u64,
+}
+
+impl SlotCountIn {
+    pub(crate) fn new(
+        session: &ndms_session::ProjectSession,
+        beat: f64,
+        bpm: f64,
+        rate: u32,
+        bars: u8,
+    ) -> Result<Self, String> {
+        let map = ndms_transport::MeterMap::from_manifest(session.document().manifest())
+            .map_err(|error| error.to_string())?;
+        let meter = map.at_beat(beat).marker;
+        let bar_frames = meter.beats_per_bar() * f64::from(rate) * 60.0 / bpm;
+        Ok(Self {
+            meter,
+            pulse_frames: bar_frames / f64::from(meter.pulses_per_bar()),
+            frames: (bar_frames * f64::from(bars)).round() as u64,
+        })
+    }
+
+    fn mixer(
+        self,
+        rate: u32,
+        sounds: ndms_engine::ClickSounds,
+    ) -> Box<ndms_realtime::CountInMixer> {
+        let mut frame = 0;
+        let mut last = None;
+        let mut voice = ndms_engine::ClickVoice::default();
+        Box::new(move |main, _| {
+            for sample in main {
+                let pulse = (frame as f64 / self.pulse_frames + 1e-9) as u64;
+                if last != Some(pulse) {
+                    voice.trigger(self.meter.click_accent(pulse), rate, &sounds);
+                    last = Some(pulse);
+                }
+                *sample = voice.frame(rate, 1.0, &sounds);
+                frame += 1;
+            }
+        })
+    }
+}
+
 impl Playback {
     pub(crate) fn live_recording_document(
         session: &ndms_session::ProjectSession,
@@ -129,10 +177,72 @@ impl Playback {
         &mut self,
         session: &ndms_session::ProjectSession,
     ) -> Option<ndms_realtime::Snapshot> {
+        let snapshot = self.slot_start_clock(session)?;
+        snapshot.playing.then_some(snapshot)
+    }
+
+    pub(crate) fn slot_start_clock(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+    ) -> Option<ndms_realtime::Snapshot> {
         self.input_clock()?;
         let snapshot = self.output.as_mut()?.control().snapshot();
-        (snapshot.stamp == super::stamp(session) && snapshot.session_available && snapshot.playing)
-            .then_some(snapshot)
+        (snapshot.stamp == super::stamp(session) && snapshot.session_available).then_some(snapshot)
+    }
+
+    pub(crate) fn slot_count_pending(&mut self) -> bool {
+        self.output
+            .as_mut()
+            .is_some_and(|output| output.control().count_in_pending())
+    }
+
+    pub(crate) fn start_slot_count_in(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        plan: ndms_session::SessionTakePlan,
+        count_in: SlotCountIn,
+        clock: ndms_io::RecordingClock,
+    ) -> Result<(), String> {
+        let snapshot = self
+            .slot_start_clock(session)
+            .filter(|snapshot| {
+                !snapshot.playing
+                    && snapshot.position == plan.start_frame
+                    && snapshot.sample_rate == plan.rate
+                    && !self.playing
+            })
+            .ok_or("Playback changed before the Session recording started.")?;
+        let output = self.output.as_mut().expect("clock has output");
+        let mixer = output
+            .clocked_count_in_mixer(clock, count_in.mixer(plan.rate, self.click_sounds.clone()));
+        output
+            .control()
+            .play_after_session_count_in(
+                snapshot.stamp,
+                snapshot.position,
+                (plan.track_index, plan.scene),
+                count_in.frames,
+                mixer,
+            )
+            .map_err(|error| error.to_string())?;
+        self.external_midi.playing(true);
+        self.slot_recording_started_transport = true;
+        self.playing = true;
+        self.error = None;
+        Ok(())
+    }
+
+    pub(crate) fn cancel_slot_count_in(&mut self, plan: ndms_session::SessionTakePlan) {
+        if let Some(output) = &mut self.output {
+            let control = output.control();
+            let current = control.snapshot();
+            if current.stamp.generation != plan.stamp.generation {
+                return;
+            }
+            control.stop_at(current.position);
+        }
+        self.playing = false;
+        self.external_midi.playing(false);
     }
 
     pub(crate) fn queue_recording_boundary(
@@ -218,5 +328,87 @@ impl Playback {
             .map_err(|error| error.to_string())?;
         self.studio_requests.insert(request, None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_engine::{ClickDestination, Renderer};
+    use ndms_media::Audio;
+    use ndms_session::{ProjectSession, SessionTakePlan};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn session_count_in_uses_destination_meter_and_starts_on_the_remainder_of_its_callback() {
+        let rate = 48_000;
+        let session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120, "metronomeOn": true, "meterMarkers": [
+                {"bar": 0, "numerator": 4, "denominator": 4},
+                {"bar": 1, "numerator": 7, "denominator": 8, "clickCount": 3, "clickAccents": 18}
+            ]},
+            "session": {"launchQuant": 4},
+            "tracks": [{"type":1, "armed":true, "instrument":{"kind":0}}]
+        })).unwrap());
+        let stamp = crate::playback::stamp(&session);
+        let mut renderer = Renderer::prepare(session.document(), rate).unwrap();
+        assert!(renderer.set_click_output(ClickDestination::Cue, 0.5));
+        let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp);
+        control.seek(108_000);
+        audio.process(&mut [[0.; 2]; 1]);
+        let count = SlotCountIn::new(&session, 4.5, 120., rate, 1).unwrap();
+        assert_eq!(count.frames, 84_000);
+        let plan = SessionTakePlan::from_stop(
+            &session,
+            session.track_id(0).unwrap(),
+            0,
+            rate,
+            108_000,
+            count.frames,
+        )
+        .unwrap();
+        assert_eq!(plan.start_beat, 4.5);
+        let impulse = |amplitude| {
+            Some(Arc::new(Audio {
+                sample_rate: rate,
+                frames: vec![[amplitude; 2]],
+            }))
+        };
+        control
+            .play_after_session_count_in(
+                stamp,
+                plan.start_frame,
+                (0, 0),
+                count.frames,
+                count.mixer(rate, [impulse(0.25), impulse(0.75)]),
+            )
+            .unwrap();
+
+        let mut output = vec![0.; 83_997 * 4];
+        audio.process_interleaved_with_cue(&mut output, 4, [0, 1, 2, 3], |n| n, |_, _, _, _| {});
+        assert_eq!(control.count_in_remaining(), 3);
+        assert_eq!(control.snapshot().position, 108_000);
+        assert!(!control.snapshot().playing);
+        assert_eq!(&output[..4], &[0., 0., 0.375, 0.375]);
+        assert_eq!(&output[28_000 * 4..28_000 * 4 + 4], &[0.; 4]);
+        assert_eq!(&output[56_000 * 4..56_000 * 4 + 4], &[0., 0., 0.125, 0.125]);
+
+        let mut tail = [0.; 4 * 8];
+        let mut spans = [None; 2];
+        let mut seen = 0;
+        audio.process_interleaved_with_cue(
+            &mut tail,
+            4,
+            [0, 1, 2, 3],
+            |n| n,
+            |_, frame, playing, samples| {
+                spans[seen] = Some((frame, playing, samples.len()));
+                seen += 1;
+            },
+        );
+        assert_eq!(spans, [Some((108_000, false, 3)), Some((108_000, true, 5))]);
+        assert_eq!(control.snapshot().position, 108_005);
     }
 }

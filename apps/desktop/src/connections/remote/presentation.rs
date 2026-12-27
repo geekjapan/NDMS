@@ -591,7 +591,7 @@ fn device_controls(session: &ProjectSession) -> Vec<TrackControls> {
                     && let Ok(values) =
                         ndms_instruments::read_parameter_values(session.document(), instrument)
                 {
-                    let knobs = registration
+                    let knobs: Vec<_> = registration
                         .parameters
                         .iter()
                         .zip(values)
@@ -608,6 +608,19 @@ fn device_controls(session: &ProjectSession) -> Vec<TrackControls> {
                             )
                         })
                         .collect();
+                    if registration.slug == "flux" {
+                        let axis = |parameter: &str, name: &str| {
+                            let mut control =
+                                knobs.iter().find(|knob| knob.name == parameter)?.clone();
+                            control.name = name.into();
+                            Some(control)
+                        };
+                        if let (Some(x), Some(y)) =
+                            (axis("vecx", "Vector X"), axis("vecy", "Vector Y"))
+                        {
+                            xy = Some(("Nota Flux".into(), [x, y]));
+                        }
+                    }
                     devices.push(ControlDevice {
                         name: registration.slug.into(),
                         pages: pages(knobs),
@@ -835,6 +848,39 @@ mod tests {
         assert_eq!(classic["th"]["ndms-studio"]["c"]["Accent"], "#FFB775");
         assert_eq!(classic["ink"], json!(["#17181A", "#FFFFFF"]));
     }
+    #[test]
+    fn remote_xy_prefers_flux_vector_to_the_tracks_auto_filter() {
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[{"type":1,"instrument":{"kind":11},
+                        "devices":[{"builtinKind":7,"params":[0.0,0.6,0.2]}]}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let controls = device_controls(&session);
+        let (name, axes) = controls[0].xy.as_ref().unwrap();
+        assert_eq!(name, "Nota Flux");
+        assert_eq!(
+            [axes[0].name.as_str(), axes[1].name.as_str()],
+            ["Vector X", "Vector Y"]
+        );
+        for (index, knob) in axes.iter().enumerate() {
+            assert_eq!(
+                knob.binding,
+                ControlBinding::DeviceParameter {
+                    device: instrument,
+                    parameter: index,
+                    min: 0.0,
+                    max: 1.0,
+                }
+            );
+        }
+    }
+
     #[test]
     fn follow_phone_uses_the_light_and_dark_picks_for_each_desktop_look() {
         for (classic, dark_id, dark_bg, light_id, light_bg) in [

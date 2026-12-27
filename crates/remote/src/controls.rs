@@ -268,7 +268,7 @@ fn rounded(value: f64) -> f64 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GestureKind {
     Macro(u8),
-    Xy(u8),
+    Xy { axis: u8, tilt: bool },
 }
 
 pub(crate) struct Gesture {

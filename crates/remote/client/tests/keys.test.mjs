@@ -17,9 +17,13 @@ class Events {
     this.listeners.set(type, listeners);
   }
 
+  removeEventListener(type, listener) {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter(candidate => candidate !== listener));
+  }
+
   emit(type, event = {}) {
     event.currentTarget = this;
-    for (const listener of this.listeners.get(type) ?? []) listener(event);
+    return [...(this.listeners.get(type) ?? [])].map(listener => listener(event));
   }
 }
 
@@ -29,7 +33,7 @@ class Element extends Events {
   attributes = new Map();
   className = '';
   disabled = false;
-  style = { setProperty: () => {} };
+  style = { setProperty() {}, removeProperty() {} };
   classList = {
     contains: name => this.className.split(' ').includes(name),
     add: (...names) => {
@@ -45,6 +49,8 @@ class Element extends Events {
     super();
     this.tag = tag;
   }
+
+  get isConnected() { return Boolean(this.parent); }
 
   setAttribute(name, value) { this.attributes.set(name, value); }
   getAttribute(name) { return this.attributes.get(name); }
@@ -67,7 +73,10 @@ class Element extends Events {
   matches(selector) {
     return selector.split(', ').some(part => {
       if (part.startsWith('.')) return this.classList.contains(part.slice(1));
-      if (part.startsWith('[data-')) return Object.hasOwn(this.dataset, part.slice(6, -1));
+      if (part.startsWith('[data-')) {
+        const key = part.slice(6, -1).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        return Object.hasOwn(this.dataset, key);
+      }
       if (part === 'button[type="submit"]') return this.tag === 'button' && this.type === 'submit';
       return this.tag === part;
     });
@@ -88,8 +97,11 @@ class Element extends Events {
   getBoundingClientRect() { return { top: 10, height: 80, width: 40 }; }
 }
 
-function harness() {
-  const window = Object.assign(new Events(), { innerWidth: 375, innerHeight: 812 });
+function harness({ secure = false, orientation } = {}) {
+  const window = Object.assign(new Events(), {
+    innerWidth: 375, innerHeight: 812, isSecureContext: secure,
+    DeviceOrientationEvent: orientation, screen: { orientation: { angle: 0 } },
+  });
   const document = Object.assign(new Events(), { activeElement: null });
   const elements = new Map();
   document.getElementById = id => {
@@ -103,7 +115,7 @@ function harness() {
   const submit = make('button');
   submit.type = 'submit';
   find('pair-form').append(submit);
-  const buttons = ['Keys', 'Pads'].map(screen => {
+  const buttons = ['Keys', 'Pads', 'XY'].map(screen => {
     const element = make('button');
     element.dataset.screen = screen;
     return element;
@@ -129,7 +141,22 @@ function harness() {
   }
 
   const frames = new Map();
+  const timers = new Map();
   let id = 0;
+  let now = 0;
+  const advance = (to, stalled = false) => {
+    if (stalled) now = to;
+    for (;;) {
+      const [next] = [...timers].filter(([, timer]) => timer.due <= to)
+        .sort((a, b) => a[1].due - b[1].due);
+      if (!next) break;
+      const [id, { due, callback }] = next;
+      timers.delete(id);
+      now = Math.max(now, due);
+      callback();
+    }
+    now = to;
+  };
   const storage = new Map();
   const store = {
     getItem: key => storage.get(key),
@@ -137,7 +164,7 @@ function harness() {
     removeItem: key => storage.delete(key),
   };
   runInNewContext(client, {
-    window, document, WebSocket: Socket, URL, URLSearchParams, performance,
+    window, document, WebSocket: Socket, URL, URLSearchParams, performance: { now: () => now },
     navigator: {}, history: { replaceState() {} },
     getComputedStyle: () => ({ getPropertyValue: () => '#17181a' }),
     location: new URL('http://synthetic.invalid/#p=1234'),
@@ -145,7 +172,11 @@ function harness() {
     localStorage: store, sessionStorage: store, matchMedia: () => new Events(),
     requestAnimationFrame: callback => { frames.set(++id, callback); return id; },
     cancelAnimationFrame: id => frames.delete(id),
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    setTimeout(callback, delay) {
+      timers.set(++id, { due: now + delay, callback });
+      return id;
+    },
+    clearTimeout: id => timers.delete(id), setInterval: () => 0, clearInterval() {},
   });
   const project = {
     t: 'proj', host: 'Synthetic', g: 7, rev: 1, access: 'play', you: 5,
@@ -171,11 +202,13 @@ function harness() {
       preventDefault() {}, ...extra,
     };
     if (type === 'pointercancel' || type === 'pointerup') window.emit(type, event);
-    else surface.querySelector('.keys-play').emit(type, event);
+    else (surface.querySelector('.keys-play') ?? target).emit(type, event);
   };
   return {
     surface, window, document, play, note, chord, chooser, click, button, pointer,
-    receive, project, close: () => socket.emit('close'),
+    receive, project, advance, close: () => socket.emit('close'),
+    tab: name => buttons.find(tab => tab.dataset.screen === name).emit('click'),
+    packets: t => sent.splice(0).filter(packet => packet.t === t),
     frame: () => {
       for (const [id, callback] of frames) {
         frames.delete(id);
@@ -288,4 +321,147 @@ test('MPE keeps the struck pitch, coalesces expression, and discards canceled or
   h.frame();
   assert.deepEqual(h.messages(), [{ ...on(48), g: 8 }]);
   assert.equal(h.note(48).classList.contains('held'), false);
+});
+
+test('Pads repeat on the new grid after a slide, keep one roll per note, and release on final cancellation', () => {
+  const h = harness();
+  h.tab('Pads');
+  h.receive({ t: 'tp', g: 7, bpm: 120 });
+  const pad = h.note(36);
+  const strike = { t: 'on', p: 36, v: .9, g: 7 };
+  h.click('Repeat');
+  h.pointer('pointerdown', 1, pad);
+  assert.deepEqual(h.messages(), [strike]);
+  h.advance(100);
+  h.pointer('pointerdown', 2, pad);
+  assert.deepEqual(h.messages(), []);
+  h.advance(125);
+  assert.deepEqual(h.messages(), [off(36), strike]);
+  h.advance(140);
+  h.pointer('pointermove', 1, pad, { clientX: 50, clientY: -10 });
+  assert.match(pad.querySelector('.pad-roll').textContent, /1\/16T · \+1\.0 st/);
+  assert.deepEqual(h.messages(), []);
+  h.frame();
+  assert.deepEqual(h.messages(), [expression(36, 0, 1)]);
+  h.advance(208);
+  assert.deepEqual(h.messages(), []);
+  h.advance(209);
+  assert.deepEqual(h.messages(), [off(36), strike, expression(36, 0, 1)]);
+  h.pointer('pointerup', 1, pad);
+  h.advance(800, true);
+  assert.deepEqual(h.messages(), [off(36), strike, expression(36, 0, 1)]);
+  h.pointer('pointercancel', 2, pad);
+  assert.equal(pad.querySelector('.pad-roll').textContent, '');
+  h.advance(1000);
+  assert.deepEqual(h.messages(), [off(36)]);
+});
+
+test('Pad repeat stops on disable, project changes, visibility loss and disconnect', () => {
+  const h = harness();
+  h.tab('Pads');
+  const pad = h.note(36);
+  h.click('Repeat');
+  h.pointer('pointerdown', 1, pad);
+  assert.equal(h.messages()[0].t, 'on');
+  h.click('Repeat');
+  h.advance(500);
+  assert.deepEqual(h.messages(), []);
+  h.pointer('pointerup', 1, pad);
+  assert.deepEqual(h.messages(), [off(36)]);
+
+  h.click('Repeat');
+  h.pointer('pointerdown', 2, pad);
+  h.messages();
+  h.document.hidden = true;
+  h.document.emit('visibilitychange');
+  h.document.hidden = false;
+  h.advance(1000);
+  assert.deepEqual(h.messages(), [off(36)]);
+
+  h.pointer('pointerdown', 3, pad);
+  h.messages();
+  h.receive({ ...h.project, g: 8 });
+  h.advance(1500);
+  assert.deepEqual(h.messages(), []);
+
+  h.pointer('pointerdown', 4, h.note(36));
+  h.messages();
+  h.close();
+  h.advance(2000);
+  assert.deepEqual(h.messages(), []);
+});
+
+const xyState = {
+  t: 'xy', id: 5, ok: true, g: 7, x: { n: 'Cutoff', v: .35 }, y: { n: 'Resonance', v: .45 },
+};
+
+test('Tilt starts only after an explicit permission grant, tracks rotated axes, and stops with one commit', async () => {
+  let asked = 0;
+  const h = harness({ secure: true, orientation: { requestPermission: () => {
+    asked++;
+    return Promise.resolve('granted');
+  } } });
+  h.tab('XY');
+  h.receive(xyState);
+  assert.equal(h.button('Tilt').disabled, true);
+  h.receive({ ...h.project, access: 'control' });
+  h.receive(xyState);
+  h.window.emit('deviceorientation', { beta: 5, gamma: 5 });
+  assert.equal(asked, 0);
+  assert.deepEqual(h.packets('xy'), []);
+  await Promise.all(h.button('Tilt').emit('click'));
+  assert.equal(asked, 1);
+  assert.equal(h.button('Tilt').getAttribute('aria-pressed'), 'true');
+  h.window.emit('deviceorientation', { beta: null, gamma: 5 });
+  assert.deepEqual(h.packets('xy'), []);
+  h.window.emit('deviceorientation', { beta: 10, gamma: 10 });
+  h.advance(35);
+  h.window.emit('deviceorientation', { beta: 20, gamma: 40 });
+  assert.deepEqual(h.packets('xy'), [
+    { t: 'xy', v: .5, v2: .5, ph: 1, s: 'tilt', i: 0, g: 7 },
+    { t: 'xy', v: 1, v2: .3, ph: 0, s: 'tilt', i: 0, g: 7 },
+  ]);
+
+  h.window.screen.orientation.angle = 90;
+  h.window.emit('deviceorientation', { beta: 10, gamma: 10 });
+  h.advance(70);
+  h.window.emit('deviceorientation', { beta: -20, gamma: 35 });
+  assert.deepEqual(h.packets('xy'), [
+    { t: 'xy', v: 0, v2: 1, ph: 0, s: 'tilt', i: 0, g: 7 },
+  ]);
+  await Promise.all(h.button('Tilt').emit('click'));
+  h.advance(100);
+  h.window.emit('deviceorientation', { beta: 0, gamma: 0 });
+  assert.deepEqual(h.packets('xy'), [
+    { t: 'xy', v: 0, v2: 1, ph: 2, s: 'tilt', i: 0, g: 7 },
+  ]);
+  assert.equal(h.button('Tilt').getAttribute('aria-pressed'), 'false');
+});
+
+test('Insecure or denied sensors and a permission grant after screen departure send nothing', async () => {
+  for (const secure of [false, true]) {
+    let resolve;
+    let asked = 0;
+    const h = harness({ secure, orientation: { requestPermission() {
+      asked++;
+      return new Promise(settle => { resolve = settle; });
+    } } });
+    h.receive({ ...h.project, access: 'control' });
+    h.tab('XY');
+    h.receive(xyState);
+    const button = h.button('Tilt');
+    assert.equal(button.disabled, !secure);
+    const pending = button.emit('click');
+    if (secure) resolve('denied');
+    await Promise.all(pending);
+    assert.equal(asked, secure ? 1 : 0);
+    if (secure) {
+      const later = button.emit('click');
+      h.tab('Pads');
+      resolve('granted');
+      await Promise.all(later);
+    }
+    h.window.emit('deviceorientation', { beta: 0, gamma: 0 });
+    assert.deepEqual(h.packets('xy'), []);
+  }
 });

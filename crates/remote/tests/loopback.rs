@@ -1055,6 +1055,56 @@ fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
 }
 
 #[test]
+fn tilt_packets_require_control_and_commit_the_default_axes_once() {
+    let (mut session, mut transport) = presentation_session();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        xy: true,
+        ..Default::default()
+    });
+    present_controls(&hub, &session);
+    let mut phone = Socket::open(addr);
+    let welcome = phone.pair(&hub);
+    let device = welcome["id"].as_str().unwrap();
+    phone.send(json!({"t":"sub","s":"XY"}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    phone.until(|p| p["t"] == "xy" && p["ok"] == true);
+
+    let sample = |source, phase, x, y| json!({"t":"xy","s":source,"ph":phase,"v":x,"v2":y});
+    phone.send(sample("tilt", 0, 0.1, 0.9));
+    phone.until(|p| p["t"] == "toast");
+    assert!(hub.set_access(device, Access::Control));
+    phone.send(sample("tilt", 2, 0.2, 0.8));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+    assert!(!session.can_undo());
+
+    phone.send(sample("tilt", 0, 0.4, 0.6));
+    phone.send(sample("xy", 2, 0.1, 0.9));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+
+    phone.send(sample("tilt", 0, 0.5, 0.5));
+    phone.send(sample("tilt", 0, 0.7, 0.3));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert!(!session.can_undo());
+    phone.send(sample("tilt", 2, 0.8, 0.25));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session), &json!([0.8, 0.25]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+    assert!(!session.can_undo());
+    phone.close();
+    await_client_count(&hub, 0);
+}
+
+#[test]
 fn group_slot_wire_and_commands_target_only_current_playable_lanes() {
     let document = ProjectDocument::new()
         .with_manifest(json!({

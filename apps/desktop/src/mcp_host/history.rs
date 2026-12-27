@@ -227,6 +227,12 @@ impl Desktop {
         let HostAction::ProjectHistory(action) = request.action() else {
             return false;
         };
+        if matches!(action, ProjectHistoryAction::Save { .. })
+            && !self.settings.current.record_version_history
+        {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return false;
+        }
         if workspace.session.is_dirty()
             && matches!(
                 action,
@@ -420,6 +426,11 @@ impl Desktop {
             let destination = destination.ok_or(HostRequestError::Denied)?;
             let save = matches!(action, ProjectHistoryAction::Save { .. });
             let document = match action {
+                ProjectHistoryAction::Save { .. }
+                    if !self.settings.current.record_version_history =>
+                {
+                    return Err(HostRequestError::Unavailable);
+                }
                 ProjectHistoryAction::Save { note } => ndms_history::save_version(
                     workspace.session.document(),
                     destination,

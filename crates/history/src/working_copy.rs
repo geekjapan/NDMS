@@ -9,7 +9,7 @@ use ndms_project::ProjectDocument;
 use rustix::fs::{RenameFlags, renameat_with};
 
 use crate::recovery::{FileStamp, stamp_directory};
-use crate::versions::{annotate_locked, checkout_version_pinned};
+use crate::versions::{self, checkout_version_pinned};
 use crate::{HistoryError, HistoryIndex, VersionAnnotation, fs as io, read_history, save_version};
 
 #[derive(PartialEq, Eq)]
@@ -94,10 +94,27 @@ impl WorkingCopy {
         id: &str,
         annotation: &VersionAnnotation,
     ) -> Result<HistoryIndex, HistoryError> {
+        self.edit_history(expected, |index| versions::annotate(index, id, annotation))
+    }
+
+    /// Removes the reviewed versions from the index, preserving the current version and all assets.
+    pub fn remove_versions(
+        &mut self,
+        expected: &HistoryIndex,
+        ids: &[String],
+    ) -> Result<HistoryIndex, HistoryError> {
+        self.edit_history(expected, |index| versions::remove(index, ids))
+    }
+
+    fn edit_history(
+        &mut self,
+        expected: &HistoryIndex,
+        edit: impl FnOnce(&mut HistoryIndex) -> Result<(), HistoryError>,
+    ) -> Result<HistoryIndex, HistoryError> {
         let bundle = io::lock_directory(&self.root)?;
         self.verify()?;
         let (index, generation) =
-            annotate_locked(&self.root, &bundle, expected, id, annotation, |changed| {
+            versions::edit_index_locked(&self.root, &bundle, expected, edit, |changed| {
                 let updated = Generation::read(&self.root)?;
                 let other_entries = |path: &Path| {
                     !changed
@@ -128,10 +145,25 @@ impl WorkingCopy {
         &self,
         document: &ProjectDocument,
     ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
+        self.save_with_recording(document, true)
+    }
+
+    /// Save the working copy, optionally recording its new state in the version graph.
+    pub fn save_with_recording(
+        &self,
+        document: &ProjectDocument,
+        record: bool,
+    ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
         if document.root() != self.root || document.manifest()["uid"].as_str() != Some(&self.uid) {
             return Err(HistoryError::ChangedProject(self.root.clone()));
         }
-        self.replace_with(|destination, _| save_version(document, destination, None))
+        self.replace_with(|destination, _| {
+            if record {
+                save_version(document, destination, None)
+            } else {
+                Ok(ndms_storage::save_as(document, destination)?)
+            }
+        })
     }
 
     /// Restore a reviewed version in this private working copy and retain the previous tree.

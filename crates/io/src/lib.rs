@@ -25,7 +25,7 @@ mod wasapi;
 mod wasapi_format;
 pub use input::{
     Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
-    InputProblem, InputRoute, InputStatus,
+    InputProblem, InputRoute, InputStatus, RecordingClock,
 };
 pub use monitor::OutputMonitor;
 use monitor::{MonitorControl, MonitorEndpoint};
@@ -302,6 +302,7 @@ struct Counters {
     error_count: AtomicU64,
     callback_frames: AtomicU32,
     latency_frames: AtomicU32,
+    callback_host_time: AtomicU64,
     xruns: AtomicU64,
     cpu_load: AtomicU32,
     callback_cpu_ns: AtomicU64,
@@ -463,6 +464,23 @@ impl Output {
         negotiated
     }
 
+    /// Prepare an explicit buffer change without writing device properties until stream start.
+    pub fn negotiate_buffer_change(
+        settings: &OutputSettings,
+    ) -> Result<OutputNegotiation, IoError> {
+        #[cfg(target_os = "macos")]
+        {
+            settings.validate()?;
+            let (device, config) = core_audio::Device::prepare_buffer_change(settings)?;
+            Ok(OutputNegotiation {
+                device: audio::Device::Native(Box::new(device)),
+                config,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::negotiate(settings)
+    }
+
     pub fn open_default(doc: &ProjectDocument, stamp: GraphStamp) -> Result<Self, IoError> {
         Self::open(doc, stamp, &OutputSettings::default())
     }
@@ -543,6 +561,28 @@ impl Output {
     /// Stop this output's sample preview without changing its transport or input monitor.
     pub fn stop_sample_preview(&mut self) {
         self.audition.stop();
+    }
+
+    /// Anchor input to the callback that renders the first count-in sample.
+    pub fn clocked_count_in_mixer(
+        &self,
+        clock: RecordingClock,
+        mut mixer: Box<ndms_realtime::CountInMixer>,
+    ) -> Box<ndms_realtime::CountInMixer> {
+        let counters = Arc::clone(&self.counters);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let _ = midi_host_time();
+        let mut started = false;
+        Box::new(move |main, cue| {
+            if !started {
+                let host = counters.callback_host_time.load(Relaxed);
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                let host = if host == 0 { midi_host_time() } else { host };
+                clock.start(host);
+                started = true;
+            }
+            mixer(main, cue);
+        })
     }
 
     pub fn count_in_remaining(&self) -> u64 {
@@ -947,6 +987,72 @@ mod tests {
                 output_rate: 48_000
             })
         ));
+    }
+
+    #[test]
+    fn session_count_in_clock_latches_the_first_render_callback_host_time() {
+        let doc = ProjectDocument::new()
+            .with_manifest(serde_json::json!({"formatVersion":39,
+                "tracks":[{"type":1,"instrument":{"kind":0}}]}))
+            .unwrap();
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        let (control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
+        let (monitor, audition, mut monitor_endpoint) = monitor::connect();
+        let mut out = Output {
+            stream: None,
+            control,
+            monitor,
+            audition,
+            config: OutputConfig {
+                device_id: "synthetic".into(),
+                device_name: "Synthetic stereo".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                pair: ChannelPair::default(),
+                cue_pair: None,
+                buffer_frames: None,
+                latency_frames: None,
+                sample_format: "f32".into(),
+            },
+            counters: Arc::new(Counters::default()),
+        };
+        let clock = RecordingClock::default();
+        out.counters.callback_host_time.store(10_000, Relaxed);
+        let click = out.clocked_count_in_mixer(
+            clock.clone(),
+            Box::new(|main, _| main.fill([0.125, -0.125])),
+        );
+        out.control()
+            .play_after_session_count_in(stamp, 0, (0, 0), 5, click)
+            .unwrap();
+        assert_eq!(clock.host_time(), None);
+
+        let mut render = |timestamp, samples: &mut [f32]| {
+            out.counters.callback_host_time.store(timestamp, Relaxed);
+            write_output(
+                &mut endpoint,
+                samples,
+                &out.config,
+                &out.counters,
+                &mut monitor_endpoint,
+                |n| n,
+            );
+        };
+        render(20_000, &mut []);
+        assert_eq!(clock.host_time(), None);
+        let mut prefix = [0.0; 6];
+        render(30_000, &mut prefix);
+        assert_eq!(prefix, [0.125, -0.125, 0.125, -0.125, 0.125, -0.125]);
+        assert_eq!(clock.host_time(), Some(30_000));
+        let mut tail = [0.0; 8];
+        render(40_000, &mut tail);
+        assert_eq!(tail, [0.125, -0.125, 0.125, -0.125, 0., 0., 0., 0.]);
+        assert_eq!(clock.host_time(), Some(30_000));
+        assert_eq!(out.control.snapshot().position, 2);
     }
 
     #[test]

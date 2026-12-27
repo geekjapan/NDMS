@@ -32,11 +32,21 @@ fn context() -> Context {
     ctx
 }
 
-fn frame(ctx: &Context, events: Vec<Event>, mut draw: impl FnMut(&Context)) -> FullOutput {
+fn frame(ctx: &Context, events: Vec<Event>, draw: impl FnMut(&Context)) -> FullOutput {
+    frame_with_modifiers(ctx, events, egui::Modifiers::NONE, draw)
+}
+
+fn frame_with_modifiers(
+    ctx: &Context,
+    events: Vec<Event>,
+    modifiers: egui::Modifiers,
+    mut draw: impl FnMut(&Context),
+) -> FullOutput {
     ctx.run(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 830.0))),
             events,
+            modifiers,
             ..Default::default()
         },
         |ctx| draw(ctx),
@@ -118,7 +128,7 @@ fn branch_graph_marks_current_and_browses_each_parent_and_copy_target() {
         let mut choice = None;
         let output = frame(&ctx, events, |ctx| {
             choice = egui::Modal::new("version-history".into())
-                .show(ctx, |ui| browser.show(ui, Language::English, false))
+                .show(ctx, |ui| browser.show(ui, Language::English, false, false))
                 .inner;
         });
         (output, choice)
@@ -317,4 +327,193 @@ fn switching_a_saved_copy_requires_confirmation_and_branches_from_that_version()
     let saved = read_history(&root).unwrap();
     assert_eq!(saved.versions.len(), 4);
     assert_eq!(saved.versions[3].parent, switched.head);
+}
+
+#[test]
+fn f0100_modifier_selection_requires_confirmation_and_preserves_current_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let document = branch(temp.path());
+    let root = document.root().to_owned();
+    let before = read_history(&root).unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(document, &ctx);
+    app.update_save_location(false);
+    app.dispatch(Action::History, &ctx);
+    let mut run = |events, modifiers| {
+        frame_with_modifiers(&ctx, events, modifiers, |ctx| {
+            let mut actions = vec![];
+            app.dialog(ctx, &mut actions);
+            assert!(actions.is_empty());
+        })
+    };
+
+    let _ = run(vec![], egui::Modifiers::NONE);
+    let output = run(vec![], egui::Modifiers::NONE);
+    let output = run(vec![click(&output, "A")], egui::Modifiers::NONE);
+    let output = run(vec![click(&output, "B")], egui::Modifiers::COMMAND);
+    assert!(has(&output, "2 versions selected"));
+    assert!(!has(&output, "Open copy…"));
+    let _ = run(
+        vec![click(&output, "Remove selected versions…")],
+        egui::Modifiers::NONE,
+    );
+    let output = run(vec![], egui::Modifiers::NONE);
+    assert!(has(&output, "Remove versions"));
+    assert_eq!(read_history(&root).unwrap(), before);
+    let _ = run(vec![click(&output, "Cancel")], egui::Modifiers::NONE);
+    assert_eq!(read_history(&root).unwrap(), before);
+
+    let output = run(vec![], egui::Modifiers::NONE);
+    let output = run(vec![click(&output, "A")], egui::Modifiers::NONE);
+    let output = run(
+        vec![click(&output, "C  ·  Current version")],
+        egui::Modifiers::SHIFT,
+    );
+    assert!(has(&output, "3 versions selected"));
+    assert!(has(&output, "The current version will be kept."));
+    let _ = run(
+        vec![click(&output, "Remove selected versions…")],
+        egui::Modifiers::NONE,
+    );
+    let output = run(vec![], egui::Modifiers::NONE);
+    let _ = run(
+        vec![click(&output, "Remove versions")],
+        egui::Modifiers::NONE,
+    );
+    let after = read_history(&root).unwrap();
+    assert_eq!(after.head, before.head);
+    assert_eq!(after.versions.len(), 1);
+    assert_eq!(after.versions[0].parent, None);
+    assert_eq!(after.versions[0].note.as_deref(), Some("C"));
+    assert_eq!(
+        ProjectDocument::open(&root).unwrap().manifest()["transport"]["bpm"],
+        140.0
+    );
+}
+
+#[test]
+fn f0100_recording_preference_controls_project_saves_and_keeps_existing_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::new(), &ctx);
+    let original = temp.path().join("recorded.nota");
+    assert!(app.save_to(&ctx, &original, false));
+    let initial = read_history(&original).unwrap();
+    assert_eq!(initial.versions.len(), 1);
+
+    app.settings.open();
+    let mut run = |events| frame(&ctx, events, |ctx| app.settings.show(ctx, true));
+    let _ = run(vec![]);
+    let output = run(vec![]);
+    let _ = run(vec![action(
+        &output,
+        "Record a version on save",
+        accesskit::Role::CheckBox,
+        accesskit::Action::Click,
+    )]);
+    let output = run(vec![]);
+    let _ = run(vec![click(&output, "Apply")]);
+    assert!(!app.settings.current.record_version_history);
+    let persisted = serde_json::to_vec(&app.settings.current).unwrap();
+    let reopened: crate::settings::Preferences = serde_json::from_slice(&persisted).unwrap();
+    assert!(!reopened.record_version_history);
+    assert!(
+        serde_json::from_str::<crate::settings::Preferences>("{}")
+            .unwrap()
+            .record_version_history
+    );
+
+    let edit = |app: &mut Desktop, bpm| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session
+            .apply(session.stamp(), &[ndms_session::Command::SetTempo { bpm }])
+            .unwrap();
+    };
+    edit(&mut app, 132.0);
+    assert!(app.save_current(&ctx));
+    assert_eq!(read_history(&original).unwrap(), initial);
+    assert_eq!(
+        ProjectDocument::open(&original).unwrap().manifest()["transport"]["bpm"],
+        132.0
+    );
+    let copied = temp.path().join("unrecorded.nota");
+    assert!(app.save_to(&ctx, &copied, false));
+    assert_eq!(read_history(&copied).unwrap(), initial);
+
+    app.settings.current.record_version_history = true;
+    edit(&mut app, 138.0);
+    assert!(app.save_current(&ctx));
+    let final_index = read_history(&copied).unwrap();
+    assert_eq!(final_index.versions.len(), 2);
+    assert_eq!(final_index.versions[1].parent, initial.head);
+    assert_eq!(read_history(&original).unwrap(), initial);
+}
+
+#[test]
+fn f0100_unnamed_cleanup_keeps_marked_versions_and_branch_tips() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = save_version(&ProjectDocument::new(), &temp.path().join("a.nota"), None).unwrap();
+    let b = save_version(
+        &at_tempo(&a, 110.0),
+        &temp.path().join("b.nota"),
+        Some("Keep this mix"),
+    )
+    .unwrap();
+    let c = save_version(&at_tempo(&b, 120.0), &temp.path().join("c.nota"), None).unwrap();
+    let before_branch = read_history(c.root()).unwrap();
+    let branch_base = checkout_version(
+        c.root(),
+        &before_branch.versions[1].id,
+        &temp.path().join("branch.nota"),
+    )
+    .unwrap();
+    let d = save_version(
+        &at_tempo(&branch_base, 140.0),
+        &temp.path().join("d.nota"),
+        None,
+    )
+    .unwrap();
+    let root = d.root().to_owned();
+    let before = read_history(&root).unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(d, &ctx);
+    app.update_save_location(false);
+    app.dispatch(Action::History, &ctx);
+    let mut run = |events| {
+        frame(&ctx, events, |ctx| {
+            let mut actions = vec![];
+            app.dialog(ctx, &mut actions);
+            assert!(actions.is_empty());
+        })
+    };
+    let _ = run(vec![]);
+    let output = run(vec![]);
+    let _ = run(vec![click(&output, "History options")]);
+    let output = run(vec![]);
+    let _ = run(vec![click(&output, "Remove unnamed versions…")]);
+    let output = run(vec![]);
+    assert_eq!(read_history(&root).unwrap(), before);
+    let _ = run(vec![click(&output, "Remove versions")]);
+    let after = read_history(&root).unwrap();
+    assert_eq!(after.head, before.head);
+    assert_eq!(
+        after.versions.iter().map(|v| &v.id).collect::<Vec<_>>(),
+        before.versions[1..]
+            .iter()
+            .map(|v| &v.id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(after.versions[0].parent, None);
+    assert_eq!(after.versions[0].note.as_deref(), Some("Keep this mix"));
+    assert_eq!(
+        after.versions[1].parent.as_ref(),
+        Some(&after.versions[0].id)
+    );
+    assert_eq!(
+        after.versions[2].parent.as_ref(),
+        Some(&after.versions[0].id)
+    );
 }

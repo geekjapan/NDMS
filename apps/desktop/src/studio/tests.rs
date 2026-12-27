@@ -863,7 +863,7 @@ fn armed_empty_slot_exposes_record_and_cancel_actions() {
     let mut runtime = StudioRuntime {
         launch: Ok(StudioLaunch {
             slots: Some(StudioSlots::default()),
-            playing: true,
+            playing: false,
             ..StudioLaunch::default()
         }),
         session_recording: false,

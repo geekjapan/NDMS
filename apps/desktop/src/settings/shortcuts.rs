@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Slot {
+    Primary,
+    Alternative,
+}
+
+impl Slot {
+    pub(super) const ALL: [Self; 2] = [Self::Primary, Self::Alternative];
+
+    pub(super) fn default_binding(self, id: Shortcut) -> Option<KeyboardShortcut> {
+        if self == Self::Primary {
+            return commands()
+                .find(|(command, ..)| *command == id)
+                .map(|(_, _, binding)| binding);
+        }
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        let key = match id {
+            BrowserBack => Key::ArrowLeft,
+            BrowserForward => Key::ArrowRight,
+            BrowserUp => Key::ArrowUp,
+            _ => return None,
+        };
+        Some(KeyboardShortcut::new(Modifiers::ALT, key))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Primary => "Primary shortcut",
+            Self::Alternative => "Alternative shortcut",
+        }
+    }
+}
+
+impl Preferences {
+    pub(super) fn slot_binding(&self, id: Shortcut, slot: Slot) -> Option<KeyboardShortcut> {
+        match slot {
+            Slot::Primary => (!self.cleared_shortcuts.contains(&id)).then(|| self.binding(id)),
+            Slot::Alternative => self
+                .alternate_shortcuts
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| {
+                    // Older remapped browser actions explicitly opted out of the implicit fallback.
+                    if self.shortcuts.contains_key(&id) {
+                        None
+                    } else {
+                        slot.default_binding(id)
+                    }
+                }),
+        }
+    }
+
+    pub(super) fn is_edited(&self, id: Shortcut) -> bool {
+        Slot::ALL
+            .into_iter()
+            .any(|slot| self.slot_binding(id, slot) != slot.default_binding(id))
+    }
+
+    fn set_slot(&mut self, id: Shortcut, slot: Slot, binding: Option<KeyboardShortcut>) {
+        match slot {
+            Slot::Primary => {
+                let alternative = self.slot_binding(id, Slot::Alternative);
+                self.shortcuts.remove(&id);
+                self.cleared_shortcuts.remove(&id);
+                if let Some(binding) = binding {
+                    if Some(binding) != slot.default_binding(id) {
+                        self.shortcuts.insert(id, binding);
+                    }
+                } else {
+                    self.cleared_shortcuts.insert(id);
+                }
+                self.set_slot(id, Slot::Alternative, alternative);
+            }
+            Slot::Alternative => {
+                self.alternate_shortcuts.remove(&id);
+                if self.slot_binding(id, slot) != binding {
+                    self.alternate_shortcuts.insert(id, binding);
+                }
+            }
+        }
+    }
+
+    fn reset_shortcut(&mut self, id: Shortcut) {
+        self.shortcuts.remove(&id);
+        self.cleared_shortcuts.remove(&id);
+        self.alternate_shortcuts.remove(&id);
+    }
+
+    fn reset_shortcuts(&mut self) {
+        for (id, ..) in commands() {
+            self.reset_shortcut(id);
+        }
+    }
+
+    fn conflicts_for(
+        &self,
+        id: Shortcut,
+        slot: Slot,
+        binding: KeyboardShortcut,
+    ) -> Vec<(Shortcut, Slot)> {
+        commands()
+            .flat_map(|(other, ..)| Slot::ALL.map(|other_slot| (other, other_slot)))
+            .filter(|&(other, other_slot)| {
+                (id, slot) != (other, other_slot)
+                    && self.slot_binding(other, other_slot) == Some(binding)
+                    && !(shares_loop_binding(id, other, binding)
+                        && slot.default_binding(id) == Some(binding)
+                        && other_slot.default_binding(other) == Some(binding))
+            })
+            .collect()
+    }
+
+    fn reset_conflicts(&self, id: Shortcut) -> Vec<(Shortcut, Slot)> {
+        Slot::ALL
+            .into_iter()
+            .filter_map(|slot| Some((slot, slot.default_binding(id)?)))
+            .flat_map(|(slot, binding)| self.conflicts_for(id, slot, binding))
+            .filter(|&(other, _)| id != other)
+            .collect()
+    }
+
+    fn matches_search(&self, ctx: &Context, id: Shortcut, name: &str, filter: &str) -> bool {
+        if let Some(binding) = parse_chord(filter) {
+            return Slot::ALL
+                .into_iter()
+                .any(|slot| self.slot_binding(id, slot) == Some(binding));
+        }
+        let mut text = self.language.text(name).to_owned();
+        text.push(' ');
+        text.push_str(name);
+        for slot in Slot::ALL {
+            if let Some(binding) = self.slot_binding(id, slot) {
+                text.push(' ');
+                text.push_str(&ctx.format_shortcut(&binding));
+                text.push(' ');
+                text.push_str(binding.logical_key.name());
+                if binding.modifiers.command {
+                    text.push_str(if cfg!(target_os = "macos") {
+                        " command cmd"
+                    } else {
+                        " ctrl control"
+                    });
+                }
+                if binding.modifiers.shift {
+                    text.push_str(" shift");
+                }
+                if binding.modifiers.alt {
+                    text.push_str(" alt option opt");
+                }
+            }
+        }
+        matches_search(&text, filter)
+    }
+}
+
+fn parse_chord(filter: &str) -> Option<KeyboardShortcut> {
+    let mut rest = filter.trim();
+    let mut modifiers = Modifiers::NONE;
+    while let Some(character) = rest.chars().next() {
+        let modifier = match character {
+            '⌘' => Modifiers::COMMAND,
+            '⌥' => Modifiers::ALT,
+            '⇧' => Modifiers::SHIFT,
+            '⌃' => Modifiers::CTRL,
+            _ => break,
+        };
+        modifiers |= modifier;
+        rest = &rest[character.len_utf8()..];
+    }
+    let mut parts = rest
+        .split(|character: char| character.is_whitespace() || character == '+')
+        .filter(|word| !word.is_empty());
+    let key = parts.next_back()?;
+    for part in parts {
+        modifiers |= match part.to_ascii_lowercase().as_str() {
+            "command" | "cmd" => Modifiers::COMMAND,
+            "control" | "ctrl" if cfg!(target_os = "macos") => Modifiers::CTRL,
+            "control" | "ctrl" => Modifiers::COMMAND,
+            "option" | "opt" | "alt" => Modifiers::ALT,
+            "shift" => Modifiers::SHIFT,
+            _ => return None,
+        };
+    }
+    if modifiers == Modifiers::NONE {
+        return None;
+    }
+    let key = Key::ALL
+        .iter()
+        .copied()
+        .find(|candidate| candidate.name().eq_ignore_ascii_case(key))
+        .or_else(|| Key::from_name(key))?;
+    Some(KeyboardShortcut::new(modifiers, key))
+}
+
+fn matches_search(text: &str, filter: &str) -> bool {
+    let text = text.to_lowercase();
+    filter
+        .split(|character: char| character.is_whitespace() || character == '+')
+        .filter(|word| !word.is_empty())
+        .all(|word| text.contains(&word.to_lowercase()))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Edit {
+    Capture(Shortcut, Slot, Option<KeyboardShortcut>),
+    Reset(Shortcut),
+    ResetAll,
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    pub(super) edit: Option<Edit>,
+    filter: String,
+    edited_only: bool,
+}
+
+impl Editor {
+    pub(super) fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    pub(super) fn capture(&mut self, ctx: &Context) {
+        if self.filter_focused(ctx) {
+            return;
+        }
+        let Some(Edit::Capture(id, slot, proposed)) = self.edit else {
+            return;
+        };
+        let ctx_has_focus = ctx.memory(|memory| memory.focused().is_some());
+        let next = ctx.input_mut(|input| {
+            if !input.focused {
+                return None;
+            }
+            let mut next = None;
+            input.events.retain(|event| match event {
+                Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => {
+                    if proposed.is_some()
+                        && ((*key == Key::Tab
+                            && !modifiers.command
+                            && !modifiers.alt
+                            && !modifiers.ctrl)
+                            || (*key == Key::Enter && ctx_has_focus))
+                    {
+                        return true;
+                    }
+                    next.get_or_insert((*key, *modifiers));
+                    false
+                }
+                Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) => false,
+                _ => true,
+            });
+            next
+        });
+        if let Some((key, modifiers)) = next {
+            if key == Key::Escape && modifiers == Modifiers::NONE {
+                self.edit = None;
+                return;
+            }
+            let normalized = Modifiers {
+                command: modifiers.command,
+                alt: modifiers.alt,
+                shift: modifiers.shift,
+                ctrl: cfg!(target_os = "macos") && modifiers.ctrl,
+                ..Modifiers::NONE
+            };
+            self.edit = Some(Edit::Capture(
+                id,
+                slot,
+                Some(KeyboardShortcut::new(normalized, key)),
+            ));
+        }
+    }
+
+    pub(super) fn confirm(&mut self, prefs: &mut Preferences) {
+        match self.edit {
+            Some(Edit::Capture(id, slot, Some(binding))) if valid_capture(id, slot, binding) => {
+                let conflicts = prefs.conflicts_for(id, slot, binding);
+                if conflicts
+                    .iter()
+                    .any(|&(other, _)| other.is_fixed() || other == id)
+                {
+                    return;
+                }
+                for (other, occupied) in conflicts {
+                    prefs.set_slot(other, occupied, None);
+                }
+                prefs.set_slot(id, slot, Some(binding));
+            }
+            Some(Edit::Reset(id)) if !id.is_fixed() => {
+                let conflicts = prefs.reset_conflicts(id);
+                if conflicts.iter().any(|&(other, _)| other.is_fixed()) {
+                    return;
+                }
+                for (other, occupied) in conflicts {
+                    prefs.set_slot(other, occupied, None);
+                }
+                prefs.reset_shortcut(id);
+            }
+            Some(Edit::ResetAll) => prefs.reset_shortcuts(),
+            _ => return,
+        }
+        self.edit = None;
+    }
+
+    fn clear(&mut self, prefs: &mut Preferences) {
+        if let Some(Edit::Capture(id, slot, _)) = self.edit
+            && !id.is_fixed()
+        {
+            prefs.set_slot(id, slot, None);
+            self.edit = None;
+        }
+    }
+
+    fn filter_focused(&self, ctx: &Context) -> bool {
+        ctx.memory(|memory| memory.has_focus(egui::Id::new("ndms.shortcut-filter")))
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
+        let language = prefs.language;
+        let tr = |s| language.text(s);
+        ui.strong(tr("Keyboard shortcuts"));
+        ui.horizontal(|ui| {
+            let filter = tr("Filter names or keys");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .id(egui::Id::new("ndms.shortcut-filter"))
+                    .hint_text(filter)
+                    .desired_width(145.0),
+            )
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, filter));
+            if self.filter_focused(ui.ctx()) && matches!(self.edit, Some(Edit::Capture(..))) {
+                self.edit = None;
+            }
+            ui.checkbox(&mut self.edited_only, tr("Edited only"));
+            if ui
+                .add_enabled(
+                    commands().any(|(id, ..)| prefs.is_edited(id)),
+                    egui::Button::new(tr("Reset all shortcuts…")),
+                )
+                .clicked()
+            {
+                self.edit = Some(Edit::ResetAll);
+            }
+        });
+        if matches!(self.edit, Some(Edit::ResetAll)) {
+            ui.horizontal(|ui| {
+                ui.label(tr("Reset all shortcuts?"));
+                if ui.button(tr("Reset")).clicked() {
+                    self.confirm(prefs);
+                }
+                if ui.button(tr("Cancel")).clicked() {
+                    self.edit = None;
+                }
+            });
+        }
+        egui::ScrollArea::vertical().max_height(275.0).show(ui, |ui| {
+            let mut shown = false;
+            for (id, name, _) in commands() {
+                let editing = matches!(self.edit, Some(Edit::Capture(current, ..) | Edit::Reset(current)) if current == id);
+                let edited = prefs.is_edited(id);
+                if !editing && ((self.edited_only && !edited) || !prefs.matches_search(ui.ctx(), id, name, &self.filter)) {
+                    continue;
+                }
+                shown = true;
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label(tr(name));
+                    for slot in Slot::ALL {
+                        let caption = prefs.slot_binding(id, slot)
+                            .map_or_else(|| "—".to_owned(), |binding| ui.ctx().format_shortcut(&binding));
+                        if id.is_fixed() {
+                            if slot == Slot::Primary {
+                                ui.label(caption);
+                            }
+                            continue;
+                        }
+                        let accessible = format!("{} · {} · {caption}", tr(name), tr(slot.name()));
+                        let button = ui.button(caption)
+                            .labelled_by(label.id)
+                            .on_hover_text(tr(slot.name()));
+                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible.as_str()));
+                        if button.clicked() {
+                            ui.memory_mut(|memory| {
+                                if let Some(id) = memory.focused() {
+                                    memory.surrender_focus(id);
+                                }
+                            });
+                            self.edit = Some(Edit::Capture(id, slot, None));
+                        }
+                    }
+                    if edited {
+                        let defaults = Slot::ALL.into_iter().filter_map(|slot| slot.default_binding(id))
+                            .map(|binding| ui.ctx().format_shortcut(&binding)).collect::<Vec<_>>().join(" / ");
+                        ui.colored_label(theme::WARNING, format!("• {} {defaults}", tr("Default")));
+                        if ui.button(tr("Reset")).clicked() {
+                            self.edit = Some(Edit::Reset(id));
+                        }
+                    }
+                });
+                self.show_edit(ui, prefs, id);
+            }
+            if !self.edited_only {
+                for (name, keys) in [
+                    ("Text and list navigation", "Tab / Enter / Esc"),
+                    ("Navigate the file list / activate a row", "↑ ↓ ← → / Enter"),
+                    ("Arrange or edit with the mouse", "Click / drag"),
+                ] {
+                    if matches_search(&format!("{} {name} {} {keys}", tr(name), tr(keys)), &self.filter) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr(name));
+                            ui.small(tr(keys));
+                        });
+                        shown = true;
+                    }
+                }
+            }
+            if !shown {
+                ui.label(tr("No matching shortcuts."));
+            }
+        });
+    }
+
+    fn show_edit(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences, id: Shortcut) {
+        let language = prefs.language;
+        let tr = |s| language.text(s);
+        let (conflicts, button, allowed, clear) = match self.edit {
+            Some(Edit::Capture(current, slot, binding)) if current == id => {
+                let valid = binding.is_some_and(|binding| valid_capture(id, slot, binding));
+                let conflicts =
+                    binding.map_or_else(Vec::new, |binding| prefs.conflicts_for(id, slot, binding));
+                let self_conflict = conflicts.iter().any(|&(other, _)| other == id);
+                ui.label(match binding {
+                    Some(binding) => format!(
+                        "{} · {}",
+                        tr(slot.name()),
+                        ui.ctx().format_shortcut(&binding)
+                    ),
+                    None => tr("Press keys…").to_owned(),
+                });
+                if binding.is_some() && !valid {
+                    ui.colored_label(theme::WARNING, tr("Reserved shortcut"));
+                } else if self_conflict {
+                    ui.colored_label(theme::WARNING, tr("The same action already uses this key"));
+                }
+                let button = if conflicts.is_empty() {
+                    "Confirm"
+                } else {
+                    "Replace"
+                };
+                (
+                    conflicts,
+                    button,
+                    valid && !self_conflict,
+                    prefs.slot_binding(id, slot).is_some(),
+                )
+            }
+            Some(Edit::Reset(current)) if current == id => {
+                let conflicts = prefs.reset_conflicts(id);
+                let button = if conflicts.is_empty() {
+                    "Reset"
+                } else {
+                    "Replace"
+                };
+                (conflicts, button, true, false)
+            }
+            _ => return,
+        };
+        for &(other, slot) in &conflicts {
+            if let Some((_, name, _)) = commands().find(|(command, ..)| *command == other) {
+                let key = prefs
+                    .slot_binding(other, slot)
+                    .map_or_else(String::new, |binding| ui.ctx().format_shortcut(&binding));
+                ui.colored_label(
+                    theme::WARNING,
+                    format!("{} · {} ({key})", tr("Already assigned to"), tr(name)),
+                );
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    allowed && conflicts.iter().all(|&(other, _)| !other.is_fixed()),
+                    egui::Button::new(tr(button)),
+                )
+                .clicked()
+            {
+                self.confirm(prefs);
+            }
+            if ui.button(tr("Cancel")).clicked() {
+                self.edit = None;
+            }
+            if clear && ui.button(tr("Clear")).clicked() {
+                self.clear(prefs);
+            }
+        });
+    }
+}
+
+pub(super) fn valid_capture(id: Shortcut, slot: Slot, binding: KeyboardShortcut) -> bool {
+    !id.is_fixed() && (slot.default_binding(id) == Some(binding) || valid_replacement(id, binding))
+}
+
+#[cfg(test)]
+mod tests;

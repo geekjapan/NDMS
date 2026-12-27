@@ -6,14 +6,32 @@ use eframe::egui::Context;
 use ndms_session::{SessionTakeFollow, SessionTakePlan, Stamp, TrackId};
 
 use super::{Capture, Finished, Origin, Phase, RecordingState};
-use crate::Desktop;
+use crate::{
+    Desktop,
+    playback::{Playback, SlotCountIn},
+};
 
 pub(super) struct Active {
     pub(super) plan: SessionTakePlan,
     pub(super) cancelled: bool,
     pub(super) boundary_queued: bool,
+    pub(super) count_in_clock: Option<ndms_io::RecordingClock>,
     suppress_landing: bool,
     frame: u64,
+}
+
+impl Active {
+    pub(super) fn cancel_waiting(&mut self, playback: &mut Playback, capture: &Capture) {
+        if self.count_in_clock.is_some() && playback.slot_count_pending() {
+            self.cancelled = true;
+            playback.cancel_slot_count_in(self.plan);
+        } else if capture.before_start() {
+            self.cancelled = true;
+            if self.boundary_queued {
+                playback.cancel_recording_boundary(self.plan);
+            }
+        }
+    }
 }
 
 pub(super) struct Landing {
@@ -28,7 +46,8 @@ pub(super) struct Landing {
 impl RecordingState {
     pub(crate) fn slot_indicator(&self) -> Option<(TrackId, usize, bool)> {
         let active = self.active_slot.as_ref()?;
-        let waiting = matches!(&self.phase, Phase::Capturing(capture) if capture.before_start());
+        let waiting = active.count_in_clock.is_some()
+            || matches!(&self.phase, Phase::Capturing(capture) if capture.before_start());
         Some((active.plan.track, active.plan.scene, waiting))
     }
 }
@@ -38,11 +57,11 @@ impl Desktop {
         &mut self,
         track: TrackId,
         scene: usize,
-    ) -> Result<SessionTakePlan, String> {
+    ) -> Result<(SessionTakePlan, Option<SlotCountIn>), String> {
         let workspace = self.workspace.as_ref().ok_or("Open a project first.")?;
         let session = &workspace.session;
-        let clock = self.playback.slot_recording_clock(session).ok_or(
-            "Start playback and wait for the current Session graph before recording a slot.",
+        let clock = self.playback.slot_start_clock(session).ok_or(
+            "Connect the audio output and wait for the current Session graph before recording a slot.",
         )?;
         let map = session
             .playback_tempo()
@@ -51,8 +70,31 @@ impl Desktop {
         if (clock.session_beat - beat).abs() > 1e-4 {
             return Err("Return to the Arrangement clock before recording this slot.".into());
         }
-        SessionTakePlan::new(session, track, scene, clock.sample_rate, clock.position)
-            .map_err(|error| error.to_string())
+        let count = if clock.playing {
+            None
+        } else {
+            Some(SlotCountIn::new(
+                session,
+                beat,
+                map.bpm_at(beat),
+                clock.sample_rate,
+                self.recording.settings.count_in_bars,
+            )?)
+        };
+        let plan = if let Some(count) = count {
+            SessionTakePlan::from_stop(
+                session,
+                track,
+                scene,
+                clock.sample_rate,
+                clock.position,
+                count.frames,
+            )
+        } else {
+            SessionTakePlan::new(session, track, scene, clock.sample_rate, clock.position)
+        }
+        .map_err(|error| error.to_string())?;
+        Ok((plan, count))
     }
 
     pub(super) fn start_slot_recording(
@@ -61,7 +103,7 @@ impl Desktop {
         track: TrackId,
         scene: usize,
     ) -> Result<(), String> {
-        let plan = self.plan_slot(track, scene)?;
+        let (plan, count_in) = self.plan_slot(track, scene)?;
         if plan.stamp != expected {
             return Err("The recording target changed. Choose the slot again.".into());
         }
@@ -72,6 +114,7 @@ impl Desktop {
             .recovery_root
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
+        let clock = count_in.map(|_| ndms_io::RecordingClock::default());
         let (mut capture, monitor) = Capture::start_slot(
             &root,
             origin,
@@ -79,16 +122,21 @@ impl Desktop {
             plan,
             &self.recording.settings,
             self.playback.record_monitor_rate(),
+            clock.clone(),
         )?;
-        let boundary_queued = self
-            .playback
-            .queue_recording_boundary(session, plan)
-            .map_err(|error| {
-                format!(
-                    "{error} Recovery journal: {}",
-                    capture.directory().display()
-                )
-            })?;
+        let boundary_queued = match count_in.zip(clock.clone()) {
+            Some((count, clock)) => self
+                .playback
+                .start_slot_count_in(session, plan, count, clock)
+                .map(|()| false),
+            None => self.playback.queue_recording_boundary(session, plan),
+        }
+        .map_err(|error| {
+            format!(
+                "{error} Recovery journal: {}",
+                capture.directory().display()
+            )
+        })?;
         if let Some(monitor) = monitor {
             capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
         }
@@ -96,6 +144,7 @@ impl Desktop {
             plan,
             cancelled: false,
             boundary_queued,
+            count_in_clock: clock,
             suppress_landing: false,
             frame: plan.capture_frame,
         });
@@ -114,12 +163,13 @@ impl Desktop {
         if capture.stopping() {
             return;
         }
+        let pending = active.count_in_clock.is_some() && self.playback.slot_count_pending();
         let clock = self.workspace.as_ref().and_then(|workspace| {
             let session = &workspace.session;
             if session.stamp() != active.plan.stamp {
                 return None;
             }
-            let clock = self.playback.slot_recording_clock(session)?;
+            let clock = self.playback.slot_start_clock(session)?;
             let map = session.playback_tempo().ok()?;
             let beat = map.frame_to_beat(clock.position, clock.sample_rate);
             ((clock.session_beat - beat).abs() <= 1e-4).then_some(clock)
@@ -128,11 +178,25 @@ impl Desktop {
             && clock.position >= active.frame
             && clock.sample_rate == active.plan.rate
         {
-            active.frame = clock.position;
-        } else {
-            active.suppress_landing = true;
-            capture.fail_slot("Playback changed before the Session take finished.");
+            if clock.playing
+                && active
+                    .count_in_clock
+                    .as_ref()
+                    .is_none_or(|origin| origin.host_time().is_some())
+            {
+                active.count_in_clock = None;
+                active.frame = clock.position;
+                return;
+            }
+            if pending && clock.position == active.plan.start_frame {
+                return;
+            }
         }
+        if active.count_in_clock.is_some() {
+            self.playback.cancel_slot_count_in(active.plan);
+        }
+        active.suppress_landing = true;
+        capture.fail_slot("Playback changed before the Session take finished.");
     }
 
     pub(crate) fn stop_slot_capture(&mut self, target: Option<TrackId>) {
@@ -147,12 +211,7 @@ impl Desktop {
         }
         active.suppress_landing = true;
         if let Phase::Capturing(capture) = &mut self.recording.phase {
-            if capture.before_start() {
-                active.cancelled = true;
-                if active.boundary_queued {
-                    self.playback.cancel_recording_boundary(active.plan);
-                }
-            }
+            active.cancel_waiting(&mut self.playback, capture);
             capture.request_stop();
         }
         self.cancel_retry();

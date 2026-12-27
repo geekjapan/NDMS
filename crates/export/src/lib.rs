@@ -89,6 +89,30 @@ pub fn one_bar_tail_end(tempo: &TempoMap, meter: &MeterMap, end: u64, sample_rat
     tempo.beat_to_frame(end_beat + marker.beats_per_bar(), sample_rate)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportProgress {
+    Preparing,
+    Rendering {
+        completed: u64,
+        total: u64,
+    },
+    MeasuringPeak {
+        completed: u64,
+        total: u64,
+    },
+    Encoding {
+        completed: u64,
+        total: u64,
+    },
+    Stem {
+        number: usize,
+        count: usize,
+        completed: u64,
+        total: u64,
+    },
+    Publishing,
+}
+
 #[derive(Debug)]
 pub struct ExportReport {
     pub frames: u64,
@@ -137,17 +161,32 @@ pub fn export_mix_with_renderer<R: ExportRenderer>(
     destination: &Path,
     options: &ExportOptions,
     cancel: &AtomicBool,
+    prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+) -> Result<ExportReport, ExportError> {
+    export_mix_with_progress(doc, destination, options, cancel, prepare, |_| {})
+}
+
+pub fn export_mix_with_progress<R: ExportRenderer>(
+    doc: &ProjectDocument,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
     mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    mut progress: impl FnMut(ExportProgress),
 ) -> Result<ExportReport, ExportError> {
     let parent = publish::destination_parent(destination, cancel)?;
+    progress(ExportProgress::Preparing);
     let mut render = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
     let mut stage = NamedTempFile::new_in(parent)?;
     let gain = if options.normalize {
-        render.normalized(stage.as_file_mut(), parent)?
+        render.normalized(stage.as_file_mut(), parent, &mut progress)?
     } else {
-        render.encode(stage.as_file_mut(), 1.0)?;
+        render.encode(stage.as_file_mut(), 1.0, |completed, total| {
+            progress(ExportProgress::Rendering { completed, total });
+        })?;
         1.0
     };
+    progress(ExportProgress::Publishing);
     stage.as_file().sync_all()?;
     check_cancel(cancel)?;
     stage
@@ -181,9 +220,21 @@ pub fn export_stems_with_renderer<R: ExportRenderer>(
     destination: &Path,
     options: &ExportOptions,
     cancel: &AtomicBool,
+    prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+) -> Result<ExportReport, ExportError> {
+    export_stems_with_progress(doc, destination, options, cancel, prepare, |_| {})
+}
+
+pub fn export_stems_with_progress<R: ExportRenderer>(
+    doc: &ProjectDocument,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
     mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    mut progress: impl FnMut(ExportProgress),
 ) -> Result<ExportReport, ExportError> {
     let parent = publish::destination_parent(destination, cancel)?;
+    progress(ExportProgress::Preparing);
     let mut mix = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
     let stem_options = ExportOptions {
         range: Some(mix.range.clone()),
@@ -203,12 +254,17 @@ pub fn export_stems_with_renderer<R: ExportRenderer>(
             "there are no audio or instrument tracks",
         ));
     }
-    let gain = if options.normalize { mix.scan()? } else { 1.0 };
+    let gain = if options.normalize {
+        mix.scan(|completed, total| progress(ExportProgress::MeasuringPeak { completed, total }))?
+    } else {
+        1.0
+    };
     let frames = mix.len();
     drop(mix);
 
     let stage = Builder::new().prefix(".ndms-stems-").tempdir_in(parent)?;
-    let mut files = Vec::with_capacity(stems.len());
+    let count = stems.len();
+    let mut files = Vec::with_capacity(count);
     for (index, track) in stems {
         check_cancel(cancel)?;
         let mut manifest = doc.manifest().clone();
@@ -231,11 +287,21 @@ pub fn export_stems_with_renderer<R: ExportRenderer>(
             options.format.extension()
         );
         let mut file = File::create_new(stage.path().join(&name))?;
+        progress(ExportProgress::Preparing);
         let mut render = Offline::with_renderer(&isolated, &stem_options, cancel, &mut prepare)?;
-        render.encode(&mut file, gain)?;
+        let number = files.len() + 1;
+        render.encode(&mut file, gain, |completed, total| {
+            progress(ExportProgress::Stem {
+                number,
+                count,
+                completed,
+                total,
+            });
+        })?;
         file.sync_all()?;
         files.push(destination.join(name));
     }
+    progress(ExportProgress::Publishing);
     check_cancel(cancel)?;
     publish::directory(stage.path(), destination)
         .map_err(|error| publish::destination_error(destination, error))?;
@@ -339,9 +405,10 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
 
     fn render(
         &mut self,
+        progress: impl FnMut(u64, u64),
         mut write: impl FnMut(&[Frame]) -> Result<(), ExportError>,
     ) -> Result<(), ExportError> {
-        self.render_blocks(|renderer, frames| {
+        self.render_blocks_with_progress(progress, |renderer, frames| {
             renderer.render_block(frames)?;
             write(frames)
         })
@@ -349,16 +416,27 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
 
     fn render_blocks(
         &mut self,
+        process: impl FnMut(&mut R, &mut [Frame]) -> Result<(), ExportError>,
+    ) -> Result<(), ExportError> {
+        self.render_blocks_with_progress(|_, _| {}, process)
+    }
+
+    fn render_blocks_with_progress(
+        &mut self,
+        mut progress: impl FnMut(u64, u64),
         mut process: impl FnMut(&mut R, &mut [Frame]) -> Result<(), ExportError>,
     ) -> Result<(), ExportError> {
+        progress(0, self.range.end);
         // MIDI voices and DSP state must be the same as playback through the range start.
         while self.renderer.position() < self.range.start {
             self.render_next(self.range.start, |renderer, frames| {
                 Ok(renderer.render_block(frames)?)
             })?;
+            progress(self.renderer.position(), self.range.end);
         }
         while self.renderer.position() < self.range.end {
             self.render_next(self.range.end, &mut process)?;
+            progress(self.renderer.position(), self.range.end);
         }
         check_cancel(self.cancel)
     }
@@ -380,39 +458,57 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         Ok(())
     }
 
-    fn encode(&mut self, file: &mut File, gain: f32) -> Result<(), ExportError> {
+    fn encode(
+        &mut self,
+        file: &mut File,
+        gain: f32,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<(), ExportError> {
         let mut encoder = Output::new(|| Ok(file), self.options, self.len(), gain)?;
-        self.render(|frames| encoder.write(frames))?;
+        self.render(progress, |frames| encoder.write(frames))?;
         encoder.finish()
     }
 
-    fn scan(&mut self) -> Result<f32, ExportError> {
+    fn scan(&mut self, progress: impl FnMut(u64, u64)) -> Result<f32, ExportError> {
         let mut peak = TruePeak::default();
-        self.render(|frames| {
+        self.render(progress, |frames| {
             peak.feed(frames);
             Ok(())
         })?;
         Ok(peak.gain())
     }
 
-    fn normalized(&mut self, file: &mut File, parent: &Path) -> Result<f32, ExportError> {
+    fn normalized(
+        &mut self,
+        file: &mut File,
+        parent: &Path,
+        progress: &mut impl FnMut(ExportProgress),
+    ) -> Result<f32, ExportError> {
         let mut pcm = tempfile::tempfile_in(parent)?;
         let mut buffer = BufWriter::new(&mut pcm);
         let mut peak = TruePeak::default();
-        self.render(|frames| {
-            peak.feed(frames);
-            for &sample in frames.as_flattened() {
-                buffer.write_all(&sample.to_le_bytes())?;
-            }
-            Ok(())
-        })?;
+        self.render(
+            |completed, total| progress(ExportProgress::Rendering { completed, total }),
+            |frames| {
+                peak.feed(frames);
+                for &sample in frames.as_flattened() {
+                    buffer.write_all(&sample.to_le_bytes())?;
+                }
+                Ok(())
+            },
+        )?;
         buffer.flush()?;
         drop(buffer);
         pcm.rewind()?;
         let gain = peak.gain();
         let mut read = BufReader::new(pcm);
         let mut encoder = Output::new(|| Ok(file), self.options, self.len(), gain)?;
-        let mut remaining = self.len();
+        let total = self.len();
+        let mut remaining = total;
+        progress(ExportProgress::Encoding {
+            completed: 0,
+            total,
+        });
         while remaining > 0 {
             check_cancel(self.cancel)?;
             let count = remaining.min(self.block.len() as u64);
@@ -424,6 +520,10 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
             }
             encoder.write(block)?;
             remaining -= count;
+            progress(ExportProgress::Encoding {
+                completed: total - remaining,
+                total,
+            });
         }
         encoder.finish()?;
         Ok(gain)

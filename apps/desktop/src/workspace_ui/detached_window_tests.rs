@@ -635,3 +635,57 @@ fn transport_remaps_apply_once_in_root_and_detached_windows() {
         assert_eq!(observed, ["Play", "Stop", "Record", "Click"]);
     }
 }
+
+#[test]
+fn alternate_transport_shortcut_dispatches_once_in_the_focused_viewport() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "alternate_shortcuts": {
+            "Metronome": {
+                "modifiers": Modifiers::NONE,
+                "logical_key": Key::F6,
+            },
+        },
+    }))
+    .unwrap();
+    let mut clicks = 0;
+    for viewport in [ROOT, clip_id(), mixer_id()] {
+        let mut record = |_: &mut Desktop, action, _: &Context| {
+            clicks += usize::from(matches!(action, Action::ToggleMetronome));
+        };
+        ui.frame_with(
+            raw(viewport, true, vec![key(Key::F6, Modifiers::NONE)]),
+            &mut record,
+        );
+        ui.frame_with(
+            raw(viewport, false, vec![Event::WindowFocused(false)]),
+            &mut record,
+        );
+    }
+    assert_eq!(clicks, 3);
+}
+
+#[test]
+fn alternate_typing_key_holds_the_same_note_until_both_keys_release() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "alternate_shortcuts": {
+            "PianoC": egui::KeyboardShortcut::new(Modifiers::NONE, Key::R),
+        },
+    }))
+    .unwrap();
+    for button in [Key::A, Key::R] {
+        ui.frame(raw(mixer_id(), true, vec![key(button, Modifiers::NONE)]));
+        assert_eq!(ui.app.playback.keyboard_pitches(), 1 << 60);
+    }
+    for (button, remaining) in [(Key::A, 1 << 60), (Key::R, 0)] {
+        let mut release = key(button, Modifiers::NONE);
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        ui.frame(raw(mixer_id(), true, vec![release]));
+        assert_eq!(ui.app.playback.keyboard_pitches(), remaining);
+    }
+}

@@ -19,6 +19,8 @@ use ndms_analysis::{
     AnalysisError, AssetStatus, Cancellation, Job, Model, Progress, Stage, runtime_pin,
 };
 
+use crate::settings::Language;
+
 use jobs::{
     AUDIO_EXTENSIONS, Assets, MAX_CANDIDATES, MAX_SECONDS, Operation, Output, SampleProfile,
     file_label,
@@ -55,6 +57,7 @@ enum Selection {
 enum Task {
     Verify,
     Analyze,
+    Convert,
     Save,
 }
 
@@ -62,7 +65,7 @@ impl Task {
     fn label(self) -> &'static str {
         match self {
             Self::Verify => "Checking asset sizes and SHA-256",
-            Self::Analyze => "Analyzing audio",
+            Self::Analyze | Self::Convert => "Analyzing audio",
             Self::Save => "Writing the new project",
         }
     }
@@ -92,10 +95,16 @@ impl Wake for Repaint {
 }
 
 impl AnalysisPanel {
-    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool) -> Option<PathBuf> {
+    pub(crate) fn show(
+        &mut self,
+        ctx: &Context,
+        open: &mut bool,
+        language: Language,
+    ) -> Option<PathBuf> {
         self.poll_worker();
         self.poll_dialog(ctx);
         if !*open {
+            self.show_conversion_progress(ctx, language);
             return None;
         }
         let mut project = None;
@@ -130,7 +139,46 @@ impl AnalysisPanel {
                     self.show_output(ui, ctx, &mut project);
                 });
             });
+        self.show_conversion_progress(ctx, language);
         project
+    }
+
+    pub(crate) fn converting(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| matches!(worker.task, Task::Convert))
+    }
+
+    pub(crate) fn discard_conversion(&mut self) {
+        if self.converting()
+            && let Some(worker) = self.worker.take()
+        {
+            worker.cancellation.cancel();
+        }
+    }
+
+    fn show_conversion_progress(&self, ctx: &Context, language: Language) {
+        let Some(worker) = self
+            .worker
+            .as_ref()
+            .filter(|worker| matches!(worker.task, Task::Convert))
+        else {
+            return;
+        };
+        let (label, fraction) = Self::progress(worker);
+        if crate::operation_progress::show(
+            ctx,
+            "audio-conversion-progress",
+            language.text("Converting audio"),
+            (language.text(label), fraction),
+            worker
+                .cancellation
+                .is_cancelled()
+                .then(|| language.text("Cancelling…")),
+            language.text("Cancel operation"),
+        ) {
+            worker.cancellation.cancel();
+        }
     }
 
     fn show_setup(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -237,17 +285,26 @@ impl AnalysisPanel {
             if operation == Operation::Similarity {
                 self.invalidate_sample_sharing();
             }
-            self.start(ctx, Task::Analyze, move |job| match jobs::run_with_samples(
-                operation,
-                &source,
-                &candidates,
-                folder.as_deref(),
-                retain_samples,
-                job,
-            ) {
-                Ok(result) => Ok(Completed::Analysis(result)),
-                Err(error @ AnalysisError::Asset(_)) => Ok(Completed::InvalidModelAssets(error)),
-                Err(error) => Err(error.to_string()),
+            let task = if operation == Operation::Similarity {
+                Task::Analyze
+            } else {
+                Task::Convert
+            };
+            self.start(ctx, task, move |job| {
+                match jobs::run_with_samples(
+                    operation,
+                    &source,
+                    &candidates,
+                    folder.as_deref(),
+                    retain_samples,
+                    job,
+                ) {
+                    Ok(result) => Ok(Completed::Analysis(result)),
+                    Err(error @ AnalysisError::Asset(_)) => {
+                        Ok(Completed::InvalidModelAssets(error))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             });
         }
     }
@@ -289,30 +346,43 @@ impl AnalysisPanel {
             });
     }
 
+    fn progress(worker: &Worker) -> (&'static str, Option<f32>) {
+        let Some(progress) = worker.progress.lock().ok().and_then(|value| *value) else {
+            return (worker.task.label(), None);
+        };
+        let stage = match progress.stage {
+            Stage::Verify => "Checking SHA-256",
+            Stage::PrepareAudio => "Preparing audio",
+            Stage::Inference => "Running the model",
+            Stage::Decode => "Preparing results",
+            Stage::Similarity => "Comparing samples",
+        };
+        (
+            stage,
+            crate::operation_progress::fraction(progress.completed, progress.total),
+        )
+    }
+
     fn show_progress(&self, ui: &mut Ui, ctx: &Context) {
-        let Some(worker) = &self.worker else { return };
+        let Some(worker) = self
+            .worker
+            .as_ref()
+            .filter(|worker| !matches!(worker.task, Task::Convert))
+        else {
+            return;
+        };
         ctx.request_repaint_after(Duration::from_millis(80));
-        if let Some(progress) = worker.progress.lock().ok().and_then(|value| *value) {
-            let stage = match progress.stage {
-                Stage::Verify => "Checking SHA-256",
-                Stage::PrepareAudio => "Preparing audio",
-                Stage::Inference => "Running the model",
-                Stage::Decode => "Preparing results",
-                Stage::Similarity => "Comparing samples",
-            };
-            let fraction = progress.completed as f64 / progress.total.max(1) as f64;
-            ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0) as f32).text(stage));
-        } else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(worker.task.label());
-            });
+        let (label, fraction) = Self::progress(worker);
+        crate::operation_progress::indicator(ui, label, fraction);
+        if ui
+            .add_enabled(
+                !worker.cancellation.is_cancelled(),
+                egui::Button::new("Cancel operation"),
+            )
+            .clicked()
+        {
+            worker.cancellation.cancel();
         }
-        ui.add_enabled_ui(!worker.cancellation.is_cancelled(), |ui| {
-            if ui.button("Cancel operation").clicked() {
-                worker.cancellation.cancel();
-            }
-        });
     }
 
     fn show_output(&mut self, ui: &mut Ui, ctx: &Context, open: &mut Option<PathBuf>) {

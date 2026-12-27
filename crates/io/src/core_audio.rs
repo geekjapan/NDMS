@@ -17,9 +17,10 @@ use objc2_audio_toolbox::{
 };
 use objc2_core_audio::{
     AudioObjectAddPropertyListenerBlock, AudioObjectGetPropertyData,
-    AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
-    AudioObjectRemovePropertyListenerBlock, kAudioDeviceProcessorOverload,
-    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceIsAlive,
+    AudioObjectGetPropertyDataSize, AudioObjectIsPropertySettable, AudioObjectPropertyAddress,
+    AudioObjectRemovePropertyListenerBlock, AudioObjectSetPropertyData,
+    kAudioDeviceProcessorOverload, kAudioDevicePropertyBufferFrameSize,
+    kAudioDevicePropertyBufferFrameSizeRange, kAudioDevicePropertyDeviceIsAlive,
     kAudioDevicePropertyDeviceUID, kAudioDevicePropertyLatency,
     kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertySafetyOffset,
     kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyElementMain,
@@ -27,8 +28,8 @@ use objc2_core_audio::{
     kAudioObjectPropertyScopeOutput,
 };
 use objc2_core_audio_types::{
-    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
-    kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM,
+    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags,
+    AudioValueRange, kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM,
 };
 use objc2_core_foundation::{CFRetained, CFString};
 use std::{
@@ -37,7 +38,9 @@ use std::{
     mem::{MaybeUninit, offset_of, size_of},
     ptr::{NonNull, null},
     slice,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    thread,
+    time::{Duration, Instant},
 };
 
 fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
@@ -207,13 +210,133 @@ pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+struct BufferChange {
+    previous: u32,
+    requested: u32,
+}
+
+impl BufferChange {
+    fn prepare(device: u32, previous: Option<u32>, requested: u32) -> Result<Self, IoError> {
+        let previous = previous.ok_or(IoError::UnknownSetting("buffer frames"))?;
+        let range = unsafe {
+            property::<AudioValueRange>(
+                device,
+                kAudioDevicePropertyBufferFrameSizeRange,
+                kAudioObjectPropertyScopeGlobal,
+            )
+        }
+        .ok_or(IoError::UnknownSetting("buffer frame size range"))?;
+        if !(range.mMinimum..=range.mMaximum).contains(&f64::from(requested)) {
+            return Err(backend_error(
+                "set buffer size",
+                format!(
+                    "{requested} frames outside the device range {}–{}",
+                    range.mMinimum, range.mMaximum
+                ),
+            ));
+        }
+        let mut addr = address(
+            kAudioDevicePropertyBufferFrameSize,
+            kAudioObjectPropertyScopeGlobal,
+        );
+        let mut settable = 0;
+        let status = unsafe {
+            AudioObjectIsPropertySettable(
+                device,
+                NonNull::from(&mut addr),
+                NonNull::from(&mut settable),
+            )
+        };
+        if status != 0 || settable == 0 {
+            return Err(backend_error(
+                "set buffer size",
+                "the device buffer size is read-only",
+            ));
+        }
+        Ok(Self {
+            previous,
+            requested,
+        })
+    }
+
+    fn apply<T>(
+        self,
+        current: Option<u32>,
+        mut set: impl FnMut(u32) -> Result<(), IoError>,
+        start: impl FnOnce() -> Result<T, IoError>,
+    ) -> Result<T, IoError> {
+        verify_setting("buffer frames", Some(self.previous), current)?;
+        let error = match set(self.requested).and_then(|()| start()) {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        match set(self.previous) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(backend_error(
+                "change buffer size",
+                format!(
+                    "{error}; restoring {} frames failed: {rollback}",
+                    self.previous
+                ),
+            )),
+        }
+    }
+}
+
+fn set_buffer_frames(device: u32, frames: u32) -> Result<(), IoError> {
+    let mut addr = address(
+        kAudioDevicePropertyBufferFrameSize,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            device,
+            NonNull::from(&mut addr),
+            0,
+            null(),
+            size_of::<u32>() as u32,
+            NonNull::from(&frames).cast(),
+        )
+    };
+    if status != 0 {
+        return Err(backend_error(
+            "set buffer size",
+            format!("OSStatus {status}"),
+        ));
+    }
+    // The HAL may publish a property change asynchronously.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let result = verify_setting("buffer frames", Some(frames), buffer_frames(device));
+        if result.is_ok() || Instant::now() >= deadline {
+            return result;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 pub(crate) struct Device {
     id: u32,
     requested_buffer: Option<u32>,
+    buffer_change: Option<BufferChange>,
 }
 
 impl Device {
     pub(crate) fn prepare(settings: &OutputSettings) -> Result<(Self, OutputConfig), IoError> {
+        Self::prepare_output(settings, false)
+    }
+
+    pub(crate) fn prepare_buffer_change(
+        settings: &OutputSettings,
+    ) -> Result<(Self, OutputConfig), IoError> {
+        Self::prepare_output(settings, true)
+    }
+
+    fn prepare_output(
+        settings: &OutputSettings,
+        change_buffer: bool,
+    ) -> Result<(Self, OutputConfig), IoError> {
         let device = match &settings.device_id {
             Some(selected) => {
                 if selected
@@ -238,12 +361,22 @@ impl Device {
         let sample_rate = sample_rate(device).ok_or(IoError::UnknownSetting("sample rate"))?;
         let buffer_frames = buffer_frames(device);
         verify_setting("sample rate", settings.sample_rate, Some(sample_rate))?;
-        verify_setting("buffer frames", settings.buffer_frames, buffer_frames)?;
+        let buffer_change = match settings.buffer_frames {
+            Some(requested) if change_buffer && Some(requested) != buffer_frames => {
+                Some(BufferChange::prepare(device, buffer_frames, requested)?)
+            }
+            _ => {
+                verify_setting("buffer frames", settings.buffer_frames, buffer_frames)?;
+                None
+            }
+        };
+        let prepared_frames = settings.buffer_frames.or(buffer_frames);
 
         Ok((
             Self {
                 id: device,
                 requested_buffer: settings.buffer_frames,
+                buffer_change,
             },
             OutputConfig {
                 device_id,
@@ -252,7 +385,7 @@ impl Device {
                 channels,
                 pair: settings.pair,
                 cue_pair: settings.cue_pair,
-                buffer_frames,
+                buffer_frames: prepared_frames,
                 latency_frames: latency_frames(
                     device,
                     kAudioObjectPropertyScopeOutput,
@@ -279,12 +412,34 @@ impl Device {
         )?;
         verify_setting(
             "buffer frames",
-            self.requested_buffer,
+            self.buffer_change
+                .map(|change| change.previous)
+                .or(self.requested_buffer),
             buffer_frames(self.id),
-        )
+        )?;
+        Ok(())
     }
 
     pub(crate) fn start(
+        self,
+        config: OutputConfig,
+        endpoint: AudioEndpoint,
+        counters: Arc<Counters>,
+        monitor: MonitorEndpoint,
+    ) -> Result<(Stream, OutputConfig), IoError> {
+        if let Some(change) = self.buffer_change {
+            let device = self.id;
+            change.apply(
+                buffer_frames(device),
+                |frames| set_buffer_frames(device, frames),
+                || self.start_stream(config, endpoint, counters, monitor),
+            )
+        } else {
+            self.start_stream(config, endpoint, counters, monitor)
+        }
+    }
+
+    fn start_stream(
         self,
         mut config: OutputConfig,
         endpoint: AudioEndpoint,
@@ -472,7 +627,7 @@ struct Callback {
 unsafe extern "C-unwind" fn render_callback(
     context: NonNull<c_void>,
     _flags: NonNull<AudioUnitRenderActionFlags>,
-    _time: NonNull<AudioTimeStamp>,
+    time: NonNull<AudioTimeStamp>,
     _bus: u32,
     frames: u32,
     buffers: *mut AudioBufferList,
@@ -504,6 +659,16 @@ unsafe extern "C-unwind" fn render_callback(
         return kAudioUnitErr_FormatNotSupported;
     }
     let output = unsafe { slice::from_raw_parts_mut(buffer.mData.cast::<f32>(), samples) };
+    let timestamp = unsafe { time.as_ref() };
+    let host = if timestamp
+        .mFlags
+        .contains(AudioTimeStampFlags::HostTimeValid)
+    {
+        timestamp.mHostTime
+    } else {
+        0
+    };
+    context.counters.callback_host_time.store(host, Relaxed);
     write_output(
         &mut context.endpoint,
         output,
@@ -513,4 +678,39 @@ unsafe extern "C-unwind" fn render_callback(
         |sample| sample,
     );
     0
+}
+
+#[cfg(test)]
+mod buffer_change_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn explicit_buffer_change_checks_original_value_and_restores_on_start_failure() {
+        let change = BufferChange {
+            previous: 256,
+            requested: 64,
+        };
+        let frames = Cell::new(128);
+        let set = |value| {
+            frames.set(value);
+            Ok(())
+        };
+        assert!(matches!(
+            change.apply(Some(frames.get()), set, || Ok(())),
+            Err(IoError::SettingMismatch { .. })
+        ));
+        assert_eq!(frames.get(), 128);
+
+        frames.set(256);
+        let result: Result<(), _> = change.apply(Some(frames.get()), set, || {
+            assert_eq!(frames.get(), 64);
+            Err(IoError::UnsupportedOutputConfig)
+        });
+        assert!(matches!(result, Err(IoError::UnsupportedOutputConfig)));
+        assert_eq!(frames.get(), 256);
+
+        change.apply(Some(frames.get()), set, || Ok(())).unwrap();
+        assert_eq!(frames.get(), 64);
+    }
 }

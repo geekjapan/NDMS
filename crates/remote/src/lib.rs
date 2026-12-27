@@ -1413,10 +1413,9 @@ impl Core {
                 return Some(HostAction::CancelScene { scene: i });
             }
             A::Xy { v, v2, ph, s, i } if ph <= 2 && i <= 2 => {
+                let tilt = s == "tilt";
                 if self.controls.stamp.is_some() {
-                    if self.controls.stamp != Some(session.stamp())
-                        || s == "tilt"
-                        || peer.selection.screen != "XY"
+                    if self.controls.stamp != Some(session.stamp()) || peer.selection.screen != "XY"
                     {
                         peer.control_gesture = None;
                         return None;
@@ -1427,17 +1426,23 @@ impl Core {
                         (i != 2).then(|| pair[0].binding.clone()),
                         (i != 1).then(|| pair[1].binding.clone()),
                     ];
+                    // The pinned phone starts tilt with a move packet instead of a down packet.
+                    let phase = if tilt && ph == 0 && peer.control_gesture.is_none() {
+                        1
+                    } else {
+                        ph
+                    };
                     peer.control(
                         session,
                         track,
-                        ph,
-                        controls::GestureKind::Xy(i),
+                        phase,
+                        controls::GestureKind::Xy { axis: i, tilt },
                         bindings,
                         [v, v2],
                     );
                     return None;
                 }
-                let source = if s == "tilt" { s } else { "pad".into() };
+                let source = if tilt { s } else { "pad".into() };
                 return Some(HostAction::Xy {
                     track: track?,
                     x: v.clamp(0.0, 1.0),

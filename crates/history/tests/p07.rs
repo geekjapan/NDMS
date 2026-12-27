@@ -901,3 +901,114 @@ fn switch_preserves_the_original_copy_both_branches_and_history_only_assets() {
     );
     assert!(!source.join(".history").exists());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0100_reviewed_removal_preserves_surviving_branches_and_independent_copies() {
+    use ndms_history::WorkingCopy;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let original = fixture(&source, 39);
+    let a = commit_version(&source, None).unwrap().unwrap();
+    let b_path = temp.path().join("b.nota");
+    let b_doc = save_version(&changed(&original, "B", SAMPLE_B), &b_path, None).unwrap();
+    let b = read_history(&b_path).unwrap().head.unwrap();
+    let fork = checkout_version(&b_path, &a.id, &temp.path().join("fork.nota")).unwrap();
+    let c = save_version(
+        &changed(&fork, "C", SAMPLE_A),
+        &temp.path().join("c.nota"),
+        None,
+    )
+    .unwrap();
+    let d = save_version(
+        &changed(&c, "D", SAMPLE_B),
+        &temp.path().join("d.nota"),
+        None,
+    )
+    .unwrap();
+    let root = d.root();
+    let expected = read_history(root).unwrap();
+    let manifest = fs::read(root.join("project.json")).unwrap();
+    let sample = fs::read(root.join(SAMPLE_A)).unwrap();
+    let c_id = expected.versions[2].id.clone();
+    let d_id = expected.head.clone().unwrap();
+    let mut stale_handle = WorkingCopy::from_saved(&d).unwrap();
+    let mut working = WorkingCopy::from_saved(&d).unwrap();
+
+    assert!(
+        working
+            .remove_versions(&expected, &[a.id.clone(), d_id.clone()])
+            .is_err()
+    );
+    assert!(
+        working
+            .remove_versions(&expected, &[a.id.clone(), "missing".into()])
+            .is_err()
+    );
+    assert_eq!(read_history(root).unwrap(), expected);
+
+    let updated = working.remove_versions(&expected, &[c_id, a.id]).unwrap();
+    assert_eq!(read_history(root).unwrap(), updated);
+    assert_eq!(updated.head.as_deref(), Some(d_id.as_str()));
+    assert_eq!(
+        updated
+            .versions
+            .iter()
+            .map(|v| (v.id.as_str(), v.parent.as_deref()))
+            .collect::<Vec<_>>(),
+        [(b.as_str(), None), (d_id.as_str(), None)]
+    );
+    assert_eq!(fs::read(root.join("project.json")).unwrap(), manifest);
+    assert_eq!(fs::read(root.join(SAMPLE_A)).unwrap(), sample);
+    assert!(
+        stale_handle
+            .remove_versions(&updated, std::slice::from_ref(&b))
+            .is_err()
+    );
+    assert!(
+        working
+            .remove_versions(&expected, std::slice::from_ref(&b))
+            .is_err()
+    );
+    assert_eq!(read_history(root).unwrap(), updated);
+
+    let loaded = checkout_version(root, &b, &temp.path().join("restored.nota")).unwrap();
+    assert_eq!(loaded.manifest()["tracks"][0]["name"], "B");
+    assert_eq!(
+        Audio::read(&loaded.resolve_sample(SAMPLE_B).unwrap())
+            .unwrap()
+            .frames[0],
+        [0.5, -0.5]
+    );
+    assert_eq!(read_history(c.root()).unwrap().versions.len(), 3);
+    assert_eq!(read_history(b_doc.root()).unwrap().versions.len(), 2);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0100_removal_refuses_a_replaced_history_index() {
+    use ndms_history::WorkingCopy;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let original = fixture(&source, 39);
+    let a = commit_version(&source, None).unwrap().unwrap();
+    let b = save_version(
+        &changed(&original, "B", SAMPLE_B),
+        &temp.path().join("b.nota"),
+        None,
+    )
+    .unwrap();
+    let expected = read_history(b.root()).unwrap();
+    let mut working = WorkingCopy::from_saved(&b).unwrap();
+    let index = b.root().join(".history/versions.json");
+    let other = temp.path().join("external-index.json");
+    fs::rename(&index, &other).unwrap();
+    let bytes = fs::read(&other).unwrap();
+    symlink(&other, &index).unwrap();
+    assert!(working.remove_versions(&expected, &[a.id]).is_err());
+    assert_eq!(fs::read(other).unwrap(), bytes);
+    assert!(index.is_symlink());
+}

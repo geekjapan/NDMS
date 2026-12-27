@@ -312,7 +312,10 @@ impl eframe::App for Parent {
         if let Some((_, notice)) = &self.devices.plugins.notice {
             panic!("{notice}");
         }
-        if let Some(notes) = self.devices.editor_input(ctx, Some(&[egui::Key::A; 17])) {
+        if let Some(notes) = self
+            .devices
+            .editor_input(ctx, Some(&[Some(i32::from(b'A'))]))
+        {
             for note in notes {
                 let _ = self.observed.send(Observation::Claimed(note));
             }

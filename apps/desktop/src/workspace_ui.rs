@@ -14,6 +14,7 @@ use crate::theme::*;
 use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, files, mixer};
 
 mod detached_keys;
+pub(crate) mod dock;
 mod export;
 pub(crate) use export::ExportForm;
 pub(crate) mod history;
@@ -83,6 +84,18 @@ impl Desktop {
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
             let clip_docked = self.editor_visible && !workspace.editor.is_floating();
             self.transport(ctx, actions);
+            let full_width_docks =
+                self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
+            let mixer_docked = self.show_mixer && !self.detached;
+            if full_width_docks {
+                if clip_docked {
+                    self.clip_dock(ctx, actions);
+                }
+                if mixer_docked {
+                    self.mixer_dock(ctx, actions);
+                    mixer_visible = true;
+                }
+            }
             if self.browser_visible {
                 let interactive = self.can_open_browser_project(ctx);
                 self.browser.set_known_projects(
@@ -94,11 +107,13 @@ impl Desktop {
                     actions.push(Action::OpenBrowserProject(path));
                 }
             }
-            if clip_docked {
-                self.clip_dock(ctx, actions);
-            } else if self.show_mixer && !self.detached {
-                self.mixer_dock(ctx, actions);
-                mixer_visible = true;
+            if !full_width_docks {
+                if clip_docked {
+                    self.clip_dock(ctx, actions);
+                } else if mixer_docked {
+                    self.mixer_dock(ctx, actions);
+                    mixer_visible = true;
+                }
             }
             if self.show_inspector {
                 self.inspect(ctx, actions);
@@ -136,6 +151,7 @@ impl Desktop {
             mixer::cancel_map_gesture(ctx);
         }
         if self.modal.is_none()
+            && !self.operation_modal_active()
             && let Some(action) = self.devices.show(
                 ctx,
                 &self.playback,
@@ -146,10 +162,17 @@ impl Desktop {
         {
             actions.push(action);
         }
-        if self.modal.is_none() {
-            if let Some(path) = self.analysis.show(ctx, &mut self.analysis_visible) {
-                actions.push(Action::Transition(Transition::Open(path)));
-            }
+        if self.modal.is_none()
+            && self.export.is_none()
+            && let Some(path) = self.analysis.show(
+                ctx,
+                &mut self.analysis_visible,
+                self.settings.preview().language,
+            )
+        {
+            actions.push(Action::Transition(Transition::Open(path)));
+        }
+        if self.modal.is_none() && !self.operation_modal_active() {
             self.downloads.show(
                 ctx,
                 &mut self.downloads_visible,
@@ -262,7 +285,9 @@ impl Desktop {
             ui,
             tr("Save version as…"),
             "",
-            self.workspace.is_some() && !self.show_welcome,
+            self.workspace.is_some()
+                && !self.show_welcome
+                && self.settings.current.record_version_history,
             Action::SaveAs { version: true },
             actions,
         );
@@ -540,19 +565,7 @@ impl Desktop {
                             actions.push(Action::DeviceWindow);
                         }
                         if self.workspace.is_some() && !self.show_welcome {
-                            if let Some(export) = &self.export {
-                                let label = if export.cancelling() {
-                                    "Cancelling…"
-                                } else {
-                                    "Cancel export"
-                                };
-                                if ui
-                                    .add_enabled(!export.cancelling(), quiet_button(tr(label)))
-                                    .clicked()
-                                {
-                                    actions.push(Action::CancelExport);
-                                }
-                            } else if ui
+                            if ui
                                 .add_enabled(self.export_ready(), quiet_button(tr("Export audio…")))
                                 .on_disabled_hover_text(tr(self.render_block_reason()))
                                 .clicked()
@@ -1076,13 +1089,28 @@ impl Desktop {
         let workspace = self.workspace.as_ref().expect("browser requires a project");
         let stamp = workspace.session.stamp();
         let plugins = self.device_editor.browser_plugin_catalog(stamp.generation);
-        let commands = egui::SidePanel::left("sample-browser")
-            .exact_width(270.0)
+        let side = self.settings.preview().dock_placement.browser;
+        self.browser.side = side;
+        let edge = dock::Edge::Browser(side);
+        let area = ctx.available_rect();
+        let inspector_width = if self.show_inspector { 254.0 } else { 0.0 };
+        let width = edge.size(
+            ctx,
+            &mut self.settings.current.dock_sizes.browser,
+            (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
+        );
+        let browser_panel = match side {
+            dock::BrowserSide::Left => egui::SidePanel::left("sample-browser"),
+            dock::BrowserSide::Right => egui::SidePanel::right("sample-browser"),
+        };
+        let commands = browser_panel
+            .exact_width(width)
             .resizable(false)
             .frame(panel(surface(PANEL, self.settings.preview().classic), 4, 7))
             .show(ctx, |ui| {
-                self.browser.show_with_target(
-                    ui,
+                let mut content = ui.new_child(egui::UiBuilder::new());
+                let commands = self.browser.show_with_target(
+                    &mut content,
                     crate::browser::BrowserTarget {
                         session: &workspace.session,
                         selected_track: workspace.selected_track(),
@@ -1091,7 +1119,14 @@ impl Desktop {
                         blocked,
                     },
                     self.playback.beat,
-                )
+                );
+                edge.show(
+                    ui,
+                    area,
+                    width,
+                    self.settings.preview().language.text("Reset browser width"),
+                );
+                commands
             })
             .inner;
         if !commands.is_empty() {
@@ -1138,11 +1173,28 @@ impl Desktop {
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
-        let height = (ctx.content_rect().height() * 0.34).clamp(178.0, 310.0);
+        let area = ctx.available_rect();
+        let edge = dock::Edge::Clip;
+        let mixer_space = if self.settings.preview().dock_placement.detail
+            == dock::DetailPlacement::Bottom
+            && self.show_mixer
+            && !self.detached
+        {
+            dock::MIXER_MIN_HEIGHT
+        } else {
+            0.0
+        };
+        let height = edge.size(
+            ctx,
+            &mut self.settings.current.dock_sizes.clip,
+            area.height() - dock::MAIN_HEIGHT - mixer_space,
+        );
         egui::TopBottomPanel::bottom("clip-editor-dock")
+            .resizable(false)
             .exact_height(height)
             .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
-            .show(ctx, |ui| {
+            .show(ctx, |panel| {
+                let ui = &mut panel.new_child(egui::UiBuilder::new());
                 ui.horizontal(|ui| {
                     ui.label(strong(tr("Clip editor"), 16.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1174,6 +1226,7 @@ impl Desktop {
                 if !commands.is_empty() {
                     actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
                 }
+                edge.show(panel, area, height, tr("Reset clip editor height"));
             });
     }
 
@@ -1269,10 +1322,19 @@ impl Desktop {
             .workspace
             .as_ref()
             .expect("a dock requires a workspace");
+        let area = ctx.available_rect();
+        let edge = dock::Edge::Mixer;
+        let height = edge.size(
+            ctx,
+            &mut self.settings.current.dock_sizes.mixer,
+            area.height() - dock::MAIN_HEIGHT,
+        );
         egui::TopBottomPanel::bottom("mixer-dock")
-            .exact_height(220.0)
+            .resizable(false)
+            .exact_height(height)
             .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
-            .show(ctx, |ui| {
+            .show(ctx, |panel| {
+                let ui = &mut panel.new_child(egui::UiBuilder::new());
                 let rect = ui.max_rect();
                 ui.painter()
                     .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
@@ -1296,18 +1358,28 @@ impl Desktop {
                         }
                     });
                 });
-                let selected = mixer_selection(workspace);
-                let result = mixer::show_with_stereo(
-                    ui,
-                    &workspace.song,
-                    &workspace.session,
-                    selected,
-                    self.playback.mixer_meters(&workspace.session),
-                    self.playback.playing,
-                    self.playback.mixer_stereo(&workspace.session),
-                    self.playback.mixer_master_controls(&workspace.session),
-                );
-                take_mixer(result, workspace.session.stamp(), actions);
+                let mut strips = |ui: &mut Ui| {
+                    let selected = mixer_selection(workspace);
+                    let result = mixer::show_with_stereo(
+                        ui,
+                        &workspace.song,
+                        &workspace.session,
+                        selected,
+                        self.playback.mixer_meters(&workspace.session),
+                        self.playback.playing,
+                        self.playback.mixer_stereo(&workspace.session),
+                        self.playback.mixer_master_controls(&workspace.session),
+                    );
+                    take_mixer(result, workspace.session.stamp(), actions);
+                };
+                if height < 220.0 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("mixer-dock-vertical")
+                        .show(ui, strips);
+                } else {
+                    strips(ui);
+                }
+                edge.show(panel, area, height, tr("Reset mixer height"));
             });
     }
 
@@ -1420,6 +1492,7 @@ impl Desktop {
 
     fn detached_keys_available(&self) -> bool {
         self.modal.is_none()
+            && !self.operation_modal_active()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
             && self.after_export.is_none()
@@ -1428,6 +1501,7 @@ impl Desktop {
 
     pub(super) fn device_editing_blocked(&self) -> bool {
         self.modal.is_some()
+            || self.operation_modal_active()
             || self.settings.is_open()
             || self.recording.capturing()
             || self.after_export.is_some()
@@ -1605,15 +1679,43 @@ impl Desktop {
                 0,
             ))
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let end = self.playback.summary();
-                    let right = ui.fonts_mut(|fonts| {
-                        fonts
-                            .layout_no_wrap(end.clone(), readable(11.0), MUTED)
-                            .size()
-                            .x
-                    }) + 25.0;
-                    let width = (ui.available_width() - right - 55.0).max(40.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(action) =
+                        self.playback
+                            .audio_status()
+                            .controls(ui, language, self.recording.busy())
+                    {
+                        actions.push(action);
+                    }
+                    let issue_count = self.workspace.as_ref().map_or(0, Workspace::issue_count);
+                    if issue_count > 0
+                        && ui.available_width() >= 100.0
+                        && ui
+                            .small_button(match language {
+                                Language::English => format!("{issue_count} issues"),
+                                Language::Japanese => format!("確認項目 {issue_count} 件"),
+                            })
+                            .clicked()
+                    {
+                        self.inspector = Inspector::Issues;
+                        self.show_inspector = true;
+                    }
+                    let device_width = (ui.available_width() - 75.0).clamp(0.0, 230.0);
+                    if device_width >= 40.0 {
+                        let end = self.playback.summary();
+                        if ui
+                            .add_sized(
+                                [device_width, 20.0],
+                                Button::new(RichText::new(&end).size(11.0).color(MUTED))
+                                    .frame(false)
+                                    .truncate(),
+                            )
+                            .on_hover_text(tr("View audio output and MIDI ports"))
+                            .clicked()
+                        {
+                            actions.push(Action::DeviceWindow);
+                        }
+                    }
                     let unsupported = self.workspace.as_ref().is_some_and(|ws| {
                         matches!(ws.assets.validation, Some(Err(_)))
                             && !self.playback.hosted_graph_ready(&ws.session)
@@ -1660,33 +1762,18 @@ impl Desktop {
                     } else {
                         (tr("No project open").into(), MUTED)
                     };
-                    let text =
-                        egui::Label::new(RichText::new(&status).size(11.0).color(color)).truncate();
-                    ui.add_sized([width, 20.0], text).on_hover_text(&status);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                Button::new(RichText::new(&end).size(11.0).color(MUTED))
-                                    .frame(false),
-                            )
-                            .on_hover_text(tr("View audio output and MIDI ports"))
-                            .clicked()
-                        {
-                            actions.push(Action::DeviceWindow);
-                        }
-                        let issue_count = self.workspace.as_ref().map_or(0, Workspace::issue_count);
-                        if issue_count > 0
-                            && ui
-                                .small_button(match language {
-                                    Language::English => format!("{issue_count} issues"),
-                                    Language::Japanese => format!("確認項目 {issue_count} 件"),
-                                })
-                                .clicked()
-                        {
-                            self.inspector = Inspector::Issues;
-                            self.show_inspector = true;
-                        }
-                    });
+                    let width = ui.available_width();
+                    if width > 0.0 {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if color != DANGER && self.show_audio_import_progress(ui, width) {
+                                return;
+                            }
+                            let text =
+                                egui::Label::new(RichText::new(&status).size(11.0).color(color))
+                                    .truncate();
+                            ui.add_sized([width, 20.0], text).on_hover_text(&status);
+                        });
+                    }
                 });
                 let rect = ui.max_rect();
                 ui.painter()
@@ -2206,6 +2293,7 @@ impl Desktop {
             return;
         }
         let Some(modal) = self.modal.take() else {
+            self.show_export_progress(ctx, actions);
             return;
         };
         let language = self.settings.preview().language;
@@ -2216,7 +2304,7 @@ impl Desktop {
                     egui::Modal::new("export-audio".into()).show(ctx, |ui| form.show(ui, language));
                 match result.inner {
                     Some(true) => match self.begin_export(&form.draft, ctx, None) {
-                        Ok(true) => {}
+                        Ok(true) => self.export_form = Some(form),
                         Ok(false) => self.modal = Some(Modal::Export(form)),
                         Err(error) => {
                             self.error("Could not start export", error);
@@ -2226,6 +2314,29 @@ impl Desktop {
                     Some(false) => {}
                     None if result.should_close() => {}
                     None => self.modal = Some(Modal::Export(form)),
+                }
+            }
+            Modal::ExportFailed { form, error } => {
+                let result = egui::Modal::new("export-failed".into()).show(ctx, |ui| {
+                    ui.set_width(415.0);
+                    ui.label(strong(tr("Could not export audio"), 21.0));
+                    ui.colored_label(DANGER, &error);
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button(tr("Close"))).clicked() {
+                            Some(false)
+                        } else if ui.add(primary_button(tr("Retry"))).clicked() {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) => self.modal = Some(Modal::Export(form)),
+                    Some(false) => {}
+                    None if result.should_close() => {}
+                    None => self.modal = Some(Modal::ExportFailed { form, error }),
                 }
             }
             Modal::ExportBeforeTransition(transition) => {
@@ -2453,7 +2564,7 @@ impl Desktop {
     }
 
     pub(super) fn export_ready(&self) -> bool {
-        self.export.is_none()
+        !self.operation_modal_active()
             && self.workspace.as_ref().is_some_and(|workspace| {
                 workspace.playable()
                     || workspace.end_beat() > 0.0
@@ -2467,6 +2578,8 @@ impl Desktop {
     fn render_block_reason(&self) -> &'static str {
         if self.export.is_some() {
             "A WAV export is in progress"
+        } else if self.analysis.converting() {
+            "Audio conversion is in progress"
         } else {
             "Export needs a supported audio arrangement"
         }

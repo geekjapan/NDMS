@@ -122,7 +122,7 @@ impl super::DeviceEditor {
     pub(crate) fn editor_input(
         &mut self,
         ctx: &Context,
-        layout: Option<&[egui::Key; 17]>,
+        layout: Option<&[Option<i32>]>,
     ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
         let editor = self.plugins.editor.as_mut()?;
         let visible = matches!(
@@ -130,8 +130,7 @@ impl super::DeviceEditor {
             Phase::EditorOpen | Phase::Parameters(NativeWindow::Open)
         );
         let active = layout.filter(|_| visible);
-        let claims = active.map(|keys| keys.map(|key| i32::from(key.name().as_bytes()[0])));
-        let requested = claims.as_ref().map_or(&[][..], |keys| keys.as_slice());
+        let requested: Vec<_> = active.into_iter().flatten().flatten().copied().collect();
         if visible {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -143,11 +142,11 @@ impl super::DeviceEditor {
             let next = editor.claim_version.wrapping_add(1);
             if editor
                 .request
-                .try_send(HostCommand::Claims(next, requested.to_vec()))
+                .try_send(HostCommand::Claims(next, requested.clone()))
                 .is_ok()
             {
                 editor.claim_version = next;
-                editor.claims = requested.to_vec();
+                editor.claims = requested;
             }
             return None;
         }

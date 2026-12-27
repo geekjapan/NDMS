@@ -189,6 +189,43 @@ mod tests {
     }
 
     #[test]
+    fn remote_pad_retrigger_and_final_release_can_share_audio_blocks() {
+        let (session, mut control, mut audio) = setup();
+        let mut input = Input::default();
+        let track = session.track_id(0).unwrap();
+        let on = HostAction::NoteOn {
+            track,
+            pitch: 60,
+            velocity: 0.8,
+        };
+        let off = HostAction::NoteOff { track, pitch: 60 };
+        let mut send = |control: &mut Control, action| {
+            enqueue(
+                &mut input,
+                control,
+                &session,
+                &RemoteEvent {
+                    connection: 1,
+                    generation: session.stamp().generation,
+                    action,
+                },
+            )
+            .unwrap()
+        };
+        send(&mut control, on.clone());
+        assert!(render(&mut audio, 4) > 1e-3);
+        send(&mut control, off.clone());
+        send(&mut control, on.clone());
+        assert!(render(&mut audio, 4) > 1e-3);
+        assert_eq!(control.pressed_pitches(stamp(&session), 0), 1 << 60);
+        send(&mut control, off.clone());
+        send(&mut control, on);
+        send(&mut control, off);
+        assert!(render(&mut audio, 1300) < 1e-6);
+        assert_eq!(control.pressed_pitches(stamp(&session), 0), 0);
+    }
+
+    #[test]
     fn same_pitch_release_expression_and_sustain_follow_client_ownership() {
         let (session, mut control, mut audio) = setup();
         let mut input = Input::default();

@@ -2,6 +2,9 @@
 // Based on Nota's HistoryView.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
+
 use eframe::egui::{
     self, Button, Context, Label, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
@@ -18,7 +21,10 @@ mod tests;
 pub(crate) struct HistoryBrowser {
     index: HistoryIndex,
     graph: graph::Graph,
-    selected: Option<usize>,
+    selected: BTreeSet<usize>,
+    anchor: Option<usize>,
+    source: Option<(PathBuf, ndms_session::Stamp)>,
+    remove: Option<Vec<String>>,
     starred_only: bool,
     scroll_to: Option<usize>,
     draft: Option<Draft>,
@@ -36,6 +42,7 @@ enum Choice {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Switch(String),
     Annotate(String, VersionAnnotation),
+    Remove(Vec<String>),
     Close,
 }
 
@@ -44,13 +51,21 @@ impl HistoryBrowser {
         Self {
             graph: graph::Graph::new(&index.versions),
             index,
-            selected: None,
+            selected: BTreeSet::new(),
+            anchor: None,
+            source: None,
+            remove: None,
             starred_only: false,
             scroll_to: None,
             draft: None,
             confirm_switch: false,
             error: None,
         }
+    }
+
+    pub(crate) fn for_project(mut self, path: PathBuf, stamp: ndms_session::Stamp) -> Self {
+        self.source = Some((path, stamp));
+        self
     }
 
     fn title(&self, version: usize, language: Language) -> String {
@@ -65,33 +80,109 @@ impl HistoryBrowser {
             )
     }
 
-    fn show(&mut self, ui: &mut Ui, language: Language, can_switch: bool) -> Option<Choice> {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        language: Language,
+        can_switch: bool,
+        can_remove: bool,
+    ) -> Option<Choice> {
         let tr = |s: &'static str| language.text(s);
         ui.set_width(460.0);
         ui.label(strong(tr("Version history"), 21.0));
+        if let Some(ids) = &self.remove {
+            ui.label(tr("Remove these versions from the history? The current version and audio will be kept."));
+            let ids_set: HashSet<_> = ids.iter().collect();
+            egui::ScrollArea::vertical()
+                .max_height(185.0)
+                .show(ui, |ui| {
+                    for (row, version) in self.index.versions.iter().enumerate() {
+                        if ids_set.contains(&version.id) {
+                            ui.label(format!(
+                                "{} · {}",
+                                self.title(row, language),
+                                version.created_at
+                            ));
+                        }
+                    }
+                });
+            let (remove, cancel) = ui
+                .horizontal(|ui| {
+                    (
+                        ui.add_enabled(
+                            can_remove,
+                            Button::new(RichText::new(tr("Remove versions")).color(DANGER)),
+                        )
+                        .clicked(),
+                        ui.add(quiet_button(tr("Cancel"))).clicked(),
+                    )
+                })
+                .inner;
+            if remove {
+                return self.remove.take().map(Choice::Remove);
+            }
+            if cancel || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.remove = None;
+            }
+            return None;
+        }
         if self.index.versions.is_empty() {
-            ui.label(secondary(tr(
-                "No saved versions. Use File → Save version as… to record one.",
-            )));
+            ui.label(secondary(tr("No saved versions.")));
         } else {
             self.confirm_switch &= can_switch;
             let browsing = self.draft.is_none() && !self.confirm_switch;
-            if ui
-                .add_enabled(
-                    browsing,
-                    egui::Checkbox::new(&mut self.starred_only, tr("Starred only")),
-                )
-                .changed()
-                && self.starred_only
-                && self
-                    .selected
-                    .is_some_and(|row| !self.index.versions[self.graph.rows[row].version].starred)
-            {
-                self.select(None);
-            }
-            ui.add_enabled_ui(browsing, |ui| self.rows(ui, language));
+            ui.add_enabled_ui(browsing, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.starred_only, tr("Starred only"))
+                        .changed()
+                        && self.starred_only
+                    {
+                        self.selected.retain(|&row| {
+                            self.index.versions[self.graph.rows[row].version].starred
+                        });
+                        self.anchor = self.anchor.filter(|row| self.selected.contains(row));
+                    }
+                    if can_remove {
+                        ui.menu_button(tr("History options"), |ui| {
+                            let ids = self.unnamed();
+                            if ui
+                                .add_enabled(
+                                    !ids.is_empty(),
+                                    Button::new(tr("Remove unnamed versions…")),
+                                )
+                                .clicked()
+                            {
+                                self.remove = Some(ids);
+                                self.error = None;
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+                self.rows(ui, language, can_remove && browsing);
+                if can_remove && !self.selected.is_empty() {
+                    let ids = self.deletable(self.selected.iter().copied());
+                    if ids.len() < self.selected.len() {
+                        ui.label(secondary(tr("The current version will be kept.")));
+                    }
+                    if ui
+                        .add_enabled(
+                            !ids.is_empty(),
+                            quiet_button(tr("Remove selected versions…")),
+                        )
+                        .clicked()
+                    {
+                        self.remove = Some(ids);
+                        self.error = None;
+                    }
+                }
+            });
         }
 
+        if self.remove.is_some() {
+            return None;
+        }
         if let Some(choice) = self.details(ui, language, can_switch) {
             return Some(choice);
         }
@@ -103,7 +194,7 @@ impl HistoryBrowser {
             .then_some(Choice::Close)
     }
 
-    fn rows(&mut self, ui: &mut Ui, language: Language) {
+    fn rows(&mut self, ui: &mut Ui, language: Language, can_remove: bool) {
         const HEIGHT: f32 = 24.0;
         let tr = |s: &'static str| language.text(s);
         let shown: Vec<_> = if self.starred_only {
@@ -130,7 +221,8 @@ impl HistoryBrowser {
         } else {
             lane_width * self.graph.lanes as f32
         };
-        let mut selected = self.selected;
+        let mut clicked = None;
+        let mut remove = None;
         let stride = HEIGHT + ui.spacing().item_spacing.y;
         let mut list = egui::ScrollArea::vertical()
             .id_salt(if self.starred_only { "starred" } else { "tree" })
@@ -192,22 +284,75 @@ impl HistoryBrowser {
                     ui.allocate_exact_size(vec2(graph_width, HEIGHT), Sense::hover());
                     let response = ui.add_sized(
                         [ui.available_width(), HEIGHT],
-                        Button::selectable(selected == Some(row), caption).truncate(),
+                        Button::selectable(self.selected.contains(&row), caption).truncate(),
                     );
                     if response.clicked() {
-                        selected = Some(row);
+                        clicked = Some(display_row);
                     }
-                    response.on_hover_text(&version.created_at);
+                    let response = response.on_hover_text(&version.created_at);
+                    if can_remove {
+                        response.context_menu(|ui| {
+                            let ids = if self.selected.contains(&row) {
+                                self.deletable(self.selected.iter().copied())
+                            } else {
+                                self.deletable([row])
+                            };
+                            if ui
+                                .add_enabled(
+                                    !ids.is_empty(),
+                                    Button::new(tr("Remove selected versions…")),
+                                )
+                                .clicked()
+                            {
+                                remove = Some(ids);
+                                ui.close();
+                            }
+                        });
+                    }
                 });
             }
         });
-        if selected != self.selected {
-            self.select(selected);
+        if let Some(clicked) = clicked {
+            let modifiers = ui.input(|input| input.modifiers);
+            let row = shown[clicked];
+            let anchor = self
+                .anchor
+                .and_then(|anchor| shown.iter().position(|&row| row == anchor));
+            if let Some(anchor) = anchor.filter(|_| modifiers.shift) {
+                if !modifiers.command {
+                    self.selected.clear();
+                }
+                self.selected.extend(
+                    shown[anchor.min(clicked)..=anchor.max(clicked)]
+                        .iter()
+                        .copied(),
+                );
+            } else if modifiers.command {
+                if !self.selected.remove(&row) {
+                    self.selected.insert(row);
+                }
+                self.anchor = Some(row);
+            } else {
+                self.select(Some(row));
+            }
+            self.error = None;
+        }
+        if let Some(ids) = remove {
+            self.remove = Some(ids);
+            self.error = None;
         }
     }
 
     fn details(&mut self, ui: &mut Ui, language: Language, can_switch: bool) -> Option<Choice> {
-        let row = self.selected?;
+        if self.selected.len() > 1 {
+            ui.label(format!(
+                "{} {}",
+                self.selected.len(),
+                language.text("versions selected")
+            ));
+            return None;
+        }
+        let row = *self.selected.first()?;
         let item = &self.graph.rows[row];
         let version = &self.index.versions[item.version];
         let tr = |s: &'static str| language.text(s);
@@ -326,8 +471,39 @@ impl HistoryBrowser {
         .inner
     }
 
+    fn deletable(&self, rows: impl IntoIterator<Item = usize>) -> Vec<String> {
+        rows.into_iter()
+            .map(|row| &self.index.versions[self.graph.rows[row].version].id)
+            .filter(|id| self.index.head.as_ref() != Some(id))
+            .cloned()
+            .collect()
+    }
+
+    fn unnamed(&self) -> Vec<String> {
+        let parents: HashSet<_> = self
+            .index
+            .versions
+            .iter()
+            .filter_map(|version| version.parent.as_deref())
+            .collect();
+        self.index
+            .versions
+            .iter()
+            .filter(|v| {
+                self.index.head.as_ref() != Some(&v.id)
+                    && v.label.is_none()
+                    && v.note.is_none()
+                    && !v.starred
+                    && parents.contains(v.id.as_str())
+            })
+            .map(|version| version.id.clone())
+            .collect()
+    }
+
     fn select(&mut self, row: Option<usize>) {
-        self.selected = row;
+        self.selected.clear();
+        self.selected.extend(row);
+        self.anchor = row;
         self.confirm_switch = false;
         self.draft = None;
         self.error = None;
@@ -342,6 +518,14 @@ impl Desktop {
         mut browser: Box<HistoryBrowser>,
     ) {
         let language = self.settings.preview().language;
+        if let Some((path, stamp)) = &browser.source
+            && !self.workspace.as_ref().is_some_and(|workspace| {
+                workspace.path() == Some(path.as_path()) && workspace.session.stamp() == *stamp
+            })
+        {
+            self.status(language.text("The project changed. Reopen version history."));
+            return;
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let target = self
             .workspace
@@ -351,14 +535,16 @@ impl Desktop {
                     && !self.recording.busy()
                     && self.export.is_none()
                     && self.after_export.is_none()
+                    && self.pending_project_save.is_none()
             })
             .and_then(|w| w.working_copy.as_ref());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let can_switch = target.is_some();
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let can_switch = false;
+        let can_remove = can_switch && browser.source.is_some();
         let result = egui::Modal::new("version-history".into())
-            .show(ctx, |ui| browser.show(ui, language, can_switch));
+            .show(ctx, |ui| browser.show(ui, language, can_switch, can_remove));
         match result.inner {
             Some(Choice::Copy(id)) => {
                 if let Some(destination) = files::choose_destination(
@@ -416,7 +602,7 @@ impl Desktop {
                 match update {
                     Ok(index) => {
                         browser.index = index;
-                        let selected = browser.selected.filter(|&row| {
+                        let selected = browser.selected.first().copied().filter(|&row| {
                             !browser.starred_only
                                 || browser.index.versions[browser.graph.rows[row].version].starred
                         });
@@ -429,6 +615,32 @@ impl Desktop {
                         ))
                     }
                 }
+            }
+            Some(Choice::Remove(ids)) => {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if can_remove
+                    && let Some(copy) = self
+                        .workspace
+                        .as_mut()
+                        .and_then(|w| w.working_copy.as_mut())
+                {
+                    match copy.remove_versions(&browser.index, &ids) {
+                        Ok(index) => {
+                            browser.graph = graph::Graph::new(&index.versions);
+                            browser.index = index;
+                            browser.select(None);
+                            self.status(language.text("Removed versions from history"));
+                        }
+                        Err(error) => {
+                            browser.error = Some(format!(
+                                "{}. {error}",
+                                language.text("Could not remove versions")
+                            ));
+                        }
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let _ = ids;
             }
             Some(Choice::Close) => return,
             None if result.should_close() => return,

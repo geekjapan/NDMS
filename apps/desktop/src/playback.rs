@@ -7,9 +7,11 @@ mod device_actions;
 mod external_midi;
 mod mcp;
 mod recording;
+pub(crate) use recording::SlotCountIn;
 mod remote;
 mod routing_edit;
 mod scene_capture;
+mod status_audio;
 pub(crate) use scene_capture::SceneSnapshotOwner;
 mod typing;
 pub(crate) use typing::TypingInput;
@@ -236,6 +238,7 @@ pub struct Playback {
     typing: typing::Typing,
     remote_input: remote::Input,
     output: Option<Output>,
+    dropout_baseline: u64,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
     #[cfg(target_os = "linux")]
@@ -268,6 +271,7 @@ pub struct Playback {
     pub beat: f64,
     pub playing: bool,
     arrangement_bus_recording: bool,
+    slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
     pub preparing: bool,
@@ -818,7 +822,7 @@ impl Playback {
                 return self.connect_wasapi_exclusive(ctx, session, route);
             }
         }
-        self.connect_at(ctx, session, route, None)
+        self.connect_at(ctx, session, route, None, false)
     }
 
     fn connect_at(
@@ -827,6 +831,7 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
         start_at: Option<f64>,
+        change_buffer: bool,
     ) -> Result<(), String> {
         let settings = &route.settings;
         if asio_id(settings).is_some() {
@@ -834,7 +839,17 @@ impl Playback {
         }
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        let negotiation = Output::negotiate_playback(settings);
+        let negotiation = if change_buffer {
+            Output::negotiate_buffer_change(settings)
+        } else {
+            Output::negotiate_playback(settings)
+        };
+        if change_buffer
+            && let (Some(output), Ok(next)) = (&self.output, &negotiation)
+            && output.config().device_id != next.config().device_id
+        {
+            return Err("The default audio output changed. Reconnect it in Audio settings.".into());
+        }
         if self.external_midi.enabled()
             || plan.is_active()
             || plan.has_custom()
@@ -993,6 +1008,7 @@ impl Playback {
         {
             self.startup_output_missing = None;
         }
+        self.dropout_baseline = 0;
         self.hosted_workers = workers;
         self.click_sounds_dirty = self.click_sounds.iter().any(Option::is_some);
         self.render_extent = None;
@@ -1093,7 +1109,7 @@ impl Playback {
             );
         }
         if needs_reconnect || self.external_midi.graph_dirty {
-            self.connect_at(ctx, session, self.route.clone(), Some(self.beat))?;
+            self.connect_at(ctx, session, self.route.clone(), Some(self.beat), false)?;
             if self.preparing {
                 return Ok(());
             }
@@ -1446,6 +1462,8 @@ impl Playback {
                 };
                 match result {
                     Ok(()) => {
+                        let start_at =
+                            start_at.map(|beat| if self.playing { self.beat } else { beat });
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
                         self.disk_observer = disk_observer;
@@ -1520,13 +1538,14 @@ impl Playback {
         session: &mut ProjectSession,
         tempo: &TempoMap,
         end_beat: f64,
-        _recording: bool,
+        recording: bool,
     ) {
         if self.external_midi.graph_dirty && self.output.is_some() && self.pending.is_none() {
             self.external_midi.graph_dirty = false;
             self.update_graph(ctx, session);
         }
         self.poll_graph(ctx, session, tempo);
+        self.slot_recording_started_transport &= recording;
 
         let Some(output) = &mut self.output else {
             return;
@@ -1546,7 +1565,7 @@ impl Playback {
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
         if let Some(failure) = asio::Failure::detect(output, status, snapshot) {
-            self.handle_asio_failure(ctx, session, tempo, failure, snapshot, _recording);
+            self.handle_asio_failure(ctx, session, tempo, failure, snapshot, recording);
             return;
         }
         self.snapshot = Some(snapshot);
@@ -1692,6 +1711,7 @@ impl Playback {
                     |(_, duration)| duration,
                 );
             if !self.arrangement_bus_recording
+                && !self.slot_recording_started_transport
                 && !session_active
                 && end_frame > 0
                 && position >= end_frame

@@ -137,10 +137,8 @@ impl Desktop {
             cancelled: false,
             output_stop_deadline: None,
         });
-        if let Some(active) = &self.recording.active_slot
-            && active.boundary_queued
-        {
-            self.playback.cancel_recording_boundary(active.plan);
+        if let Some(active) = &mut self.recording.active_slot {
+            active.cancel_waiting(&mut self.playback, capture);
         }
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             unreachable!("take is still capturing");

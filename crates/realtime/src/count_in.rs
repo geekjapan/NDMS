@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::Mailbox;
+use crate::{GraphStamp, Mailbox};
 
 const CAPACITY: usize = 4;
 
@@ -21,11 +21,22 @@ pub enum CountInError {
     Full,
     #[error("the audio endpoint is closed")]
     Closed,
+    #[error("the Session recording graph changed")]
+    Stale,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Slot {
+    pub(crate) stamp: GraphStamp,
+    pub(crate) frame: u64,
+    pub(crate) track: usize,
+    pub(crate) scene: usize,
 }
 
 struct Request {
     version: u64,
     mixer: Box<CountInMixer>,
+    slot: Option<Slot>,
 }
 
 pub(crate) struct Control {
@@ -42,6 +53,7 @@ pub(crate) struct Audio {
     active: Option<Request>,
     version: u64,
     remaining: u64,
+    pub(crate) rejected: bool,
     progress: Arc<Mailbox<2>>,
     published_progress: [u64; 2],
 }
@@ -64,6 +76,7 @@ pub(crate) fn connect() -> (Control, Audio) {
             active: None,
             version: 0,
             remaining: 0,
+            rejected: false,
             progress,
             published_progress: [0, 0],
         },
@@ -75,6 +88,7 @@ impl Control {
         &mut self,
         version: u64,
         mixer: Box<CountInMixer>,
+        slot: Option<Slot>,
     ) -> Result<(), CountInError> {
         self.reclaim();
         if self.outstanding == CAPACITY {
@@ -83,19 +97,29 @@ impl Control {
         self.pending
             .write_chunk_uninit(1)
             .expect("reserved count-in request slot")
-            .fill_from_iter([Request { version, mixer }]);
+            .fill_from_iter([Request {
+                version,
+                mixer,
+                slot,
+            }]);
         self.outstanding += 1;
         Ok(())
     }
 
-    pub(crate) fn remaining(&self, version: u64, frames: u64) -> u64 {
-        if frames == 0 {
-            return 0;
-        }
+    fn progress(&self) -> [u64; 2] {
         if let Some(progress) = self.progress.read() {
             self.cached_progress.set(progress);
         }
-        let [reported_version, remaining] = self.cached_progress.get();
+        self.cached_progress.get()
+    }
+
+    pub(crate) fn pending(&self, version: u64) -> bool {
+        let [reported_version, remaining] = self.progress();
+        reported_version != version || remaining != 0
+    }
+
+    pub(crate) fn remaining(&self, version: u64, frames: u64) -> u64 {
+        let [reported_version, remaining] = self.progress();
         if reported_version == version {
             remaining
         } else {
@@ -111,9 +135,10 @@ impl Control {
 }
 
 impl Audio {
-    pub(crate) fn sync(&mut self, version: u64, frames: u64) {
-        if self.version != version || frames == 0 {
+    pub(crate) fn sync(&mut self, version: u64, frames: u64, enabled: bool) {
+        if self.version != version || !enabled {
             self.cancel();
+            self.rejected = false;
         }
         self.version = version;
         // A request can reach the queue before its matching transport intent is visible.
@@ -122,7 +147,7 @@ impl Audio {
                 break;
             }
             let request = self.pending.pop().expect("peeked count-in request");
-            if request.version == version && frames != 0 {
+            if request.version == version && enabled {
                 self.cancel();
                 self.remaining = frames;
                 self.active = Some(request);
@@ -138,6 +163,15 @@ impl Audio {
 
     pub(crate) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(crate) fn slot(&self) -> Option<Slot> {
+        self.active.as_ref()?.slot
+    }
+
+    pub(crate) fn reject(&mut self) {
+        self.cancel();
+        self.rejected = true;
     }
 
     pub(crate) fn render(
@@ -182,6 +216,9 @@ impl Audio {
     }
 
     pub(crate) fn report(&mut self) {
+        if self.active.is_some() && self.remaining == 0 {
+            return;
+        }
         let progress = [self.version, self.remaining];
         if progress != self.published_progress {
             self.progress.write(progress);

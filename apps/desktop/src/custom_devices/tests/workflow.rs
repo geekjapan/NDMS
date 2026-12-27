@@ -307,9 +307,10 @@ fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants
     );
     editor.verify(false, true);
     Editor::open(&copy).verify(false, false);
-    let older = ndms_history::commit_version(&copy, Some("Edited custom programs"))
-        .unwrap()
-        .unwrap();
+    let initial = ndms_history::read_history(&copy).unwrap();
+    assert_eq!(initial.versions.len(), 1);
+    let older = initial.versions.into_iter().next().unwrap();
+    assert_eq!(initial.head.as_ref(), Some(&older.id));
 
     for (_, label, _, source) in CASES {
         editor.click(label);
@@ -513,9 +514,10 @@ fn remembered_custom_dsp_survives_save_as_checkout_and_restart_until_forgotten()
 
     let mut editor = Editor::open_with_storage(&copy, Some(&store));
     editor.verify(false, true);
-    let older = ndms_history::commit_version(&copy, Some("Remembered custom DSP"))
-        .unwrap()
-        .unwrap();
+    let initial = ndms_history::read_history(&copy).unwrap();
+    assert_eq!(initial.versions.len(), 1);
+    let older = initial.versions.into_iter().next().unwrap();
+    assert_eq!(initial.head.as_ref(), Some(&older.id));
     editor.click("Custom Audio Effect");
     editor.click("Inspect saved source");
     editor.set_parameter("25", "75");

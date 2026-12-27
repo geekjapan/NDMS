@@ -171,7 +171,7 @@ impl DeviceEditor {
     pub(crate) fn editor_input(
         &mut self,
         _ctx: &egui::Context,
-        _layout: Option<&[egui::Key; 17]>,
+        _layout: Option<&[Option<i32>]>,
     ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
         None
     }

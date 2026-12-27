@@ -89,6 +89,22 @@ pub struct InputClock {
     pub host_time: u64,
 }
 
+/// Host time of the first output sample of a recording's count-in.
+#[derive(Clone, Default)]
+pub struct RecordingClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl RecordingClock {
+    pub fn start(&self, host_time: u64) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let _ = self.0.compare_exchange(0, host_time, Release, Relaxed);
+    }
+
+    pub fn host_time(&self) -> Option<u64> {
+        let host = self.0.load(std::sync::atomic::Ordering::Acquire);
+        (host != 0).then_some(host)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
@@ -169,6 +185,17 @@ impl InputDevice {
         routes: Vec<InputRoute>,
         monitor: Option<InputMonitor>,
     ) -> Result<Input, IoError> {
+        self.start_recording(generation, start_frame, routes, monitor, None)
+    }
+
+    pub fn start_recording(
+        self,
+        generation: u64,
+        start_frame: u64,
+        routes: Vec<InputRoute>,
+        monitor: Option<InputMonitor>,
+        output_clock: Option<RecordingClock>,
+    ) -> Result<Input, IoError> {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
         {
             #[cfg(any(target_os = "windows", test))]
@@ -180,18 +207,23 @@ impl InputDevice {
             {
                 return Err(IoError::InvalidInputRoutes);
             }
-            let capture = capture::Capture::new(
+            let mut capture = capture::Capture::new(
                 self.config.channels,
                 generation,
                 start_frame,
                 routes,
                 monitor,
             )?;
+            if let Some(clock) = output_clock {
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                crate::midi_host_delta_frames(0, 0, self.config.sample_rate)?;
+                capture.sync_to_output(clock, self.config.sample_rate);
+            }
             self.start_capture(capture)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
         {
-            let _ = (generation, start_frame, routes, monitor);
+            let _ = (generation, start_frame, routes, monitor, output_clock);
             Err(IoError::InputUnsupported)
         }
     }

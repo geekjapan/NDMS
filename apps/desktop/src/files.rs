@@ -2,13 +2,25 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui::Context;
-use ndms_export::{ExportError, ExportOptions, ExportReport};
+use ndms_export::{ExportError, ExportOptions, ExportProgress, ExportReport};
 use ndms_project::ProjectDocument;
 
 use crate::settings::Language;
+
+pub(crate) fn save_copy(
+    document: &ProjectDocument,
+    destination: &Path,
+    record_version: bool,
+) -> Result<ProjectDocument, String> {
+    if record_version {
+        ndms_history::save_version(document, destination, None).map_err(|error| error.to_string())
+    } else {
+        ndms_storage::save_as(document, destination).map_err(|error| error.to_string())
+    }
+}
 
 pub fn initial_path() -> Result<Option<PathBuf>, String> {
     let mut args = std::env::args_os().skip(1);
@@ -175,17 +187,19 @@ impl ExportMode {
         options: &ExportOptions,
         cancel: &AtomicBool,
         prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+        progress: impl FnMut(ExportProgress),
     ) -> Result<ExportReport, ExportError> {
         match self {
-            Self::Mix => {
-                ndms_export::export_mix_with_renderer(document, target, options, cancel, prepare)
-            }
-            Self::Stems => {
-                ndms_export::export_stems_with_renderer(document, target, options, cancel, prepare)
-            }
+            Self::Mix => ndms_export::export_mix_with_progress(
+                document, target, options, cancel, prepare, progress,
+            ),
+            Self::Stems => ndms_export::export_stems_with_progress(
+                document, target, options, cancel, prepare, progress,
+            ),
         }
     }
 
+    #[cfg(test)]
     pub fn write(
         self,
         document: &ProjectDocument,
@@ -204,6 +218,7 @@ pub struct ExportJob {
     pub destination: PathBuf,
     pub mode: ExportMode,
     cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<ExportProgress>>,
     incoming: mpsc::Receiver<Result<ExportReport, ExportError>>,
 }
 
@@ -222,15 +237,22 @@ impl ExportJob {
             destination,
             mode,
             cancel,
+            progress: Arc::new(Mutex::new(ExportProgress::Preparing)),
             incoming,
         };
         let worker_cancel = job.cancel.clone();
+        let worker_progress = job.progress.clone();
         let document = document.clone();
         let destination = job.destination.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("ndms-export".into())
             .spawn(move || {
+                let progress = |value| {
+                    if let Ok(mut latest) = worker_progress.lock() {
+                        *latest = value;
+                    }
+                };
                 let result = match hosted {
                     Some(plan)
                         if !plan.is_active() && (plan.has_custom() || plan.streams_wav()) =>
@@ -241,6 +263,7 @@ impl ExportJob {
                             &options,
                             &worker_cancel,
                             |doc, rate| plan.prepare_custom_offline(doc, rate),
+                            progress,
                         )
                     }
                     Some(plan) if plan.is_active() => {
@@ -255,6 +278,7 @@ impl ExportJob {
                                 &options,
                                 &worker_cancel,
                                 |doc, rate| plan.prepare_offline(doc, rate, &worker_cancel),
+                                progress,
                             )
                         }
                         #[cfg(not(any(
@@ -267,7 +291,14 @@ impl ExportJob {
                             ))
                         }
                     }
-                    _ => mode.write(&document, &destination, &options, &worker_cancel),
+                    _ => mode.write_with(
+                        &document,
+                        &destination,
+                        &options,
+                        &worker_cancel,
+                        |doc, rate| Ok(ndms_engine::Renderer::prepare(doc, rate)?),
+                        progress,
+                    ),
                 };
                 let _ = sender.send(result);
                 ctx.request_repaint();
@@ -281,6 +312,12 @@ impl ExportJob {
 
     pub fn cancelling(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn progress(&self) -> ExportProgress {
+        self.progress
+            .lock()
+            .map_or(ExportProgress::Preparing, |latest| *latest)
     }
 
     pub fn poll(&self) -> Option<Result<ExportReport, ExportError>> {

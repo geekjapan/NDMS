@@ -29,6 +29,7 @@ pub struct SessionTakePlan {
     pub kind: SessionTakeKind,
     pub rate: u32,
     pub capture_frame: u64,
+    pub count_in_frames: u64,
     pub start_frame: u64,
     pub stop_frame: Option<u64>,
     pub start_beat: f64,
@@ -58,6 +59,28 @@ impl SessionTakePlan {
         rate: u32,
         capture_frame: u64,
     ) -> Result<Self, SessionError> {
+        Self::at(session, track, scene, rate, capture_frame, None)
+    }
+
+    pub fn from_stop(
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+        rate: u32,
+        frame: u64,
+        count_in_frames: u64,
+    ) -> Result<Self, SessionError> {
+        Self::at(session, track, scene, rate, frame, Some(count_in_frames))
+    }
+
+    fn at(
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+        rate: u32,
+        capture_frame: u64,
+        count_in_frames: Option<u64>,
+    ) -> Result<Self, SessionError> {
         if rate == 0 {
             return Err(SessionError::InvalidEdit("invalid recording rate"));
         }
@@ -72,7 +95,7 @@ impl SessionTakePlan {
         let beat = tempo.frame_to_beat(capture_frame, rate);
         let transport = &project["session"];
         let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
-        let start_beat = if quant > 0.0 {
+        let start_beat = if quant > 0.0 && count_in_frames.is_none() {
             let nearest = (beat / quant).round() * quant;
             if tempo.beat_to_frame(nearest, rate) == capture_frame {
                 nearest
@@ -105,6 +128,14 @@ impl SessionTakePlan {
                 "recording length is below one frame",
             ));
         }
+        let count_in_frames = count_in_frames.unwrap_or_default();
+        if stop_frame
+            .unwrap_or(start_frame)
+            .checked_add(count_in_frames)
+            .is_none()
+        {
+            return Err(SessionError::InvalidEdit("recording clock overflow"));
+        }
         let rule = at_scene(&tracks[track_index]["sessionLandingRules"], scene);
         let destination = match rule["action"].as_u64() {
             Some(1) => Some((scene + 1) % scene_count(project)),
@@ -129,6 +160,7 @@ impl SessionTakePlan {
             kind,
             rate,
             capture_frame,
+            count_in_frames,
             start_frame,
             stop_frame,
             start_beat,

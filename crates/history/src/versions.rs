@@ -98,8 +98,14 @@ pub fn annotate_version(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let bundle = io::lock_directory(&root)?;
-        annotate_locked(&root, &bundle, expected, id, annotation, |_| Ok(()))
-            .map(|(index, ())| index)
+        edit_index_locked(
+            &root,
+            &bundle,
+            expected,
+            |index| annotate(index, id, annotation),
+            |_| Ok(()),
+        )
+        .map(|(index, ())| index)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -112,15 +118,11 @@ pub fn annotate_version(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn annotate_locked<T>(
-    root: &Path,
-    bundle: &File,
-    expected: &HistoryIndex,
+pub(super) fn annotate(
+    index: &mut HistoryIndex,
     id: &str,
     annotation: &VersionAnnotation,
-    after: impl FnOnce(bool) -> Result<T, HistoryError>,
-) -> Result<(HistoryIndex, T), HistoryError> {
-    let mut index = expected.clone();
+) -> Result<(), HistoryError> {
     let version = index
         .versions
         .iter_mut()
@@ -136,6 +138,70 @@ pub(super) fn annotate_locked<T>(
     if let Some(starred) = annotation.starred {
         version.starred = starred;
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn remove(index: &mut HistoryIndex, ids: &[String]) -> Result<(), HistoryError> {
+    let parents: HashMap<_, _> = index
+        .versions
+        .iter()
+        .map(|version| (version.id.as_str(), version.parent.as_deref()))
+        .collect();
+    let mut removed = HashMap::new();
+    for id in ids {
+        if index.head.as_ref() == Some(id) {
+            return Err(HistoryError::InvalidIndex(
+                "cannot remove the current version".into(),
+            ));
+        }
+        let parent = parents
+            .get(id.as_str())
+            .ok_or_else(|| HistoryError::UnknownVersion(id.clone()))?;
+        removed.insert(id.as_str(), *parent);
+    }
+
+    let mut nearest = HashMap::new();
+    let mut path = Vec::new();
+    let mut reparented = HashMap::new();
+    for version in &index.versions {
+        if removed.contains_key(version.id.as_str()) {
+            continue;
+        }
+        let mut parent = version.parent.as_deref();
+        while let Some(id) = parent {
+            if let Some(&cached) = nearest.get(id) {
+                parent = cached;
+                break;
+            }
+            let Some(&next) = removed.get(id) else { break };
+            path.push(id);
+            parent = next;
+        }
+        nearest.extend(path.drain(..).map(|id| (id, parent)));
+        if parent != version.parent.as_deref() {
+            reparented.insert(version.id.clone(), parent.map(str::to_owned));
+        }
+    }
+    let removed: HashSet<_> = removed.into_keys().map(str::to_owned).collect();
+    index.versions.retain_mut(|version| {
+        if let Some(parent) = reparented.remove(&version.id) {
+            version.parent = parent;
+            version.additional.remove("changes");
+        }
+        !removed.contains(&version.id)
+    });
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn edit_index_locked<T>(
+    root: &Path,
+    bundle: &File,
+    expected: &HistoryIndex,
+    edit: impl FnOnce(&mut HistoryIndex) -> Result<(), HistoryError>,
+    after: impl FnOnce(bool) -> Result<T, HistoryError>,
+) -> Result<(HistoryIndex, T), HistoryError> {
     let target = annotation::Index::open(root, bundle, false)?;
     #[cfg(test)]
     crate::working_copy::tests::pause("annotation-locked", root);
@@ -143,6 +209,8 @@ pub(super) fn annotate_locked<T>(
     if &parse_index(previous.as_deref())? != expected {
         return Err(HistoryError::Changed(root.join(INDEX)));
     }
+    let mut index = expected.clone();
+    edit(&mut index)?;
     let mut published = previous;
     let changed = &index != expected;
     if changed {

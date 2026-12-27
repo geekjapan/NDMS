@@ -34,13 +34,13 @@ impl Recording {
         let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
         if self.config.generation != plan.stamp.generation
             || self.config.sample_rate != plan.rate
-            || selected.start_frame != plan.start_frame
+            || selected.start_frame != plan.start_frame.saturating_add(plan.count_in_frames)
             || self.config.session_slots
         {
             return Err(RecordingError::Data("Session take timing"));
         }
         let timeline = Timeline::new(self.take_tempo(session.document())?, plan.rate);
-        let stop = selected.start_frame.saturating_add(selected.frame_count);
+        let stop = plan.start_frame.saturating_add(selected.frame_count);
         let length = plan
             .clip_length(&timeline.map, stop)
             .ok_or(RecordingError::Empty)?;
@@ -74,7 +74,7 @@ impl Recording {
                         .saturating_sub(plan.start_frame),
                 );
                 let span = Take {
-                    start_frame: selected.start_frame,
+                    start_frame: plan.start_frame,
                     frame_count,
                     capture_start: selected.capture_start,
                     audio: Vec::new(),
@@ -131,6 +131,16 @@ impl Recording {
         expected: Stamp,
         destination: &Path,
     ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
+        let (candidate, pass) = self.prepare_for_adoption(session, expected)?;
+        Ok((ndms_storage::save_as(&candidate, destination)?, pass))
+    }
+
+    /// Prepare the pass for a caller that publishes the bundle and its history together.
+    pub fn prepare_for_adoption(
+        &self,
+        session: &ProjectSession,
+        expected: Stamp,
+    ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
         let snapshot = session.preview(expected, &[])?;
         let document = snapshot.document();
         let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
@@ -170,7 +180,7 @@ impl Recording {
         let candidate = document
             .with_asset_roots(&roots)?
             .with_session_manifest(manifest)?;
-        Ok((ndms_storage::save_as(&candidate, destination)?, pass))
+        Ok((candidate, pass))
     }
 
     fn place_audio(

@@ -246,6 +246,12 @@ impl Device {
                 let delay = time.playback.saturating_duration_since(time.callback);
                 let frames = (delay.as_secs_f64() * f64::from(config.sample_rate)).round() as u32;
                 counters.latency_frames.store(frames, Relaxed);
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                counters.callback_host_time.store(
+                    crate::midi_host_time()
+                        .saturating_add(delay.as_nanos().min(u128::from(u64::MAX)) as u64),
+                    Relaxed,
+                );
                 write_output(
                     &mut endpoint,
                     output,

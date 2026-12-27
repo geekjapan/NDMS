@@ -143,7 +143,7 @@ impl AnalysisPanel {
             return;
         };
         let folder = assets.folder.clone();
-        self.start(ctx, Task::Analyze, move |job| {
+        self.start(ctx, Task::Convert, move |job| {
             let outcome = analyze_clip(source, kind, &folder, job);
             match outcome {
                 Err(ClipError::Analysis(error @ AnalysisError::Asset(_))) => {

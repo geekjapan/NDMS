@@ -103,6 +103,7 @@ input[type="checkbox"] { border-radius: var(--radius-switch); }
 .section-bar h2 { margin: 0 auto 0 0; }
 .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .55rem; }
 button.note { border-radius: var(--radius-cell); min-height: clamp(3rem, 15vw, 5.2rem); touch-action: none; user-select: none; -webkit-user-select: none; overflow-wrap: anywhere; padding-inline: .2rem; font-weight: 600; }
+.pad-roll:not(:empty) { display: block; font-size: .7rem; font-variant-numeric: tabular-nums; }
 button.note.lit, button.note.held { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 button.note.lit:not(.held) { opacity: .74; }
 .keys-bar { flex-wrap: wrap; justify-content: flex-start; }

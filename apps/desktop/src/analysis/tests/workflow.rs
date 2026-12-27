@@ -24,6 +24,7 @@ struct Panel {
 impl Panel {
     fn new() -> Self {
         let ui = Self::default();
+        crate::theme::install(&ui.ctx);
         ui.ctx.enable_accesskit();
         ui.ctx.style_mut(|style| style.animation_time = 0.0);
         ui
@@ -40,7 +41,9 @@ impl Panel {
         };
         self.ctx.run(input, |ctx| {
             let mut open = true;
-            self.open_project = self.panel.show(ctx, &mut open);
+            self.open_project = self
+                .panel
+                .show(ctx, &mut open, crate::settings::Language::English);
             assert!(open);
         })
     }
@@ -166,6 +169,37 @@ fn cancel_discards_a_late_successful_result() {
     assert!(paints(&frame, "analysis was cancelled"));
     assert!(paints(&frame, "1 editable notes detected."));
     assert!(paints(&frame, "Saved previous.nota"));
+}
+
+#[test]
+fn conversion_modal_shows_worker_progress_and_waits_for_cancellation() {
+    let mut ui = Panel::new();
+    let (started, active) = std::sync::mpsc::channel();
+    let (finish, pending) = std::sync::mpsc::channel();
+    ui.panel.start(&ui.ctx, Task::Convert, move |job| {
+        (job.progress)(ndms_analysis::Progress {
+            stage: Stage::Inference,
+            completed: 1,
+            total: 4,
+        });
+        started.send(()).unwrap();
+        pending.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(Completed::Analysis(Output::Midi(vec![])))
+    });
+    active.recv_timeout(Duration::from_secs(5)).unwrap();
+    ui.frame(None);
+    let frame = ui.frame(None);
+    assert!(paints(&frame, "Converting audio"));
+    assert!(paints(&frame, "Running the model"));
+    assert!(paints(&frame, "25%"));
+    ui.click(&frame, "Cancel operation");
+    let frame = ui.frame(None);
+    assert!(node(&frame, "Cancel operation").1.is_disabled());
+    assert!(paints(&frame, "Cancelling…"));
+    finish.send(()).unwrap();
+    let frame = ui.wait();
+    assert!(paints(&frame, "analysis was cancelled"));
+    assert!(ui.panel.output.is_none());
 }
 
 fn project_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -367,4 +401,25 @@ fn analysis_and_manual_inputs_stay_out_of_saved_desktop_preferences() {
         assert!(!value.contains(PATH_CANARY));
         assert!(!value.contains(QUERY_CANARY));
     }
+}
+
+#[test]
+fn replacement_cancels_the_previous_conversion_without_publishing_its_result() {
+    let ctx = egui::Context::default();
+    let mut app = crate::Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    let (finish, pending) = std::sync::mpsc::channel();
+    let (outcome, received) = std::sync::mpsc::channel();
+    app.analysis.start(&ctx, Task::Convert, move |job| {
+        pending.recv_timeout(Duration::from_secs(3)).unwrap();
+        outcome.send(job.cancellation.is_cancelled()).unwrap();
+        Ok(Completed::Analysis(Output::Midi(vec![])))
+    });
+    assert!(app.operation_modal_active());
+    app.request_transition(crate::Transition::New, &ctx);
+    finish.send(()).unwrap();
+    assert!(received.recv_timeout(Duration::from_secs(3)).unwrap());
+    app.analysis.poll_worker();
+    assert!(!app.operation_modal_active());
+    assert!(app.analysis.output.is_none());
+    assert!(app.analysis.error.is_none());
 }
