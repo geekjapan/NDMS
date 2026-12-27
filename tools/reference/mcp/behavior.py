@@ -2028,6 +2028,99 @@ def pinned_track_editing(session):
     }
 
 
+def pinned_section_editing(session):
+    track = session.call("add_instrument_track", kind=6)
+    for start in (1, 5):
+        clip = session.call("add_midi_clip", trackId=track, startBeat=start, lengthBeats=2)
+        session.call("add_notes", trackId=track, clipIndex=clip, notes=[
+            {"pitch": 60 + start, "start": 0.5, "length": 0.5, "velocity": 0.75},
+        ])
+
+    def read():
+        clips = session.track(track)["clips"]
+        return {"sections": session.call("list_sections"), "clips": [
+            {"startBeat": row["startBeat"], "lengthBeats": row["lengthBeats"],
+             "notes": session.call("get_clip_notes", trackId=track, clipIndex=row["index"])}
+            for row in sorted(clips, key=lambda row: row["startBeat"])
+        ]}
+
+    return {
+        "set_sections": observe_edit(session, lambda: session.call("set_sections", sections=[
+            {"startBeat": 0, "lengthBeats": 4, "name": "Synthetic A"},
+            {"startBeat": 4, "lengthBeats": 4, "name": "", "automatic": True},
+        ]), read),
+        "move_section": observe_edit(session, lambda: session.call(
+            "move_section", index=0, toBoundary=2), read),
+        "duplicate_section_with_content": observe_edit(session, lambda: session.call(
+            "duplicate_section_with_content", index=1), read),
+        "delete_section_with_content": observe_edit(session, lambda: session.call(
+            "delete_section_with_content", index=1), read),
+    }
+
+
+def pinned_note_replacement(session):
+    track = session.call("add_instrument_track", kind=6)
+    clip = session.call("add_midi_clip", trackId=track, startBeat=4, lengthBeats=4)
+    args = {"trackId": track, "clipIndex": clip}
+    session.call("add_notes", **args, notes=[
+        {"pitch": 61, "start": 0.5, "length": 0.5, "velocity": 0.75},
+    ])
+
+    def notes():
+        return session.call("get_clip_notes", **args)
+
+    return {
+        "set_clip_notes": observe_edit(session, lambda: session.call("set_clip_notes", **args, notes=[
+            {"pitch": 65, "start": 1.5, "length": 0.25, "velocity": 0.5},
+            {"pitch": 67, "start": 2.0, "length": 0.75, "velocity": 0.25},
+        ]), notes),
+        "clear_notes": observe_edit(session, lambda: session.call("clear_notes", **args), notes),
+    }
+
+
+def pinned_session_editing(session):
+    track = session.call("add_instrument_track", kind=6)
+    args = {"trackId": track, "scene": 0}
+    session.call("insert_scene", at=0)
+    session.call("add_session_midi_clip", **args, lengthBeats=4)
+
+    def notes():
+        return session.call("get_session_notes", **args)
+
+    def read():
+        snapshot = session.call("get_session")
+        return {
+            "sceneCount": snapshot["sceneCount"],
+            "scenes": [{key: row[key] for key in ("index", "name", "color")}
+                       for row in snapshot["scenes"]],
+            "slots": [
+                {**{key: row[key] for key in ("scene", "name", "color", "lengthBeats",
+                                              "launchMode", "legato", "loop", "velocityAmount")},
+                 "notes": session.call("get_session_notes", trackId=track, scene=row["scene"])}
+                for row in snapshot["filledSlots"] if row["trackId"] == track
+            ],
+        }
+
+    return {
+        "set_session_notes": observe_edit(session, lambda: session.call(
+            "set_session_notes", **args, notes=[
+                {"pitch": 63, "start": 0.5, "length": 0.5, "velocity": 0.75},
+            ]), notes),
+        "set_session_clip": observe_edit(session, lambda: session.call(
+            "set_session_clip", **args, name="Synthetic slot", color=6, launchMode="gate",
+            legato=True, loop=False, velocityAmount=0.5), read),
+        "set_scene": observe_edit(session, lambda: session.call(
+            "set_scene", scene=0, name="Synthetic scene", color=3), read),
+        "duplicate_scene": observe_edit(session, lambda: session.call("duplicate_scene", scene=0), read),
+        "move_scene": observe_edit(session, lambda: session.call("move_scene", **{"from": 1, "to": 3}), read),
+        "delete_scene": observe_edit(session, lambda: session.call("delete_scene", scene=3), read),
+        "copy_session_slot": observe_edit(session, lambda: session.call(
+            "copy_session_slot", srcTrackId=track, srcScene=0, dstTrackId=track, dstScene=2), read),
+        "clear_session_slot": observe_edit(session, lambda: session.call(
+            "clear_session_slot", trackId=track, scene=2), read),
+    }
+
+
 CASES = (
     (editing_history, "all", "baseline"),
     (session_launcher_settings, "all", "approved"),
@@ -2096,6 +2189,9 @@ CASES = (
     (approved_model_catalog, "all", "approved"),
     (pinned_midi_editing, "all", "baseline"),
     (pinned_track_editing, "all", "baseline"),
+    (pinned_section_editing, "all", "baseline"),
+    (pinned_note_replacement, "all", "baseline"),
+    (pinned_session_editing, "all", "approved"),
 )
 
 
@@ -2109,6 +2205,12 @@ ADDITIONAL_PINNED_EDITS = {
     "set_group_link", "get_group_link",
 }
 
+ARRANGEMENT_AND_SESSION_PINNED_EDITS = {
+    "set_sections", "move_section", "duplicate_section_with_content", "delete_section_with_content",
+    "set_clip_notes", "clear_notes", "set_session_notes", "set_session_clip", "set_scene",
+    "duplicate_scene", "move_scene", "delete_scene", "copy_session_slot", "clear_session_slot",
+}
+
 
 def compare_pinned_editing(reference, ndms):
     if reference is None:
@@ -2116,8 +2218,9 @@ def compare_pinned_editing(reference, ndms):
     equal(reference["nota_revision"], NOTA_REV)
     editing = reference["editing"]
     coverage = set(editing)
-    if coverage != ORIGINAL_PINNED_EDITS:
-        equal(coverage, ORIGINAL_PINNED_EDITS | ADDITIONAL_PINNED_EDITS)
+    previous_coverage = ORIGINAL_PINNED_EDITS | ADDITIONAL_PINNED_EDITS
+    if coverage not in (ORIGINAL_PINNED_EDITS, previous_coverage):
+        equal(coverage, previous_coverage | ARRANGEMENT_AND_SESSION_PINNED_EDITS)
     differences = {name: {"pinned": expected, "ndms": ndms.get(name)}
                    for name, expected in editing.items()
                    if name not in ndms or ndms[name] != expected}

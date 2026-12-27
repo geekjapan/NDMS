@@ -2,7 +2,13 @@
 
 import unittest
 
-from behavior import ADDITIONAL_PINNED_EDITS, NOTA_REV, ORIGINAL_PINNED_EDITS, compare_pinned_editing
+from behavior import (
+    ADDITIONAL_PINNED_EDITS,
+    ARRANGEMENT_AND_SESSION_PINNED_EDITS,
+    NOTA_REV,
+    ORIGINAL_PINNED_EDITS,
+    compare_pinned_editing,
+)
 
 
 def transcript(names, **editing):
@@ -48,6 +54,32 @@ class PinnedEditingTests(unittest.TestCase):
     def test_rejects_partial_expanded_reference(self):
         pinned = transcript(ORIGINAL_PINNED_EDITS | ADDITIONAL_PINNED_EDITS)
         del pinned["editing"]["add_audio_track"]
+
+        with self.assertRaises(ValueError):
+            compare_pinned_editing(pinned, pinned["editing"])
+
+    def test_compares_section_content_and_scene_metadata_after_redo(self):
+        names = ORIGINAL_PINNED_EDITS | ADDITIONAL_PINNED_EDITS | ARRANGEMENT_AND_SESSION_PINNED_EDITS
+        section = {"redo": {"clips": [{"startBeat": 9, "notes": [{"pitch": 61}]}]}}
+        scene = {"redo": {"scenes": [{"index": 3, "name": "Synthetic scene"}]}}
+        pinned = transcript(names, duplicate_section_with_content=section, move_scene=scene)
+        ndms = dict(pinned["editing"])
+        self.assertEqual(compare_pinned_editing(pinned, ndms)["matches"], sorted(names))
+
+        ndms["duplicate_section_with_content"] = {"redo": {"clips": []}}
+        ndms["move_scene"] = {"redo": {"scenes": [{"index": 1, "name": "Synthetic scene"}]}}
+        report = compare_pinned_editing(pinned, ndms)
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual(report["differences"], {
+            "duplicate_section_with_content": {
+                "pinned": section, "ndms": ndms["duplicate_section_with_content"],
+            },
+            "move_scene": {"pinned": scene, "ndms": ndms["move_scene"]},
+        })
+
+    def test_rejects_partial_arrangement_and_session_reference(self):
+        names = ORIGINAL_PINNED_EDITS | ADDITIONAL_PINNED_EDITS | ARRANGEMENT_AND_SESSION_PINNED_EDITS
+        pinned = transcript(names - {"clear_session_slot"})
 
         with self.assertRaises(ValueError):
             compare_pinned_editing(pinned, pinned["editing"])

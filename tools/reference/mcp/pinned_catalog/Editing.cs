@@ -3,6 +3,7 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Nota.Application.Samples;
 using Nota.Mcp;
 using Nota.Mcp.Tools;
 using Engine = Nota.Engine.Engine;
@@ -112,6 +113,9 @@ internal static class Editing
         }
         ObserveMidiEditing(observed, dispatch, refresh);
         ObserveTrackEditing(observed, dispatch, refresh);
+        ObserveSectionEditing(observed, dispatch, refresh);
+        ObserveNoteReplacement(observed, dispatch, refresh);
+        ObserveSessionEditing(observed, dispatch, refresh);
         return new { nota_revision = revision, native_sha256 = hash, editing = observed };
     }
 
@@ -177,6 +181,93 @@ internal static class Editing
         var link = ObserveStep(engine, project, async () => changed = await tracks.SetGroupLink(group, true), Linked);
         observed.Add("set_group_link", new { changed, history = link });
         observed.Add("get_group_link", Linked());
+    }
+
+    private static void ObserveSectionEditing(Dictionary<string, object> observed, IEngineDispatch dispatch, IArrangementRefresh refresh)
+    {
+        using var engine = new Engine();
+        var project = new ProjectTools(engine.Tracks, engine.Transport, engine.History, dispatch, refresh);
+        var instruments = new InstrumentTools(engine.Tracks, engine.Mixer, engine.Audio, engine.History, dispatch, refresh);
+        var midi = new MidiTools(engine.Tracks, engine.Transport, engine.Midi, engine.History, dispatch, refresh);
+        int track = instruments.AddInstrumentTrack(6).GetAwaiter().GetResult();
+        foreach (int start in new[] { 1, 5 })
+        {
+            int clip = midi.AddMidiClip(track, start, 2).GetAwaiter().GetResult();
+            midi.AddNotes(track, clip, [new(60 + start, 0.5, 0.5, 0.75f)]).GetAwaiter().GetResult();
+        }
+
+        object Read() => new
+        {
+            sections = project.ListSections().GetAwaiter().GetResult(),
+            clips = project.GetOverview().GetAwaiter().GetResult().Tracks.Single(row => row.Id == track)
+                .Clips.OrderBy(row => row.StartBeat).Select(row => new
+                {
+                    row.StartBeat, row.LengthBeats,
+                    notes = midi.GetClipNotes(track, row.Index).GetAwaiter().GetResult()
+                }).ToArray()
+        };
+        observed.Add("set_sections", ObserveStep(engine, project, () => project.SetSections([
+            new(0, 4, "Synthetic A"), new(4, 4, "", true)
+        ]), Read));
+        observed.Add("move_section", ObserveStep(engine, project, () => project.MoveSection(0, 2), Read));
+        observed.Add("duplicate_section_with_content", ObserveStep(engine, project, () => project.DuplicateSectionWithContent(1), Read));
+        observed.Add("delete_section_with_content", ObserveStep(engine, project, () => project.DeleteSectionWithContent(1), Read));
+    }
+
+    private static void ObserveNoteReplacement(Dictionary<string, object> observed, IEngineDispatch dispatch, IArrangementRefresh refresh)
+    {
+        using var engine = new Engine();
+        var project = new ProjectTools(engine.Tracks, engine.Transport, engine.History, dispatch, refresh);
+        var instruments = new InstrumentTools(engine.Tracks, engine.Mixer, engine.Audio, engine.History, dispatch, refresh);
+        var midi = new MidiTools(engine.Tracks, engine.Transport, engine.Midi, engine.History, dispatch, refresh);
+        int track = instruments.AddInstrumentTrack(6).GetAwaiter().GetResult();
+        int clip = midi.AddMidiClip(track, 4, 4).GetAwaiter().GetResult();
+        midi.AddNotes(track, clip, [new(61, 0.5, 0.5, 0.75f)]).GetAwaiter().GetResult();
+        MidiTools.Note[] Notes() => midi.GetClipNotes(track, clip).GetAwaiter().GetResult();
+        observed.Add("set_clip_notes", ObserveStep(engine, project, () => midi.SetClipNotes(track, clip, [
+            new(65, 1.5, 0.25, 0.5f), new(67, 2, 0.75, 0.25f)
+        ]), Notes));
+        observed.Add("clear_notes", ObserveStep(engine, project, () => midi.ClearNotes(track, clip), Notes));
+    }
+
+    private static void ObserveSessionEditing(Dictionary<string, object> observed, IEngineDispatch dispatch, IArrangementRefresh refresh)
+    {
+        using var engine = new Engine();
+        var project = new ProjectTools(engine.Tracks, engine.Transport, engine.History, dispatch, refresh);
+        var instruments = new InstrumentTools(engine.Tracks, engine.Mixer, engine.Audio, engine.History, dispatch, refresh);
+        var session = new SessionTools(engine.Tracks, engine.Session, engine.Recorder, engine.History,
+            new SampleProvenance(engine.Tracks), dispatch, refresh);
+        int track = instruments.AddInstrumentTrack(6).GetAwaiter().GetResult();
+        session.InsertScene(0).GetAwaiter().GetResult();
+        session.AddSessionMidiClip(track, 0, 4).GetAwaiter().GetResult();
+
+        SessionTools.Note[] Notes(int scene) => session.GetSessionNotes(track, scene).GetAwaiter().GetResult();
+        object Read()
+        {
+            var snapshot = session.GetSession().GetAwaiter().GetResult();
+            return new
+            {
+                snapshot.SceneCount,
+                scenes = snapshot.Scenes.Select(row => new { row.Index, row.Name, row.Color }).ToArray(),
+                slots = snapshot.FilledSlots.Where(row => row.TrackId == track).Select(row => new
+                {
+                    row.Scene, row.Name, row.Color, row.LengthBeats, row.LaunchMode, row.Legato,
+                    row.Loop, row.VelocityAmount, notes = Notes(row.Scene)
+                }).ToArray()
+            };
+        }
+
+        observed.Add("set_session_notes", ObserveStep(engine, project,
+            () => session.SetSessionNotes(track, 0, [new(63, 0.5, 0.5, 0.75f)]), () => Notes(0)));
+        observed.Add("set_session_clip", ObserveStep(engine, project, () => session.SetSessionClip(track, 0,
+            name: "Synthetic slot", color: 6, launchMode: "gate", legato: true, loop: false, velocityAmount: 0.5f), Read));
+        observed.Add("set_scene", ObserveStep(engine, project,
+            () => session.SetScene(0, name: "Synthetic scene", color: 3), Read));
+        observed.Add("duplicate_scene", ObserveStep(engine, project, () => session.DuplicateScene(0), Read));
+        observed.Add("move_scene", ObserveStep(engine, project, () => session.MoveScene(1, 3), Read));
+        observed.Add("delete_scene", ObserveStep(engine, project, () => session.DeleteScene(3), Read));
+        observed.Add("copy_session_slot", ObserveStep(engine, project, () => session.CopySessionSlot(track, 0, track, 2), Read));
+        observed.Add("clear_session_slot", ObserveStep(engine, project, () => session.ClearSessionSlot(track, 2), Read));
     }
 
     private sealed class SyncDispatch : IEngineDispatch
