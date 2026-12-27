@@ -257,7 +257,6 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
         true
     );
     assert!(!session.can_undo());
-    #[cfg(target_os = "macos")]
     assert!(app.scripts.mcp_publication().is_none());
     Ok(())
 }

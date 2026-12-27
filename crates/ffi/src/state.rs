@@ -359,7 +359,7 @@ impl Engine {
             history: History::default(),
             render_workers: Default::default(),
             meters: Meters::default(),
-            audio: crate::audio::AudioState::default(),
+            audio: crate::audio::AudioState::configured(),
             gamepad: crate::gamepad::Gamepad::default(),
             sample_loading: crate::sample_loading::SampleLoading::default(),
             warp_build: Default::default(),
@@ -2743,6 +2743,7 @@ impl Engine {
         let beat = beat.max(0.0);
         let position = ClockPosition::at_beat(&self.tempo, beat, self.rate)?;
         crate::recording::seek_audio(self, beat)?;
+        crate::transport::cancel_device_count_in(self);
         crate::recording::routed::clear_presses(&mut self.recording, true);
         self.move_playhead(position);
         self.stop_anchor = self.position;

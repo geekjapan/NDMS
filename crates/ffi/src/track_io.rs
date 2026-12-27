@@ -212,17 +212,25 @@ pub extern "C" fn nota_track_get_input(handle: *const NotaEngine, id: i32) -> i3
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_track_input_available(handle: *const NotaEngine, id: i32) -> i32 {
     access(handle, 0, 0, |engine| {
-        i32::from(
-            input_pick(engine, id)
-                .is_some_and(|(first, width)| first + width <= engine.track_io.test_input_channels),
-        )
+        i32::from(input_pick(engine, id).is_some_and(|(first, width)| {
+            if engine.track_io.test_input_channels != 0 {
+                first + width <= engine.track_io.test_input_channels
+            } else {
+                first + width <= engine.audio.input_count()
+                    && (first..first + width).all(|i| engine.audio.record_channel_available(i))
+            }
+        }))
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_audio_input_channel_count(handle: *const NotaEngine) -> i32 {
     access(handle, 0, 0, |engine| {
-        engine.track_io.test_input_channels as i32
+        if engine.track_io.test_input_channels != 0 {
+            engine.track_io.test_input_channels as i32
+        } else {
+            engine.audio.input_count() as i32
+        }
     })
 }
 
@@ -237,7 +245,9 @@ pub unsafe extern "C" fn nota_audio_input_channel_name(
 ) -> i32 {
     access(handle, 0, 0, |engine| {
         let count = engine.track_io.test_input_channels as i32;
-        let text = if (0..count).contains(&index) {
+        let text = if count == 0 {
+            engine.audio.input_name(index as usize).unwrap_or_default()
+        } else if (0..count).contains(&index) {
             format!("Test {}", index + 1)
         } else {
             String::new()
@@ -248,7 +258,13 @@ pub unsafe extern "C" fn nota_audio_input_channel_name(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_audio_input_probe(handle: *mut NotaEngine) -> i32 {
-    nota_audio_input_channel_count(handle)
+    access(handle, 0, 0, |engine| {
+        if engine.track_io.test_input_channels != 0 {
+            engine.track_io.test_input_channels as i32
+        } else {
+            engine.audio.probe_inputs() as i32
+        }
+    })
 }
 
 /// # Safety

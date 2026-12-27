@@ -47,7 +47,9 @@ pub(crate) struct Runtime {
     pub(super) loop_record_replace: bool,
 }
 
+#[derive(Clone, Copy)]
 struct CountIn {
+    device_frames_per_beat: Option<f64>,
     marker: MeterMarker,
     position: f64,
     beats: f64,
@@ -210,6 +212,45 @@ impl Runtime {
         Ok(())
     }
 
+    fn mix_count_in(
+        &mut self,
+        count: &mut CountIn,
+        frames_per_beat: f64,
+        rate: u32,
+        prefix: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+    ) {
+        for (index, frame) in prefix.iter_mut().enumerate() {
+            let position = count.position + index as f64 / frames_per_beat;
+            let pulse = position * f64::from(count.marker.pulses_per_bar())
+                / f64::from(count.marker.numerator);
+            let pulse = (pulse + 1e-9).floor() as u64;
+            if count.last_pulse != Some(pulse) {
+                self.trigger(count.marker.click_accent(pulse), rate);
+                count.last_pulse = Some(pulse);
+            }
+            self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
+        }
+        count.position += prefix.len() as f64 / frames_per_beat;
+    }
+
+    fn device_mixer(
+        &self,
+        mut count: CountIn,
+        rate: u32,
+        frames_per_beat: f64,
+    ) -> Box<ndms_realtime::CountInMixer> {
+        let mut voice = Self {
+            gain: self.gain,
+            destination: self.destination,
+            samples: self.samples.clone(),
+            ..Self::default()
+        };
+        Box::new(move |frames, cue| {
+            voice.mix_count_in(&mut count, frames_per_beat, rate, frames, cue)
+        })
+    }
+
     fn render(
         &mut self,
         engine: &mut Engine,
@@ -221,7 +262,10 @@ impl Runtime {
         }
         let mut leading = 0;
         let rate = engine.sample_rate();
-        if let Some(mut count) = self.count.take() {
+        if let Some(mut count) = self
+            .count
+            .take_if(|count| count.device_frames_per_beat.is_none())
+        {
             let frames_per_beat =
                 240.0 * f64::from(rate) / (engine.bpm() * f64::from(count.marker.denominator));
             let nominal = ((count.beats - count.position) * frames_per_beat).round() as usize;
@@ -229,18 +273,13 @@ impl Runtime {
             let prefix = &mut output[..leading];
             engine
                 .render_stopped_preview(prefix, cue.as_deref_mut().map(|cue| &mut cue[..leading]));
-            for (index, frame) in prefix.iter_mut().enumerate() {
-                let position = count.position + index as f64 / frames_per_beat;
-                let pulse = position * f64::from(count.marker.pulses_per_bar())
-                    / f64::from(count.marker.numerator);
-                let pulse = (pulse + 1e-9).floor() as u64;
-                if count.last_pulse != Some(pulse) {
-                    self.trigger(count.marker.click_accent(pulse), rate);
-                    count.last_pulse = Some(pulse);
-                }
-                self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
-            }
-            count.position += leading as f64 / frames_per_beat;
+            self.mix_count_in(
+                &mut count,
+                frames_per_beat,
+                rate,
+                prefix,
+                cue.as_deref_mut(),
+            );
             if leading == nominal {
                 engine.set_playing(true);
                 crate::recording::session::finish_count_in(engine)?;
@@ -431,10 +470,20 @@ pub extern "C" fn nota_transport_set_count_in(handle: *mut NotaEngine, bars: i32
 
 pub(crate) fn count_in_frames(engine: &Engine) -> usize {
     engine.transport_runtime.count.as_ref().map_or(0, |count| {
+        if count.device_frames_per_beat.is_some() {
+            return engine.runtime.count_in_remaining().unwrap_or_default() as usize;
+        }
         let frames_per_beat = 240.0 * f64::from(engine.sample_rate())
             / (engine.bpm() * f64::from(count.marker.denominator));
         ((count.beats - count.position).max(0.0) * frames_per_beat).round() as usize
     })
+}
+
+fn remaining_beats(engine: &Engine, count: &CountIn) -> f64 {
+    if let Some(frames_per_beat) = count.device_frames_per_beat {
+        return engine.runtime.count_in_remaining().unwrap_or_default() as f64 / frames_per_beat;
+    }
+    (count.beats - count.position).max(0.0)
 }
 
 pub(crate) fn record_position(engine: &Engine) -> f64 {
@@ -443,7 +492,7 @@ pub(crate) fn record_position(engine: &Engine) -> f64 {
         .count
         .as_ref()
         .map_or(0.0, |count| {
-            (count.beats - count.position).max(0.0) * 4.0 / f64::from(count.marker.denominator)
+            remaining_beats(engine, count) * 4.0 / f64::from(count.marker.denominator)
         });
     engine.position() - remaining
 }
@@ -459,21 +508,55 @@ pub(crate) fn start_count_in(engine: &mut Engine) -> Result<bool, NotaResult> {
     let meter = MeterMap::from_manifest(engine.document().manifest())
         .map_err(|_| NotaResult::InvalidArg)?;
     let marker = meter.at_beat(engine.position()).marker;
-    let runtime = &mut engine.transport_runtime;
-    runtime.playing_changed();
-    runtime.count = Some(CountIn {
+    let rate = engine.sample_rate();
+    let device_frames_per_beat = engine
+        .runtime
+        .has_output()
+        .then(|| 240.0 * f64::from(rate) / (engine.bpm() * f64::from(marker.denominator)));
+    let count = CountIn {
+        device_frames_per_beat,
         marker,
         position: 0.0,
         beats: f64::from(count_bars) * f64::from(marker.numerator),
         last_pulse: None,
-    });
+    };
+    if let Some(period) = device_frames_per_beat {
+        let mixer = engine.transport_runtime.device_mixer(count, rate, period);
+        engine
+            .runtime
+            .start_count_in((count.beats * period).round() as u64, mixer)?;
+    }
+    engine.transport_runtime.playing_changed();
+    engine.transport_runtime.count = Some(count);
     Ok(true)
+}
+
+fn counting_on_device(engine: &Engine) -> bool {
+    engine
+        .transport_runtime
+        .count
+        .is_some_and(|count| count.device_frames_per_beat.is_some())
+}
+
+pub(crate) fn sync_device_count_in(engine: &mut Engine) -> Result<(), NotaResult> {
+    if counting_on_device(engine) && engine.runtime.count_in_remaining() == Some(0) {
+        engine.set_playing(true);
+        crate::recording::session::finish_count_in(engine)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn cancel_device_count_in(engine: &mut Engine) {
+    if counting_on_device(engine) {
+        engine.set_playing(false);
+    }
 }
 
 pub(crate) fn cancel_count_in(engine: &mut Engine) -> bool {
     if engine.transport_runtime.count.is_none() {
         return false;
     }
+    cancel_device_count_in(engine);
     engine.transport_runtime.playing_changed();
     true
 }
@@ -495,7 +578,7 @@ pub extern "C" fn nota_transport_count_in_beats(handle: *const NotaEngine) -> f6
             .transport_runtime
             .count
             .as_ref()
-            .map_or(0.0, |count| (count.beats - count.position).max(0.0))
+            .map_or(0.0, |count| remaining_beats(engine, count))
     })
 }
 

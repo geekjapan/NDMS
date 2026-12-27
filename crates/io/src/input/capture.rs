@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use super::blocks::BlockProducer;
 use super::{InputClock, InputMonitor, InputProblem, InputRoute, InputStatus};
 use crate::IoError;
 use std::sync::{
@@ -89,6 +90,7 @@ pub(super) struct Capture {
     device_start: Option<i64>,
     routes: Vec<InputRoute>,
     monitor: Option<InputMonitor>,
+    blocks: Option<BlockProducer>,
 }
 
 impl Capture {
@@ -116,10 +118,24 @@ impl Capture {
             device_start: None,
             routes,
             monitor,
+            blocks: None,
         })
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn with_blocks(channels: u16, blocks: BlockProducer) -> Self {
+        Self {
+            state: Arc::new(State::new(0)),
+            channels: usize::from(channels),
+            generation: 0,
+            timeline_start: 0,
+            device_start: None,
+            routes: Vec::new(),
+            monitor: None,
+            blocks: Some(blocks),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(super) fn process(
         &mut self,
         device_frame: Option<i64>,
@@ -160,19 +176,31 @@ impl Capture {
             return;
         };
 
+        let gap = start - next;
+        if self
+            .blocks
+            .as_ref()
+            .is_some_and(|blocks| gap > blocks.capacity_frames(self.channels))
+        {
+            self.state.fail(InputProblem::CaptureClock);
+            return;
+        }
+
         if let Some(host_time) = host_time.filter(|time| *time != 0)
             && self.state.host_time.load(Relaxed) == 0
         {
             self.state.anchor_frame.store(start, Relaxed);
             self.state.host_time.store(host_time, Release);
         }
-        self.state
-            .device_lost_frames
-            .fetch_add(start - next, Relaxed);
+        self.state.device_lost_frames.fetch_add(gap, Relaxed);
 
         match samples {
             Ok(data) if data.len() == frames.saturating_mul(self.channels) => {
-                self.publish(start, frames, data, convert);
+                if let Some(blocks) = &mut self.blocks {
+                    blocks.publish(data, self.channels, gap as usize, convert);
+                } else {
+                    self.publish(start, frames, data, convert);
+                }
             }
             Ok(_) => {
                 self.state
@@ -261,6 +289,121 @@ mod tests {
 
     fn count_heap_operation() {
         let _ = CAPTURE_HEAP_OPS.try_with(|count| count.set(count.get().map(|count| count + 1)));
+    }
+
+    #[test]
+    fn native_blocks_preserve_interleaving_and_retain_only_the_contiguous_prefix() {
+        use crate::input::blocks;
+
+        assert!(matches!(
+            blocks::channel(3, 0),
+            Err(IoError::InputBufferSize)
+        ));
+        assert!(matches!(
+            blocks::channel(3, usize::MAX),
+            Err(IoError::InputBufferSize)
+        ));
+        let (producer, mut blocks) = blocks::channel(3, 3).unwrap();
+        let mut capture = Capture::with_blocks(3, producer);
+        assert_eq!(blocks.channels(), 3);
+        let mut dst = [-1.0; 7];
+        assert_eq!(blocks.read(&mut dst), 0);
+
+        CAPTURE_HEAP_OPS.set(Some(0));
+        capture.process_samples(Some(20), None, 2, Ok(&[1i16, 2, 3, 4, 5, 6]), f32::from);
+        assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
+        assert_eq!(blocks.available_frames(), 2);
+        assert_eq!(blocks.read(&mut dst[..2]), 0);
+        assert_eq!(blocks.read(&mut dst[..4]), 1);
+        assert_eq!(dst, [1.0, 2.0, 3.0, -1.0, -1.0, -1.0, -1.0]);
+
+        CAPTURE_HEAP_OPS.set(Some(0));
+        capture.process(
+            Some(22),
+            None,
+            3,
+            Ok(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]),
+        );
+        assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
+        assert_eq!(blocks.lost_frames(), 1);
+        assert_eq!(blocks.read(&mut dst), 2);
+        assert_eq!(dst, [4.0, 5.0, 6.0, 7.0, 8.0, 9.0, -1.0]);
+        capture.process(Some(25), None, 1, Ok(&[16.0, 17.0, 18.0]));
+        assert_eq!(blocks.lost_frames(), 2);
+
+        drop(capture);
+        assert_eq!(blocks.read(&mut dst), 1);
+        assert_eq!(dst[..3], [10.0, 11.0, 12.0]);
+        assert_eq!(blocks.read(&mut dst), 0);
+    }
+
+    #[test]
+    fn native_blocks_keep_device_gap_separate_from_queue_overflow() {
+        use crate::input::blocks;
+
+        let (producer, mut blocks) = blocks::channel(2, 130).unwrap();
+        let mut capture = Capture::with_blocks(2, producer);
+        capture.process(Some(100), None, 1, Ok(&[1.0, -1.0]));
+        let mut dst = [f32::NAN; 260];
+        assert_eq!(blocks.read(&mut dst[..2]), 1);
+        assert_eq!(dst[..2], [1.0, -1.0]);
+
+        CAPTURE_HEAP_OPS.set(Some(0));
+        capture.process(Some(229), None, 1, Ok(&[2.0, -2.0]));
+        capture.process(Some(230), None, 1, Ok(&[3.0, -3.0]));
+        assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
+
+        assert_eq!(blocks.available_frames(), 130);
+        assert_eq!(blocks.read(&mut dst), 130);
+        assert_eq!(dst[..256], [0.0; 256]);
+        assert_eq!(dst[256..], [2.0, -2.0, 3.0, -3.0]);
+        assert_eq!(blocks.lost_frames(), 0);
+        let status = capture.state.status();
+        assert_eq!(status.device_lost_frames, 128);
+        assert_eq!(blocks.gap_events(), 1);
+        assert_eq!(status.next_frame, 131);
+        assert_eq!(status.problem, None);
+    }
+
+    #[test]
+    fn native_blocks_reject_unbounded_clock_gap_and_retain_buffered_audio() {
+        use crate::input::blocks;
+
+        let (producer, mut blocks) = blocks::channel(1, 4).unwrap();
+        let mut capture = Capture::with_blocks(1, producer);
+        capture.process(Some(0), None, 1, Ok(&[1.0]));
+        capture.process(Some(i64::MAX), None, 1, Ok(&[2.0]));
+        capture.process(Some(1), None, 1, Ok(&[3.0]));
+
+        let mut dst = [f32::NAN; 4];
+        assert_eq!(blocks.read(&mut dst), 1);
+        assert_eq!(dst[0], 1.0);
+        assert_eq!(blocks.lost_frames(), 0);
+        let status = capture.state.status();
+        assert_eq!(status.device_lost_frames, 0);
+        assert_eq!(status.next_frame, 1);
+        assert_eq!(status.problem, Some(InputProblem::CaptureClock));
+    }
+
+    #[test]
+    fn native_blocks_keep_the_aligned_prefix_when_a_gap_contributes_to_overflow() {
+        use crate::input::blocks;
+
+        let (producer, mut blocks) = blocks::channel(2, 4).unwrap();
+        let mut capture = Capture::with_blocks(2, producer);
+        capture.process(Some(20), None, 1, Ok(&[1.0, -1.0]));
+        capture.process(Some(23), None, 2, Ok(&[2.0, -2.0, 3.0, -3.0]));
+
+        let mut dst = [f32::NAN; 8];
+        assert_eq!(blocks.read(&mut dst), 4);
+        assert_eq!(dst, [1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 2.0, -2.0]);
+        assert_eq!(blocks.lost_frames(), 1);
+        assert_eq!(capture.state.status().device_lost_frames, 2);
+
+        capture.process(Some(25), None, 1, Ok(&[4.0, -4.0]));
+        assert_eq!(blocks.available_frames(), 0);
+        assert_eq!(blocks.lost_frames(), 2);
+        assert_eq!(capture.state.status().next_frame, 6);
     }
 
     #[test]

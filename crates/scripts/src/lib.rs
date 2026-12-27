@@ -9,6 +9,9 @@ mod listeners;
 mod patch;
 pub use patch::validate_tool_patch;
 mod process;
+#[cfg(all(windows, feature = "worker"))]
+#[doc(hidden)]
+pub use process::windows::serve_windows_worker;
 mod project_view;
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,

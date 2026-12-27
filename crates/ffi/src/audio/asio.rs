@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// No ASIO SDK or backend is linked by ndms-io.
+// The native ASIO driver ABI is available only on 64-bit Windows.
 
 use std::ffi::c_char;
 use std::ptr;

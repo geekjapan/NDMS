@@ -28,7 +28,6 @@ mod preview;
 mod recorder;
 mod samples;
 mod scene_capture;
-#[cfg(target_os = "macos")]
 mod script_tools;
 
 const SESSION_ACTIONS: &[SessionActionKind] = &[
@@ -59,11 +58,8 @@ pub(super) struct Grants {
     appearance: appearance::Reviews,
     preview: preview::Reviews,
     scene_capture: Option<HostRequest>,
-    #[cfg(target_os = "macos")]
     script_drafts: bool,
-    #[cfg(target_os = "macos")]
     javascript_checks: script_tools::JavaScriptChecks,
-    #[cfg(target_os = "macos")]
     script_project: Option<u64>,
     samples: samples::Reviews,
     multisample: multisample::Reviews,
@@ -84,7 +80,6 @@ pub(super) struct Grants {
 impl Grants {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, server: &mut McpServer) {
         self.midi.show(ui, server);
-        #[cfg(target_os = "macos")]
         if server.has_toolset("scripting") {
             ui.checkbox(
                 &mut self.script_drafts,
@@ -252,7 +247,6 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
 
 impl Desktop {
     pub(super) fn stop_mcp(&mut self) {
-        #[cfg(target_os = "macos")]
         {
             self.scripts.clear_mcp_publication();
             self.scripts.clear_mcp_source_share();
@@ -331,7 +325,6 @@ impl Desktop {
         self.mcp.host.presets.sync(server, &self.browser);
         #[cfg(unix)]
         self.mcp.host.mosaic.sync(server, session.stamp())?;
-        #[cfg(target_os = "macos")]
         {
             let generation = session.stamp().generation;
             if self.mcp.host.script_project.replace(generation) != Some(generation) {
@@ -423,7 +416,6 @@ impl Desktop {
             }
             HostAction::SavePreset(_) => self.mcp.host.presets.submit(request, &workspace.session),
             HostAction::ScriptDraft(_) => {
-                #[cfg(target_os = "macos")]
                 {
                     if self.mcp.host.script_drafts {
                         if matches!(

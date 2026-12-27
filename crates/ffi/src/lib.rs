@@ -33,6 +33,7 @@ mod runtime;
 mod sample_loading;
 mod sections;
 mod session;
+mod settings;
 mod state;
 mod telemetry;
 mod timeline_selftests;
@@ -519,8 +520,7 @@ pub extern "C" fn nota_transport_play(handle: *mut NotaEngine) -> NotaResult {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_transport_stop(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
-        let result =
-            automation::write::finish(engine).and_then(|()| recording::finish_transport(engine));
+        let result = recording::finish_transport(engine);
         recording::session::clear_landing(engine);
         recording::session::cancel_count_in(engine);
         engine.stop_transport();

@@ -133,6 +133,8 @@ fn script_cancel_click_reaps_worker_and_preserves_history() {
         &ctx,
         Some(button(&nodes, "Approve these bytes")),
     );
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    assert!(panel.review.as_ref().unwrap().approval.is_some());
     assert!(workers().is_empty());
 
     for history in [false, true] {

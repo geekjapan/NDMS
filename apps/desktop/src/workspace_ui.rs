@@ -53,7 +53,7 @@ impl Desktop {
             self.welcome(ctx, actions);
         }
         if self.modal.is_none()
-            && let Some(settings) = self.devices.show(
+            && let Some(action) = self.devices.show(
                 ctx,
                 &self.playback,
                 self.workspace.as_ref().map(|ws| &ws.session),
@@ -61,7 +61,7 @@ impl Desktop {
                 &mut self.midi_monitor,
             )
         {
-            actions.push(Action::Connect(settings));
+            actions.push(action);
         }
         if self.modal.is_none() {
             if let Some(path) = self.analysis.show(ctx, &mut self.analysis_visible) {
@@ -79,7 +79,6 @@ impl Desktop {
             if !self.settings.is_open() && !self.mosaic_import_window(ctx) {
                 self.mcp_reviews(ctx);
             }
-            #[cfg(target_os = "macos")]
             self.scripts_window(ctx, actions);
             self.connections_windows(ctx, actions);
             let can_switch = !self.playback.playing
@@ -248,7 +247,6 @@ impl Desktop {
                             self.downloads_visible = true;
                             ui.close();
                         }
-                        #[cfg(target_os = "macos")]
                         menu(
                             ui,
                             tr("Scripts…"),
@@ -349,7 +347,7 @@ impl Desktop {
                     }
                     if let Some(workspace) = &self.workspace {
                         self.recording
-                            .show(ui, Some(workspace), self.playback.playing, actions);
+                            .show(ui, Some(workspace), &self.playback, actions);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -817,7 +815,6 @@ impl Desktop {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn scripts_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let Some(workspace) = &self.workspace else {
             return;

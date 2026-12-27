@@ -12,13 +12,11 @@ mod files;
 #[cfg(target_os = "macos")]
 mod mac_quit;
 mod mcp_host;
-#[cfg(target_os = "macos")]
 mod mcp_scripts;
 mod midi_monitor;
 mod mixer;
 mod playback;
 mod record;
-#[cfg(target_os = "macos")]
 mod scripting;
 mod settings;
 mod song;
@@ -212,9 +210,7 @@ enum Action {
     },
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
-    #[cfg(target_os = "macos")]
     OpenScripts,
-    #[cfg(target_os = "macos")]
     Script(scripting::ScriptAction),
     PlayStop,
     Stop,
@@ -232,6 +228,10 @@ enum Action {
     Recovery,
     History,
     Connect(ndms_io::OutputSettings),
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    ConnectAsio(playback::AsioSelection),
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    AsioControlPanel,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -272,7 +272,6 @@ struct McpSettings {
     host: mcp_host::Grants,
     error: Option<String>,
     server: Option<McpServer>,
-    #[cfg(target_os = "macos")]
     scripts: mcp_scripts::McpScripts,
 }
 
@@ -286,7 +285,6 @@ impl Default for McpSettings {
             host: Default::default(),
             error: None,
             server: None,
-            #[cfg(target_os = "macos")]
             scripts: mcp_scripts::McpScripts::default(),
         }
     }
@@ -345,9 +343,7 @@ struct Desktop {
         )
     ))]
     pending_binary: Option<PendingBinarySelection>,
-    #[cfg(target_os = "macos")]
     scripts: scripting::ScriptPanel,
-    #[cfg(target_os = "macos")]
     scripts_visible: bool,
     detached: bool,
     show_mixer: bool,
@@ -469,9 +465,7 @@ impl Desktop {
                 )
             ))]
             pending_binary: None,
-            #[cfg(target_os = "macos")]
             scripts: scripting::ScriptPanel::default(),
-            #[cfg(target_os = "macos")]
             scripts_visible: false,
             detached: false,
             show_mixer: true,
@@ -549,7 +543,6 @@ impl Desktop {
         self.editor_visible = false;
         self.view = View::Arrangement;
         self.studio = studio::StudioState::default();
-        #[cfg(target_os = "macos")]
         self.scripts.reset();
         self.workspace = Some(Workspace::new(
             document,
@@ -674,7 +667,6 @@ impl Desktop {
             Transition::Quit => {
                 self.browser.cancel_or_reset();
                 self.reset_connections();
-                #[cfg(target_os = "macos")]
                 self.scripts.reset();
                 #[cfg(any(
                     target_os = "macos",
@@ -797,7 +789,6 @@ impl Desktop {
         match adopted {
             Ok(()) => {
                 self.browser.cancel_or_reset();
-                #[cfg(target_os = "macos")]
                 self.scripts.reset();
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
@@ -1028,9 +1019,7 @@ impl Desktop {
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
         };
-        #[cfg(target_os = "macos")]
         let published = self.scripts.mcp_publication();
-        #[cfg(target_os = "macos")]
         if let Err(error) = self
             .mcp
             .scripts
@@ -1053,7 +1042,6 @@ impl Desktop {
             let tempo = &workspace.song.tempo;
             let playback = &mut self.playback;
             let before = workspace.session.stamp();
-            #[cfg(target_os = "macos")]
             let scripts = &mut self.mcp.scripts;
             let mut host_requests = Vec::new();
             server.poll_with_host_requests(
@@ -1078,14 +1066,10 @@ impl Desktop {
                     })
                 },
                 |session, invocation| {
-                    #[cfg(target_os = "macos")]
                     scripts.submit(session, invocation, ctx);
-                    #[cfg(not(target_os = "macos"))]
-                    invocation.finish(Err("No user tool published.".into()), session.stamp());
                 },
                 |_, request| host_requests.push(request),
             );
-            #[cfg(target_os = "macos")]
             scripts.finish(&mut workspace.session);
             if workspace.session.stamp() != before {
                 self.revision_changed(ctx);
@@ -1095,7 +1079,6 @@ impl Desktop {
             }
         } else if self.modal.is_none() && self.recording.capturing() && self.after_export.is_none()
         {
-            #[cfg(target_os = "macos")]
             self.mcp.scripts.cancel_run();
             let mut host_requests = Vec::new();
             server.poll_during_session_recording(
@@ -1110,7 +1093,6 @@ impl Desktop {
                 self.route_mcp_request(ctx, request);
             }
         } else {
-            #[cfg(target_os = "macos")]
             self.mcp.scripts.cancel_run();
         }
         ctx.request_repaint_after(Duration::from_millis(25));
@@ -1202,7 +1184,6 @@ impl Desktop {
                     | Action::ReenableAutomation
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
-                    | Action::Connect(_)
                     | Action::Save
                     | Action::SaveAs { .. }
                     | Action::PlayStop
@@ -1379,9 +1360,7 @@ impl Desktop {
                 }
             }
             Action::Recording(action) => self.recording_action(action, ctx),
-            #[cfg(target_os = "macos")]
             Action::OpenScripts => self.scripts_visible = true,
-            #[cfg(target_os = "macos")]
             Action::Script(action) => {
                 if let Some(workspace) = &mut self.workspace
                     && self.scripts.dispatch(action, &mut workspace.session, ctx)
@@ -1508,8 +1487,33 @@ impl Desktop {
                     Err(error) => self.error("Could not read version history", error),
                 }
             }
+            #[cfg(all(windows, target_pointer_width = "64"))]
+            Action::ConnectAsio(selection) => {
+                if self.recording.capturing() {
+                    self.status("Finish recording before changing the audio output.");
+                } else if let Some(workspace) = &self.workspace {
+                    let result = self
+                        .playback
+                        .connect_asio(ctx, &workspace.session, selection);
+                    self.recording.sync_asio_input(self.playback.asio_input());
+                    match result {
+                        Ok(()) => self.notice = None,
+                        Err(error) => self.error("Could not connect audio output", error),
+                    }
+                }
+            }
+            #[cfg(all(windows, target_pointer_width = "64"))]
+            Action::AsioControlPanel => {
+                if self.recording.capturing() {
+                    self.status("Finish recording before opening the ASIO control panel.");
+                } else if let Err(error) = self.playback.open_asio_panel() {
+                    self.error("Could not open the ASIO control panel", error);
+                }
+            }
             Action::Connect(settings) => {
-                if let Some(workspace) = &self.workspace {
+                if self.recording.capturing() {
+                    self.status("Finish recording before changing the audio output.");
+                } else if let Some(workspace) = &self.workspace {
                     match self.playback.connect(ctx, &workspace.session, settings) {
                         Ok(()) if self.playback.preparing => self.notice = None,
                         Ok(()) => self.status("Audio output connected"),
@@ -1524,7 +1528,6 @@ impl Desktop {
         // A collapsed Assistant skips its egui body when recording starts.
         self.assistant
             .sync_manual_search(self.recording.capturing());
-        #[cfg(target_os = "macos")]
         if !self.scripts_visible
             || self.modal.is_some()
             || self.exit_approved
@@ -1543,7 +1546,6 @@ impl Desktop {
         let import = self
             .browser
             .pump(ctx, &mut workspace.session, track, self.playback.beat);
-        #[cfg(target_os = "macos")]
         self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
@@ -1709,12 +1711,18 @@ impl Desktop {
             }
             let previous = workspace.session.stamp();
             let end_beat = workspace.end_beat();
-            self.playback
-                .tick(ctx, &mut workspace.session, &workspace.song.tempo, end_beat);
+            self.playback.tick(
+                ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                end_beat,
+                self.recording.capturing(),
+            );
             if previous != workspace.session.stamp() {
                 self.revision_changed(ctx);
             }
         }
+        self.recording.sync_asio_input(self.playback.asio_input());
         self.recording_tick(ctx);
         if !self.recording.session_capture() {
             while let Some(event) = self.playback.recording_session_event() {
@@ -1915,7 +1923,6 @@ impl eframe::App for Desktop {
         self.poll_panels(ctx);
         if let Some(workspace) = &self.workspace {
             let mut previews = Vec::new();
-            #[cfg(target_os = "macos")]
             previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {

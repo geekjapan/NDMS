@@ -10,8 +10,13 @@ mod backend;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 #[path = "input/cpal.rs"]
 mod backend;
+mod blocks;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 mod capture;
+pub use blocks::InputBlocks;
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod asio;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,15 +118,23 @@ pub struct InputStatus {
 
 pub struct InputDevice {
     config: InputConfig,
-    #[cfg(target_os = "macos")]
-    native_id: u32,
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    native: backend::Device,
+    device: Device,
+}
+
+enum Device {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    Native(backend::Device),
+    #[cfg(any(target_os = "windows", test))]
+    Asio(std::sync::Arc<asio::Active>),
 }
 
 impl InputDevice {
     /// Inspects the specified device without creating an input stream or requesting permission.
     pub fn select(device_id: &str) -> Result<Self, IoError> {
+        #[cfg(any(target_os = "windows", test))]
+        if device_id.starts_with("asio:") {
+            return asio::select(device_id);
+        }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             backend::select(device_id)
@@ -156,46 +169,106 @@ impl InputDevice {
         routes: Vec<InputRoute>,
         monitor: Option<InputMonitor>,
     ) -> Result<Input, IoError> {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
         {
-            backend::start(self, generation, start_frame, routes, monitor)
+            #[cfg(any(target_os = "windows", test))]
+            if let Device::Asio(active) = &self.device
+                && (routes.iter().any(|r| !active.accepts(r.channels))
+                    || monitor
+                        .as_ref()
+                        .is_some_and(|m| !active.accepts(m.channels)))
+            {
+                return Err(IoError::InvalidInputRoutes);
+            }
+            let capture = capture::Capture::new(
+                self.config.channels,
+                generation,
+                start_frame,
+                routes,
+                monitor,
+            )?;
+            self.start_capture(capture)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
         {
             let _ = (generation, start_frame, routes, monitor);
             Err(IoError::InputUnsupported)
         }
     }
+
+    /// Start recording all physical channels as interleaved frames.
+    /// Call only after the user explicitly starts recording.
+    pub fn start_blocks(self, capacity_frames: usize) -> Result<(Input, InputBlocks), IoError> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+        {
+            let channels = self.config.channels;
+            let (producer, blocks) = blocks::channel(channels, capacity_frames)?;
+            let input = self.start_capture(capture::Capture::with_blocks(channels, producer))?;
+            Ok((input, blocks))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
+        {
+            let _ = capacity_frames;
+            Err(IoError::InputUnsupported)
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    fn start_capture(self, capture: capture::Capture) -> Result<Input, IoError> {
+        let stream = match self.device {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            Device::Native(device) => Stream::Native(backend::start(device, self.config, capture)?),
+            #[cfg(any(target_os = "windows", test))]
+            Device::Asio(device) => Stream::Asio(device.start(capture)?),
+        };
+        Ok(Input { stream })
+    }
 }
 
 pub struct Input {
+    stream: Stream,
+}
+
+enum Stream {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    stream: backend::Stream,
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    unavailable: std::convert::Infallible,
+    Native(backend::Stream),
+    #[cfg(any(target_os = "windows", test))]
+    Asio(asio::Stream),
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
+    Unavailable(std::convert::Infallible),
 }
 
 impl Input {
     pub fn status(&self) -> InputStatus {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        {
-            self.stream.status()
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        {
-            match self.unavailable {}
+        match &self.stream {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            Stream::Native(stream) => stream.status(),
+            #[cfg(any(target_os = "windows", test))]
+            Stream::Asio(stream) => stream.status(),
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux",
+                test
+            )))]
+            Stream::Unavailable(never) => match *never {},
         }
     }
 
     /// Stop and release the native producer before finalizing the recorder.
     pub fn stop(self) -> Result<InputStatus, IoError> {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        {
-            self.stream.stop()
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        {
-            match self.unavailable {}
+        match self.stream {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            Stream::Native(stream) => stream.stop(),
+            #[cfg(any(target_os = "windows", test))]
+            Stream::Asio(stream) => Ok(stream.stop()),
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux",
+                test
+            )))]
+            Stream::Unavailable(never) => match never {},
         }
     }
 }

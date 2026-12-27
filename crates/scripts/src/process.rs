@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::{self, Read, Write};
+use std::io;
+use std::io::Read;
+#[cfg(not(windows))]
+use std::io::Write;
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
 use std::thread;
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
 use crate::ScriptError;
-use crate::wire::{MAX_REQUEST, MAX_RESPONSE, Outcome, Request};
+#[cfg(not(windows))]
+use crate::wire::MAX_RESPONSE;
+use crate::wire::{MAX_REQUEST, Outcome, Request};
+
+#[cfg(windows)]
+pub(crate) mod windows;
 
 pub(crate) fn evaluate(
     executable: &Path,
@@ -19,6 +30,22 @@ pub(crate) fn evaluate(
     if request.len() > MAX_REQUEST {
         return Err(ScriptError::Input("script request exceeds its size limit"));
     }
+    #[cfg(windows)]
+    let response = windows::run_worker(executable, &request, timeout, &check)?;
+    #[cfg(not(windows))]
+    let response = run_worker(executable, request, timeout, &check)?;
+    check()?;
+    let response: serde_json::Value = serde_json::from_slice(&response)?;
+    Ok(serde_json::from_value(response)?)
+}
+
+#[cfg(not(windows))]
+fn run_worker(
+    executable: &Path,
+    request: Vec<u8>,
+    timeout: Duration,
+    check: &impl Fn() -> Result<(), ScriptError>,
+) -> Result<Vec<u8>, ScriptError> {
     let start = Instant::now();
     let mut child = Worker(
         Command::new(executable)
@@ -67,12 +94,9 @@ pub(crate) fn evaluate(
         write
             .join()
             .map_err(|_| io::Error::other("request writer panicked"))??;
-        let response = read
+        Ok(read
             .join()
-            .map_err(|_| io::Error::other("response reader panicked"))??;
-        check()?;
-        let response: serde_json::Value = serde_json::from_slice(&response)?;
-        Ok(serde_json::from_value(response)?)
+            .map_err(|_| io::Error::other("response reader panicked"))??)
     })
 }
 
@@ -120,13 +144,56 @@ pub(crate) fn read_bounded(reader: impl Read, max: usize) -> io::Result<Vec<u8>>
     Ok(bytes)
 }
 
+#[cfg(not(windows))]
 struct Worker(Child);
 
+#[cfg(not(windows))]
 impl Drop for Worker {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
             self.0.kill().ok();
             self.0.wait().ok();
         }
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "worker")))]
+fn read_windows_frame(mut input: impl Read) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_REQUEST {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "script request exceeds its size limit",
+        ));
+    }
+    let mut bytes = vec![0; length];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::read_windows_frame;
+
+    #[test]
+    fn windows_request_frame_requires_exactly_the_declared_payload() {
+        let mut frame = &b"\x02\x00\x00\x00{}after"[..];
+        assert_eq!(read_windows_frame(&mut frame).unwrap(), b"{}");
+        assert_eq!(frame, b"after");
+        assert_eq!(
+            read_windows_frame(&b"\x03\x00\x00\x00{}"[..])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        let oversized = (crate::wire::MAX_REQUEST as u32 + 1).to_le_bytes();
+        assert_eq!(
+            read_windows_frame(oversized.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+        );
     }
 }

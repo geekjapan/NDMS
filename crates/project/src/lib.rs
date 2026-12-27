@@ -18,6 +18,8 @@ mod staged_state;
 
 pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;
+#[cfg(windows)]
+pub mod windows_files;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

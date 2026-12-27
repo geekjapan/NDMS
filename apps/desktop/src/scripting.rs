@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Context, ScrollArea, Ui};
@@ -25,6 +25,7 @@ const OUTPUT_LIMIT: usize = 8192;
 pub(crate) struct ScriptPanel {
     scope: Option<(u64, PathBuf)>,
     review: Option<Review>,
+    pending_approval: Option<PendingApproval>,
     pending: Option<Pending>,
     watch: Option<event_watch::EventWatch>,
     feedback: Option<Result<Completion, String>>,
@@ -94,6 +95,12 @@ enum Purpose {
     Inspect,
     Run,
     Event,
+}
+
+struct PendingApproval {
+    stamp: Stamp,
+    cancelled: bool,
+    result: mpsc::Receiver<Result<ScriptHost, String>>,
 }
 
 struct Pending {
@@ -223,31 +230,12 @@ impl Review {
             host.revoke(self.bundle.fingerprint());
         }
     }
-
-    fn approve(&mut self, executable: &Path) -> Result<(), String> {
-        if let Some(error) = &self.validation_error {
-            return Err(error.clone());
-        }
-        let host = ScriptHost::new(executable).map_err(|error| error.to_string())?;
-        #[cfg(target_os = "linux")]
-        host.verify_sandbox().map_err(|error| error.to_string())?;
-        self.revoke();
-        host.approve(self.bundle.fingerprint());
-        self.approval = Some(host);
-        Ok(())
-    }
 }
 
-#[cfg(windows)]
-pub(crate) fn installed_worker() -> Result<PathBuf, String> {
-    Err("Script execution is unavailable on Windows because no script sandbox is supported.".into())
-}
-
-#[cfg(not(windows))]
 pub(crate) fn installed_worker() -> Result<PathBuf, String> {
     let executable = std::env::current_exe()
         .map_err(|error| error.to_string())?
-        .with_file_name("ndms-script-host");
+        .with_file_name(format!("ndms-script-host{}", std::env::consts::EXE_SUFFIX));
     if !executable
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file())
@@ -325,6 +313,9 @@ impl ScriptPanel {
 
     pub(crate) fn revoke_review(&mut self) {
         self.stop_event_watch();
+        if let Some(approval) = &mut self.pending_approval {
+            approval.cancelled = true;
+        }
         if let Some(review) = &mut self.review {
             review.revoke();
         }
@@ -388,7 +379,9 @@ impl ScriptPanel {
                                         .is_some_and(|review| review.bundle.index() == index);
                                     if ui
                                         .add_enabled(
-                                            !busy && supported.is_ok(),
+                                            self.pending.is_none()
+                                                && self.watch.is_none()
+                                                && supported.is_ok(),
                                             theme::quiet_button(if selected {
                                                 "Reload"
                                             } else {
@@ -507,6 +500,19 @@ impl ScriptPanel {
                     {
                         intent = Some(Intent::Run);
                     }
+                } else if let Some(approval) = &self.pending_approval {
+                    if ui
+                        .add_enabled(!approval.cancelled, theme::quiet_button("Cancel approval"))
+                        .clicked()
+                    {
+                        intent = Some(Intent::Revoke);
+                    }
+                    ui.spinner();
+                    ui.label(if approval.cancelled {
+                        "Finishing sandbox verification…"
+                    } else {
+                        "Verifying the script sandbox…"
+                    });
                 } else if ui
                     .add_enabled(
                         enabled && !busy,
@@ -745,14 +751,13 @@ impl ScriptPanel {
                 self.author(intent, session)?;
             }
             Intent::Review(index) => {
-                if self.busy() {
+                if self.pending.is_some() || self.watch.is_some() {
                     return Err(
                         "Stop the current run or event watch before reviewing a script.".into(),
                     );
                 }
-                if let Some(mut review) = self.review.take() {
-                    review.revoke();
-                }
+                self.revoke_review();
+                self.review = None;
                 self.review = Some(Review::load(session, index)?);
             }
             Intent::Revoke => self.revoke_review(),
@@ -789,56 +794,125 @@ impl ScriptPanel {
                     bundle: review.bundle.clone(),
                 }));
             }
-            Intent::Approve | Intent::Inspect | Intent::Run => {
+            Intent::Approve => self.begin_approval(session, ctx, || {
+                let host =
+                    ScriptHost::new(&installed_worker()?).map_err(|error| error.to_string())?;
+                host.verify_sandbox().map_err(|error| error.to_string())?;
+                Ok(host)
+            })?,
+            Intent::Inspect | Intent::Run => {
                 if self.busy() {
-                    return Err("A script or event watch is already running.".into());
+                    return Err("Script approval, execution, or event watch is in progress.".into());
                 }
                 let review = self.verified_review(session)?;
-                if matches!(intent, Intent::Approve) {
-                    review.approve(&installed_worker()?)?;
+                let host = review
+                    .approval
+                    .clone()
+                    .ok_or("Approve these bytes first.")?;
+                let inspect = matches!(intent, Intent::Inspect);
+                let run = if inspect {
+                    review.inspection = None;
+                    review.publication = None;
+                    review.share_source = false;
+                    host.prepare_bundle_inspection(session, &review.bundle)
                 } else {
-                    let host = review
-                        .approval
-                        .clone()
-                        .ok_or("Approve these bytes first.")?;
-                    let inspect = matches!(intent, Intent::Inspect);
-                    let run = if inspect {
-                        review.inspection = None;
-                        review.publication = None;
-                        review.share_source = false;
-                        host.prepare_bundle_inspection(session, &review.bundle)
-                    } else {
-                        let arguments = serde_json::from_str(&review.arguments)
-                            .map_err(|error| format!("Invalid script arguments. {error}"))?;
-                        host.prepare_bundle(session, &review.bundle, arguments)
-                    }
-                    .map_err(|error| error.to_string())?;
-                    self.pending = Some(Pending::spawn(
-                        session,
-                        ctx,
-                        host,
-                        run,
-                        Cancellation::default(),
-                        if inspect {
-                            Purpose::Inspect
-                        } else {
-                            Purpose::Run
-                        },
-                    )?);
+                    let arguments = serde_json::from_str(&review.arguments)
+                        .map_err(|error| format!("Invalid script arguments. {error}"))?;
+                    host.prepare_bundle(session, &review.bundle, arguments)
                 }
+                .map_err(|error| error.to_string())?;
+                self.pending = Some(Pending::spawn(
+                    session,
+                    ctx,
+                    host,
+                    run,
+                    Cancellation::default(),
+                    if inspect {
+                        Purpose::Inspect
+                    } else {
+                        Purpose::Run
+                    },
+                )?);
             }
         }
         Ok(())
     }
 
+    fn begin_approval(
+        &mut self,
+        session: &ProjectSession,
+        ctx: &Context,
+        verify_worker: impl FnOnce() -> Result<ScriptHost, String> + Send + 'static,
+    ) -> Result<(), String> {
+        if self.busy() {
+            return Err("Script approval, execution, or event watch is in progress.".into());
+        }
+        let review = self.verified_review(session)?;
+        if let Some(error) = &review.validation_error {
+            return Err(error.clone());
+        }
+        if review.approval.is_some() {
+            return Err("These bytes are already approved.".into());
+        }
+        let (sender, result) = mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::Builder::new()
+            .name("ndms-script-approval".into())
+            .spawn(move || {
+                let _ = sender.send(verify_worker());
+                wake.request_repaint();
+            })
+            .map_err(|error| error.to_string())?;
+        self.pending_approval = Some(PendingApproval {
+            stamp: session.stamp(),
+            cancelled: false,
+            result,
+        });
+        Ok(())
+    }
+
+    fn poll_approval(&mut self, session: &ProjectSession, ctx: &Context) {
+        let Some(approval) = &mut self.pending_approval else {
+            return;
+        };
+        if !approval.cancelled && approval.stamp != session.stamp() {
+            approval.cancelled = true;
+            self.feedback = Some(Err("Approval discarded because the project changed.".into()));
+        }
+        let result = match approval.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Sandbox verification stopped unexpectedly.".into())
+            }
+        };
+        let cancelled = approval.cancelled;
+        self.pending_approval = None;
+        if !cancelled {
+            self.feedback = result
+                .and_then(|host| {
+                    let review = self.verified_review(session)?;
+                    host.approve(review.bundle.fingerprint());
+                    review.approval = Some(host);
+                    Ok(())
+                })
+                .err()
+                .map(Err);
+        }
+        ctx.request_repaint();
+    }
+
     fn busy(&self) -> bool {
-        self.pending.is_some() || self.watch.is_some()
+        self.pending_approval.is_some() || self.pending.is_some() || self.watch.is_some()
     }
 
     fn verified_review(&mut self, session: &ProjectSession) -> Result<&mut Review, String> {
         let review = self.review.as_mut().ok_or("Review a script first.")?;
         if let Err(error) = review.verify(session) {
             review.revoke();
+            if let Some(approval) = &mut self.pending_approval {
+                approval.cancelled = true;
+            }
             return Err(format!("{error} Review the source again."));
         }
         Ok(review)
@@ -846,6 +920,7 @@ impl ScriptPanel {
 
     pub(crate) fn poll(&mut self, session: &mut ProjectSession, ctx: &Context) -> bool {
         self.sync_project(session);
+        self.poll_approval(session, ctx);
         let stamp = session.stamp();
         if self
             .watch

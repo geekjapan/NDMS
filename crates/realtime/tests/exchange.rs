@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 use ndms_engine::{MixTarget, NodeId, Renderer, SceneError, ScopeSample, SessionTransition};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{
-    GraphStamp, PublishError, SessionEventKind, SessionMeter, SessionOutcome, SessionSubmitError,
-    connect,
+    BusCaptureFault, BusCaptureStartError, GraphStamp, PublishError, SessionEventKind,
+    SessionMeter, SessionOutcome, SessionSubmitError, connect,
 };
 use serde_json::json;
+
+#[path = "exchange/count_in.rs"]
+mod count_in;
 
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
@@ -1430,6 +1433,133 @@ fn republishing_modulators_keeps_scope_history_without_callback_allocations() {
     assert_eq!(control.snapshot().stamp, generation);
     assert_eq!(scope.read(&mut samples), 1);
     assert_eq!(fresh_scope.read(&mut samples), 1);
+}
+
+#[test]
+fn recording_bus_copies_track_and_master_pcm_without_callback_memory_operations() {
+    let document = impulse();
+    let make_renderer = || {
+        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        renderer.seek(256);
+        renderer
+    };
+    let (mut control, mut audio) = connect(make_renderer(), FIRST);
+    let mut capture = control
+        .start_bus_capture(FIRST, NodeId::Track(0), 128)
+        .unwrap();
+
+    let mut output = [[0.0; 2]; 128];
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(capture.available_frames(), 0);
+
+    let mut renderer = make_renderer();
+    let mut expected_track = [[0.0; 2]; 128];
+    let mut expected_master = [[0.0; 2]; 128];
+    renderer
+        .process_device_observed(
+            &mut expected_master,
+            None,
+            |node, frame, pcm| {
+                if node == NodeId::Track(0) {
+                    let frame = frame as usize - 256;
+                    expected_track[frame..frame + pcm.len()].copy_from_slice(pcm);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+    assert!(expected_track.iter().flatten().any(|sample| *sample != 0.0));
+    assert!(
+        expected_master
+            .iter()
+            .flatten()
+            .any(|sample| *sample != 0.0)
+    );
+
+    control.play();
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(capture.available_frames(), output.len());
+    capture.seal();
+    assert_eq!(capture.read(&mut output), 128);
+    assert_eq!(output, expected_track);
+
+    let mut master = control
+        .start_bus_capture(FIRST, NodeId::Master, 128)
+        .unwrap();
+    control.seek(256);
+    let mut interleaved = [0.0; 4 * 128];
+    assert_eq!(
+        memory_operations(|| audio.process_interleaved_with_cue(
+            &mut interleaved,
+            4,
+            [0, 1, 2, 3],
+            |sample| sample,
+            |_, _, _, output| output.fill([0.5; 2])
+        )),
+        (0, 0)
+    );
+    assert_eq!(capture.available_frames(), 0);
+    assert!(
+        interleaved
+            .chunks_exact(4)
+            .all(|frame| frame[..2] == [0.5; 2])
+    );
+    assert_eq!(master.read(&mut output), 128);
+    assert_eq!(output, expected_master);
+    drop(master);
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+}
+
+#[test]
+fn recording_bus_keeps_prefix_on_overflow_graph_change_and_output_close() {
+    let document = impulse();
+    let make_renderer = || {
+        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        renderer.seek(256);
+        renderer
+    };
+    let (mut control, mut audio) = connect(make_renderer(), FIRST);
+    let mut capture = control.start_bus_capture(FIRST, NodeId::Master, 5).unwrap();
+    assert!(matches!(
+        control.start_bus_capture(FIRST, NodeId::Master, 5),
+        Err(BusCaptureStartError::Busy)
+    ));
+    let mut playback = [[0.0; 2]; 128];
+    control.play();
+    assert_eq!(memory_operations(|| audio.process(&mut playback)), (0, 0));
+    assert_eq!(capture.fault(), Some(BusCaptureFault::Overflow));
+    let mut saved = [[0.0; 2]; 256];
+    assert_eq!(capture.read(&mut saved), 5);
+    assert_eq!(saved[..5], playback[..5]);
+    assert!(saved[..5].iter().flatten().any(|sample| *sample != 0.0));
+
+    let mut capture = control
+        .start_bus_capture(FIRST, NodeId::Master, 256)
+        .unwrap();
+    control.seek(256);
+    audio.process(&mut playback);
+    let next = GraphStamp {
+        generation: FIRST.generation + 1,
+        revision: 0,
+    };
+    control.publish(next, make_renderer()).unwrap();
+    assert!(matches!(
+        control.start_bus_capture(FIRST, NodeId::Master, 5),
+        Err(BusCaptureStartError::Stale)
+    ));
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 128])),
+        (0, 0)
+    );
+    assert_eq!(capture.fault(), Some(BusCaptureFault::GraphChanged));
+    assert_eq!(capture.read(&mut saved), 128);
+    assert_eq!(saved[..128], playback);
+
+    let capture = control
+        .start_bus_capture(next, NodeId::Master, 256)
+        .unwrap();
+    drop(audio);
+    assert_eq!(capture.fault(), Some(BusCaptureFault::OutputClosed));
 }
 
 #[test]

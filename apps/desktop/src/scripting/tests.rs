@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::time::{Duration, Instant};
 
 use ndms_session::Command;
 use serde_json::json;
@@ -29,7 +29,7 @@ fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSession) {
 
 #[test]
 fn review_preserves_bytes_and_rejects_change_and_links_outside_scripting() {
-    let (directory, path, session) = fixture(b"// synthetic\r\n\treturnValue = 1;\n");
+    let (_directory, path, session) = fixture(b"// synthetic\r\n\treturnValue = 1;\n");
     let review = Review::load(&session, 0).unwrap();
     assert_eq!(review.bundle.source().as_bytes(), fs::read(&path).unwrap());
     assert_eq!(
@@ -42,11 +42,14 @@ fn review_preserves_bytes_and_rejects_change_and_links_outside_scripting() {
     fs::write(&path, b"// changed").unwrap();
     assert!(review.verify(&session).is_err());
 
-    fs::remove_file(&path).unwrap();
-    let elsewhere = directory.path().join("outside.js");
-    fs::write(&elsewhere, review.bundle.source().as_bytes()).unwrap();
-    symlink(elsewhere, &path).unwrap();
-    assert!(Review::load(&session, 0).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        let elsewhere = _directory.path().join("outside.js");
+        fs::write(&elsewhere, review.bundle.source().as_bytes()).unwrap();
+        std::os::unix::fs::symlink(elsewhere, &path).unwrap();
+        assert!(Review::load(&session, 0).is_err());
+    }
 }
 
 #[test]
@@ -92,6 +95,146 @@ fn stale_intent_and_project_replacement_cannot_keep_a_review() {
     session.replace(document);
     assert!(!panel.poll(&mut session, &ctx));
     assert!(panel.review.is_none());
+}
+
+pub(super) fn wait_for_approval(
+    panel: &mut ScriptPanel,
+    session: &mut ProjectSession,
+    ctx: &Context,
+) {
+    let limit = Instant::now() + Duration::from_secs(5);
+    while panel.pending_approval.is_some() {
+        assert!(
+            Instant::now() < limit,
+            "sandbox verification did not finish"
+        );
+        assert!(!panel.poll(session, ctx));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn approval_waits_for_successful_verification_without_executing_the_script() {
+    let (_directory, path, mut session) = fixture(b"// synthetic");
+    let mut panel = ScriptPanel::default();
+    let ctx = Context::default();
+    panel.sync_project(&session);
+    panel.handle(Intent::Review(0), &mut session, &ctx).unwrap();
+    let fingerprint = panel.review.as_ref().unwrap().bundle.fingerprint();
+    let stamp = session.stamp();
+    let manifest = session.document().manifest().clone();
+    let host = ScriptHost::new(&path).unwrap();
+    let unapproved_host = host.clone();
+    let (release, verify) = mpsc::channel();
+    panel
+        .begin_approval(&session, &ctx, move || {
+            verify.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .unwrap();
+
+    assert!(!panel.poll(&mut session, &ctx));
+    assert!(panel.review.as_ref().unwrap().approval.is_none());
+    assert!(!unapproved_host.is_approved(fingerprint));
+    assert!(panel.handle(Intent::Run, &mut session, &ctx).is_err());
+    assert!(
+        panel
+            .begin_approval(&session, &ctx, || unreachable!())
+            .is_err()
+    );
+
+    release.send(Ok(host)).unwrap();
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let review = panel.review.as_ref().unwrap();
+    assert!(review.approval.as_ref().unwrap().is_approved(fingerprint));
+    assert!(review.inspection.is_none());
+    assert!(panel.mcp_publication().is_none());
+    assert!(panel.feedback.is_none());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn failed_sandbox_verification_leaves_the_source_unapproved() {
+    let (_directory, _, mut session) = fixture(b"// synthetic");
+    let mut panel = ScriptPanel::default();
+    let ctx = Context::default();
+    panel.sync_project(&session);
+    panel.handle(Intent::Review(0), &mut session, &ctx).unwrap();
+    panel
+        .begin_approval(&session, &ctx, || Err("sandbox unavailable".into()))
+        .unwrap();
+    wait_for_approval(&mut panel, &mut session, &ctx);
+
+    assert!(panel.review.as_ref().unwrap().approval.is_none());
+    assert!(matches!(&panel.feedback, Some(Err(error)) if error == "sandbox unavailable"));
+    assert!(panel.handle(Intent::Run, &mut session, &ctx).is_err());
+}
+
+#[test]
+fn stale_results_cannot_approve_a_review() {
+    for change in [
+        "source",
+        "selection",
+        "reload",
+        "project edit",
+        "project replacement",
+        "revocation",
+    ] {
+        let (_directory, path, mut session) = fixture(b"// synthetic");
+        if change == "selection" {
+            fs::write(path.with_file_name("other.js"), b"// other synthetic").unwrap();
+            let mut manifest = session.document().manifest().clone();
+            manifest["scripting"]["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "file": "scripting/other.js"
+                }));
+            session.replace(session.document().with_manifest(manifest).unwrap());
+        }
+        let mut panel = ScriptPanel::default();
+        let ctx = Context::default();
+        panel.sync_project(&session);
+        panel.handle(Intent::Review(0), &mut session, &ctx).unwrap();
+        let fingerprint = panel.review.as_ref().unwrap().bundle.fingerprint();
+        let host = ScriptHost::new(&path).unwrap();
+        let unapproved_host = host.clone();
+        let (release, verify) = mpsc::channel();
+        panel
+            .begin_approval(&session, &ctx, move || {
+                verify.recv_timeout(Duration::from_secs(5)).unwrap()
+            })
+            .unwrap();
+
+        match change {
+            "source" => fs::write(&path, b"// changed").unwrap(),
+            "selection" => {
+                panel.handle(Intent::Review(1), &mut session, &ctx).unwrap();
+                assert_eq!(panel.review.as_ref().unwrap().bundle.index(), 1);
+            }
+            "reload" => panel.handle(Intent::Review(0), &mut session, &ctx).unwrap(),
+            "project edit" => {
+                session
+                    .apply(session.stamp(), &[Command::SetTempo { bpm: 140.0 }])
+                    .unwrap();
+            }
+            "project replacement" => session.replace(session.document().clone()),
+            "revocation" => panel.handle(Intent::Revoke, &mut session, &ctx).unwrap(),
+            _ => unreachable!(),
+        }
+        release.send(Ok(host)).unwrap();
+        wait_for_approval(&mut panel, &mut session, &ctx);
+
+        assert!(!unapproved_host.is_approved(fingerprint), "{change}");
+        assert!(
+            panel
+                .review
+                .as_ref()
+                .is_none_or(|review| review.approval.is_none()),
+            "{change}"
+        );
+    }
 }
 
 #[test]
@@ -232,6 +375,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     dispatch(&mut panel, &mut session, Intent::StartWatch);
     assert!(panel.watch.is_none());
     dispatch(&mut panel, &mut session, Intent::Approve);
+    wait_for_approval(&mut panel, &mut session, &ctx);
     dispatch(&mut panel, &mut session, Intent::Inspect);
     wait(&mut panel, &mut session, false);
     dispatch(&mut panel, &mut session, Intent::StartWatch);
@@ -357,6 +501,9 @@ fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
 
     let session = &mut desktop.workspace.as_mut().unwrap().session;
     for intent in [Intent::Review(0), Intent::Approve, Intent::Inspect] {
+        if matches!(intent, Intent::Inspect) {
+            wait_for_approval(&mut desktop.scripts, session, &ctx);
+        }
         desktop.scripts.dispatch(
             ScriptAction {
                 stamp: session.stamp(),

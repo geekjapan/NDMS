@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(not(windows))]
 use std::io;
 
 #[cfg(not(windows))]
@@ -8,9 +9,21 @@ fn main() -> io::Result<()> {
     ndms_scripts::worker::serve(io::stdin().lock(), io::stdout().lock())
 }
 
-#[cfg(windows)]
-fn main() -> io::Result<()> {
-    enter_sandbox()
+#[cfg(all(
+    windows,
+    not(any(
+        all(
+            target_arch = "x86_64",
+            any(target_env = "msvc", all(target_env = "gnu", not(target_abi = "llvm")))
+        ),
+        all(target_arch = "aarch64", target_env = "msvc")
+    ))
+))]
+fn main() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "script sandbox unavailable on this platform",
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -91,15 +104,32 @@ mod linux;
 ))]
 use linux::enter_sandbox;
 
-#[cfg(not(any(
-    target_os = "macos",
-    all(
-        target_os = "linux",
-        target_pointer_width = "64",
-        target_endian = "little",
-        any(target_arch = "aarch64", target_arch = "x86_64")
+#[cfg(all(
+    windows,
+    any(
+        all(
+            target_arch = "x86_64",
+            any(target_env = "msvc", all(target_env = "gnu", not(target_abi = "llvm")))
+        ),
+        all(target_arch = "aarch64", target_env = "msvc")
     )
-)))]
+))]
+fn main() -> std::io::Result<()> {
+    ndms_scripts::serve_windows_worker()
+}
+
+#[cfg(all(
+    not(windows),
+    not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))
+))]
 fn enter_sandbox() -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

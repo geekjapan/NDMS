@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::capture::{Capture, State};
-use super::{Input, InputConfig, InputDevice, InputMonitor, InputProblem, InputRoute, InputStatus};
+use super::{InputConfig, InputDevice, InputProblem, InputStatus};
 use crate::core_audio::{
     buffer_frames, channels, device_ids, id, is_alive, latency_frames, sample_rate, string_property,
 };
@@ -27,6 +27,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+pub(super) type Device = u32;
 
 pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
     if device_id
@@ -60,7 +62,7 @@ pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
                 buffer_frames,
             ),
         },
-        native_id,
+        device: super::Device::Native(native_id),
     })
 }
 
@@ -74,12 +76,10 @@ fn input_error(operation: &'static str, error: coreaudio::Error) -> IoError {
 }
 
 pub(super) fn start(
-    device: InputDevice,
-    generation: u64,
-    start_frame: u64,
-    routes: Vec<InputRoute>,
-    monitor: Option<InputMonitor>,
-) -> Result<Input, IoError> {
+    native_id: Device,
+    config: InputConfig,
+    capture: Capture,
+) -> Result<Stream, IoError> {
     use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
     let media = unsafe { AVMediaTypeAudio }.ok_or(IoError::InputUnsupported)?;
     if unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) }
@@ -87,9 +87,6 @@ pub(super) fn start(
     {
         return Err(IoError::InputPermissionDenied);
     }
-    let config = &device.config;
-    let capture = Capture::new(config.channels, generation, start_frame, routes, monitor)?;
-    let native_id = device.native_id;
     if !is_alive(native_id) || id(native_id).as_deref() != Some(&config.device_id) {
         return Err(IoError::AudioDeviceUnavailable(config.device_id.clone()));
     }
@@ -171,7 +168,8 @@ pub(super) fn start(
         unit,
         callback,
         state,
-        device,
+        native_id,
+        config,
         started: Instant::now(),
     };
     let callback = AURenderCallbackStruct {
@@ -206,7 +204,7 @@ pub(super) fn start(
         .start()
         .map_err(|error| input_error("start audio input", error))?;
     stream.started = Instant::now();
-    Ok(Input { stream })
+    Ok(stream)
 }
 
 pub(super) struct Stream {
@@ -214,14 +212,15 @@ pub(super) struct Stream {
     unit: AudioUnit,
     callback: Box<UnsafeCell<Callback>>,
     state: Arc<State>,
-    device: InputDevice,
+    native_id: Device,
+    config: InputConfig,
     started: Instant,
 }
 
 impl Stream {
     pub(super) fn status(&self) -> InputStatus {
-        let native_id = self.device.native_id;
-        let config = &self.device.config;
+        let native_id = self.native_id;
+        let config = &self.config;
         if !self.state.failed() {
             if !is_alive(native_id) {
                 self.state.fail(InputProblem::DeviceUnavailable);
@@ -241,7 +240,7 @@ impl Stream {
     pub(super) fn stop(mut self) -> Result<InputStatus, IoError> {
         let stopped = self.unit.stop();
         let state = Arc::clone(&self.state);
-        let disconnected = !is_alive(self.device.native_id);
+        let disconnected = !is_alive(self.native_id);
         if disconnected {
             state.fail(InputProblem::DeviceUnavailable);
         }

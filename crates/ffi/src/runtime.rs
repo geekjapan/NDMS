@@ -15,7 +15,7 @@ use ndms_engine::{
     LiveMidiEvent, ModulatorObservers, NodeId, Renderer, ScopeObserver, StereoMaster,
     StereoReadback, StreamingObserver, StreamingPolicy, StreamingStats, ValueObserver,
 };
-use ndms_io::{Output, OutputConfig, OutputProblem, OutputSettings};
+use ndms_io::{Output, OutputConfig, OutputNegotiation, OutputProblem};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use ndms_transport::TempoMap;
@@ -304,16 +304,11 @@ impl Runtime {
     fn start(
         &mut self,
         mut graph: GraphSources<'_>,
-        settings: &OutputSettings,
+        negotiation: OutputNegotiation,
         beat: f64,
         playing: bool,
-        restart: bool,
         routing_activity: ndms_engine::RoutingActivityPlan,
     ) -> Result<(), NotaResult> {
-        if self.running() && !restart {
-            return Ok(());
-        }
-        let negotiation = Output::negotiate(settings).map_err(|_| NotaResult::AudioDevice)?;
         let rate = negotiation.config().sample_rate;
         let tempo = TempoMap::from_manifest(graph.document.manifest())
             .map_err(|_| NotaResult::InvalidArg)?;
@@ -597,6 +592,11 @@ impl Runtime {
         })
     }
 
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    pub(crate) fn asio(&self) -> Option<&ndms_io::asio::Active> {
+        self.output.as_ref()?.asio()
+    }
+
     pub(crate) fn device_event(&self) -> i32 {
         match self
             .output
@@ -633,6 +633,45 @@ impl Runtime {
     fn position(&self) -> Option<(u64, u32)> {
         let snapshot = self.output.as_ref()?.snapshot();
         (!snapshot.closed && !snapshot.faulted).then_some((snapshot.position, snapshot.sample_rate))
+    }
+
+    pub(crate) fn start_count_in(
+        &mut self,
+        frames: u64,
+        mixer: Box<ndms_realtime::CountInMixer>,
+    ) -> Result<(), NotaResult> {
+        self.output
+            .as_mut()
+            .filter(|output| output.is_available())
+            .ok_or(NotaResult::AudioDevice)?
+            .control()
+            .play_after_count_in(frames, mixer)
+            .map_err(|_| NotaResult::AudioDevice)
+    }
+
+    pub(crate) fn count_in_remaining(&self) -> Option<u64> {
+        self.output.as_ref().map(Output::count_in_remaining)
+    }
+
+    pub(crate) fn capture_bus(
+        &mut self,
+        source: NodeId,
+    ) -> Result<Option<ndms_realtime::BusCapture>, NotaResult> {
+        let Some(output) = &mut self.output else {
+            return Ok(None);
+        };
+        if !output.is_available() {
+            return Err(NotaResult::AudioDevice);
+        }
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: self.revision,
+        };
+        output
+            .control()
+            .start_bus_capture(stamp, source, 32_768)
+            .map(Some)
+            .map_err(|_| NotaResult::AudioDevice)
     }
 
     pub(crate) fn set_playing(&mut self, playing: bool, stop_beat: Option<f64>) {
@@ -846,6 +885,10 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn record_input_gaps(&mut self, events: u64) {
+        self.retired_xruns = self.retired_xruns.saturating_add(events);
+    }
+
     pub(crate) fn xrun_count(&self) -> u64 {
         self.retired_xruns
             .saturating_add(self.output.as_ref().map_or(0, Output::xrun_count))
@@ -984,7 +1027,31 @@ impl Engine {
     }
 
     pub(crate) fn start_runtime(&mut self, restart: bool) -> Result<(), NotaResult> {
+        if self.runtime.running() && !restart {
+            return Ok(());
+        }
         let settings = self.audio.output_settings()?;
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        let started = self.start_windows_output(settings);
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
+        let started = Output::negotiate(&settings)
+            .map_err(|_| NotaResult::AudioDevice)
+            .and_then(|negotiation| self.start_negotiated(negotiation));
+        if started.is_err() && self.audio.output_error_empty() {
+            self.audio.set_output_state(
+                self.runtime.output_config(),
+                "Audio output could not be started".into(),
+                false,
+                false,
+            );
+        }
+        started
+    }
+
+    pub(crate) fn start_negotiated(
+        &mut self,
+        negotiation: OutputNegotiation,
+    ) -> Result<(), NotaResult> {
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;
         let beat = self.position();
@@ -996,7 +1063,7 @@ impl Engine {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         let incompatible = self.hosted_live_incompatible();
-        if let Err(error) = self.runtime.start(
+        self.runtime.start(
             GraphSources {
                 document: &document,
                 overrides: &overrides,
@@ -1013,20 +1080,11 @@ impl Engine {
                     incompatible,
                 }),
             },
-            &settings,
+            negotiation,
             beat,
             playing,
-            restart,
             routing_activity,
-        ) {
-            self.audio.set_output_state(
-                self.runtime.output_config(),
-                "Audio output could not be started".into(),
-                false,
-                false,
-            );
-            return Err(error);
-        }
+        )?;
         let config = self
             .runtime
             .output_config()
@@ -1038,6 +1096,7 @@ impl Engine {
     }
 
     pub(crate) fn stop_runtime(&mut self) {
+        crate::transport::cancel_device_count_in(self);
         if let Some((frame, rate)) = self.runtime.stop() {
             let beat = self.beat_at_seconds(frame as f64 / f64::from(rate));
             let _ = self.seek(beat);

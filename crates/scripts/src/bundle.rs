@@ -193,7 +193,7 @@ fn read_bundle_script(
 }
 
 #[cfg(unix)]
-fn read_source(path: &Path) -> Result<String, ScriptError> {
+fn open_source(path: &Path) -> Result<std::fs::File, ScriptError> {
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::fs::File;
     use std::io;
@@ -216,11 +216,20 @@ fn read_source(path: &Path) -> Result<String, ScriptError> {
     if !file.metadata()?.is_file() {
         return Err(ScriptError::Input("bundle script must be a regular file"));
     }
+    Ok(file)
+}
+
+#[cfg(any(unix, windows))]
+fn read_source(path: &Path) -> Result<String, ScriptError> {
+    #[cfg(unix)]
+    let file = open_source(path)?;
+    #[cfg(windows)]
+    let (file, _parent) = ndms_project::windows_files::open_source(path)?;
     let raw = crate::process::read_bounded(file, crate::wire::MAX_SOURCE)?;
     String::from_utf8(raw).map_err(|_| ScriptError::Input("bundle script is not UTF-8"))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn read_source(_: &Path) -> Result<String, ScriptError> {
     Err(ScriptError::Input(
         "safe bundle script reads are unavailable on this platform",

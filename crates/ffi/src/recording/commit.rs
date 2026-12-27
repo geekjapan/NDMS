@@ -162,15 +162,27 @@ pub(super) fn place(
                 take: None,
             });
         } else {
-            let len = lane.captured.len();
-            let seconds = take.tempo.seconds_at(take.audio_start);
+            let rate = f64::from(take.rate);
+            let latency_frames = if lane.bus.is_none() {
+                take.latency_frames
+            } else {
+                0
+            };
+            let seconds =
+                take.tempo.seconds_at(take.audio_start) - f64::from(latency_frames) / rate;
+            let offset = (-seconds * rate).round() as usize;
+            let len = lane.captured.len().saturating_sub(offset);
+            if len == 0 {
+                continue;
+            }
+            let seconds = seconds.max(0.0);
             let start = engine.beat_at_seconds(seconds);
             carves.push(make_carve(
                 engine,
                 take,
                 track,
                 start,
-                engine.beat_at_seconds(seconds + len as f64 / f64::from(take.rate)),
+                engine.beat_at_seconds(seconds + len as f64 / rate),
             )?);
             files.push(FilePlacement {
                 track,
@@ -181,7 +193,7 @@ pub(super) fn place(
                 channels: lane.width as u16,
                 clips: vec![ClipPlacement {
                     beat: start,
-                    offset: 0,
+                    offset,
                     len,
                 }],
                 take: None,

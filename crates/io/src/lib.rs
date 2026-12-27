@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub mod asio;
 pub mod asio_format;
 mod audition;
 #[cfg(target_os = "macos")]
@@ -10,15 +12,17 @@ mod input;
 mod midi;
 mod monitor;
 pub use input::{
-    Input, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor, InputProblem,
-    InputRoute, InputStatus,
+    Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
+    InputProblem, InputRoute, InputStatus,
 };
 pub use monitor::OutputMonitor;
 use monitor::{MonitorControl, MonitorEndpoint};
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+use asio as audio;
 #[cfg(target_os = "macos")]
 use core_audio as audio;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(windows, target_pointer_width = "64"))))]
 use cpal_audio as audio;
 pub use midi::*;
 
@@ -476,6 +480,10 @@ impl Output {
         self.audition.stop();
     }
 
+    pub fn count_in_remaining(&self) -> u64 {
+        self.control.count_in_remaining()
+    }
+
     pub fn control(&mut self) -> &mut Control {
         &mut self.control
     }
@@ -486,6 +494,16 @@ impl Output {
 
     pub fn sample_rate(&self) -> u32 {
         self.config.sample_rate
+    }
+
+    /// Whether the live native ASIO driver changed its sample rate during this stream.
+    pub fn driver_sample_rate_changed(&self) -> bool {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        return self
+            .asio()
+            .is_some_and(asio::Active::driver_sample_rate_changed);
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
+        false
     }
 
     pub fn error_count(&self) -> u64 {

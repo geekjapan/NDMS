@@ -211,7 +211,6 @@ impl DeviceEditor {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn stage_mcp_device_draft(
         &mut self,
         session: &ProjectSession,

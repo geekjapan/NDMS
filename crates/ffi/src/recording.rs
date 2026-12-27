@@ -2,6 +2,7 @@
 // Recording ABI and behaviors adapted from Nota's EngineRecording and EngineRecordingAudio.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod capture;
 mod clock;
 mod commit;
 pub(crate) mod controller;
@@ -21,6 +22,8 @@ use ndms_transport::TempoMap;
 use serde_json::Value;
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine, track_io};
+
+use capture::{Capture, Device};
 
 const MAX_INPUT_FRAMES: usize = 1_048_576;
 const MAX_TAKE_FRAMES: usize = 8_388_608;
@@ -113,6 +116,9 @@ struct Take {
     spans: Vec<performance::Span>,
     blocks: VecDeque<Block>,
     pending_frames: usize,
+    capture: Option<Capture>,
+    bus_capture: Option<ndms_realtime::BusCapture>,
+    latency_frames: u32,
     slots: Vec<session::SlotTake>,
     published_midi: Vec<commit::PublishedMidi>,
     midi_dirty: bool,
@@ -256,6 +262,7 @@ pub(crate) fn seek_audio(engine: &mut Engine, beat: f64) -> Result<(), NotaResul
     if window.is_some() == take.loop_window.is_some() {
         return Ok(());
     }
+    pump_capture(engine, false)?;
     drain_queued(engine)?;
     let mut take = engine.recording.take.take().expect("queued take");
     let placed = commit::place(engine, &take, false, None);
@@ -295,6 +302,9 @@ fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
         spans: Vec::new(),
         blocks: VecDeque::new(),
         pending_frames: 0,
+        capture: None,
+        bus_capture: None,
+        latency_frames: 0,
         slots: Vec::new(),
         published_midi: Vec::new(),
         midi_dirty: false,
@@ -321,6 +331,7 @@ fn select_lanes(
     channels: usize,
     skipped: &mut Vec<(i32, i32)>,
     include_midi: bool,
+    physical: bool,
 ) -> bool {
     let mut armed_audio = false;
     let mut internal = false;
@@ -352,15 +363,14 @@ fn select_lanes(
         if metadata["type"].as_i64().unwrap_or(0) != 0 {
             continue;
         }
-        let first_armed = !armed_audio;
         armed_audio = true;
         if take.audio.len() == MAX_LANES {
             skipped.push((track, 2));
             continue;
         }
         let source = metadata["recordInput"].as_i64().unwrap_or(0);
-        if internal || source != 0 {
-            if first_armed
+        if source != 0 {
+            if !internal
                 && include_midi
                 && let Some(bus) = record_bus(engine, track, source)
             {
@@ -380,7 +390,11 @@ fn select_lanes(
             skipped.push((track, 1));
             continue;
         };
-        if !matches!(width, 1 | 2) || first.checked_add(width).is_none_or(|end| end > channels) {
+        if !matches!(width, 1 | 2)
+            || first.checked_add(width).is_none_or(|end| end > channels)
+            || physical
+                && (first..first + width).any(|ch| !engine.audio.record_channel_available(ch))
+        {
             skipped.push((track, 1));
         } else if (first..first + width).any(|channel| track_io::input_disabled(engine, channel)) {
             skipped.push((track, 3));
@@ -392,6 +406,19 @@ fn select_lanes(
 }
 
 fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
+    let id = engine.audio.record_input_id().map(str::to_owned);
+    let latency_frames = engine.audio.record_latency_frames();
+    start_take_using(engine, id.as_deref(), latency_frames, |id| {
+        ndms_io::InputDevice::select(id).map_err(|_| NotaResult::AudioDevice)
+    })
+}
+
+fn start_take_using<D: Device>(
+    engine: &mut Engine,
+    input_id: Option<&str>,
+    latency_frames: u32,
+    select: impl FnOnce(&str) -> Result<D, NotaResult>,
+) -> Result<(), NotaResult> {
     if engine.recording.take.is_some() {
         return Ok(());
     }
@@ -399,7 +426,45 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
     let channels = track_io::test_input_channels(engine);
     let mut take = setup_take(engine, start)?;
     let mut skipped = Vec::new();
-    let armed_audio = select_lanes(engine, &mut take, channels, &mut skipped, true);
+    let physical_id = input_id.filter(|_| channels == 0);
+    let candidates = if physical_id.is_some() {
+        usize::MAX
+    } else {
+        channels
+    };
+    let armed_audio = select_lanes(
+        engine,
+        &mut take,
+        candidates,
+        &mut skipped,
+        true,
+        physical_id.is_some(),
+    );
+    if let Some(id) = physical_id
+        && take.audio.iter().any(|lane| lane.bus.is_none())
+    {
+        engine.recording.start_status = 2;
+        engine.recording.skipped.clear();
+        let device = select(id)?;
+        let (rate, available) = device.format();
+        if rate != take.rate || available == 0 {
+            return Err(NotaResult::AudioDevice);
+        }
+        if take
+            .audio
+            .iter()
+            .any(|lane| lane.bus.is_none() && lane.first + lane.width > available)
+        {
+            take.audio.clear();
+            take.midi.clear();
+            skipped.clear();
+            select_lanes(engine, &mut take, available, &mut skipped, true, true);
+        }
+        if take.audio.iter().any(|lane| lane.bus.is_none()) {
+            take.capture = Some(Capture::new(device.open()?, available));
+            take.latency_frames = latency_frames;
+        }
+    }
     let session_playing = engine.cached_renderer().is_some_and(|renderer| {
         renderer.active_scene().is_some()
             || renderer.pending_scene().is_some()
@@ -440,8 +505,14 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
                 slot_warped(engine, index, scene),
             );
         }
+        if let Some(source) = take.audio.iter().find_map(|lane| lane.bus) {
+            take.bus_capture = engine.runtime.capture_bus(source)?;
+        }
         let counting = crate::transport::start_count_in(engine)?;
         take.counted_in = counting;
+        if let Some(capture) = &mut take.capture {
+            capture.count_in(crate::transport::count_in_frames(engine));
+        }
         take.attempt = Some(retry::Attempt::begin(engine, &take));
         seed_held_notes(engine, &mut take)?;
         let start = crate::transport::record_position(engine);
@@ -461,20 +532,29 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
 }
 
 pub(crate) fn finish_transport(engine: &mut Engine) -> Result<(), NotaResult> {
+    let input = quiesce_input(engine);
+    crate::automation::write::finish(engine)?;
     if engine
         .recording
         .take
         .as_ref()
         .is_some_and(|take| take.slots.is_empty())
     {
-        stop_take(engine)?;
+        finish_take(engine, input)
+    } else {
+        input
     }
-    Ok(())
 }
 
 pub(crate) use clock::{observe_session_clock, wants_session_clock};
 
 fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
+    let input = quiesce_input(engine);
+    crate::automation::write::set_recording(engine, false)?;
+    finish_take(engine, input)
+}
+
+fn finish_take(engine: &mut Engine, input: Result<(), NotaResult>) -> Result<(), NotaResult> {
     if engine
         .recording
         .take
@@ -483,9 +563,12 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
     {
         return session::stop(engine, None, true);
     }
-    drain_queued(engine)?;
+    // A failed native pump may have left a block it could not append.
+    if input.is_ok() {
+        drain_queued(engine)?;
+    }
     let Some(mut take) = engine.recording.take.take() else {
-        return Ok(());
+        return input;
     };
     if let Err(error) = commit::unpublish_midi(engine, &mut take) {
         engine.recording.take = Some(take);
@@ -519,7 +602,7 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
         engine.set_playing(false);
         engine.seek(ret)?;
     }
-    Ok(())
+    input
 }
 
 pub(crate) fn remember_automation(
@@ -547,10 +630,11 @@ pub(crate) fn queue_input(
     let Some(take) = &mut engine.recording.take else {
         return Ok(());
     };
-    if !take
-        .audio
-        .iter()
-        .any(|lane| lane.active && lane.bus.is_none())
+    if take.capture.is_some()
+        || !take
+            .audio
+            .iter()
+            .any(|lane| lane.active && lane.bus.is_none())
     {
         return Ok(());
     }
@@ -582,7 +666,33 @@ pub(crate) fn queue_input(
     Ok(())
 }
 
+fn quiesce_input(engine: &mut Engine) -> Result<(), NotaResult> {
+    pump_capture(engine, true)
+}
+
+fn pump_capture(engine: &mut Engine, stop: bool) -> Result<(), NotaResult> {
+    let input = pump_physical(engine, stop);
+    input.and(pump_bus(&mut engine.recording, stop))
+}
+
+fn pump_physical(engine: &mut Engine, stop: bool) -> Result<(), NotaResult> {
+    let counting = crate::transport::count_in_frames(engine) != 0;
+    let rate = engine.sample_rate();
+    let Some(take) = &mut engine.recording.take else {
+        return Ok(());
+    };
+    let Some(mut capture) = take.capture.take() else {
+        return Ok(());
+    };
+    let result = capture.pump(take, counting, stop, rate);
+    engine.runtime.record_input_gaps(capture.take_gap_events());
+    take.capture = Some(capture);
+    result
+}
+
 pub(crate) fn drain_input(engine: &mut Engine) -> Result<(), NotaResult> {
+    crate::transport::sync_device_count_in(engine)?;
+    pump_capture(engine, false)?;
     drain_queued(engine)?;
     session::poll(engine)?;
     let Some(mut take) = engine.recording.take.take() else {
@@ -603,6 +713,10 @@ fn drain_queued(engine: &mut Engine) -> Result<(), NotaResult> {
     let Some(take) = &mut engine.recording.take else {
         return Ok(());
     };
+    drain_blocks(take)
+}
+
+fn drain_blocks(take: &mut Take) -> Result<(), NotaResult> {
     while let Some(block) = take.blocks.front() {
         append(&mut take.audio, &block.samples, block.channels)?;
         take.pending_frames -= block.samples.len() / block.channels;
@@ -673,26 +787,100 @@ pub(crate) fn append_bus(
     let Some(take) = &mut state.take else {
         return Ok(());
     };
-    let Some(lane) = take
+    if take.bus_capture.is_some() {
+        return Ok(());
+    }
+    let Some(index) = take
         .audio
-        .iter_mut()
-        .find(|lane| lane.active && lane.bus == Some(source))
+        .iter()
+        .position(|lane| lane.active && lane.bus == Some(source))
     else {
         return Ok(());
     };
-    if lane.captured.len().saturating_add(samples.len()) > MAX_TAKE_FRAMES {
+    bus_storage(take, index, samples.len())?.copy_from_slice(samples);
+    Ok(())
+}
+
+fn pump_bus(state: &mut RecordingState, stop: bool) -> Result<(), NotaResult> {
+    let Some(take) = &mut state.take else {
+        return Ok(());
+    };
+    let Some(mut input) = take.bus_capture.take() else {
+        return Ok(());
+    };
+    let failed = input.fault().is_some();
+    if stop || failed {
+        input.seal();
+    }
+    let Some(index) = take.audio.iter().position(|lane| lane.bus.is_some()) else {
+        return Ok(());
+    };
+    let count = input.available_frames();
+    let target = match bus_storage(take, index, count) {
+        Ok(target) => target,
+        Err(err) => {
+            input.seal();
+            take.bus_capture = Some(input);
+            return Err(err);
+        }
+    };
+    let read = input.read(target);
+    debug_assert_eq!(read, count);
+    if failed {
+        take.audio[index].active = false;
+        return Err(NotaResult::AudioDevice);
+    }
+    take.bus_capture = Some(input);
+    Ok(())
+}
+
+fn bus_storage(
+    take: &mut Take,
+    index: usize,
+    frames: usize,
+) -> Result<&mut [[f32; 2]], NotaResult> {
+    let captured = take
+        .audio
+        .iter()
+        .map(|lane| lane.captured.len())
+        .sum::<usize>();
+    let lane = &mut take.audio[index];
+    if lane.captured.len().saturating_add(frames) > MAX_TAKE_FRAMES
+        || captured.saturating_add(frames) > MAX_CAPTURED_TOTAL_FRAMES
+    {
         return Err(NotaResult::Unknown);
     }
     lane.captured
-        .try_reserve(samples.len())
+        .try_reserve(frames)
         .map_err(|_| NotaResult::Unknown)?;
-    lane.captured.extend_from_slice(samples);
-    Ok(())
+    let offset = lane.captured.len();
+    lane.captured.resize(offset + frames, [0.0; 2]);
+    Ok(&mut lane.captured[offset..])
 }
 
 pub(crate) fn disarm_track(engine: &mut Engine, track: i32) -> Result<(), NotaResult> {
     if session::slot_recording(engine, track).is_some() {
         return session::stop(engine, Some(track), true);
+    }
+    if let Some(take) = &engine.recording.take
+        && take.capture.is_some()
+        && take
+            .audio
+            .iter()
+            .any(|lane| lane.track == track && lane.bus.is_none())
+    {
+        let last = !take
+            .audio
+            .iter()
+            .any(|lane| lane.track != track && lane.active && lane.bus.is_none());
+        pump_physical(engine, last)?;
+    }
+    if engine.recording.take.as_ref().is_some_and(|take| {
+        take.audio
+            .iter()
+            .any(|lane| lane.track == track && lane.bus.is_some())
+    }) {
+        pump_bus(&mut engine.recording, true)?;
     }
     drain_queued(engine)?;
     let Some(mut take) = engine.recording.take.take() else {
@@ -1151,7 +1339,7 @@ fn record_armed(
     }
     let mut take = setup_take(engine, start)?;
     let mut skipped = Vec::new();
-    select_lanes(engine, &mut take, channels, &mut skipped, false);
+    select_lanes(engine, &mut take, channels, &mut skipped, false, false);
     engine.recording.skipped = skipped;
     let count = take.audio.len() as i32;
     if count == 0 {
@@ -1199,11 +1387,11 @@ unsafe fn input<'a>(samples: *const f32, frames: i32, channels: i32) -> Option<(
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_set_recording(engine: *mut NotaEngine, enabled: i32) -> NotaResult {
     change(engine, |engine| {
-        crate::automation::write::set_recording(engine, enabled != 0)?;
         if enabled == 0 {
             stop_take(engine)
         } else {
-            start_take(engine)
+            start_take(engine)?;
+            crate::automation::write::set_recording(engine, true)
         }
     })
 }
@@ -1216,6 +1404,9 @@ pub extern "C" fn nota_engine_is_recording(engine: *const NotaEngine) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_retry_take(engine: *mut NotaEngine) -> i32 {
     access(engine, 0, -1, |engine| {
+        if quiesce_input(engine).is_err() {
+            return -1;
+        }
         let Some(old) = engine.recording.take.take() else {
             return 0;
         };

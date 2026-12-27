@@ -2,7 +2,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Device settings and result codes follow Nota ea4778c2.
 
+#[cfg_attr(
+    all(windows, target_pointer_width = "64"),
+    path = "audio/asio_windows.rs"
+)]
 mod asio;
+mod config;
 mod midi;
 mod mpe;
 mod parser;
@@ -21,6 +26,9 @@ use crate::{NotaEngine, NotaResult, access, change, guarded};
 pub(crate) struct AudioState {
     output_uid: String,
     input_uid: String,
+    input_channels: usize,
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    pub(crate) asio: asio::Settings,
     sample_rate: f64,
     buffer_frames: i32,
     exclusive: bool,
@@ -33,6 +41,78 @@ pub(crate) struct AudioState {
 }
 
 impl AudioState {
+    pub(crate) fn record_input_id(&self) -> Option<&str> {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(active) = &self.asio.active {
+            return active.input_id.as_deref();
+        }
+        (!self.input_uid.is_empty()
+            && !self.input_uid.starts_with("asio:")
+            && !self.input_uid.starts_with("test:"))
+        .then_some(&self.input_uid)
+    }
+
+    pub(crate) fn record_latency_frames(&self) -> u32 {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(active) = &self.asio.active {
+            return active
+                .config
+                .input_latency
+                .saturating_add(active.config.output_latency);
+        }
+        0
+    }
+
+    pub(crate) fn record_channel_available(&self, index: usize) -> bool {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(active) = &self.asio.active {
+            return active
+                .config
+                .active_inputs
+                .get(index)
+                .copied()
+                .unwrap_or(false);
+        }
+        let _ = index;
+        true
+    }
+
+    pub(crate) fn input_count(&self) -> usize {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(active) = &self.asio.active {
+            return active.config.input_channels.len();
+        }
+        self.input_channels
+    }
+
+    pub(crate) fn input_name(&self, index: usize) -> Option<String> {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(active) = &self.asio.active {
+            return active.config.input_channels.get(index).cloned();
+        }
+        (index < self.input_channels).then(|| format!("Input {}", index + 1))
+    }
+
+    pub(crate) fn probe_inputs(&mut self) -> usize {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if self.asio.active.is_some() {
+            return self.input_count();
+        }
+        self.input_channels = self
+            .record_input_id()
+            .and_then(|id| ndms_io::InputDevice::select(id).ok())
+            .map_or(0, |device| usize::from(device.config().channels));
+        self.input_channels
+    }
+
+    fn input_latency(&self) -> i32 {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(active) = &self.asio.active {
+            return active.config.input_latency.min(i32::MAX as u32) as i32;
+        }
+        0
+    }
+
     pub(crate) fn push_midi_message_for_test(
         engine: &mut crate::state::Engine,
         source: i32,
@@ -42,6 +122,10 @@ impl AudioState {
         second: i32,
     ) -> Result<(), NotaResult> {
         crate::audio::test_midi::submit(engine, source, status, channel, first, second)
+    }
+
+    pub(crate) fn output_error_empty(&self) -> bool {
+        self.output_error.is_empty()
     }
 
     pub(crate) fn output_settings(&self) -> Result<OutputSettings, NotaResult> {
@@ -67,6 +151,13 @@ impl AudioState {
         exclusive_fallback: bool,
         silent_fallback: bool,
     ) {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if !output
+            .as_ref()
+            .is_some_and(|config| config.device_id.starts_with("asio:"))
+        {
+            self.asio.active = None;
+        }
         self.output = output;
         self.output_error = reason;
         self.exclusive_fallback = exclusive_fallback;
@@ -128,6 +219,8 @@ fn visible(device: &AudioDeviceInfo, input: bool) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_audio_refresh_devices() {
     guarded((), || {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        asio::refresh();
         if let Ok(inventory) = ndms_io::enumerate_audio()
             && let Ok(mut devices) = DEVICES.lock()
         {
@@ -202,6 +295,7 @@ unsafe fn set_device(handle: *mut NotaEngine, value: *const c_char, input: bool)
             unsafe { utf8(value)? }
         };
         let field = if input {
+            engine.audio.input_channels = 0;
             &mut engine.audio.input_uid
         } else {
             &mut engine.audio.output_uid
@@ -332,7 +426,11 @@ pub extern "C" fn nota_audio_set_wasapi_exclusive(handle: *mut NotaEngine, on: i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_audio_apply(handle: *mut NotaEngine) -> NotaResult {
-    change(handle, |engine| engine.start_runtime(true))
+    change(handle, |engine| {
+        engine.start_runtime(true)?;
+        engine.audio.persist_preferences();
+        Ok(())
+    })
 }
 
 macro_rules! audio_getter {
@@ -375,12 +473,8 @@ audio_getter!(
     |audio| text(&audio.output_error)
 );
 
-/// The FFI runtime does not own a negotiated input stream. The contract
-/// defines zero as unavailable, including for synthetic capture.
-#[unsafe(no_mangle)]
-pub extern "C" fn nota_audio_input_latency_frames(_handle: *const NotaEngine) -> i32 {
-    0
-}
+audio_getter!(nota_audio_input_latency_frames, i32, 0, |audio| audio
+    .input_latency());
 
 audio_getter!(nota_audio_output_latency_frames, i32, 0, |audio| audio
     .output
@@ -392,6 +486,15 @@ audio_getter!(nota_audio_output_latency_frames, i32, 0, |audio| audio
 pub extern "C" fn nota_audio_poll_device_event(handle: *mut NotaEngine) -> i32 {
     access(handle, 0, 0, |engine| {
         let event = engine.runtime.device_event();
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(driver) = engine.runtime.asio() {
+            if driver.driver_sample_rate_changed() {
+                engine.audio.sample_rate = 0.0;
+            }
+            if event == 2 {
+                engine.audio.asio.skip_once = true;
+            }
+        }
         let previous = std::mem::replace(&mut engine.audio.device_event, event);
         if event == previous { 0 } else { event }
     })

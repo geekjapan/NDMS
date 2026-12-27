@@ -674,10 +674,13 @@ mod tests {
             .sync(&mut server, panel.mcp_publication(), &session)
             .unwrap();
         assert!(!listed());
+        let ctx = Context::default();
         for intent in [Intent::Review(0), Intent::Approve, Intent::Inspect] {
+            if matches!(intent, Intent::Inspect) {
+                crate::scripting::tests::wait_for_approval(&mut panel, &mut session, &ctx);
+            }
             dispatch(&mut panel, &mut session, intent);
         }
-        let ctx = Context::default();
         let limit = Instant::now() + Duration::from_secs(3);
         while panel.pending.is_some() && Instant::now() < limit {
             panel.poll(&mut session, &ctx);

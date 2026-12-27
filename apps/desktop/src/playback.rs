@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod asio;
 mod automation;
 mod device_actions;
 mod external_midi;
@@ -56,7 +58,14 @@ use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
 use crate::theme::*;
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub(crate) use asio::Selection as AsioSelection;
 pub(crate) use routing_edit::RoutingEdit;
+
+pub(crate) struct AsioInput<'a> {
+    pub(crate) config: &'a ndms_io::InputConfig,
+    pub(crate) active_channels: &'a [bool],
+}
 
 #[cfg(any(
     unix,
@@ -186,6 +195,10 @@ pub struct Playback {
     unpublished_non_routing_edit: bool,
     routing_release: Option<RoutingRelease>,
     settings: OutputSettings,
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    asio_fallback: Option<asio::Fallback>,
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    asio_recovery: Option<AsioSelection>,
     pending: Option<GraphRequest>,
     hosted_permissions: Vec<Consent>,
     custom_permissions: custom_devices::Approvals,
@@ -707,6 +720,11 @@ impl Playback {
         session: &ProjectSession,
         settings: OutputSettings,
     ) -> Result<(), String> {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            self.asio_fallback = None;
+            self.asio_recovery = None;
+        }
         self.connect_at(ctx, session, settings, None)
     }
 
@@ -717,6 +735,9 @@ impl Playback {
         settings: OutputSettings,
         start_at: Option<f64>,
     ) -> Result<(), String> {
+        if asio_id(&settings).is_some() {
+            return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
+        }
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
         if self.external_midi.enabled()
@@ -726,31 +747,7 @@ impl Playback {
             || plan.lookahead.is_some()
         {
             let negotiation = Output::negotiate(&settings).map_err(|error| error.to_string())?;
-            let config = negotiation.config();
-            let previous = if self
-                .snapshot
-                .is_some_and(|snapshot| snapshot.hosted_unavailable > 0)
-            {
-                Vec::new()
-            } else {
-                self.hosted_workers.clone()
-            };
-            self.pending = Some(prepare_graph(
-                ctx,
-                session,
-                plan,
-                config.sample_rate,
-                config.buffer_frames,
-                previous,
-                GraphDestination::Open {
-                    negotiation,
-                    settings,
-                    start_at,
-                },
-            )?);
-            self.graph_target = Some(target);
-            self.preparing = true;
-            self.error = None;
+            self.prepare_open(ctx, session, plan, negotiation, settings, start_at)?;
             return Ok(());
         }
 
@@ -771,6 +768,43 @@ impl Playback {
                 Some(Output::open(document, target, &settings).map_err(|error| error.to_string())?);
         }
         self.install_stream_state(target, settings, Vec::new());
+        Ok(())
+    }
+
+    fn prepare_open(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        plan: HostedPlan,
+        negotiation: OutputNegotiation,
+        settings: OutputSettings,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        let config = negotiation.config();
+        let previous = if self
+            .snapshot
+            .is_some_and(|snapshot| snapshot.hosted_unavailable > 0)
+        {
+            Vec::new()
+        } else {
+            self.hosted_workers.clone()
+        };
+        self.pending = Some(prepare_graph(
+            ctx,
+            session,
+            plan,
+            config.sample_rate,
+            config.buffer_frames,
+            previous,
+            GraphDestination::Open {
+                negotiation,
+                settings,
+                start_at,
+            },
+        )?);
+        self.graph_target = Some(stamp(session));
+        self.preparing = true;
+        self.error = None;
         Ok(())
     }
 
@@ -809,12 +843,15 @@ impl Playback {
         if end_beat > 0.0 && self.beat >= end_beat {
             self.beat = 0.0;
         }
-        if self.external_midi.graph_dirty
-            || self
-                .output
-                .as_ref()
-                .is_none_or(|output| output.status().needs_reconnect)
-        {
+        let needs_reconnect = self
+            .output
+            .as_ref()
+            .is_none_or(|output| output.status().needs_reconnect);
+        if !needs_reconnect && self.external_midi.graph_dirty && asio_id(&self.settings).is_some() {
+            self.update_graph(ctx, session);
+            return Err("The updated playback graph is still loading.".into());
+        }
+        if needs_reconnect || self.external_midi.graph_dirty {
             self.connect_at(ctx, session, self.settings.clone(), Some(self.beat))?;
             if self.preparing {
                 return Ok(());
@@ -856,14 +893,16 @@ impl Playback {
         self.peak = [0.0; 2];
     }
 
+    pub(crate) fn connecting_output(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|job| matches!(job.destination, GraphDestination::Open { .. }))
+    }
+
     pub fn stop(&mut self) {
         self.routing_release = None;
         self.external_midi.playing(false);
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|job| matches!(job.destination, GraphDestination::Open { .. }))
-        {
+        if self.connecting_output() {
             self.pending = None;
             self.preparing = false;
         }
@@ -893,6 +932,16 @@ impl Playback {
 
     fn disconnect_output(&mut self) {
         self.external_midi = Default::default();
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            self.asio_fallback = None;
+            self.asio_recovery = None;
+        }
+        self.release_output();
+    }
+
+    fn release_output(&mut self) {
+        self.external_midi.playing(false);
         self.output = None;
         self.playing = false;
         self.peak = [0.0; 2];
@@ -940,23 +989,21 @@ impl Playback {
         self.unpublished_non_routing_edit |= change != GraphChange::Routing;
         self.hosted_permissions
             .retain(|permission| resolve_consent(session, permission).is_some());
-        let previous_connect = self.pending.take().and_then(|job| match job.destination {
-            GraphDestination::Open {
-                settings, start_at, ..
-            } => Some((settings, start_at)),
-            GraphDestination::Publish { .. } | GraphDestination::Routing { .. } => None,
-        });
-        if let Some((settings, start_at)) = previous_connect {
-            match self.connect_at(ctx, session, settings, start_at) {
-                Ok(()) if !self.preparing => {
-                    if let Some(beat) = start_at
-                        && let Ok(tempo) = session.playback_tempo()
-                    {
-                        self.start_playing(&tempo, beat);
-                    }
-                }
-                Ok(()) => {}
-                Err(error) => self.setup_failed(error),
+        if let Some(GraphRequest {
+            destination:
+                GraphDestination::Open {
+                    negotiation,
+                    settings,
+                    start_at,
+                },
+            ..
+        }) = self.pending.take()
+        {
+            let attempt = self.hosted_plan(session).and_then(|plan| {
+                self.prepare_open(ctx, session, plan, negotiation, settings, start_at)
+            });
+            if let Err(error) = attempt {
+                self.setup_failed(error);
             }
             return false;
         }
@@ -1025,7 +1072,7 @@ impl Playback {
         });
     }
 
-    fn poll_graph(&mut self, session: &ProjectSession, tempo: &TempoMap) {
+    fn poll_graph(&mut self, _ctx: &Context, session: &ProjectSession, tempo: &TempoMap) {
         let Some(job) = &self.pending else { return };
         let result = match job.result.try_recv() {
             Ok(result) => result,
@@ -1106,6 +1153,9 @@ impl Playback {
                 settings,
                 start_at,
             } => {
+                #[cfg(all(windows, target_pointer_width = "64"))]
+                let asio_driver =
+                    asio_id(&settings).map(|_| negotiation.config().device_name.clone());
                 let result = if let Some(output) = &mut self.output {
                     output
                         .reconnect_prepared(negotiation, renderer, target)
@@ -1128,6 +1178,36 @@ impl Playback {
                         }
                     }
                     Err(error) => {
+                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        if let Some(driver) = &asio_driver
+                            && asio::can_fallback(&error)
+                        {
+                            if let Err(error) =
+                                self.fallback_from_asio(_ctx, session, driver, error, start_at)
+                            {
+                                self.setup_failed(error);
+                            }
+                            return;
+                        }
+                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        if asio_driver.is_none()
+                            && self
+                                .asio_fallback
+                                .as_ref()
+                                .is_some_and(|fallback| !fallback.silent)
+                            && matches!(
+                                error,
+                                ndms_io::IoError::AudioBackend { .. }
+                                    | ndms_io::IoError::AudioDeviceUnavailable(_)
+                            )
+                        {
+                            if let Err(error) =
+                                self.fallback_to_silent(_ctx, session, error, start_at)
+                            {
+                                self.setup_failed(error);
+                            }
+                            return;
+                        }
                         if self
                             .output
                             .as_ref()
@@ -1149,12 +1229,13 @@ impl Playback {
         session: &mut ProjectSession,
         tempo: &TempoMap,
         end_beat: f64,
+        _recording: bool,
     ) {
         if self.external_midi.graph_dirty && self.output.is_some() && self.pending.is_none() {
             self.external_midi.graph_dirty = false;
             self.update_graph(ctx, session);
         }
-        self.poll_graph(session, tempo);
+        self.poll_graph(ctx, session, tempo);
 
         let Some(output) = &mut self.output else {
             return;
@@ -1162,6 +1243,11 @@ impl Playback {
         output.control().reclaim();
         let status = output.status();
         let snapshot = output.control().snapshot();
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(failure) = asio::Failure::detect(output, status, snapshot) {
+            self.handle_asio_failure(ctx, session, tempo, failure, snapshot, _recording);
+            return;
+        }
         self.snapshot = Some(snapshot);
         if self
             .routing_release
@@ -1462,10 +1548,25 @@ impl Playback {
         Some(self.output.as_mut()?.control().session_event_loss())
     }
 
+    pub(crate) fn asio_input(&self) -> Option<AsioInput<'_>> {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            let active = self.active_asio()?;
+            Some(AsioInput {
+                config: active.input()?,
+                active_channels: &active.config().active_inputs,
+            })
+        }
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
+        None
+    }
+
     pub fn record_monitor_rate(&self) -> Option<u32> {
         self.output
             .as_ref()
-            .filter(|output| !output.status().needs_reconnect)
+            .filter(|output| {
+                !output.status().needs_reconnect && output.config().device_id != "ndms:silent"
+            })
             .map(Output::sample_rate)
     }
 
@@ -1522,6 +1623,10 @@ impl Playback {
         };
         let cfg = output.config();
         let status = output.status();
+        if status.needs_reconnect {
+            ui.label(secondary("Audio output needs reconnect."));
+            return;
+        }
         let frames = |value: Option<u32>| {
             value.map_or("Unknown".to_owned(), |frames| format!("{frames} frames"))
         };
@@ -1796,6 +1901,8 @@ fn sample_rate(rate: u32) -> String {
 #[derive(Default)]
 pub struct Devices {
     pub visible: bool,
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    asio: asio::Devices,
     drafts: [OutputSettings; 2],
     active_draft: usize,
     inventory: Option<Result<DeviceInventory, String>>,
@@ -1818,13 +1925,13 @@ impl Devices {
         session: Option<&ProjectSession>,
         _selected_track: Option<ndms_session::TrackId>,
         _midi: &mut crate::midi_monitor::Monitor,
-    ) -> Option<OutputSettings> {
+    ) -> Option<crate::Action> {
         if !self.visible {
             return None;
         }
         let has_project = session.is_some();
         let mut visible = self.visible;
-        let mut apply = false;
+        let mut action = None;
         let mut refresh = false;
         egui::Window::new("Audio and MIDI devices")
             .open(&mut visible)
@@ -1896,10 +2003,13 @@ impl Devices {
                     "Reconnect output"
                 };
                 if ui
-                    .add_enabled(has_project && routing.is_ok(), primary_button(label))
+                    .add_enabled(
+                        has_project && !playback.preparing && routing.is_ok(),
+                        primary_button(label),
+                    )
                     .clicked()
                 {
-                    apply = true;
+                    action = Some(crate::Action::Connect(draft.clone()));
                 }
                 if !has_project {
                     ui.label(secondary("Open or create a project to connect an output."));
@@ -1915,6 +2025,13 @@ impl Devices {
                 }
                 if let Some(error) = &playback.error {
                     ui.label(RichText::new(error).color(DANGER));
+                }
+                #[cfg(all(windows, target_pointer_width = "64"))]
+                {
+                    ui.separator();
+                    if let Some(next) = self.asio.show(ui, playback, has_project) {
+                        action = Some(next);
+                    }
                 }
                 ui.separator();
                 playback.device_details(ui);
@@ -1937,10 +2054,16 @@ impl Devices {
             });
         if refresh {
             self.refresh();
+            #[cfg(all(windows, target_pointer_width = "64"))]
+            self.asio.refresh();
         }
         self.visible = visible;
-        apply.then(|| self.drafts[self.active_draft].clone())
+        action
     }
+}
+
+fn asio_id(settings: &OutputSettings) -> Option<&str> {
+    settings.device_id.as_deref()?.strip_prefix("asio:")
 }
 
 fn select_device<'a>(
@@ -1973,6 +2096,28 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
             channel(ui, "Cue right", &mut cue.right, channels);
         });
     }
+}
+
+#[test]
+fn playback_with_a_previous_asio_selection_requires_explicit_reconnect() {
+    let session = ProjectSession::new(ProjectDocument::new());
+    let tempo = session.playback_tempo().unwrap();
+    let mut playback = Playback {
+        settings: OutputSettings {
+            device_id: Some("asio:synthetic-driver".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let error = playback
+        .play(&Context::default(), &session, &tempo, 0.0)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "Connect the ASIO driver again in Audio and MIDI devices."
+    );
+    assert_eq!(playback.summary(), "Audio disconnected");
+    assert!(!playback.preparing);
 }
 
 #[test]

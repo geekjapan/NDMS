@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
-[target.'cfg(not(windows))'.dependencies]
+[target.'cfg(any(not(windows), all(windows, any(all(target_arch = "x86_64", any(all(target_env = "gnu", not(target_abi = "llvm")), target_env = "msvc")), all(target_arch = "aarch64", target_env = "msvc")))))'.dependencies]
 ndms-scripts = { path = "../../crates/scripts", features = ["worker"] }
 
 [target.'cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]

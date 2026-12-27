@@ -61,6 +61,9 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
     let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
     let mut panel = ScriptPanel::default();
     for intent in [Intent::Review(0), Intent::Approve, Intent::Inspect] {
+        if matches!(intent, Intent::Inspect) {
+            super::tests::wait_for_approval(&mut panel, &mut session, &ctx);
+        }
         panel.dispatch(
             ScriptAction {
                 stamp: session.stamp(),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::capture::{Capture, State};
-use super::{Input, InputConfig, InputDevice, InputMonitor, InputProblem, InputRoute, InputStatus};
+use super::{InputConfig, InputDevice, InputProblem, InputStatus};
 use crate::{IoError, backend_error, midi_host_time};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -49,37 +49,27 @@ pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
             buffer_frames: None,
             latency_frames: None,
         },
-        native: Device { native, config },
+        device: super::Device::Native(Device { native, config }),
     })
 }
 
 pub(super) fn start(
-    device: InputDevice,
-    generation: u64,
-    start_frame: u64,
-    routes: Vec<InputRoute>,
-    monitor: Option<InputMonitor>,
-) -> Result<Input, IoError> {
-    let capture = Capture::new(
-        device.config.channels,
-        generation,
-        start_frame,
-        routes,
-        monitor,
-    )?;
+    device: Device,
+    _config: InputConfig,
+    capture: Capture,
+) -> Result<Stream, IoError> {
     let state = Arc::clone(&capture.state);
     let config = device
         .native
-        .native
         .default_input_config()
         .map_err(|error| input_error("refresh input configuration", error))?;
-    if config != device.native.config {
+    if config != device.config {
         return Err(IoError::InputConfigurationChanged);
     }
     let _ = midi_host_time();
     macro_rules! build {
         ($sample:ty) => {
-            build::<$sample>(&device.native, capture)
+            build::<$sample>(&device, capture)
         };
     }
     let stream = match config.sample_format() {
@@ -101,12 +91,10 @@ pub(super) fn start(
     stream
         .play()
         .map_err(|error| input_error("start input stream", error))?;
-    Ok(Input {
-        stream: Stream {
-            native: stream,
-            state,
-            started: Instant::now(),
-        },
+    Ok(Stream {
+        native: stream,
+        state,
+        started: Instant::now(),
     })
 }
 
