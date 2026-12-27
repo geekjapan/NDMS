@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -50,6 +51,7 @@ pub struct McpServer {
     publications: SharedPublications,
     catalogs: Arc<Mutex<LocalCatalogs>>,
     queue: mpsc::Receiver<Pending>,
+    consolidation_sample_rate: Option<(u64, NonZeroU32)>,
     stamp: Arc<Mutex<Option<Stamp>>>,
     stop: Option<oneshot::Sender<bool>>,
     worker: Option<JoinHandle<()>>,
@@ -117,6 +119,7 @@ impl McpServer {
             catalogs,
             transport_allowed,
             queue,
+            consolidation_sample_rate: None,
             stamp,
             stop: Some(stop),
             worker: Some(worker),
@@ -602,6 +605,13 @@ impl McpServer {
         self.catalogs.lock().expect("MCP catalog lock").midi_routes = view.map(Arc::new);
     }
 
+    /// Set the active render rate for consolidation on the owner thread.
+    pub fn set_consolidation_sample_rate(&mut self, generation: u64, rate: Option<u32>) {
+        self.consolidation_sample_rate = rate
+            .and_then(NonZeroU32::new)
+            .map(|rate| (generation, rate));
+    }
+
     /// Publish diagnostics already measured by the engine or host.
     pub fn set_engine_diagnostics(
         &mut self,
@@ -1007,11 +1017,16 @@ impl McpServer {
                 match pending.call.target {
                     Target::Builtin(_) | Target::Automation(_, _) => {
                         let published = self.catalogs.lock().expect("MCP catalog lock").clone();
+                        let consolidation_sample_rate = self
+                            .consolidation_sample_rate
+                            .filter(|(generation, _)| *generation == session.stamp().generation)
+                            .map_or(48_000, |(_, rate)| rate.get());
                         let response = pending.call.run(
                             session,
                             &mut transport,
                             pending.observed,
                             &published,
+                            consolidation_sample_rate,
                             |session, command| {
                                 if self.transport_allowed.load(Ordering::Acquire) {
                                     playback(session, command)

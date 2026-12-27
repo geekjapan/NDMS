@@ -174,6 +174,8 @@ impl Grants {
             None
         })?;
         let stamp = session.stamp();
+        server
+            .set_consolidation_sample_rate(stamp.generation, playback.active_render_sample_rate());
         if self.controls_project.replace(stamp.generation) != Some(stamp.generation) {
             self.device_actions = false;
             self.reenable_automation = false;

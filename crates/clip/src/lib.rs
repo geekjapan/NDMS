@@ -498,7 +498,7 @@ impl Clip {
             return None;
         }
         let coordinate =
-            |frame| source_coordinate(frame, start, ratio, source_offset, reverse_from);
+            |frame: u64| source_coordinate(frame as f64, start, ratio, source_offset, reverse_from);
         let left = coordinate(begin);
         let right = coordinate(end - 1);
         let first = (left.min(right) as usize).min(total - 1);
@@ -539,13 +539,34 @@ impl Clip {
     /// Add this clip to an existing block. The output slice starts at
     /// `block.start` and mixing stops at its length or `block.end`, whichever comes first.
     pub fn mix(&self, output: &mut [[f32; 2]], block: Range<u64>) {
-        let _ = self.mix_with_disk(output, block, |output, block, _, pages| {
+        let _ = self.mix_with_disk(output, block, 0., |output, block, _, pages| {
             if let Some((_, window)) = self.stream_window(block.clone()) {
                 pages.request(window, false);
             }
-            self.mix_varispeed(output, block.start, |source| pages.interpolate(source));
+            self.mix_varispeed(output, block.start as f64, |source| {
+                pages.interpolate(source)
+            });
             Ok(())
         });
+    }
+
+    /// Render a decoded clip on a selection's sample grid, including fractional seeks.
+    pub fn mix_bounce(&self, output: &mut [[f32; 2]], origin: f64) -> Result<(), ClipError> {
+        validate_frame(origin)?;
+        if origin < 0. {
+            return Err(invalid("negative bounce origin"));
+        }
+        if self.audio.memory().is_none() {
+            return Err(ClipError::Unsupported("bounce requires decoded PCM"));
+        }
+        let first = origin.round() as u64;
+        let range = first..first.saturating_add(output.len() as u64);
+        self.mix_with_disk(
+            output,
+            range,
+            origin - first as f64,
+            |_, _, _, _| unreachable!(),
+        )
     }
 
     /// Worker-only dry render. Read the bounded source window without changing the live cache.
@@ -555,7 +576,7 @@ impl Clip {
         block: Range<u64>,
         scratch: &mut Vec<[f32; 2]>,
     ) -> Result<(), ClipError> {
-        self.mix_with_disk(output, block, |output, block, source, _| {
+        self.mix_with_disk(output, block, 0., |output, block, source, _| {
             let Some((frames, _)) = self.stream_source_range(block.clone(), source.frames) else {
                 return Ok(());
             };
@@ -566,7 +587,7 @@ impl Clip {
             if read != frames.len() {
                 return Err(invalid("truncated lookahead audio"));
             }
-            self.mix_varispeed(output, block.start, |position| {
+            self.mix_varispeed(output, block.start as f64, |position| {
                 interpolate_from(position, i64::MAX, |frame| {
                     (frame as usize)
                         .checked_sub(frames.start)
@@ -583,11 +604,22 @@ impl Clip {
         &self,
         output: &mut [[f32; 2]],
         block: Range<u64>,
+        phase: f64,
         disk: impl FnOnce(&mut [[f32; 2]], Range<u64>, &DiskAudio, &ClipPages) -> Result<(), ClipError>,
     ) -> Result<(), ClipError> {
-        let start = self.range.start.max(block.start);
-        let end = self
-            .range
+        // Cached warp samples remain indexed on the integer clock.
+        let range = if phase == 0. || matches!(self.playback, Playback::Warp(_)) {
+            self.range.clone()
+        } else {
+            let extent = match &self.playback {
+                Playback::Varispeed { start, length, .. } => *start..*start + *length,
+                Playback::Loop(looped) => looped.frame_extent(),
+                Playback::Warp(_) => unreachable!(),
+            };
+            (extent.start - phase).ceil() as u64..(extent.end - phase).ceil() as u64
+        };
+        let start = range.start.max(block.start);
+        let end = range
             .end
             .min(block.end)
             .min(block.start.saturating_add(output.len() as u64));
@@ -599,7 +631,9 @@ impl Clip {
         match &self.playback {
             Playback::Varispeed { .. } => match &self.audio {
                 ClipAudio::Memory(audio) => {
-                    self.mix_varispeed(output, start, |source| interpolate(audio, source))
+                    self.mix_varispeed(output, start as f64 + phase, |source| {
+                        interpolate(audio, source)
+                    })
                 }
                 ClipAudio::Disk { source, pages } => {
                     disk(
@@ -622,7 +656,7 @@ impl Clip {
                 looped.mix(
                     (audio, decode),
                     output,
-                    start,
+                    start as f64 + phase,
                     self.gain,
                     self.shape.as_ref().map(|shape| &shape.envelopes),
                 );
@@ -632,7 +666,7 @@ impl Clip {
                 for (i, output) in output.iter_mut().enumerate() {
                     let frame = start + i as u64;
                     let sample = warp.sample(self.audio.memory(), frame, cache);
-                    let shaped = self.apply_shape(sample, frame);
+                    let shaped = self.apply_shape(sample, frame as f64);
                     output[0] += shaped[0] * self.gain;
                     output[1] += shaped[1] * self.gain;
                 }
@@ -644,7 +678,7 @@ impl Clip {
     fn mix_varispeed(
         &self,
         output: &mut [[f32; 2]],
-        first: u64,
+        first: f64,
         interpolate: impl Fn(f64) -> [f32; 2],
     ) {
         let Playback::Varispeed {
@@ -661,10 +695,11 @@ impl Clip {
             unreachable!("prepared varispeed clip")
         };
         // An aligned source between the two fades needs neither a second sample nor a per-frame clock.
-        let elapsed = first as f64 - start;
+        let elapsed = first - start;
         if ratio == 1.0
             && reverse_from.is_none()
             && self.shape.is_none()
+            && first.fract() == 0.0
             && start.fract() == 0.0
             && source_offset.fract() == 0.0
             && edge_gain(elapsed, length, edge, joined_edges) == 1.0
@@ -685,8 +720,8 @@ impl Clip {
             return;
         }
         for (i, output) in output.iter_mut().enumerate() {
-            let frame = first + i as u64;
-            let elapsed = frame as f64 - start;
+            let frame = first + i as f64;
+            let elapsed = frame - start;
             let source = source_coordinate(frame, start, ratio, source_offset, reverse_from);
             let fade = edge_gain(elapsed, length, edge, joined_edges);
             let sample = interpolate(source);
@@ -698,11 +733,11 @@ impl Clip {
     }
 
     #[inline]
-    fn apply_shape(&self, mut sample: [f32; 2], frame: u64) -> [f32; 2] {
+    fn apply_shape(&self, mut sample: [f32; 2], frame: f64) -> [f32; 2] {
         if let Some(shape) = &self.shape {
             let beat = shape
                 .tempo
-                .beat_at(frame as f64 / shape.sample_rate - shape.offset_seconds)
+                .beat_at(frame / shape.sample_rate - shape.offset_seconds)
                 - shape.start_beat;
             shape.envelopes.apply(&mut sample, beat, shape.length_beats);
         }
@@ -711,13 +746,13 @@ impl Clip {
 }
 
 fn source_coordinate(
-    frame: u64,
+    frame: f64,
     start: f64,
     ratio: f64,
     source_offset: f64,
     reverse_from: Option<f64>,
 ) -> f64 {
-    let elapsed = frame as f64 - start;
+    let elapsed = frame - start;
     match reverse_from {
         Some(head) => (head - elapsed * ratio).max(source_offset),
         None => source_offset + elapsed * ratio,

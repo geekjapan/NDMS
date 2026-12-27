@@ -1100,10 +1100,10 @@ fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<()
     let Some(_) = registration.parameters.get(parameter) else {
         return Ok(());
     };
-    if matches!(child.kind, 5 | 17 | 18) {
+    if matches!(child.kind, 5 | 12 | 17 | 18) {
         *payload = ndms_instruments::with_parameter_value(
             child.kind,
-            Some(payload),
+            (!payload.is_empty()).then_some(payload.as_slice()),
             parameter,
             target.clamp(0.0, 1.0),
         )

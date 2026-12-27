@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Range bounce and placement adapted from Nota ClipRangeOps.cpp at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::File;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use ndms_clip::{Clip, ClipError, ClipTempo};
+use ndms_media::{Audio, DiskAudio, WavReader};
+use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_transport::TempoMap;
+use serde_json::{Value, json};
+
+use crate::clip_edit::AudioGeometry;
+use crate::edit::{Candidate, validate_span};
+use crate::identity::ClipIdentity;
+use crate::section_edit::{AudioPlacement, audio_placement};
+use crate::{ClipKind, SessionError};
+
+const EDGE: f64 = 1e-6;
+const MAX_BOUNCE_FRAMES: usize = 16_000_000;
+const MAX_SOURCE_FRAMES: usize = 32_000_000;
+const MAX_MIX_FRAMES: usize = 64_000_000;
+const MAX_SOURCE_CLIPS: usize = 4_096;
+// Bound JSON growth across tracks, including a full adaptive clip clock.
+const MAX_WARP_MARKERS: usize = 262_144 + 2;
+
+pub(crate) struct AudioConsolidation {
+    tempo: TempoMap,
+    clock: ClipTempo,
+    start: f64,
+    end: f64,
+    rate: u32,
+    budget: Budget,
+}
+
+struct Budget {
+    bounce: usize,
+    decode: usize,
+    mix: usize,
+    markers: usize,
+}
+
+impl Budget {
+    fn spend(remaining: &mut usize, frames: usize) -> Result<(), SessionError> {
+        *remaining = remaining
+            .checked_sub(frames)
+            .ok_or(SessionError::InvalidEdit(
+                "audio consolidation exceeds its render budget",
+            ))?;
+        Ok(())
+    }
+}
+
+struct Source<'a> {
+    row: &'a Value,
+    input: Input,
+    placement: AudioPlacement,
+}
+
+impl AudioConsolidation {
+    pub(crate) fn new(
+        manifest: &Value,
+        start: f64,
+        end: f64,
+        rate: u32,
+    ) -> Result<Self, SessionError> {
+        validate_span(start, end - start)?;
+        if end - start <= 1e-9 || end > 100_000_000. || rate == 0 {
+            return Err(SessionError::InvalidEdit(
+                "invalid audio consolidation range or rate",
+            ));
+        }
+        let tempo = TempoMap::from_manifest(manifest)?;
+        let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
+        Ok(Self {
+            tempo,
+            clock,
+            start,
+            end,
+            rate,
+            budget: Budget {
+                bounce: MAX_BOUNCE_FRAMES,
+                decode: MAX_SOURCE_FRAMES,
+                mix: MAX_MIX_FRAMES,
+                markers: MAX_WARP_MARKERS,
+            },
+        })
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        edit: &mut Candidate<'_>,
+        track: usize,
+    ) -> Result<(), SessionError> {
+        edit.clip_track(track, ClipKind::Audio)?;
+        let node = &edit.manifest["tracks"][track];
+        let authored = match &node["audioClips"] {
+            Value::Null => return Ok(()),
+            Value::Array(clips) => clips,
+            _ => return Err(SessionError::MalformedField("audioClips")),
+        };
+        if authored.len() > MAX_SOURCE_CLIPS {
+            return Err(SessionError::InvalidEdit(
+                "audio consolidation exceeds its clip limit",
+            ));
+        }
+        let mut sources = Vec::new();
+        let mut inputs = HashMap::<&str, Input>::new();
+        let mut clips = Vec::with_capacity(authored.len() + 2);
+        let mut identities = Vec::with_capacity(authored.len() + 2);
+        let ids = edit.ids.0[track].clips(ClipKind::Audio);
+        for (row, id) in authored.iter().zip(ids) {
+            let start = number(row, "startBeat", 0.)?;
+            let placement = if row["retainedTiming"].is_null() && start >= self.end - EDGE {
+                None
+            } else {
+                let sample = reference(row)?;
+                let input = match inputs.get(sample) {
+                    Some(input) => input.clone(),
+                    None => Input::open(&edit.document, sample)?,
+                };
+                let placement = audio_placement(row, &input.geometry(), &self.tempo, start, true)?;
+                (placement.end() > self.start + EDGE && placement.start() < self.end - EDGE).then(
+                    || {
+                        inputs.entry(sample).or_insert_with(|| input.clone());
+                        (input, placement)
+                    },
+                )
+            };
+            let Some((input, placement)) = placement else {
+                clips.push(row.clone());
+                identities.push(id.clone());
+                continue;
+            };
+            validate_source(row)?;
+            let has_left = placement.start() < self.start - EDGE;
+            if has_left {
+                clips.push(placement.remainder(row, &self.tempo, placement.start(), self.start)?);
+                identities.push(id.clone());
+            }
+            if placement.end() > self.end + EDGE {
+                let right = placement.remainder(row, &self.tempo, self.end, placement.end())?;
+                identities.push(if has_left {
+                    ClipIdentity::from_clip(&right)
+                } else {
+                    id.clone()
+                });
+                clips.push(right);
+            }
+            sources.push(Source {
+                row,
+                input,
+                placement,
+            });
+        }
+        if sources.is_empty() {
+            return Ok(());
+        }
+        if node["frozenState"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+            || authored.iter().any(|clip| {
+                clip["joinedEdges"].as_u64().unwrap_or(0) != 0
+                    || clip["takeId"].as_i64().unwrap_or(0) != 0
+            })
+        {
+            return Err(SessionError::InvalidEdit(
+                "consolidation cannot modify frozen audio or take joins",
+            ));
+        }
+        sources.sort_by(|left, right| left.placement.start().total_cmp(&right.placement.start()));
+        let (asset, merged) = self.bounce(&sources)?;
+        let document = edit.document.with_prepared_audio_asset(asset.clone())?;
+        identities.push(ClipIdentity::from_clip(&merged));
+        clips.push(merged);
+
+        edit.prepared_samples.push(asset);
+        edit.document = Cow::Owned(document);
+        edit.manifest["tracks"][track]["audioClips"] = Value::Array(clips);
+        *edit.ids.0[track].clips_mut(ClipKind::Audio) = identities;
+        Ok(())
+    }
+
+    fn bounce(&mut self, sources: &[Source<'_>]) -> Result<(PreparedAudio, Value), SessionError> {
+        let rate = f64::from(self.rate);
+        let origin = self.clock.seconds_at(self.start) * rate;
+        let duration = self.clock.seconds_at(self.end) * rate - origin;
+        let frame_count = duration.round().max(1.) as usize;
+        Budget::spend(&mut self.budget.bounce, frame_count)?;
+        if !origin.is_finite() || !duration.is_finite() || origin + duration > (1_u64 << 53) as f64
+        {
+            return Err(SessionError::InvalidEdit(
+                "invalid audio consolidation frame range",
+            ));
+        }
+        let origin_frame = origin.round() as u64;
+        let range = origin_frame..origin_frame + frame_count as u64;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(frame_count)
+            .map_err(|_| ndms_media::MediaError::TooLarge)?;
+        frames.resize(frame_count, [0.; 2]);
+
+        let mut warp_mode = None;
+        for source in sources {
+            let row = source.row;
+            if row["active"].as_bool() == Some(false) {
+                continue;
+            }
+            if warp_mode.is_none() && row["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+                warp_mode = Some(row["warpMode"].as_i64().unwrap_or(0));
+            }
+            self.mix(source, &mut frames, range.clone(), origin)?;
+        }
+        let name = sources
+            .iter()
+            .find_map(|source| source.row["name"].as_str().filter(|name| !name.is_empty()));
+        let asset = PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: self.rate,
+                frames,
+            }),
+            2,
+        )?;
+        let mut merged = json!({
+            "sample": asset.path(),
+            "startBeat": self.start,
+            "lengthFrames": frame_count,
+            "active": true
+        });
+        if let Some(name) = name {
+            merged["name"] = json!(name);
+        }
+        if let Some(mode) = warp_mode {
+            Budget::spend(&mut self.budget.markers, 2)?;
+            let mut markers = vec![json!({"src": 0., "beat": 0.})];
+            for (beat, seconds) in self.clock.warp_anchors(self.start, self.end) {
+                let frame = seconds * rate - origin;
+                if frame > 0. && frame < frame_count as f64 {
+                    Budget::spend(&mut self.budget.markers, 1)?;
+                    markers.push(json!({"src": frame, "beat": beat - self.start}));
+                }
+            }
+            markers.push(json!({"src": frame_count, "beat": self.end - self.start}));
+            merged["warpEnabled"] = json!(1);
+            merged["warpMode"] = json!(mode);
+            merged["warpBeats"] = json!(self.end - self.start);
+            merged["warpMarkers"] = json!(markers);
+        }
+        Ok((asset, merged))
+    }
+
+    fn mix(
+        &mut self,
+        source: &Source<'_>,
+        output: &mut [[f32; 2]],
+        range: Range<u64>,
+        origin: f64,
+    ) -> Result<(), SessionError> {
+        Budget::spend(
+            &mut self.budget.decode,
+            source.input.geometry().frames as usize,
+        )?;
+        let (audio, channels) = source.input.read()?;
+        let clip = Clip::prepare_with_warp(
+            source.row,
+            audio,
+            channels,
+            self.rate,
+            &self.clock,
+            true,
+            &mut |request| {
+                Budget::spend(&mut self.budget.decode, request.frames() as usize)
+                    .map_err(|error| ClipError::Invalid(error.to_string()))?;
+                Ok(None)
+            },
+        )
+        .map_err(playback_error)?;
+        let start = clip.start_frame().max(range.start);
+        let end = clip.end_frame().min(range.end).max(start);
+        Budget::spend(&mut self.budget.mix, (end - start) as usize)?;
+        clip.mix_bounce(output, origin).map_err(playback_error)
+    }
+}
+
+fn reference(row: &Value) -> Result<&str, SessionError> {
+    row["sample"]
+        .as_str()
+        .filter(|sample| !sample.is_empty())
+        .ok_or(SessionError::MalformedField("sample"))
+}
+
+#[derive(Clone)]
+enum Input {
+    Resident(Arc<Audio>, u16),
+    Disk(Arc<DiskAudio>),
+}
+
+impl Input {
+    fn open(document: &ProjectDocument, sample: &str) -> Result<Self, SessionError> {
+        let path = Path::new(sample);
+        if let Some((audio, channels)) = document.resident_sample(path) {
+            return Ok(Self::Resident(Arc::clone(audio), channels));
+        }
+        if let Some(audio) = document.streamed_sample(path) {
+            return Ok(Self::Disk(Arc::clone(audio)));
+        }
+        let reader = WavReader::open(File::open(document.resolve_sample(sample)?)?)?;
+        Ok(Self::Disk(Arc::new(DiskAudio::new(reader))))
+    }
+
+    fn geometry(&self) -> AudioGeometry {
+        match self {
+            Self::Resident(audio, _) => AudioGeometry {
+                frames: audio.frames.len() as u64,
+                sample_rate: audio.sample_rate,
+            },
+            Self::Disk(audio) => AudioGeometry {
+                frames: audio.frames as u64,
+                sample_rate: audio.sample_rate,
+            },
+        }
+    }
+
+    fn read(&self) -> Result<(Arc<Audio>, u16), SessionError> {
+        let disk = match self {
+            Self::Resident(audio, channels) => return Ok((Arc::clone(audio), *channels)),
+            Self::Disk(disk) => disk,
+        };
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(disk.frames)
+            .map_err(|_| ndms_media::MediaError::TooLarge)?;
+        frames.resize(disk.frames, [0.; 2]);
+        if disk.read_frames(0, &mut frames)? != frames.len() {
+            return Err(ndms_media::MediaError::FrameCountMismatch.into());
+        }
+        Ok((
+            Arc::new(Audio {
+                sample_rate: disk.sample_rate,
+                frames,
+            }),
+            disk.channels,
+        ))
+    }
+}
+
+fn validate_source(row: &Value) -> Result<(), SessionError> {
+    let fields = row
+        .as_object()
+        .ok_or(SessionError::MalformedField("audio clip"))?;
+    if fields.iter().any(|(key, value)| {
+        !value.is_null()
+            && !matches!(
+                key.as_str(),
+                "active"
+                    | "sample"
+                    | "source"
+                    | "name"
+                    | "startBeat"
+                    | "lengthFrames"
+                    | "sourceOffsetFrames"
+                    | "gain"
+                    | "pitchSemitones"
+                    | "reversed"
+                    | "loop"
+                    | "loopTiming"
+                    | "retainedTiming"
+                    | "warpEnabled"
+                    | "warpMode"
+                    | "warpBeats"
+                    | "warpPlayStart"
+                    | "warpPlayEnd"
+                    | "warpSourceWindow"
+                    | "warpMarkers"
+                    | "takeId"
+                    | "joinedEdges"
+                    | "volumeEnvelope"
+                    | "panEnvelope"
+                    | "adsr"
+            )
+    }) {
+        return Err(SessionError::InvalidEdit(
+            "audio consolidation would lose unsupported clip metadata",
+        ));
+    }
+    if !row["active"].is_null() && !row["active"].is_boolean() {
+        return Err(SessionError::MalformedField("active"));
+    }
+    if !row["name"].is_null() && !row["name"].is_string() {
+        return Err(SessionError::MalformedField("name"));
+    }
+    Ok(())
+}
+
+fn number(row: &Value, field: &'static str, default: f64) -> Result<f64, SessionError> {
+    if row[field].is_null() {
+        return Ok(default);
+    }
+    row[field]
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .ok_or(SessionError::MalformedField(field))
+}
+
+fn playback_error(error: ClipError) -> SessionError {
+    match error {
+        ClipError::Unsupported(_) => {
+            SessionError::InvalidEdit("audio clip playback is unsupported")
+        }
+        ClipError::Invalid(_) => SessionError::InvalidEdit("invalid audio clip playback settings"),
+    }
+}

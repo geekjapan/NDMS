@@ -6,6 +6,7 @@ pub use audio_analysis::{AudioAnalysisEdit, AudioAnalysisReceipt, AudioClipAnaly
 mod clip_edit;
 mod clipboard;
 mod command;
+mod consolidate_audio;
 mod curves;
 mod device;
 pub mod device_patch;
@@ -914,12 +915,14 @@ impl Snapshot {
         change: impl FnOnce(&mut edit::Candidate<'_>) -> Result<(), SessionError>,
         empty: bool,
     ) -> Result<EditPreview, SessionError> {
+        let mut prepared_samples = Vec::new();
         let snapshot = if empty {
             self.clone()
         } else {
             let mut candidate =
                 edit::Candidate::new(&self.document, &self.ids, expected.generation);
             change(&mut candidate)?;
+            prepared_samples = std::mem::take(&mut candidate.prepared_samples);
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
@@ -938,7 +941,7 @@ impl Snapshot {
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
-            prepared_samples: Vec::new(),
+            prepared_samples,
         })
     }
 }

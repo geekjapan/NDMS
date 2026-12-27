@@ -760,13 +760,16 @@ pub fn restored_sampler_state(
     )
 }
 
-/// Reads the normalized controls of a supported native float-state instrument.
+/// Reads the normalized controls of a supported native instrument.
 pub fn parameter_values(kind: i32, state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
     if kind == sampler::REGISTRATION.kind {
         return sampler::read_parameter_values(&Value::Null, state);
     }
     if kind == twin::REGISTRATION.kind {
         return twin::authoring::parameter_values(state);
+    }
+    if kind == rhythm::REGISTRATION.kind {
+        return rhythm::parameter_values(state);
     }
     let registration = float_state_registration(kind)?;
     let (state, _) = parameter_state(kind, state)?;
@@ -867,6 +870,9 @@ pub fn with_parameter_value(
     }
     if kind == twin::REGISTRATION.kind {
         return twin::authoring::TwinProgram::read(state)?.with_parameter_value(index, value);
+    }
+    if kind == rhythm::REGISTRATION.kind {
+        return rhythm::with_parameter_value(state, index, value);
     }
     let values = parameter_values(kind, state)?;
     if index >= values.len() {

@@ -79,11 +79,25 @@ impl ClipTempo {
         })
     }
 
-    pub(crate) fn seconds_at(&self, beat: f64) -> f64 {
+    /// Timeline seconds at an arrangement beat on the playback clock.
+    pub fn seconds_at(&self, beat: f64) -> f64 {
         match &self.clock {
             Clock::Flat(bpm) => beat * (60.0 / bpm),
             Clock::Mapped(map) => map.seconds_at(beat),
         }
+    }
+
+    /// Intermediate (beat, seconds) anchors for a neutral warp on this clock.
+    pub fn warp_anchors(&self, start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let nodes: &[Node] = match &self.clock {
+            Clock::Flat(_) => &[],
+            Clock::Mapped(map) => &map.nodes,
+        };
+        let from = nodes.partition_point(|node| node.beat <= start);
+        nodes[from..]
+            .iter()
+            .take_while(move |node| node.beat < end)
+            .map(|node| (node.beat, node.seconds))
     }
 
     pub(crate) fn beat_at(&self, seconds: f64) -> f64 {

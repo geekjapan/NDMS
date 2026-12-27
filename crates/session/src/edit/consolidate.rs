@@ -6,10 +6,12 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
-use crate::identity::{ClipPosition, items};
+use crate::identity::{ClipIdentity, items};
 use crate::{ClipKind, SessionError, TrackId};
 
-use super::{Candidate, set_number, source_id, validate_note_expression_length, validate_span};
+use super::{
+    Candidate, list, set_number, source_id, validate_note_expression_length, validate_span,
+};
 
 const EDGE: f64 = 1e-6;
 const MAX_BEAT: f64 = 100_000_000.;
@@ -20,6 +22,13 @@ struct Source<'a> {
     clip: &'a Value,
     start: f64,
     end: f64,
+    loop_timing: Option<LoopTiming>,
+}
+
+struct LoopTiming {
+    begin: f64,
+    period: f64,
+    offset: f64,
 }
 
 pub(super) fn apply(
@@ -53,16 +62,12 @@ pub(super) fn apply(
             validate_span(clip_start, length)?;
             let clip_end = clip_start + length;
             if clip_end > start + EDGE && clip_start < end - EDGE {
-                if clip_start < start || clip_end > end {
-                    return Err(SessionError::InvalidEdit(
-                        "MIDI consolidation requires fully covered clips",
-                    ));
-                }
                 sources.push(Source {
                     index,
                     clip,
                     start: clip_start,
                     end: clip_end,
+                    loop_timing: loop_timing(clip)?,
                 });
             }
         }
@@ -72,14 +77,29 @@ pub(super) fn apply(
 
         sources.sort_by(|left, right| left.start.total_cmp(&right.start));
         let merged = merge(edit, &sources, start, end)?;
-        let mut indexes: Vec<_> = sources.iter().map(|source| source.index).collect();
-        indexes.sort_unstable();
-        for index in indexes.into_iter().rev() {
-            edit.remove_clip(ClipPosition {
-                track,
-                kind: ClipKind::Midi,
-                index,
-            })?;
+        sources.sort_unstable_by_key(|source| source.index);
+        let replacements = sources
+            .into_iter()
+            .map(|source| {
+                let mut pieces = Vec::new();
+                if source.start < start {
+                    pieces.push(remainder(&source, source.start, start)?);
+                }
+                if source.end > end {
+                    pieces.push(remainder(&source, end, source.end)?);
+                }
+                Ok((source.index, pieces))
+            })
+            .collect::<Result<Vec<_>, SessionError>>()?;
+        let clips = list(&mut edit.manifest["tracks"][track], ClipKind::Midi.field())?;
+        let identities = edit.ids.0[track].clips_mut(ClipKind::Midi);
+        for (index, pieces) in replacements.into_iter().rev() {
+            let new_ids = pieces
+                .iter()
+                .map(ClipIdentity::from_clip)
+                .collect::<Vec<_>>();
+            clips.splice(index..=index, pieces);
+            identities.splice(index..=index, new_ids);
         }
         edit.insert_clip(track, ClipKind::Midi, merged)?;
     }
@@ -144,7 +164,7 @@ fn merge(
                 "MIDI consolidation would lose notes in an inactive clip",
             ));
         }
-        append_notes(source, content, start, &mut notes)?;
+        append_notes(source, content, start, end, &mut notes)?;
     }
 
     let mut result = extra;
@@ -158,43 +178,120 @@ fn merge(
     Ok(Value::Object(result))
 }
 
+fn loop_timing(clip: &Value) -> Result<Option<LoopTiming>, SessionError> {
+    let region = &clip["loop"];
+    if region.is_null() {
+        return Ok(None);
+    }
+    let begin = number(region, "begin", Some(0.))?;
+    let period = number(region, "end", None)? - begin;
+    validate_span(begin, period)?;
+    if period < EDGE
+        || region.as_object().is_none_or(|fields| {
+            fields
+                .keys()
+                .any(|key| !matches!(key.as_str(), "begin" | "end" | "offset" | "duration"))
+        })
+    {
+        return Err(SessionError::InvalidEdit("unsupported MIDI loop timing"));
+    }
+    if !region["duration"].is_null() {
+        validate_span(0., number(region, "duration", None)?)?;
+    }
+    Ok(Some(LoopTiming {
+        begin,
+        period,
+        offset: number(region, "offset", Some(0.))?,
+    }))
+}
+
+fn remainder(source: &Source<'_>, start: f64, end: f64) -> Result<Value, SessionError> {
+    let mut clip = source.clip.clone();
+    let length = end - start;
+    let local_start = start - source.start;
+    set_number(&mut clip, "startBeat", start, 0.)?;
+    set_number(&mut clip, "lengthBeats", length, 0.)?;
+    if let Some(timing) = &source.loop_timing {
+        let offset = timing.offset + local_start;
+        if !offset.is_finite() {
+            return Err(SessionError::InvalidEdit("clip loop offset is not finite"));
+        }
+        set_number(&mut clip["loop"], "offset", offset, 0.)?;
+        if !clip["loop"]["duration"].is_null() {
+            set_number(&mut clip["loop"], "duration", length, 0.)?;
+        }
+    } else {
+        let fields = super::object(&mut clip, "MIDI clip")?;
+        fields.remove("clipSourceId");
+        if let Some(Value::Array(notes)) = fields.get_mut("notes") {
+            let mut retained = Vec::new();
+            for mut note in std::mem::take(notes) {
+                let onset = number(&note, "start", Some(0.))?;
+                let beat = source.start + onset;
+                if start == source.start && beat < end {
+                    retained.push(note);
+                } else if end == source.end && beat >= start {
+                    set_number(&mut note, "start", (onset - local_start).max(0.), 0.)?;
+                    retained.push(note);
+                }
+            }
+            *notes = retained;
+        }
+    }
+    Ok(clip)
+}
+
 fn append_notes(
     source: &Source<'_>,
     notes: &[Value],
     start: f64,
+    end: f64,
     output: &mut Vec<Value>,
 ) -> Result<(), SessionError> {
     let length = source.end - source.start;
-    let region = &source.clip["loop"];
-    let (begin, period, phase) = if region.is_null() {
-        (0., length, 0.)
-    } else {
-        let begin = number(region, "begin", Some(0.))?;
-        let period = number(region, "end", None)? - begin;
-        validate_span(begin, period)?;
-        if period < EDGE
-            || region.as_object().is_none_or(|fields| {
-                fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "begin" | "end" | "offset" | "duration"))
-            })
-        {
-            return Err(SessionError::InvalidEdit("unsupported MIDI loop timing"));
-        }
-        (
-            begin,
-            period,
-            number(region, "offset", Some(0.))?.rem_euclid(period),
-        )
-    };
-    let occurrences = ((length + phase) / period).ceil();
-    if occurrences * notes.len() as f64 > MAX_EVENTS as f64 {
+    let range_start = (start - source.start).max(0.);
+    let range_end = (end - source.start).min(length);
+    let has_left = source.start < start;
+    let has_right = source.end > end;
+    let (begin, period, phase) = source
+        .loop_timing
+        .as_ref()
+        .map_or((0., length, 0.), |timing| {
+            (
+                timing.begin,
+                timing.period,
+                timing.offset.rem_euclid(timing.period),
+            )
+        });
+    let occurrences = ((range_end + phase) / period).ceil();
+    let first = (((range_start + phase) / period).floor() as usize).saturating_sub(1);
+    if (occurrences - first as f64) * notes.len() as f64 > MAX_EVENTS as f64 {
         return Err(SessionError::InvalidEdit(
             "MIDI consolidation exceeds note limit",
         ));
     }
-    let mut seen = vec![false; notes.len()];
-    for occurrence in 0..occurrences as usize {
+    let mut timings = Vec::with_capacity(notes.len());
+    let mut seen = Vec::with_capacity(notes.len());
+    for note in notes {
+        let onset = number(note, "start", Some(0.))?;
+        let duration = number(note, "length", None)?;
+        if !(0.0..=MAX_BEAT).contains(&duration)
+            || !(note["probability"].is_null() || note["probability"].as_f64() == Some(1.))
+        {
+            return Err(SessionError::InvalidEdit(
+                "unsupported MIDI note timing or probability",
+            ));
+        }
+        timings.push((onset, duration));
+        let retained = if source.loop_timing.is_some() {
+            has_left || has_right
+        } else {
+            let beat = source.start + onset;
+            (has_left && beat < start) || (has_right && beat >= end)
+        };
+        seen.push(retained);
+    }
+    for occurrence in first..occurrences as usize {
         let (offset, local, available) = if occurrence == 0 {
             (phase, 0., period - phase)
         } else {
@@ -204,24 +301,16 @@ fn append_notes(
                 period,
             )
         };
-        if local >= length {
+        if local >= range_end {
             break;
         }
         let low = begin + offset;
-        let high = low + (length - local).min(available);
-        for (index, note) in notes.iter().enumerate() {
-            let onset = number(note, "start", Some(0.))?;
-            let duration = number(note, "length", None)?;
-            if !(0.0..=MAX_BEAT).contains(&duration)
-                || !(note["probability"].is_null() || note["probability"].as_f64() == Some(1.))
-            {
-                return Err(SessionError::InvalidEdit(
-                    "unsupported MIDI note timing or probability",
-                ));
-            }
+        let high = low + (range_end - local).min(available);
+        for (index, (note, &(onset, duration))) in notes.iter().zip(&timings).enumerate() {
             let left = onset.max(low);
             let right = (onset + duration).min(high);
-            if right <= left {
+            let beat = (source.start + local) + (left - low);
+            if right <= left || !(start..end).contains(&beat) {
                 continue;
             }
             if left > onset
@@ -236,8 +325,7 @@ fn append_notes(
             let mut moved = note.clone();
             let duration = right - left;
             validate_note_expression_length(note, duration)?;
-            let placed = ((source.start + local) + (left - low) - start).max(0.);
-            set_number(&mut moved, "start", placed, 0.)?;
+            set_number(&mut moved, "start", beat - start, 0.)?;
             set_number(&mut moved, "length", duration, 0.)?;
             if output.len() == MAX_EVENTS {
                 return Err(SessionError::InvalidEdit(

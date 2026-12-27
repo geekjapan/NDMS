@@ -906,7 +906,7 @@ static TOOLS: &[Tool] = &[
         "List return tracks with their bus indices."
     ),
     tool!("get_send", ["mixer"], Read, "Read a track's send level.", "trackId":"integer", "bus":"integer"),
-    tool!("consolidate_clips", ["arrangement"], Change, "Consolidate whole MIDI clips within the specified range on the selected tracks. The returned indices identify the consolidated clips.", "trackIds":"track_ids","startBeat":"number","endBeat":"number"),
+    tool!("consolidate_clips", ["arrangement"], Change, "Merge MIDI notes or render audio into one new clip per selected track over [startBeat, endBeat). Parts outside the range are kept. Returns the new clip indices.", "trackIds":"track_ids","startBeat":"number","endBeat":"number"),
     tool!("add_midi_clip", ["arrangement"], Change, "Add a MIDI clip and return its index.", "trackId":"integer", "startBeat":"number", "lengthBeats":"number"),
     tool!("get_clip_notes", ["arrangement"], Read, "Read the notes in a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
     tool!("move_clip", ["arrangement"], Change, "Move a clip to a new start beat.", "trackId":"integer", "clipIndex":"integer", "newStartBeat":"number"),
@@ -1123,6 +1123,7 @@ pub(crate) fn edit(
     expected: Stamp,
     toolsets: Toolsets,
     transport: TransportView,
+    sample_rate: u32,
 ) -> Result<Value, String> {
     let apply = |session: &mut ProjectSession, commands: &[Command]| {
         session.apply(expected, commands).map_err(session_error)
@@ -1186,7 +1187,7 @@ pub(crate) fn edit(
             let (kind, title) = match name {
                 "add_group_track" => (TrackKind::Group, "Group"),
                 "add_return_track" => (TrackKind::Return, "Return"),
-                _ => (TrackKind::Audio, "Audio"),
+                _ => (TrackKind::Audio, ""),
             };
             let position = items(&session.document().manifest()["tracks"]).len();
             apply(
@@ -1356,7 +1357,7 @@ pub(crate) fn edit(
         | "set_input_channels"
         | "set_track_input"
         | "ungroup"
-        | "consolidate_clips" => arrangement::edit(name, args, session, expected),
+        | "consolidate_clips" => arrangement::edit(name, args, session, expected, sample_rate),
         "group_devices" | "ungroup_rack" | "set_effect_rack_chain_instrument" => {
             device_ops::edit(name, args, session, expected)
         }

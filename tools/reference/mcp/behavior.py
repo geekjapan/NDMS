@@ -84,6 +84,7 @@ class Session:
 def editing_history(session):
     track = session.call("add_audio_track")
     equal(session.track(track)["type"], "audio")
+    equal(session.track(track)["name"], "")
     args = {"trackId": track}
 
     def state():

@@ -144,20 +144,30 @@ fn consolidate_clips(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    sample_rate: u32,
 ) -> Result<Value, String> {
     let tracks: Vec<TrackId> =
         serde_json::from_value(args["trackIds"].clone()).map_err(|_| "Invalid track ids")?;
-    let last_midi = |session: &ProjectSession, track: TrackId| {
+    let last_clip = |session: &ProjectSession, track: TrackId| {
         let position = session.track_index(track)?;
         let node = &session.document().manifest()["tracks"][position];
-        let index = items(&node["midiClips"]).len().checked_sub(1)?;
-        Some((index, session.clip_id(track, ClipKind::Midi, index)?))
+        let (kind, field, offset) = match node["type"].as_u64().unwrap_or(0) {
+            0 => (
+                ClipKind::Audio,
+                "audioClips",
+                items(&node["midiClips"]).len(),
+            ),
+            1 => (ClipKind::Midi, "midiClips", 0),
+            _ => return None,
+        };
+        let index = items(&node[field]).len().checked_sub(1)?;
+        Some((offset + index, session.clip_id(track, kind, index)?))
     };
     let mut before = tracks
         .iter()
         .map(|&track| {
             let position = session.track_index(track).ok_or("Unknown track id")?;
-            Ok((position, track, last_midi(session, track)))
+            Ok((position, track, last_clip(session, track)))
         })
         .collect::<Result<Vec<_>, String>>()?;
     before.sort_unstable_by_key(|(position, _, _)| *position);
@@ -165,9 +175,10 @@ fn consolidate_clips(
     session
         .apply(
             stamp,
-            &[Command::ConsolidateMidiClips {
+            &[Command::ConsolidateClips {
                 tracks,
-                start_beat: number(&args["startBeat"], f64::NAN).max(0.),
+                sample_rate,
+                start_beat: number(&args["startBeat"], f64::NAN),
                 end_beat: number(&args["endBeat"], f64::NAN),
             }],
         )
@@ -176,7 +187,7 @@ fn consolidate_clips(
         before
             .into_iter()
             .filter_map(|(_, track, previous)| {
-                let (index, clip) = last_midi(session, track)?;
+                let (index, clip) = last_clip(session, track)?;
                 (Some((index, clip)) != previous)
                     .then(|| json!({"trackId":track,"clipIndex":index}))
             })
@@ -189,9 +200,10 @@ pub(super) fn edit(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    sample_rate: u32,
 ) -> Result<Value, String> {
     if name == "consolidate_clips" {
-        return consolidate_clips(args, session, stamp);
+        return consolidate_clips(args, session, stamp, sample_rate);
     }
     if name == "ungroup" {
         let group: TrackId =

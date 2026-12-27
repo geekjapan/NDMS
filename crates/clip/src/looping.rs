@@ -206,11 +206,16 @@ impl LoopPlayback {
         }
     }
 
+    pub(crate) fn frame_extent(&self) -> Range<f64> {
+        self.timing.at_beat(self.start_beat)
+            ..self.timing.at_beat(self.start_beat + self.region.duration)
+    }
+
     pub(crate) fn mix(
         &self,
         (audio, interpolate): (Option<&Audio>, impl Fn(f64, i64) -> [f32; 2]),
         output: &mut [[f32; 2]],
-        start: u64,
+        start: f64,
         gain: f32,
         envelopes: Option<&Envelopes>,
     ) {
@@ -223,7 +228,7 @@ impl LoopPlayback {
         };
         let mut occurrence: Option<Occurrence> = None;
         for (i, output) in output.iter_mut().enumerate() {
-            let frame = (start + i as u64) as f64;
+            let frame = start + i as f64;
             let local = (self.timing.beat_at(frame) - self.start_beat).max(0.0);
             if occurrence.is_none_or(|span| local >= span.instance_end) {
                 occurrence = self.region.occurrence(local);

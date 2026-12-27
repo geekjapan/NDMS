@@ -48,6 +48,7 @@ struct Clip {
     looped: bool,
     active: bool,
     has_curves_or_events: bool,
+    has_note_playback_data: bool,
     source: Option<u64>,
     notes: Option<Vec<SessionNote>>,
     controllers: Option<Controllers>,
@@ -453,13 +454,15 @@ impl Arrangement {
         if end > MAX_BEAT {
             return Err("consolidation range exceeds the beat limit");
         }
-        let mut placed = Vec::new();
+        let mut plans = Vec::new();
+        let clip_count: usize = self.tracks.values().map(|track| track.clips.len()).sum();
+        let mut resulting_count = clip_count;
         for track_id in track_ids
             .iter()
             .copied()
             .collect::<std::collections::BTreeSet<_>>()
         {
-            let track = self.tracks.get_mut(&track_id).ok_or("unknown trackId")?;
+            let track = self.tracks.get(&track_id).ok_or("unknown trackId")?;
             if !track.instrument {
                 return Err("script consolidation requires instrument tracks");
             }
@@ -470,30 +473,39 @@ impl Arrangement {
             for (index, clip) in track.clips.iter().take(track.midi_count).enumerate() {
                 let length = clip.length_beats.unwrap_or(0.);
                 let clip_end = clip.start_beat + length;
+                if clip.start_beat < 0. || length <= 0. || !clip_end.is_finite() {
+                    return Err("MIDI consolidation requires finite positive clip spans");
+                }
                 if clip_end > start + 1e-6 && clip.start_beat < end - 1e-6 {
-                    if clip.start_beat < start || clip_end > end {
-                        return Err("MIDI consolidation requires fully covered clips");
-                    }
-                    covered.push(index);
+                    covered.push((index, clip, clip_end));
                 }
             }
             if covered.is_empty() {
                 continue;
             }
-            let mut ordered = covered.clone();
-            ordered.sort_by(|a, b| {
-                track.clips[*a]
-                    .start_beat
-                    .total_cmp(&track.clips[*b].start_beat)
-            });
+            covered.sort_by(|(_, a, _), (_, b, _)| a.start_beat.total_cmp(&b.start_beat));
             let mut merged = Clip::midi(start, end - start);
-            for index in ordered {
-                merged.merge(&track.clips[index])?;
+            let mut replacements = Vec::with_capacity(covered.len());
+            resulting_count += 1;
+            for (index, clip, clip_end) in covered {
+                let pieces = merged.merge(clip, clip_end, end)?;
+                resulting_count = resulting_count - 1 + pieces.len();
+                replacements.push((index, pieces));
             }
-            for index in covered.into_iter().rev() {
-                track.clips.remove(index);
-                track.midi_count -= 1;
-                track.clip_count -= 1;
+            replacements.sort_unstable_by_key(|(index, _)| *index);
+            plans.push((track_id, replacements, merged));
+        }
+
+        if resulting_count > clip_count.max(MAX_CLIPS) {
+            return Err("consolidated clips exceed the script snapshot limit");
+        }
+        let mut placed = Vec::with_capacity(plans.len());
+        for (track_id, replacements, merged) in plans {
+            let track = self.tracks.get_mut(&track_id).expect("planned clip track");
+            for (index, pieces) in replacements.into_iter().rev() {
+                track.midi_count = track.midi_count - 1 + pieces.len();
+                track.clip_count = track.clip_count - 1 + pieces.len();
+                track.clips.splice(index..=index, pieces);
             }
             let clip_index = track.insert_midi(merged)?;
             placed.push((
@@ -569,6 +581,7 @@ impl Clip {
             looped: false,
             active: true,
             has_curves_or_events: false,
+            has_note_playback_data: false,
             source: None,
             notes: Some(Vec::new()),
             controllers: Some(BTreeMap::new()),
@@ -581,6 +594,16 @@ impl Clip {
         note_budget: &mut usize,
         controller_budget: &mut usize,
     ) -> Self {
+        let notes = is_midi
+            .then(|| capture_notes(&clip["notes"], note_budget))
+            .flatten();
+        let has_note_playback_data = notes.is_some()
+            && items(&clip["notes"]).iter().any(|note| {
+                !(note["probability"].is_null() || note["probability"].as_f64() == Some(1.))
+                    || note["mpe"]
+                        .as_object()
+                        .is_some_and(|fields| !fields.is_empty())
+            });
         Self {
             start_beat: clip["startBeat"].as_f64().unwrap_or(0.),
             length_beats: if is_midi {
@@ -608,16 +631,15 @@ impl Clip {
                 !clip[*field].is_null() && !clip[*field].as_array().is_some_and(Vec::is_empty)
             }),
             source: clip["clipSourceId"].as_u64().filter(|id| *id != 0),
-            notes: is_midi
-                .then(|| capture_notes(&clip["notes"], note_budget))
-                .flatten(),
+            has_note_playback_data,
+            notes,
             controllers: is_midi
                 .then(|| capture_controllers(&clip["controllers"], controller_budget))
                 .flatten(),
         }
     }
 
-    fn merge(&mut self, clip: &Self) -> Result<(), &'static str> {
+    fn merge(&mut self, clip: &Self, clip_end: f64, end: f64) -> Result<Vec<Clip>, &'static str> {
         if clip.looped
             || clip.has_curves_or_events
             || clip
@@ -634,30 +656,73 @@ impl Clip {
         if !clip.active && !added.is_empty() {
             return Err("MIDI consolidation would lose inactive notes");
         }
+        let start = self.start_beat;
+        let keeps_left = clip.start_beat < start;
+        let keeps_right = clip_end > end;
+        if (keeps_left || keeps_right) && clip.has_note_playback_data {
+            return Err(
+                "script partial consolidation requires notes without expression or probability",
+            );
+        }
         if self.name.is_empty() {
             self.name.clone_from(&clip.name);
         }
+        self.has_note_playback_data |= clip.has_note_playback_data;
+
+        let mut left = Vec::new();
+        let mut right = Vec::new();
         let notes = self
             .notes
             .as_mut()
             .expect("new merged clip has a note list");
-        if notes.len() + added.len() > MAX_NOTES_PER_CLIP {
-            return Err("consolidated notes exceed the script snapshot limit");
-        }
-        let end = clip.length_beats.unwrap_or(0.);
+        let range_end = end.min(clip_end) - clip.start_beat;
         for row in added {
-            let left = row.start.max(0.);
-            let right = (row.start + row.length).min(end);
-            if right <= left {
-                return Err("MIDI consolidation would lose hidden notes");
+            if !(0. ..=MAX_BEAT).contains(&row.length) {
+                return Err("unsupported MIDI note timing");
             }
-            notes.push(SessionNote {
-                start: (clip.start_beat + left - self.start_beat).max(0.),
-                length: right - left,
-                ..*row
-            });
+            let onset = clip.start_beat + row.start;
+            if keeps_left && onset < start {
+                left.push(*row);
+            } else if keeps_right && onset >= end {
+                right.push(SessionNote {
+                    start: (row.start - (end - clip.start_beat)).max(0.),
+                    ..*row
+                });
+            } else {
+                let note_start = row.start.max(0.);
+                let note_end = (row.start + row.length).min(range_end);
+                let beat = clip.start_beat + note_start;
+                if note_end <= note_start || !(start..end).contains(&beat) {
+                    return Err("MIDI consolidation would lose hidden notes");
+                }
+                if notes.len() == MAX_NOTES_PER_CLIP {
+                    return Err("consolidated notes exceed the script snapshot limit");
+                }
+                notes.push(SessionNote {
+                    start: beat - start,
+                    length: note_end - note_start,
+                    ..*row
+                });
+            }
         }
-        Ok(())
+
+        let mut pieces = Vec::new();
+        if keeps_left {
+            pieces.push(clip.remainder(clip.start_beat, start, left));
+        }
+        if keeps_right {
+            pieces.push(clip.remainder(end, clip_end, right));
+        }
+        Ok(pieces)
+    }
+
+    fn remainder(&self, start: f64, end: f64, notes: Vec<SessionNote>) -> Self {
+        Self {
+            name: self.name.clone(),
+            active: self.active,
+            notes: Some(notes),
+            ..Self::midi(start, end - start)
+        }
     }
 
     fn append(&mut self, added: &[SessionNote]) {

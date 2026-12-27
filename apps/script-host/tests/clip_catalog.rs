@@ -14,7 +14,7 @@ use std::path::Path;
 
 use ndms_project::ProjectDocument;
 use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
-use ndms_session::{Command, ProjectSession, SessionError};
+use ndms_session::{Command, ProjectSession, SessionError, SessionNote};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -282,10 +282,110 @@ fn consolidation_returns_arrangement_indexes_in_track_order_and_reads_later_edit
 }
 
 #[test]
+fn partial_consolidation_preserves_remainders_and_uses_the_new_clip_indexes() {
+    let note = |pitch, start, length| {
+        json!({
+            "pitch":pitch,"start":start,"length":length,"velocity":0.5,"articulation":0
+        })
+    };
+    let mut session = session(json!([{"type":1,"midiClips":[
+        {"startBeat":4,"lengthBeats":3,"active":true,"name":"Later","notes":[note(70, 0.0, 2.0)]},
+        {"startBeat":2,"lengthBeats":4,"active":true,"name":"Earlier","notes":[
+            note(60, 0.5, 1.25), note(61, 1.0, 0.5), note(62, 2.5, 1.0),
+            note(63, 3.0, 0.5), note(64, 4.5, 0.25)
+        ]},
+        {"startBeat":0,"lengthBeats":3,"active":true,"name":"Touching left"},
+        {"startBeat":5,"lengthBeats":2,"active":true,"name":"Touching right"}
+    ]}]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({can:'change', run() {
+            const {id:trackId} = nota.get_overview().tracks[0];
+            const [placed] = nota.consolidate_clips({trackIds:[trackId],startBeat:3,endBeat:5});
+            const notes = [0, 1, 2, placed.clipIndex].map(clipIndex =>
+                nota.get_clip_notes({trackId, clipIndex}));
+            nota.move_clip({...placed, newStartBeat:9});
+            const clips = nota.get_overview().tracks[0].clips.map(clip =>
+                [clip.index, clip.startBeat, clip.lengthBeats, clip.name]);
+            return {index:placed.clipIndex, notes, clips};
+        }})
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let output = host.commit(&mut session, staged, &cancel).unwrap();
+    let notes = json!([
+        [],
+        [note(60, 0.5, 1.25)],
+        [note(63, 0.0, 0.5), note(64, 1.5, 0.25)],
+        [note(61, 0.0, 0.5), note(62, 1.5, 0.5), note(70, 1.0, 1.0)]
+    ]);
+    let clips = json!([
+        [0, 5, 2, "Later"],
+        [1, 2, 1, "Earlier"],
+        [2, 5, 1, "Earlier"],
+        [3, 0, 3, "Touching left"],
+        [4, 5, 2, "Touching right"],
+        [5, 9, 2, "Earlier"]
+    ]);
+    assert_eq!(output.result["index"], 5);
+    assert_eq!(output.result["clips"], clips);
+    let note_lists =
+        |value: &Value| serde_json::from_value::<Vec<Vec<SessionNote>>>(value.clone()).unwrap();
+    let expected_notes = note_lists(&notes);
+    assert_eq!(note_lists(&output.result["notes"]), expected_notes);
+    let track = &session.document().manifest()["tracks"][0]["midiClips"];
+    assert_eq!(
+        note_lists(&json!([
+            track[0]["notes"],
+            track[1]["notes"],
+            track[2]["notes"],
+            track[5]["notes"]
+        ])),
+        expected_notes
+    );
+    for row in clips.as_array().unwrap() {
+        let clip = &track[row[0].as_u64().unwrap() as usize];
+        assert_eq!(clip["startBeat"].as_f64(), row[1].as_f64());
+        assert_eq!(clip["lengthBeats"].as_f64(), row[2].as_f64());
+        assert_eq!(clip["name"], row[3]);
+    }
+    assert_eq!(track[3], before["tracks"][0]["midiClips"][2]);
+    assert_eq!(track[4], before["tracks"][0]["midiClips"][3]);
+    session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn partial_consolidation_rejects_growth_past_the_clip_snapshot_limit() {
+    let clip = json!({"startBeat":0,"lengthBeats":4,"active":true});
+    let session = session(json!([{"type":1,"midiClips":vec![clip; 2048]}]));
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({run() {
+            const {id:trackId, clips} = nota.get_overview().tracks[0];
+            if (clips.length !== 2048) throw Error('incomplete fixture');
+            return nota.consolidate_clips({trackIds:[trackId],startBeat:1,endBeat:3});
+        }})
+    "#;
+    let result = stage(&host(), &session, source, &cancel);
+    assert!(matches!(result, Err(ScriptError::Rejected(ref reason))
+        if reason.contains("consolidated clips exceed the script snapshot limit")));
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn unsupported_and_stale_clip_edits_leave_project_untouched() {
     let mut session = session(json!([
         {"type":1,"sessionSlots":[{"scene":0,"lengthBeats":2}],
-            "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true}]},
+            "midiClips":[
+                {"startBeat":0,"lengthBeats":4,"active":true,"loop":{"begin":0,"end":2}},
+                {"startBeat":4,"lengthBeats":4,"active":true,"notes":[
+                    {"pitch":60,"start":2,"length":1,"velocity":0.5,"mpe":{"bend":[0,0]}}
+                ]}
+            ]},
         {"type":0}
     ]));
     let host = host();
@@ -297,6 +397,7 @@ fn unsupported_and_stale_clip_edits_leave_project_untouched() {
         "nota.add_session_midi_clip({trackId,scene:4})",
         "nota.set_session_slot_length({trackId,scene:0,lengthBeats:1e9})",
         "nota.consolidate_clips({trackIds:[trackId],startBeat:1,endBeat:3})",
+        "nota.consolidate_clips({trackIds:[trackId],startBeat:5,endBeat:7})",
         "nota.consolidate_clips({trackIds:[audioId],startBeat:0,endBeat:4})",
     ] {
         let source = format!(

@@ -3078,13 +3078,97 @@ fn arrangement_notes_round_trip_articulation_across_linked_clips() {
 }
 
 #[test]
-fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
+fn consolidation_renders_audio_at_the_current_engine_rate_with_midi_in_one_undo() {
+    let asset = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, -0.5]; 48_000],
+        }),
+        2,
+    )
+    .unwrap();
+    let sample = asset.path().to_str().unwrap().to_owned();
+    let document = ProjectDocument::new()
+        .with_prepared_audio_asset(asset)
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["bpm"] = json!(120.);
+    manifest["tracks"] = json!([
+        {"type":0, "audioClips":[{"sample":sample,"startBeat":1.,"lengthFrames":48000}]},
+        {"type":1, "instrument":{"kind":6}, "midiClips":[
+            {"startBeat":1.5,"lengthBeats":1.,"notes":[{"pitch":61,"start":0.25,"length":0.5,"velocity":0.75}]}
+        ]},
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let original = session.document().manifest().clone();
+    let audio = session.track_id(0).unwrap();
+    let midi = session.track_id(1).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let generation = session.stamp().generation;
+    for (rate_generation, rate, expected_rate) in [
+        (generation, Some(44_100), 44_100),
+        (generation.wrapping_sub(1), Some(44_100), 48_000),
+        (generation, Some(0), 48_000),
+        (generation, None, 48_000),
+    ] {
+        server.set_consolidation_sample_rate(generation, Some(44_100));
+        server.set_consolidation_sample_rate(rate_generation, rate);
+        owner(&mut server, &mut session, |client| {
+            let tools = client.request("tools/list", json!({}));
+            for name in ["get_engine_info", "get_cpu_load"] {
+                assert!(
+                    !tools["result"]["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == name)
+                );
+                assert_eq!(client.tool(name, json!({}), None)["error"]["code"], -32602);
+            }
+            let overview = client.tool("get_overview", json!({}), None);
+            let reply = client.tool(
+                "consolidate_clips",
+                json!({
+                    "trackIds":[midi,audio,audio],"startBeat":1.5,"endBeat":2.5
+                }),
+                Some(recent(&overview)),
+            );
+            assert_eq!(
+                result(&reply),
+                json!([
+                    {"trackId":audio, "clipIndex":2},
+                    {"trackId":midi, "clipIndex":0}
+                ])
+            );
+        });
+        let rows = &session.document().manifest()["tracks"][0]["audioClips"];
+        let sample = session
+            .document()
+            .resolve_sample(rows[2]["sample"].as_str().unwrap())
+            .unwrap();
+        let (rendered, channels) = ndms_media::Audio::read_with_channels(&sample).unwrap();
+        assert_eq!(
+            (rendered.sample_rate, rendered.frames.len(), channels),
+            (expected_rate, expected_rate as usize / 2, 2)
+        );
+        assert_eq!(rendered.frames[1000], [0.25, -0.5]);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+    }
+}
+
+#[test]
+fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges() {
     let mut session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
         "formatVersion":39,
         "tracks":[{"type":1,"name":"Synthetic MIDI","instrument":{"kind":6},"midiClips":[
-            {"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":0.5,"velocity":0.5}]},
-            {"startBeat":1,"lengthBeats":1,"notes":[{"pitch":64,"start":0,"length":0.5,"velocity":0.5}]},
-            {"startBeat":5,"lengthBeats":1,"notes":[]}
+            {"startBeat":2,"lengthBeats":4,"notes":[
+                {"pitch":60,"start":0.5,"length":1,"velocity":0.5},
+                {"pitch":61,"start":1.5,"length":2,"velocity":0.5},
+                {"pitch":62,"start":3,"length":0.5,"velocity":0.5}
+            ]},
+            {"startBeat":6,"lengthBeats":1,"notes":[{"pitch":64,"start":0,"length":0.5,"velocity":0.5}]},
+            {"startBeat":8,"lengthBeats":1,"notes":[]}
         ]}]
     })).unwrap());
     let track = session.track_id(0).unwrap();
@@ -3096,21 +3180,18 @@ fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
         let stamp = recent(&overview).clone();
         let empty = client.tool(
             "consolidate_clips",
-            json!({"trackIds":[],"startBeat":0.,"endBeat":2.}),
+            json!({"trackIds":[],"startBeat":2.,"endBeat":7.}),
             Some(&stamp),
         );
         assert_eq!(result(&empty), json!([]));
         assert_eq!(recent(&empty), &stamp);
-        let partial = client.tool("consolidate_clips", args(0.25, 2.), Some(&stamp));
-        assert_eq!(partial["result"]["isError"], true);
-        assert_eq!(recent(&partial), &stamp);
         let missed = client.tool("consolidate_clips", args(12., 13.), Some(&stamp));
         assert_eq!(result(&missed), json!([]));
         assert_eq!(recent(&missed), &stamp);
         assert_eq!(
             result(&client.tool(
                 "consolidate_clips",
-                json!({"trackIds":[track,track],"startBeat":0.,"endBeat":2.}),
+                json!({"trackIds":[track,track],"startBeat":2.,"endBeat":7.}),
                 Some(&stamp)
             )),
             json!([{"trackId":track,"clipIndex":1}])
@@ -3121,10 +3202,10 @@ fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
             None,
         ));
         assert_eq!(notes[0]["pitch"], 60);
-        assert_eq!(notes[1]["pitch"], 64);
-        assert_eq!(notes[1]["start"].as_f64(), Some(1.));
+        assert_eq!(notes[3]["pitch"], 64);
+        assert_eq!(notes[3]["start"].as_f64(), Some(4.));
         assert_eq!(
-            client.tool("consolidate_clips", args(0., 2.), Some(&stamp))["result"]["isError"],
+            client.tool("consolidate_clips", args(2., 7.), Some(&stamp))["result"]["isError"],
             true
         );
     });
@@ -3134,8 +3215,38 @@ fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
     );
     owner(&mut server, &mut session, |client| {
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
-        let overview = result(&client.tool("get_overview", json!({}), None));
-        assert_eq!(overview["tracks"][0]["clips"].as_array().unwrap().len(), 3);
+        let overview = || client.tool("get_overview", json!({}), None);
+        let restored = overview();
+        assert_eq!(
+            result(&restored)["tracks"][0]["clips"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let partial = client.tool(
+            "consolidate_clips",
+            json!({"trackIds":[track],"startBeat":3.,"endBeat":5.}),
+            Some(recent(&restored)),
+        );
+        assert_eq!(result(&partial), json!([{"trackId":track,"clipIndex":4}]));
+        let clips = result(&overview())["tracks"][0]["clips"].clone();
+        for (index, (start, length)) in [(2., 1.), (5., 1.), (6., 1.), (8., 1.), (3., 2.)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(clips[index]["startBeat"].as_f64(), Some(start));
+            assert_eq!(clips[index]["lengthBeats"].as_f64(), Some(length));
+        }
+        let notes = result(&client.tool(
+            "get_clip_notes",
+            json!({"trackId":track,"clipIndex":4}),
+            None,
+        ));
+        assert_eq!(notes.as_array().unwrap().len(), 1);
+        assert_eq!(notes[0]["pitch"], 61);
+        assert_eq!(notes[0]["start"].as_f64(), Some(0.5));
+        assert_eq!(notes[0]["length"].as_f64(), Some(1.5));
     });
 }
 

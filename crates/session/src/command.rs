@@ -360,6 +360,12 @@ pub enum Command {
         start_beat: f64,
         length_beats: f64,
     },
+    ConsolidateClips {
+        tracks: Vec<TrackId>,
+        start_beat: f64,
+        end_beat: f64,
+        sample_rate: u32,
+    },
     ConsolidateMidiClips {
         tracks: Vec<TrackId>,
         start_beat: f64,

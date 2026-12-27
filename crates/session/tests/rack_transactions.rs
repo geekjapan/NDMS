@@ -418,6 +418,57 @@ fn midi_rack_insert_child_edits_and_last_chain_guard_use_the_normal_entry_point(
 }
 
 #[test]
+fn replacing_a_mapped_instrument_with_rhythm_initializes_its_parameter_state() {
+    let (mut session, rack) = rack_session(
+        RackState::empty(RackKind::Instrument),
+        |reference| json!([{"type":1,"instrument":{"kind":3,"state":reference}}]),
+    );
+    apply(
+        &mut session,
+        rack,
+        vec![
+            RackEdit::AddChain {
+                instrument_kind: Some(6),
+            },
+            RackEdit::AddMapping {
+                macro_index: 0,
+                target: RackMappingTarget::Instrument {
+                    chain: 0,
+                    parameter: 0,
+                },
+                min: 0.25,
+                max: 0.75,
+            },
+        ],
+    );
+    let before = session.rack_state(rack).unwrap();
+    apply(
+        &mut session,
+        rack,
+        vec![
+            RackEdit::SetChainInstrument {
+                chain: 0,
+                instrument_kind: 12,
+            },
+            RackEdit::SetMacro {
+                index: 0,
+                value: Some(0.75),
+                name: None,
+            },
+        ],
+    );
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.mappings, before.mappings);
+    let instrument = &state.chains[0].instrument;
+    assert_eq!(instrument.kind, 12);
+    let values = ndms_instruments::parameter_values(12, instrument.payload.bytes()).unwrap();
+    assert_eq!(values[0], 0.625);
+    ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
+
+#[test]
 fn instrument_and_drum_controls_update_their_distinct_sidecars() {
     let (mut session, rack) = rack_session(
         RackState::empty(RackKind::Instrument),

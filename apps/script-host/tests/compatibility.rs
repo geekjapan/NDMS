@@ -650,3 +650,70 @@ fn stopping_event_watch_preserves_full_history_and_rejects_late_events() {
     assert!(!session.can_redo());
     assert!(!session.is_dirty());
 }
+
+#[test]
+fn script_random_helpers_match_dotnet_seeded_jitter() {
+    let (_scratch, _bundle, mut session) = bundle(
+        "script",
+        r#"
+export default tool({
+  name: "Sample jitter",
+  can: "read",
+  run() {
+    const unseeded = jitter(4);
+    const cases = [0, 42, "-42.75", 2147483647, -2147483648, 2000000000, NaN, Infinity];
+    const samples = cases.map(value => {
+      if (seed(value) !== undefined) throw new Error("seed should return undefined");
+      const scaled = [String(jitter(1)), String(jitter("2.5")), String(jitter(-1.5))];
+      let hash = 0;
+      for (let i = 0; i < 1024; i++) {
+        const sample = Math.round((jitter(1) + 1) * 0.5 * 2147483647);
+        hash = (Math.imul(hash, 16777619) + sample) >>> 0;
+      }
+      return [...scaled, hash];
+    });
+    return { inRange: unseeded >= -4 && unseeded < 4, samples };
+  }
+});
+"#,
+    );
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host.prepare_bundle(&session, &review, json!({})).unwrap();
+    let result = host
+        .commit(&mut session, host.execute(run, &cancel).unwrap(), &cancel)
+        .unwrap();
+
+    // Expected first jitters and subsequent stream digests from .NET 10 System.Random.
+    let zero = json!([
+        "0.4524865399359197",
+        "1.5866267979548438",
+        "-0.8040680681839903",
+        4077224539_u32
+    ]);
+    let signed = json!([
+        "0.33621293182308465",
+        "-1.7954635081325954",
+        "1.1234451316406229",
+        2919471487_u32
+    ]);
+    let boundary = json!([
+        "0.4524865399359197",
+        "1.5866267979548438",
+        "-0.8040680765658935",
+        3009629910_u32
+    ]);
+    assert_eq!(
+        result.result,
+        json!({
+            "inRange": true,
+            "samples": [
+                zero, signed, signed, boundary, boundary,
+                ["-0.7909818001980808", "2.4872249364793415", "-0.6695626886419777", 784585174],
+                zero, boundary
+            ]
+        })
+    );
+}

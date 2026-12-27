@@ -410,6 +410,7 @@ impl Call {
         transport: &mut TransportView,
         observed: Option<Stamp>,
         published: &LocalCatalogs,
+        consolidation_sample_rate: u32,
         mut owner: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
     ) -> Value {
         let (tool, automation) = match &self.target {
@@ -485,6 +486,7 @@ impl Call {
                         stamp,
                         self.toolsets,
                         *transport,
+                        consolidation_sample_rate,
                     ),
                     Some(_) => Err(
                         "Stale project generation or revision. Read get_overview and retry.".into(),

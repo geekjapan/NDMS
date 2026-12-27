@@ -785,6 +785,7 @@ fn track_creation_and_mixer_reads_follow_script_order_in_one_undo() {
         tool({can: "change", run() {
             const before = nota.get_overview();
             const audio = nota.add_audio_track();
+            if (nota.get_overview().tracks.find(t => t.id === audio).name !== "") throw Error("expected an unnamed track");
             const room = nota.add_return_track(null);
             const group = nota.add_group_track({});
             nota.rename_track({trackId: room, name: "Room"});
@@ -861,6 +862,7 @@ fn track_creation_and_mixer_reads_follow_script_order_in_one_undo() {
         })
     );
     let manifest = session.document().manifest();
+    assert_eq!(manifest["tracks"][1]["name"], "");
     assert_eq!(manifest["tracks"][1]["mute"], true);
     assert_eq!(manifest["tracks"][1]["solo"], false);
     assert_eq!(manifest["tracks"][1]["pan"], -0.25);

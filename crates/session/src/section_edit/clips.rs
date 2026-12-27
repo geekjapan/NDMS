@@ -29,7 +29,7 @@ struct Source {
     rate: f64,
 }
 
-struct AudioPlacement {
+pub(crate) struct AudioPlacement {
     span: Span,
     source: Source,
     warp: Option<(f64, f64)>,
@@ -321,6 +321,17 @@ fn audio_span(
     start: f64,
     virtual_origin: bool,
 ) -> Result<AudioPlacement, SessionError> {
+    let geometry = *media.geometry(clip)?;
+    audio_placement(clip, &geometry, &media.tempo, start, virtual_origin)
+}
+
+pub(crate) fn audio_placement(
+    clip: &Value,
+    geometry: &AudioGeometry,
+    tempo: &TempoMap,
+    start: f64,
+    virtual_origin: bool,
+) -> Result<AudioPlacement, SessionError> {
     let offset = number(clip, "sourceOffsetFrames", Some(0.))?;
     let frames = if clip["lengthFrames"].is_null() {
         0
@@ -330,7 +341,6 @@ fn audio_span(
             .ok_or(SessionError::MalformedField("lengthFrames"))?
             .max(0) as u64
     };
-    let geometry = media.geometry(clip)?;
     check_region(offset, frames, geometry.frames)?;
     let frames = if frames == 0 {
         geometry.frames - offset as u64
@@ -352,22 +362,17 @@ fn audio_span(
     let start = if retained.is_null() {
         start
     } else {
-        media
-            .tempo
-            .beat_at_seconds(number(retained, "startSeconds", None)?)
+        tempo.beat_at_seconds(number(retained, "startSeconds", None)?)
     };
     let duration = if !clip["loop"].is_null() {
         number(&clip["loop"], "duration", None)?
     } else if !retained.is_null() {
         let end = number(retained, "endSeconds", None)?;
-        media.tempo.beat_at_seconds(end) - start
+        tempo.beat_at_seconds(end) - start
     } else if let Some((from, to)) = warp {
         to - from
     } else {
-        media
-            .tempo
-            .beat_at_seconds(media.tempo.seconds_at(start) + frames as f64 / rate)
-            - start
+        tempo.beat_at_seconds(tempo.seconds_at(start) + frames as f64 / rate) - start
     };
     let span = if virtual_origin && start < 0.0 && start.is_finite() {
         checked_span(0.0, duration, Some(rate))?;
@@ -385,6 +390,34 @@ fn audio_span(
         warp,
         retained: !retained.is_null(),
     })
+}
+
+impl AudioPlacement {
+    pub(crate) fn start(&self) -> f64 {
+        self.span.start
+    }
+
+    pub(crate) fn end(&self) -> f64 {
+        self.span.end
+    }
+
+    pub(crate) fn remainder(
+        &self,
+        original: &Value,
+        tempo: &TempoMap,
+        from: f64,
+        to: f64,
+    ) -> Result<Value, SessionError> {
+        if self.retained {
+            return Err(SessionError::InvalidEdit(
+                "consolidation cannot trim retained audio timing",
+            ));
+        }
+        let mut piece = original.clone();
+        slice_audio(&mut piece, self, tempo, from, to)?;
+        set_number(&mut piece, "startBeat", from, 0.)?;
+        Ok(piece)
+    }
 }
 
 /// Slice the placed repetitions of a Session audio slot with the same source geometry

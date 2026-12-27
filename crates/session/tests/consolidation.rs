@@ -77,15 +77,204 @@ fn consolidation_expands_loop_phase_without_snapping_and_preserves_link_peers_an
 }
 
 #[test]
+fn partial_consolidation_keeps_remainders_in_placement_order_and_cuts_merged_tails() {
+    let mut session = fixture(json!([
+        {"type":1,"midiClips":[
+            {"startBeat":4,"lengthBeats":3,"name":"Later","opaque":17,"takeExtra":{"detail":2},"notes":[
+                {"pitch":70,"start":0,"length":2}
+            ]},
+            {"startBeat":2,"lengthBeats":4,"name":"Earlier","opaque":17,"takeExtra":{"detail":2},"notes":[
+                {"pitch":60,"start":0.5,"length":1.25},
+                {"pitch":61,"start":1,"length":0.5},
+                {"pitch":62,"start":2.5,"length":1},
+                {"pitch":63,"start":3,"length":0.5},
+                {"pitch":64,"start":4.5,"length":0.25}
+            ]},
+            {"startBeat":0,"lengthBeats":3,"name":"Touching left","notes":[]},
+            {"startBeat":5,"lengthBeats":2,"name":"Touching right","notes":[]}
+        ]}
+    ]));
+    let track = session.track_id(0).unwrap();
+    let id = |session: &ProjectSession, index| session.clip_id(track, ClipKind::Midi, index);
+    let old_ids = (0..4).map(|index| id(&session, index)).collect::<Vec<_>>();
+    let before = session.document().manifest().clone();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ConsolidateMidiClips {
+                tracks: vec![track],
+                start_beat: 3.,
+                end_beat: 5.,
+            }],
+        )
+        .unwrap();
+    let clips = &session.document().manifest()["tracks"][0]["midiClips"];
+    let placements = clips
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|clip| {
+            json!([
+                clip["startBeat"].as_f64(),
+                clip["lengthBeats"].as_f64(),
+                clip["name"]
+            ])
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        placements,
+        json!([
+            [5., 2., "Later"],
+            [2., 1., "Earlier"],
+            [5., 1., "Earlier"],
+            [0., 3., "Touching left"],
+            [5., 2., "Touching right"],
+            [3., 2., "Earlier"]
+        ])
+        .as_array()
+        .unwrap()
+        .as_slice()
+    );
+    assert_eq!(clips[0]["notes"], json!([]));
+    assert_eq!(
+        clips[1]["notes"],
+        json!([{"pitch":60,"start":0.5,"length":1.25}])
+    );
+    assert_eq!(
+        clips[2]["notes"],
+        json!([
+            {"pitch":63,"start":0.,"length":0.5},
+            {"pitch":64,"start":1.5,"length":0.25}
+        ])
+    );
+    assert_eq!(
+        clips[5]["notes"],
+        json!([
+            {"pitch":61,"start":0.,"length":0.5},
+            {"pitch":62,"start":1.5,"length":0.5},
+            {"pitch":70,"start":1.,"length":1.}
+        ])
+    );
+    for index in [0, 1, 2, 5] {
+        assert_eq!(clips[index]["opaque"], 17);
+        assert_eq!(clips[index]["takeExtra"]["detail"], 2);
+        assert!(!old_ids.contains(&id(&session, index)));
+    }
+    assert_eq!(id(&session, 3), old_ids[2]);
+    assert_eq!(id(&session, 4), old_ids[3]);
+    let changed = session.document().manifest().clone();
+    let new_ids = (0..6).map(|index| id(&session, index)).collect::<Vec<_>>();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    for (index, original_id) in old_ids.into_iter().enumerate() {
+        assert_eq!(id(&session, index), original_id);
+    }
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &changed);
+    for (index, new_id) in new_ids.into_iter().enumerate() {
+        assert_eq!(id(&session, index), new_id);
+    }
+}
+
+#[test]
+fn a_note_at_a_fractional_range_end_belongs_to_the_right_remainder() {
+    let mut session = fixture(json!([
+        {"type":1,"midiClips":[{"startBeat":0.3,"lengthBeats":1,"notes":[
+            {"pitch":62,"start":0.1,"length":0.25}
+        ]}]}
+    ]));
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ConsolidateMidiClips {
+                tracks: vec![track],
+                start_beat: 0.35,
+                end_beat: 0.4,
+            }],
+        )
+        .unwrap();
+    let clips = &session.document().manifest()["tracks"][0]["midiClips"];
+    assert_eq!(clips[0]["notes"], json!([]));
+    assert_eq!(
+        clips[1]["notes"],
+        json!([{"pitch":62,"start":0.,"length":0.25}])
+    );
+    assert_eq!(clips[2]["notes"], json!([]));
+}
+
+#[test]
+fn partial_loop_consolidation_preserves_source_and_phase_on_both_sides() {
+    let notes = json!([
+        {"pitch":62,"start":2.5,"length":0.5},
+        {"pitch":65,"start":1.25,"length":0.125}
+    ]);
+    let pattern = json!({
+        "startBeat":2,"lengthBeats":4,"active":true,"name":"Loop","clipSourceId":15,
+        "loop":{"begin":2,"end":3,"offset":0.25,"duration":4},"notes":notes
+    });
+    let mut session = fixture(json!([
+        {"type":1,"midiClips":[pattern.clone()]},
+        {"type":1,"midiClips":[pattern]}
+    ]));
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ConsolidateMidiClips {
+                tracks: vec![track],
+                start_beat: 3.5,
+                end_beat: 5.,
+            }],
+        )
+        .unwrap();
+    let after = session.document().manifest();
+    assert_eq!(after["tracks"][1], before["tracks"][1]);
+    let clips = &after["tracks"][0]["midiClips"];
+    assert_eq!(clips[0]["startBeat"], 2);
+    assert_eq!(clips[0]["lengthBeats"], 1.5);
+    assert_eq!(clips[0]["loop"]["offset"], 0.25);
+    assert_eq!(clips[0]["loop"]["duration"].as_f64(), Some(1.5));
+    assert_eq!(clips[1]["startBeat"].as_f64(), Some(5.));
+    assert_eq!(clips[1]["lengthBeats"].as_f64(), Some(1.));
+    assert_eq!(clips[1]["loop"]["offset"], 3.25);
+    assert_eq!(clips[1]["loop"]["duration"].as_f64(), Some(1.));
+    for index in [0, 1] {
+        assert_eq!(clips[index]["clipSourceId"], 15);
+        assert_eq!(clips[index]["notes"], notes);
+    }
+    assert!(clips[2].get("loop").is_none());
+    assert!(clips[2].get("clipSourceId").is_none());
+    assert_eq!(
+        clips[2]["notes"],
+        json!([{"pitch":62,"start":0.75,"length":0.5}])
+    );
+}
+
+#[test]
 fn lossy_or_unsupported_consolidation_keeps_history_and_all_tracks_unchanged() {
     let mut session = fixture(json!([
         {"type":1,"midiClips":[{"startBeat":1,"lengthBeats":2,"notes":[{"pitch":62,"start":0.5,"length":0.25}]}]},
         {"type":1,"midiClips":[{"startBeat":1,"lengthBeats":2,"notes":[],"velocityEnvelope":[{"beat":0,"value":0.8}]}]},
-        {"type":0}
+        {"type":0},
+        {"type":1,"midiClips":[{"startBeat":1,"lengthBeats":2,"notes":[
+            {"pitch":65,"start":0.5,"length":1,"mpe":{"bend":[0,0,0.75,0.5]}}
+        ]}]},
+        {"type":1,"midiClips":[{"startBeat":1,"lengthBeats":2,"notes":[
+            {"pitch":65,"start":3,"length":0.25}
+        ]}]},
+        {"type":1,"midiClips":[
+            {"startBeat":1,"lengthBeats":2,"opaque":1,"notes":[]},
+            {"startBeat":2,"lengthBeats":2,"opaque":2,"notes":[]}
+        ]}
     ]));
     let good = session.track_id(0).unwrap();
     let curves = session.track_id(1).unwrap();
     let audio = session.track_id(2).unwrap();
+    let expression = session.track_id(3).unwrap();
+    let hidden = session.track_id(4).unwrap();
+    let metadata = session.track_id(5).unwrap();
     session
         .apply(session.stamp(), &[Command::SetTempo { bpm: 121. }])
         .unwrap();
@@ -95,7 +284,10 @@ fn lossy_or_unsupported_consolidation_keeps_history_and_all_tracks_unchanged() {
     for (tracks, start, end) in [
         (vec![good, curves], 0.75, 4.),
         (vec![good, audio], 0.75, 4.),
-        (vec![good], 1.1, 4.),
+        (vec![curves], 1.25, 2.75),
+        (vec![good, expression], 1.25, 2.),
+        (vec![good, hidden], 0.75, 4.),
+        (vec![good, metadata], 1.25, 2.75),
     ] {
         assert!(
             session

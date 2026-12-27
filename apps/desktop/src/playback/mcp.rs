@@ -67,6 +67,13 @@ impl Playback {
         })
     }
 
+    pub(crate) fn active_render_sample_rate(&self) -> Option<u32> {
+        self.output
+            .as_ref()
+            .filter(|output| output.is_available())
+            .map(ndms_io::Output::sample_rate)
+    }
+
     pub(crate) fn diagnostics(&self, session: &ProjectSession) -> Option<EngineDiagnosticsView> {
         if !self.studio_ready(session) {
             return None;

@@ -29,6 +29,7 @@ const MACRO: usize = GLUE + 1;
 const BANK: usize = MACRO + 8;
 const BANK_SWITCH: usize = BANK + 1;
 const COUNT: usize = BANK_SWITCH + 1;
+const STATE_CHECK_RATE: u32 = 48_000;
 
 pub(crate) fn supports_live_parameter(index: usize) -> bool {
     matches!(index, BANK | BANK_SWITCH | VOLUME)
@@ -92,6 +93,38 @@ pub(crate) const REGISTRATION: Registration = Registration {
     parameters: PARAMETERS,
 };
 
+pub(crate) fn parameter_values(data: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
+    Ok(State::read(data, STATE_CHECK_RATE)?.values.to_vec())
+}
+
+pub(crate) fn with_parameter_value(
+    data: Option<&[u8]>,
+    index: usize,
+    value: f32,
+) -> Result<Vec<u8>, InstrumentError> {
+    if index >= COUNT {
+        return Err(InstrumentError::Invalid("parameter index"));
+    }
+    let state = State::read(data, STATE_CHECK_RATE)?;
+    let mut output = data.map_or_else(|| state.initial_bytes(), <[u8]>::to_vec);
+    if index >= state.stored_parameters {
+        let end = 4 + state.stored_parameters * 4;
+        output[..4].copy_from_slice(b"RTH4");
+        output.splice(
+            end..end,
+            state.values[state.stored_parameters..]
+                .iter()
+                .flat_map(|value| value.to_le_bytes()),
+        );
+    }
+    let offset = 4 + index * 4;
+    output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    if index == BANK {
+        output[4 + COUNT * 4] = (value * 3.0).round() as u8;
+    }
+    Ok(output)
+}
+
 #[derive(Clone, Copy, Default)]
 struct Step {
     on: bool,
@@ -103,6 +136,7 @@ type Pattern = [[[Step; STEPS]; PADS]; BANKS];
 
 struct State {
     values: [f32; COUNT],
+    stored_parameters: usize,
     pattern: Pattern,
     samples: [bool; PADS],
     effects: [Vec<VoiceInsert>; PADS],
@@ -112,6 +146,7 @@ impl State {
     fn read(data: Option<&[u8]>, sample_rate: u32) -> Result<Self, InstrumentError> {
         let mut state = Self {
             values: PARAMETERS.map(|parameter| parameter.default),
+            stored_parameters: COUNT,
             pattern: [[[Step::default(); STEPS]; PADS]; BANKS],
             samples: [false; PADS],
             effects: std::array::from_fn(|_| Vec::new()),
@@ -141,6 +176,7 @@ impl State {
             b"RTH4" => COUNT,
             _ => return Err(InstrumentError::Invalid("Rhythm state version")),
         };
+        state.stored_parameters = count;
         for value in &mut state.values[..count] {
             let stored = f32::from_bits(word(&mut bytes)?);
             if stored.is_finite() {
@@ -160,10 +196,18 @@ impl State {
             };
         }
         for sample in &mut state.samples {
-            if bytes.is_empty() || bytes.starts_with(b"RFX1") || bytes.starts_with(b"RMC1") {
+            if bytes.is_empty()
+                || [b"RFX1", b"RMC1", b"RDS1"]
+                    .iter()
+                    .any(|tag| bytes.starts_with(*tag))
+            {
                 break;
             }
-            *sample = take::<1>(&mut bytes)?[0] == 1;
+            *sample = match take::<1>(&mut bytes)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(InstrumentError::Invalid("Rhythm pad source flag")),
+            };
         }
         let mut pad_effects: [Vec<PadEffect<'_>>; PADS] = Default::default();
         if bytes.starts_with(b"RFX1") {
@@ -231,6 +275,17 @@ impl State {
             }
         }
         Ok(state)
+    }
+
+    fn initial_bytes(&self) -> Vec<u8> {
+        let mut output = b"RTH4".to_vec();
+        output.extend(self.values.iter().flat_map(|value| value.to_le_bytes()));
+        output.extend([0; 4]);
+        for step in self.pattern.iter().flatten().flatten() {
+            output.extend([u8::from(step.on), step.velocity, u8::from(step.accent)]);
+        }
+        output.extend(self.samples.map(u8::from));
+        output
     }
 }
 
@@ -686,6 +741,7 @@ impl Rhythm {
             pattern,
             mut samples,
             effects,
+            ..
         } = State::read(state, sample_rate)?;
         let mut sources: [Option<Audio>; PADS] = std::array::from_fn(|_| None);
         if let Some(items) = optional(instrument, "voiceSamples", Value::as_array)? {

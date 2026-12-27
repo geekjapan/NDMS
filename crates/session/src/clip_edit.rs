@@ -395,6 +395,7 @@ fn set_loop(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct AudioGeometry {
     pub(crate) frames: u64,
     pub(crate) sample_rate: u32,

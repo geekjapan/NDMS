@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Mute/Solo semantics adapted from Track.Mixer.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_project::ProjectDocument;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
@@ -39,6 +39,7 @@ pub(crate) struct Candidate<'a> {
     pub(crate) generation: u64,
     pub(crate) manifest: Value,
     pub(crate) ids: CandidateIds,
+    pub(crate) prepared_samples: Vec<PreparedAudio>,
     pub(crate) validate_audio_routes: bool,
     pub(crate) validate_midi_routes: bool,
 }
@@ -52,6 +53,7 @@ impl<'a> Candidate<'a> {
             ids: CandidateIds {
                 shared: ids.clone(),
             },
+            prepared_samples: Vec::new(),
             validate_audio_routes: false,
             validate_midi_routes: false,
         }
@@ -230,6 +232,49 @@ impl<'a> Candidate<'a> {
                     "sample": sample, "startBeat": start_beat, "active": true, "lengthFrames": 0,
                     "sourceOffsetFrames": 0, "gain": 1
                 }))?;
+            }
+            ConsolidateClips {
+                tracks,
+                start_beat,
+                end_beat,
+                sample_rate,
+            } => {
+                if !start_beat.is_finite() || !end_beat.is_finite() {
+                    return Err(SessionError::InvalidEdit(
+                        "consolidation bounds must be finite",
+                    ));
+                }
+                let start = start_beat.max(0.);
+                validate_span(start, *end_beat - start)?;
+                if *end_beat - start <= 1e-9 || *end_beat > 100_000_000. {
+                    return Err(SessionError::InvalidEdit("invalid consolidation range"));
+                }
+                let selected = tracks
+                    .iter()
+                    .map(|&id| Ok((self.track_index(id)?, id)))
+                    .collect::<Result<std::collections::BTreeMap<_, _>, SessionError>>()?;
+                let mut midi = Vec::new();
+                let mut audio = None;
+                for (index, id) in selected {
+                    match self.tracks()[index]["type"].as_u64().unwrap_or(0) {
+                        0 => {
+                            if audio.is_none() {
+                                audio = Some(crate::consolidate_audio::AudioConsolidation::new(
+                                    &self.manifest,
+                                    start,
+                                    *end_beat,
+                                    *sample_rate,
+                                )?);
+                            }
+                            audio.as_mut().unwrap().apply(self, index)?;
+                        }
+                        1 => midi.push(id),
+                        _ => {}
+                    }
+                }
+                if !midi.is_empty() {
+                    consolidate::apply(self, &midi, start, *end_beat)?;
+                }
             }
             ConsolidateMidiClips {
                 tracks,
@@ -589,7 +634,10 @@ impl<'a> Candidate<'a> {
         name: &str,
         id: Option<TrackId>,
     ) -> Result<(), SessionError> {
-        validate_name(name)?;
+        // Nota starts a new audio track unnamed. Explicit renames still require text.
+        if kind != TrackKind::Audio || !name.is_empty() {
+            validate_name(name)?;
+        }
         let return_index = if kind == TrackKind::Return {
             routing::next_return_slot(self.tracks())?
         } else {

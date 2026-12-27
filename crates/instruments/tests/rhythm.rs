@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_instruments::{Instrument, InstrumentError, REGISTRATIONS};
+use ndms_instruments::{
+    Instrument, InstrumentError, REGISTRATIONS, parameter_values, with_parameter_value,
+};
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -149,6 +151,131 @@ fn legacy_headers_recover_the_same_parameters_and_steps() {
         assert_eq!(a, b);
         assert!(a.iter().any(|sample| sample[0].abs() > 0.01));
     }
+}
+
+#[test]
+fn editing_default_rhythm_preserves_its_playable_pattern() {
+    let defaults = parameter_values(12, None).unwrap();
+    let edited = with_parameter_value(12, None, 7, 0.75).unwrap();
+    let mut expected = defaults;
+    expected[7] = 0.75;
+    assert_eq!(parameter_values(12, Some(&edited)).unwrap(), expected);
+
+    let mut original = new(None, Value::Null, 48000).unwrap();
+    let mut edited = new(Some(&edited), Value::Null, 48000).unwrap();
+    let mut a = [[0.0; 2]; 256];
+    let mut b = [[0.0; 2]; 256];
+    original.set_transport(0.0, 24000.0, true);
+    edited.set_transport(0.0, 24000.0, true);
+    original.process(&mut a, &[]);
+    edited.process(&mut b, &[]);
+    assert_eq!(a, b);
+    assert!(a.iter().any(|sample| sample[0].abs() > 0.01));
+}
+
+#[test]
+fn rhythm_parameter_edits_preserve_legacy_prefixes_and_tagged_payloads() {
+    let defaults = parameter_values(12, None).unwrap();
+    assert_eq!(defaults.len(), 95);
+    let mut payload = vec![0; 4 * 8 * 16 * 3];
+    payload[57..60].copy_from_slice(&[1, 171, 1]);
+    payload.extend([1, 0, 1]);
+    payload.extend(b"RFX1");
+    payload.push(1);
+    payload.extend(u32::MAX.to_le_bytes());
+    payload.push(1);
+    payload.extend(1_u32.to_le_bytes());
+    payload.extend(0.75_f32.to_le_bytes());
+    payload.extend([0; 7]);
+    payload.extend(b"\x03\0\0\0Kit");
+    payload.extend(b"RMC1");
+    for word in [
+        1,
+        0,
+        0,
+        u32::MAX,
+        1,
+        0.25_f32.to_bits(),
+        0.75_f32.to_bits(),
+        0,
+    ] {
+        payload.extend(word.to_le_bytes());
+    }
+    payload.extend(b"\x04\0\0\0Tune");
+    payload.extend([0; 7 * 4]);
+    payload.extend(b"RDS1\x03\0\0\0abc");
+
+    for (version, count) in [(1, 60), (2, 85), (3, 93), (4, 95)] {
+        let mut data = [b'R', b'T', b'H', b'0' + version].to_vec();
+        data.extend(
+            defaults[..count]
+                .iter()
+                .flat_map(|value| value.to_le_bytes()),
+        );
+        data[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        data[8..12].copy_from_slice(&1.25_f32.to_le_bytes());
+        let selection = 4 + count * 4;
+        data.extend([2, 4, 77, 99]);
+        data.extend_from_slice(&payload);
+
+        let mut expected = defaults.clone();
+        expected[1] = 1.0;
+        if version < 4 {
+            expected[93] = 2.0 / 3.0;
+        }
+        assert_eq!(parameter_values(12, Some(&data)).unwrap(), expected);
+
+        let edited = with_parameter_value(12, Some(&data), 59, 0.5).unwrap();
+        let mut exact = data.clone();
+        exact[4 + 59 * 4..4 + 60 * 4].copy_from_slice(&0.5_f32.to_le_bytes());
+        assert_eq!(edited, exact);
+
+        let edited = with_parameter_value(12, Some(&data), 94, 1.0).unwrap();
+        let mut exact = data.clone();
+        exact[..4].copy_from_slice(b"RTH4");
+        exact.splice(
+            selection..selection,
+            expected[count..].iter().flat_map(|v| v.to_le_bytes()),
+        );
+        exact[4 + 94 * 4..4 + 95 * 4].copy_from_slice(&1.0_f32.to_le_bytes());
+        assert_eq!(edited, exact);
+        expected[94] = 1.0;
+        assert_eq!(parameter_values(12, Some(&edited)).unwrap(), expected);
+
+        let bank = with_parameter_value(12, Some(&data), 93, 0.9).unwrap();
+        assert_eq!(bank[4 + 95 * 4], 3);
+        assert_eq!(&bank[4 + 95 * 4 + 1..], &data[selection + 1..]);
+        assert_eq!(parameter_values(12, Some(&bank)).unwrap()[93], 0.9);
+    }
+}
+
+#[test]
+fn rhythm_parameter_access_rejects_malformed_or_unsupported_state() {
+    let mut valid = with_parameter_value(12, None, 0, 0.5).unwrap();
+    assert!(with_parameter_value(12, Some(&valid), 95, 0.5).is_err());
+    for value in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+        assert!(with_parameter_value(12, Some(&valid), 0, value).is_err());
+    }
+    valid.extend(b"RFX1");
+    valid.push(1);
+    valid.extend(u32::MAX.to_le_bytes());
+    valid.push(0);
+    valid.extend([0; 4 + 7 + 4]);
+    for bytes in [
+        &[][..],
+        &b"RTH5"[..],
+        &valid[..60],
+        &valid[..valid.len() - 1],
+        valid.as_slice(),
+    ] {
+        assert!(parameter_values(12, Some(bytes)).is_err());
+        assert!(with_parameter_value(12, Some(bytes), 0, 0.5).is_err());
+    }
+    let pattern_end = 4 + 95 * 4 + 4 + 4 * 8 * 16 * 3;
+    let mut short = valid[..pattern_end].to_vec();
+    short.extend(b"RFX");
+    assert!(parameter_values(12, Some(&short)).is_err());
+    assert!(with_parameter_value(12, Some(&short), 0, 0.5).is_err());
 }
 
 #[test]

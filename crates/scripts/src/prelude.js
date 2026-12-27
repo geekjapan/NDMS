@@ -61,7 +61,45 @@
   };
   const stringify = JSON.stringify;
   const write = (...args) => logLine(args.map(arg => typeof arg === 'string' ? arg : stringify(arg) ?? String(arg)).join(' '));
+  const { abs, max, min, random, trunc } = Math;
+  const SampleBuffer = Int32Array;
+  let nextRandom = random;
+  const randomMax = 2147483647;
+  const randomSlots = 55;
+  function seededRandom(value) {
+    // Match the subtractive stream of .NET's seeded System.Random, including Int32 overflow.
+    const magnitude = abs(max(-randomMax, min(randomMax, trunc(+value) || 0)));
+    const samples = new SampleBuffer(randomSlots);
+    let previous = 161803398 - magnitude;
+    let next = 1;
+    let slot = randomSlots - 1;
+    samples[slot] = previous;
+    for (let i = 1; i < randomSlots; i++) {
+      slot = (slot + 21) % randomSlots;
+      samples[slot] = next;
+      const difference = (previous - next) | 0;
+      previous = next;
+      next = difference < 0 ? difference + randomMax : difference;
+    }
+    for (let pass = 0; pass < 4; pass++) {
+      for (let i = 0; i < randomSlots; i++) {
+        const difference = (samples[i] - samples[(i + 31) % randomSlots]) | 0;
+        samples[i] = difference < 0 ? difference + randomMax : difference;
+      }
+    }
+    let index = 0;
+    return () => {
+      let sample = (samples[index] - samples[(index + 21) % randomSlots]) | 0;
+      if (sample === randomMax) sample--;
+      if (sample < 0) sample += randomMax;
+      samples[index] = sample;
+      index = (index + 1) % randomSlots;
+      return sample * (1 / randomMax);
+    };
+  }
   Object.assign(globalThis, {
+    seed(value) { nextRandom = seededRandom(value); },
+    jitter: amplitude => (nextRandom() * 2 - 1) * +amplitude,
     log: write,
     warn: write,
     clamp: (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max)),
