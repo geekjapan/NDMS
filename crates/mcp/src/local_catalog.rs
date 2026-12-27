@@ -6,14 +6,18 @@ use std::{collections::BTreeMap, io, sync::Arc};
 use ndms_analysis::{
     Cancellation, Candidate, Job, Model, ONNX_ENABLED, RuntimePin, rank_similar, runtime_pin,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod for_scripts;
+pub use for_scripts::SamplePublication;
 
 pub use ndms_analysis::{AssetStatus, SampleKind, Timbre};
 
 const SAMPLE_PREFIX: &str = "ndms-sample:";
 const MAX_SAMPLES: usize = 8192;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum TempoSource {
     Unknown,
     Name,
@@ -21,15 +25,18 @@ pub enum TempoSource {
     Audio,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovedSample {
     pub id: String,
     pub name: String,
+    #[serde(with = "for_scripts::Kind")]
     pub kind: SampleKind,
     pub bpm: f64,
     pub key: Option<String>,
     pub duration_sec: f64,
     pub bpm_source: TempoSource,
+    #[serde(with = "for_scripts::timbre")]
     pub timbre: Option<Timbre>,
 }
 

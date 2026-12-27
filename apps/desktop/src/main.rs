@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Event, ImeEvent, ViewportCommand};
 use ndms_export::{ExportError, ExportOptions};
-use ndms_history::{HistoryIndex, RecoveryInfo, RecoverySession, RecoveryStore};
+use ndms_history::{RecoveryInfo, RecoverySession, RecoveryStore};
 use ndms_mcp::{McpServer, Toolsets, TransportCommand, TransportView};
 use ndms_project::ProjectDocument;
 use ndms_scripts::ScriptTransport;
@@ -171,7 +171,7 @@ enum Modal {
         value: String,
         initial_focus: bool,
     },
-    Versions(HistoryIndex),
+    Versions(Box<workspace_ui::history::HistoryBrowser>),
 }
 
 enum Action {
@@ -363,6 +363,7 @@ struct Desktop {
     ))]
     pending_binary: Option<PendingBinarySelection>,
     scripts: scripting::ScriptPanel,
+    script_scene_capture: Option<scripting::SceneCapture>,
     scripts_visible: bool,
     detached: bool,
     show_mixer: bool,
@@ -511,6 +512,7 @@ impl Desktop {
             ))]
             pending_binary: None,
             scripts: scripting::ScriptPanel::default(),
+            script_scene_capture: None,
             scripts_visible: false,
             detached: false,
             show_mixer: true,
@@ -1553,8 +1555,21 @@ impl Desktop {
             Action::Recording(action) => self.recording_action(action, ctx),
             Action::OpenScripts => self.scripts_visible = true,
             Action::Script(action) => {
-                if let Some(workspace) = &mut self.workspace
-                    && self.scripts.dispatch(
+                use ndms_scripts::ScriptSessionSelection;
+                if let Some(workspace) = &mut self.workspace {
+                    let selected = (self.view == View::Session)
+                        .then(|| self.studio.session_selection(&workspace.session))
+                        .flatten();
+                    let session_selection = Some(match selected {
+                        Some(studio::SessionSelection::Scene(scene)) => {
+                            ScriptSessionSelection::Scene(scene)
+                        }
+                        Some(studio::SessionSelection::Slot { track, scene }) => {
+                            ScriptSessionSelection::Slot { track, scene }
+                        }
+                        None => ScriptSessionSelection::None,
+                    });
+                    if self.scripts.dispatch_local(
                         action,
                         &mut workspace.session,
                         ctx,
@@ -1562,10 +1577,13 @@ impl Desktop {
                             playing: self.playback.playing,
                             position_beats: self.playback.beat,
                             loop_record_replace: self.recording.loop_record_replace(),
+                            session_selection,
                         },
-                    )
-                {
-                    self.revision_changed(ctx);
+                        (!self.recording.busy())
+                            .then_some((&mut self.playback, &mut self.script_scene_capture)),
+                    ) {
+                        self.revision_changed(ctx);
+                    }
                 }
             }
             Action::PlayStop => {
@@ -1710,7 +1728,11 @@ impl Desktop {
             Action::History => {
                 let Some(path) = self.path() else { return };
                 match ndms_history::read_history(path) {
-                    Ok(index) => self.modal = Some(Modal::Versions(index)),
+                    Ok(index) => {
+                        self.modal = Some(Modal::Versions(Box::new(
+                            workspace_ui::history::HistoryBrowser::new(index),
+                        )));
+                    }
                     Err(error) => self.error("Could not read version history", error),
                 }
             }
@@ -1784,6 +1806,7 @@ impl Desktop {
                 playing: self.playback.playing,
                 position_beats: self.playback.beat,
                 loop_record_replace: self.recording.loop_record_replace(),
+                session_selection: None,
             },
         );
         if workspace.session.stamp() != previous {
@@ -1988,6 +2011,15 @@ impl Desktop {
             }
         }
         self.tick_mcp_scene_capture(ctx);
+        scripting::SceneCapture::poll(
+            &mut self.script_scene_capture,
+            &mut self.playback,
+            self.workspace
+                .as_ref()
+                .filter(|_| !self.recording.busy())
+                .map(|workspace| &workspace.session),
+            ctx,
+        );
         self.tick_export(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);

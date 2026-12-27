@@ -348,6 +348,7 @@ impl<'a> Graph<'a> {
                             }
                             "set_scene"
                             | "insert_scene"
+                            | "capture_scene"
                             | "duplicate_scene"
                             | "move_scene"
                             | "set_launch_quant"

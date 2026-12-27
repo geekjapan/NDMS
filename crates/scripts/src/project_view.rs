@@ -4,7 +4,7 @@
 use ndms_session::{BuiltinDeviceEdit, DeviceId, DeviceKind, ProjectSession, TrackId, TrackKind};
 use serde::{Deserialize, Serialize};
 
-use crate::{ScriptError, ScriptTransport};
+use crate::{ScriptError, ScriptSessionSelection, ScriptTransport};
 use serde_json::Value;
 
 use crate::effect_rack::InsertRack;
@@ -24,6 +24,8 @@ pub(crate) struct ProjectView {
     pub(crate) midi_roles: crate::midi_roles::MidiRoles,
     pub(crate) sidechains: crate::sidechains::Sidechains,
     pub transport: Transport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_selection: Option<ScriptSessionSelection>,
     pub tempo_automated: bool,
     pub key: Option<ndms_project::ProjectKey>,
     pub master_devices: DeviceChain,
@@ -38,6 +40,8 @@ pub(crate) struct ProjectView {
     pub sample_infos: std::collections::BTreeMap<u32, crate::sample_info::SampleSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_versions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_samples: Option<String>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,

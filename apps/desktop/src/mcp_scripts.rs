@@ -262,6 +262,7 @@ impl McpScripts {
                         playing: transport.playing,
                         position_beats: transport.position_beats,
                         loop_record_replace,
+                        session_selection: None,
                     },
                 )
             })

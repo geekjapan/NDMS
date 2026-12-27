@@ -10,6 +10,7 @@ mod recording;
 mod remote;
 mod routing_edit;
 mod scene_capture;
+pub(crate) use scene_capture::SceneSnapshotOwner;
 mod typing;
 pub(crate) use typing::TypingInput;
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]

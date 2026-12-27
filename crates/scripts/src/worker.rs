@@ -13,7 +13,7 @@ use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
 use crate::project_view::ProjectView;
-use crate::sample_info::library as project_samples;
+use crate::sample_info::{library as project_samples, publication as sample_publication};
 use crate::track_inputs::{self, InputChange};
 use crate::track_order::TrackOrder;
 use crate::wire::{
@@ -58,6 +58,14 @@ fn evaluate(request: Request) -> Outcome {
             .is_some_and(|snapshot| {
                 !matches!(request.mode, RunMode::Run)
                     || snapshot.len() > crate::project_history::MAX_BYTES
+            })
+        || request
+            .project
+            .shared_samples
+            .as_ref()
+            .is_some_and(|snapshot| {
+                !sample_publication::supports_samples(&request.mode)
+                    || snapshot.len() > sample_publication::MAX_BYTES
             })
         || request.project.tracks.len() > MAX_TRACKS
         || request.project.mosaics.len() > crate::mosaic::MAX_TRACKS
@@ -797,15 +805,31 @@ fn install_bridge<'js>(
         }
     })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-    let (history_shared, sample_catalog) = {
+    let selection = {
         let state = state.borrow();
-        let sample_catalog = state
+        state
             .local_run
-            .then(|| project_samples::capture(&state.project))
-            .transpose()
-            .map_err(|_| Exception::throw_type(ctx, "Invalid project sample metadata"))?;
+            .then_some(state.project.session_selection)
+            .flatten()
+    };
+    let (history_shared, samples_shared, sample_catalog) = {
+        let mut state = state.borrow_mut();
+        let snapshot = state.project.shared_samples.take();
+        let sample_catalog = if let Some(snapshot) = &snapshot {
+            Some(
+                ndms_mcp::ApprovedSampleCatalog::decode_script_snapshot(snapshot)
+                    .map_err(|reason| Exception::throw_type(ctx, reason))?,
+            )
+        } else {
+            state
+                .local_run
+                .then(|| project_samples::capture(&state.project))
+                .transpose()
+                .map_err(|_| Exception::throw_type(ctx, "Invalid project sample metadata"))?
+        };
         (
             state.local_run && state.project.shared_versions.is_some(),
+            snapshot.is_some(),
             sample_catalog,
         )
     };
@@ -818,7 +842,9 @@ fn install_bridge<'js>(
     let reads: Vec<_> = READ_OPERATIONS
         .iter()
         .filter(|(name, _)| history_shared || *name != "list_versions")
+        .filter(|(name, _)| selection.is_some() || *name != "get_session_selection")
         .chain(sample_operations)
+        .chain(samples_shared.then_some(&project_samples::SIMILAR))
         .collect();
     let operations = serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))?;
     let read_insert_macros = Function::new(ctx.clone(), {
@@ -1250,12 +1276,20 @@ fn install_bridge<'js>(
     })?;
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
         if (!history_shared && name == "list_versions")
+            || (selection.is_none() && name == "get_session_selection")
             || (!samples_available && project_samples::description(&name).is_some())
         {
             return Err(Exception::throw_range(&ctx, "unknown script operation"));
         }
-        let tool = script_definition(&ndms_mcp::Toolsets::default(), &name)
-            .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
+        let catalog = ndms_mcp::Toolsets::default();
+        let is_library_operation =
+            project_samples::description(&name).is_some() || name == project_samples::SIMILAR.0;
+        let tool = if samples_shared && is_library_operation {
+            catalog.definition(&name)
+        } else {
+            script_definition(&catalog, &name)
+        }
+        .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
         ctx.json_parse(serialize(&tool)?)
     })?;
     let reference = Function::new(ctx.clone(), {
@@ -1263,7 +1297,8 @@ fn install_bridge<'js>(
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
             if let Some(catalog) = &sample_catalog
-                && project_samples::description(&name).is_some()
+                && (project_samples::description(&name).is_some()
+                    || (samples_shared && name == project_samples::SIMILAR.0))
             {
                 let result = project_samples::query(catalog, &name, &encoded)
                     .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
@@ -1297,6 +1332,18 @@ fn install_bridge<'js>(
                 }
                 let result = crate::midi_routes::query(&state.borrow().project, &name, args)
                     .map_err(|reason| Exception::throw_type(&ctx, reason))?;
+                return ctx.json_parse(serialize(&result)?);
+            }
+            if name == "get_session_selection" {
+                use crate::ScriptSessionSelection::{None, Scene, Slot};
+                let selection = selection.ok_or(Error::Unknown)?;
+                let result = match selection {
+                    None => serde_json::json!({"kind":"none","track":null,"scene":null}),
+                    Scene(scene) => serde_json::json!({"kind":"scene","track":null,"scene":scene}),
+                    Slot { track, scene } => {
+                        serde_json::json!({"kind":"slot","track":track,"scene":scene})
+                    }
+                };
                 return ctx.json_parse(serialize(&result)?);
             }
             if name == "list_midi_output_roles" {
@@ -1389,6 +1436,12 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         tool["description"] =
             "Read the authored Session grid. Filled slots are saved clips. Live playback status is unavailable."
                 .into();
+    }
+    if name == "capture_scene" {
+        tool["description"] = "Insert a scene at the given row containing the clips active when the desktop supplied its Session playback snapshot. Returns the new row, or -1 for an invalid row. Requires a local change tool and a current Session snapshot.".into();
+    }
+    if name == "get_session_selection" {
+        tool["description"] = "Read the desktop Session selection captured when this local script started. Returns a slot, scene or no selection.".into();
     }
     if name == "consolidate_clips" {
         tool["description"] =

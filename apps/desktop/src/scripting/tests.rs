@@ -483,16 +483,21 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
 fn desktop_run_reads_transport_at_dispatch() {
     use crate::{Action, Desktop, Workspace};
 
-    let (_directory, _, session) = fixture(
+    let (_directory, _, mut session) = fixture(
         br#"tool({can:"read", run() {
             const {tracks, ...overview} = nota.get_overview();
-            return {overview, transport: nota.get_transport()};
+            return {overview, transport: nota.get_transport(), selection: nota.get_session_selection()};
         }});"#,
     );
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"name":"Local synth","instrument":{"kind":1}}]);
+    session.replace(session.document().with_manifest(manifest).unwrap());
     let ctx = Context::default();
     let mut desktop = Desktop::empty(None, Vec::new());
     desktop.workspace = Some(Workspace::new(session.document().clone(), &ctx, false));
-    let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
     let dispatch = |desktop: &mut Desktop, intent| {
         desktop.dispatch(Action::Script(ScriptAction { stamp, intent }), &ctx);
     };
@@ -507,7 +512,10 @@ fn desktop_run_reads_transport_at_dispatch() {
     desktop.playback.playing = true;
     desktop.playback.beat = 12.75;
     desktop.recording.set_loop_record_mode(true).unwrap();
+    desktop.view = crate::View::Session;
+    desktop.studio.select_slot_for_test(stamp, track, 2);
     dispatch(&mut desktop, Intent::Run);
+    desktop.view = crate::View::Arrangement;
     desktop.playback.playing = false;
     desktop.playback.beat = 16.0;
     desktop.recording.set_loop_record_mode(false).unwrap();
@@ -536,7 +544,8 @@ fn desktop_run_reads_transport_at_dispatch() {
             "transport": {
                 "bpm":120, "playing":true, "positionBeats":12.75,
                 "loopEnabled":false, "loopStart":0, "loopEnd":0, "loopRecordReplace":true
-            }
+            },
+            "selection": {"kind":"slot","track":track,"scene":2}
         })
     );
     assert_eq!(outcome.stamp, stamp);
@@ -593,6 +602,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         playing,
         position_beats,
         loop_record_replace: true,
+        ..Default::default()
     };
     let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession, playing| {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -889,3 +899,45 @@ fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
 }
 
 mod import_and_reopen;
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn desktop_stopped_capture_inserts_one_empty_scene() {
+    use crate::{Action, Desktop, Workspace};
+
+    let (_directory, _, session) = fixture(
+        br#"tool({can:"change", run() {
+            const row = nota.capture_scene({at:1});
+            return {row, filled:nota.get_session().filledSlots.length};
+        }});"#,
+    );
+    let ctx = Context::default();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.scripts_visible = true;
+    desktop.workspace = Some(Workspace::new(session.document().clone(), &ctx, false));
+    let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+    let dispatch = |desktop: &mut Desktop, intent| {
+        desktop.dispatch(Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut desktop, Intent::Review(0));
+    dispatch(&mut desktop, Intent::Approve);
+    wait_for_approval(
+        &mut desktop.scripts,
+        &mut desktop.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    dispatch(&mut desktop, Intent::Run);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while desktop.scripts.pending.is_some() {
+        assert!(Instant::now() < deadline);
+        desktop.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let result = desktop.scripts.feedback.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(result.outcome.result, json!({"row":1,"filled":0}));
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    assert_eq!(session.document().manifest()["sceneCount"], 9);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+}

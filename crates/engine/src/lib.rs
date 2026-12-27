@@ -1262,6 +1262,18 @@ impl Renderer {
         self.mixer.pan_law()
     }
 
+    /// Preserve a single Master pan-law ramp across device conversion spans.
+    pub fn begin_master_pan_callback(&mut self, frames: usize) {
+        self.mixer.begin_master_pan_callback(frames);
+    }
+
+    /// Continue pan-law interpolation across an uninterrupted graph handoff.
+    pub fn continue_pan_law_from(&mut self, previous: &Self) {
+        if self.sample_rate == previous.sample_rate && self.position == previous.position {
+            self.mixer.continue_pan_law_from(&previous.mixer);
+        }
+    }
+
     /// Pan and volume most recently applied to Main.
     pub fn master_controls(&self) -> [f32; 2] {
         self.mixer.master_controls()

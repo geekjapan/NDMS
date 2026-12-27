@@ -537,6 +537,22 @@ fn http_refuses_foreign_origins_invalid_headers_and_large_bodies() {
     let client = Client(server.local_addr());
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
     let host = client.0.to_string();
+    let mut stream = TcpStream::connect_timeout(&client.0, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {host}\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 405 "), "{response}");
+    assert!(
+        response
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("allow: POST"))
+    );
     assert_eq!(client.send("foreign.example", "", "/", body).0, 403);
     assert_eq!(
         client
@@ -768,6 +784,16 @@ fn user_tool_requires_explicit_publication_and_owner_dispatch() {
     };
     assert!(server.publish_user_tools(vec![open_schema]).is_err());
     server.publish_user_tools(vec![make_tool()]).unwrap();
+    let initialize = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test client", "version": "1"}
+        }),
+    );
+    let tools = &initialize["result"]["capabilities"]["tools"];
+    assert!(tools.is_object());
+    assert!(tools.get("listChanged").is_none());
     assert_eq!(
         client.tool("user_example", json!({"unknown": "argument"}), None)["result"]["isError"],
         true
@@ -941,7 +967,15 @@ fn user_tool_updates_keep_only_explicitly_retained_calls() {
         |server| {
             server
                 .update_user_tools(vec![changed_a, b.clone()], std::slice::from_ref(&b.name))
+                .unwrap();
+            let listed = client.request("tools/list", json!({}));
+            let tool = listed["result"]["tools"]
+                .as_array()
                 .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "user_a")
+                .unwrap();
+            assert_eq!(tool["description"], "Read updated synthetic tempo");
         },
         true,
     );
@@ -954,6 +988,14 @@ fn user_tool_updates_keep_only_explicitly_retained_calls() {
                 .unwrap()
         },
         true,
+    );
+    let listed = client.request("tools/list", json!({}));
+    assert!(
+        !listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "user_a")
     );
     assert_eq!(
         client.tool("user_a", json!({}), None)["error"]["code"],

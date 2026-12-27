@@ -1140,6 +1140,13 @@ impl AudioEndpoint {
                     .as_ref()
                     .is_some_and(|graph| graph.renderer.has_live_preview()))
         {
+            let frames = output.len() / channels;
+            let pre_roll = self.count_in.prefix_len(frames);
+            self.active
+                .as_mut()
+                .expect("active graph")
+                .renderer
+                .begin_master_pan_callback(frames - pre_roll);
             let mut scratch = [[0.0; 2]; SCRATCH_FRAMES];
             let mut cue = [[0.0; 2]; SCRATCH_FRAMES];
             for chunk in output.chunks_mut(channels.saturating_mul(SCRATCH_FRAMES)) {
@@ -1234,6 +1241,9 @@ impl AudioEndpoint {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if !continued_session {
                                 graph.renderer.seek_for_graph_install(position);
+                            }
+                            if self.playing {
+                                graph.renderer.continue_pan_law_from(&current.renderer);
                             }
                             if matches!(graph.position, GraphPosition::Session) {
                                 graph.renderer.continue_gate_audio(&mut current.renderer);

@@ -3,7 +3,7 @@
 use eframe::egui::Context;
 use ndms_mcp::{HostRequest, HostRequestError};
 
-use crate::Desktop;
+use crate::{Desktop, playback::SceneSnapshotOwner};
 
 impl Desktop {
     pub(super) fn approve_mcp_scene_capture(&mut self, ctx: &Context, request: HostRequest) {
@@ -28,7 +28,7 @@ impl Desktop {
             }
         } else if self
             .playback
-            .begin_scene_snapshot(&workspace.session)
+            .begin_scene_snapshot(&workspace.session, SceneSnapshotOwner::Mcp)
             .is_ok()
         {
             self.mcp.host.scene_capture = Some(request);
@@ -42,17 +42,22 @@ impl Desktop {
             return;
         };
         let Some(workspace) = &mut self.workspace else {
-            self.playback.discard_scene_snapshot();
+            self.playback
+                .discard_scene_snapshot(SceneSnapshotOwner::Mcp);
             return;
         };
         let session = &mut workspace.session;
         let stamp = session.stamp();
         if self.recording.busy() || request.is_cancelled() || request.expected_stamp() != stamp {
-            self.playback.discard_scene_snapshot();
+            self.playback
+                .discard_scene_snapshot(SceneSnapshotOwner::Mcp);
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return;
         }
-        match self.playback.take_scene_snapshot(session) {
+        match self
+            .playback
+            .take_scene_snapshot(session, SceneSnapshotOwner::Mcp)
+        {
             Some(Ok(active)) => {
                 if request.commit_scene_capture(session, active).is_ok() {
                     self.revision_changed(ctx);
@@ -72,7 +77,8 @@ impl Desktop {
                     workspace.session.stamp()
                 });
             request.finish(Err(HostRequestError::Denied), stamp);
+            self.playback
+                .discard_scene_snapshot(SceneSnapshotOwner::Mcp);
         }
-        self.playback.discard_scene_snapshot();
     }
 }

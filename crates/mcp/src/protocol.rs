@@ -166,6 +166,7 @@ pub(crate) fn dispatch(
             };
             json!({
                 "protocolVersion": if supported_version(version) { version } else { CURRENT },
+                // Pinned Nota uses SDK 2.1.0's stateless HTTP defaults. Clients refresh with tools/list.
                 "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "NDMS", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": "Use get_overview before editing. Pass its _meta ndms.dev/projectStamp value as ndms.dev/expectedStamp in tools/call _meta for an exact revision check."

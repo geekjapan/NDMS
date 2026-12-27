@@ -340,6 +340,7 @@ impl Arrangement {
             slots.remove(&scene);
         }
         track.remove_launcher_slot(scene)?;
+        self.forget_active_slot(track_id, scene);
         Ok(EditResult::Value(json!(true)))
     }
 
@@ -401,16 +402,25 @@ impl Arrangement {
                 slots.remove(&src_scene);
             }
             src.remove_launcher_slot(src_scene)?;
+            self.forget_active_slot(src_track, src_scene);
         }
         Ok(EditResult::Value(json!(true)))
+    }
+
+    fn forget_active_slot(&mut self, track: u32, scene: usize) {
+        if let Some(active) = &mut self.active_slots
+            && active.get(&track) == Some(&scene)
+        {
+            active.remove(&track);
+        }
     }
 
     pub(super) fn remap_launcher(
         &mut self,
         edit: session_scenes::SceneEdit,
         count: usize,
+        capture: Option<&(usize, std::collections::BTreeMap<u32, usize>)>,
     ) -> Result<(), &'static str> {
-        let duplicate = edit.duplicate();
         let mut setting_budget = MAX_SETTING_ROWS;
         if let Some(project) = self.launcher.as_mut() {
             session_scenes::remap_scene_settings(&mut project["session"], edit, count)
@@ -424,12 +434,24 @@ impl Arrangement {
         }
         let mut tracks = self
             .tracks
-            .values_mut()
-            .filter(|track| track.launchable)
+            .iter_mut()
+            .filter(|(_, track)| track.launchable)
             .collect::<Vec<_>>();
-        tracks.sort_unstable_by_key(|track| track.order);
-        for track in tracks {
+        tracks.sort_unstable_by_key(|(_, track)| track.order);
+        for (id, track) in tracks {
+            let captured =
+                capture.and_then(|(at, active)| active.get(id).map(|scene| (*scene, *at)));
+            if let Some((scene, _)) = captured
+                && track
+                    .launcher
+                    .as_ref()
+                    .and_then(|row| slot_at(row, scene))
+                    .is_none()
+            {
+                return Err("the active Session slot is unavailable");
+            }
             if let Some(settings) = track.launcher.as_mut() {
+                let duplicate = captured.or_else(|| edit.duplicate());
                 session_scenes::remap_track_scenes(settings, edit, count, duplicate)
                     .map_err(layout_error)?;
                 let rows = track_setting_rows(settings);

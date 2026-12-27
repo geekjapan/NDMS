@@ -35,6 +35,8 @@ pub(crate) struct Arrangement {
     scene_count: Option<usize>,
     bpm: Option<f64>,
     launcher: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_slots: Option<BTreeMap<u32, usize>>,
     pub sections: Sections,
     #[serde(skip)]
     clips_need_refresh: bool,
@@ -186,6 +188,7 @@ impl Arrangement {
                 manifest["transport"]["bpm"].as_f64()
             },
             launcher,
+            active_slots: None,
             sections: Sections::capture(&manifest["sections"]),
             clips_need_refresh: false,
             converted_twin_clips: false,
@@ -215,6 +218,9 @@ impl Arrangement {
     ) {
         if let Some(id) = removed {
             self.tracks.remove(&id);
+            if let Some(active) = &mut self.active_slots {
+                active.remove(&id);
+            }
         }
         for (order, id) in ids.enumerate() {
             if let Some(track) = self.tracks.get_mut(&id) {
@@ -414,6 +420,7 @@ impl Arrangement {
                 *move_slot,
             ),
             Edit::InsertScene { .. }
+            | Edit::CaptureScene { .. }
             | Edit::DuplicateScene { .. }
             | Edit::MoveScene { .. }
             | Edit::DeleteScene { .. } => self.stage_scene_layout(edit),
@@ -713,7 +720,7 @@ impl Arrangement {
         let count = self.scene_count.ok_or("invalid session scene count")?;
         let valid = |scene| usize::try_from(scene).is_ok_and(|scene| scene < count);
         let (next, reply) = match *edit {
-            Edit::InsertScene { at }
+            Edit::InsertScene { at } | Edit::CaptureScene { at }
                 if count < MAX_SCENES && usize::try_from(at).is_ok_and(|scene| scene <= count) =>
             {
                 (count + 1, json!(at))
@@ -728,7 +735,7 @@ impl Arrangement {
                 }
                 (count, json!(true))
             }
-            Edit::InsertScene { .. } | Edit::DuplicateScene { .. } => {
+            Edit::InsertScene { .. } | Edit::CaptureScene { .. } | Edit::DuplicateScene { .. } => {
                 return Ok(EditResult::Unchanged(json!(-1)));
             }
             Edit::MoveScene { .. } | Edit::DeleteScene { .. } => {
@@ -737,7 +744,7 @@ impl Arrangement {
             _ => unreachable!(),
         };
         let layout = match *edit {
-            Edit::InsertScene { at } => {
+            Edit::InsertScene { at } | Edit::CaptureScene { at } => {
                 ndms_session::session_scenes::SceneEdit::Insert(at as usize)
             }
             Edit::DuplicateScene { scene } => {
@@ -752,11 +759,32 @@ impl Arrangement {
             },
             _ => unreachable!(),
         };
-        self.remap_launcher(layout, count)?;
+        let capture = if let Edit::CaptureScene { at } = *edit {
+            let active = self
+                .active_slots
+                .clone()
+                .ok_or("current Session playback snapshot is unavailable")?;
+            Some((at as usize, active))
+        } else {
+            None
+        };
+        self.remap_launcher(layout, count, capture.as_ref())?;
+        if let Some(active) = &mut self.active_slots {
+            active.retain(|_, scene| {
+                let Some(mapped) = layout.remap(*scene) else {
+                    return false;
+                };
+                *scene = mapped;
+                true
+            });
+        }
         self.scene_count = Some(next);
         // Keep the legacy Session note and clip operations limited to the original scene layout.
         self.slots_need_refresh = true;
-        Ok(EditResult::Value(reply))
+        Ok(match capture {
+            Some((at, active)) => EditResult::CaptureScene { at, active },
+            None => EditResult::Value(reply),
+        })
     }
 
     fn validate_scene(&self, scene: usize) -> Result<(), &'static str> {
@@ -887,6 +915,10 @@ pub(crate) enum EditResult {
     Value(Value),
     Unchanged(Value),
     ArrangementClipCopy(f64),
+    CaptureScene {
+        at: usize,
+        active: BTreeMap<u32, usize>,
+    },
 }
 
 impl EditResult {
@@ -896,6 +928,7 @@ impl EditResult {
             Self::Value(value) => (true, Some(value)),
             Self::Unchanged(value) => (false, Some(value)),
             Self::ArrangementClipCopy(_) => (true, Some(json!(true))),
+            Self::CaptureScene { at, .. } => (true, Some(json!(at))),
         }
     }
 }

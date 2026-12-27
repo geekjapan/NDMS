@@ -13,6 +13,7 @@ use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, file
 
 mod export;
 pub(crate) use export::ExportForm;
+pub(crate) mod history;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
@@ -952,10 +953,12 @@ impl Desktop {
                 .default_size([660.0, 466.0])
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    if let Some(action) =
-                        self.scripts
-                            .show(ui, &workspace.session, mcp_scripting_available)
-                    {
+                    if let Some(action) = self.scripts.show(
+                        ui,
+                        &workspace.session,
+                        mcp_scripting_available,
+                        self.mcp.server.as_ref(),
+                    ) {
                         actions.push(Action::Script(action));
                     }
                 });
@@ -1809,70 +1812,7 @@ impl Desktop {
                     None => self.modal = Some(Modal::Recovery),
                 }
             }
-            Modal::Versions(index) => {
-                let result = egui::Modal::new("version-history".into()).show(ctx, |ui| {
-                    ui.set_width(460.0);
-                    ui.label(strong(tr("Version history"), 21.0));
-                    if index.versions.is_empty() {
-                        ui.label(secondary(tr(
-                            "No saved versions. Use File → Save version as… to record one.",
-                        )));
-                    }
-                    let mut chosen = None;
-                    egui::ScrollArea::vertical()
-                        .max_height(340.0)
-                        .show(ui, |ui| {
-                            for version in index.versions.iter().rev() {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        let is_head = index.head.as_ref() == Some(&version.id);
-                                        let name = version
-                                            .label
-                                            .as_deref()
-                                            .or(version.note.as_deref())
-                                            .unwrap_or(tr("Saved version"));
-                                        let label = if is_head {
-                                            match language {
-                                                Language::English => format!("{name}  ·  Current"),
-                                                Language::Japanese => {
-                                                    format!("{name}  ·  現在の版")
-                                                }
-                                            }
-                                        } else {
-                                            name.to_owned()
-                                        };
-                                        ui.label(strong(label, 13.0));
-                                        ui.label(secondary(&version.created_at));
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.add(quiet_button(tr("Open copy…"))).clicked() {
-                                            chosen = Some(version.id.clone());
-                                        }
-                                    });
-                                });
-                                ui.separator();
-                            }
-                        });
-                    (ui.add(quiet_button(tr("Close"))).clicked(), chosen)
-                });
-                if let Some(id) = result.inner.1 {
-                    if let Some(path) = files::choose_destination(
-                        tr("Save version as a new project"),
-                        &format!("{} version", self.title()),
-                        "nota",
-                        self.parent(),
-                    ) {
-                        actions.push(Action::Transition(Transition::Checkout {
-                            id,
-                            destination: path,
-                        }));
-                    } else {
-                        self.modal = Some(Modal::Versions(index));
-                    }
-                } else if !result.inner.0 && !result.should_close() {
-                    self.modal = Some(Modal::Versions(index));
-                }
-            }
+            Modal::Versions(browser) => self.show_version_history(ctx, actions, browser),
         }
     }
 

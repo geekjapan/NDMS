@@ -190,7 +190,7 @@ impl SceneEdit {
         }
     }
 
-    fn remap(self, scene: usize) -> Option<usize> {
+    pub fn remap(self, scene: usize) -> Option<usize> {
         match self {
             Self::Insert(at) => Some(scene + usize::from(scene >= at)),
             Self::Delete(at) if scene == at => None,

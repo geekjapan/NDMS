@@ -77,7 +77,8 @@ pub struct Mixer {
     silent: Vec<Frame>,
     fade: Option<PanFade>,
     master_law: PanLaw,
-    master_block: Option<(usize, usize)>,
+    master_pan_callback: Option<(usize, usize)>,
+    callback: Option<(usize, usize)>,
     held_beat: Option<f64>,
     last_beat: f64,
     has_processed: bool,
@@ -182,7 +183,8 @@ impl Mixer {
         )?;
         Ok(Self {
             master_law: graph.law,
-            master_block: None,
+            master_pan_callback: None,
+            callback: None,
 
             held_beat: None,
             last_beat: 0.0,
@@ -264,13 +266,20 @@ impl Mixer {
         self.process_inserts_with_aux(start_frame, main, (cue, None), source, effects, observers);
     }
 
-    /// Keep pan-law transitions and feedback taps aligned to a complete device callback.
+    /// Keep pan-law transitions and feedback taps aligned to a render span.
     pub fn begin_callback(&mut self, frames: usize) {
-        self.master_block = (frames != 0
-            && (self.master_law != self.graph.law
-                || self.graph.has_feedback()
-                || self.graph.monitors.is_some()))
+        if self.master_pan_callback.is_none() {
+            self.begin_master_pan_callback(frames);
+        }
+        self.callback = (frames != 0
+            && (self.graph.has_feedback() || self.graph.monitors.is_some()))
         .then_some((0, frames));
+    }
+
+    /// Use the complete device callback even when its samples are emitted in shorter spans.
+    pub fn begin_master_pan_callback(&mut self, frames: usize) {
+        self.master_pan_callback =
+            (frames != 0 && self.master_law != self.graph.law).then_some((0, frames));
     }
 
     pub fn process_inserts_with_aux(
@@ -394,7 +403,8 @@ impl Mixer {
         let law = self.graph.law;
         let cue_active = self.has_cue_input() || aux.is_some_and(|aux| aux.cue.is_some());
         let main_len = main.len();
-        let (elapsed, callback_len) = self.master_block.unwrap_or((0, main_len));
+        let (elapsed, callback_len) = self.callback.unwrap_or((0, main_len));
+        let (pan_elapsed, pan_len) = self.master_pan_callback.unwrap_or((0, main_len));
         if elapsed == 0
             && let Some(monitors) = &mut self.graph.monitors
         {
@@ -430,8 +440,8 @@ impl Mixer {
             let silent = &self.silent[..block.len()];
             let master_fade = (self.master_law != law).then_some(PanFade {
                 from: self.master_law,
-                elapsed: (elapsed + offset) as f64 + 1.0,
-                duration: callback_len as f64,
+                elapsed: (pan_elapsed + offset) as f64 + 1.0,
+                duration: pan_len as f64,
             });
             for i in 0..self.graph.stages.len() {
                 if i == self.graph.cue && !cue_active {
@@ -576,11 +586,13 @@ impl Mixer {
             offset = end;
         }
         if main_len != 0 {
-            if elapsed + main_len >= callback_len {
+            self.callback =
+                (elapsed + main_len < callback_len).then_some((elapsed + main_len, callback_len));
+            if pan_elapsed + main_len >= pan_len {
                 self.master_law = law;
-                self.master_block = None;
+                self.master_pan_callback = None;
             } else {
-                self.master_block = Some((elapsed + main_len, callback_len));
+                self.master_pan_callback = Some((pan_elapsed + main_len, pan_len));
             }
             self.last_beat = self.beats[last_block_size - 1];
             self.has_processed = true;
@@ -648,7 +660,7 @@ impl Mixer {
         if !checkpoint {
             self.graph.law = law;
             self.master_law = law;
-            self.master_block = None;
+            self.master_pan_callback = None;
             self.fade = None;
         } else if law != self.graph.law {
             let duration = f64::from(self.sample_rate) * 0.010;
@@ -660,6 +672,15 @@ impl Mixer {
             });
             self.graph.law = law;
         }
+    }
+
+    /// Start or continue a pan-law transition at a graph handoff.
+    pub fn continue_pan_law_from(&mut self, previous: &Self) {
+        let law = self.graph.law;
+        self.graph.law = previous.graph.law;
+        self.fade = previous.fade;
+        self.master_law = previous.master_law;
+        self.set_pan_law(law, true);
     }
 
     /// Prepare the additional upstream paths used by a track freeze.
@@ -685,7 +706,8 @@ impl Mixer {
     /// effect processors separately.
     pub fn reset(&mut self) {
         self.master_law = self.graph.law;
-        self.master_block = None;
+        self.master_pan_callback = None;
+        self.callback = None;
         self.graph.reset_capture();
         if let Some(monitors) = &mut self.graph.monitors {
             monitors.reset();

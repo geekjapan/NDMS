@@ -338,11 +338,15 @@ fn sample_catalog_is_hidden_from_published_scripts_and_listeners() {
     let source = r#"
         const visibility = () => {
             const catalog = nota.list().filter(({name}) =>
-                ['get_sample_info','search_samples'].includes(name)).length;
+                ['get_sample_info','search_samples','find_similar_samples'].includes(name)).length;
             let described;
             try { nota.describe('get_sample_info'); }
             catch (err) { described = err.name; }
-            return {catalog, described, info:typeof nota.get_sample_info, search:typeof nota.search_samples};
+            let describedSimilar;
+            try { nota.describe('find_similar_samples'); }
+            catch (err) { describedSimilar = err.name; }
+            return {catalog, described, describedSimilar, info:typeof nota.get_sample_info,
+                search:typeof nota.search_samples, similar:typeof nota.find_similar_samples};
         };
         on('beat', () => log(visibility()));
         tool({name:'Sample read',can:'read',run() {
@@ -394,7 +398,7 @@ fn sample_catalog_is_hidden_from_published_scripts_and_listeners() {
     assert_eq!(
         result.result,
         json!({"error":"sample metadata is unavailable","catalog":0,"described":"NotaError",
-            "info":"undefined","search":"undefined"})
+            "describedSimilar":"NotaError","info":"undefined","search":"undefined","similar":"undefined"})
     );
     let mut listener = host
         .start_listeners(&session, &review, &inspection)
@@ -407,7 +411,7 @@ fn sample_catalog_is_hidden_from_published_scripts_and_listeners() {
     let result = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&result.log[0]).unwrap(),
-        json!({"catalog":0,"described":"NotaError","info":"undefined","search":"undefined"})
+        json!({"catalog":0,"described":"NotaError","describedSimilar":"NotaError","info":"undefined","search":"undefined","similar":"undefined"})
     );
 }
 

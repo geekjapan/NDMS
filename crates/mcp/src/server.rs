@@ -251,6 +251,13 @@ impl McpServer {
         Ok(())
     }
 
+    /// Capture a revocable handle to the catalog already shared by the owner.
+    pub fn script_sample_publication(&self) -> Option<crate::SamplePublication> {
+        self.has_toolset("library")
+            .then(|| crate::SamplePublication::capture(&self.catalogs))
+            .flatten()
+    }
+
     /// Publish an owner-approved metadata snapshot. This never scans or opens a sample path.
     pub fn set_sample_catalog(&mut self, catalog: Option<ApprovedSampleCatalog>) -> io::Result<()> {
         if catalog.is_some() && !self.toolsets.includes("library") {
@@ -1259,6 +1266,7 @@ fn valid_session_action(session: &ProjectSession, action: SessionAction) -> bool
 
 impl Drop for McpServer {
     fn drop(&mut self) {
+        self.catalogs.lock().expect("MCP catalog lock").samples = None;
         *self.stamp.lock().expect("MCP stamp lock") = None;
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(false);

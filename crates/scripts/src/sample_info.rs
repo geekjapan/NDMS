@@ -7,6 +7,7 @@ use serde_json::Value;
 
 #[cfg(feature = "worker")]
 pub(crate) mod library;
+pub(crate) mod publication;
 
 pub(crate) const MAX_SAMPLE_INFO_TRACKS: usize = 128;
 

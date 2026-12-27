@@ -11,11 +11,11 @@ use ndms_session::{EditPreview, ProjectSession, Stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::wire::RunMode;
 use crate::{
     BundleScript, Cancellation, Fingerprint, RunResult, ScriptError, ScriptHost, ScriptRun,
     StagedRun, ToolDeclaration,
 };
+use crate::{sample_info::publication, wire::RunMode};
 
 pub(crate) const MAX_LISTENERS: usize = 16;
 
@@ -104,7 +104,7 @@ pub struct ListenerSession {
     pub(crate) review: BundleScript,
     pub(crate) generation: u64,
     pub(crate) cancel: Cancellation,
-    pub(crate) preview: Option<EditPreview>,
+    pub(crate) preview: Option<(EditPreview, Option<publication::PublicationCheck>)>,
     pub(crate) listeners: Vec<ListenerSpec>,
     pub(crate) approval: Arc<crate::Approval>,
     pub(crate) in_flight: Arc<AtomicBool>,
@@ -127,12 +127,13 @@ impl ListenerSession {
     pub fn preview<'a>(&'a self, session: &ProjectSession) -> Option<&'a ProjectDocument> {
         self.preview
             .as_ref()
-            .filter(|preview| {
+            .filter(|(preview, samples)| {
                 preview.stamp() == session.stamp()
                     && !self.cancel.is_cancelled()
                     && !self.approval.revoked()
+                    && publication::check(samples.as_deref()).is_ok()
             })
-            .map(EditPreview::document)
+            .map(|(preview, _)| preview.document())
     }
 
     pub fn prepare_event(
@@ -190,7 +191,7 @@ impl ListenerSession {
         &mut self,
         host: &ScriptHost,
         session: &mut ProjectSession,
-        staged: StagedRun,
+        mut staged: StagedRun,
     ) -> Result<RunResult, ScriptError> {
         if !staged
             .event_permit
@@ -208,7 +209,7 @@ impl ListenerSession {
             Some(StopMode::Restore) => {
                 let preview = session.preview(staged.stamp, &staged.commands)?;
                 host.verify_staged(&staged, &self.cancel)?;
-                self.preview = Some(preview);
+                self.preview = Some((preview, staged.sample_publication.take()));
                 Ok(staged.into_result(session.stamp()))
             }
             Some(StopMode::Keep) => {

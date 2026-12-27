@@ -163,11 +163,12 @@ impl ScriptPanel {
         event: TransportEvent,
         transport: ScriptTransport,
     ) -> Result<(), String> {
-        let host = self
-            .verified_review(session)?
+        let review = self.verified_review(session)?;
+        let host = review
             .approval
             .clone()
             .ok_or("Script approval was revoked.")?;
+        let samples = review.share_samples.clone();
         let watch = self.watch.as_ref().ok_or("Event watch has stopped.")?;
         let name = if event.playing {
             "transportStart"
@@ -190,10 +191,11 @@ impl ScriptPanel {
                 ctx,
                 host,
                 run.with_transport(session, transport)
+                    .and_then(|run| samples::attach(run, samples.as_ref()))
                     .map_err(|error| error.to_string())?,
                 watch.listener.cancellation().clone(),
                 Purpose::Event,
-                None,
+                super::RunInputs::default(),
             )?);
             ctx.request_repaint();
         }

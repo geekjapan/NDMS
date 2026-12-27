@@ -365,6 +365,17 @@ impl Language {
                 "保存済みの版がありません。「ファイル → 版を付けて保存…」で保存できます。"
             }
             "Saved version" => "保存済みの版",
+            "Version" => "版",
+            "Current version" => "現在の版",
+            "Starred only" => "スター付きのみ",
+            "No starred versions." => "スター付きの版がありません。",
+            "Parent version" => "親の版",
+            "Edit annotations…" => "名前・メモを編集…",
+            "Version name" => "版の名前",
+            "Version note" => "版のメモ",
+            "Star version" => "スターを付ける",
+            "Unstar version" => "スターを外す",
+            "Could not update version annotations" => "版の注釈を更新できませんでした",
             "Open copy…" => "コピーを開く…",
             "Close" => "閉じる",
             "Save version as a new project" => "版を新しいプロジェクトとして保存",

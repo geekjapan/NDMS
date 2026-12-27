@@ -588,6 +588,7 @@ impl ScriptHost {
                     midi_roles,
                     sidechains,
                     transport,
+                    session_selection: None,
                     tempo_automated: session.tempo_automated(),
                     key: session.document().project_key(),
                     master_devices,
@@ -600,6 +601,7 @@ impl ScriptHost {
                     rhythms,
                     sample_infos,
                     shared_versions: None,
+                    shared_samples: None,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     tempo_override_requested: false,
@@ -616,6 +618,7 @@ impl ScriptHost {
             review,
             event_permit: None,
             version_publication: None,
+            sample_publication: None,
         })
     }
 
@@ -626,6 +629,7 @@ impl ScriptHost {
                 return Err(ScriptError::Cancelled);
             }
             project_history::check(run.version_publication.as_deref())?;
+            sample_info::publication::check(run.sample_publication.as_deref())?;
             check_approval(
                 &self.approvals.lock().unwrap(),
                 run.fingerprint,
@@ -936,9 +940,33 @@ impl ScriptHost {
                 if let wire::Edit::SetTrackGroup { track_id, group_id } = edit {
                     project.set_track_group(track_id, group_id);
                 }
-                let copied_length = if validate_clip_edits {
+                let staged_command = if validate_clip_edits {
                     match arrangement.stage(&edit).map_err(ScriptError::Input)? {
-                        arrangement::EditResult::ArrangementClipCopy(length) => Some(length),
+                        arrangement::EditResult::ArrangementClipCopy(expected_length) => {
+                            let wire::Edit::ArrangementClipToSession {
+                                track_id,
+                                clip_index,
+                                scene,
+                            } = edit
+                            else {
+                                unreachable!()
+                            };
+                            Some(Command::ArrangementClipToSessionAt {
+                                track: track_order::resolve_track(&ids, track_id)?,
+                                index: clip_index,
+                                scene,
+                                expected_length,
+                            })
+                        }
+                        arrangement::EditResult::CaptureScene { at, active } => {
+                            let active = active
+                                .into_iter()
+                                .map(|(track, scene)| {
+                                    Ok((track_order::resolve_track(&ids, track)?, scene))
+                                })
+                                .collect::<Result<_, ScriptError>>()?;
+                            Some(Command::CaptureSessionScene { at, active })
+                        }
                         staged => {
                             let (changed, _) = staged.into_reply();
                             if !changed {
@@ -950,21 +978,9 @@ impl ScriptHost {
                 } else {
                     None
                 };
-                commands.push(match (edit, copied_length) {
-                    (
-                        wire::Edit::ArrangementClipToSession {
-                            track_id,
-                            clip_index,
-                            scene,
-                        },
-                        Some(expected_length),
-                    ) => Command::ArrangementClipToSessionAt {
-                        track: track_order::resolve_track(&ids, track_id)?,
-                        index: clip_index,
-                        scene,
-                        expected_length,
-                    },
-                    (edit, _) => edit.command(&ids)?,
+                commands.push(match staged_command {
+                    Some(command) => command,
+                    None => edit.command(&ids)?,
                 });
             }
             if commands.len() > MAX_EDITS {
@@ -980,6 +996,7 @@ impl ScriptHost {
             review: run.review,
             event_permit: run.event_permit,
             version_publication: run.version_publication,
+            sample_publication: run.sample_publication,
             mode: run.request.mode,
             cancel: cancel.clone(),
             declaration: output.declaration,
@@ -1090,6 +1107,7 @@ impl ScriptHost {
         }
         let approvals = self.approvals.lock().unwrap();
         check_approval(&approvals, staged.fingerprint, &staged.approval)?;
+        sample_info::publication::check(staged.sample_publication.as_deref())?;
         let stamp = if staged
             .commands
             .iter()
@@ -1111,6 +1129,7 @@ impl ScriptHost {
         if cancel.is_cancelled() {
             return Err(ScriptError::Cancelled);
         }
+        sample_info::publication::check(staged.sample_publication.as_deref())?;
         check_approval(
             &self.approvals.lock().unwrap(),
             staged.fingerprint,
@@ -1151,6 +1170,14 @@ pub struct ScriptTransport {
     pub playing: bool,
     pub position_beats: f64,
     pub loop_record_replace: bool,
+    pub session_selection: Option<ScriptSessionSelection>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub enum ScriptSessionSelection {
+    None,
+    Scene(usize),
+    Slot { track: TrackId, scene: usize },
 }
 
 pub struct ScriptRun {
@@ -1163,9 +1190,37 @@ pub struct ScriptRun {
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
+    sample_publication: Option<sample_info::publication::PublicationCheck>,
 }
 
 impl ScriptRun {
+    /// Attach the local owner's active-slot snapshot from this project's revision.
+    pub fn with_session_capture(
+        mut self,
+        stamp: Stamp,
+        active: Vec<(TrackId, usize)>,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != stamp
+            || !matches!(self.request.mode, RunMode::Run)
+            || active.len() > self.ids.len()
+        {
+            return Err(ScriptError::Input("invalid Session playback snapshot"));
+        }
+        let mut slots = std::collections::BTreeMap::new();
+        for (track, scene) in active {
+            let Some(id) =
+                script_track_id(track).filter(|id| self.ids.iter().any(|pair| pair.0 == *id))
+            else {
+                return Err(ScriptError::Input("unknown active Session track"));
+            };
+            if slots.insert(id, scene).is_some() {
+                return Err(ScriptError::Input("duplicate active Session track"));
+            }
+        }
+        self.request.arrangement.active_slots = Some(slots);
+        Ok(self)
+    }
+
     pub fn with_transport(
         mut self,
         session: &ProjectSession,
@@ -1176,6 +1231,9 @@ impl ScriptRun {
                 "the project changed before script dispatch",
             ));
         }
+        self.request.project.session_selection = matches!(self.request.mode, RunMode::Run)
+            .then_some(live.session_selection)
+            .flatten();
         self.request.project.transport = Transport::capture(session, live)?;
         Ok(self)
     }
@@ -1186,6 +1244,7 @@ pub struct StagedRun {
     commands: Vec<Command>,
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
+    sample_publication: Option<sample_info::publication::PublicationCheck>,
     review: Option<BundleScript>,
     mode: RunMode,
     cancel: Cancellation,

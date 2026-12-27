@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 
 use eframe::egui::{self, Context, ScrollArea, Ui};
+use ndms_mcp::{McpServer, SamplePublication};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     BundleScript, BundleScriptKind, Cancellation, ListenerSession, RunResult, ScriptError,
@@ -19,7 +20,11 @@ use crate::theme;
 
 mod authoring;
 mod event_watch;
+mod samples;
+mod scene_capture;
 mod versions;
+
+pub(crate) use scene_capture::SceneCapture;
 
 const PAGE_BYTES: usize = 4096;
 const OUTPUT_LIMIT: usize = 8192;
@@ -81,6 +86,7 @@ struct Review {
     publication: Option<Arc<ScriptPublication>>,
     share_source: bool,
     share_versions: Option<Arc<()>>,
+    share_samples: Option<Arc<SamplePublication>>,
 }
 
 pub(crate) struct SourceShare<'a> {
@@ -122,6 +128,12 @@ struct PendingApproval {
     result: mpsc::Receiver<Result<ScriptHost, String>>,
 }
 
+#[derive(Default)]
+struct RunInputs {
+    versions: Option<Weak<()>>,
+    session: scene_capture::Snapshot,
+}
+
 struct Pending {
     stamp: Stamp,
     cancel: Cancellation,
@@ -137,19 +149,25 @@ impl Pending {
         run: ScriptRun,
         cancel: Cancellation,
         purpose: Purpose,
-        versions: Option<Weak<()>>,
+        inputs: RunInputs,
     ) -> Result<Self, String> {
-        let history = versions.map(|lease| versions::Snapshot::new(session, lease));
+        let stamp = session.stamp();
+        let history = inputs
+            .versions
+            .map(|lease| versions::Snapshot::new(session, lease));
         let worker_cancel = cancel.clone();
         let (sender, result) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::Builder::new()
             .name("ndms-script-control".into())
             .spawn(move || {
-                let result = match history {
-                    Some(history) => history.attach(run),
-                    None => Ok(run),
-                };
+                let result = inputs
+                    .session
+                    .attach(run, stamp)
+                    .and_then(|run| match history {
+                        Some(history) => history.attach(run),
+                        None => Ok(run),
+                    });
                 let _ = sender.send(result.and_then(|run| host.execute(run, &worker_cancel)));
                 wake.request_repaint();
             })
@@ -229,6 +247,7 @@ impl Review {
             publication: None,
             share_source: false,
             share_versions: None,
+            share_samples: None,
         })
     }
 
@@ -253,6 +272,7 @@ impl Review {
         self.publication = None;
         self.share_source = false;
         self.share_versions = None;
+        self.share_samples = None;
         if let Some(host) = self.approval.take() {
             host.revoke(self.bundle.fingerprint());
         }
@@ -303,6 +323,16 @@ impl ScriptPanel {
         {
             self.reset();
             self.scope = Some((generation, root.to_path_buf()));
+        }
+        if self.review.as_mut().is_some_and(|review| {
+            review
+                .share_samples
+                .take_if(|scope| !scope.is_current())
+                .is_some()
+        }) {
+            self.stop_event_watch();
+            self.confirmation = None;
+            self.feedback = None;
         }
     }
 
@@ -381,6 +411,13 @@ impl ScriptPanel {
     pub(crate) fn suspend_interaction(&mut self) {
         self.stop_event_watch();
         self.confirmation = None;
+        if self
+            .review
+            .as_mut()
+            .is_some_and(|review| review.share_samples.take().is_some())
+        {
+            self.feedback = None;
+        }
         if let Some(run) = &mut self.pending
             && run.purpose == Purpose::Run
         {
@@ -407,6 +444,7 @@ impl ScriptPanel {
         ui: &mut Ui,
         session: &ProjectSession,
         mcp_scripting_available: bool,
+        mcp_server: Option<&McpServer>,
     ) -> Option<ScriptAction> {
         self.sync_project(session);
         if !self.kept.is_empty() {
@@ -611,6 +649,25 @@ impl ScriptPanel {
                     .changed()
                 {
                     review.share_versions = share.then(|| Arc::new(()));
+                }
+                if let Some(publication) = mcp_server.and_then(McpServer::script_sample_publication)
+                {
+                    let mut share = review.share_samples.is_some();
+                    if ui
+                        .add_enabled(
+                            enabled && (!busy || share),
+                            egui::Checkbox::new(&mut share, "Share approved sample metadata with this local script"),
+                        )
+                        .on_hover_text("Applies to local runs and event watches. Only shared labels, metadata and opaque references are returned.")
+                        .changed()
+                    {
+                        review.share_samples = share.then(|| Arc::new(publication));
+                        if !share {
+                            self.watch = None;
+                            self.confirmation = None;
+                            self.feedback = None;
+                        }
+                    }
                 }
             }
             ui.horizontal(|ui| {
@@ -875,12 +932,39 @@ impl ScriptPanel {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn dispatch(
         &mut self,
         action: ScriptAction,
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
+    ) -> bool {
+        self.dispatch_with_capture(action, session, ctx, transport, |_| Default::default())
+    }
+
+    pub(crate) fn dispatch_local(
+        &mut self,
+        action: ScriptAction,
+        session: &mut ProjectSession,
+        ctx: &Context,
+        transport: ScriptTransport,
+        capture: Option<(&mut crate::playback::Playback, &mut Option<SceneCapture>)>,
+    ) -> bool {
+        self.dispatch_with_capture(action, session, ctx, transport, |session| {
+            capture
+                .map(|(playback, capture)| SceneCapture::start(capture, playback, session))
+                .unwrap_or_default()
+        })
+    }
+
+    fn dispatch_with_capture(
+        &mut self,
+        action: ScriptAction,
+        session: &mut ProjectSession,
+        ctx: &Context,
+        transport: ScriptTransport,
+        capture: impl FnOnce(&ProjectSession) -> scene_capture::Snapshot,
     ) -> bool {
         self.sync_project(session);
         ctx.request_repaint();
@@ -901,18 +985,32 @@ impl ScriptPanel {
         let previous = session.stamp();
         self.feedback = None;
         self.authoring_notice = None;
-        if let Err(error) = self.handle(action.intent, session, ctx, transport) {
+        if let Err(error) =
+            self.handle_with_capture(action.intent, session, ctx, transport, capture)
+        {
             self.feedback = Some(Err(error));
         }
         session.stamp() != previous
     }
 
+    #[cfg(test)]
     fn handle(
         &mut self,
         intent: Intent,
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
+    ) -> Result<(), String> {
+        self.handle_with_capture(intent, session, ctx, transport, |_| Default::default())
+    }
+
+    fn handle_with_capture(
+        &mut self,
+        intent: Intent,
+        session: &mut ProjectSession,
+        ctx: &Context,
+        transport: ScriptTransport,
+        capture: impl FnOnce(&ProjectSession) -> scene_capture::Snapshot,
     ) -> Result<(), String> {
         match intent {
             Intent::New
@@ -1060,6 +1158,7 @@ impl ScriptPanel {
                     let arguments = serde_json::from_str(&review.arguments)
                         .map_err(|error| format!("Invalid script arguments. {error}"))?;
                     host.prepare_bundle(session, &review.bundle, arguments)
+                        .and_then(|run| samples::attach(run, review.share_samples.as_ref()))
                 }
                 .and_then(|run| run.with_transport(session, transport))
                 .map_err(|error| error.to_string())?;
@@ -1075,9 +1174,12 @@ impl ScriptPanel {
                         Purpose::Run
                     },
                     if inspect {
-                        None
+                        RunInputs::default()
                     } else {
-                        review.share_versions.as_ref().map(Arc::downgrade)
+                        RunInputs {
+                            versions: review.share_versions.as_ref().map(Arc::downgrade),
+                            session: capture(session),
+                        }
                     },
                 )?);
             }

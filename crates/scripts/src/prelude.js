@@ -82,9 +82,10 @@
   nota.get_twin_pattern = getTwinPattern;
   nota.get_sampler_info = args => getSampleInfo('get_sampler_info', args);
   nota.get_grain_info = args => getSampleInfo('get_grain_info', args);
-  if (reads.some(([name]) => name === 'search_samples')) {
-    nota.search_samples = args => reference('search_samples', args ?? {});
-    nota.get_sample_info = args => reference('get_sample_info', args);
+  for (const name of ['search_samples', 'get_sample_info', 'find_similar_samples']) {
+    if (reads.some(([operation]) => operation === name)) {
+      nota[name] = args => reference(name, args ?? {});
+    }
   }
   nota.get_rhythm = args => getRhythm('get_rhythm', args);
   nota.get_rhythm_macros = args => getRhythm('get_rhythm_macros', args);
@@ -109,6 +110,9 @@
   nota.get_automation_points = args => getAutomation(args, true);
   nota.get_clip_notes = args => getClipData(args, false);
   nota.get_session = () => getSession();
+  if (reads.some(([name]) => name === 'get_session_selection')) {
+    nota.get_session_selection = () => reference('get_session_selection', {});
+  }
   nota.get_session_notes = getSessionNotes;
   nota.get_clip_controllers = args => getClipData(args, true);
   nota.list = () => {

@@ -20,6 +20,9 @@ mod count_in;
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
 
+#[path = "exchange/pan_law.rs"]
+mod pan_law;
+
 const RATE: u32 = 48_000;
 const FIRST: GraphStamp = GraphStamp {
     generation: 1,

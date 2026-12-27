@@ -387,3 +387,6 @@ mod root_note_tests {
         assert_eq!(detect_root("C4 G9.wav"), Some(127));
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod script_tests;

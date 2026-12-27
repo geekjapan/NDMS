@@ -761,6 +761,9 @@ pub(crate) enum Edit {
     InsertScene {
         at: i32,
     },
+    CaptureScene {
+        at: i32,
+    },
     DuplicateScene {
         scene: i32,
     },
@@ -1407,6 +1410,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("insert_scene", &["at"]),
+    ("capture_scene", &["at"]),
     ("duplicate_scene", &["scene"]),
     ("move_scene", &["from", "to"]),
     ("set_session_record_length", &["beats"]),
@@ -1582,6 +1586,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_clip_notes", &["trackId", "clipIndex"]),
     ("get_session_notes", &["trackId", "scene"]),
     ("get_session", &[]),
+    ("get_session_selection", &[]),
     ("get_clip_controllers", &["trackId", "clipIndex"]),
     ("list_automation", &["trackId"]),
     ("get_automation_points", &["trackId", "laneIndex"]),
@@ -1694,6 +1699,7 @@ impl Edit {
                 | Self::SetSessionClip(_)
                 | Self::SetScene(_)
                 | Self::InsertScene { .. }
+                | Self::CaptureScene { .. }
                 | Self::DuplicateScene { .. }
                 | Self::MoveScene { .. }
                 | Self::DeleteScene { .. }
@@ -2196,6 +2202,11 @@ impl Edit {
             Self::InsertScene { at } => Command::InsertSessionScene {
                 scene: scene_index(at)?,
             },
+            Self::CaptureScene { .. } => {
+                return Err(ScriptError::Input(
+                    "capture needs the current Session snapshot",
+                ));
+            }
             Self::DuplicateScene { scene } => Command::DuplicateSessionScene {
                 scene: scene_index(scene)?,
             },

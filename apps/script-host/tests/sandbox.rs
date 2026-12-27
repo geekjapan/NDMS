@@ -1118,6 +1118,7 @@ fn script_transport_reads_dispatch_state_and_staged_changes() {
         playing: true,
         position_beats: 8.0,
         loop_record_replace: true,
+        ..Default::default()
     };
     let result = run(&mut session, live, true);
     assert_eq!(

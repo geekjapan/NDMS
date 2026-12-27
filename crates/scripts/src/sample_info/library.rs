@@ -15,6 +15,8 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_sample_info", &["path"]),
 ];
 
+pub(crate) const SIMILAR: (&str, &[&str]) = ("find_similar_samples", &["path", "count"]);
+
 pub(crate) fn description(name: &str) -> Option<&'static str> {
     match name {
         "search_samples" => Some(
@@ -60,5 +62,5 @@ pub(crate) fn query(
         return Err("Sample metadata arguments exceed their size limit".into());
     }
     let args = serde_json::from_str(encoded).map_err(|_| "Expected sample metadata arguments")?;
-    catalog.query_metadata(name, args)
+    catalog.query_script_snapshot(name, args)
 }

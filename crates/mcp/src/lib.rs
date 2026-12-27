@@ -57,7 +57,7 @@ pub use host_request::{
 };
 pub use local_catalog::{
     ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
-    TempoSource, Timbre,
+    SamplePublication, TempoSource, Timbre,
 };
 pub use mosaic_import::{
     MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,
