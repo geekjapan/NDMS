@@ -474,9 +474,14 @@ impl ProjectSession {
         hosted::id(device::node(self.document().manifest(), pos))
     }
 
-    pub fn note_id(&self, clip: ClipId, index: usize) -> Option<NoteId> {
+    /// Stable IDs in the current clip's note order. A removed clip has no view.
+    pub fn note_ids(&self, clip: ClipId) -> Option<&[NoteId]> {
         let position = self.current.ids.clip_position(clip)?;
-        self.current.ids.clip(position).notes.get(index).copied()
+        Some(&self.current.ids.clip(position).notes)
+    }
+
+    pub fn note_id(&self, clip: ClipId, index: usize) -> Option<NoteId> {
+        self.note_ids(clip)?.get(index).copied()
     }
 
     pub fn replace(&mut self, document: ProjectDocument) {

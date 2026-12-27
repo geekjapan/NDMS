@@ -268,10 +268,9 @@ impl Editor {
 
     fn update_note_index(&mut self, target: SelectedClip<'_>) {
         let Some(id) = self.note else { return };
-        if target.session.note_id(target.id, self.note_index) != Some(id) {
-            if let Some(index) = (0..array(&target.data["notes"]).len())
-                .find(|index| target.session.note_id(target.id, *index) == Some(id))
-            {
+        let notes = target.session.note_ids(target.id).unwrap_or_default();
+        if notes.get(self.note_index) != Some(&id) {
+            if let Ok(index) = notes.binary_search(&id) {
                 self.note_index = index;
             } else {
                 self.note = None;

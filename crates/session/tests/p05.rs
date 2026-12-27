@@ -285,7 +285,8 @@ fn p05_06_retains_only_the_latest_128_edits() {
 #[test]
 fn p05_07_project_replacement_rejects_stale_commands_and_previews() {
     let mut session = fixture();
-    let (_, _, note) = targets(&session);
+    let (_, clip, note) = targets(&session);
+    assert_eq!(session.note_ids(clip).unwrap(), &[note]);
     let first = session.stamp();
     let queued = [Command::MoveNote { note, start: 1. }];
     let preview = session.preview(first, &queued).unwrap();
@@ -298,6 +299,7 @@ fn p05_07_project_replacement_rejects_stale_commands_and_previews() {
     session.replace(next);
     let now = session.stamp();
     assert_ne!(now.generation, first.generation);
+    assert!(session.note_ids(clip).is_none());
     assert_eq!(now.revision, 0);
     assert!(matches!(
         session.apply(first, &queued),
@@ -503,6 +505,7 @@ fn p05_10_duplicating_and_undoing_a_note_preserves_expression_ownership() {
     );
     let duplicate = session.note_id(clip, 1).unwrap();
     assert_ne!(duplicate, note);
+    assert_eq!(session.note_ids(clip).unwrap(), &[note, duplicate]);
     let notes = &get(&session)["tracks"][0]["midiClips"][0]["notes"];
     let mut copy_expected = original["tracks"][0]["midiClips"][0]["notes"][0].clone();
     copy_expected["start"] = json!(1.);
@@ -517,8 +520,10 @@ fn p05_10_duplicating_and_undoing_a_note_preserves_expression_ownership() {
     assert_eq!(get(&session), &original);
     assert_eq!(session.note_id(clip, 0), Some(note));
     assert!(session.note_id(clip, 1).is_none());
+    assert_eq!(session.note_ids(clip).unwrap(), &[note]);
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.note_id(clip, 1), Some(duplicate));
+    assert_eq!(session.note_ids(clip).unwrap(), &[note, duplicate]);
     apply(
         &mut session,
         &[Command::SetNoteExpression {

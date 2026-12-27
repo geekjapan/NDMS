@@ -183,13 +183,18 @@ fn decode_note(note: &Value) -> (MidiNoteGeometry, NotePerformance) {
             velocity = note.get("velocity");
         }
     }
+    let integer_pitch = pitch.and_then(Value::as_i64);
     let geometry = MidiNoteGeometry {
         start: MidiNoteGeometry::start(start),
         length: length.and_then(read_beat),
-        pitch: pitch.and_then(read_beat),
+        // A JSON -0 needs the raw spelling to retain its sign in the geometry.
+        pitch: match integer_pitch {
+            Some(value) if value != 0 => Some(value as f64),
+            _ => pitch.and_then(read_beat),
+        },
     };
     let performance = NotePerformance {
-        pitch: pitch.and_then(Value::as_i64),
+        pitch: integer_pitch,
         velocity: velocity.and_then(read_beat),
     };
     (geometry, performance)
@@ -221,12 +226,12 @@ fn short_decimal(bytes: &[u8]) -> Option<f64> {
     if digits.is_empty() {
         return None;
     }
-    let (mut magnitude, mut divisor) = (0_u64, 1_u64);
+    let (mut magnitude, mut divisor) = (0_i64, 1_i64);
     let mut fractional = false;
     for (index, &byte) in digits.iter().enumerate() {
         let digit = byte.wrapping_sub(b'0');
         if digit < 10 {
-            magnitude = magnitude * 10 + u64::from(digit);
+            magnitude = magnitude * 10 + i64::from(digit);
             if fractional {
                 divisor *= 10;
             }
@@ -336,6 +341,7 @@ mod tests {
     fn numeric_view_matches_raw_fields_across_cache_orders() {
         let notes: Value = serde_json::from_str(
             r#"[{"pitch":9007199254740993,"start":-0.000,"length":1e-500,"velocity":1e309},
+                {"pitch":-0,"start":0.0,"length":0.5,"velocity":1},
                 {"pitch":-0.0,"start":null,"length":"bad","velocity":-0.0},
                 {"pitch":-1,"velocity":0.50000},
                 {"pitch":9223372036854775808,"start":1e309,"length":1.234567890123456789,
