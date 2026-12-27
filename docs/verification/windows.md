@@ -87,3 +87,9 @@ Ubuntu 24.04 amd64 の公式パッケージ Wine 9.0 と Xvfb を、Apple arm64 
 4. [合成プロジェクト](../../tests/reference/source.nota) を `C:\ndms-test\core-source.nota` にコピーする。同じコンテナの中で `ndms.exe render core-source.nota core-128.f32le --format f32le --rate 48000 --frames 8192 --block-size 128` を実行し、64、512 フレームでも出力先を変えて繰り返す。各出力を [旧版の参照 PCM](../../tests/reference/offline128.f32le) と `cmp` で比較する。
 5. ASIO の形式変換を再試験する場合は、固定版 `nota/nota_engine.h` の親ディレクトリを `-I` に渡し、[C プローブ](../../tools/abi/groups/asio_portable/probe.c) と Windows DLL を `x86_64-w64-mingw32-gcc-posix` でリンクする。生成したプローブを同じ Wine 環境で実行し、終了コードと `call nota_asio_selftest` の出力を確認する。
 6. 同じ Xvfb 上で `ndms-desktop.exe --version` を実行し、続いて `ndms-desktop.exe core-source.nota` を起動する。X11 から `NDMS` ウィンドウの寸法と表示状態を読み取る。試験後は一時プレフィックスの Wine プロセスを終了し、コンテナを破棄する。
+
+## VST2 と VST3 の保存後に編集を再開する
+
+[f84b227](https://github.com/geekjapan/NDMS/commit/f84b22738a631e441521f60627e86ebae6e5406e) の Windows x64 版を Wine 9 の隔離画面で実行した。[再読込試験](../../tools/abi/portable_editor_probe.md)で自作 VST2 と VST3 を保存し、エンジンを初期化した。再読込直後の無許可起動は拒否された。再承認後にゲイン 0.25 と出力が戻り、再表示した編集窓から 0.75 に変更できた。終了時の子プロセスは 0 件だった。
+
+別の試験では、承認済みエフェクトの出力が元信号の半分になる検査が一度失敗した。試験環境を分けて再実行すると、この項目を含む 16 組が通過した。初回の不一致の原因は特定できていない。Windows 実機での確認は残る。

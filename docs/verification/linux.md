@@ -66,6 +66,16 @@ FUSE を使わない起動は `APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version`
 
 X11 と Wayland（Weston 10）で、ミキサーの分離と復帰、ファイル選択の取消、最大化、全画面、終了を確認した。Weston ではタイトルバーを操作した後に作業領域をクリックしてから F11 を押した。最大化と全画面の切替をそれぞれ 7 回確認した。Xvfb では C と固定版の .NET クライアントからプラグインの編集窓も開閉した。[ABI の測定範囲](README.md#元版クライアントの検証)も参照。
 
+### 2 台の仮想出力で表示倍率を切り替える
+
+[746fa2b](https://github.com/geekjapan/NDMS/commit/746fa2bd9df2c0daa7f99fac1812cf402edcfbdc) の Linux arm64 版を、ホストの画面を共有せずに Sway の Wayland 仮想出力で起動した。論理サイズはどちらも 1,520 × 1,000。左を等倍、右を 2 倍にした。
+
+1. [等倍の画面](p08-scale1.png)でクリップを選択すると、本体の色が RGB (41, 56, 57) から (53, 77, 76) に変わった。
+2. 同じ窓を右へ移すと、出力は 3,040 × 2,000 になり、選択色が保たれた。
+3. 仮想ポインターで右のトラックをクリックすると選択色が消えた。続いてクリップをクリックすると、[2 倍の画面](p08-scale2.png)で選択色が戻り、インスペクターも切り替わった。
+
+音声機器とセッションバスを渡さない状態で、無音出力の表示とファイル選択用の Zenity が開くことも確認した。選択を取り消して元の曲に戻り、アプリを終了した。物理モニターや macOS、Windows での倍率変更は別途確認が必要になる。
+
 ### 日本語入力と読み上げ
 
 [12e48c0](https://github.com/geekjapan/NDMS/commit/12e48c0511c269787377d89169bc87822f83a5e5) の Linux arm64 リリース版を Xvfb と Openbox で動かした。IBus 1.5.27 と Mozc 2.28 を使い、先頭トラックの名前を変更した。ひらがな入力で `nihongo`、Space、Enter と入力して「日本語」に変換し、ダイアログがまだ開いている状態からもう一度 Enter で適用した。[録画](p08-ime.mp4)の後に Undo で `Channel 001` に戻った。表示位置は先頭で止まっていた。音声出力がない環境のため、再生ショートカットの抑制は [egui の入力試験](https://github.com/geekjapan/NDMS/commit/90cec27a91e617a7f9dff42b1c1b5c34c865f5d7) でも確認した。
@@ -108,3 +118,9 @@ python3 tools/perf/desktop_x11.py target/release/ndms-desktop > /tmp/ndms-x11.js
 両アーキテクチャで CLI とデスクトップは最大 `GLIBC_2.35`、同梱する 3 本の補助実行ファイルは最大 `GLIBC_2.34` を要求した。検証環境の x86_64 エミュレーターは静的 PIE の type-2 ランタイムを `Exec format error` で拒否した。x86_64 の AppImage 直接起動は実機での確認が残る。
 
 [1c32b17](https://github.com/geekjapan/NDMS/commit/1c32b17e478c9f1c045ad14ed4db708c83dee936) の Ubuntu 24.04 x86_64 試験では、最初の実行で 12 項目中 11 項目が通過した。残りはデスクトップの画面表示で、実行環境に `libXcursor.so.1` がなかった。X11 の共有ライブラリを追加した環境で同じバイナリを再実行し、表示と終了を含む 12 項目が通過した。[04ce385](https://github.com/geekjapan/NDMS/commit/04ce3853c2199aa6b78daf704ac8e1b4cd4b62e6) の Linux arm64 でも、合成音源と自作プラグインを使う 14 項目が通過した。
+
+## プラグインの編集と再読込
+
+[f84b227](https://github.com/geekjapan/NDMS/commit/f84b22738a631e441521f60627e86ebae6e5406e) の [再読込試験](../../tools/abi/portable_editor_probe.md)で、Linux arm64 の Xvfb 上で自作 VST2 と VST3 を操作した。保存直後にエンジンをリセットし、未承認での再起動を拒否した後、承認し直してゲイン 0.25 とその出力を確認した。編集窓を開き直して 0.75 に変更でき、終了後にワーカーは残らなかった。
+
+同じホストとプラグインを使う別のキー入力試験では、ウィンドウマネージャーのない Xvfb で VST3 のキーが 2 回とも戻らなかった。Openbox を起動した環境では VST2・VST3 の両方で押下と解放が届いた。親画面へのフォーカス復帰も Openbox で確認した。
