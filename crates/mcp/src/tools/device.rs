@@ -300,6 +300,60 @@ fn state(identity: Value, parameters: Option<Vec<Value>>, live: bool) -> Value {
     })
 }
 
+/// The raw device interface for a detached numeric snapshot.
+pub struct ScriptDeviceParameters {
+    identity: Value,
+    parameters: Vec<Value>,
+}
+
+impl ScriptDeviceParameters {
+    pub fn new(
+        kind: DeviceKind,
+        code: i32,
+        name: Option<&str>,
+        values: &[f64],
+    ) -> Result<Self, String> {
+        let parameters = raw_parameters(kind, code, |index, default| {
+            values.get(index).copied().unwrap_or(f64::from(default))
+        })?;
+        if parameters.len() != values.len() {
+            return Err("Invalid built-in parameter snapshot".into());
+        }
+        Ok(Self {
+            identity: identity(kind, code, name),
+            parameters,
+        })
+    }
+
+    pub fn describe(self, offset: usize, limit: usize) -> Result<Value, String> {
+        let count = self.parameters.len();
+        let parameters = page_parameters(self.parameters, offset, limit)?;
+        Ok(json!({
+            "identity":self.identity,"profile":null,"parameterCount":count,
+            "parameters":parameters,"skill":null,"notes":["Raw built-in parameters"]
+        }))
+    }
+
+    pub fn state(self, raw: bool, live: bool) -> Value {
+        state(self.identity, raw.then_some(self.parameters), live)
+    }
+
+    pub fn parse(&self, input: &Value) -> Result<Vec<(usize, f64)>, String> {
+        raw::parse(input, &self.parameters)
+    }
+}
+
+fn page_parameters(
+    parameters: Vec<Value>,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    if !(1..=256).contains(&limit) {
+        return Err("limit must be between 1 and 256".into());
+    }
+    Ok(parameters.into_iter().skip(offset).take(limit).collect())
+}
+
 fn instrument_raw(kind: i32, values: &[f32]) -> Result<Vec<Value>, String> {
     raw_parameters(DeviceKind::Instrument, kind, |index, default| {
         f64::from(values.get(index).copied().unwrap_or(default))
@@ -646,14 +700,7 @@ pub(super) fn query(
                 .get("limit")
                 .filter(|value| !value.is_null())
                 .map_or(Ok(256), |_| index(args, "limit"))?;
-            if !(1..=256).contains(&limit) {
-                return Err("limit must be between 1 and 256".into());
-            }
-            let parameters = parameters
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect::<Vec<_>>();
+            let parameters = page_parameters(parameters, offset, limit)?;
             let mut profile = Value::Null;
             let mut numbered = Vec::new();
             if resolved.address.rack.is_none() {

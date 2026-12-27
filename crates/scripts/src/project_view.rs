@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Track and transport tool conventions adapted from Nota DAW Team and contributors (2026).
 
-use ndms_session::ProjectSession;
+use ndms_project::ProjectDocument;
+use ndms_session::{DeviceKind, ProjectSession, TrackKind};
 use serde::{Deserialize, Serialize};
 
 use crate::{ScriptError, ScriptTransport};
 use serde_json::Value;
 
 #[cfg(feature = "worker")]
-use ndms_session::{BuiltinDeviceEdit, DeviceKind, TrackKind};
+use ndms_session::BuiltinDeviceEdit;
 
 #[cfg(feature = "worker")]
-use crate::wire::{Edit, loop_range};
+use crate::wire::{DeviceAddress, Edit, loop_range};
 
-const RETURN_BUSES: usize = 4;
+pub(crate) const RETURN_BUSES: usize = 4;
+pub(crate) const RETURN_TRACK_TYPE: u64 = 2;
 pub(crate) const MAX_DEVICES: usize = 1024;
+pub(crate) const MAX_DEVICE_PARAMETERS: usize = 8192;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +27,9 @@ pub(crate) struct ProjectView {
     pub tempo_automated: bool,
     pub key: Option<ndms_project::ProjectKey>,
     pub master_devices: DeviceChain,
+    pub(crate) automation: crate::automation::AutomationView,
+    pub(crate) tempo_override_requested: bool,
+    pub(crate) initial_tempo_curve: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -38,16 +44,17 @@ pub(crate) struct Track {
     soloed: bool,
     mute_before_solo: bool,
     #[serde(rename = "type")]
-    kind: String,
+    pub(crate) kind: String,
     pub group_id: i64,
     pub piano_fold: bool,
     pub edit_link: bool,
     instrument_kind: i32,
     instrument_off: bool,
     editable_instrument: bool,
+    parameter_instrument: Option<Device>,
     midi_effects: DeviceChain,
     audio_devices: DeviceChain,
-    return_index: Option<usize>,
+    pub(crate) return_index: Option<usize>,
     pub sends: [f64; RETURN_BUSES],
 }
 
@@ -74,7 +81,7 @@ impl Track {
             kind: match track["type"].as_u64() {
                 Some(0) => "audio",
                 Some(1) => "instrument",
-                Some(2) => "return",
+                Some(RETURN_TRACK_TYPE) => "return",
                 Some(3) => "group",
                 _ => "unknown",
             }
@@ -99,6 +106,7 @@ impl Track {
                                 .is_ok_and(ndms_session::DeviceKind::supports_builtin_instrument)
                         })
             }),
+            parameter_instrument: None,
             midi_effects: DeviceChain::default(),
             audio_devices: DeviceChain::default(),
             return_index: track["returnIndex"]
@@ -108,9 +116,37 @@ impl Track {
         }
     }
 
-    pub(crate) fn capture_devices(&mut self, track: &Value, budget: &mut usize) {
-        self.midi_effects = DeviceChain::capture(&track["midiEffects"], "kind", budget);
-        self.audio_devices = DeviceChain::capture(&track["devices"], "builtinKind", budget);
+    pub(crate) fn capture_devices(
+        &mut self,
+        track: &Value,
+        budget: &mut usize,
+        document: &ProjectDocument,
+        parameter_budget: &mut usize,
+    ) {
+        let mut snapshot = |node: &Value, kind: DeviceKind| {
+            if *parameter_budget == 0 {
+                return None;
+            }
+            let values = kind.builtin_parameter_values(document, node)?;
+            *parameter_budget = parameter_budget.checked_sub(values.len())?;
+            Some(values)
+        };
+        self.midi_effects = DeviceChain::capture(&track["midiEffects"], "kind", budget, |node| {
+            snapshot(node, DeviceKind::Midi)
+        });
+        self.audio_devices =
+            DeviceChain::capture(&track["devices"], "builtinKind", budget, |node| {
+                snapshot(node, DeviceKind::Audio)
+            });
+        if self.kind == "instrument" && self.editable_instrument {
+            let node = &track["instrument"];
+            let mut instrument = Device::capture(node, "kind");
+            if node.is_null() || node["kind"].is_null() {
+                instrument.kind = 0;
+            }
+            instrument.parameters = snapshot(node, DeviceKind::Instrument);
+            self.parameter_instrument = Some(instrument);
+        }
     }
 }
 
@@ -125,7 +161,12 @@ impl Default for DeviceChain {
 }
 
 impl DeviceChain {
-    pub(crate) fn capture(chain: &Value, kind_field: &str, budget: &mut usize) -> Self {
+    pub(crate) fn capture(
+        chain: &Value,
+        kind_field: &str,
+        budget: &mut usize,
+        mut parameters: impl FnMut(&Value) -> Option<Vec<f64>>,
+    ) -> Self {
         let devices = chain.as_array().map_or(&[][..], Vec::as_slice);
         let Some(remaining) = budget.checked_sub(devices.len()) else {
             return Self(None);
@@ -134,17 +175,10 @@ impl DeviceChain {
         Self(Some(
             devices
                 .iter()
-                .map(|device| Device {
-                    kind: device[kind_field]
-                        .as_i64()
-                        .and_then(|value| i32::try_from(value).ok())
-                        .unwrap_or(-1),
-                    hosted: !device["pluginId"].is_null(),
-                    name: device["name"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .map(|name| name.chars().take(256).collect()),
-                    bypassed: device["bypassed"].as_bool().unwrap_or(false),
+                .map(|node| {
+                    let mut device = Device::capture(node, kind_field);
+                    device.parameters = parameters(node);
+                    device
                 })
                 .collect(),
         ))
@@ -187,6 +221,37 @@ struct Device {
     hosted: bool,
     name: Option<String>,
     bypassed: bool,
+    parameters: Option<Vec<f64>>,
+}
+
+impl Device {
+    fn capture(node: &Value, kind_field: &str) -> Self {
+        Self {
+            kind: node[kind_field]
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .unwrap_or(-1),
+            hosted: !node["pluginId"].is_null(),
+            name: node["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(|name| name.chars().take(256).collect()),
+            bypassed: node["bypassed"].as_bool().unwrap_or(false),
+            parameters: None,
+        }
+    }
+
+    #[cfg(feature = "worker")]
+    fn parameter_view(
+        &self,
+        chain: DeviceKind,
+    ) -> Result<ndms_mcp::ScriptDeviceParameters, String> {
+        let values = self
+            .parameters
+            .as_deref()
+            .ok_or("built-in parameters are unavailable")?;
+        ndms_mcp::ScriptDeviceParameters::new(chain, self.kind, self.name.as_deref(), values)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -239,8 +304,49 @@ impl Transport {
     }
 }
 
+impl ProjectView {
+    pub(crate) fn invalidate_lane_indices(&mut self) {
+        self.automation.invalidate_tracks();
+    }
+}
+
 #[cfg(feature = "worker")]
 impl ProjectView {
+    pub(crate) fn automation_track(&self, id: u32) -> Result<bool, &'static str> {
+        if id == 0 {
+            return Ok(false);
+        }
+        self.tracks
+            .iter()
+            .find(|track| track.id == id)
+            .map(|track| track.kind == "instrument")
+            .ok_or("unknown trackId")
+    }
+
+    pub(crate) fn automation_device(&self, id: u32, kind: DeviceKind, index: usize) -> Option<i32> {
+        let chain = if id == 0 {
+            (kind == DeviceKind::Audio).then_some(&self.master_devices)?
+        } else {
+            let track = self.tracks.iter().find(|track| track.id == id)?;
+            match kind {
+                DeviceKind::Audio => &track.audio_devices,
+                DeviceKind::Midi => &track.midi_effects,
+                DeviceKind::Instrument => {
+                    return track
+                        .editable_instrument
+                        .then_some(track.instrument_kind.max(0));
+                }
+            }
+        };
+        let device = chain.0.as_ref()?.get(index)?;
+        (!device.hosted).then_some(device.kind)
+    }
+
+    pub(crate) fn automation_instrument(&self, id: u32) -> Option<i32> {
+        let track = self.tracks.iter().find(|track| track.id == id)?;
+        (track.editable_instrument && track.instrument_kind >= 0).then_some(track.instrument_kind)
+    }
+
     pub(crate) fn list_devices(
         &self,
         track_id: u32,
@@ -263,6 +369,62 @@ impl ProjectView {
         } else {
             track.audio_devices.list(false)
         }
+    }
+
+    fn parameter_device_mut(&mut self, device: DeviceAddress) -> Result<&mut Device, String> {
+        let track = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == device.track)
+            .ok_or("unknown device.track")?;
+        if device.chain != DeviceKind::Audio && track.kind != "instrument" {
+            return Err("MIDI effects and instruments require an instrument track".into());
+        }
+        let found = match device.chain {
+            DeviceKind::Audio => track
+                .audio_devices
+                .0
+                .as_mut()
+                .and_then(|chain| chain.get_mut(device.index)),
+            DeviceKind::Midi => track
+                .midi_effects
+                .0
+                .as_mut()
+                .and_then(|chain| chain.get_mut(device.index)),
+            DeviceKind::Instrument if device.index == 0 => track.parameter_instrument.as_mut(),
+            DeviceKind::Instrument => None,
+        };
+        found.ok_or_else(|| "unknown or inaccessible built-in device address".into())
+    }
+
+    pub(crate) fn device_parameters(
+        &mut self,
+        device: DeviceAddress,
+    ) -> Result<ndms_mcp::ScriptDeviceParameters, String> {
+        self.parameter_device_mut(device)?
+            .parameter_view(device.chain)
+    }
+
+    pub(crate) fn stage_device_parameters(
+        &mut self,
+        address: DeviceAddress,
+        raw: &mut Value,
+    ) -> Result<Value, String> {
+        let live = self.transport.playing;
+        let device = self.parameter_device_mut(address)?;
+        let changes = device.parameter_view(address.chain)?.parse(raw)?;
+        let values = device
+            .parameters
+            .as_mut()
+            .expect("parameter view requires values");
+        for &(index, value) in &changes {
+            values[index] = match address.chain {
+                DeviceKind::Audio => value,
+                _ => f64::from(value as f32),
+            };
+        }
+        *raw = serde_json::json!(changes);
+        Ok(device.parameter_view(address.chain)?.state(true, live))
     }
 
     pub(crate) fn stage_device_edit(
@@ -322,6 +484,7 @@ impl ProjectView {
                 hosted: false,
                 name: None,
                 bypassed: false,
+                parameters: chain.builtin_parameter_defaults(kind),
             });
             return Ok(index.into());
         }
@@ -344,9 +507,17 @@ impl ProjectView {
             }
             BuiltinDeviceEdit::SetBypass { bypassed, .. } => device.bypassed = bypassed,
         }
+        if matches!(
+            action,
+            BuiltinDeviceEdit::Remove { .. } | BuiltinDeviceEdit::MoveAudio { .. }
+        ) {
+            self.automation.invalidate(track_id);
+        }
         Ok(Value::Null)
     }
+}
 
+impl ProjectView {
     pub(crate) fn return_count(&self) -> usize {
         self.tracks
             .iter()
@@ -354,6 +525,7 @@ impl ProjectView {
             .count()
     }
 
+    #[cfg(feature = "worker")]
     pub(crate) fn has_return_slot(&self) -> bool {
         self.return_count() < RETURN_BUSES
     }
@@ -368,20 +540,38 @@ impl ProjectView {
         let (kind, return_index) = match kind {
             TrackKind::Audio => (0, None),
             TrackKind::Instrument => (1, None),
-            TrackKind::Return => (2, Some(self.return_count())),
+            TrackKind::Return => (RETURN_TRACK_TYPE, Some(self.return_count())),
             TrackKind::Group => (3, None),
         };
-        self.tracks.push(Track::new(
+        self.automation.add_track(id);
+        let instrument_node = instrument.map(|kind| serde_json::json!({"kind":kind}));
+        let mut track = Track::new(
             id,
             &serde_json::json!({
                 "name": name,
                 "type": kind,
                 "returnIndex": return_index,
-                "instrument": instrument.map(|kind| serde_json::json!({"kind":kind})),
+                "instrument": instrument_node,
             }),
-        ));
+        );
+        if let Some(node) = instrument_node {
+            let mut instrument = Device::capture(&node, "kind");
+            instrument.parameters =
+                DeviceKind::Instrument.builtin_parameter_defaults(instrument.kind);
+            track.parameter_instrument = Some(instrument);
+        }
+        self.tracks.push(track);
     }
 
+    pub(crate) fn set_track_group(&mut self, track_id: u32, group_id: i64) {
+        if let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) {
+            track.group_id = group_id;
+        }
+    }
+}
+
+#[cfg(feature = "worker")]
+impl ProjectView {
     pub(crate) fn send(&self, track_id: u32, bus: i32) -> f64 {
         let Some(track) = self.tracks.iter().find(|track| track.id == track_id) else {
             return 0.;
@@ -401,7 +591,15 @@ impl ProjectView {
             }
             Edit::SetTempo { bpm } => {
                 self.transport.bpm = bpm;
+                self.tempo_override_requested = true;
                 self.tempo_automated = false;
+                return;
+            }
+            Edit::MoveSection { .. }
+            | Edit::DuplicateSectionWithContent { .. }
+            | Edit::DeleteSectionWithContent { .. } => {
+                self.invalidate_lane_indices();
+                self.automation.invalidate(0);
                 return;
             }
             Edit::SetLoop {
@@ -415,8 +613,11 @@ impl ProjectView {
                 self.transport.loop_end = end;
                 return;
             }
+            Edit::SetTrackGroup { track_id, group_id } => {
+                self.set_track_group(track_id, group_id);
+                return;
+            }
             Edit::RenameTrack { track_id, .. }
-            | Edit::SetTrackGroup { track_id, .. }
             | Edit::SetPianoFold { track_id, .. }
             | Edit::SetGroupLink { track_id, .. }
             | Edit::SetTrackColor { track_id, .. }
@@ -432,7 +633,6 @@ impl ProjectView {
         };
         match *edit {
             Edit::RenameTrack { ref name, .. } => track.name.clone_from(name),
-            Edit::SetTrackGroup { group_id, .. } => track.group_id = group_id,
             Edit::SetPianoFold { on, .. } => track.piano_fold = on,
             Edit::SetGroupLink { on, .. } => track.edit_link = on,
             Edit::SetTrackColor { color_index, .. } => track.color_index = color_index,

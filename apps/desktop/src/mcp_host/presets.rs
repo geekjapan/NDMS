@@ -87,12 +87,19 @@ impl PresetGrants {
             .inner
             .or_else(|| response.should_close().then_some(false))
         {
-            Some(true) => {
-                request.commit_preset_save(stamp, |save| browser.mcp_save_preset(session, save))
-            }
+            Some(true) => approve(request, session, browser),
             Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
             None => self.pending = Some(request),
         }
         true
     }
 }
+
+fn approve(request: HostRequest, session: &ProjectSession, browser: &mut BrowserState) {
+    request.commit_preset_save(session.stamp(), |save| {
+        browser.mcp_save_preset(session, save)
+    });
+}
+
+#[cfg(test)]
+mod tests;

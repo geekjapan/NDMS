@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Automation addresses adapted from Nota DAW Team and contributors (2026).
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{automation_owner, automation_owner_mut, validate_point};
+use crate::edit::{Candidate, list, validate_position};
+use crate::identity::items;
+use crate::{AutomationPoint, AutomationTarget, DeviceKind, SessionError, TrackId, device};
+
+pub const MAX_BUILTIN_AUTOMATION_POINTS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AutomationLaneKey(pub i64, pub i64, pub i64);
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationBreakpoint {
+    pub beat: f64,
+    pub value: f64,
+    pub curve: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BuiltinAutomationEdit {
+    Add {
+        key: AutomationLaneKey,
+    },
+    AddInstrumentParameter {
+        id: String,
+    },
+    Remove {
+        index: usize,
+    },
+    Replace {
+        index: usize,
+        points: Vec<AutomationBreakpoint>,
+    },
+}
+
+impl AutomationLaneKey {
+    pub fn named(
+        target: &str,
+        device: i64,
+        parameter: i64,
+        controller: Option<&str>,
+    ) -> Result<Option<Self>, SessionError> {
+        Ok(Some(match target.to_ascii_lowercase().as_str() {
+            "volume" => Self(0, -1, -1),
+            "pan" => Self(1, -1, -1),
+            "device_param" => Self(2, device, parameter),
+            "midi_param" => Self(4, device, parameter),
+            "tempo" => Self(6, -1, -1),
+            "send" => return Ok(None),
+            "midi_cc" => Self(
+                7,
+                -1,
+                match controller.filter(|name| !name.is_empty()) {
+                    Some(name) => controller_number(name)?,
+                    None => parameter,
+                },
+            ),
+            _ => return Err(unavailable()),
+        }))
+    }
+
+    pub fn from_lane(lane: &Value) -> Option<Self> {
+        if !lane.is_object() || !lane["chain"].is_null() || !lane["slot"].is_null() {
+            return None;
+        }
+        let field = |name: &str, default| {
+            let value = &lane[name];
+            if value.is_null() {
+                Some(default)
+            } else {
+                value.as_i64()
+            }
+        };
+        Some(Self(
+            field("target", 0)?,
+            field("deviceIndex", -1)?,
+            field("paramIndex", -1)?,
+        ))
+    }
+
+    pub fn owner_range(self, owner: &Value, master: bool) -> Result<(f64, f64), SessionError> {
+        self.range(master, owner["type"] == 1 && !master, |kind, index| {
+            let node = match kind {
+                DeviceKind::Audio => owner["devices"].get(index)?,
+                DeviceKind::Instrument => &owner["instrument"],
+                DeviceKind::Midi => owner["midiEffects"].get(index)?,
+            };
+            device::code(node, kind).ok()
+        })
+    }
+
+    pub fn concealed(lane: &Value) -> bool {
+        lane["suppressRead"] == true || !lane["pluginParamId"].is_null()
+    }
+
+    pub fn device(self) -> Option<(DeviceKind, usize, usize)> {
+        let Self(target, device, parameter) = self;
+        let parameter = usize::try_from(parameter).ok()?;
+        let (kind, index) = match (target, device) {
+            (2, -1) => (DeviceKind::Instrument, 0),
+            (2, _) => (DeviceKind::Audio, usize::try_from(device).ok()?),
+            (4, _) => (DeviceKind::Midi, usize::try_from(device).ok()?),
+            _ => return None,
+        };
+        Some((kind, index, parameter))
+    }
+
+    pub fn range(
+        self,
+        master: bool,
+        instrument: bool,
+        device_code: impl FnOnce(DeviceKind, usize) -> Option<i32>,
+    ) -> Result<(f64, f64), SessionError> {
+        match self {
+            Self(0, -1, -1) if !master => return Ok((0., 2.)),
+            Self(1, -1, -1) => return Ok((-1., 1.)),
+            Self(6, -1, -1) if master => return Ok((20., 300.)),
+            Self(7, -1, id)
+                if instrument
+                    && matches!(id, 0..=129)
+                    && !matches!(id, 6 | 38 | 96..=101 | 120..=127) =>
+            {
+                return Ok((if id == 128 { -1. } else { 0. }, 1.));
+            }
+            _ => {}
+        }
+        let (kind, index, parameter) = self.device().ok_or_else(unavailable)?;
+        if kind != DeviceKind::Audio && !instrument {
+            return Err(unavailable());
+        }
+        let code = device_code(kind, index).ok_or_else(unavailable)?;
+        if kind == DeviceKind::Audio
+            && u32::try_from(code)
+                .ok()
+                .and_then(ndms_effects::builtin_parameters)
+                .and_then(|parameters| parameters.get(parameter))
+                .is_some_and(|parameter| parameter.flags & ndms_effects::ParameterInfo::CONFIG != 0)
+        {
+            return Err(SessionError::InvalidEdit(
+                "device configuration cannot be automated",
+            ));
+        }
+        device::parameter_range_for_code(kind, code, parameter)
+    }
+
+    pub fn sorted_points(
+        self,
+        points: &[AutomationBreakpoint],
+        range: (f64, f64),
+    ) -> Result<Vec<AutomationBreakpoint>, SessionError> {
+        if points.len() > MAX_BUILTIN_AUTOMATION_POINTS {
+            return Err(SessionError::InvalidEdit("automation point limit reached"));
+        }
+        for point in points {
+            validate_position(point.beat)?;
+            validate_point(
+                Some(AutomationPoint {
+                    value: point.value,
+                    curve: point.curve,
+                }),
+                range.0,
+                range.1,
+            )?;
+        }
+        let mut sorted = points.to_vec();
+        sorted.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+        if sorted.windows(2).any(|pair| pair[0].beat == pair[1].beat)
+            && (self.0 != 6
+                || sorted
+                    .windows(3)
+                    .any(|triple| triple[0].beat == triple[2].beat))
+        {
+            return Err(SessionError::InvalidEdit(
+                "duplicate automation point beats",
+            ));
+        }
+        Ok(sorted)
+    }
+}
+
+pub fn builtin_instrument_parameter_index(kind: i32, id: &str) -> Option<usize> {
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == kind)?
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == id)
+}
+
+fn controller_number(name: &str) -> Result<i64, SessionError> {
+    let name = name.trim().to_ascii_lowercase().replace(' ', "_");
+    let number = name
+        .strip_prefix("cc")
+        .unwrap_or(&name)
+        .trim_start_matches('_');
+    Ok(match number {
+        "sustain" | "sustain_pedal" | "pedal" => 64,
+        "mod" | "mod_wheel" | "modwheel" | "modulation" => 1,
+        "pitch_wheel" | "pitchwheel" | "pitch_bend" | "bend" | "wheel" => 128,
+        "channel_pressure" | "pressure" | "aftertouch" => 129,
+        "breath" => 2,
+        "expression" => 11,
+        _ => number.parse().map_err(|_| unavailable())?,
+    })
+}
+
+fn unavailable() -> SessionError {
+    SessionError::InvalidEdit("automation target is unavailable")
+}
+
+pub(crate) fn apply(
+    edit: &mut Candidate<'_>,
+    track: Option<TrackId>,
+    action: &BuiltinAutomationEdit,
+) -> Result<(), SessionError> {
+    let track_index = track.map(|track| edit.track_index(track)).transpose()?;
+    let owner = automation_owner(&edit.manifest, track_index);
+    let lanes = items(&owner["automation"]);
+    let key = match action {
+        BuiltinAutomationEdit::Add { key } => *key,
+        BuiltinAutomationEdit::AddInstrumentParameter { id } => {
+            let node = &owner["instrument"];
+            let code = node["kind"]
+                .as_i64()
+                .and_then(|code| i32::try_from(code).ok())
+                .ok_or_else(unavailable)?;
+            let parameter = builtin_instrument_parameter_index(code, id).ok_or_else(unavailable)?;
+            AutomationLaneKey(2, -1, parameter as i64)
+        }
+
+        BuiltinAutomationEdit::Remove { index } | BuiltinAutomationEdit::Replace { index, .. } => {
+            let lane = lanes.get(*index).ok_or_else(unavailable)?;
+            AutomationLaneKey::from_lane(lane).ok_or_else(unavailable)?
+        }
+    };
+    let range = key.owner_range(owner, track.is_none())?;
+    let mut matching = lanes
+        .iter()
+        .enumerate()
+        .filter(|(_, lane)| AutomationLaneKey::from_lane(lane) == Some(key));
+    let existing = matching.next();
+    if matching.next().is_some()
+        || existing.is_some_and(|(_, lane)| AutomationLaneKey::concealed(lane))
+    {
+        return Err(unavailable());
+    }
+    match action {
+        BuiltinAutomationEdit::Add { .. }
+        | BuiltinAutomationEdit::AddInstrumentParameter { .. } => {
+            let target = match key {
+                AutomationLaneKey(0, ..) => AutomationTarget::Volume {
+                    track: track.ok_or_else(unavailable)?,
+                },
+                AutomationLaneKey(1, ..) => track.map_or(AutomationTarget::MasterPan, |track| {
+                    AutomationTarget::Pan { track }
+                }),
+                AutomationLaneKey(6, ..) => AutomationTarget::Tempo,
+                AutomationLaneKey(7, _, controller) => AutomationTarget::MidiController {
+                    track: track.ok_or_else(unavailable)?,
+                    controller: u16::try_from(controller).map_err(|_| unavailable())?,
+                },
+                _ => {
+                    let (kind, index, param) = key.device().ok_or_else(unavailable)?;
+                    if let Some(track_index) = track_index {
+                        let device = edit.ids.0[track_index]
+                            .devices(kind)
+                            .get(index)
+                            .copied()
+                            .ok_or_else(unavailable)?;
+                        AutomationTarget::Device { device, param }
+                    } else {
+                        AutomationTarget::MasterDevice { index, param }
+                    }
+                }
+            };
+            super::add_automation(edit, target)
+        }
+        BuiltinAutomationEdit::Remove { index } => super::remove_automation(edit, track, *index),
+        BuiltinAutomationEdit::Replace { index, points } => {
+            let lane = &lanes[*index];
+            if !lane["points"].is_null() && !lane["points"].is_array() {
+                return Err(SessionError::MalformedField("automation points"));
+            }
+            if items(&lane["points"]).len() > MAX_BUILTIN_AUTOMATION_POINTS {
+                return Err(SessionError::InvalidEdit(
+                    "existing automation point limit reached",
+                ));
+            }
+            let points = key.sorted_points(points, range)?;
+            let owner = automation_owner_mut(&mut edit.manifest, track_index)?;
+            list(owner, "automation")?[*index]["points"] = json!(points);
+            Ok(())
+        }
+    }
+}

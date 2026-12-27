@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod arrangement;
+mod automation;
 mod bundle;
 mod controller;
 mod declaration;
@@ -20,6 +21,7 @@ pub use bundle::{
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+mod track_order;
 mod wire;
 #[cfg(feature = "worker")]
 pub mod worker;
@@ -403,10 +405,12 @@ impl ScriptHost {
         let mut ids = Vec::with_capacity(count);
         let mut views = Vec::with_capacity(count);
         let mut device_budget = project_view::MAX_DEVICES;
+        let mut parameter_budget = project_view::MAX_DEVICE_PARAMETERS;
         let master_devices = DeviceChain::capture(
             &session.document().manifest()["master"]["devices"],
             "builtinKind",
             &mut device_budget,
+            |_| None,
         );
         for (index, track) in tracks.into_iter().flatten().enumerate() {
             let id = session
@@ -423,7 +427,12 @@ impl ScriptHost {
                 .and_then(|index| session.track_id(index))
                 .and_then(script_track_id)
                 .map_or(-1, i64::from);
-            view.capture_devices(track, &mut device_budget);
+            view.capture_devices(
+                track,
+                &mut device_budget,
+                session.document(),
+                &mut parameter_budget,
+            );
             views.push(view);
         }
         let arrangement = Arrangement::capture(
@@ -433,6 +442,14 @@ impl ScriptHost {
                 .iter()
                 .zip(tracks.into_iter().flatten())
                 .map(|(view, track)| (view.id, track)),
+        );
+        let automation = automation::AutomationView::capture(
+            session,
+            std::iter::once((0, None, &session.document().manifest()["master"])).chain(
+                ids.iter()
+                    .zip(tracks.into_iter().flatten())
+                    .map(|(&(id, track), node)| (id, Some(track), node)),
+            ),
         );
         let transport = Transport::capture(session, ScriptTransport::default())?;
         let mut reserved = Vec::new();
@@ -459,6 +476,9 @@ impl ScriptHost {
                     tempo_automated: session.tempo_automated(),
                     key: session.document().project_key(),
                     master_devices,
+                    automation,
+                    tempo_override_requested: false,
+                    initial_tempo_curve: session.tempo_automated() || session.tempo_overridden(),
                 },
                 arrangement,
                 new_track_ids,
@@ -518,6 +538,7 @@ impl ScriptHost {
             }
         }
         let mut arrangement = run.request.arrangement;
+        let mut project = run.request.project;
         let mut ids = run.ids;
         let mut reserved = run.reserved.into_iter();
         let mut commands = Vec::with_capacity(output.edits.len());
@@ -544,10 +565,19 @@ impl ScriptHost {
                     },
                 });
                 ids.push((public_id, reservation.id()));
+                project.add_track(public_id, kind, name, None);
                 if validate_clip_edits {
                     arrangement.add_track(public_id, kind);
                 }
+            } else if let Some(order) =
+                track_order::TrackOrder::stage(&mut project, &mut arrangement, &edit)
+                    .map_err(ScriptError::Input)?
+            {
+                order.append_commands(&ids, &mut commands)?;
             } else {
+                if let wire::Edit::SetTrackGroup { track_id, group_id } = edit {
+                    project.set_track_group(track_id, group_id);
+                }
                 if validate_clip_edits {
                     let (changed, _) = arrangement
                         .stage(&edit)
@@ -558,6 +588,9 @@ impl ScriptHost {
                     }
                 }
                 commands.push(edit.command(&ids)?);
+            }
+            if commands.len() > MAX_EDITS {
+                return Err(ScriptError::Input("too many staged commands"));
             }
         }
         Ok(StagedRun {

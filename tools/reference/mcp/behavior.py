@@ -1303,6 +1303,240 @@ def sample_asset_approval(session):
     equal(session.tracks(), before)
 
 
+def assigned_sample_readback(session):
+    path = "ndms-sample:fixture-c4"
+    for add, load, info, kind, name in (
+        ("add_sampler_track", "load_sampler_sample", "get_sampler_info", 1, "Sample 1"),
+        ("add_grain_track", "load_grain_sample", "get_grain_info", 10, ""),
+    ):
+        track = session.call(add, path=path, rootNote=48)
+        equal(session.track(track)["instrumentKind"], kind)
+        created = session.call(info, trackId=track)
+        equal({field: created[field] for field in ("hasSample", "rootNote", "channels", "frames",
+                                                   "sampleRate", "name")},
+              {"hasSample": True, "rootNote": 48, "channels": 1, "frames": 12000,
+               "sampleRate": 48000, "name": name})
+        equal(session.call(load, trackId=track, path=path, rootNote=55), True)
+        reloaded = session.call(info, trackId=track)
+        equal(reloaded["rootNote"], 55)
+        equal(reloaded["frames"], 12000)
+        equal(session.call("undo"), True)
+        equal(session.call(info, trackId=track), created)
+        equal(session.call("redo"), True)
+        equal(session.call(info, trackId=track), reloaded)
+
+
+def sample_routing_and_session_audio(session):
+    path = "ndms-sample:fixture-c4"
+    track = session.tracks()[0]["id"]
+    slot = {"trackId": track, "scene": 0}
+    before = session.call("get_session")["filledSlots"]
+    equal(session.call("add_session_audio_file", **slot, path=path), True)
+    filled, = session.call("get_session")["filledSlots"]
+    equal((filled["trackId"], filled["scene"], filled["state"], filled["lengthBeats"]),
+          (track, 0, "filled", 0.5))
+    equal(session.call("undo"), True)
+    equal(session.call("get_session")["filledSlots"], before)
+    equal(session.call("redo"), True)
+    equal(session.call("get_session")["filledSlots"], [filled])
+
+    rhythm = session.call("add_instrument_track", kind=12)
+
+    def voice():
+        return session.call("get_rhythm", trackId=rhythm)["voices"][0]
+
+    before = voice()
+    equal(session.call("load_rhythm_voice_sample", trackId=rhythm, voice=0, path=path), True)
+    loaded = voice()
+    equal((loaded["hasSample"], loaded["source"]), (True, "sample"))
+    session.call("set_rhythm_voice_source", trackId=rhythm, voice=0, source="synth")
+    equal((voice()["hasSample"], voice()["source"]), (True, "synth"))
+    session.call("set_rhythm_voice_source", trackId=rhythm, voice=0, source="sample")
+    equal(voice(), loaded)
+    for _ in range(3):
+        equal(session.call("undo"), True)
+    equal(voice(), before)
+
+    chamber = session.call("add_device", trackId=track, kind=20)
+    rack = session.call("add_instrument_track", kind=3)
+    chain = session.call("add_rack_chain", trackId=rack, instrumentKind=1)
+    for tool, target in (
+        ("load_device_file", {"trackId": track, "deviceIndex": chamber}),
+        ("load_chain_sample", {"trackId": rack, "chain": chain}),
+    ):
+        stamp = session.stamp
+        equal(session.call(tool, **target, path=path), True)
+        equal(session.stamp == stamp, False)
+        equal(session.call("undo"), True)
+        equal(session.call("redo"), True)
+
+
+def local_mosaic_assets(session):
+    path = "ndms-sample:fixture-c4"
+    match, = session.call("find_similar_samples", path=path, count=1)
+    equal((match["path"], match["name"]), ("ndms-sample:fixture-d4", "Sample 2"))
+    before = session.tracks()
+    shown = session.call("create_multisample", folder="published-samples", octave="C4", dryRun=True)
+    equal((shown["trackId"], shown["octaveShift"], shown["presets"]), (-1, 0, []))
+    mapped, = shown["instruments"]
+    equal((mapped["name"], [row["note"] for row in mapped["rows"]]), ("fixture", ["C4", "D4"]))
+    equal(session.tracks(), before)
+
+    track = session.call("load_mosaic_preset", name="Init")
+    equal(session.track(track)["instrumentKind"], 17)
+    zone = session.call("set_mosaic_zone", trackId=track, zone=-1, sampleFile=path, root="C4")
+    equal(zone, "1 root")
+    equal(session.call("set_mosaic_zone", trackId=track, zone=0, remove=True), "no zones")
+    equal(session.call("undo"), True)
+    equal(session.call("set_mosaic_zone", trackId=track, zone=0, gainDb=-6), "1 root")
+
+    report = session.call("import_sfz", path="ndms-mosaic:catalog-sfz")
+    equal((report["regions"], report["imported"], report["missing"]), (1, 1, 0))
+    equal(session.track(report["trackId"])["instrumentKind"], 17)
+    equal(session.call("undo"), True)
+    equal(report["trackId"] in {row["id"] for row in session.tracks()}, False)
+
+    report = session.call("import_sf2", path="ndms-mosaic:catalog-sf2", preset="0:5")
+    equal((report["preset"], report["imported"], report["samples"]),
+          ("000:005 Synthetic", 1, 1))
+    equal(session.track(report["trackId"])["instrumentKind"], 17)
+    equal(session.call("undo"), True)
+    equal(report["trackId"] in {row["id"] for row in session.tracks()}, False)
+
+
+def restored_plugin_state(session):
+    args = {"trackId": session.tracks()[0]["id"], "deviceIndex": 1}
+    published = session.call("get_plugin_state", **args)
+    equal(published, "cHVibGlzaGVkIHN0YXRl")
+    equal(session.call("undo"), True)
+    original = session.call("get_plugin_state", **args)
+    equal(original, "b3JpZ2luYWwgc3RhdGU=")
+    equal(session.call("set_plugin_state", **args, base64State=published), None)
+    equal(session.call("get_plugin_state", **args), published)
+    equal(session.call("undo"), True)
+    equal(session.call("get_plugin_state", **args), original)
+
+
+def applied_user_preset(session):
+    preset, = session.call("list_user_presets")
+    equal((preset["displayName"], preset["type"]), ("Fixture Utility", "builtin-effect"))
+    track = session.tracks()[0]["id"]
+    before = session.call("list_devices", trackId=track)
+    equal(session.call("apply_user_preset", path=preset["path"], targetTrackId=track), "")
+    applied = session.call("list_devices", trackId=track)
+    equal([row["builtinKind"] for row in applied], [*[row["builtinKind"] for row in before], 4])
+    state = session.call("get_device_state", device={"track": track, "chain": "audio",
+                                                   "index": len(before)}, raw=True)
+    equal(state["parameters"][0]["value"], 3)
+    equal(session.call("undo"), True)
+    equal(session.call("list_devices", trackId=track), before)
+    equal(session.call("redo"), True)
+    equal(session.call("list_devices", trackId=track), applied)
+
+
+def offline_transport(session):
+    def read():
+        result = session.call("get_transport")
+        return result["playing"], result["positionBeats"]
+
+    equal(read(), (False, 0))
+    session.call("seek", beat=2)
+    equal(read(), (False, 2))
+    session.call("play")
+    equal(read(), (True, 2))
+    session.call("stop")
+    equal(read(), (False, 2))
+
+
+def offline_session_launches(session):
+    track = session.call("add_instrument_track", kind=6)
+    slot = {"trackId": track, "scene": 0}
+    equal(session.call("add_session_midi_clip", **slot), None)
+    equal(session.call("set_session_clip", **slot, launchMode="gate"), None)
+
+    def state():
+        result = session.call("get_session")
+        return result["filledSlots"][0]["state"]
+
+    equal(state(), "filled")
+    equal(session.call("launch_slot", **slot, velocity=0.5), None)
+    equal(state(), "queued")
+    equal(session.call("cancel_slot_launch", **slot), True)
+    equal(state(), "filled")
+    equal(session.call("launch_scene", scene=0), None)
+    equal(state(), "queued")
+    equal(session.call("cancel_scene_launch", scene=0), True)
+    equal(state(), "filled")
+    equal(session.call("set_launch_quant", beats=0), None)
+
+    for tool, arguments in (
+        ("release_slot", slot),
+        ("stop_slot", {"trackId": track}),
+        ("stop_scene", {"scene": 0}),
+        ("stop_all_session", {}),
+        ("back_to_arrangement", {"trackId": track}),
+    ):
+        equal(session.call("launch_slot", **slot, velocity=0.5), None)
+        equal(state(), "playing")
+        equal(session.call(tool, **arguments), None)
+        equal(state(), "filled")
+
+    equal(session.call("launch_slot", **slot), None)
+    equal(state(), "playing")
+    equal(session.call("capture_scene", at=0), 0)
+    captured = session.call("get_session")
+    equal([(row["trackId"], row["scene"]) for row in captured["filledSlots"]],
+          [(track, 0), (track, 1)])
+    equal(session.call("undo"), True)
+    equal([(row["trackId"], row["scene"]) for row in session.call("get_session")["filledSlots"]],
+          [(track, 0)])
+
+
+def offline_export(session):
+    tracks = session.tracks()
+    stamp = session.stamp
+    equal(session.call("export_master", path="Requested.wav", totalBeats=0.25, bitDepth="pcm24"),
+          "fixture-master.wav")
+    equal(session.call("export_stems", folder="Requested stems", totalBeats=0.25), len(tracks))
+    equal(session.stamp, stamp)
+    equal(session.tracks(), tracks)
+
+
+def offline_device_action(session):
+    track = session.call("add_instrument_track", kind=6)
+    arp = session.call("add_midi_fx", trackId=track, kind=0)
+    device = {"track": track, "chain": "midi", "index": arp}
+    state = session.call("run_device_action", device=device, action="restart")
+    equal((state["identity"]["kind"], state["identity"]["profile"], state["live"]),
+          (0, "nota-arp", False))
+
+
+def built_in_kits(session):
+    tracks = session.tracks()
+    drum = session.call("add_drum_kit_track", kitId="kompakt")
+    equal((drum["pads"], drum["warning"]), (16, ""))
+    drum_rack = session.call("get_rack", trackId=drum["trackId"])
+    equal(len(drum_rack["chains"]), 16)
+    equal(session.call("undo"), True)
+    equal(session.tracks(), tracks)
+
+    rhythm = session.call("add_rhythm_kit_track", kitId="kompakt")
+    equal((rhythm["pads"], rhythm["warning"]), (8, ""))
+    voices = session.call("get_rhythm", trackId=rhythm["trackId"])["voices"]
+    equal([(voice["hasSample"], voice["source"]) for voice in voices], [(True, "sample")] * 8)
+
+    existing = session.call("add_instrument_track", kind=4)
+    before = session.call("get_rack", trackId=existing)
+    equal(session.call("load_drum_kit", trackId=existing, kitId="kompakt"),
+          {"trackId": existing, "pads": 16, "warning": ""})
+    after = session.call("get_rack", trackId=existing)
+    equal(len(after["chains"]), 16)
+    equal(session.call("undo"), True)
+    equal(session.call("get_rack", trackId=existing), before)
+    equal(session.call("redo"), True)
+    equal(session.call("get_rack", trackId=existing), after)
+
+
 def mosaic_group_editing(session):
     presets = session.call("list_mosaic_presets")
     equal(next(preset for preset in presets if preset["name"] == "Init"),
@@ -1830,6 +2064,16 @@ CASES = (
     (sample_instrument_roots, "all", "baseline"),
     (instrument_sidechain_editing, "all", "baseline"),
     (sample_asset_approval, "all", "approved"),
+    (assigned_sample_readback, "all", "synthetic-assets"),
+    (sample_routing_and_session_audio, "all", "synthetic-assets"),
+    (local_mosaic_assets, "all", "synthetic-assets"),
+    (applied_user_preset, "all", "synthetic-assets"),
+    (restored_plugin_state, "all", "synthetic-assets"),
+    (built_in_kits, "all", "synthetic-assets"),
+    (offline_transport, "core", "offline-render"),
+    (offline_session_launches, "core,session,mixer,instruments", "offline-render"),
+    (offline_export, "core,export", "offline-render"),
+    (offline_device_action, "core,mixer,devices,instruments", "offline-render"),
     (mosaic_group_editing, "all", "approved"),
     (appearance_catalog, "all", "approved"),
     (catalog_presets, "all", "approved"),

@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use ndms_session::{
-    BuiltinDeviceEdit, Command, DeviceKind, SessionLandingRule, SessionNote, SessionSlotPatch,
-    SessionTakeLength, TrackId, TrackKind,
+    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, BuiltinDeviceEdit, Command,
+    DeviceKind, SessionLandingRule, SessionNote, SessionScenePatch, SessionSlotPatch,
+    SessionTakeLength, SessionTimeSignature, TrackId, TrackKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,6 +66,17 @@ pub(crate) struct Output {
     pub stop_mode: Option<StopMode>,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceAddress {
+    pub track: u32,
+    pub chain: DeviceKind,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(rename = "rack", skip_serializing)]
+    _rack: Option<()>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(
     tag = "operation",
@@ -80,6 +92,16 @@ pub(crate) enum Edit {
     },
     AddReturnTrack {},
     AddGroupTrack {},
+    MoveTrack {
+        track_id: i64,
+        to_index: i32,
+    },
+    RemoveTrack {
+        track_id: i64,
+    },
+    Ungroup {
+        group_id: i64,
+    },
     RenameTrack {
         track_id: u32,
         name: String,
@@ -150,6 +172,10 @@ pub(crate) enum Edit {
         track_id: u32,
         kind: i32,
     },
+    SetDeviceParams {
+        device: DeviceAddress,
+        raw: Value,
+    },
     RemoveDevice {
         track_id: u32,
         device_index: usize,
@@ -176,6 +202,29 @@ pub(crate) enum Edit {
         track_id: u32,
         index: usize,
         bypassed: bool,
+    },
+    AddAutomationLane {
+        track_id: u32,
+        target: String,
+        #[serde(default = "negative_one")]
+        device_index: i64,
+        #[serde(default = "negative_one")]
+        param_index: i64,
+        #[serde(default)]
+        ctl: Option<String>,
+    },
+    AddInstrumentParamAutomation {
+        track_id: u32,
+        param_id: String,
+    },
+    RemoveAutomationLane {
+        track_id: u32,
+        lane_index: usize,
+    },
+    SetAutomationPoints {
+        track_id: u32,
+        lane_index: usize,
+        points: Vec<AutomationBreakpoint>,
     },
     SetSections {
         #[serde(deserialize_with = "crate::sections::section_arguments")]
@@ -230,6 +279,20 @@ pub(crate) enum Edit {
         length_beats: f64,
     },
     SetSessionClip(SessionClipEdit),
+    SetScene(SessionSceneEdit),
+    InsertScene {
+        at: i32,
+    },
+    DuplicateScene {
+        scene: i32,
+    },
+    MoveScene {
+        from: i32,
+        to: i32,
+    },
+    DeleteScene {
+        scene: i32,
+    },
     SetLaunchQuant {
         beats: f64,
     },
@@ -354,6 +417,51 @@ impl SessionClipEdit {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SessionSceneEdit {
+    pub scene: usize,
+    name: Option<String>,
+    color: Option<i32>,
+    tempo: Option<f64>,
+    signature: Option<String>,
+    follow_next_after_beats: Option<f64>,
+}
+
+impl SessionSceneEdit {
+    fn settings(self) -> Result<SessionScenePatch, ScriptError> {
+        Ok(SessionScenePatch {
+            name: self.name,
+            color: self.color,
+            tempo: self.tempo.map(|tempo| tempo.max(0.)),
+            signature: self.signature.as_deref().map(scene_signature).transpose()?,
+            follow_next_after_beats: self.follow_next_after_beats.map(|beats| beats.max(0.)),
+        })
+    }
+}
+
+fn scene_signature(wire: &str) -> Result<SessionTimeSignature, ScriptError> {
+    if wire.trim().is_empty() {
+        return Ok(SessionTimeSignature::Inherit);
+    }
+    let invalid = ScriptError::Input("expected a scene signature like 3/4");
+    let (numerator, denominator) = wire.split_once('/').ok_or(invalid)?;
+    let component = |value: &str| {
+        value
+            .trim()
+            .parse()
+            .map_err(|_| ScriptError::Input("invalid scene signature component"))
+    };
+    Ok(SessionTimeSignature::Custom {
+        numerator: component(numerator)?,
+        denominator: component(denominator)?,
+    })
+}
+
+fn scene_index(index: i32) -> Result<usize, ScriptError> {
+    usize::try_from(index).map_err(|_| ScriptError::Input("invalid scene index"))
+}
+
 fn builtin_instrument_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<u32, D::Error> {
@@ -366,11 +474,17 @@ fn builtin_instrument_kind<'de, D: serde::Deserializer<'de>>(
     Ok(kind)
 }
 
+fn negative_one() -> i64 {
+    -1
+}
+
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_audio_track", &[]),
     ("add_instrument_track", &["kind"]),
     ("add_return_track", &[]),
     ("add_group_track", &[]),
+    ("move_track", &["trackId", "toIndex"]),
+    ("ungroup", &["groupId"]),
     ("rename_track", &["trackId", "name"]),
     ("set_track_color", &["trackId", "colorIndex"]),
     ("set_track_volume", &["trackId", "volume"]),
@@ -389,10 +503,20 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_piano_fold", &["trackId", "on"]),
     ("set_loop", &["enabled", "startBeat", "endBeat"]),
     ("add_device", &["trackId", "kind"]),
+    (
+        "set_device_params",
+        &["device", "values", "part", "partIndex", "raw"],
+    ),
     ("set_device_bypass", &["trackId", "deviceIndex", "bypassed"]),
     ("move_device", &["trackId", "fromIndex", "toIndex"]),
     ("add_midi_fx", &["trackId", "kind"]),
     ("set_midi_fx_bypass", &["trackId", "index", "bypassed"]),
+    (
+        "add_automation_lane",
+        &["trackId", "target", "deviceIndex", "paramIndex", "ctl"],
+    ),
+    ("add_instrument_param_automation", &["trackId", "paramId"]),
+    ("set_automation_points", &["trackId", "laneIndex", "points"]),
     ("set_sections", &["sections"]),
     ("move_section", &["index", "toBoundary"]),
     ("duplicate_section_with_content", &["index"]),
@@ -400,6 +524,20 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_notes", &["trackId", "clipIndex", "notes"]),
     ("set_launch_quant", &["beats"]),
     ("set_session_follow", &["on"]),
+    (
+        "set_scene",
+        &[
+            "scene",
+            "name",
+            "color",
+            "tempo",
+            "signature",
+            "followNextAfterBeats",
+        ],
+    ),
+    ("insert_scene", &["at"]),
+    ("duplicate_scene", &["scene"]),
+    ("move_scene", &["from", "to"]),
     ("set_session_record_length", &["beats"]),
     ("set_session_slot_stop_button", &["trackId", "scene", "on"]),
     (
@@ -456,12 +594,15 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("remove_track", &["trackId"]),
     ("remove_device", &["trackId", "deviceIndex"]),
+    ("remove_automation_lane", &["trackId", "laneIndex"]),
     ("remove_midi_fx", &["trackId", "index"]),
     ("set_clip_notes", &["trackId", "clipIndex", "notes"]),
     ("delete_section_with_content", &["index"]),
     ("clear_notes", &["trackId", "clipIndex"]),
     ("set_session_notes", &["trackId", "scene", "notes"]),
+    ("delete_scene", &["scene"]),
 ];
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
@@ -488,6 +629,8 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("list_device_kinds", &[]),
     ("list_midi_fx_kinds", &[]),
     ("list_devices", &["trackId"]),
+    ("describe_device", &["device", "group", "offset", "limit"]),
+    ("get_device_state", &["device", "raw", "text", "options"]),
     ("list_midi_fx", &["trackId"]),
     ("list_instrument_kinds", &[]),
     ("list_factory_presets", &[]),
@@ -502,6 +645,8 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_clip_notes", &["trackId", "clipIndex"]),
     ("get_session_notes", &["trackId", "scene"]),
     ("get_clip_controllers", &["trackId", "clipIndex"]),
+    ("list_automation", &["trackId"]),
+    ("get_automation_points", &["trackId", "laneIndex"]),
 ];
 
 pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
@@ -520,8 +665,11 @@ impl Edit {
             Self::ClearNotes { .. } => "clear_notes",
             Self::SetClipNotes { .. } => "set_clip_notes",
             Self::SetSessionNotes { .. } => "set_session_notes",
+            Self::RemoveTrack { .. } => "remove_track",
+            Self::DeleteScene { .. } => "delete_scene",
             Self::RemoveDevice { .. } => "remove_device",
             Self::RemoveMidiFx { .. } => "remove_midi_fx",
+            Self::RemoveAutomationLane { .. } => "remove_automation_lane",
             _ => return None,
         })
     }
@@ -535,6 +683,11 @@ impl Edit {
                 | Self::SetSessionNotes { .. }
                 | Self::SetSessionSlotLength { .. }
                 | Self::SetSessionClip(_)
+                | Self::SetScene(_)
+                | Self::InsertScene { .. }
+                | Self::DuplicateScene { .. }
+                | Self::MoveScene { .. }
+                | Self::DeleteScene { .. }
                 | Self::SetLaunchQuant { .. }
                 | Self::SetSessionFollow { .. }
                 | Self::SetSessionRecordLength { .. }
@@ -548,19 +701,67 @@ impl Edit {
                 | Self::SetMetronome { .. }
                 | Self::SetMasterVolume { .. }
                 | Self::SetMasterPan { .. }
+                | Self::MoveTrack { .. }
+                | Self::Ungroup { .. }
                 | Self::SetTrackGroup { .. }
                 | Self::SetPianoFold { .. }
                 | Self::SetGroupLink { .. }
+                | Self::SetDeviceParams { .. }
                 | Self::AddDevice { .. }
                 | Self::SetDeviceBypass { .. }
                 | Self::MoveDevice { .. }
                 | Self::AddMidiFx { .. }
                 | Self::SetMidiFxBypass { .. }
+                | Self::AddAutomationLane { .. }
+                | Self::AddInstrumentParamAutomation { .. }
+                | Self::SetAutomationPoints { .. }
                 | Self::SetSections { .. }
                 | Self::MoveSection { .. }
                 | Self::DuplicateSectionWithContent { .. }
                 | Self::DeleteSectionWithContent { .. }
         )
+    }
+
+    pub(crate) fn automation_edit(
+        &self,
+    ) -> Result<Option<(u32, Option<BuiltinAutomationEdit>)>, &'static str> {
+        use BuiltinAutomationEdit::*;
+        Ok(Some(match self {
+            Self::AddAutomationLane {
+                track_id,
+                target,
+                device_index,
+                param_index,
+                ctl,
+            } => (
+                *track_id,
+                AutomationLaneKey::named(target, *device_index, *param_index, ctl.as_deref())
+                    .map_err(|_| "unknown automation target or controller")?
+                    .map(|key| Add { key }),
+            ),
+            Self::AddInstrumentParamAutomation { track_id, param_id } => (
+                *track_id,
+                Some(AddInstrumentParameter {
+                    id: param_id.clone(),
+                }),
+            ),
+            Self::RemoveAutomationLane {
+                track_id,
+                lane_index,
+            } => (*track_id, Some(Remove { index: *lane_index })),
+            Self::SetAutomationPoints {
+                track_id,
+                lane_index,
+                points,
+            } => (
+                *track_id,
+                Some(Replace {
+                    index: *lane_index,
+                    points: points.clone(),
+                }),
+            ),
+            _ => return Ok(None),
+        }))
     }
 
     pub(crate) fn device_edit(&self) -> Option<(u32, BuiltinDeviceEdit)> {
@@ -656,7 +857,24 @@ impl Edit {
                 action,
             });
         }
+        if let Some((id, action)) = self.automation_edit().map_err(ScriptError::Input)? {
+            let action = action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;
+            return Ok(Command::EditBuiltinAutomation {
+                track: (id != 0).then(|| track(id)).transpose()?,
+                action,
+            });
+        }
         Ok(match self {
+            Self::AddAutomationLane { .. }
+            | Self::AddInstrumentParamAutomation { .. }
+            | Self::RemoveAutomationLane { .. }
+            | Self::SetAutomationPoints { .. } => unreachable!("handled automation edit"),
+            Self::SetDeviceParams { device, raw } => Command::SetBuiltinDeviceParameters {
+                track: track(device.track)?,
+                chain: device.chain,
+                device_index: device.index,
+                values: serde_json::from_value(raw)?,
+            },
             Self::AddDevice { .. }
             | Self::RemoveDevice { .. }
             | Self::SetDeviceBypass { .. }
@@ -664,6 +882,9 @@ impl Edit {
             | Self::AddMidiFx { .. }
             | Self::RemoveMidiFx { .. }
             | Self::SetMidiFxBypass { .. } => unreachable!("handled device edit"),
+            Self::MoveTrack { .. } | Self::RemoveTrack { .. } | Self::Ungroup { .. } => {
+                unreachable!("handled track order edit")
+            }
             Self::AddAudioTrack {}
             | Self::AddInstrumentTrack { .. }
             | Self::AddReturnTrack {}
@@ -830,6 +1051,23 @@ impl Edit {
                 track: track(track_id)?,
                 scene,
                 length_beats: length_beats.max(0.25),
+            },
+            Self::SetScene(edit) => Command::SetSessionScene {
+                scene: edit.scene,
+                settings: edit.settings()?,
+            },
+            Self::InsertScene { at } => Command::InsertSessionScene {
+                scene: scene_index(at)?,
+            },
+            Self::DuplicateScene { scene } => Command::DuplicateSessionScene {
+                scene: scene_index(scene)?,
+            },
+            Self::MoveScene { from, to } => Command::MoveSessionScene {
+                from: scene_index(from)?,
+                to: scene_index(to)?,
+            },
+            Self::DeleteScene { scene } => Command::DeleteSessionScene {
+                scene: scene_index(scene)?,
             },
             Self::SetSessionClip(edit) => Command::SetSessionSlot {
                 track: track(edit.track_id)?,

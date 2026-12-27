@@ -8,6 +8,10 @@ mod clipboard;
 mod command;
 mod consolidate_audio;
 mod curves;
+pub use curves::builtin::{
+    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
+    builtin_instrument_parameter_index,
+};
 mod device;
 pub mod device_patch;
 mod edit;

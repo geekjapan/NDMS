@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Clip and note tool conventions adapted from Nota DAW Team and contributors (2026).
+// Clip, note and scene tool conventions adapted from Nota DAW Team and contributors (2026).
 
 use std::collections::BTreeMap;
 
@@ -18,6 +18,7 @@ const MAX_CONTROLLER_POINTS: usize = 8192;
 const MAX_CONTROLLER_POINTS_PER_CLIP: usize = 512;
 const MAX_CONTROLLER_CURVES_PER_CLIP: usize = 130 * 16;
 const MAX_SLOTS: usize = 512;
+const MAX_SCENES: usize = 65_536;
 const MAX_SLOT_NOTES: usize = 4096;
 const MAX_SLOT_CONTROLLER_POINTS: usize = 4096;
 const MAX_BEAT: f64 = 100_000_000.;
@@ -31,6 +32,8 @@ pub(crate) struct Arrangement {
     pub sections: Sections,
     #[serde(skip)]
     clips_need_refresh: bool,
+    #[serde(skip)]
+    slots_need_refresh: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -94,7 +97,7 @@ impl Arrangement {
         } else {
             scene_count
                 .as_u64()
-                .filter(|count| *count <= 65_536)
+                .filter(|count| *count <= MAX_SCENES as u64)
                 .map(|count| count as usize)
         };
         let tracks = tracks
@@ -139,6 +142,7 @@ impl Arrangement {
             scene_count,
             sections: Sections::capture(sections),
             clips_need_refresh: false,
+            slots_need_refresh: false,
         }
     }
 
@@ -154,12 +158,28 @@ impl Arrangement {
         );
     }
 
+    pub(crate) fn update_track_order(
+        &mut self,
+        ids: impl Iterator<Item = u32>,
+        removed: Option<u32>,
+    ) {
+        if let Some(id) = removed {
+            self.tracks.remove(&id);
+        }
+        for (order, id) in ids.enumerate() {
+            if let Some(track) = self.tracks.get_mut(&id) {
+                track.order = order;
+            }
+        }
+    }
+
     #[cfg(feature = "worker")]
     pub(crate) fn session_notes(
         &self,
         track_id: u32,
         scene: i32,
     ) -> Result<&[SessionNote], &'static str> {
+        self.require_current_slots()?;
         let Some(scene) = self.recognized_scene(scene) else {
             return Ok(&[]);
         };
@@ -259,6 +279,14 @@ impl Arrangement {
         Ok(())
     }
 
+    fn require_current_slots(&self) -> Result<(), &'static str> {
+        if self.slots_need_refresh {
+            Err("run Session slot operations before changing scene layout or in a new script run")
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn stage(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
         if let Some((reply, remaps_content)) = self.sections.stage(edit)? {
             self.clips_need_refresh |= remaps_content;
@@ -278,7 +306,28 @@ impl Arrangement {
         ) {
             self.require_current_clips()?;
         }
+        if matches!(
+            edit,
+            Edit::AddSessionMidiClip { .. }
+                | Edit::SetSessionSlotLength { .. }
+                | Edit::SetSessionClip(_)
+                | Edit::SessionSlotToArrangement { .. }
+                | Edit::SetSessionNotes { .. }
+                | Edit::SetSessionSlotStopButton { .. }
+                | Edit::SetSessionSlotTakeLength { .. }
+                | Edit::SetSessionSlotLandingRule { .. }
+        ) {
+            self.require_current_slots()?;
+        }
         match edit {
+            Edit::SetScene(edit) => {
+                self.validate_scene(edit.scene)?;
+                Ok(EditResult::Value(Value::Null))
+            }
+            Edit::InsertScene { .. }
+            | Edit::DuplicateScene { .. }
+            | Edit::MoveScene { .. }
+            | Edit::DeleteScene { .. } => self.stage_scene_layout(edit),
             Edit::AddMidiClip {
                 track_id,
                 start_beat,
@@ -498,6 +547,39 @@ impl Arrangement {
             | Edit::SetSessionSlotLandingRule { .. } => Ok(EditResult::Value(Value::Null)),
             _ => Ok(EditResult::Void),
         }
+    }
+
+    fn stage_scene_layout(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
+        let count = self.scene_count.ok_or("invalid session scene count")?;
+        let valid = |scene| usize::try_from(scene).is_ok_and(|scene| scene < count);
+        let (next, reply) = match *edit {
+            Edit::InsertScene { at }
+                if count < MAX_SCENES && usize::try_from(at).is_ok_and(|scene| scene <= count) =>
+            {
+                (count + 1, json!(at))
+            }
+            Edit::DuplicateScene { scene } if count < MAX_SCENES && valid(scene) => {
+                (count + 1, json!(scene + 1))
+            }
+            Edit::DeleteScene { scene } if count > 1 && valid(scene) => (count - 1, json!(true)),
+            Edit::MoveScene { from, to } if valid(from) && valid(to) => {
+                if from == to {
+                    return Ok(EditResult::Unchanged(json!(true)));
+                }
+                (count, json!(true))
+            }
+            Edit::InsertScene { .. } | Edit::DuplicateScene { .. } => {
+                return Ok(EditResult::Unchanged(json!(-1)));
+            }
+            Edit::MoveScene { .. } | Edit::DeleteScene { .. } => {
+                return Ok(EditResult::Unchanged(json!(false)));
+            }
+            _ => unreachable!(),
+        };
+        self.scene_count = Some(next);
+        // The committed Session remaps the full rows and references, beyond this snapshot.
+        self.slots_need_refresh = true;
+        Ok(EditResult::Value(reply))
     }
 
     fn validate_scene(&self, scene: usize) -> Result<(), &'static str> {

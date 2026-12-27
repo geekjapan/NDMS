@@ -9,14 +9,19 @@ use ndms_mcp::{
     ApprovedSampleCatalog, AssetStatus, AudioInputView, CpuLoad, CustomDeviceStatus,
     DownloadCatalog, DownloadEntry, DownloadSource, EngineDiagnosticsView, HostRequestError,
     McpServer, MeterLevels, MeterView, SessionActionKind, SessionRuntimeView, Toolsets,
-    TransportView, UserTool,
+    TransportCommand, TransportView, UserTool,
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{DeviceKind, ProjectSession};
+use ndms_transport::{PlaybackState, Transport};
 use serde_json::json;
 
 #[path = "support/automation.rs"]
 mod automation;
+#[path = "support/catalog_assets.rs"]
+mod catalog_assets;
+#[path = "support/catalog_render.rs"]
+mod catalog_render;
 #[path = "support/plugins.rs"]
 mod plugins;
 #[path = "support/theme.rs"]
@@ -25,23 +30,59 @@ mod theme;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [selection, fixture] = &args[..] else {
-        return Err("usage: catalog_probe TOOLSETS baseline|approved".into());
+        return Err(
+            "usage: catalog_probe TOOLSETS baseline|approved|synthetic-assets|offline-render"
+                .into(),
+        );
     };
     let approved = match fixture.as_str() {
         "baseline" => false,
-        "approved" => true,
-        _ => return Err("fixture must be baseline or approved".into()),
+        "approved" | "synthetic-assets" | "offline-render" => true,
+        _ => return Err("Unknown catalog fixture".into()),
     };
-    let document = ProjectDocument::new().with_manifest(json!({
+    let mut manifest = json!({
         "formatVersion":39,
         "master":{"devices":[{"builtinKind":-1,"pluginId":automation::PLUGIN}]},
         "tracks":[{"type":0,"name":"Synthetic catalog scope","devices":[{"builtinKind":28}]}]
-    }))?;
+    });
+    if fixture == "synthetic-assets" {
+        manifest["tracks"][0]["devices"]
+            .as_array_mut()
+            .expect("fixture devices")
+            .push(json!({"builtinKind":-1,"pluginId":automation::PLUGIN,"bypassed":true}));
+    }
+    let mut render = if fixture == "offline-render" {
+        manifest["master"] = json!({});
+        manifest["tracks"][0]["devices"] = json!([]);
+        Some(catalog_render::Owner::new()?)
+    } else {
+        None
+    };
+    let document = ProjectDocument::new().with_manifest(manifest)?;
     let mut session = ProjectSession::new(document);
     let mut server = McpServer::start_with_toolsets(0, Toolsets::parse(selection)?)?;
     if approved {
         publish(&mut server, &session)?;
     }
+    let assets = if fixture == "synthetic-assets" {
+        let device = session
+            .track_id(0)
+            .and_then(|track| session.device_id(track, DeviceKind::Audio, 1))
+            .ok_or("Missing fixture plug-in")?;
+        session.set_plugin_state(session.stamp(), device, b"original state")?;
+        session.set_plugin_state(session.stamp(), device, b"published state")?;
+        let assets = catalog_assets::Assets::new()?;
+        assets.publish(&mut server, &session)?;
+        Some(assets)
+    } else {
+        None
+    };
+    let render_enabled = render.is_some();
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000)?;
+    let transport_view = |transport: &Transport| TransportView {
+        playing: transport.state() != PlaybackState::Stopped,
+        position_beats: transport.position_beats(),
+    };
     let mut runtime = (approved && server.has_toolset("session")).then(|| SessionRuntimeView {
         stamp: session.stamp(),
         position_beats: 0.,
@@ -57,19 +98,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             done.store(true, Ordering::Release);
         });
         while !done.load(Ordering::Acquire) {
-            if let Some(view) = &mut runtime
-                && view.stamp != session.stamp()
-            {
-                view.stamp = session.stamp();
-                server.set_session_runtime(Some(view.clone()))?;
+            if let Some(view) = &mut runtime {
+                if let Some(owner) = &render {
+                    *view = owner.view(&session);
+                    server.set_session_runtime(Some(view.clone()))?;
+                } else if view.stamp != session.stamp() {
+                    view.stamp = session.stamp();
+                    server.set_session_runtime(Some(view.clone()))?;
+                }
             }
             server.poll_with_host_requests(
                 &mut session,
-                TransportView::default(),
-                |_, _| Err("Catalog fixture does not play audio".into()),
+                transport_view(&transport),
+                |_, command| {
+                    if !render_enabled {
+                        return Err("Catalog fixture does not play audio".into());
+                    }
+                    match command {
+                        TransportCommand::Play => transport.play(false),
+                        TransportCommand::Stop => transport.stop(),
+                        TransportCommand::Seek { beat } => {
+                            transport.seek(beat).map_err(|error| error.to_string())?;
+                        }
+                    }
+                    Ok(transport_view(&transport))
+                },
                 |session, invoke| invoke.finish(Ok(json!({"synthetic":true})), session.stamp()),
                 |session, invoke| {
-                    invoke.finish(Err(HostRequestError::Unavailable), session.stamp())
+                    if let Some(owner) = &mut render {
+                        owner.apply(session, invoke);
+                    } else if let Some(assets) = &assets {
+                        assets.apply(session, invoke);
+                    } else {
+                        invoke.finish(Err(HostRequestError::Unavailable), session.stamp());
+                    }
                 },
             );
             std::thread::sleep(Duration::from_millis(2));

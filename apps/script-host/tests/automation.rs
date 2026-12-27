@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+
+use std::{fs, path::Path};
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{
+    Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun, review_bundle_script,
+};
+use ndms_session::{Command, ProjectSession, SessionError};
+use serde_json::{Value, json};
+
+fn host() -> ScriptHost {
+    ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap()
+}
+
+fn project(tracks: Value) -> ProjectSession {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = tracks;
+    manifest["master"]["devices"] = json!([{"builtinKind":4}]);
+    ProjectSession::new(document.with_manifest(manifest).unwrap())
+}
+
+fn stage(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    source: &str,
+    cancel: &Cancellation,
+) -> Result<StagedRun, ScriptError> {
+    host.approve(Fingerprint::of(source).unwrap());
+    host.execute(host.prepare(session, source, json!({})).unwrap(), cancel)
+}
+
+#[test]
+fn staged_automation_reads_same_run_targets_and_undo_restores_every_lane() {
+    let host = host();
+    let mut session = project(json!([]));
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let staged = stage(&host, &session, r#"
+        tool({can:"destroy",run() {
+            const trackId=nota.add_instrument_track({kind:6});
+            const deviceIndex=nota.add_device({trackId,kind:4});
+            const midiIndex=nota.add_midi_fx({trackId,kind:4});
+            const ensure=(target,extra={})=>nota.add_automation_lane({trackId,target,...extra});
+            const volume=ensure("volume");
+            const gain=ensure("device_param",{deviceIndex,paramIndex:0});
+            const midi=ensure("midi_param",{deviceIndex:midiIndex,paramIndex:0});
+            const instrument=nota.add_instrument_param_automation({trackId,paramId:"volume"});
+            const cc=ensure("midi_cc",{ctl:"mod_wheel"});
+            const duplicate=ensure("device_param",{deviceIndex,paramIndex:0});
+            nota.set_automation_points({trackId,laneIndex:gain,points:[
+                {beat:4,value:6,curve:0.25},{beat:0,value:-3,curve:0}
+            ]});
+            nota.remove_automation_lane({trackId,laneIndex:volume});
+            const trackRows=nota.list_automation({trackId});
+            const trackPoints=nota.get_automation_points({trackId,laneIndex:0});
+            const master=nota.get_overview().masterTrackId;
+            const pan=nota.add_automation_lane({trackId:master,target:"pan"});
+            const masterGain=nota.add_automation_lane({trackId:master,target:"device_param",deviceIndex:0,paramIndex:0});
+            const tempo=nota.add_automation_lane({trackId:master,target:"tempo"});
+            nota.set_automation_points({trackId:master,laneIndex:tempo,points:[
+                {beat:4,value:100,curve:0},{beat:4,value:135,curve:0},{beat:0,value:110,curve:0}
+            ]});
+            return {
+                indices:[volume,gain,midi,instrument,cc,duplicate,pan,masterGain,tempo,ensure("send")],
+                trackRows:trackRows.map(r=>[r.index,r.target,r.paramIndex,r.pointCount,r.controller]),
+                trackPoints,tempoPoints:nota.get_automation_points({trackId:master,laneIndex:tempo}),
+                tempoAutomated:nota.get_overview().tempoAutomated
+            };
+        }})
+    "#, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(staged.destructive_operations(), ["remove_automation_lane"]);
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    let points = json!([{"beat":0,"value":-3,"curve":0},{"beat":4,"value":6,"curve":0.25}]);
+    let tempo = json!([{"beat":0,"value":110,"curve":0},{"beat":4,"value":100,"curve":0},{"beat":4,"value":135,"curve":0}]);
+    let rows = json!([
+        [0, "device_param", 0, 2, null],
+        [1, "midi_param", 0, 0, null],
+        [2, "device_param", 42, 0, null],
+        [3, "midi_cc", 1, 0, "Mod wheel"]
+    ]);
+    let result_rows = &result.result["trackRows"];
+    assert_eq!(result_rows, &rows);
+    assert_eq!(
+        result.result["indices"],
+        json!([0, 1, 2, 3, 4, 1, 0, 1, 2, -1])
+    );
+    assert_eq!(result.result["trackPoints"], points);
+    assert_eq!(result.result["tempoPoints"], tempo);
+    assert_eq!(result.result["tempoAutomated"], true);
+    assert!(session.tempo_automated());
+
+    let read = stage(&host, &session, r#"
+        tool({can:"read",run() {
+            const trackId=nota.get_overview().tracks[0].id;
+            return [
+                nota.list_automation({trackId}).map(r=>[r.index,r.target,r.paramIndex,r.pointCount,r.controller]),
+                nota.get_automation_points({trackId,laneIndex:0}),
+                nota.get_automation_points({trackId:0,laneIndex:2})
+            ];
+        }})
+    "#, &cancel).unwrap();
+    assert_eq!(
+        host.commit(&mut session, read, &cancel).unwrap().result,
+        json!([rows, points, tempo])
+    );
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn unsupported_lanes_keep_their_slots_and_caught_edit_errors_reject_the_batch() {
+    let host = host();
+    let mut session = project(json!([{
+        "type":0,"devices":[{"builtinKind":4,"pluginId":"synthetic.hosted"},{"builtinKind":4}],
+        "automation":[
+            {"target":3,"deviceIndex":0,"paramIndex":-1,"pluginParamId":"private","points":[{"beat":1,"value":0.3}]},
+            {"target":2,"deviceIndex":1,"paramIndex":0,"chain":0,"slot":0,"points":[]},
+            {"target":1,"suppressRead":true,"points":[]},
+            {"target":0,"points":[{"beat":0,"value":0.5}]}
+        ]
+    }]));
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let read = stage(
+        &host,
+        &session,
+        r#"
+        tool({can:"read",run() {
+           const trackId=nota.get_overview().tracks[0].id;
+           const denied=[0,1,2].every(laneIndex=>{
+                try { nota.get_automation_points({trackId,laneIndex}); return false; }
+                catch (error) { return error.tool==="get_automation_points"; }
+           });
+           return [denied,nota.list_automation({trackId}).map(r=>r.index),
+               nota.get_automation_points({trackId,laneIndex:3})];
+        }})
+    "#,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        host.commit(&mut session, read, &cancel).unwrap().result,
+        json!([true,[3],[{"beat":0,"value":0.5,"curve":0}]])
+    );
+    for bad in [
+        r#"nota.add_automation_lane({trackId,target:"device_param",deviceIndex:0,paramIndex:0})"#,
+        r#"nota.add_automation_lane({trackId,target:"pan"})"#,
+        r#"nota.remove_automation_lane({trackId,laneIndex:0})"#,
+        r#"nota.remove_automation_lane({trackId,laneIndex:1})"#,
+        r#"nota.set_automation_points({trackId,laneIndex:2,points:[]})"#,
+        r#"nota.set_automation_points({trackId,laneIndex:3,points:[{beat:0,value:2.5,curve:0}]})"#,
+        r#"nota.set_automation_points({trackId,laneIndex:3,points:[{beat:0,value:0.5,curve:Infinity}]})"#,
+    ] {
+        let source = format!(
+            r#"
+            tool({{can:"destroy",run() {{
+                const trackId=nota.get_overview().tracks[0].id;
+                nota.set_automation_points({{trackId,laneIndex:3,points:[]}});
+                try {{ {bad}; }} catch (error) {{
+                    if (error.name!=="NotaError") throw error;
+                }}
+            }}}})
+        "#
+        );
+        assert!(
+            matches!(
+                stage(&host, &session, &source, &cancel),
+                Err(ScriptError::Rejected(_))
+            ),
+            "{bad}"
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn destructive_automation_needs_confirmation_and_current_lane_indices() {
+    let host = host();
+    let mut session = project(json!([{
+        "type":0,"devices":[{"builtinKind":4}],
+        "automation":[{"target":2,"deviceIndex":0,"paramIndex":0,"points":[]}]
+    }]));
+    let cancel = Cancellation::default();
+    let remove = r#"tool({can:"destroy",run(){
+        nota.remove_automation_lane({trackId:nota.get_overview().tracks[0].id,laneIndex:0});
+    }})"#;
+    let staged = stage(&host, &session, remove, &cancel).unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Input(_))
+    ));
+    let stale = stage(&host, &session, remove, &cancel).unwrap();
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 130. }])
+        .unwrap();
+    assert!(matches!(
+        host.commit_with_destroy_confirmation(&mut session, stale, &cancel),
+        Err(ScriptError::Session(SessionError::Stale { .. }))
+    ));
+    let staged = stage(
+        &host,
+        &session,
+        r#"
+        tool({can:"destroy",run(){
+            const trackId=nota.get_overview().tracks[0].id;
+            nota.remove_device({trackId,deviceIndex:0});
+            try { nota.list_automation({trackId}); return false; }
+            catch (error) { return error.tool==="list_automation"; }
+        }})
+    "#,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        host.commit_with_destroy_confirmation(&mut session, staged, &cancel)
+            .unwrap()
+            .result,
+        true
+    );
+}
+
+#[test]
+fn published_changes_work_but_published_destruction_and_watch_edits_fail() {
+    let host = host();
+    let scratch = tempfile::tempdir().unwrap();
+    let package = scratch.path().join("synthetic.nota");
+    fs::create_dir_all(package.join("scripting")).unwrap();
+    for (source, is_event, can_change) in [
+        (
+            r#"tool({name:"Add tempo",can:"change",run(){
+            return nota.add_automation_lane({trackId:0,target:"tempo"});
+        }})"#,
+            false,
+            true,
+        ),
+        (
+            r#"tool({name:"Remove pan",can:"change",run(){
+            try { nota.remove_automation_lane({trackId:0,laneIndex:0}); } catch {}
+        }})"#,
+            false,
+            false,
+        ),
+        (
+            r#"on("beat",() => {
+            try { nota.add_automation_lane({trackId:0,target:"pan"}); } catch {}
+        });"#,
+            true,
+            false,
+        ),
+    ] {
+        fs::write(package.join("scripting/tool.js"), source).unwrap();
+        let manifest = json!({
+            "formatVersion":38,"master":{"automation":[{"target":1,"points":[]}]},
+            "scripting":{"items":[{"id":"synthetic","kind":"script","name":"Synthetic",
+                "file":"scripting/tool.js","enabled":true}]}
+        });
+        fs::write(package.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&package).unwrap());
+        let before = session.document().manifest().clone();
+        let review = review_bundle_script(session.document(), 0).unwrap();
+        host.approve(review.fingerprint());
+        let cancel = Cancellation::default();
+        let run = host.prepare_bundle_inspection(&session, &review).unwrap();
+        let inspection = host
+            .finish_inspection(host.execute(run, &cancel).unwrap(), &cancel)
+            .unwrap();
+        if is_event {
+            let watch = host
+                .start_listeners(&session, &review, &inspection)
+                .unwrap();
+            let run = watch
+                .prepare_event(&host, &session, "beat", json!({"beat":1}))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                host.execute(run, watch.cancellation()),
+                Err(ScriptError::Rejected(_))
+            ));
+        } else {
+            let run = host
+                .prepare_published_tool(&session, &review, &inspection.tool.unwrap(), json!({}))
+                .unwrap();
+            let staged = host.execute(run, &cancel);
+            if can_change {
+                assert_eq!(
+                    host.commit(&mut session, staged.unwrap(), &cancel)
+                        .unwrap()
+                        .result,
+                    1
+                );
+                assert_eq!(
+                    session.document().manifest()["master"]["automation"][1]["target"],
+                    6
+                );
+                session.undo(session.stamp()).unwrap();
+            } else {
+                assert!(matches!(staged, Err(ScriptError::Rejected(_))));
+            }
+        }
+        assert_eq!(session.document().manifest(), &before);
+    }
+}

@@ -4,6 +4,7 @@
 use crate::automation_controls::AutomationPublication;
 use ndms_session::{
     AutomationPoint, AutomationTarget, Command, DeviceKind, ProjectSession, Stamp, TrackId,
+    builtin_instrument_parameter_index,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -208,15 +209,7 @@ fn add_instrument_lane(
         return Err("Hosted instrument parameter automation requires its plugin host".into());
     }
     let parameter_id = args["paramId"].as_str().unwrap_or_default();
-    let param = ndms_instruments::REGISTRATIONS
-        .iter()
-        .find(|entry| entry.kind == kind)
-        .and_then(|entry| {
-            entry
-                .parameters
-                .iter()
-                .position(|parameter| parameter.id == parameter_id)
-        })
+    let param = builtin_instrument_parameter_index(kind, parameter_id)
         .ok_or("Unknown editable instrument parameter id; use describe_device")?;
     let device = session
         .device_id(track, DeviceKind::Instrument, 0)

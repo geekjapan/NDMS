@@ -756,6 +756,12 @@ pub enum Command {
         patch: crate::preset::PresetPatch,
         tag: Option<(String, String)>,
     },
+    SetBuiltinDeviceParameters {
+        track: TrackId,
+        chain: DeviceKind,
+        device_index: usize,
+        values: Vec<(usize, f64)>,
+    },
     SetDeviceParameter {
         device: DeviceId,
         index: usize,
@@ -814,6 +820,10 @@ pub enum Command {
     },
     AddAutomationLane {
         target: AutomationTarget,
+    },
+    EditBuiltinAutomation {
+        track: Option<TrackId>,
+        action: crate::BuiltinAutomationEdit,
     },
     RemoveAutomationLane {
         track: Option<TrackId>,

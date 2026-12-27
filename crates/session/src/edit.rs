@@ -538,6 +538,7 @@ impl<'a> Candidate<'a> {
             | MoveDeviceToTrack { .. }
             | RemoveDevice { .. }
             | ApplyDevicePreset { .. }
+            | SetBuiltinDeviceParameters { .. }
             | SetDeviceParameter { .. }
             | SetDeviceBypass { .. }
             | SetDeviceSidechain { .. }
@@ -556,6 +557,9 @@ impl<'a> Candidate<'a> {
                 point,
             } => crate::curves::automation(self, *target, *beat, *point)?,
             AddAutomationLane { target } => crate::curves::add_automation(self, *target)?,
+            EditBuiltinAutomation { track, action } => {
+                crate::curves::builtin::apply(self, *track, action)?
+            }
             RemoveAutomationLane { track, index } => {
                 crate::curves::remove_automation(self, *track, *index)?
             }

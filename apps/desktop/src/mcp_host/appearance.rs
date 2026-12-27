@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{io::Write, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{
@@ -136,7 +139,13 @@ impl Reviews {
             .inner
         });
         match modal.inner {
-            Some(true) => approve(ctx, stamp, settings, request),
+            Some(true) => approve(ctx, stamp, settings, request, |filename| {
+                rfd::FileDialog::new()
+                    .set_title("Save standalone theme")
+                    .set_file_name(filename)
+                    .add_filter("Theme JSON", &["json"])
+                    .save_file()
+            }),
             Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
             None if modal.should_close() => request.finish(Err(HostRequestError::Denied), stamp),
             None => self.pending = Some(request),
@@ -145,7 +154,13 @@ impl Reviews {
     }
 }
 
-fn approve(ctx: &Context, stamp: Stamp, settings: &mut Settings, request: HostRequest) {
+fn approve(
+    ctx: &Context,
+    stamp: Stamp,
+    settings: &mut Settings,
+    request: HostRequest,
+    choose_destination: impl FnOnce(&str) -> Option<PathBuf>,
+) {
     if request.is_cancelled() {
         request.finish(Err(HostRequestError::Disconnected), stamp);
         return;
@@ -178,12 +193,7 @@ fn approve(ctx: &Context, stamp: Stamp, settings: &mut Settings, request: HostRe
                 request.finish(Err(HostRequestError::Unavailable), stamp);
                 return;
             };
-            let chosen = rfd::FileDialog::new()
-                .set_title("Save standalone theme")
-                .set_file_name(&filename)
-                .add_filter("Theme JSON", &["json"])
-                .save_file();
-            let Some(path) = chosen else {
+            let Some(path) = choose_destination(&filename) else {
                 request.finish(Err(HostRequestError::Denied), stamp);
                 return;
             };
@@ -260,3 +270,6 @@ mod tests {
 
 #[cfg(test)]
 mod offscreen_tests;
+
+#[cfg(test)]
+pub(super) mod http_tests;

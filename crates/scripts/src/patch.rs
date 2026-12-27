@@ -268,7 +268,11 @@ impl<'a> Graph<'a> {
                             "set_session_clip" => {
                                 Some("session clip edits require an On run block")
                             }
-                            "set_launch_quant"
+                            "set_scene"
+                            | "insert_scene"
+                            | "duplicate_scene"
+                            | "move_scene"
+                            | "set_launch_quant"
                             | "set_session_follow"
                             | "set_session_record_length"
                             | "set_session_slot_stop_button"
@@ -297,6 +301,7 @@ impl<'a> Graph<'a> {
                                     )
                             ) || (operation == "set_session_clip"
                                 && !matches!(*field, "trackId" | "scene"))
+                                || (operation == "set_scene" && *field != "scene")
                             {
                                 continue;
                             }

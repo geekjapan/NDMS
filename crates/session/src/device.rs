@@ -94,6 +94,46 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         ApplyDevicePreset { target, patch, tag } => {
             preset::apply(edit, *target, patch, tag.as_ref())?;
         }
+        SetBuiltinDeviceParameters {
+            track,
+            chain,
+            device_index,
+            values,
+        } => {
+            let track = edit.track_index(*track)?;
+            if *chain != DeviceKind::Audio
+                && edit.manifest["tracks"][track]["type"].as_u64() != Some(1)
+            {
+                return Err(SessionError::InvalidEdit(
+                    "MIDI effects and instruments require an instrument track",
+                ));
+            }
+            if edit.ids.0[track]
+                .devices(*chain)
+                .get(*device_index)
+                .is_none()
+            {
+                return Err(SessionError::InvalidEdit("unknown device index"));
+            }
+            let pos = DevicePosition {
+                track,
+                kind: *chain,
+                index: *device_index,
+            };
+            let node = get(edit, pos);
+            if !chain.has_builtin_parameters(code(node, *chain)?)
+                || (*chain == DeviceKind::Audio
+                    && !node["params"].is_null()
+                    && !node["params"].is_array())
+            {
+                return Err(SessionError::InvalidEdit(
+                    "device is not a supported built-in",
+                ));
+            }
+            for &(index, value) in values {
+                set_parameter(edit, pos, index, value)?;
+            }
+        }
         SetDeviceParameter {
             device,
             index,
@@ -432,6 +472,81 @@ fn edit_builtin(
     apply(edit, &command)
 }
 
+impl DeviceKind {
+    fn has_builtin_parameters(self, code: i32) -> bool {
+        match self {
+            Self::Audio => u32::try_from(code).is_ok_and(ndms_effects::builtin_is_supported),
+            Self::Midi => usize::try_from(code)
+                .is_ok_and(|code| code < ndms_midi_effects::MidiEffectKind::ALL.len()),
+            Self::Instrument => ndms_instruments::REGISTRATIONS
+                .iter()
+                .any(|entry| entry.kind == code),
+        }
+    }
+
+    /// Authored raw controls only. The caller receives no state references or project resources.
+    pub fn builtin_parameter_values(
+        self,
+        document: &ndms_project::ProjectDocument,
+        node: &Value,
+    ) -> Option<Vec<f64>> {
+        let kind = code(node, self).ok()?;
+        if !self.has_builtin_parameters(kind) {
+            return None;
+        }
+        let values = match self {
+            Self::Audio => {
+                let stored = &node["params"];
+                if !stored.is_null() && !stored.is_array() {
+                    return None;
+                }
+                let mut values = self.builtin_parameter_defaults(kind)?;
+                if kind == 16 && stored.get(10).is_none() {
+                    values[10] = 0.;
+                }
+                for (index, value) in values.iter_mut().enumerate() {
+                    if let Some(stored) = stored.get(index).and_then(Value::as_f64) {
+                        *value = stored;
+                    }
+                }
+                return Some(values);
+            }
+            Self::Midi => ndms_midi_effects::parameter_values(node).ok()?,
+            Self::Instrument if kind == 1 => {
+                if !node["state"].is_null() {
+                    return None;
+                }
+                ndms_instruments::sampler_parameter_values(&node["sampler"]).ok()?
+            }
+            Self::Instrument => {
+                if let Some(reference) = node["state"].as_str()
+                    && !reference.is_empty()
+                    && !reference.replace('\\', "/").starts_with("plugin-states/")
+                {
+                    return None;
+                }
+                // shortcut: larger native states have no script snapshot until parameter-only decoding is available.
+                let state = read_native_state_with_limit(document, node, 256 * 1024).ok()?;
+                ndms_instruments::parameter_values(kind, state.as_deref()).ok()?
+            }
+        };
+        Some(values.into_iter().map(f64::from).collect())
+    }
+
+    /// Raw controls at the defaults of a newly inserted built-in.
+    pub fn builtin_parameter_defaults(self, kind: i32) -> Option<Vec<f64>> {
+        if !self.has_builtin_parameters(kind) {
+            return None;
+        }
+        let values = if self == Self::Instrument {
+            ndms_instruments::parameter_values(kind, None).ok()?
+        } else {
+            defaults(self, kind)?
+        };
+        Some(values.into_iter().map(f64::from).collect())
+    }
+}
+
 fn defaults(kind: DeviceKind, code: i32) -> Option<Vec<f32>> {
     if matches!((kind, code), (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6)) {
         return Some(vec![0.; 8]);
@@ -469,7 +584,7 @@ fn defaults(kind: DeviceKind, code: i32) -> Option<Vec<f32>> {
     }
 }
 
-fn code(node: &Value, kind: DeviceKind) -> Result<i32, SessionError> {
+pub(crate) fn code(node: &Value, kind: DeviceKind) -> Result<i32, SessionError> {
     let key = if kind == DeviceKind::Audio {
         "builtinKind"
     } else {
@@ -494,7 +609,14 @@ pub(crate) fn parameter_range(
     kind: DeviceKind,
     index: usize,
 ) -> Result<(f64, f64), SessionError> {
-    let code = code(node, kind)?;
+    parameter_range_for_code(kind, code(node, kind)?, index)
+}
+
+pub(crate) fn parameter_range_for_code(
+    kind: DeviceKind,
+    code: i32,
+    index: usize,
+) -> Result<(f64, f64), SessionError> {
     let missing = || SessionError::InvalidEdit("unknown editable device parameter");
     let (min, max) = match kind {
         DeviceKind::Audio => {
@@ -952,8 +1074,16 @@ pub(crate) fn read_native_state_from(
     document: &ndms_project::ProjectDocument,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
+    read_native_state_with_limit(document, instrument, 128 * 1024 * 1024)
+}
+
+fn read_native_state_with_limit(
+    document: &ndms_project::ProjectDocument,
+    instrument: &Value,
+    max_state_bytes: u64,
+) -> Result<Option<Vec<u8>>, SessionError> {
     use std::io::Read;
-    const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
+
     let Some(reference) = instrument["state"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -967,9 +1097,9 @@ pub(crate) fn read_native_state_from(
     let path = document.resolve_bundle_file(reference)?;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
-        .take(MAX_STATE_BYTES + 1)
+        .take(max_state_bytes + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_STATE_BYTES {
+    if bytes.len() as u64 > max_state_bytes {
         return Err(SessionError::InvalidEdit(
             "instrument state exceeds maximum size",
         ));

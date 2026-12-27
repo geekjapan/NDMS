@@ -13,9 +13,10 @@ use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
 use crate::project_view::ProjectView;
+use crate::track_order::TrackOrder;
 use crate::wire::{
-    DESTROY_OPERATIONS, EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE,
-    MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request, RunMode,
+    DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS,
+    MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request, RunMode,
 };
 use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
 
@@ -170,6 +171,13 @@ struct TrackQuery {
     track_id: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AutomationQuery {
+    track_id: u32,
+    lane_index: usize,
+}
+
 fn track_argument<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<u32> {
     let encoded = encoded_json(ctx, value)?;
     if encoded.len() > MAX_OPERATION_BYTES {
@@ -181,6 +189,23 @@ fn track_argument<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<u3
     serde_json::from_str::<TrackQuery>(&encoded)
         .map(|query| query.track_id)
         .map_err(|_| Exception::throw_type(ctx, "expected a single trackId"))
+}
+
+fn device_page_argument<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<serde_json::Value>,
+    default: usize,
+) -> rquickjs::Result<usize> {
+    value
+        .filter(|value| !value.is_null())
+        .map_or(Ok(default), |value| {
+            value
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| {
+                    Exception::throw_type(ctx, "expected a nonnegative page offset or limit")
+                })
+        })
 }
 
 // Drop the native binding frames before user code runs on the bounded QuickJS stack.
@@ -212,13 +237,21 @@ fn install_bridge<'js>(
             else {
                 return Err(state.reject(&ctx, "expected plain edit arguments"));
             };
+            if operation == "set_device_params"
+                && ["values", "part", "partIndex"]
+                    .into_iter()
+                    .any(|field| fields.remove(field).is_some_and(|value| !value.is_null()))
+            {
+                return Err(state.reject(&ctx, "device changes require raw parameter edits"));
+            }
             if fields
                 .insert("operation".into(), operation.into())
                 .is_some()
             {
                 return Err(state.reject(&ctx, "unexpected edit argument"));
             }
-            let Ok(edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields)) else {
+            let Ok(mut edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields))
+            else {
                 return Err(state.reject(&ctx, "invalid Nota edit arguments"));
             };
             if edit.destructive_operation().is_some()
@@ -250,12 +283,58 @@ fn install_bridge<'js>(
                 state.edits.push(edit);
                 return id.into_js(&ctx);
             }
+            if let Edit::SetDeviceParams { device, raw } = &mut edit {
+                let result = state
+                    .project
+                    .stage_device_parameters(*device, raw)
+                    .map_err(|reason| {
+                        state.rejected = Some("invalid built-in device parameter edit");
+                        Exception::throw_type(&ctx, &reason)
+                    })?;
+                state.edits.push(edit);
+                return ctx.json_parse(serialize(&result)?);
+            }
+            let Staging {
+                project,
+                arrangement,
+                ..
+            } = &mut *state;
+            let order = TrackOrder::stage(project, arrangement, &edit)
+                .map_err(|reason| state.reject(&ctx, reason))?;
+            if let Some(order) = order {
+                let (changed, result) = order.reply();
+                if changed {
+                    state.edits.push(edit);
+                }
+                return ctx.json_parse(serialize(&result)?);
+            }
             if let Some((track_id, action)) = edit.device_edit() {
                 let result = state
                     .project
                     .stage_device_edit(track_id, action)
                     .map_err(|reason| state.reject(&ctx, reason))?;
                 state.edits.push(edit);
+                return ctx.json_parse(serialize(&result)?);
+            }
+            if let Some((id, action)) = edit
+                .automation_edit()
+                .map_err(|reason| state.reject(&ctx, reason))?
+            {
+                let mut automation = std::mem::take(&mut state.project.automation);
+                let staged = automation.stage(&state.project, id, action);
+                if id == 0
+                    && let Some((active, overridden)) = automation.tempo()
+                {
+                    state.project.tempo_automated = active
+                        && !overridden
+                        && !(state.project.initial_tempo_curve
+                            && state.project.tempo_override_requested);
+                }
+                state.project.automation = automation;
+                let (changed, result) = staged.map_err(|reason| state.reject(&ctx, reason))?;
+                if changed {
+                    state.edits.push(edit);
+                }
                 return ctx.json_parse(serialize(&result)?);
             }
             let result = state
@@ -424,6 +503,76 @@ fn install_bridge<'js>(
             })
         }
     })?;
+    let get_device_parameters = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "device query exceeds its size limit",
+                ));
+            }
+            let mut args: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&encoded)
+                    .map_err(|_| Exception::throw_type(&ctx, "expected device query arguments"))?;
+            let device: DeviceAddress = serde_json::from_value(
+                args.remove("device").unwrap_or_default(),
+            )
+            .map_err(|_| Exception::throw_type(&ctx, "expected a top-level device address"))?;
+            let mut state = state.borrow_mut();
+            let live = state.project.transport.playing;
+            let parameters = state
+                .project
+                .device_parameters(device)
+                .map_err(|reason| Exception::throw_range(&ctx, &reason))?;
+            let result = match name.as_str() {
+                "describe_device" => {
+                    let offset = device_page_argument(&ctx, args.remove("offset"), 0)?;
+                    let limit = device_page_argument(&ctx, args.remove("limit"), 256)?;
+                    if args.remove("group").is_some_and(|value| !value.is_null())
+                        || !args.is_empty()
+                    {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "only raw built-in parameters can be described",
+                        ));
+                    }
+                    parameters
+                        .describe(offset, limit)
+                        .map_err(|reason| Exception::throw_range(&ctx, &reason))?
+                }
+                "get_device_state" => {
+                    let raw = args
+                        .remove("raw")
+                        .filter(|value| !value.is_null())
+                        .map_or(Some(false), |value| value.as_bool())
+                        .ok_or_else(|| Exception::throw_type(&ctx, "raw must be a boolean"))?;
+                    let text = args.remove("text").filter(|value| !value.is_null());
+                    let options = args.remove("options").filter(|value| !value.is_null());
+                    if text.is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+                        || options.is_some_and(|value| {
+                            !value.as_object().is_some_and(serde_json::Map::is_empty)
+                        })
+                        || !args.is_empty()
+                    {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "device text and profile options are unavailable",
+                        ));
+                    }
+                    parameters.state(raw, live)
+                }
+                _ => {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "unknown device parameter query",
+                    ));
+                }
+            };
+            ctx.json_parse(serialize(&result)?)
+        }
+    })?;
     let get_device_list = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>, midi: bool| {
@@ -511,6 +660,33 @@ fn install_bridge<'js>(
             ctx.json_parse(serialize(&clips)?)
         }
     })?;
+    let get_automation = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>, points: bool| {
+            let (id, index) = if points {
+                let encoded = encoded_json(&ctx, value)?;
+                if encoded.len() > MAX_OPERATION_BYTES {
+                    return Err(Exception::throw_range(
+                        &ctx,
+                        "automation read arguments exceed their size limit",
+                    ));
+                }
+                let query: AutomationQuery = serde_json::from_str(&encoded).map_err(|_| {
+                    Exception::throw_type(&ctx, "invalid get_automation_points arguments")
+                })?;
+                (query.track_id, Some(query.lane_index))
+            } else {
+                (track_argument(&ctx, value)?, None)
+            };
+            let state = state.borrow();
+            let value = state
+                .project
+                .automation
+                .query(&state.project, id, index)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&value)?)
+        }
+    })?;
     let definition = Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| {
         let mut tool = crate::wire::operation_fields(&name)
             .and_then(|_| ndms_mcp::Toolsets::default().definition(&name))
@@ -547,6 +723,7 @@ fn install_bridge<'js>(
     commands.set("definition", definition)?;
     commands.set("stage", stage)?;
     commands.set("getTracks", get_tracks)?;
+    commands.set("getAutomation", get_automation)?;
     commands.set("getTransport", get_transport)?;
     commands.set("getSend", get_send)?;
     commands.set("getClips", get_clips)?;
@@ -555,6 +732,7 @@ fn install_bridge<'js>(
     commands.set("getSections", get_sections)?;
     commands.set("getTrackFlag", get_track_flag)?;
     commands.set("getDeviceList", get_device_list)?;
+    commands.set("getDeviceParameters", get_device_parameters)?;
     commands.set("getSessionNotes", get_session_notes)?;
     prepare.call((
         commands,
