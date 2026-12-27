@@ -115,6 +115,45 @@ pub(super) fn wait_for_approval(
     }
 }
 
+pub(crate) fn assert_recovered_script_requires_approval(
+    app: &mut crate::Desktop,
+    ctx: &Context,
+    source: &str,
+) {
+    use crate::Action;
+
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.dispatch(
+        Action::Script(ScriptAction {
+            stamp,
+            intent: Intent::Review(0),
+        }),
+        ctx,
+    );
+    let bundle = &app.scripts.review.as_ref().unwrap().bundle;
+    assert_eq!(bundle.source(), source);
+    let fingerprint = bundle.fingerprint();
+    for intent in [Intent::Run, Intent::StartWatch] {
+        app.dispatch(Action::Script(ScriptAction { stamp, intent }), ctx);
+        assert!(matches!(
+            &app.scripts.feedback,
+            Some(Err(error)) if error == "Approve these bytes first."
+        ));
+        assert!(!app.scripts.busy());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let host = ScriptHost::new(&session.document().root().join("project.json")).unwrap();
+    let verified = host.clone();
+    assert!(!host.is_approved(fingerprint));
+    app.scripts
+        .begin_approval(session, ctx, move || Ok(verified))
+        .unwrap();
+    wait_for_approval(&mut app.scripts, session, ctx);
+    assert!(host.is_approved(fingerprint));
+}
+
 #[test]
 fn approval_waits_for_successful_verification_without_executing_the_script() {
     let (_directory, path, mut session) = fixture(b"// synthetic");

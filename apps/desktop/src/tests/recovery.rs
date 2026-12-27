@@ -123,7 +123,75 @@ fn opening_a_corrupt_index_warns_without_touching_the_song() -> std::io::Result<
 }
 
 #[test]
-fn unchanged_save_as_moves_the_offer_and_clean_quit_retires_it()
+fn clean_save_as_recovers_from_the_new_location_and_quit_retires_its_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let original = fs::read(source.join("project.json"))?;
+    let ctx = Context::default();
+
+    for clean_quit in [false, true] {
+        let state = root.path().join(format!("state-{clean_quit}"));
+        let restart =
+            || Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+        let mut app = restart();
+        app.dispatch(Action::Transition(Transition::Open(source.clone())), &ctx);
+        let first = root.path().join(format!("First copy {clean_quit}.nota"));
+        assert!(app.save_to(&ctx, &first, false));
+        assert!(!app.dirty());
+        assert_eq!(app.path(), Some(first.canonicalize()?.as_path()));
+        let copy = root.path().join(format!("New location {clean_quit}.nota"));
+        assert!(app.save_to(&ctx, &copy, false));
+        assert!(!app.dirty());
+        assert_eq!(app.path(), Some(copy.canonicalize()?.as_path()));
+        assert_eq!(
+            fs::read(first.join("project.json"))?,
+            fs::read(copy.join("project.json"))?
+        );
+        if clean_quit {
+            let workspace = app.workspace.as_ref().unwrap();
+            assert!(
+                !app.recovery
+                    .as_mut()
+                    .unwrap()
+                    .autosave(workspace.session.document(), workspace.path())?,
+                "Save As must already have captured this copy"
+            );
+            app.dispatch(Action::Transition(Transition::Quit), &ctx);
+            assert!(app.exit_approved);
+            eframe::App::on_exit(&mut app, None);
+        }
+        drop(app);
+
+        let mut reopened = restart();
+        if clean_quit {
+            assert!(reopened.recovery_offer.is_none());
+            assert!(!matches!(reopened.modal, Some(Modal::Recovery)));
+        } else {
+            assert!(matches!(reopened.modal.take(), Some(Modal::Recovery)));
+            let offer = reopened.recovery_offer.as_ref().unwrap();
+            assert_eq!(
+                offer.original_path.as_deref(),
+                Some(copy.canonicalize()?.as_path())
+            );
+            let restored = root.path().join("Restored copy.nota");
+            reopened.dispatch(
+                Action::Transition(Transition::Restore(restored.clone())),
+                &ctx,
+            );
+            assert!(reopened.dirty());
+            assert_eq!(
+                ProjectDocument::open(&restored)?.manifest()["tracks"][0]["volume"],
+                0.5
+            );
+        }
+    }
+    assert_eq!(fs::read(source.join("project.json"))?, original);
+    Ok(())
+}
+
+#[test]
+fn clean_quit_keeps_an_unreviewed_offer_with_unsaved_edits()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let source = project_at(root.path())?;
@@ -132,40 +200,118 @@ fn unchanged_save_as_moves_the_offer_and_clean_quit_retires_it()
     let restart =
         || Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
     let mut app = restart();
-    app.perform(Transition::Open(source.clone()), &ctx);
+    app.dispatch(Action::Transition(Transition::Open(source.clone())), &ctx);
     let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
     app.dispatch(
         Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),
         &ctx,
     );
-    app.autosave_at = Some(Instant::now());
-    app.tick(&ctx);
-    let copy = root.path().join("New location.nota");
-    assert!(app.save_to(&ctx, &copy, false));
-    assert!(!app.dirty());
+    eframe::App::on_exit(&mut app, None);
     drop(app);
+
     let mut reopened = restart();
-    let offer = reopened
-        .recovery_offer
-        .as_ref()
-        .expect("crash candidate for the copy");
-    assert_eq!(
-        offer.original_path.as_deref(),
-        Some(copy.canonicalize()?.as_path())
+    assert!(reopened.recovery_offer.is_some());
+    assert!(!reopened.dirty());
+    reopened.dispatch(Action::Transition(Transition::Quit), &ctx);
+    assert!(reopened.exit_approved);
+    eframe::App::on_exit(&mut reopened, None);
+    drop(reopened);
+
+    let mut reopened = restart();
+    assert!(matches!(reopened.modal.take(), Some(Modal::Recovery)));
+    let restored = root.path().join("Restored edits.nota");
+    reopened.dispatch(
+        Action::Transition(Transition::Restore(restored.clone())),
+        &ctx,
     );
     assert_eq!(
-        ProjectDocument::open(offer.bundle_path())?.manifest()["tracks"][0]["volume"],
+        ProjectDocument::open(&restored)?.manifest()["tracks"][0]["volume"],
         0.25
     );
     assert_eq!(
         ProjectDocument::open(&source)?.manifest()["tracks"][0]["volume"],
         0.5
     );
-    assert!(reopened.dismiss_offer());
-    reopened.perform(Transition::Quit, &ctx);
-    eframe::App::on_exit(&mut reopened, None);
-    drop(reopened);
-    assert!(restart().recovery_offer.is_none());
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn blocked_script_sidecar_warns_and_keeps_the_last_saved_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+    let target = root.path().join("Versioned.nota");
+    assert!(app.save_to(&ctx, &target, true));
+    assert!(app.workspace.as_ref().unwrap().working_copy.is_some());
+    let manifest = fs::read(target.join("project.json"))?;
+    let history = ndms_history::read_history(&target)?;
+    assert_eq!(history.versions.len(), 1);
+
+    app.dispatch(put_tool("// synthetic\r\n"), &ctx);
+    assert!(app.dirty());
+    let blocked = target.join(format!("scripting/{TOOL_ID}.js"));
+    fs::create_dir_all(&blocked)?;
+    fs::write(blocked.join("opaque"), b"previous companion data")?;
+    // Capture the obstructed generation so the save reaches the sidecar writer.
+    app.workspace.as_mut().unwrap().working_copy = Some(ndms_history::WorkingCopy::from_saved(
+        &ProjectDocument::open(&target)?,
+    )?);
+
+    app.dispatch(Action::Save, &ctx);
+    let notice = app.notice.as_ref().unwrap();
+    assert!(notice.error, "{}", notice.message);
+    assert!(
+        notice
+            .message
+            .contains("unsafe bundle path or filesystem entry")
+            && notice.message.contains(&format!("scripting/{TOOL_ID}.js")),
+        "{}",
+        notice.message
+    );
+    assert!(app.dirty());
+    assert_eq!(fs::read(target.join("project.json"))?, manifest);
+    assert_eq!(ndms_history::read_history(&target)?, history);
+    assert_eq!(
+        fs::read(blocked.join("opaque"))?,
+        b"previous companion data"
+    );
+    Ok(())
+}
+
+#[test]
+fn recovered_script_keeps_its_bytes_and_requires_fresh_approval()
+-> Result<(), Box<dyn std::error::Error>> {
+    const SOURCE: &str = "on('transportStart', () => {});\r\n";
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let state = root.path().join("state");
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![],
+        Some(source.clone()),
+        Some(state.clone()),
+        Default::default(),
+    );
+    app.dispatch(put_tool(SOURCE), &ctx);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    let mut reopened = Desktop::initialize(&ctx, vec![], None, Some(state), Default::default());
+    assert!(matches!(reopened.modal.take(), Some(Modal::Recovery)));
+    let restored = root.path().join("Recovered script.nota");
+    reopened.dispatch(
+        Action::Transition(Transition::Restore(restored.clone())),
+        &ctx,
+    );
+    assert!(reopened.dirty());
+    let file = format!("scripting/{TOOL_ID}.js");
+    assert_eq!(fs::read(restored.join(&file))?, SOURCE.as_bytes());
+    assert!(!source.join(file).exists());
+    scripting::assert_recovered_script_requires_approval(&mut reopened, &ctx, SOURCE);
     Ok(())
 }
 

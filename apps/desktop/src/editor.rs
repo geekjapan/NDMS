@@ -17,7 +17,7 @@ use crate::arrangement::{
     Selection, audio_trim_supported, clip_document, clip_id, delete_pressed, grid_step, midi_loop,
     nudge_beat, snap_beat,
 };
-use crate::song::{Assets, Clip, ClipContent, Song, Track, array};
+use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::*;
 
 const PIANO_GUTTER: f32 = 44.0;
@@ -39,6 +39,8 @@ pub(crate) struct Editor {
     target: Option<ClipId>,
     note: Option<NoteId>,
     note_index: usize,
+    note_copy: Option<PendingNoteCopy>,
+    duplicate_feedback: Option<&'static str>,
     drag: Option<NoteDrag>,
     first: f64,
     anchor: f64,
@@ -63,6 +65,12 @@ struct SelectedClip<'a> {
     data: &'a Value,
     song: &'a Song,
     session: &'a ProjectSession,
+}
+
+struct PendingNoteCopy {
+    before: Stamp,
+    index: usize,
+    value: Value,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +192,8 @@ impl Editor {
         if self.target != Some(id) {
             self.target = Some(id);
             self.note = None;
+            self.note_copy = None;
+            self.duplicate_feedback = None;
             self.drag = None;
             self.warp_drag = None;
             self.first = 0.0;
@@ -205,6 +215,15 @@ impl Editor {
             || ui.input(|input| input.key_pressed(Key::Escape))
         {
             self.drag = None;
+        }
+        if let Some(copy) = self.note_copy.take() {
+            let after = target.session.stamp();
+            if after.generation == copy.before.generation
+                && copy.before.revision.checked_add(1) == Some(after.revision)
+                && target.data["notes"][copy.index] == copy.value
+            {
+                self.select_note(target, copy.index);
+            }
         }
         self.update_note_index(target);
         let mut commands = Vec::new();
@@ -256,6 +275,7 @@ impl Editor {
                 self.note_index = index;
             } else {
                 self.note = None;
+                self.duplicate_feedback = None;
             }
         }
     }
@@ -263,6 +283,7 @@ impl Editor {
     fn select_note(&mut self, target: SelectedClip<'_>, index: usize) {
         self.note = target.session.note_id(target.id, index);
         self.note_index = index;
+        self.duplicate_feedback = None;
         self.pattern_pitch = None;
     }
 
@@ -288,6 +309,7 @@ impl Editor {
         };
         let mut requested_fold = folded;
         let mut add_note = false;
+        let mut duplicate = false;
         ui.horizontal_wrapped(|ui| {
             if ui.button("Octave −").clicked() {
                 self.high = self.high.saturating_sub(12);
@@ -321,6 +343,13 @@ impl Editor {
                 self.zoom *= 1.45;
             }
             add_note = ui.button("Add note").clicked();
+            duplicate = ui
+                .add_enabled(
+                    self.note.is_some() && self.drag.is_none(),
+                    egui::Button::new("Duplicate note"),
+                )
+                .on_hover_text("Duplicate the selected note (Ctrl+D or Cmd+D in the piano roll)")
+                .clicked();
             ui.menu_button("Clip", |ui| self.midi_properties(ui, target, out));
         });
         let fold_shortcut = self.drag.is_none()
@@ -356,9 +385,15 @@ impl Editor {
         if self.note.is_some() {
             self.note_properties(ui, target, out);
         } else {
-            ui.label(secondary(
-                "Double-click to add a note. Drag its right edge to resize.",
-            ));
+            // Reserve the same row as the note controls so selecting a note does not shift the grid.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(secondary(
+                    "Double-click to add a note. Drag its right edge to resize.",
+                ));
+            });
+        }
+        if let Some(message) = self.duplicate_feedback {
+            ui.label(secondary(message));
         }
         let height = ui.available_height().clamp(82.0, 520.0);
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -599,9 +634,33 @@ impl Editor {
                     self.select_note(target, index);
                 } else {
                     self.note = None;
+                    self.duplicate_feedback = None;
                 }
                 response.request_focus();
             }
+        }
+        if response.has_focus()
+            && ui.memory(|memory| memory.is_above_modal_layer(response.layer_id))
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
+            duplicate |= duplicate_pressed(ui);
+        }
+        if duplicate {
+            self.duplicate_feedback = match self.note {
+                None => Some("Select a note to duplicate."),
+                Some(_) if self.drag.is_some() || !out.is_empty() => {
+                    Some("Finish the current note edit before duplicating.")
+                }
+                Some(note) => match self.duplicate_note(target, notes, note, out) {
+                    Ok(()) => {
+                        response.request_focus();
+                        None
+                    }
+                    Err(message) => Some(message),
+                },
+            };
+            ui.ctx().request_repaint();
+            return;
         }
         if response.has_focus() {
             painter.rect_stroke(area, 3.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
@@ -625,6 +684,7 @@ impl Editor {
                 if delete_pressed(ui) {
                     out.push(Command::DeleteNote { note });
                     self.note = None;
+                    self.duplicate_feedback = None;
                 }
                 for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
                     if consume(ui, key) {
@@ -657,6 +717,47 @@ impl Editor {
                 out.push(self.create_note(target, self.anchor, insertion));
             }
         }
+    }
+
+    fn duplicate_note(
+        &mut self,
+        target: SelectedClip<'_>,
+        notes: &[Note],
+        note: NoteId,
+        out: &mut Vec<Command>,
+    ) -> Result<(), &'static str> {
+        let original = &notes[self.note_index];
+        let mut value = target.data["notes"][self.note_index].clone();
+        let length = value["length"]
+            .as_f64()
+            .filter(|length| length.is_finite() && *length > 0.0)
+            .ok_or("The selected note has no valid length.")?;
+        let step = grid_step(
+            &target.song.meter,
+            target.clip.start + original.start,
+            self.zoom,
+        );
+        let start = original.start + length.max(step);
+        let end = start + length;
+        if start < 0.0 || end > source_length(target) + 1e-9 {
+            return Err("The duplicate would extend past the MIDI clip.");
+        }
+        if notes.iter().enumerate().any(|(index, other)| {
+            index != self.note_index
+                && other.pitch == original.pitch
+                && other.start < end - 1e-9
+                && other.end > start + 1e-9
+        }) {
+            return Err("The duplicate would overlap a note at the same pitch.");
+        }
+        value["start"] = serde_json::json!(start);
+        self.note_copy = Some(PendingNoteCopy {
+            before: target.session.stamp(),
+            index: notes.len(),
+            value,
+        });
+        out.push(Command::DuplicateNote { note, start });
+        Ok(())
     }
 
     fn snap(&self, target: SelectedClip<'_>, local: f64) -> f64 {
@@ -1382,6 +1483,28 @@ fn consume(ui: &Ui, key: Key) -> bool {
     ui.input_mut(|input| input.consume_key(Modifiers::NONE, key))
 }
 
+fn duplicate_pressed(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key: Key::D,
+                pressed: true,
+                modifiers,
+                repeat,
+                ..
+            } = event
+                && modifiers.matches_exact(Modifiers::COMMAND)
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
+        });
+        pressed
+    })
+}
+
 fn number(value: &Value, default: f64) -> f64 {
     value
         .as_f64()
@@ -1638,6 +1761,146 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn duplicate_shortcut_copies_expression_selects_copy_and_undoes_linked_source() {
+        let (source, ctx) = fixture();
+        let mut manifest = source.document().manifest().clone();
+        let original = json!({
+            "pitch": 60, "start": 1, "length": 0.5, "velocity": 0.8,
+            "mpe": {"bend": [0.0, 0.1, 0.25, -0.2], "pressure": [0.0, 0.8]},
+            "articulation": 1
+        });
+        manifest["tracks"][0]["articulationMap"] =
+            json!({"articulations": [{"id": 1, "name": "Staccato"}]});
+        let preceding = json!({"pitch": 60, "start": 0.5, "length": 0.5, "velocity": 0.7});
+        manifest["tracks"][0]["midiClips"] = json!([
+            {"startBeat": 0, "lengthBeats": 2, "clipSourceId": 7, "notes": [original, preceding]},
+            {"startBeat": 2, "lengthBeats": 4, "clipSourceId": 7, "notes": [original, preceding]},
+            {"startBeat": 6, "lengthBeats": 2, "notes": [original.clone()]}
+        ]);
+        let mut session = ProjectSession::new(source.document().with_manifest(manifest).unwrap());
+        let before = session.document().manifest().clone();
+        let assets = Assets::load(session.document(), &ctx);
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        let peer = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+        let note = session.note_id(clip, 0).unwrap();
+        let mut editor = Editor::default();
+        let mut frame_number = 0;
+        let mut frame = |session: &ProjectSession, events| {
+            frame_number += 1;
+            edit_frame(
+                &ctx,
+                frame_number,
+                &mut editor,
+                session,
+                &Song::read(session, &assets),
+                &assets,
+                Selection {
+                    track,
+                    clip: Some(0),
+                },
+                events,
+            )
+        };
+        let shortcut = |modifiers| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| Event::Key {
+                    key: Key::D,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect()
+        };
+        let (initial, edits) = frame(&session, shortcut(Modifiers::COMMAND));
+        assert!(edits.is_empty());
+        let tone = track_color(Song::read(&session, &assets).tracks[0].color).gamma_multiply(0.8);
+        let anchor = initial
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == tone => Some(rect.rect.center()),
+                _ => None,
+            })
+            .expect("visible MIDI note");
+        frame(
+            &session,
+            vec![Event::PointerMoved(anchor), click(anchor, true)],
+        );
+        frame(&session, vec![click(anchor, false)]);
+
+        for modifiers in [Modifiers::NONE, Modifiers::COMMAND | Modifiers::SHIFT] {
+            assert!(frame(&session, shortcut(modifiers)).1.is_empty());
+        }
+        let assert_feedback = |output: &egui::FullOutput, message: &str| {
+            let texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(texts.contains(&message), "missing {message:?} in {texts:?}");
+        };
+        frame(&session, vec![press(Key::PageDown)]);
+        assert!(frame(&session, shortcut(Modifiers::COMMAND)).1.is_empty());
+        assert_feedback(
+            &frame(&session, Vec::new()).0,
+            "The duplicate would overlap a note at the same pitch.",
+        );
+        frame(&session, vec![press(Key::PageUp)]);
+        let grid_focus = ctx.memory(|memory| memory.focused()).expect("focused grid");
+        ctx.memory_mut(|memory| memory.surrender_focus(grid_focus));
+        assert!(frame(&session, shortcut(Modifiers::COMMAND)).1.is_empty());
+        ctx.memory_mut(|memory| memory.request_focus(grid_focus));
+
+        let (_, edits) = frame(&session, shortcut(Modifiers::COMMAND | Modifiers::MAC_CMD));
+        session.apply_manual(session.stamp(), &edits).unwrap();
+        let duplicate = session
+            .note_id(clip, 2)
+            .expect("focused shortcut duplicated the note");
+        let peer_duplicate = session
+            .note_id(peer, 2)
+            .expect("linked source received the copy");
+        assert_ne!(duplicate, note);
+        assert_ne!(duplicate, peer_duplicate);
+        let mut expected = before.clone();
+        let mut copy = original.clone();
+        copy["start"] = json!(1.5);
+        for index in 0..2 {
+            expected["tracks"][0]["midiClips"][index]["notes"] = json!([original, preceding, copy]);
+        }
+        assert_eq!(session.document().manifest(), &expected);
+
+        assert!(
+            frame(&session, shortcut(Modifiers::COMMAND | Modifiers::CTRL))
+                .1
+                .is_empty()
+        );
+        assert_feedback(
+            &frame(&session, Vec::new()).0,
+            "The duplicate would extend past the MIDI clip.",
+        );
+        assert_eq!(
+            frame(&session, vec![press(Key::ArrowUp)]).1,
+            vec![Command::SetNotePitch {
+                note: duplicate,
+                pitch: 61
+            }],
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(session.note_id(clip, 0), Some(note));
+        assert!(session.note_id(clip, 2).is_none());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &expected);
+        assert_eq!(session.note_id(clip, 2), Some(duplicate));
     }
 
     #[test]
@@ -2865,7 +3128,39 @@ mod tests {
                 .is_empty()
         );
         let moved = anchor + vec2(note_rect.width(), -PITCH_ROW);
-        assert!(frame(vec![Event::PointerMoved(moved)]).1.is_empty());
+        let (preview, commands) = frame(vec![Event::PointerMoved(moved)]);
+        assert!(commands.is_empty());
+        let ghost = |frame: &egui::FullOutput| {
+            frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == AMBER_WELL && rect.rect.contains(moved))
+        })
+        };
+        assert!(ghost(&preview));
+        let (cancelled, commands) = frame(vec![press(Key::Escape)]);
+        assert!(commands.is_empty());
+        assert!(!ghost(&cancelled));
+        assert!(cancelled.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == AMBER && rect.rect == note_rect)
+        }));
+        assert!(frame(vec![click(moved, false)]).1.is_empty());
+        assert!(!session.can_undo());
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = tmp.path().join("cancelled.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        assert_eq!(
+            ProjectDocument::open(&saved).unwrap().manifest()["tracks"][0]["midiClips"][0]["notes"],
+            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
+        );
+
+        assert!(
+            frame(vec![Event::PointerMoved(anchor), click(anchor, true)])
+                .1
+                .is_empty()
+        );
+        for step in 1..=100 {
+            let point = anchor.lerp(moved, step as f32 / 100.0);
+            assert!(frame(vec![Event::PointerMoved(point)]).1.is_empty());
+        }
         let (_, edits) = frame(vec![click(moved, false)]);
         assert_eq!(
             edits,
@@ -2884,9 +3179,10 @@ mod tests {
             61
         );
         session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
         assert_eq!(
-            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][0]["start"],
-            1
+            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"],
+            ProjectDocument::open(&saved).unwrap().manifest()["tracks"][0]["midiClips"][0]["notes"]
         );
     }
 }

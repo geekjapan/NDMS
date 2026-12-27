@@ -14,6 +14,9 @@ pub(super) mod generated;
 
 mod library;
 
+#[cfg(test)]
+mod http_tests;
+
 use directory::Directory;
 use library::{Entry, Scan};
 

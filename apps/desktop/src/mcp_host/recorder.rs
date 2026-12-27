@@ -143,3 +143,81 @@ impl Review {
         (true, None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_host::appearance::http_tests;
+    use ndms_project::ProjectDocument;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn loop_record_mode_http_waits_for_owner_and_keeps_the_project_clean() {
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let document = ProjectDocument::new();
+        let manifest = document.manifest().clone();
+        let mut app = http_tests::start(&ctx, fixture.path(), "core", document);
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let tool = "set_loop_record_mode";
+        let args = json!({"replace":true});
+        let no_review = |app: &mut crate::Desktop| assert!(app.mcp.host.recorder.0.is_none());
+        let transport = |app: &mut crate::Desktop| {
+            http_tests::result(&http_tests::call(
+                app,
+                &ctx,
+                "get_transport",
+                json!({}),
+                no_review,
+            ))
+        };
+
+        assert!(!http_tests::publishes(&mut app, tool));
+        http_tests::assert_disabled(&http_tests::call(
+            &mut app,
+            &ctx,
+            tool,
+            args.clone(),
+            no_review,
+        ));
+        app.mcp.host.allow_recorder = true;
+        assert!(http_tests::publishes(&mut app, tool));
+
+        for approve in [false, true] {
+            let mut reviewed = false;
+            let reply = http_tests::call(&mut app, &ctx, tool, args.clone(), |app| {
+                if let Some(pending) = app.mcp.host.recorder.0.take() {
+                    assert!(!reviewed);
+                    reviewed = true;
+                    assert_eq!(
+                        pending.request.action(),
+                        &HostAction::Recorder(RecorderAction::SetLoopRecordMode { replace: true })
+                    );
+                    assert!(!app.recording.loop_record_replace());
+                    if approve {
+                        app.approve_mcp_recording(&ctx, pending.request);
+                    } else {
+                        pending.request.finish(Err(HostRequestError::Denied), stamp);
+                    }
+                }
+            });
+            assert!(reviewed);
+            if approve {
+                assert_eq!(http_tests::result(&reply), Value::Null);
+            } else {
+                http_tests::assert_declined(&reply);
+            }
+            let state = transport(&mut app);
+            assert_eq!(state["loopRecordReplace"], approve);
+            assert_eq!(state["playing"], false);
+        }
+
+        app.mcp.host.allow_recorder = false;
+        assert!(!http_tests::publishes(&mut app, tool));
+        assert_eq!(transport(&mut app)["loopRecordReplace"], true);
+        assert!(!app.recording.busy());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &manifest);
+    }
+}

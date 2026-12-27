@@ -45,6 +45,71 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::mcp_host::appearance::http_tests;
+
+    #[test]
+    fn desktop_script_drafts_http_stage_and_revoke_without_editing_the_project() {
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = eframe::egui::Context::default();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":0,"name":"Synthetic","devices":[{"builtinKind":28}]}]
+            }))
+            .unwrap();
+        let manifest = document.manifest().clone();
+        let mut app = http_tests::start(&ctx, fixture.path(), "scripting", document);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let patch = "draft_tool_patch";
+        let device = "draft_custom_device";
+        let patch_args = json!({
+            "patch":json!({
+                "format":"nota.patch","formatVersion":1,"kind":"tool",
+                "blocks":[{"id":"run","type":"event.run"}],"wires":[]
+            }).to_string()
+        });
+        let device_args = json!({
+            "trackId":track,
+            "deviceIndex":0,
+            "source":"export default device({process(l, r) { return [l * 0.5, r * 0.5]; }});"
+        });
+        let request =
+            |app: &mut crate::Desktop, name, args| http_tests::call(app, &ctx, name, args, |_| {});
+
+        for (name, args) in [(patch, &patch_args), (device, &device_args)] {
+            assert!(!http_tests::publishes(&mut app, name));
+            http_tests::assert_disabled(&request(&mut app, name, args.clone()));
+        }
+        app.mcp.host.script_drafts = true;
+        assert!(http_tests::publishes(&mut app, patch));
+        assert!(http_tests::publishes(&mut app, device));
+        let draft = http_tests::result(&request(&mut app, patch, patch_args.clone()));
+        let id = draft.as_str().unwrap();
+        assert!(app.scripts.has_mcp_draft(id));
+
+        assert_eq!(
+            http_tests::result(&request(&mut app, device, device_args.clone())),
+            "Draft saved: the user reviews and applies it in the device's editor."
+        );
+        for (name, args) in [(patch, &patch_args), (device, &device_args)] {
+            let duplicate = request(&mut app, name, args.clone());
+            assert_eq!(duplicate["result"]["isError"], true, "{duplicate}");
+        }
+
+        app.mcp.host.script_drafts = false;
+        assert!(!http_tests::publishes(&mut app, patch));
+        http_tests::assert_disabled(&request(&mut app, device, device_args.clone()));
+        assert!(!app.scripts.has_mcp_draft(id));
+        app.mcp.host.script_drafts = true;
+        http_tests::result(&request(&mut app, device, device_args));
+
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &manifest);
+        assert!(!session.can_undo());
+    }
 
     #[test]
     fn script_tools_mcp_dsp_proposal_checks_target_and_stays_inert() {

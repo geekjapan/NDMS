@@ -76,6 +76,11 @@ pub(crate) struct StudioSlots {
 }
 
 impl StudioState {
+    #[cfg(test)]
+    pub(crate) fn select_slot_for_test(&mut self, stamp: Stamp, track: TrackId, scene: usize) {
+        self.selection = Some((stamp, authoring::Target::Slot { track, scene }));
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn mcp_selection(&self, session: &ProjectSession) -> Value {
         if let Some((stamp, target)) = self.selection

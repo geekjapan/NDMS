@@ -9,6 +9,55 @@ use serde_json::{Value, json};
 
 use super::*;
 
+#[test]
+fn session_selection_http_shares_only_the_current_session_view() {
+    use crate::mcp_host::appearance::http_tests;
+    use ndms_project::ProjectDocument;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["sceneCount"] = json!(2);
+    manifest["tracks"] = json!([{"type":1,"name":"Synthetic MIDI","volume":0.5}]);
+    let document = document.with_manifest(manifest).unwrap();
+    let mut app = http_tests::start(&ctx, fixture.path(), "controllers", document);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let tool = "get_session_selection";
+    let read = |app: &mut Desktop| http_tests::call(app, &ctx, tool, json!({}), |_| {});
+    let none = json!({"kind":"none","track":null,"scene":null});
+
+    app.view = View::Session;
+    app.studio.select_slot_for_test(stamp, track, 1);
+    assert!(!http_tests::publishes(&mut app, tool));
+    http_tests::assert_disabled(&read(&mut app));
+
+    app.mcp.host.controllers.share = true;
+    assert!(http_tests::publishes(&mut app, tool));
+    assert_eq!(
+        http_tests::result(&read(&mut app)),
+        json!({"kind":"slot","track":track,"scene":1})
+    );
+    app.view = View::Arrangement;
+    assert_eq!(http_tests::result(&read(&mut app)), none);
+    app.view = View::Session;
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+    app.dispatch(
+        crate::Action::Commands(vec![ndms_session::Command::SetVolume {
+            track,
+            value: 0.25,
+        }]),
+        &ctx,
+    );
+    assert_eq!(http_tests::result(&read(&mut app)), none);
+    app.mcp.host.controllers.share = false;
+    assert!(!http_tests::publishes(&mut app, tool));
+    http_tests::assert_disabled(&read(&mut app));
+}
+
 fn tick(app: &mut Desktop, ctx: &Context) {
     let workspace = app.workspace.as_mut().unwrap();
     let selected = workspace.selected_track();

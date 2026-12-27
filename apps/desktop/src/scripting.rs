@@ -1232,6 +1232,8 @@ impl ScriptPanel {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::assert_recovered_script_requires_approval;
 
 #[cfg(test)]
 mod mcp_tests;

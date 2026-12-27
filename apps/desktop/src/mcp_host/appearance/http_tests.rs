@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpStream,
+    net::{SocketAddr, TcpStream},
     thread,
     time::{Duration, Instant},
 };
@@ -40,27 +40,14 @@ pub(in crate::mcp_host) fn call(
 ) -> Value {
     app.sync_mcp_grants().unwrap();
     let address = app.mcp.server.as_ref().unwrap().local_addr();
-    assert!(address.ip().is_loopback());
     let timeout = Duration::from_secs(10);
     thread::scope(|scope| {
         let handle = scope.spawn(move || {
-            let body =
-                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":arguments}})
-                    .to_string();
-            let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
-            stream.set_read_timeout(Some(timeout)).unwrap();
-            stream.set_write_timeout(Some(timeout)).unwrap();
-            write!(
-                stream,
-                "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
+            request(
+                address,
+                "tools/call",
+                json!({"name":tool,"arguments":arguments}),
             )
-            .unwrap();
-            let mut reply = String::new();
-            stream.read_to_string(&mut reply).unwrap();
-            let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
-            assert!(headers.starts_with("HTTP/1.1 200"), "{tool}: {headers}");
-            serde_json::from_str(body).unwrap()
         });
         let deadline = Instant::now() + timeout;
         while !handle.is_finished() && Instant::now() < deadline {
@@ -70,6 +57,36 @@ pub(in crate::mcp_host) fn call(
         }
         handle.join().unwrap()
     })
+}
+
+pub(in crate::mcp_host) fn request(address: SocketAddr, method: &str, params: Value) -> Value {
+    assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
+    let timeout = Duration::from_secs(10);
+    let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+    let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"), "{method}: {headers}");
+    serde_json::from_str(body).unwrap()
+}
+
+pub(in crate::mcp_host) fn publishes(app: &mut Desktop, name: &str) -> bool {
+    app.sync_mcp_grants().unwrap();
+    let address = app.mcp.server.as_ref().unwrap().local_addr();
+    request(address, "tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == name)
 }
 
 pub(in crate::mcp_host) fn result(reply: &Value) -> Value {

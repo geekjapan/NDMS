@@ -1,36 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{
-    fs,
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
-    thread,
-    time::{Duration, Instant},
-};
+use std::fs;
 
 use ndms_mcp::Toolsets;
+use ndms_media::Audio;
 use ndms_session::Command;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::mcp_host::appearance::http_tests;
 
-fn http(address: SocketAddr, method: &str, params: Value) -> Value {
-    let timeout = Duration::from_secs(5);
-    let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
-    stream.set_read_timeout(Some(timeout)).unwrap();
-    let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-    write!(
-        stream,
-        "POST / HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
-    serde_json::from_str(body).unwrap()
-}
+const SAMPLE_A: &str = "samples/0123456789abcdef0123456789abcdef.wav";
+const SAMPLE_B: &str = "samples/11111111111111111111111111111111.wav";
 
 #[derive(Clone, Copy)]
 enum Decision<'a> {
@@ -46,39 +27,18 @@ fn call(
     arguments: Value,
     decision: Decision<'_>,
 ) -> Value {
-    // Publish grant changes before the HTTP thread can read the tool list.
-    app.sync_mcp_grants().unwrap();
-    let address = app.mcp.server.as_ref().unwrap().local_addr();
-    thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            http(
-                address,
-                "tools/call",
-                json!({"name":tool,"arguments":arguments}),
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !handle.is_finished() && Instant::now() < deadline {
-            app.tick_mcp(ctx);
-            if let Some(request) = app.mcp.host.history.pending.take() {
-                match decision {
-                    Decision::Decline => {
-                        let stamp = app.workspace.as_ref().unwrap().session.stamp();
-                        request.finish(Err(HostRequestError::Denied), stamp);
-                    }
-                    Decision::Apply(path) => app.apply_mcp_history(ctx, request, path),
-                    Decision::None => panic!("unexpected request queued"),
+    http_tests::call(app, ctx, tool, arguments, |app| {
+        if let Some(request) = app.mcp.host.history.pending.take() {
+            match decision {
+                Decision::Decline => {
+                    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+                    request.finish(Err(HostRequestError::Denied), stamp);
                 }
+                Decision::Apply(path) => app.apply_mcp_history(ctx, request, path),
+                Decision::None => panic!("unexpected request queued"),
             }
-            thread::sleep(Duration::from_millis(2));
         }
-        handle.join().unwrap()
     })
-}
-
-fn result(reply: Value) -> Value {
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
-    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 fn error_contains(reply: Value, text: &str) {
@@ -100,20 +60,57 @@ fn start(app: &mut Desktop, ctx: &Context, shared: bool, allow_requests: bool) {
     app.tick_mcp(ctx);
 }
 
+fn open(ctx: &Context, source: &Path) -> Desktop {
+    crate::theme::install_offscreen(ctx, false);
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::open(source).unwrap(), ctx);
+    app
+}
+
+fn assert_history_tools(app: &mut Desktop, shared: bool, review: bool) {
+    app.sync_mcp_grants().unwrap();
+    let address = app.mcp.server.as_ref().unwrap().local_addr();
+    let list = http_tests::request(address, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    for (name, enabled) in [
+        ("list_versions", shared),
+        ("save_version", review),
+        ("annotate_version", review),
+        ("switch_version", review),
+    ] {
+        assert_eq!(
+            tools.iter().any(|tool| tool["name"] == name),
+            enabled,
+            "{name}"
+        );
+    }
+}
+
 fn fixture(root: &Path) -> (PathBuf, String, String) {
-    let document = ProjectDocument::new();
-    let mut manifest = document.manifest().clone();
-    manifest["tracks"] = json!([{"name":"Track","type":0,"volume":0.75}]);
+    let input = root.join("input.nota");
+    fs::create_dir_all(input.join("samples")).unwrap();
+    for (sample, level) in [(SAMPLE_A, 0.25), (SAMPLE_B, 0.5)] {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[level, -level], [0.0, 0.0]],
+        }
+        .write_wav(&input.join(sample))
+        .unwrap();
+    }
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{
+        "name":"Track","type":0,"volume":0.75,
+        "audioClips":[{"startBeat":0,"lengthFrames":2,"sample":SAMPLE_A}]
+    }]);
+    fs::write(input.join("project.json"), manifest.to_string()).unwrap();
+    let document = ProjectDocument::open(&input).unwrap();
     let first = root.join("first.nota");
-    let a = ndms_history::save_version(
-        &document.with_manifest(manifest.clone()).unwrap(),
-        &first,
-        Some("/private/synthetic/absolute-note"),
-    )
-    .unwrap();
+    let a = ndms_history::save_version(&document, &first, Some("/private/synthetic/absolute-note"))
+        .unwrap();
     let a_id = ndms_history::read_history(a.root()).unwrap().head.unwrap();
     manifest = a.manifest().clone();
     manifest["tracks"][0]["volume"] = json!(0.25);
+    manifest["tracks"][0]["audioClips"][0]["sample"] = json!(SAMPLE_B);
     let second = root.join("second.nota");
     ndms_history::save_version(
         &a.with_manifest(manifest).unwrap(),
@@ -125,26 +122,45 @@ fn fixture(root: &Path) -> (PathBuf, String, String) {
     (second, a_id, b_id)
 }
 
+fn assert_media(bundle: &Path, active: &str) {
+    let document = ProjectDocument::open(bundle).unwrap();
+    assert_eq!(
+        document.manifest()["tracks"][0]["audioClips"][0]["sample"],
+        active
+    );
+    for (sample, level) in [(SAMPLE_A, 0.25), (SAMPLE_B, 0.5)] {
+        let file = document.resolve_sample(sample).unwrap();
+        assert!(file.starts_with(bundle.canonicalize().unwrap()));
+        let wav = Audio::read(&file).unwrap();
+        assert_eq!(wav.sample_rate, 48_000);
+        assert_eq!(wav.frames, [[level, -level], [0.0, 0.0]]);
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     let temp = tempfile::tempdir().unwrap();
     let (source, a_id, b_id) = fixture(temp.path());
     let ctx = Context::default();
-    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    let mut app = open(&ctx, &source);
     start(&mut app, &ctx, false, false);
-    let address = app.mcp.server.as_ref().unwrap().local_addr();
-    let list = http(address, "tools/list", json!({}));
-    assert!(
-        !list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "list_versions")
-    );
+    assert_history_tools(&mut app, false, false);
 
     app.mcp.host.history.share = true;
-    let visible = result(call(
+    assert_history_tools(&mut app, true, false);
+    for (name, args) in [
+        ("save_version", json!({"note":"Blocked"})),
+        (
+            "annotate_version",
+            json!({"versionId":b_id,"label":"Blocked"}),
+        ),
+        ("switch_version", json!({"versionId":a_id})),
+    ] {
+        let reply = call(&mut app, &ctx, name, args, Decision::None);
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    let visible = http_tests::result(&call(
         &mut app,
         &ctx,
         "list_versions",
@@ -160,6 +176,7 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     assert!(!visible.to_string().contains(source.to_str().unwrap()));
 
     app.mcp.host.history.allow_requests = true;
+    assert_history_tools(&mut app, true, true);
     let index = ndms_history::read_history(&source).unwrap();
     error_contains(
         call(
@@ -172,7 +189,7 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
         "declined",
     );
     assert_eq!(ndms_history::read_history(&source).unwrap(), index);
-    let annotated = result(call(
+    let annotated = http_tests::result(&call(
         &mut app,
         &ctx,
         "annotate_version",
@@ -182,8 +199,18 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     assert_eq!(annotated["label"], "Label");
     assert!(annotated["note"].is_null());
     assert_eq!(annotated["starred"], true);
+    let persisted = ndms_history::read_history(&source).unwrap();
+    let version = persisted
+        .versions
+        .iter()
+        .find(|entry| entry.id == b_id)
+        .unwrap();
+    assert_eq!(version.label.as_deref(), Some("Label"));
+    assert_eq!(version.note, None);
+    assert!(version.starred);
     let source_manifest = fs::read(source.join("project.json")).unwrap();
     let source_index = fs::read(source.join(".history/versions.json")).unwrap();
+    assert_media(&source, SAMPLE_B);
 
     let occupied = temp.path().join("occupied.nota");
     fs::create_dir(&occupied).unwrap();
@@ -204,7 +231,7 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     );
 
     let target = temp.path().join("saved.nota");
-    let saved = result(call(
+    let saved = http_tests::result(&call(
         &mut app,
         &ctx,
         "save_version",
@@ -217,11 +244,12 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
         ndms_history::read_history(&target).unwrap().versions.len(),
         2
     );
+    assert_media(&target, SAMPLE_B);
     assert!(app.mcp.server.is_none());
     assert_eq!(app.path().unwrap(), target.canonicalize().unwrap());
     assert!(app.workspace.as_ref().unwrap().working_copy.is_some());
     start(&mut app, &ctx, true, true);
-    let edited = result(call(
+    let edited = http_tests::result(&call(
         &mut app,
         &ctx,
         "annotate_version",
@@ -245,6 +273,7 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     let index = ndms_history::read_history(&target).unwrap();
     assert_eq!(index.versions.len(), 3);
     assert_eq!(index.versions[1].label.as_deref(), Some("Tracked"));
+    assert_media(&target, SAMPLE_B);
     assert_eq!(
         fs::read(source.join("project.json")).unwrap(),
         source_manifest
@@ -260,8 +289,9 @@ fn switch_needs_discard_and_owner_then_opens_a_fresh_editable_branch() {
     let temp = tempfile::tempdir().unwrap();
     let (source, a_id, b_id) = fixture(temp.path());
     let ctx = Context::default();
-    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    let mut app = open(&ctx, &source);
     start(&mut app, &ctx, true, true);
+    let source_index = fs::read(source.join(".history/versions.json")).unwrap();
     let target = temp.path().join("reopened.nota");
     let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
     app.dispatch(
@@ -291,7 +321,7 @@ fn switch_needs_discard_and_owner_then_opens_a_fresh_editable_branch() {
         "declined",
     );
     assert!(app.dirty());
-    let switched = result(call(
+    let switched = http_tests::result(&call(
         &mut app,
         &ctx,
         "switch_version",
@@ -324,4 +354,39 @@ fn switch_needs_discard_and_owner_then_opens_a_fresh_editable_branch() {
         ndms_history::read_history(&target).unwrap().head.as_deref(),
         Some(a_id.as_str())
     );
+    assert_media(&target, SAMPLE_A);
+
+    start(&mut app, &ctx, true, true);
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        crate::Action::Commands(vec![Command::SetVolume {
+            track,
+            value: 0.625,
+        }]),
+        &ctx,
+    );
+    let branch = temp.path().join("branch.nota");
+    let saved = http_tests::result(&call(
+        &mut app,
+        &ctx,
+        "save_version",
+        json!({"note":"Branched from A"}),
+        Decision::Apply(Some(&branch)),
+    ));
+    assert_eq!(saved["parent"], a_id);
+    assert_ne!(saved["id"], b_id);
+    let index = ndms_history::read_history(&branch).unwrap();
+    assert_eq!(index.versions.len(), 3);
+    assert_eq!(index.head.as_deref(), saved["id"].as_str());
+    assert_eq!(index.versions[2].note.as_deref(), Some("Branched from A"));
+    assert_eq!(
+        ProjectDocument::open(&branch).unwrap().manifest()["tracks"][0]["volume"],
+        0.625
+    );
+    assert_media(&branch, SAMPLE_A);
+    assert_eq!(
+        fs::read(source.join(".history/versions.json")).unwrap(),
+        source_index
+    );
+    assert_media(&source, SAMPLE_B);
 }
