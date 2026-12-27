@@ -66,6 +66,31 @@ FUSE を使わない起動は `APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version`
 
 X11 と Wayland（Weston 10）で、ミキサーの分離と復帰、ファイル選択の取消、最大化、全画面、終了を確認した。Weston ではタイトルバーを操作した後に作業領域をクリックしてから F11 を押した。最大化と全画面の切替をそれぞれ 7 回確認した。Xvfb では C と固定版の .NET クライアントからプラグインの編集窓も開閉した。[ABI の測定範囲](README.md#元版クライアントの検証)も参照。
 
+### 日本語入力と読み上げ
+
+[12e48c0](https://github.com/geekjapan/NDMS/commit/12e48c0511c269787377d89169bc87822f83a5e5) の Linux arm64 リリース版を Xvfb と Openbox で動かした。IBus 1.5.27 と Mozc 2.28 を使い、先頭トラックの名前を変更した。ひらがな入力で `nihongo`、Space、Enter と入力して「日本語」に変換し、ダイアログがまだ開いている状態からもう一度 Enter で適用した。[録画](p08-ime.mp4)の後に Undo で `Channel 001` に戻った。表示位置は先頭で止まっていた。音声出力がない環境のため、再生ショートカットの抑制は [egui の入力試験](https://github.com/geekjapan/NDMS/commit/90cec27a91e617a7f9dff42b1c1b5c34c865f5d7) でも確認した。
+
+ゲインにフォーカスを移すと、AT-SPI から現在値 0.75 と範囲 0〜1.5 を取得できた。Orca 43.1 の読み上げ記録は `Channel 001 gain, linear multiplier value 0.75 spin button.` だった。Speech Dispatcher と eSpeak の出力先は ALSA の null デバイスで、聴感は未確認。
+
+### 100 トラックの入力と描画
+
+音声機器とホストの表示を共有しない Linux 環境で、Python 3.11 以上、Xvfb、xauth、Openbox、wmctrl、libX11、libXtst と Mesa の llvmpipe を使う。リポジトリのルートから次のコマンドを実行する。
+
+```sh
+python3 tools/perf/desktop_x11.py target/release/ndms-desktop > /tmp/ndms-x11.json
+```
+
+[測定ツール](../../tools/perf/desktop_x11.py)が一時的な 100 トラックの曲と専用の X サーバーを作成する。Arrangement のミュートを XTest でクリックしてから、ポインターのないミキサー側のボタンが切り替わるまでを 100 回測る。約 1 ms ごとに画素を確認し、昇順で 95 番目を p95 とする。起動時間はプロセスの開始から初回の変更が見えるまで。変更を破棄して終了し、元のファイルが同じことも検査する。
+
+同じバイナリと曲で測定した結果を ms で示す。p95 が 50 ms、または初回の変更が 3,000 ms を超えると JSON を出力して終了コード 1 を返す。
+
+| Docker の CPU 条件 | 初回の変更 | 中央値 | p95 | 最大 | 暫定上限 |
+|---|---:|---:|---:|---:|---|
+| 14 vCPU、追加制限なし | 240.13 | 31.20 | 38.23 | 57.46 | 適合 |
+| 同じ VM で `--cpus 2` | 226.33 | 71.19 | 98.37 | 129.20 | 超過 |
+
+各条件 1 組。X11 の仮想画面を観測しており、実機のディスプレイ遅延や固定版との相対差は含まない。2 CPU 分の割り当てと物理 2 コアの挙動は区別する。バイナリの SHA-256 は `d7923472715f8676bd3671d242487bf1890848c6e92c89f886adfca7c68b8342`。
+
 ## 配布形式ごとの再試験
 
 - [5352d7b](https://github.com/geekjapan/NDMS/commit/5352d7b396c9a421802b267e0d9f711c1a4a4870) の AppImage を arm64 と x86_64 で展開、照合し、一般ユーザーで `--appimage-extract-and-run` を使った。x86_64 の起動部には QEMU を使った。両方で 64、128、512 フレーム処理の基準 PCM が一致し、WAV の取込、保存、再読込と Xvfb での表示、終了を確認した。

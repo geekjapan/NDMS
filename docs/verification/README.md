@@ -19,7 +19,7 @@
 | [P05](https://github.com/geekjapan/NDMS/issues/6) | [e845db4](https://github.com/geekjapan/NDMS/commit/e845db4ae7acf9585500eb4d09056ed0d9e19b92)・[cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f) | 1,000 ノートを 1 拍移動し、確定後と Undo 後に全音の時刻、長さ、ピッチ、ベロシティを照合。 | 絶対上限内。確定の中央値と入力準備を含む区間で固定版比 15% を超えた。 |
 | [P06](https://github.com/geekjapan/NDMS/issues/7) | [cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f)・[51cfe14](https://github.com/geekjapan/NDMS/commit/51cfe144e9961831e01517763ea95109783bdccb) | 21 形式の別名保存と固定版での再読込。元版で再生した基準曲の PCM と未知キーが一致。機器の対応付けが曖昧なら保存を拒否。 | v1〜17 と v36 の実保存例、旧ネイティブ音源、Windows での既存コピーへの保存。 |
 | [P07](https://github.com/geekjapan/NDMS/issues/8) | [cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f)・[51cfe14](https://github.com/geekjapan/NDMS/commit/51cfe144e9961831e01517763ea95109783bdccb) | 100 版から第 38 版を復元。実際の 30 秒周期で自動保存後に強制終了。保存中断時の本文とマニフェスト、正常終了後の復旧候補を検査。 | Linux の仮想画面は統合前のビルド。各 OS の実機での強制終了、復旧失敗時の通知。 |
-| [P08](https://github.com/geekjapan/NDMS/issues/9) | [90cec27](https://github.com/geekjapan/NDMS/commit/90cec27a91e617a7f9dff42b1c1b5c34c865f5d7) | egui へ変換中、確定、フォーカス喪失を入力。日本語変換中の Space と Escape が再生やキャンセルに流れないことを確認。 | OS の IME と読み上げソフトでの操作。 |
+| [P08](https://github.com/geekjapan/NDMS/issues/9) | [12e48c0](https://github.com/geekjapan/NDMS/commit/12e48c0511c269787377d89169bc87822f83a5e5) | Linux X11 で Mozc の変換と確定、Orca によるゲインの読取を確認。100 トラックの[クリックから描画まで](linux.md#100-トラックの入力と描画)は p95 38.23 ms。 | CPU を 2 個分に制限すると 98.37 ms で上限超過。実機の複数画面と他 OS の確認が残る。 |
 | [P09](https://github.com/geekjapan/NDMS/issues/10) | [5dab754](https://github.com/geekjapan/NDMS/commit/5dab7548841731170b7c529d39c2a2a1e2b0895b) | 定周期再生の 4 区間、計 90 万ブロックで PCM 一致。Mach の時間制約を付けた計測で期限超過 0。 | 通常のスケジューリングで発生した超過と実出力の切り分け。 |
 | [P10](https://github.com/geekjapan/NDMS/issues/11) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c74c6da13e7cd0cc2632dba4969d606cb6e) | CoreAudio の無音出力と専用の CoreMIDI 接続で検証。 | 外部機器の往復、抜き差し、音出し。 |
 | [P11](https://github.com/geekjapan/NDMS/issues/12) | [5dab754](https://github.com/geekjapan/NDMS/commit/5dab7548841731170b7c529d39c2a2a1e2b0895b) | 32 トラックと 4 系統のリターンを確認。元版と Rust 版で各 2 回、合計 90 万ブロックを処理し、期限超過は 0 件。 | 実機負荷と外部プラグインを含む遅延補償。 |
@@ -155,6 +155,7 @@ P09、P11、P12 は各 90 万ブロックの PCM が一致した。両版で別�
 | 操作 | 画像 | 録画 | 観測した結果 |
 |---|---|---|---|
 | P08 · 8559845 | [Gain](p08-gain.png) | [終了を取り消す](p08-quit-cancel.mp4) | 未保存の変更を捨てずに編集を続けられた。 |
+| P08 · 12e48c0 | [変更後のトラック](p08-ime.png) | [日本語の変換と確定](p08-ime.mp4) | Mozc で「日本語」に変換した。最初の Enter で文字が確定し、次の Enter でトラック名、ミキサー、インスペクターに反映された。 |
 | P11 · e3a6b25 | [Return A への送信](p11-send.png) | [操作動画](p11-send.mp4) | 送信量を 0.15 から 0.42 にして Pre-fader を切り替えた。Undo 2 回で 0.15 に戻り、未保存表示が消えた。 |
 | P13 · 4aeae20 | [アルペジエーター](p13-arp-625.png) | [操作動画](p13-arp.mp4) | Gate を 0.900 から 0.625 に変更し、Undo で戻した。 |
 | P17 · 4aeae20 | [Volt](p17-volt.png) | [操作動画](p17-volt.mp4) | Synth から Volt に交換し、レベルを 0.850 から 0.475 に変更。2 回の Undo で音源も戻った。 |
