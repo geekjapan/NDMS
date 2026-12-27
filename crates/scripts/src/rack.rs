@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Rack tool wire formats adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::RackEdit;
+use ndms_session::{DeviceKind, RackEdit};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{project_view::ProjectView, wire::Edit};
 
@@ -196,4 +196,265 @@ impl Edit {
             _ => return None,
         })
     }
+}
+
+pub(crate) const MAX_PROJECT_CHAIN_ROWS: usize = 8192;
+const MAX_CHAINS: usize = 128;
+const MAX_MIDI_CHAINS: usize = 16;
+const MAX_MIDI_EFFECTS: usize = 1024;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct RackChains(Vec<Vec<ChainMidiEffect>>);
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ChainMidiEffect {
+    kind: i32,
+    bypassed: bool,
+}
+
+impl RackChains {
+    pub(crate) fn capture(rack: &ndms_session::RackState, budget: &mut usize) -> Option<Self> {
+        let rows = rack.chains.len()
+            + rack
+                .chains
+                .iter()
+                .map(|chain| chain.midi.len())
+                .sum::<usize>();
+        *budget = budget.checked_sub(rows)?;
+        Some(Self(
+            rack.chains
+                .iter()
+                .map(|chain| {
+                    chain
+                        .midi
+                        .iter()
+                        .map(|child| ChainMidiEffect {
+                            kind: child.kind,
+                            bypassed: child.bypassed,
+                        })
+                        .collect()
+                })
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(feature = "worker")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RackChainQuery {
+    track_id: u32,
+    chain: usize,
+}
+
+#[cfg(feature = "worker")]
+impl RackChainQuery {
+    pub(crate) fn list_midi(&self, project: &ProjectView) -> Result<Vec<Value>, &'static str> {
+        let effects = project
+            .rack_chains
+            .get(&self.track_id)
+            .ok_or("rack chains are unavailable for this track")?
+            .0
+            .get(self.chain)
+            .ok_or("unknown rack chain")?;
+        Ok(effects.iter().enumerate().map(|(index, effect)| {
+            json!({
+                "index": index,
+                "kind": effect.kind,
+                "name": ndms_mcp::builtin_device_name(DeviceKind::Midi, effect.kind).unwrap_or_default(),
+                "bypassed": effect.bypassed,
+            })
+        }).collect())
+    }
+}
+
+impl Edit {
+    pub(crate) fn stage_rack_chain(
+        &self,
+        project: &mut ProjectView,
+    ) -> Result<Option<(u32, RackEdit, Value)>, &'static str> {
+        let track_id = match *self {
+            Self::AddRackChain { track_id, .. }
+            | Self::DuplicateRackChain { track_id, .. }
+            | Self::RemoveRackChain { track_id, .. }
+            | Self::SetChainInstrument { track_id, .. }
+            | Self::AddRackChainMidiFx { track_id, .. }
+            | Self::MoveRackChainMidiFx { track_id, .. }
+            | Self::SetRackChainMidiFxBypass { track_id, .. }
+            | Self::RemoveRackChainMidiFx { track_id, .. } => track_id,
+            _ => return Ok(None),
+        };
+        let kind = *project
+            .racks
+            .get(&track_id)
+            .ok_or("expected a built-in track rack")?;
+        let chains = &mut project
+            .rack_chains
+            .get_mut(&track_id)
+            .ok_or("rack chains are unavailable for this track")?
+            .0;
+        let validate_instrument = |instrument_kind| {
+            if (kind == RackKind::Instrument && instrument_kind == 4)
+                || (!matches!(instrument_kind, 3 | 4 | 19 | 20)
+                    && u32::try_from(instrument_kind)
+                        .is_ok_and(DeviceKind::supports_builtin_instrument))
+            {
+                Ok(())
+            } else {
+                Err("instrument kind is not available in this rack")
+            }
+        };
+        let check_capacity = |count| {
+            (count < MAX_CHAINS)
+                .then_some(())
+                .ok_or("rack chain capacity reached")
+        };
+        let (edit, reply) = match *self {
+            Self::AddRackChain {
+                instrument_kind, ..
+            } => {
+                validate_instrument(instrument_kind)?;
+                check_capacity(chains.len())?;
+                let index = chains.len();
+                chains.push(Vec::new());
+                (
+                    RackEdit::AddChain {
+                        instrument_kind: Some(instrument_kind),
+                    },
+                    json!(index),
+                )
+            }
+            Self::DuplicateRackChain { chain, .. } => {
+                check_capacity(chains.len())?;
+                let source = chains.get(chain).ok_or("unknown rack chain")?;
+                let index = chain + 1;
+                if kind == RackKind::Instrument
+                    && ((index >= MAX_MIDI_CHAINS && !source.is_empty())
+                        || (index < MAX_MIDI_CHAINS
+                            && chains
+                                .get(MAX_MIDI_CHAINS - 1)
+                                .is_some_and(|effects| !effects.is_empty())))
+                {
+                    return Err("unsupported MIDI effect placement in rack chain");
+                }
+                chains.insert(index, source.clone());
+                (RackEdit::DuplicateChain { chain, index }, json!(index))
+            }
+            Self::RemoveRackChain { chain, .. } => {
+                chains.get(chain).ok_or("unknown rack chain")?;
+                chains.remove(chain);
+                (RackEdit::RemoveChain { chain }, json!(true))
+            }
+            Self::SetChainInstrument {
+                chain,
+                instrument_kind,
+                ..
+            } => {
+                chains.get(chain).ok_or("unknown rack chain")?;
+                validate_instrument(instrument_kind)?;
+                (
+                    RackEdit::SetChainInstrument {
+                        chain,
+                        instrument_kind,
+                    },
+                    json!(true),
+                )
+            }
+            Self::AddRackChainMidiFx {
+                chain,
+                kind: builtin_kind,
+                ..
+            } => {
+                let effects = chain_midi_effects(kind, chains, chain)?;
+                if effects.len() >= MAX_MIDI_EFFECTS {
+                    return Err("rack chain MIDI effect capacity reached");
+                }
+                if builtin_kind == 6 || !DeviceKind::Midi.supports_builtin_effect(builtin_kind) {
+                    return Err("unsupported built-in chain MIDI effect");
+                }
+                let index = effects.len();
+                effects.push(ChainMidiEffect {
+                    kind: builtin_kind,
+                    bypassed: false,
+                });
+                (
+                    RackEdit::AddChild {
+                        chain,
+                        kind: DeviceKind::Midi,
+                        builtin_kind,
+                    },
+                    json!(index),
+                )
+            }
+            Self::MoveRackChainMidiFx {
+                chain, from, to, ..
+            } => {
+                let effects = chain_midi_effects(kind, chains, chain)?;
+                effects.get(from).ok_or("unknown rack chain MIDI effect")?;
+                effects
+                    .get(to)
+                    .ok_or("unknown rack chain MIDI effect destination")?;
+                let effect = effects.remove(from);
+                effects.insert(to, effect);
+                (
+                    RackEdit::MoveChild {
+                        chain,
+                        kind: DeviceKind::Midi,
+                        slot: from,
+                        index: to,
+                    },
+                    json!(true),
+                )
+            }
+            Self::SetRackChainMidiFxBypass {
+                chain,
+                index,
+                bypassed,
+                ..
+            } => {
+                let effects = chain_midi_effects(kind, chains, chain)?;
+                effects
+                    .get_mut(index)
+                    .ok_or("unknown rack chain MIDI effect")?
+                    .bypassed = bypassed;
+                (
+                    RackEdit::SetChildBypass {
+                        chain,
+                        kind: DeviceKind::Midi,
+                        slot: index,
+                        bypassed,
+                    },
+                    Value::Null,
+                )
+            }
+            Self::RemoveRackChainMidiFx { chain, index, .. } => {
+                let effects = chain_midi_effects(kind, chains, chain)?;
+                effects.get(index).ok_or("unknown rack chain MIDI effect")?;
+                effects.remove(index);
+                (
+                    RackEdit::RemoveChild {
+                        chain,
+                        kind: DeviceKind::Midi,
+                        slot: index,
+                    },
+                    json!(true),
+                )
+            }
+            _ => unreachable!(),
+        };
+        project.automation.after_rack_edit(track_id, &edit);
+        Ok(Some((track_id, edit, reply)))
+    }
+}
+
+fn chain_midi_effects(
+    kind: RackKind,
+    chains: &mut [Vec<ChainMidiEffect>],
+    chain: usize,
+) -> Result<&mut Vec<ChainMidiEffect>, &'static str> {
+    if kind != RackKind::Instrument || chain >= MAX_MIDI_CHAINS {
+        return Err("unsupported MIDI effect placement in rack chain");
+    }
+    chains.get_mut(chain).ok_or("unknown rack chain")
 }

@@ -2,15 +2,13 @@
 // Track and transport tool conventions adapted from Nota DAW Team and contributors (2026).
 
 use ndms_project::ProjectDocument;
-use ndms_session::{DeviceKind, ProjectSession, TrackKind};
+use ndms_session::{BuiltinDeviceEdit, DeviceKind, ProjectSession, TrackId, TrackKind};
 use serde::{Deserialize, Serialize};
 
 use crate::{ScriptError, ScriptTransport};
 use serde_json::Value;
 
-#[cfg(feature = "worker")]
-use ndms_session::BuiltinDeviceEdit;
-
+use crate::effect_rack::InsertRack;
 #[cfg(feature = "worker")]
 use crate::wire::{DeviceAddress, Edit, loop_range};
 
@@ -28,6 +26,7 @@ pub(crate) struct ProjectView {
     pub key: Option<ndms_project::ProjectKey>,
     pub master_devices: DeviceChain,
     pub racks: std::collections::BTreeMap<u32, crate::rack::RackKind>,
+    pub rack_chains: std::collections::BTreeMap<u32, crate::rack::RackChains>,
     pub rhythms: std::collections::BTreeMap<u32, crate::rhythm::RhythmTrack>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
@@ -52,6 +51,7 @@ pub(crate) struct Track {
     pub group_id: i64,
     pub piano_fold: bool,
     pub edit_link: bool,
+    pub inputs: crate::track_inputs::TrackInputs,
     instrument_kind: i32,
     instrument_off: bool,
     editable_instrument: bool,
@@ -63,7 +63,7 @@ pub(crate) struct Track {
 }
 
 impl Track {
-    pub(crate) fn new(id: u32, track: &Value) -> Self {
+    pub(crate) fn new(id: u32, track: &Value, track_at: impl FnOnce(usize) -> Option<u32>) -> Self {
         let instrument = (track["type"].as_u64() == Some(1)).then(|| &track["instrument"]);
         Self {
             id,
@@ -93,6 +93,7 @@ impl Track {
             group_id: -1,
             piano_fold: track["pianoFold"] == true,
             edit_link: track["type"] == 3 && track["editLink"] == true,
+            inputs: crate::track_inputs::TrackInputs::capture(track, track_at),
             instrument_kind: instrument
                 .and_then(|instrument| instrument["kind"].as_i64())
                 .and_then(|value| i32::try_from(value).ok())
@@ -132,6 +133,32 @@ impl Track {
             .as_mut()
             .and_then(|device| device.parameters.as_deref_mut())
             .is_some_and(|values| ndms_session::twin::copy_twin_part_parameters(values, operation))
+    }
+
+    pub(crate) fn capture_insert_racks(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        budget: &mut usize,
+        reads: &mut ndms_session::RackReadBudget,
+    ) {
+        for (chain, family, rack_kind) in [
+            (&mut self.audio_devices, DeviceKind::Audio, 5),
+            (&mut self.midi_effects, DeviceKind::Midi, 6),
+        ] {
+            for (index, device) in chain.0.iter_mut().flatten().enumerate() {
+                if *budget == 0 {
+                    return;
+                }
+                if device.hosted || device.kind != rack_kind {
+                    continue;
+                }
+                device.rack = session.device_id(track, family, index).and_then(|id| {
+                    let state = session.rack_state_with_budget(id, reads).ok()?;
+                    InsertRack::capture(&state, id, family, budget)
+                });
+            }
+        }
     }
 
     pub(crate) fn capture_devices(
@@ -240,6 +267,8 @@ struct Device {
     name: Option<String>,
     bypassed: bool,
     parameters: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rack: Option<InsertRack>,
 }
 
 impl Device {
@@ -256,6 +285,7 @@ impl Device {
                 .map(|name| name.chars().take(256).collect()),
             bypassed: node["bypassed"].as_bool().unwrap_or(false),
             parameters: None,
+            rack: None,
         }
     }
 
@@ -448,6 +478,32 @@ impl ProjectView {
         *raw = serde_json::json!(changes);
         Ok(device.parameter_view(address.chain)?.state(true, live))
     }
+}
+
+impl ProjectView {
+    pub(crate) fn insert_rack_mut(
+        &mut self,
+        track_id: u32,
+        family: DeviceKind,
+        index: usize,
+    ) -> Result<&mut InsertRack, &'static str> {
+        let track = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
+            .ok_or("unknown trackId")?;
+        let devices = match family {
+            DeviceKind::Audio => &mut track.audio_devices,
+            DeviceKind::Midi => &mut track.midi_effects,
+            DeviceKind::Instrument => return Err("expected an insert rack"),
+        };
+        devices
+            .0
+            .as_mut()
+            .and_then(|devices| devices.get_mut(index))
+            .and_then(|device| device.rack.as_mut())
+            .ok_or("expected a supported built-in insert rack at this device index")
+    }
 
     pub(crate) fn stage_device_edit(
         &mut self,
@@ -507,6 +563,7 @@ impl ProjectView {
                 name: None,
                 bypassed: false,
                 parameters: chain.builtin_parameter_defaults(kind),
+                rack: InsertRack::appended(chain, kind),
             });
             return Ok(index.into());
         }
@@ -537,9 +594,7 @@ impl ProjectView {
         }
         Ok(Value::Null)
     }
-}
 
-impl ProjectView {
     pub(crate) fn return_count(&self) -> usize {
         self.tracks
             .iter()
@@ -572,10 +627,12 @@ impl ProjectView {
             "type": kind,
             "returnIndex": return_index,
             "instrument": instrument_node,
+            "inputChannels": (kind == 0).then_some(1),
         });
-        let mut track = Track::new(id, &row);
+        let mut track = Track::new(id, &row, |_| None);
         if let Some(rack) = crate::rack::RackKind::capture(&row) {
             self.racks.insert(id, rack);
+            self.rack_chains.insert(id, Default::default());
         }
         if let Some(node) = instrument_node {
             let mut instrument = Device::capture(&node, "kind");
@@ -584,10 +641,8 @@ impl ProjectView {
             track.parameter_instrument = Some(instrument);
         }
         if instrument == Some(12) && self.rhythms.len() < crate::rhythm::MAX_RHYTHM_TRACKS {
-            self.rhythms.insert(
-                id,
-                ndms_session::ScriptRhythmPattern::for_new_instrument().into(),
-            );
+            self.rhythms
+                .insert(id, crate::rhythm::RhythmTrack::for_new_instrument());
         }
         if track.is_builtin_twin()
             && self.twins.len() < crate::twin::MAX_TWIN_TRACKS

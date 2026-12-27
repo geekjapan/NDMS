@@ -99,6 +99,45 @@ pub(crate) enum Edit {
         kind: u32,
     },
     AddReturnTrack {},
+    AddRackChain {
+        track_id: u32,
+        instrument_kind: i32,
+    },
+    DuplicateRackChain {
+        track_id: u32,
+        chain: usize,
+    },
+    RemoveRackChain {
+        track_id: u32,
+        chain: usize,
+    },
+    SetChainInstrument {
+        track_id: u32,
+        chain: usize,
+        instrument_kind: i32,
+    },
+    AddRackChainMidiFx {
+        track_id: u32,
+        chain: usize,
+        kind: i32,
+    },
+    MoveRackChainMidiFx {
+        track_id: u32,
+        chain: usize,
+        from: usize,
+        to: usize,
+    },
+    SetRackChainMidiFxBypass {
+        track_id: u32,
+        chain: usize,
+        index: usize,
+        bypassed: bool,
+    },
+    RemoveRackChainMidiFx {
+        track_id: u32,
+        chain: usize,
+        index: usize,
+    },
     SetChainMix {
         track_id: u32,
         chain: usize,
@@ -134,6 +173,54 @@ pub(crate) enum Edit {
     SetRackVolume {
         track_id: u32,
         value: f64,
+    },
+    SetEffectRackChainMix {
+        track_id: u32,
+        device_index: usize,
+        chain: usize,
+        field: String,
+        value: f64,
+    },
+    SetEffectRackChainSelect {
+        track_id: u32,
+        device_index: usize,
+        value: f64,
+    },
+    SetEffectRackDrywet {
+        track_id: u32,
+        device_index: usize,
+        value: f64,
+    },
+    SetEffectRackMode {
+        track_id: u32,
+        device_index: usize,
+        mode: i32,
+    },
+    SetEffectRackVolume {
+        track_id: u32,
+        device_index: usize,
+        value: f64,
+    },
+    AddEffectRackChain {
+        track_id: u32,
+        device_index: usize,
+        instrument_kind: Option<i32>,
+    },
+    DuplicateEffectRackChain {
+        track_id: u32,
+        device_index: usize,
+        chain: usize,
+    },
+    RemoveEffectRackChain {
+        track_id: u32,
+        device_index: usize,
+        chain: usize,
+    },
+    SetEffectRackChainInstrument {
+        track_id: u32,
+        device_index: usize,
+        chain: usize,
+        instrument_kind: i32,
     },
     SetPadChoke {
         track_id: u32,
@@ -195,6 +282,30 @@ pub(crate) enum Edit {
     SetTrackSolo {
         track_id: u32,
         solo: bool,
+    },
+    SetTrackInput {
+        track_id: u32,
+        first: u16,
+        width: u8,
+    },
+    SetInputChannels {
+        track_id: u32,
+        channels: u8,
+    },
+    SetTrackMidiInput {
+        track_id: u32,
+        #[serde(rename = "uid")]
+        _uid: Option<()>,
+        channel: Option<u8>,
+        inputs: Option<[(); 0]>,
+    },
+    SetTrackMonitor {
+        track_id: u32,
+        on: bool,
+    },
+    SetTrackArm {
+        track_id: u32,
+        armed: bool,
     },
     SetSend {
         track_id: u32,
@@ -272,6 +383,89 @@ pub(crate) enum Edit {
         track_id: u32,
         index: usize,
         bypassed: bool,
+    },
+    SetMidiRackChainBypass {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+        device: usize,
+        bypassed: bool,
+    },
+    SetMidiRackChainMix {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+        mute: Option<bool>,
+        solo: Option<bool>,
+        transpose: Option<i32>,
+        vel_scale: Option<f64>,
+    },
+    SetMidiRackChainName {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+        name: String,
+    },
+    SetMidiRackChainZone {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+        key_lo: Option<String>,
+        key_hi: Option<String>,
+        vel_lo: Option<u8>,
+        vel_hi: Option<u8>,
+        sel_lo: Option<u8>,
+        sel_hi: Option<u8>,
+    },
+    SetMidiRackMode {
+        track_id: u32,
+        midi_index: usize,
+        mode: String,
+    },
+    SetMidiRackOutput {
+        track_id: u32,
+        midi_index: usize,
+        merge: Option<bool>,
+        thru: Option<bool>,
+    },
+    SetMidiRackSelector {
+        track_id: u32,
+        midi_index: usize,
+        value: i32,
+    },
+    AddMidiRackChain {
+        track_id: u32,
+        midi_index: usize,
+        name: Option<String>,
+    },
+    DuplicateMidiRackChain {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+    },
+    RemoveMidiRackChain {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+    },
+    AddMidiRackChainDevice {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+        kind: i32,
+    },
+    MoveMidiRackChainDevice {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+        from: usize,
+        to: usize,
+    },
+    RemoveMidiRackChainDevice {
+        track_id: u32,
+        midi_index: usize,
+        chain: usize,
+        device: usize,
     },
     AddAutomationLane {
         track_id: u32,
@@ -614,6 +808,50 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("set_rhythm_row", &["trackId", "voice", "onSteps"]),
     ("set_rhythm_pattern", &["trackId", "rows"]),
+    (
+        "set_rhythm_voice",
+        &[
+            "trackId",
+            "voice",
+            "tune",
+            "decay",
+            "punch",
+            "tone",
+            "drive",
+            "level",
+            "pan",
+            "semitones",
+            "start",
+            "length",
+            "reverse",
+        ],
+    ),
+    ("set_rhythm_voice_source", &["trackId", "voice", "source"]),
+    (
+        "set_rhythm_perform",
+        &[
+            "trackId",
+            "swing",
+            "humanize",
+            "accent",
+            "glue",
+            "volume",
+            "bankSwitch",
+        ],
+    ),
+    ("add_rhythm_voice_fx", &["trackId", "voice", "kind"]),
+    (
+        "set_rhythm_voice_fx",
+        &["trackId", "voice", "index", "values", "bypassed"],
+    ),
+    ("set_rhythm_macro", &["trackId", "macro", "value", "name"]),
+    (
+        "map_rhythm_macro",
+        &[
+            "trackId", "macro", "voice", "param", "device", "rangeMin", "rangeMax",
+        ],
+    ),
+    ("unmap_rhythm_macro", &["trackId", "index", "macro"]),
     ("set_twin_pattern", &["trackId", "rows", "pattern", "play"]),
     ("twin_pattern_to_clip", &["trackId", "pattern", "startBar"]),
     (
@@ -638,6 +876,21 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_audio_track", &[]),
     ("add_instrument_track", &["kind"]),
     ("add_return_track", &[]),
+    ("add_rack_chain", &["trackId", "instrumentKind"]),
+    ("duplicate_rack_chain", &["trackId", "chain"]),
+    (
+        "set_chain_instrument",
+        &["trackId", "chain", "instrumentKind"],
+    ),
+    ("add_rack_chain_midi_fx", &["trackId", "chain", "kind"]),
+    (
+        "move_rack_chain_midi_fx",
+        &["trackId", "chain", "from", "to"],
+    ),
+    (
+        "set_rack_chain_midi_fx_bypass",
+        &["trackId", "chain", "index", "bypassed"],
+    ),
     ("set_chain_mix", &["trackId", "chain", "field", "value"]),
     ("set_chain_name", &["trackId", "chain", "name"]),
     ("set_chain_trigger_note", &["trackId", "chain", "note"]),
@@ -648,6 +901,35 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_rack_glide", &["trackId", "value"]),
     ("set_rack_mono", &["trackId", "on"]),
     ("set_rack_volume", &["trackId", "value"]),
+    (
+        "set_effect_rack_chain_mix",
+        &["trackId", "deviceIndex", "chain", "field", "value"],
+    ),
+    (
+        "set_effect_rack_chain_select",
+        &["trackId", "deviceIndex", "value"],
+    ),
+    (
+        "set_effect_rack_drywet",
+        &["trackId", "deviceIndex", "value"],
+    ),
+    ("set_effect_rack_mode", &["trackId", "deviceIndex", "mode"]),
+    (
+        "set_effect_rack_volume",
+        &["trackId", "deviceIndex", "value"],
+    ),
+    (
+        "add_effect_rack_chain",
+        &["trackId", "deviceIndex", "instrumentKind"],
+    ),
+    (
+        "duplicate_effect_rack_chain",
+        &["trackId", "deviceIndex", "chain"],
+    ),
+    (
+        "set_effect_rack_chain_instrument",
+        &["trackId", "deviceIndex", "chain", "instrumentKind"],
+    ),
     ("set_pad_choke", &["trackId", "chain", "group"]),
     ("set_pad_tune", &["trackId", "chain", "semitones"]),
     ("set_pad_decay", &["trackId", "chain", "value"]),
@@ -663,6 +945,14 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_track_pan", &["trackId", "pan"]),
     ("set_track_mute", &["trackId", "mute"]),
     ("set_track_solo", &["trackId", "solo"]),
+    ("set_track_input", &["trackId", "first", "width"]),
+    ("set_input_channels", &["trackId", "channels"]),
+    (
+        "set_track_midi_input",
+        &["trackId", "uid", "channel", "inputs"],
+    ),
+    ("set_track_monitor", &["trackId", "on"]),
+    ("set_track_arm", &["trackId", "armed"]),
     ("set_send", &["trackId", "returnBus", "level"]),
     ("set_tempo", &["bpm"]),
     ("set_project_key", &["key"]),
@@ -681,6 +971,59 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("set_device_bypass", &["trackId", "deviceIndex", "bypassed"]),
     ("move_device", &["trackId", "fromIndex", "toIndex"]),
+    (
+        "set_midi_rack_chain_bypass",
+        &["trackId", "midiIndex", "chain", "device", "bypassed"],
+    ),
+    (
+        "set_midi_rack_chain_mix",
+        &[
+            "trackId",
+            "midiIndex",
+            "chain",
+            "mute",
+            "solo",
+            "transpose",
+            "velScale",
+        ],
+    ),
+    (
+        "set_midi_rack_chain_name",
+        &["trackId", "midiIndex", "chain", "name"],
+    ),
+    (
+        "set_midi_rack_chain_zone",
+        &[
+            "trackId",
+            "midiIndex",
+            "chain",
+            "keyLo",
+            "keyHi",
+            "velLo",
+            "velHi",
+            "selLo",
+            "selHi",
+        ],
+    ),
+    ("set_midi_rack_mode", &["trackId", "midiIndex", "mode"]),
+    (
+        "set_midi_rack_output",
+        &["trackId", "midiIndex", "merge", "thru"],
+    ),
+    ("set_midi_rack_selector", &["trackId", "midiIndex", "value"]),
+    ("add_midi_rack_chain", &["trackId", "midiIndex", "name"]),
+    (
+        "duplicate_midi_rack_chain",
+        &["trackId", "midiIndex", "chain"],
+    ),
+    (
+        "move_midi_rack_chain_device",
+        &["trackId", "midiIndex", "chain", "from", "to"],
+    ),
+    (
+        "add_midi_rack_chain_device",
+        &["trackId", "midiIndex", "chain", "kind"],
+    ),
     ("add_midi_fx", &["trackId", "kind"]),
     ("set_midi_fx_bypass", &["trackId", "index", "bypassed"]),
     (
@@ -768,10 +1111,22 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
     ("clear_rhythm_bank", &["trackId", "bank"]),
     ("clear_rhythm_voice", &["trackId", "voice"]),
+    ("remove_rhythm_voice_fx", &["trackId", "voice", "index"]),
     ("remove_track", &["trackId"]),
     ("remove_device", &["trackId", "deviceIndex"]),
+    (
+        "remove_effect_rack_chain",
+        &["trackId", "deviceIndex", "chain"],
+    ),
     ("remove_automation_lane", &["trackId", "laneIndex"]),
+    ("remove_midi_rack_chain", &["trackId", "midiIndex", "chain"]),
+    (
+        "remove_midi_rack_chain_device",
+        &["trackId", "midiIndex", "chain", "device"],
+    ),
     ("remove_midi_fx", &["trackId", "index"]),
+    ("remove_rack_chain", &["trackId", "chain"]),
+    ("remove_rack_chain_midi_fx", &["trackId", "chain", "index"]),
     ("set_clip_notes", &["trackId", "clipIndex", "notes"]),
     ("delete_section_with_content", &["index"]),
     ("clear_notes", &["trackId", "clipIndex"]),
@@ -813,6 +1168,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("describe_device", &["device", "group", "offset", "limit"]),
     ("get_device_state", &["device", "raw", "text", "options"]),
     ("list_midi_fx", &["trackId"]),
+    ("list_rack_chain_midi_fx", &["trackId", "chain"]),
     ("list_instrument_kinds", &[]),
     ("list_factory_presets", &[]),
     ("list_drum_kits", &[]),
@@ -822,6 +1178,11 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_project_key", &[]),
     ("get_group_link", &["trackId"]),
     ("get_piano_fold", &["trackId"]),
+    ("get_track_input", &["trackId"]),
+    ("get_input_channels", &["trackId"]),
+    ("get_track_midi_input", &["trackId"]),
+    ("get_track_monitor", &["trackId"]),
+    ("get_record_input", &["trackId"]),
     ("list_returns", &[]),
     ("get_send", &["trackId", "bus"]),
     ("get_clip_notes", &["trackId", "clipIndex"]),
@@ -854,6 +1215,10 @@ impl Edit {
                 edit: ndms_session::RhythmEdit::ClearVoice { .. },
                 ..
             } => "clear_rhythm_voice",
+            Self::Rhythm {
+                edit: ndms_session::RhythmEdit::RemoveVoiceFx { .. },
+                ..
+            } => "remove_rhythm_voice_fx",
             Self::SetClipNotes { .. } => "set_clip_notes",
             Self::SetSessionNotes { .. } => "set_session_notes",
             Self::ClearSessionSlot { .. } => "clear_session_slot",
@@ -861,7 +1226,12 @@ impl Edit {
             Self::RemoveTrack { .. } => "remove_track",
             Self::DeleteScene { .. } => "delete_scene",
             Self::RemoveDevice { .. } => "remove_device",
+            Self::RemoveEffectRackChain { .. } => "remove_effect_rack_chain",
+            Self::RemoveMidiRackChain { .. } => "remove_midi_rack_chain",
+            Self::RemoveMidiRackChainDevice { .. } => "remove_midi_rack_chain_device",
             Self::RemoveMidiFx { .. } => "remove_midi_fx",
+            Self::RemoveRackChain { .. } => "remove_rack_chain",
+            Self::RemoveRackChainMidiFx { .. } => "remove_rack_chain_midi_fx",
             Self::RemoveAutomationLane { .. } => "remove_automation_lane",
             _ => return None,
         })
@@ -878,6 +1248,21 @@ impl Edit {
                 | Self::SetRackGlide { .. }
                 | Self::SetRackMono { .. }
                 | Self::SetRackVolume { .. }
+                | Self::SetEffectRackChainMix { .. }
+                | Self::SetEffectRackChainSelect { .. }
+                | Self::SetEffectRackDrywet { .. }
+                | Self::SetEffectRackMode { .. }
+                | Self::SetEffectRackVolume { .. }
+                | Self::AddEffectRackChain { .. }
+                | Self::DuplicateEffectRackChain { .. }
+                | Self::RemoveEffectRackChain { .. }
+                | Self::SetEffectRackChainInstrument { .. }
+                | Self::AddRackChain { .. }
+                | Self::DuplicateRackChain { .. }
+                | Self::SetChainInstrument { .. }
+                | Self::AddRackChainMidiFx { .. }
+                | Self::MoveRackChainMidiFx { .. }
+                | Self::SetRackChainMidiFxBypass { .. }
                 | Self::SetPadChoke { .. }
                 | Self::SetPadTune { .. }
                 | Self::SetPadDecay { .. }
@@ -904,6 +1289,11 @@ impl Edit {
                 | Self::SetProjectKey { .. }
                 | Self::SetTimeSignature { .. }
                 | Self::SetMetronome { .. }
+                | Self::SetTrackInput { .. }
+                | Self::SetInputChannels { .. }
+                | Self::SetTrackMidiInput { .. }
+                | Self::SetTrackMonitor { .. }
+                | Self::SetTrackArm { .. }
                 | Self::SetMasterVolume { .. }
                 | Self::SetMasterPan { .. }
                 | Self::GroupTracks { .. }
@@ -918,6 +1308,17 @@ impl Edit {
                 | Self::AddDevice { .. }
                 | Self::SetDeviceBypass { .. }
                 | Self::MoveDevice { .. }
+                | Self::SetMidiRackChainBypass { .. }
+                | Self::SetMidiRackChainMix { .. }
+                | Self::SetMidiRackChainName { .. }
+                | Self::SetMidiRackChainZone { .. }
+                | Self::SetMidiRackMode { .. }
+                | Self::SetMidiRackOutput { .. }
+                | Self::SetMidiRackSelector { .. }
+                | Self::AddMidiRackChain { .. }
+                | Self::DuplicateMidiRackChain { .. }
+                | Self::MoveMidiRackChainDevice { .. }
+                | Self::AddMidiRackChainDevice { .. }
                 | Self::AddMidiFx { .. }
                 | Self::SetMidiFxBypass { .. }
                 | Self::AddAutomationLane { .. }
@@ -1052,7 +1453,11 @@ impl Edit {
         })
     }
 
-    pub fn command(self, ids: &[(u32, TrackId)]) -> Result<Command, ScriptError> {
+    pub fn command(
+        self,
+        ids: &[(u32, TrackId)],
+        automation: &crate::automation::AutomationView,
+    ) -> Result<Command, ScriptError> {
         let track = |id| {
             ids.iter()
                 .find(|(public_id, _)| *public_id == id)
@@ -1066,6 +1471,7 @@ impl Edit {
             });
         }
         if let Some((id, action)) = self.automation_edit().map_err(ScriptError::Input)? {
+            automation.owner(id).map_err(ScriptError::Input)?;
             let action = action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;
             return Ok(Command::EditBuiltinAutomation {
                 track: (id != 0).then(|| track(id)).transpose()?,
@@ -1098,6 +1504,11 @@ impl Edit {
             | Self::AddMidiFx { .. }
             | Self::RemoveMidiFx { .. }
             | Self::SetMidiFxBypass { .. } => unreachable!("handled device edit"),
+            Self::SetTrackInput { .. }
+            | Self::SetInputChannels { .. }
+            | Self::SetTrackMidiInput { .. }
+            | Self::SetTrackMonitor { .. }
+            | Self::SetTrackArm { .. } => unreachable!("handled track input edit"),
             Self::MoveTrack { .. } | Self::RemoveTrack { .. } | Self::Ungroup { .. } => {
                 unreachable!("handled track order edit")
             }
@@ -1118,10 +1529,40 @@ impl Edit {
             | Self::SetRackMono { .. }
             | Self::SetRackVolume { .. }
             | Self::SetPadChoke { .. }
+            | Self::AddRackChain { .. }
+            | Self::DuplicateRackChain { .. }
+            | Self::SetChainInstrument { .. }
+            | Self::AddRackChainMidiFx { .. }
+            | Self::MoveRackChainMidiFx { .. }
+            | Self::SetRackChainMidiFxBypass { .. }
+            | Self::RemoveRackChain { .. }
+            | Self::RemoveRackChainMidiFx { .. }
             | Self::SetPadTune { .. }
             | Self::SetPadDecay { .. }
             | Self::SetKitSwing { .. }
             | Self::SetKitHumanize { .. } => unreachable!("handled track rack edit"),
+            Self::SetEffectRackChainMix { .. }
+            | Self::SetEffectRackChainSelect { .. }
+            | Self::SetEffectRackDrywet { .. }
+            | Self::SetEffectRackMode { .. }
+            | Self::SetEffectRackVolume { .. }
+            | Self::AddEffectRackChain { .. }
+            | Self::DuplicateEffectRackChain { .. }
+            | Self::RemoveEffectRackChain { .. }
+            | Self::SetEffectRackChainInstrument { .. } => unreachable!("handled effect rack edit"),
+            Self::SetMidiRackChainBypass { .. }
+            | Self::SetMidiRackChainMix { .. }
+            | Self::SetMidiRackChainName { .. }
+            | Self::SetMidiRackChainZone { .. }
+            | Self::SetMidiRackMode { .. }
+            | Self::SetMidiRackOutput { .. }
+            | Self::SetMidiRackSelector { .. }
+            | Self::AddMidiRackChain { .. }
+            | Self::DuplicateMidiRackChain { .. }
+            | Self::RemoveMidiRackChain { .. }
+            | Self::AddMidiRackChainDevice { .. }
+            | Self::MoveMidiRackChainDevice { .. }
+            | Self::RemoveMidiRackChainDevice { .. } => unreachable!("handled MIDI rack edit"),
             Self::RenameTrack { track_id, name } => Command::RenameTrack {
                 track: track(track_id)?,
                 name,

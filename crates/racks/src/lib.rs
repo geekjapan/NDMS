@@ -52,15 +52,65 @@ pub fn read_state(
     kind: RackKind,
     reference: Option<&str>,
 ) -> Result<RackState, RackError> {
-    let Some(reference) = reference.filter(|path| !path.is_empty()) else {
-        return Ok(RackState::empty(kind));
-    };
-    if !reference.replace('\\', "/").starts_with("plugin-states/") {
-        return Err(RackError::Invalid("expected a plugin-states bundle path"));
+    RackReadBudget::default().read(doc, kind, reference)
+}
+
+/// Charge a batch of reads against the same byte limit as one rack, even for invalid states.
+pub struct RackReadBudget(usize);
+
+impl Default for RackReadBudget {
+    fn default() -> Self {
+        Self(MAX_BLOB_BYTES)
     }
-    let mut bytes = Vec::new();
-    File::open(doc.resolve_bundle_file(reference)?)?
-        .take(MAX_BLOB_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    RackState::decode(kind, &bytes)
+}
+
+impl RackReadBudget {
+    pub fn read(
+        &mut self,
+        doc: &ProjectDocument,
+        kind: RackKind,
+        reference: Option<&str>,
+    ) -> Result<RackState, RackError> {
+        let Some(reference) = reference.filter(|path| !path.is_empty()) else {
+            return Ok(RackState::empty(kind));
+        };
+        if !reference.replace('\\', "/").starts_with("plugin-states/") {
+            return Err(RackError::Invalid("expected a plugin-states bundle path"));
+        }
+        let file = File::open(doc.resolve_bundle_file(reference)?)?;
+        let size = file.metadata()?.len();
+        if size > self.0 as u64 {
+            return Err(RackError::Invalid("rack read budget exceeded"));
+        }
+        self.0 -= size as usize;
+        let mut bytes = Vec::new();
+        file.take(size + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size {
+            return Err(RackError::Invalid("rack size changed during read"));
+        }
+        RackState::decode(kind, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_decodes_spend_the_same_read_budget_as_valid_racks() {
+        let kind = RackKind::Audio;
+        let bytes = RackState::empty(kind).encode().unwrap();
+        let (doc, good) = ProjectDocument::new().with_plugin_state(&bytes).unwrap();
+        let (doc, bad) = doc.with_plugin_state(b"bad").unwrap();
+        let mut budget = RackReadBudget(bytes.len() + 3);
+        assert!(budget.read(&doc, kind, Some(&bad)).is_err());
+        budget.read(&doc, kind, Some(&good)).unwrap();
+        assert_eq!(budget.0, 0);
+        assert!(matches!(
+            budget.read(&doc, kind, Some(&good)),
+            Err(RackError::Invalid("rack read budget exceeded"))
+        ));
+        budget.read(&doc, kind, None).unwrap();
+        read_state(&doc, kind, Some(&good)).unwrap();
+    }
 }

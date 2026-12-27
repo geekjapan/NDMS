@@ -39,13 +39,14 @@ pub(crate) struct Candidate<'a> {
     pub(crate) generation: u64,
     pub(crate) manifest: Value,
     pub(crate) ids: CandidateIds,
+    pub(crate) original_ids: &'a Identities,
     pub(crate) prepared_samples: Vec<PreparedAudio>,
     pub(crate) validate_audio_routes: bool,
     pub(crate) validate_midi_routes: bool,
 }
 
 impl<'a> Candidate<'a> {
-    pub fn new(document: &'a ProjectDocument, ids: &Arc<Identities>, generation: u64) -> Self {
+    pub fn new(document: &'a ProjectDocument, ids: &'a Arc<Identities>, generation: u64) -> Self {
         Self {
             document: Cow::Borrowed(document),
             generation,
@@ -53,6 +54,7 @@ impl<'a> Candidate<'a> {
             ids: CandidateIds {
                 shared: ids.clone(),
             },
+            original_ids: ids,
             prepared_samples: Vec::new(),
             validate_audio_routes: false,
             validate_midi_routes: false,
@@ -589,6 +591,15 @@ impl<'a> Candidate<'a> {
             EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, None, edit)?,
             EditTrackRack { track, edit } => {
                 crate::rack_edit::apply_track_rack(self, *track, edit)?;
+            }
+            EditInsertRack {
+                track,
+                kind,
+                index,
+                expected,
+                edit,
+            } => {
+                crate::rack_edit::apply_insert_rack(self, *track, *kind, *index, *expected, edit)?;
             }
             EditNestedDrumRack {
                 rack,

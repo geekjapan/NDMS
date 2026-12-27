@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Effect rack tool contracts adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_session::{Command, DeviceId, DeviceKind, RackEdit, RackState};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{project_view::ProjectView, track_order, wire::Edit};
+
+pub(crate) const MAX_RACK_SNAPSHOT_ITEMS: usize = 1024;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct InsertRack {
+    pub(crate) id: Option<DeviceId>,
+    pub(crate) chains: RackChains,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RackChains {
+    Audio(Vec<bool>),
+    Midi(Vec<Vec<bool>>),
+}
+
+impl InsertRack {
+    pub(crate) fn capture(
+        state: &RackState,
+        id: DeviceId,
+        family: DeviceKind,
+        budget: &mut usize,
+    ) -> Option<Self> {
+        let count = state.chains.len();
+        let items = count
+            + if family == DeviceKind::Midi {
+                state.chains.iter().map(|chain| chain.midi.len()).sum()
+            } else {
+                0
+            };
+        *budget = budget.checked_sub(items)?;
+        let chains = match family {
+            DeviceKind::Audio => RackChains::Audio(
+                state
+                    .chains
+                    .iter()
+                    .map(|chain| {
+                        std::iter::once(&chain.instrument)
+                            .chain(&chain.effects)
+                            .chain(&chain.midi)
+                            .all(|child| {
+                                child.plugin_id.is_empty() && child.payload.rack().is_none()
+                            })
+                    })
+                    .collect(),
+            ),
+            DeviceKind::Midi => RackChains::Midi(
+                state
+                    .chains
+                    .iter()
+                    .map(|chain| {
+                        chain
+                            .midi
+                            .iter()
+                            .map(|child| {
+                                child.plugin_id.is_empty()
+                                    && child.kind != 6
+                                    && child.payload.bytes().is_some_and(|bytes| bytes.is_empty())
+                                    && DeviceKind::Midi.supports_builtin_effect(child.kind)
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            DeviceKind::Instrument => return None,
+        };
+        Some(Self {
+            id: Some(id),
+            chains,
+        })
+    }
+
+    pub(crate) fn appended(family: DeviceKind, kind: i32) -> Option<Self> {
+        let chains = match (family, kind) {
+            (DeviceKind::Audio, 5) => RackChains::Audio(Vec::new()),
+            (DeviceKind::Midi, 6) => RackChains::Midi(vec![Vec::new()]),
+            _ => return None,
+        };
+        Some(Self { id: None, chains })
+    }
+}
+
+pub(crate) struct EffectRackEdit {
+    track_id: u32,
+    index: usize,
+    expected: Option<DeviceId>,
+    edit: RackEdit,
+}
+
+impl EffectRackEdit {
+    pub(crate) fn command(
+        self,
+        ids: &[(u32, ndms_session::TrackId)],
+    ) -> Result<Command, crate::ScriptError> {
+        Ok(Command::EditInsertRack {
+            track: track_order::resolve_track(ids, self.track_id)?,
+            kind: DeviceKind::Audio,
+            index: self.index,
+            expected: self.expected,
+            edit: self.edit,
+        })
+    }
+}
+
+impl Edit {
+    pub(crate) fn stage_effect_rack(
+        &self,
+        project: &mut ProjectView,
+    ) -> Result<Option<(EffectRackEdit, Value)>, &'static str> {
+        let (track_id, index) = match *self {
+            Self::SetEffectRackChainMix {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::SetEffectRackChainSelect {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::SetEffectRackDrywet {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::SetEffectRackMode {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::SetEffectRackVolume {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::AddEffectRackChain {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::DuplicateEffectRackChain {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::RemoveEffectRackChain {
+                track_id,
+                device_index,
+                ..
+            }
+            | Self::SetEffectRackChainInstrument {
+                track_id,
+                device_index,
+                ..
+            } => (track_id, device_index),
+            _ => return Ok(None),
+        };
+        let rack = project.insert_rack_mut(track_id, DeviceKind::Audio, index)?;
+        let RackChains::Audio(chains) = &mut rack.chains else {
+            return Err("expected a built-in Audio Effect Rack");
+        };
+        let expected = rack.id;
+        let mut reply = Value::Null;
+        let edit = match *self {
+            Self::SetEffectRackChainMix {
+                chain,
+                ref field,
+                value,
+                ..
+            } => {
+                if chain >= chains.len() || !value.is_finite() {
+                    return Err("invalid effect rack chain mixer target or value");
+                }
+                let (volume, pan, mute, solo) = match field.to_ascii_lowercase().as_str() {
+                    "gain" if (0. ..=4.).contains(&value) => (Some(value), None, None, None),
+                    "gain" => return Err("chain gain outside 0..4"),
+                    "pan" => (None, Some(value.clamp(-1., 1.)), None, None),
+                    "mute" => (None, None, Some(value != 0.), None),
+                    "solo" => (None, None, None, Some(value != 0.)),
+                    _ => return Err("unknown rack chain mix field"),
+                };
+                RackEdit::SetChainMix {
+                    chain,
+                    volume,
+                    pan,
+                    mute,
+                    solo,
+                    transpose: None,
+                }
+            }
+            Self::SetEffectRackChainSelect { value, .. } => RackEdit::SetSelector {
+                selector: unit(value)?,
+            },
+            Self::SetEffectRackDrywet { value, .. } => RackEdit::SetDryWet {
+                value: unit(value)?,
+            },
+            Self::SetEffectRackMode { mode, .. } => RackEdit::SetRackMode {
+                mode: mode.clamp(0, 2) as u8,
+            },
+            Self::SetEffectRackVolume { value, .. } => RackEdit::SetRackGain {
+                volume: unit(value)?,
+            },
+            Self::AddEffectRackChain { .. } => {
+                require_chain_capacity(chains)?;
+                reply = chains.len().into();
+                chains.push(true);
+                RackEdit::AddChain {
+                    instrument_kind: None,
+                }
+            }
+            Self::DuplicateEffectRackChain { chain, .. } => {
+                require_chain_capacity(chains)?;
+                match chains.get(chain) {
+                    Some(true) => (),
+                    Some(false) => {
+                        return Err("cannot duplicate a chain with hosted or nested devices");
+                    }
+                    None => return Err("unknown effect rack chain"),
+                }
+                let index = chain + 1;
+                reply = index.into();
+                chains.insert(index, true);
+                RackEdit::DuplicateChain { chain, index }
+            }
+            Self::RemoveEffectRackChain { chain, .. } => {
+                if chain >= chains.len() {
+                    return Err("unknown effect rack chain");
+                }
+                reply = true.into();
+                chains.remove(chain);
+                RackEdit::RemoveChain { chain }
+            }
+            Self::SetEffectRackChainInstrument {
+                chain,
+                instrument_kind,
+                ..
+            } => {
+                if chain >= chains.len() {
+                    return Err("unknown effect rack chain");
+                }
+                if matches!(instrument_kind, 3 | 4 | 19 | 20)
+                    || !u32::try_from(instrument_kind)
+                        .is_ok_and(DeviceKind::supports_builtin_instrument)
+                {
+                    return Err("instrument kind is not available in an Audio Effect Rack");
+                }
+                reply = true.into();
+                RackEdit::SetChainInstrument {
+                    chain,
+                    instrument_kind,
+                }
+            }
+            _ => unreachable!(),
+        };
+        project.automation.after_rack_edit(track_id, &edit);
+        Ok(Some((
+            EffectRackEdit {
+                track_id,
+                index,
+                expected,
+                edit,
+            },
+            reply,
+        )))
+    }
+}
+
+fn unit(value: f64) -> Result<f64, &'static str> {
+    value
+        .is_finite()
+        .then(|| value.clamp(0., 1.))
+        .ok_or("invalid effect rack value")
+}
+
+fn require_chain_capacity(chains: &[bool]) -> Result<(), &'static str> {
+    if chains.len() >= 128 {
+        return Err("effect rack chain capacity reached");
+    }
+    Ok(())
+}

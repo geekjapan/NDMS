@@ -162,7 +162,11 @@ impl TrackOrder {
         };
         let removed = (!matches!(result, Self::Move { .. })).then_some(track);
         if let Some(id) = removed {
+            for track in &mut project.tracks {
+                track.inputs.remove_source(id);
+            }
             project.racks.remove(&id);
+            project.rack_chains.remove(&id);
             project.rhythms.remove(&id);
             project.twins.remove(&id);
         }

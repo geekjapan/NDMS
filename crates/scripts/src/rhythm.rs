@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Rhythm pattern tools follow Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::{DeviceKind, RhythmEdit, RhythmStep, ScriptRhythmPattern};
+use ndms_session::{DeviceKind, RhythmEdit, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern};
 use serde::{Deserialize, Serialize};
 
 use crate::project_view::ProjectView;
@@ -15,6 +15,9 @@ pub(crate) struct RhythmTrack {
     current_bank: u8,
     selected_voice: u8,
     banks: [[[Option<ActiveStep>; 16]; 8]; 4],
+    controls: Option<ScriptRhythmControls>,
+    #[serde(skip)]
+    controls_edited: bool,
     #[serde(skip)]
     raw_parameters_edited: bool,
     #[serde(skip)]
@@ -39,6 +42,8 @@ impl From<ScriptRhythmPattern> for RhythmTrack {
             banks: pattern
                 .banks
                 .map(|bank| bank.map(|row| row.map(ActiveStep::capture))),
+            controls: None,
+            controls_edited: false,
             raw_parameters_edited: false,
             bank_selected: false,
         }
@@ -56,7 +61,49 @@ pub(crate) fn is_edit(name: &str) -> bool {
             | "set_rhythm_step"
             | "set_rhythm_row"
             | "set_rhythm_pattern"
+    ) || is_control(name)
+}
+
+pub(crate) fn is_control(name: &str) -> bool {
+    matches!(
+        name,
+        "set_rhythm_voice"
+            | "set_rhythm_voice_source"
+            | "set_rhythm_perform"
+            | "add_rhythm_voice_fx"
+            | "remove_rhythm_voice_fx"
+            | "set_rhythm_voice_fx"
+            | "set_rhythm_macro"
+            | "map_rhythm_macro"
+            | "unmap_rhythm_macro"
     )
+}
+
+pub(crate) fn is_control_edit(edit: &RhythmEdit) -> bool {
+    matches!(
+        edit,
+        RhythmEdit::SetParameters { .. }
+            | RhythmEdit::SetVoiceSource { .. }
+            | RhythmEdit::AddVoiceFx { .. }
+            | RhythmEdit::RemoveVoiceFx { .. }
+            | RhythmEdit::SetVoiceFx { .. }
+            | RhythmEdit::SetMacro { .. }
+            | RhythmEdit::MapMacro { .. }
+            | RhythmEdit::UnmapMacro { .. }
+            | RhythmEdit::ClearMacroMappings { .. }
+    )
+}
+
+pub(crate) fn control_input_optional(name: &str, field: &str) -> bool {
+    match name {
+        "set_rhythm_voice" | "set_rhythm_voice_fx" => {
+            !matches!(field, "trackId" | "voice" | "index")
+        }
+        "set_rhythm_perform" | "unmap_rhythm_macro" => field != "trackId",
+        "set_rhythm_macro" => matches!(field, "value" | "name"),
+        "map_rhythm_macro" => matches!(field, "device" | "rangeMin" | "rangeMax"),
+        _ => false,
+    }
 }
 
 fn checked(address: u8, limit: usize) -> Result<usize, &'static str> {
@@ -74,6 +121,25 @@ fn validate_step(step: RhythmStep) -> Result<Option<ActiveStep>, &'static str> {
 }
 
 impl RhythmTrack {
+    pub(crate) fn with_controls(mut self, controls: Option<ScriptRhythmControls>) -> Self {
+        self.controls = controls;
+        self
+    }
+
+    pub(crate) fn for_new_instrument() -> Self {
+        Self::from(ScriptRhythmPattern::for_new_instrument())
+            .with_controls(Some(ScriptRhythmControls::for_new_instrument()))
+    }
+
+    #[cfg(feature = "worker")]
+    fn row_steps(row: &[Option<ActiveStep>; 16]) -> [RhythmStep; 16] {
+        row.map(|step| RhythmStep {
+            on: step.is_some(),
+            velocity: step.map_or(0., |step| f32::from(step.0) / 255.),
+            accent: step.is_some_and(|step| step.1),
+        })
+    }
+
     fn current(&self) -> Result<usize, &'static str> {
         if self.raw_parameters_edited {
             return Err(
@@ -139,14 +205,7 @@ impl RhythmTrack {
         let voices: Vec<_> = self.banks[bank]
             .iter()
             .enumerate()
-            .map(|(voice, row)| {
-                let row = row.map(|step| RhythmStep {
-                    on: step.is_some(),
-                    velocity: step.map_or(0., |step| f32::from(step.0) / 255.),
-                    accent: step.is_some_and(|step| step.1),
-                });
-                ndms_mcp::script_rhythm_pattern_voice(voice, &row)
-            })
+            .map(|(voice, row)| ndms_mcp::script_rhythm_pattern_voice(voice, &Self::row_steps(row)))
             .collect();
         Ok(serde_json::json!({
             "currentBank": current,
@@ -171,6 +230,53 @@ impl ProjectView {
         self.rhythm_track(id)?.stage(edit)
     }
 
+    #[cfg(feature = "worker")]
+    pub(crate) fn rhythm_controls(&self, id: u32) -> Option<&ScriptRhythmControls> {
+        self.rhythms.get(&id)?.controls.as_ref()
+    }
+
+    pub(crate) fn stage_rhythm_control(
+        &mut self,
+        id: u32,
+        edit: &RhythmEdit,
+    ) -> Result<serde_json::Value, &'static str> {
+        let track = self.rhythm_track(id)?;
+        if track.raw_parameters_edited {
+            return Err(
+                "Rhythm control access needs a new script run after instrument parameter edits",
+            );
+        }
+        let controls = track
+            .controls
+            .as_mut()
+            .ok_or("Rhythm controls are unavailable within the script snapshot limit")?;
+        let result = controls.stage(edit).map_err(|error| match error {
+            ndms_session::SessionError::InvalidEdit(reason) => reason,
+            _ => "invalid Rhythm control edit",
+        })?;
+        track.controls_edited = true;
+        Ok(result)
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn rhythm_control_summary(
+        &self,
+        id: u32,
+        voice: Option<u8>,
+    ) -> Result<serde_json::Value, String> {
+        let track = self.rhythms.get(&id).ok_or("unknown Rhythm trackId")?;
+        let controls = track
+            .controls
+            .as_ref()
+            .ok_or("Rhythm controls unavailable")?;
+        let row = voice.map(|voice| {
+            RhythmTrack::row_steps(
+                &track.banks[usize::from(track.current_bank)][usize::from(voice)],
+            )
+        });
+        ndms_mcp::script_rhythm_control_summary(controls, voice.zip(row.as_ref()))
+    }
+
     fn rhythm_track(&mut self, id: u32) -> Result<&mut RhythmTrack, &'static str> {
         if !self.tracks.iter().any(|track| track.id == id) {
             return Err("unknown Rhythm trackId");
@@ -185,14 +291,18 @@ impl ProjectView {
         address: DeviceAddress,
     ) -> Result<(), &'static str> {
         if address.chain == DeviceKind::Instrument
-            && self
-                .rhythms
-                .get(&address.track)
-                .is_some_and(|track| track.bank_selected)
+            && let Some(track) = self.rhythms.get(&address.track)
         {
-            return Err(
-                "Rhythm instrument parameter access needs a new script run after selecting a bank",
-            );
+            if track.bank_selected {
+                return Err(
+                    "Rhythm instrument parameter access needs a new script run after selecting a bank",
+                );
+            }
+            if track.controls_edited {
+                return Err(
+                    "Rhythm instrument parameter access needs a new script run after editing Rhythm controls",
+                );
+            }
         }
         Ok(())
     }

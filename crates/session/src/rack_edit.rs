@@ -19,14 +19,16 @@ pub(crate) fn read(
     document: &ProjectDocument,
     ids: &Identities,
     rack: DeviceId,
+    budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
     let position = ids
         .device_position(rack)
         .ok_or(SessionError::UnknownDevice(rack))?;
-    read_at(
+    read_bounded(
         document,
         device::node(document.manifest(), position),
         position,
+        budget,
     )
 }
 
@@ -34,6 +36,15 @@ pub(super) fn read_at(
     document: &ProjectDocument,
     node: &Value,
     position: DevicePosition,
+) -> Result<RackState, SessionError> {
+    read_bounded(document, node, position, &mut Default::default())
+}
+
+fn read_bounded(
+    document: &ProjectDocument,
+    node: &Value,
+    position: DevicePosition,
+    budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
     let kind = match (
         position.kind,
@@ -55,7 +66,7 @@ pub(super) fn read_at(
                 .ok_or(SessionError::MalformedField("rack state"))
         })
         .transpose()?;
-    Ok(ndms_racks::read_state(document, kind, state)?)
+    Ok(budget.read(document, kind, state)?)
 }
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
@@ -139,6 +150,40 @@ pub(crate) fn apply_track_rack(
         .ok_or(SessionError::InvalidEdit(
             "track rack device is unavailable",
         ))?;
+    rack_transactions::apply(edit, rack, None, operation)
+}
+
+pub(crate) fn apply_insert_rack(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    kind: DeviceKind,
+    index: usize,
+    expected: Option<DeviceId>,
+    operation: &RackEdit,
+) -> Result<(), SessionError> {
+    let track = edit.track_index(track)?;
+    let position = DevicePosition { track, kind, index };
+    let node = device::get(edit, position);
+    let supported = match kind {
+        DeviceKind::Audio => node["builtinKind"] == 5,
+        DeviceKind::Midi => edit.manifest["tracks"][track]["type"] == 1 && node["kind"] == 6,
+        DeviceKind::Instrument => false,
+    };
+    if !supported || !node["pluginId"].is_null() {
+        return Err(SessionError::InvalidEdit("expected a built-in insert rack"));
+    }
+    let rack = edit.ids.0[track]
+        .devices(kind)
+        .get(index)
+        .copied()
+        .ok_or(SessionError::InvalidEdit("unknown insert rack index"))?;
+    let matches = match expected {
+        Some(expected) => rack == expected,
+        None => edit.original_ids.device_position(rack).is_none(),
+    };
+    if !matches {
+        return Err(SessionError::InvalidEdit("stale insert rack index"));
+    }
     rack_transactions::apply(edit, rack, None, operation)
 }
 
@@ -334,4 +379,32 @@ fn set_parameter(
         }
     }
     Ok(true)
+}
+
+pub fn parse_rack_midi_note(note: &str) -> Option<u8> {
+    let text = note.trim().to_ascii_uppercase();
+    if let Ok(number) = text.parse::<u8>() {
+        return (number <= 127).then_some(number);
+    }
+    let (letter, rest) = text.split_at_checked(1)?;
+    let base = match letter {
+        "C" => 0_i16,
+        "D" => 2,
+        "E" => 4,
+        "F" => 5,
+        "G" => 7,
+        "A" => 9,
+        "B" => 11,
+        _ => return None,
+    };
+    let (accidental, octave) = if let Some(octave) = rest.strip_prefix('#') {
+        (1, octave)
+    } else if let Some(octave) = rest.strip_prefix('B') {
+        (-1, octave)
+    } else {
+        (0, rest)
+    };
+    let octave = octave.parse::<i16>().ok()?.checked_add(1)?;
+    let number = octave.checked_mul(12)?.checked_add(base + accidental)?;
+    u8::try_from(number).ok().filter(|number| *number <= 127)
 }

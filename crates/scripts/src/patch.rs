@@ -270,6 +270,9 @@ impl<'a> Graph<'a> {
                         let issue = match operation {
                             _ if rhythm_edit => Some("Rhythm edits require an On run block"),
                             _ if destructive => Some("destructive edits require an On run block"),
+                            _ if operation.contains("_midi_rack_") => {
+                                Some("MIDI rack edits require an On run block")
+                            }
                             "add_audio_track"
                             | "add_instrument_track"
                             | "add_return_track"
@@ -281,13 +284,34 @@ impl<'a> Graph<'a> {
                             | "copy_twin_side"
                             | "copy_twin_part"
                             | "set_twin_morph_side" => Some("Twin edits require an On run block"),
+                            "set_track_input"
+                            | "set_input_channels"
+                            | "set_track_midi_input"
+                            | "set_track_monitor"
+                            | "set_track_arm" => Some("track input edits require an On run block"),
                             "set_chain_mix"
+                            | "add_rack_chain"
+                            | "duplicate_rack_chain"
+                            | "set_chain_instrument"
+                            | "add_rack_chain_midi_fx"
+                            | "move_rack_chain_midi_fx"
+                            | "set_rack_chain_midi_fx_bypass"
                             | "set_chain_name"
                             | "set_chain_trigger_note"
                             | "set_chain_zone"
                             | "set_rack_glide"
                             | "set_rack_mono"
-                            | "set_rack_volume" => Some("rack edits require an On run block"),
+                            | "set_rack_volume"
+                            | "set_effect_rack_chain_mix"
+                            | "set_effect_rack_chain_select"
+                            | "set_effect_rack_drywet"
+                            | "set_effect_rack_mode"
+                            | "set_effect_rack_volume"
+                            | "add_effect_rack_chain"
+                            | "duplicate_effect_rack_chain"
+                            | "set_effect_rack_chain_instrument" => {
+                                Some("rack edits require an On run block")
+                            }
                             "set_pad_choke" | "set_pad_tune" | "set_pad_decay"
                             | "set_kit_swing" | "set_kit_humanize" => {
                                 Some("drum kit edits require an On run block")
@@ -321,19 +345,32 @@ impl<'a> Graph<'a> {
                             if matches!(
                                 (operation, *field),
                                 ("get_rhythm", "bank")
+                                    | ("set_track_midi_input", "uid" | "channel" | "inputs")
                                     | ("set_rhythm_step", "velocity" | "accent")
                                     | ("get_twin_pattern", "pattern")
                                     | ("set_twin_pattern", "pattern" | "play")
                                     | ("twin_pattern_to_clip", "pattern" | "startBar")
                                     | ("copy_twin_side" | "set_twin_morph_side", "part")
                                     | ("add_session_midi_clip", "lengthBeats")
+                                    | ("add_effect_rack_chain", "instrumentKind")
+                                    | ("add_midi_rack_chain", "name")
+                                    | (
+                                        "set_midi_rack_chain_mix",
+                                        "mute" | "solo" | "transpose" | "velScale"
+                                    )
+                                    | (
+                                        "set_midi_rack_chain_zone",
+                                        "keyLo" | "keyHi" | "velLo" | "velHi" | "selLo" | "selHi"
+                                    )
+                                    | ("set_midi_rack_output", "merge" | "thru")
                                     | ("copy_session_slot", "move")
                                     | ("set_session_slot_take_length", "bars" | "beats")
                                     | (
                                         "set_session_slot_landing_rule",
                                         "targetScene" | "quantBeats"
                                     )
-                            ) || (operation == "set_twin_route" && *field != "trackId")
+                            ) || crate::rhythm::control_input_optional(operation, field)
+                                || (operation == "set_twin_route" && *field != "trackId")
                                 || (operation == "set_session_clip"
                                     && !matches!(*field, "trackId" | "scene"))
                                 || (operation == "set_scene" && *field != "scene")

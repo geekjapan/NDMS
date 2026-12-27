@@ -5,8 +5,10 @@ mod automation;
 mod bundle;
 mod controller;
 mod declaration;
+mod effect_rack;
 mod exchange;
 mod listeners;
+mod midi_rack;
 mod patch;
 pub use patch::validate_tool_patch;
 mod process;
@@ -23,6 +25,7 @@ pub use bundle::{
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+mod track_inputs;
 mod track_order;
 mod twin;
 mod wire;
@@ -408,11 +411,15 @@ impl ScriptHost {
         let mut ids = Vec::with_capacity(count);
         let mut views = Vec::with_capacity(count);
         let mut racks = std::collections::BTreeMap::new();
+        let mut rack_chains = std::collections::BTreeMap::new();
+        let mut rack_chain_budget = rack::MAX_PROJECT_CHAIN_ROWS;
         let mut rhythms = std::collections::BTreeMap::new();
         let mut rhythm_budget = rhythm::MAX_RHYTHM_TRACKS;
         let mut twins = std::collections::BTreeMap::new();
         let mut twin_budget = twin::MAX_TWIN_TRACKS;
         let mut device_budget = project_view::MAX_DEVICES;
+        let mut rack_budget = effect_rack::MAX_RACK_SNAPSHOT_ITEMS;
+        let mut rack_reads = ndms_session::RackReadBudget::default();
         let mut parameter_budget = project_view::MAX_DEVICE_PARAMETERS;
         let master_devices = DeviceChain::capture(
             &session.document().manifest()["master"]["devices"],
@@ -428,7 +435,9 @@ impl ScriptHost {
                 "track identity exceeds the script range",
             ))?;
             ids.push((public_id, id));
-            let mut view = Track::new(public_id, track);
+            let mut view = Track::new(public_id, track, |index| {
+                session.track_id(index).and_then(script_track_id)
+            });
             view.group_id = track["groupId"]
                 .as_u64()
                 .and_then(|index| usize::try_from(index).ok())
@@ -441,14 +450,21 @@ impl ScriptHost {
                 session.document(),
                 &mut parameter_budget,
             );
+            view.capture_insert_racks(session, id, &mut rack_budget, &mut rack_reads);
             if twin_budget > 0 && view.is_builtin_twin() {
                 twin_budget -= 1;
                 if let Ok(snapshot) = session.script_twin_snapshot(id) {
                     twins.insert(public_id, snapshot.into());
                 }
             }
-            if let Some(rack) = rack::RackKind::capture(track) {
+            if rack_chain_budget > 0
+                && let Some(rack) = rack::RackKind::capture(track)
+                && let Some(device) = session.device_id(id, ndms_session::DeviceKind::Instrument, 0)
+                && let Ok(state) = session.rack_state_with_budget(device, &mut rack_reads)
+                && let Some(chains) = rack::RackChains::capture(&state, &mut rack_chain_budget)
+            {
                 racks.insert(public_id, rack);
+                rack_chains.insert(public_id, chains);
             }
             if rhythm_budget > 0
                 && track["type"].as_u64() == Some(1)
@@ -458,7 +474,11 @@ impl ScriptHost {
             {
                 rhythm_budget -= 1;
                 if let Ok(snapshot) = session.script_rhythm_pattern(id) {
-                    rhythms.insert(public_id, snapshot.into());
+                    rhythms.insert(
+                        public_id,
+                        rhythm::RhythmTrack::from(snapshot)
+                            .with_controls(session.script_rhythm_controls(id).ok()),
+                    );
                 }
             }
             views.push(view);
@@ -504,6 +524,7 @@ impl ScriptHost {
                     key: session.document().project_key(),
                     master_devices,
                     racks,
+                    rack_chains,
                     twins,
                     rhythms,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
@@ -627,6 +648,45 @@ impl ScriptHost {
                     .map_err(ScriptError::Input)?
             {
                 order.append_commands(&ids, &mut commands)?;
+            } else if let Some((track_id, action)) = edit.device_edit() {
+                project
+                    .stage_device_edit(track_id, action)
+                    .map_err(ScriptError::Input)?;
+                commands.push(edit.command(&ids, &project.automation)?);
+            } else if let Some((staged, _)) = edit
+                .stage_effect_rack(&mut project)
+                .map_err(ScriptError::Input)?
+            {
+                commands.push(staged.command(&ids)?);
+            } else if let Some((staged, _)) = edit
+                .stage_midi_rack(&mut project)
+                .map_err(ScriptError::Input)?
+            {
+                let track = track_order::resolve_track(&ids, staged.track_id)?;
+                commands.extend(staged.edits.into_iter().flatten().map(|edit| {
+                    Command::EditInsertRack {
+                        track,
+                        kind: ndms_session::DeviceKind::Midi,
+                        index: staged.index,
+                        expected: staged.expected,
+                        edit,
+                    }
+                }));
+            } else if let Some((track_id, edit, _)) = edit
+                .stage_rack_chain(&mut project)
+                .map_err(ScriptError::Input)?
+            {
+                commands.push(Command::EditTrackRack {
+                    track: track_order::resolve_track(&ids, track_id)?,
+                    edit,
+                });
+            } else if let Some((id, change)) =
+                track_inputs::InputChange::from_edit(&edit).map_err(ScriptError::Input)?
+            {
+                change
+                    .stage(&mut project, id, matches!(run.request.mode, RunMode::Run))
+                    .map_err(ScriptError::Input)?;
+                commands.push(change.command(track_order::resolve_track(&ids, id)?));
             } else if let Some((track_id, edit)) =
                 edit.rack_edit(&project).map_err(ScriptError::Input)?
             {
@@ -637,9 +697,15 @@ impl ScriptHost {
             } else {
                 match &mut edit {
                     wire::Edit::Rhythm { track_id, edit } => {
-                        project
-                            .stage_rhythm(*track_id, edit)
-                            .map_err(ScriptError::Input)?;
+                        if rhythm::is_control_edit(edit) {
+                            project
+                                .stage_rhythm_control(*track_id, edit)
+                                .map_err(ScriptError::Input)?;
+                        } else {
+                            project
+                                .stage_rhythm(*track_id, edit)
+                                .map_err(ScriptError::Input)?;
+                        }
                     }
                     wire::Edit::Twin { track_id, edit } => {
                         match project
@@ -688,7 +754,7 @@ impl ScriptHost {
                         return Err(ScriptError::Input("unexpected no-op clip edit"));
                     }
                 }
-                commands.push(edit.command(&ids)?);
+                commands.push(edit.command(&ids, &project.automation)?);
             }
             if commands.len() > MAX_EDITS {
                 return Err(ScriptError::Input("too many staged commands"));

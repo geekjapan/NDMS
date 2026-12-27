@@ -15,8 +15,10 @@ use crate::{SessionError, TrackId};
 
 mod factory_kit;
 pub(crate) use factory_kit::install_factory_kit;
+pub(crate) mod script_controls;
+pub use script_controls::ScriptRhythmControls;
 mod tail;
-use tail::Tail;
+use tail::{FX_LIMIT, Tail};
 pub use tail::{RhythmFx, RhythmMacro, RhythmMacroTarget};
 
 const VOICES: usize = 8;

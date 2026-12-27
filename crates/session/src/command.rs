@@ -887,6 +887,14 @@ pub enum Command {
         track: TrackId,
         edit: crate::RackEdit,
     },
+    #[serde(skip)]
+    EditInsertRack {
+        track: TrackId,
+        kind: DeviceKind,
+        index: usize,
+        expected: Option<DeviceId>,
+        edit: crate::RackEdit,
+    },
     EditNestedDrumRack {
         rack: DeviceId,
         outer_chain: usize,

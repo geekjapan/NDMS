@@ -16,7 +16,7 @@ pub(crate) struct AutomationView {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-struct Owner {
+pub(crate) struct Owner {
     lanes: Vec<Lane>,
     overridden: Vec<AutomationLaneKey>,
 }
@@ -30,12 +30,32 @@ struct Lane {
 }
 
 impl AutomationView {
+    pub(crate) fn owner(&self, id: u32) -> Result<&Owner, &'static str> {
+        self.owners.get(&id).ok_or("unknown trackId")?.as_ref()
+            .ok_or("automation lanes are unavailable after structural edits or exceed the snapshot limit")
+    }
+
     pub(crate) fn add_track(&mut self, id: u32) {
         self.owners.insert(id, Some(Owner::default()));
     }
 
     pub(crate) fn invalidate(&mut self, id: u32) {
         self.owners.insert(id, None);
+    }
+
+    pub(crate) fn after_rack_edit(&mut self, track: u32, edit: &ndms_session::RackEdit) {
+        use ndms_session::RackEdit::*;
+        // Removing nested lanes can change even the index of a top-level volume lane.
+        if matches!(
+            edit,
+            DuplicateChain { .. }
+                | RemoveChain { .. }
+                | SetChainInstrument { .. }
+                | MoveChild { .. }
+                | RemoveChild { .. }
+        ) {
+            self.invalidate(track);
+        }
     }
 
     pub(crate) fn invalidate_tracks(&mut self) {
@@ -126,11 +146,6 @@ mod worker {
     use super::*;
 
     impl AutomationView {
-        fn owner(&self, id: u32) -> Result<&Owner, &'static str> {
-            self.owners.get(&id).ok_or("unknown trackId")?.as_ref()
-                .ok_or("automation lanes are unavailable after structural edits or exceed the snapshot limit")
-        }
-
         pub(crate) fn query(
             &self,
             project: &ProjectView,

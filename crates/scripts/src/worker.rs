@@ -13,6 +13,7 @@ use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
 use crate::project_view::ProjectView;
+use crate::track_inputs::{self, InputChange};
 use crate::track_order::TrackOrder;
 use crate::wire::{
     DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS,
@@ -91,6 +92,7 @@ fn evaluate(request: Request) -> Outcome {
     }
     let state = Rc::new(RefCell::new(Staging {
         allow_edits: matches!(request.mode, RunMode::Run),
+        local_run: matches!(request.mode, RunMode::Run),
         accepting_declarations: true,
         listener,
         ..Staging::default()
@@ -134,6 +136,7 @@ struct Staging {
     log_bytes: usize,
     rejected: Option<&'static str>,
     allow_edits: bool,
+    local_run: bool,
     accepting_declarations: bool,
     listener: bool,
     declaration: Option<ToolDeclaration>,
@@ -212,6 +215,177 @@ fn device_page_argument<'js>(
         })
 }
 
+// Limit native stack use on the bounded QuickJS call path.
+fn stage_edit<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    fields: serde_json::Map<String, serde_json::Value>,
+) -> rquickjs::Result<Value<'js>> {
+    let Ok(mut edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields)) else {
+        return Err(state.reject(&ctx, "invalid Nota edit arguments"));
+    };
+    if edit.destructive_operation().is_some()
+        && (state.listener
+            || state.accepting_declarations
+            || state.declaration.as_ref().map(|tool| tool.can) != Some(ToolAccess::Destroy))
+    {
+        return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+    }
+    if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
+        return Err(state.reject(&ctx, "this edit requires a change tool run"));
+    }
+    if let Some((id, change)) =
+        InputChange::from_edit(&edit).map_err(|reason| state.reject(&ctx, reason))?
+    {
+        let local_change = state.local_run
+            && matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            );
+        change
+            .stage(&mut state.project, id, local_change)
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return Ok(Value::new_null(ctx));
+    }
+    if let Edit::GroupTracks { ref track_ids } = edit {
+        let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
+            return Err(state.reject(&ctx, "group creation exceeds its limit"));
+        };
+        let Staging {
+            project,
+            arrangement,
+            ..
+        } = state;
+        TrackOrder::group(project, arrangement, track_ids, id)
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return id.into_js(&ctx);
+    }
+    if let Some((kind, name)) = edit.new_track() {
+        if state.new_track_ids.is_none() {
+            return Err(state.reject(&ctx, "track creation requires a tool run"));
+        }
+        if kind == TrackKind::Return && !state.project.has_return_slot() {
+            return 0_u32.into_js(&ctx);
+        }
+        let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
+            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+        };
+        let instrument = match edit {
+            Edit::AddInstrumentTrack { kind } => Some(kind),
+            _ => None,
+        };
+        state.project.add_track(id, kind, name, instrument);
+        state.arrangement.add_track(id, kind);
+        state.edits.push(edit);
+        return id.into_js(&ctx);
+    }
+    if let Edit::SetDeviceParams { device, raw } = &mut edit {
+        let result = state
+            .project
+            .stage_device_parameters(*device, raw)
+            .map_err(|reason| {
+                state.rejected = Some("invalid built-in device parameter edit");
+                Exception::throw_type(&ctx, &reason)
+            })?;
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&result)?);
+    }
+    let Staging {
+        project,
+        arrangement,
+        ..
+    } = state;
+    let order = TrackOrder::stage(project, arrangement, &edit)
+        .map_err(|reason| state.reject(&ctx, reason))?;
+    if let Some(order) = order {
+        let (changed, result) = order.reply();
+        if changed {
+            state.edits.push(edit);
+        }
+        return ctx.json_parse(serialize(&result)?);
+    }
+    if let Some((track_id, action)) = edit.device_edit() {
+        let result = state
+            .project
+            .stage_device_edit(track_id, action)
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&result)?);
+    }
+    if let Some((id, action)) = edit
+        .automation_edit()
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        let mut automation = std::mem::take(&mut state.project.automation);
+        let staged = automation.stage(&state.project, id, action);
+        if id == 0
+            && let Some((active, overridden)) = automation.tempo()
+        {
+            state.project.tempo_automated = active
+                && !overridden
+                && !(state.project.initial_tempo_curve && state.project.tempo_override_requested);
+        }
+        state.project.automation = automation;
+        let (changed, result) = staged.map_err(|reason| state.reject(&ctx, reason))?;
+        if changed {
+            state.edits.push(edit);
+        }
+        return ctx.json_parse(serialize(&result)?);
+    }
+    if let Some((_, reply)) = edit
+        .stage_effect_rack(&mut state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&reply)?);
+    }
+    if let Some((staged, reply)) = edit
+        .stage_midi_rack(&mut state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        if staged.changed() {
+            state.edits.push(edit);
+        }
+        return ctx.json_parse(serialize(&reply)?);
+    }
+    if let Some((_, _, reply)) = edit
+        .stage_rack_chain(&mut state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&reply)?);
+    }
+    if edit
+        .rack_edit(&state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+        .is_some()
+    {
+        let named = matches!(edit, Edit::SetChainName { .. });
+        state.edits.push(edit);
+        return if named {
+            true.into_js(&ctx)
+        } else {
+            Ok(Value::new_null(ctx))
+        };
+    }
+    let result = state
+        .arrangement
+        .stage(&edit)
+        .map_err(|reason| state.reject(&ctx, reason))?;
+    let (changed, reply) = result.into_reply();
+    let result = match reply {
+        Some(value) => ctx.json_parse(serialize(&value)?)?,
+        None => Value::new_undefined(ctx),
+    };
+    if changed {
+        state.project.stage(&edit);
+        state.edits.push(edit);
+    }
+    Ok(result)
+}
+
 // Drop the native binding frames before user code runs on the bounded QuickJS stack.
 fn install_bridge<'js>(
     ctx: &Ctx<'js>,
@@ -220,13 +394,20 @@ fn install_bridge<'js>(
 ) -> rquickjs::Result<Function<'js>> {
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
+        move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
             if !value.is_object() {
                 return Err(state
                     .borrow_mut()
                     .reject(&ctx, "expected an arguments object"));
             }
-            let arguments = encoded_json(&ctx, value).inspect_err(|_| {
+            let arguments = if crate::rhythm::is_control(&operation) {
+                ctx.json_stringify_replacer(value, check_number)
+                    .and_then(|value| value.map(|value| value.to_string()).transpose())
+                    .map(Option::unwrap_or_default)
+            } else {
+                encoded_json(&ctx, value)
+            }
+            .inspect_err(|_| {
                 state.borrow_mut().rejected = Some("expected plain edit arguments");
             })?;
             let mut state = state.borrow_mut();
@@ -264,6 +445,46 @@ fn install_bridge<'js>(
                     || !matches!(access, Some(ToolAccess::Change | ToolAccess::Destroy))
                 {
                     return Err(state.reject(&ctx, "this edit requires a change tool run"));
+                }
+                if crate::rhythm::is_control(&operation) {
+                    if operation == "remove_rhythm_voice_fx" && access != Some(ToolAccess::Destroy)
+                    {
+                        return Err(
+                            state.reject(&ctx, "this edit requires a local destroy tool run")
+                        );
+                    }
+                    let (track_id, edit, mut result, voice) =
+                        ndms_mcp::parse_script_rhythm_control(
+                            &operation,
+                            serde_json::Value::Object(fields),
+                            |id| state.project.rhythm_controls(id),
+                        )
+                        .map_err(|reason| {
+                            state.rejected = Some("invalid Rhythm control edit");
+                            Exception::throw_type(&ctx, &reason)
+                        })?;
+                    if let Some(edit) = edit {
+                        let staged = state
+                            .project
+                            .stage_rhythm_control(track_id, &edit)
+                            .map_err(|reason| state.reject(&ctx, reason))?;
+                        if matches!(
+                            operation.as_str(),
+                            "set_rhythm_voice" | "set_rhythm_perform"
+                        ) {
+                            result = state
+                                .project
+                                .rhythm_control_summary(track_id, voice)
+                                .map_err(|reason| {
+                                    state.rejected = Some("invalid Rhythm control result");
+                                    Exception::throw_type(&ctx, &reason)
+                                })?;
+                        } else if result.is_null() {
+                            result = staged;
+                        }
+                        state.edits.push(Edit::Rhythm { track_id, edit });
+                    }
+                    return ctx.json_parse(serialize(&result)?);
                 }
                 let (track_id, edit, result) = ndms_mcp::parse_script_rhythm_edit(
                     &operation,
@@ -343,134 +564,7 @@ fn install_bridge<'js>(
             {
                 return Err(state.reject(&ctx, "unexpected edit argument"));
             }
-            let Ok(mut edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields))
-            else {
-                return Err(state.reject(&ctx, "invalid Nota edit arguments"));
-            };
-            if edit.destructive_operation().is_some()
-                && (state.listener
-                    || state.accepting_declarations
-                    || state.declaration.as_ref().map(|tool| tool.can) != Some(ToolAccess::Destroy))
-            {
-                return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
-            }
-            if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
-                return Err(state.reject(&ctx, "this edit requires a change tool run"));
-            }
-            if let Edit::GroupTracks { ref track_ids } = edit {
-                let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
-                    return Err(state.reject(&ctx, "group creation exceeds its limit"));
-                };
-                let Staging {
-                    project,
-                    arrangement,
-                    ..
-                } = &mut *state;
-                TrackOrder::group(project, arrangement, track_ids, id)
-                    .map_err(|reason| state.reject(&ctx, reason))?;
-                state.edits.push(edit);
-                return id.into_js(&ctx);
-            }
-            if let Some((kind, name)) = edit.new_track() {
-                if state.new_track_ids.is_none() {
-                    return Err(state.reject(&ctx, "track creation requires a tool run"));
-                }
-                if kind == TrackKind::Return && !state.project.has_return_slot() {
-                    return 0_u32.into_js(&ctx);
-                }
-                let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
-                    return Err(state.reject(&ctx, "track creation exceeds its limit"));
-                };
-                let instrument = match edit {
-                    Edit::AddInstrumentTrack { kind } => Some(kind),
-                    _ => None,
-                };
-                state.project.add_track(id, kind, name, instrument);
-                state.arrangement.add_track(id, kind);
-                state.edits.push(edit);
-                return id.into_js(&ctx);
-            }
-            if let Edit::SetDeviceParams { device, raw } = &mut edit {
-                let result = state
-                    .project
-                    .stage_device_parameters(*device, raw)
-                    .map_err(|reason| {
-                        state.rejected = Some("invalid built-in device parameter edit");
-                        Exception::throw_type(&ctx, &reason)
-                    })?;
-                state.edits.push(edit);
-                return ctx.json_parse(serialize(&result)?);
-            }
-            let Staging {
-                project,
-                arrangement,
-                ..
-            } = &mut *state;
-            let order = TrackOrder::stage(project, arrangement, &edit)
-                .map_err(|reason| state.reject(&ctx, reason))?;
-            if let Some(order) = order {
-                let (changed, result) = order.reply();
-                if changed {
-                    state.edits.push(edit);
-                }
-                return ctx.json_parse(serialize(&result)?);
-            }
-            if let Some((track_id, action)) = edit.device_edit() {
-                let result = state
-                    .project
-                    .stage_device_edit(track_id, action)
-                    .map_err(|reason| state.reject(&ctx, reason))?;
-                state.edits.push(edit);
-                return ctx.json_parse(serialize(&result)?);
-            }
-            if let Some((id, action)) = edit
-                .automation_edit()
-                .map_err(|reason| state.reject(&ctx, reason))?
-            {
-                let mut automation = std::mem::take(&mut state.project.automation);
-                let staged = automation.stage(&state.project, id, action);
-                if id == 0
-                    && let Some((active, overridden)) = automation.tempo()
-                {
-                    state.project.tempo_automated = active
-                        && !overridden
-                        && !(state.project.initial_tempo_curve
-                            && state.project.tempo_override_requested);
-                }
-                state.project.automation = automation;
-                let (changed, result) = staged.map_err(|reason| state.reject(&ctx, reason))?;
-                if changed {
-                    state.edits.push(edit);
-                }
-                return ctx.json_parse(serialize(&result)?);
-            }
-            if edit
-                .rack_edit(&state.project)
-                .map_err(|reason| state.reject(&ctx, reason))?
-                .is_some()
-            {
-                let named = matches!(edit, Edit::SetChainName { .. });
-                state.edits.push(edit);
-                return if named {
-                    true.into_js(&ctx)
-                } else {
-                    Ok(Value::new_null(ctx))
-                };
-            }
-            let result = state
-                .arrangement
-                .stage(&edit)
-                .map_err(|reason| state.reject(&ctx, reason))?;
-            let (changed, reply) = result.into_reply();
-            let result = match reply {
-                Some(value) => ctx.json_parse(serialize(&value)?)?,
-                None => Value::new_undefined(ctx),
-            };
-            if changed {
-                state.project.stage(&edit);
-                state.edits.push(edit);
-            }
-            Ok(result)
+            stage_edit(ctx, &mut state, fields)
         }
     })?;
     let write_log = Function::new(ctx.clone(), {
@@ -551,6 +645,24 @@ fn install_bridge<'js>(
     })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
     let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))?;
+    let list_rack_chain_midi_fx = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "rack arguments exceed their size limit",
+                ));
+            }
+            let query: crate::rack::RackChainQuery = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "expected trackId and chain"))?;
+            let result = query
+                .list_midi(&state.borrow().project)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&result)?)
+        }
+    })?;
     let get_tracks = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.tracks)?)
@@ -621,6 +733,15 @@ fn install_bridge<'js>(
             } else {
                 track.piano_fold
             })
+        }
+    })?;
+    let get_track_input = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
+            let id = track_argument(&ctx, value)?;
+            let view = track_inputs::query(&state.borrow().project, id, &operation)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&view)?)
         }
     })?;
     let get_rhythm = Function::new(ctx.clone(), {
@@ -880,6 +1001,12 @@ fn install_bridge<'js>(
             tool["description"] =
                 "Read the selected voice and saved pattern rows for a Rhythm bank.".into();
         }
+        if name == "set_rhythm_voice_source" {
+            tool["description"] =
+                "Switch a saved Rhythm voice to its built-in synth source.".into();
+            tool["inputSchema"]["properties"]["source"]["enum"] = serde_json::json!(["synth"]);
+        }
+        track_inputs::describe(&name, &mut tool);
         ctx.json_parse(serialize(&tool)?)
     })?;
     let reference = Function::new(ctx.clone(), {
@@ -916,6 +1043,7 @@ fn install_bridge<'js>(
     commands.set("definition", definition)?;
     commands.set("stage", stage)?;
     commands.set("getTracks", get_tracks)?;
+    commands.set("listRackChainMidiFx", list_rack_chain_midi_fx)?;
     commands.set("getAutomation", get_automation)?;
     commands.set("getTransport", get_transport)?;
     commands.set("getSend", get_send)?;
@@ -924,6 +1052,7 @@ fn install_bridge<'js>(
     commands.set("getProjectKey", get_project_key)?;
     commands.set("getSections", get_sections)?;
     commands.set("getTrackFlag", get_track_flag)?;
+    commands.set("getTrackInput", get_track_input)?;
     commands.set("getDeviceList", get_device_list)?;
     commands.set("getDeviceParameters", get_device_parameters)?;
     commands.set("getTwinPattern", get_twin_pattern)?;

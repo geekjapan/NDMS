@@ -40,6 +40,7 @@ pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
 mod program_authoring;
 mod properties;
 mod rack_edit;
+pub use ndms_racks::{RackReadBudget, RackState};
 mod rack_grouping;
 mod rack_transactions;
 mod session_take;
@@ -66,13 +67,14 @@ pub use command::{
 pub use device::preset;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
-    RhythmState, RhythmStep, ScriptRhythmPattern,
+    RhythmState, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern,
 };
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
+pub use rack_edit::parse_rack_midi_note;
 pub use rack_transactions::{RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
@@ -288,7 +290,12 @@ impl EditPreview {
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
-        rack_edit::read(self.document(), &self.snapshot.ids, rack)
+        rack_edit::read(
+            self.document(),
+            &self.snapshot.ids,
+            rack,
+            &mut Default::default(),
+        )
     }
 
     pub fn document(&self) -> &ProjectDocument {
@@ -401,6 +408,19 @@ impl ProjectSession {
         device::rhythm::script_pattern(self.document(), rhythm_instrument(self.document(), track)?)
     }
 
+    pub fn script_rhythm_controls(
+        &self,
+        track: TrackId,
+    ) -> Result<ScriptRhythmControls, SessionError> {
+        let track = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        device::rhythm::script_controls::capture(
+            self.document(),
+            rhythm_instrument(self.document(), track)?,
+        )
+    }
+
     /// Returns the validated authoring receipt without opening audio files.
     /// When reopened, format and content key are checked against the stored receipt.
     pub fn sample_instrument_info(
@@ -459,7 +479,15 @@ impl ProjectSession {
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
-        rack_edit::read(self.document(), &self.current.ids, rack)
+        self.rack_state_with_budget(rack, &mut RackReadBudget::default())
+    }
+
+    pub fn rack_state_with_budget(
+        &self,
+        rack: DeviceId,
+        budget: &mut RackReadBudget,
+    ) -> Result<RackState, SessionError> {
+        rack_edit::read(self.document(), &self.current.ids, rack, budget)
     }
 
     pub fn plugin_id(

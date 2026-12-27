@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getSections, getAutomation}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
   const PromiseType = Promise;
   const [edits, reads, destructive] = operations;
+  // Preserve explicit nulls without silently treating NaN or infinity as omitted fields.
+  const finite = Number.isFinite, InvalidNumber = TypeError, stringify = JSON.stringify;
+  const checkNumber = (_, value) => {
+    if (typeof value === 'number' && !finite(value)) throw new InvalidNumber('Expected a finite number');
+    return value;
+  };
   for (const [operation, fields] of [...edits, ...destructive]) {
-    nota[operation] = args => stage(operation, fields.length === 0 ? args ?? {} : args);
+    nota[operation] = args => stage(operation, fields.length === 0 ? args ?? {} : args, checkNumber);
   }
   const freeze = Object.freeze;
   const define = Object.defineProperty;
@@ -16,7 +22,7 @@
     const tracks = getTracks();
     const overviewTracks = [];
     for (let i = 0; i < tracks.length; i++) {
-      const { sends, returnIndex, muteBeforeSolo, audioDevices, midiEffects, editableInstrument, parameterInstrument, editLink, pianoFold, ...track } = tracks[i];
+      const { sends, returnIndex, muteBeforeSolo, inputs, audioDevices, midiEffects, editableInstrument, parameterInstrument, editLink, pianoFold, ...track } = tracks[i];
       define(track, 'devices', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, false) });
       define(track, 'midiFx', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, true) });
       define(track, 'clips', { enumerable: true, get: () => getClips(track.id) });
@@ -29,6 +35,11 @@
   nota.list_sections = () => getSections();
   nota.get_group_link = args => getTrackFlag(args, true);
   nota.get_piano_fold = args => getTrackFlag(args, false);
+  nota.get_track_input = args => getTrackInput('get_track_input', args);
+  nota.get_input_channels = args => getTrackInput('get_input_channels', args);
+  nota.get_track_midi_input = args => getTrackInput('get_track_midi_input', args);
+  nota.get_track_monitor = args => getTrackInput('get_track_monitor', args);
+  nota.get_record_input = args => getTrackInput('get_record_input', args);
   nota.list_returns = () => {
     const returns = [];
     const tracks = getTracks();
@@ -56,6 +67,7 @@
   nota.get_twin_pattern = getTwinPattern;
   nota.get_rhythm = getRhythm;
   nota.list_midi_fx = args => getDeviceList(args, true);
+  nota.list_rack_chain_midi_fx = listRackChainMidiFx;
   nota.list_instrument_kinds = args => reference('list_instrument_kinds', args ?? {});
   nota.list_factory_presets = args => reference('list_factory_presets', args ?? {});
   nota.list_drum_kits = args => reference('list_drum_kits', args ?? {});
@@ -112,7 +124,6 @@
     register(event, options);
     push(listeners, handler);
   };
-  const stringify = JSON.stringify;
   const write = (...args) => logLine(args.map(arg => typeof arg === 'string' ? arg : stringify(arg) ?? String(arg)).join(' '));
   const { abs, max, min, random, trunc } = Math;
   const SampleBuffer = Int32Array;

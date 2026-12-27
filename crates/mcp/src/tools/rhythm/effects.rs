@@ -2,7 +2,7 @@
 // Rhythm effect and macro wire shapes follow Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_effects::{ParameterInfo, builtin_parameters};
-use ndms_session::{DeviceKind, ProjectSession, RhythmFx, RhythmMacroTarget, TrackId};
+use ndms_session::{DeviceKind, ProjectSession, RhythmEdit, RhythmFx, RhythmMacroTarget, TrackId};
 use serde_json::{Value, json};
 
 use super::{NAMES, voice_name};
@@ -117,25 +117,46 @@ pub(in crate::tools) fn edit(
     session: &mut ProjectSession,
     stamp: ndms_session::Stamp,
 ) -> Result<Value, String> {
-    use ndms_session::{Command, RhythmEdit};
     let (track, _) = track_at(session, args)?;
     let voice = voice_name(args["voice"].as_str().unwrap_or_default())?;
     let fx = voice_fx(session, track, voice)?;
+    let (edit, result) = parse_fx_edit(
+        name,
+        args,
+        |_, index| fx.get(index).map(|fx| fx.kind),
+        |_| fx.len(),
+    )?;
+    session
+        .apply(stamp, &[ndms_session::Command::EditRhythm { track, edit }])
+        .map_err(session_error)?;
+    Ok(result)
+}
+
+pub(super) fn parse_fx_edit(
+    name: &str,
+    args: &Value,
+    fx_kind: impl Fn(u8, usize) -> Option<u32>,
+    fx_count: impl FnOnce(u8) -> usize,
+) -> Result<(RhythmEdit, Value), String> {
+    let voice = voice_name(args["voice"].as_str().unwrap_or_default())?;
     let index = || {
         args["index"]
             .as_u64()
             .and_then(|index| u8::try_from(index).ok())
-            .filter(|index| usize::from(*index) < fx.len())
+            .filter(|index| fx_kind(voice, usize::from(*index)).is_some())
             .ok_or("Rhythm voice effect index does not exist")
     };
-    let (edit, result) = match name {
+    Ok(match name {
         "add_rhythm_voice_fx" => {
             let kind = args["kind"]
                 .as_u64()
                 .and_then(|kind| u32::try_from(kind).ok())
                 .ok_or("Rhythm voice effect kind must be a stock effect ID")?;
             fx_metadata(kind)?;
-            (RhythmEdit::AddVoiceFx { voice, kind }, json!(fx.len()))
+            (
+                RhythmEdit::AddVoiceFx { voice, kind },
+                json!(fx_count(voice)),
+            )
         }
         "remove_rhythm_voice_fx" => (
             RhythmEdit::RemoveVoiceFx {
@@ -146,7 +167,8 @@ pub(in crate::tools) fn edit(
         ),
         "set_rhythm_voice_fx" => {
             let index = index()?;
-            let (name, metadata) = fx_metadata(fx[usize::from(index)].kind)?;
+            let kind = fx_kind(voice, usize::from(index)).ok_or("Unknown Rhythm voice effect")?;
+            let (name, metadata) = fx_metadata(kind)?;
             let mut summary = Vec::new();
             let mut values = Vec::new();
             if let Some(arguments) = args["values"].as_object() {
@@ -189,11 +211,7 @@ pub(in crate::tools) fn edit(
             )
         }
         _ => return Err("Unknown Rhythm effect edit".into()),
-    };
-    session
-        .apply(stamp, &[Command::EditRhythm { track, edit }])
-        .map_err(session_error)?;
-    Ok(result)
+    })
 }
 
 pub(in crate::tools) fn edit_macro(
@@ -202,54 +220,32 @@ pub(in crate::tools) fn edit_macro(
     session: &mut ProjectSession,
     stamp: ndms_session::Stamp,
 ) -> Result<Value, String> {
-    use ndms_session::{Command, RhythmEdit};
+    use ndms_session::Command;
     let (track, _) = track_at(session, args)?;
     let macro_index = || super::bounded(args, "macro", 7);
-    let (edit, result) = match name {
-        "set_rhythm_macro" => {
-            let index = macro_index()?;
-            let name = args["name"].as_str().map(str::to_owned);
-            let value = args["value"].as_f64().map(super::unit).transpose()?;
-            (RhythmEdit::SetMacro { index, value, name }, Value::Null)
-        }
-        "map_rhythm_macro" => {
-            let index = macro_index()?;
-            let (target, minimum, maximum) = read_destination(args, session, track)?;
-            (
-                RhythmEdit::MapMacro {
-                    index,
-                    target,
-                    minimum,
-                    maximum,
-                },
-                Value::Null,
-            )
-        }
-        "unmap_rhythm_macro" => {
-            let macros = session.rhythm_macros(track).map_err(session_error)?;
-            if let Some(mapping) = args["index"].as_u64() {
-                let mapping =
-                    usize::try_from(mapping).map_err(|_| "Rhythm mapping index does not fit")?;
-                let exists = macros
-                    .iter()
-                    .flat_map(|entry| &entry.targets)
-                    .any(|target| target.mapping == mapping);
-                if !exists {
-                    return Ok(json!(0));
-                }
-                (RhythmEdit::UnmapMacro { mapping }, json!(1))
-            } else {
-                let index = macro_index()?;
-                let entries = macros
-                    .get(usize::from(index))
-                    .ok_or("Unknown Rhythm macro")?;
-                (
-                    RhythmEdit::ClearMacroMappings { index },
-                    json!(entries.targets.len()),
-                )
-            }
-        }
-        _ => return Err("Unknown Rhythm macro edit".into()),
+    let macros = if name == "unmap_rhythm_macro" {
+        session.rhythm_macros(track).map_err(session_error)?
+    } else {
+        Vec::new()
+    };
+    let (edit, result) = parse_macro_edit(
+        name,
+        args,
+        |voice, index| {
+            Ok(voice_fx(session, track, voice)?
+                .get(index)
+                .map(|fx| fx.kind))
+        },
+        |mapping| {
+            macros
+                .iter()
+                .flat_map(|entry| &entry.targets)
+                .any(|target| target.mapping == mapping)
+        },
+        |index| macros[usize::from(index)].targets.len(),
+    )?;
+    let Some(edit) = edit else {
+        return Ok(result);
     };
     let preview = session
         .preview(stamp, &[Command::EditRhythm { track, edit }])
@@ -277,10 +273,58 @@ pub(in crate::tools) fn edit_macro(
     Ok(result)
 }
 
+pub(super) fn parse_macro_edit(
+    name: &str,
+    args: &Value,
+    fx_kind: impl FnOnce(u8, usize) -> Result<Option<u32>, String>,
+    has_mapping: impl FnOnce(usize) -> bool,
+    mapping_count: impl FnOnce(u8) -> usize,
+) -> Result<(Option<RhythmEdit>, Value), String> {
+    let macro_index = || super::bounded(args, "macro", 7);
+    let (edit, result) = match name {
+        "set_rhythm_macro" => {
+            let index = macro_index()?;
+            let name = args["name"].as_str().map(str::to_owned);
+            let value = args["value"].as_f64().map(super::unit).transpose()?;
+            (RhythmEdit::SetMacro { index, value, name }, Value::Null)
+        }
+        "map_rhythm_macro" => {
+            let index = macro_index()?;
+            let (target, minimum, maximum) = read_destination(args, fx_kind)?;
+            (
+                RhythmEdit::MapMacro {
+                    index,
+                    target,
+                    minimum,
+                    maximum,
+                },
+                Value::Null,
+            )
+        }
+        "unmap_rhythm_macro" => {
+            if let Some(mapping) = args["index"].as_u64() {
+                let mapping =
+                    usize::try_from(mapping).map_err(|_| "Rhythm mapping index does not fit")?;
+                if !has_mapping(mapping) {
+                    return Ok((None, json!(0)));
+                }
+                (RhythmEdit::UnmapMacro { mapping }, json!(1))
+            } else {
+                let index = macro_index()?;
+                (
+                    RhythmEdit::ClearMacroMappings { index },
+                    json!(mapping_count(index)),
+                )
+            }
+        }
+        _ => return Err("Unknown Rhythm macro edit".into()),
+    };
+    Ok((Some(edit), result))
+}
+
 fn read_destination(
     args: &Value,
-    session: &ProjectSession,
-    track: TrackId,
+    fx_kind: impl FnOnce(u8, usize) -> Result<Option<u32>, String>,
 ) -> Result<(ndms_session::RhythmMacroDestination, f32, f32), String> {
     use ndms_session::RhythmMacroDestination;
     let voice = args["voice"].as_str().unwrap_or_default();
@@ -288,11 +332,8 @@ fn read_destination(
     let (target, min, max) = if let Some(device) = args["device"].as_u64() {
         let device = u8::try_from(device).map_err(|_| "Rhythm voice effect index does not fit")?;
         let voice = voice_name(voice)?;
-        let fx = voice_fx(session, track, voice)?;
-        let fx = fx
-            .get(usize::from(device))
-            .ok_or("Unknown Rhythm voice effect")?;
-        let (_, metadata) = fx_metadata(fx.kind)?;
+        let kind = fx_kind(voice, usize::from(device))?.ok_or("Unknown Rhythm voice effect")?;
+        let (_, metadata) = fx_metadata(kind)?;
         let parameter = metadata
             .iter()
             .position(|info| info.name == param)

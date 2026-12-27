@@ -86,34 +86,6 @@ impl Target {
     }
 }
 
-fn note_number(note: &str) -> Option<u8> {
-    let text = note.trim().to_ascii_uppercase();
-    if let Ok(number) = text.parse::<u8>() {
-        return (number <= 127).then_some(number);
-    }
-    let (letter, rest) = text.split_at_checked(1)?;
-    let base = match letter {
-        "C" => 0_i16,
-        "D" => 2,
-        "E" => 4,
-        "F" => 5,
-        "G" => 7,
-        "A" => 9,
-        "B" => 11,
-        _ => return None,
-    };
-    let (accidental, octave) = if let Some(octave) = rest.strip_prefix('#') {
-        (1, octave)
-    } else if let Some(octave) = rest.strip_prefix('B') {
-        (-1, octave)
-    } else {
-        (0, rest)
-    };
-    let octave = octave.parse::<i16>().ok()?.checked_add(1)?;
-    let number = octave.checked_mul(12)?.checked_add(base + accidental)?;
-    u8::try_from(number).ok().filter(|number| *number <= 127)
-}
-
 fn zone_endpoint(args: &Value, field: &str) -> Result<Option<u8>, String> {
     let Some(value) = optional_integer(args, field)? else {
         return Ok(None);
@@ -323,7 +295,9 @@ pub(super) fn edit(
                 }
                 args[field]
                     .as_str()
-                    .map(|note| note_number(note).ok_or("Invalid MIDI note".into()))
+                    .map(|note| {
+                        ndms_session::parse_rack_midi_note(note).ok_or("Invalid MIDI note".into())
+                    })
                     .transpose()
             };
             RackEdit::SetChainZone {

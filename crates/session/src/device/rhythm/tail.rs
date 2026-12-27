@@ -6,14 +6,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ndms_effects::{Effect, builtin_parameters};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::SessionError;
 
 use super::{MACRO_START, RhythmMacroDestination, VOICES, invalid_state};
 
-const FX_LIMIT: usize = 8;
+pub(super) const FX_LIMIT: usize = 8;
 const MAP_RECORD: usize = 28;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -24,8 +24,8 @@ pub struct RhythmFx {
     pub parameters: Vec<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RhythmMacro {
     pub index: u8,
     pub name: String,
@@ -33,8 +33,8 @@ pub struct RhythmMacro {
     pub targets: Vec<RhythmMacroTarget>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RhythmMacroTarget {
     pub mapping: usize,
     pub voice: i32,
@@ -276,6 +276,21 @@ impl<'a> Tail<'a> {
             .collect()
     }
 
+    pub(super) fn script_fx_kinds(&self) -> Result<[Vec<u32>; VOICES], SessionError> {
+        let mut kinds = std::array::from_fn(|_| Vec::new());
+        for (row, chain) in kinds.iter_mut().zip(&self.effects) {
+            for effect in chain {
+                if !effect.state.is_empty() || builtin_parameters(effect.kind()).is_none() {
+                    return Err(SessionError::InvalidEdit(
+                        "Rhythm has an unsupported insert for scripts",
+                    ));
+                }
+                row.push(effect.kind());
+            }
+        }
+        Ok(kinds)
+    }
+
     pub(super) fn macros(&self, parameters: &[f32]) -> Result<Vec<RhythmMacro>, SessionError> {
         let mut macros = Vec::with_capacity(VOICES);
         for index in 0..VOICES {
@@ -330,11 +345,7 @@ impl<'a> Tail<'a> {
     }
 
     pub(super) fn rename_macro(&mut self, index: usize, name: &str) -> Result<(), SessionError> {
-        if name.len() > 32 || name.contains('\0') {
-            return Err(SessionError::InvalidEdit(
-                "Rhythm macro name must be up to 32 UTF-8 bytes",
-            ));
-        }
+        validate_macro_name(name)?;
         if self
             .macros
             .as_ref()
@@ -355,12 +366,7 @@ impl<'a> Tail<'a> {
     ) -> Result<(), SessionError> {
         let (voice, device, param, min, max) = match target {
             RhythmMacroDestination::Parameter { index } if index < MACRO_START => {
-                let voice = match index {
-                    0..56 => (index / 7) as i32,
-                    60..84 => ((index - 60) / 3) as i32,
-                    _ => -1,
-                };
-                (voice, -1, index, 0., 1.)
+                (parameter_voice(index), -1, index, 0., 1.)
             }
             RhythmMacroDestination::Parameter { .. } => {
                 return Err(SessionError::InvalidEdit("unknown Rhythm macro target"));
@@ -396,11 +402,7 @@ impl<'a> Tail<'a> {
                 )
             }
         };
-        if !(min..=max).contains(&minimum) || !(min..=max).contains(&maximum) {
-            return Err(SessionError::InvalidEdit(
-                "Rhythm macro range exceeds target parameter bounds",
-            ));
-        }
+        validate_macro_range(minimum, maximum, min, max)?;
         let records = self.macro_block().records.to_mut();
         if records.len() / MAP_RECORD >= 4096 {
             return Err(SessionError::InvalidEdit("Rhythm macro mapping limit"));
@@ -465,16 +467,7 @@ impl<'a> Tail<'a> {
             let parameter = number(raw, 12) as usize;
             let minimum = f32::from_bits(number(raw, 16));
             let maximum = f32::from_bits(number(raw, 20));
-            let amount = match number(raw, 24) {
-                1 => value * value,
-                2 => value.sqrt(),
-                3 => value * value * (3. - 2. * value),
-                _ => value,
-            };
-            let target = minimum + amount * (maximum - minimum);
-            if !target.is_finite() {
-                return Err(invalid_state());
-            }
+            let target = macro_value(minimum, maximum, number(raw, 24), value)?;
             let device = number(raw, 8) as i32;
             if device < 0 {
                 if parameter >= MACRO_START {
@@ -583,6 +576,56 @@ impl<'a> Tail<'a> {
         }
         result
     }
+}
+
+pub(super) fn validate_macro_name(name: &str) -> Result<(), SessionError> {
+    if name.len() > 32 || name.contains('\0') {
+        return Err(SessionError::InvalidEdit(
+            "Rhythm macro name must be up to 32 UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn parameter_voice(index: usize) -> i32 {
+    match index {
+        0..56 => (index / 7) as i32,
+        60..84 => ((index - 60) / 3) as i32,
+        _ => -1,
+    }
+}
+
+pub(super) fn validate_macro_range(
+    minimum: f32,
+    maximum: f32,
+    min: f32,
+    max: f32,
+) -> Result<(), SessionError> {
+    if !(min..=max).contains(&minimum) || !(min..=max).contains(&maximum) {
+        return Err(SessionError::InvalidEdit(
+            "Rhythm macro range exceeds target parameter bounds",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn macro_value(
+    minimum: f32,
+    maximum: f32,
+    curve: u32,
+    value: f32,
+) -> Result<f32, SessionError> {
+    let amount = match curve {
+        1 => value * value,
+        2 => value.sqrt(),
+        3 => value * value * (3. - 2. * value),
+        _ => value,
+    };
+    let target = minimum + amount * (maximum - minimum);
+    target
+        .is_finite()
+        .then_some(target)
+        .ok_or_else(invalid_state)
 }
 
 fn take<'a>(bytes: &mut &'a [u8], size: usize) -> Result<&'a [u8], SessionError> {
