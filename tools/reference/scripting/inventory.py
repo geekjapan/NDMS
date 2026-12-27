@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Reconcile the pinned Nota and NDMS JavaScript registrations without running scripts."""
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import subprocess
+
+
+NOTA_REV = "ea4778c2d0b1048340542d955fdaec28642636e7"
+MANAGED = "src/managed"
+CATALOG_ROOT = f"{MANAGED}/Nota.Mcp"
+RUNTIME_ROOT = f"{MANAGED}/Nota.Scripting/Runtime"
+TOOL = re.compile(
+    r'^\s*\[McpServerTool\(Name\s*=\s*"([a-z_0-9]+)"\),\s*ToolSafety\(Safety\.(Read|Change|Destroy)\)'
+)
+RUST_ENTRY = re.compile(r'\(\s*"([a-z_0-9]+)"\s*,\s*&\[\s*(?:"\w+"\s*,?\s*)*\]\s*,?\s*\)\s*,')
+DIRECT = re.compile(r'^[ \t]*nota\.([a-z_0-9]+)\s*=(?!=)\s*', re.MULTILINE)
+THROW_ONLY = re.compile(r'(?:function\s*\([^)]*\)|(?:\w+|\([^)]*\))\s*=>)\s*\{\s*throw\b')
+
+
+def require(source, *needles):
+    if any(needle not in source for needle in needles):
+        raise ValueError(f"Registration wiring changed; expected {needles!r}")
+
+
+def unique(names):
+    names = list(names)
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate JavaScript registration name")
+    return set(names)
+
+
+def nota_api(root):
+    git = ["git", "--no-pager", "-C", root]
+
+    def pinned(path):
+        return subprocess.check_output([*git, "show", f"{NOTA_REV}:{path}"], text=True)
+
+    bridge = pinned(f"{RUNTIME_ROOT}/CatalogBridge.cs")
+    require(bridge, "foreach (var t in _catalog.All)", "nota.FastSetDataProperty(t.Name, Function(t.Name))",
+            "foreach (var u in _users.Tools)", "nota.FastSetDataProperty(u.Name, Function(u.Name))")
+    host = pinned(f"{RUNTIME_ROOT}/ScriptHost.cs")
+    require(host, 'js.SetValue("nota", bridge.Build())', "js.Execute(Prelude.Source)")
+    require(pinned(f"{CATALOG_ROOT}/Assistant/ToolCatalog.cs"), "in ToolSafety.Methods()")
+    require(pinned(f"{CATALOG_ROOT}/ToolSafety.cs"), "GetCustomAttribute<McpServerToolTypeAttribute>()",
+            "GetCustomAttribute<McpServerToolAttribute>()", "Offered(m.Method.DeclaringType!)")
+
+    declarations = subprocess.check_output([
+        *git, "grep", "--no-color", "-n", "-E",
+        r"^[[:space:]]*\[(McpServerTool|FeatureGate)", NOTA_REV, "--", CATALOG_ROOT,
+    ], text=True)
+    rows = [line.split(":", 3)[1:] for line in declarations.splitlines()]
+    tool_types = unique(path for path, _, line in rows if line.strip() == "[McpServerToolType]")
+    tools = {}
+    for path, number, line in rows:
+        if line.strip() == "[McpServerToolType]":
+            continue
+        match = TOOL.match(line)
+        if match is None or path not in tool_types or match[1] in tools:
+            raise ValueError(f"Unexpected pinned tool declaration at {path}:{number}")
+        tools[match[1]] = {"kind": match[2].lower(), "source": f"{path}:{number}"}
+    if len(tools) != 339:
+        raise ValueError(f"Expected 339 pinned operations, found {len(tools)}")
+    for name in unique(re.findall(r'nota\.FastSetDataProperty\("(\w+)"', bridge)):
+        if name in tools:
+            raise ValueError(f"Nota helper shadows tool {name}")
+        tools[name] = {"kind": "helper", "source": f"{RUNTIME_ROOT}/CatalogBridge.cs"}
+    prelude = pinned(f"{RUNTIME_ROOT}/Prelude.cs")
+    globals_ = unique([
+        *re.findall(r'js\.SetValue\("([a-zA-Z]\w*)", new ClrFunction', host),
+        *re.findall(r'^\s*g\.(\w+)\s*=\s*function', prelude, re.MULTILINE),
+    ])
+    return tools, globals_
+
+
+def rust_entries(wire, catalog):
+    body = re.search(rf'const {catalog}: &\[\(&str, &\[&str\]\)\] = &\[(.*?)\n\];', wire, re.DOTALL)
+    if body is None or RUST_ENTRY.sub("", body[1]).strip():
+        raise ValueError(f"Unrecognized Rust operation table {catalog}")
+    return unique(RUST_ENTRY.findall(body[1]))
+
+
+def ndms_api(root):
+    source = Path(root, "crates/scripts/src")
+    wire = (source / "wire.rs").read_text(encoding="utf-8")
+    worker = (source / "worker.rs").read_text(encoding="utf-8")
+    require(worker, 'ctx.eval(include_str!("prelude.js"))',
+            "serialize(&(EDIT_OPERATIONS, READ_OPERATIONS))", "ctx.json_parse(operations)?")
+    prelude = (source / "prelude.js").read_text(encoding="utf-8")
+    require(prelude, "const [edits, reads] = operations;",
+            "for (const [operation, fields] of edits)", "nota[operation] = args => stage(",
+            "Object.defineProperty(globalThis, 'nota', { value: Object.freeze(nota) })")
+    edits, reads = (rust_entries(wire, catalog) for catalog in ("EDIT_OPERATIONS", "READ_OPERATIONS"))
+    direct = list(DIRECT.finditer(prelude))
+    direct_names = unique(match[1] for match in direct)
+    if edits & (reads | direct_names):
+        raise ValueError("NDMS prelude shadows a generated edit")
+    if len(re.findall(r'\bnota\[', prelude)) != 1:
+        raise ValueError("Unrecognized computed nota registration")
+    entries = {name: {"kind": "change", "source": "crates/scripts/src/wire.rs"} for name in edits}
+    entries.update({
+        name: {"kind": "read" if name in reads else "helper", "source": "crates/scripts/src/prelude.js"}
+        for name in direct_names
+    })
+    unsupported = {match[1] for match in direct if THROW_ONLY.match(prelude, match.end())}
+    globals_ = re.findall(r'^\s*globalThis\.(\w+)\s*=', prelude, re.MULTILINE)
+    for body in re.findall(r'Object\.assign\(globalThis, \{\n(.*?)\n\s*\}\);', prelude, re.DOTALL):
+        globals_.extend(re.findall(r'^\s*(\w+):', body, re.MULTILINE))
+    return entries, unique(globals_), reads - direct_names, unsupported
+
+
+def compare(nota, ndms, unsupported=()):
+    common = nota.keys() & ndms.keys()
+    return {
+        "name_matches": sorted(common - set(unsupported)),
+        "missing_from_ndms": sorted(nota.keys() - ndms.keys()),
+        "ndms_only": sorted(ndms.keys() - nota.keys()),
+        "ndms_unsupported_stubs": sorted(unsupported),
+        "kind_differences": {
+            name: {"nota": nota[name]["kind"], "ndms": ndms[name]["kind"]}
+            for name in sorted(common) if nota[name]["kind"] != ndms[name]["kind"]
+        },
+        "runtime": "NOT RUN",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("nota", type=Path, help="Local Git repository containing the pinned Nota revision")
+    parser.add_argument("--ndms", type=Path, default=Path(__file__).resolve().parents[3])
+    args = parser.parse_args()
+    nota, nota_globals = nota_api(args.nota)
+    ndms, ndms_globals, advertised_only, unsupported = ndms_api(args.ndms)
+    report = compare(nota, ndms, unsupported)
+    report.update({
+        "nota_revision": NOTA_REV,
+        "nota_inventory": nota,
+        "ndms_inventory": ndms,
+        "nota_counts": dict(Counter(row["kind"] for row in nota.values())),
+        "ndms_counts": dict(Counter(row["kind"] for row in ndms.values())),
+        "ndms_reads_advertised_without_registration": sorted(advertised_only),
+        "global_helpers": {
+            "name_matches": sorted(nota_globals & ndms_globals),
+            "missing_from_ndms": sorted(nota_globals - ndms_globals),
+            "ndms_only": sorted(ndms_globals - nota_globals),
+        },
+        "dynamic_user_tools_in_javascript": {
+            "nota": "Approval-dependent registrations from _users.Tools",
+            "ndms": "unsupported",
+            "runtime": "NOT RUN",
+        },
+    })
+    print(json.dumps(report, sort_keys=True, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -2338,6 +2338,11 @@ fn midi_and_instrument_rack_edits_use_their_own_canonical_addresses() {
             json!({"midiIndex":0,"chain":1,"transpose":-12,"velScale":1.25}),
         );
         let view = call("get_midi_rack", json!({"midiIndex":0}));
+        let alias = call("get_effect_rack", json!({"deviceIndex":-1000}));
+        assert_eq!(
+            alias["chains"].as_array().unwrap().len(),
+            view["chains"].as_array().unwrap().len()
+        );
         assert_eq!(view["mode"], "select");
         assert_eq!(view["selector"], 64);
         assert_eq!(view["merge"], false);

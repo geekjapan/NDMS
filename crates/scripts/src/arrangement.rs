@@ -285,6 +285,20 @@ impl Arrangement {
                 slot.length_beats = Some(length);
                 Ok(EditResult::Value(Value::Null))
             }
+            Edit::SetSessionClip(edit) => {
+                self.validate_scene(edit.scene)?;
+                let slot = self
+                    .tracks
+                    .get_mut(&edit.track_id)
+                    .ok_or("unknown trackId")?
+                    .slots_mut()?
+                    .get_mut(&edit.scene)
+                    .ok_or("session slot is empty")?;
+                if let Some(name) = &edit.name {
+                    slot.name = name.chars().take(256).collect();
+                }
+                Ok(EditResult::Value(Value::Null))
+            }
             Edit::SessionSlotToArrangement {
                 track_id,
                 scene,

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ndms_session::{Command, SessionNote, TrackId, TrackKind};
+use ndms_session::{Command, SessionNote, SessionSlotPatch, TrackId, TrackKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -131,6 +131,7 @@ pub(crate) enum Edit {
         scene: usize,
         length_beats: f64,
     },
+    SetSessionClip(SessionClipEdit),
     SessionSlotToArrangement {
         track_id: u32,
         scene: i32,
@@ -160,6 +161,69 @@ pub(crate) enum Edit {
     },
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SessionClipEdit {
+    pub track_id: u32,
+    pub scene: usize,
+    pub name: Option<String>,
+    color: Option<i32>,
+    launch_mode: Option<String>,
+    quant_beats: Option<f64>,
+    legato: Option<bool>,
+    #[serde(rename = "loop")]
+    loop_enabled: Option<bool>,
+    velocity_amount: Option<f64>,
+    follow_a: Option<String>,
+    follow_b: Option<String>,
+    chance_a: Option<i32>,
+    chance_b: Option<i32>,
+    follow_beats: Option<f64>,
+    jump_scene: Option<i32>,
+    follow_bypass: Option<bool>,
+}
+
+impl SessionClipEdit {
+    fn settings(self) -> Result<SessionSlotPatch, ScriptError> {
+        const LAUNCH: [&str; 4] = ["trigger", "gate", "toggle", "repeat"];
+        const FOLLOW: [&str; 10] = [
+            "none", "stop", "again", "previous", "next", "first", "last", "any", "other", "jump",
+        ];
+        let choice = |input: Option<String>, choices: &[&str], error| {
+            input
+                .map(|input| {
+                    choices
+                        .iter()
+                        .position(|choice| choice.eq_ignore_ascii_case(input.trim()))
+                        .map(|index| index as u8)
+                        .ok_or(ScriptError::Input(error))
+                })
+                .transpose()
+        };
+        let chance = |value: i32| value.clamp(0, 100) as u8;
+        Ok(SessionSlotPatch {
+            name: self.name,
+            color: self.color,
+            launch_mode: choice(
+                self.launch_mode,
+                &LAUNCH,
+                "invalid session clip launch mode",
+            )?,
+            quant_beats: self.quant_beats,
+            legato: self.legato,
+            loop_enabled: self.loop_enabled,
+            velocity_amount: self.velocity_amount.map(|value| value.clamp(0., 1.)),
+            follow_a: choice(self.follow_a, &FOLLOW, "invalid session clip follow action")?,
+            follow_b: choice(self.follow_b, &FOLLOW, "invalid session clip follow action")?,
+            chance_a: self.chance_a.map(chance),
+            chance_b: self.chance_b.map(chance),
+            follow_beats: self.follow_beats.map(|value| value.max(0.)),
+            jump_scene: self.jump_scene.map(|scene| scene.max(0) as usize),
+            follow_bypass: self.follow_bypass,
+        })
+    }
+}
+
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_audio_track", &[]),
     ("add_return_track", &[]),
@@ -186,6 +250,27 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     (
         "set_session_slot_length",
         &["trackId", "scene", "lengthBeats"],
+    ),
+    (
+        "set_session_clip",
+        &[
+            "trackId",
+            "scene",
+            "name",
+            "color",
+            "launchMode",
+            "quantBeats",
+            "legato",
+            "loop",
+            "velocityAmount",
+            "followA",
+            "followB",
+            "chanceA",
+            "chanceB",
+            "followBeats",
+            "jumpScene",
+            "followBypass",
+        ],
     ),
     (
         "session_slot_to_arrangement",
@@ -223,6 +308,7 @@ impl Edit {
             self,
             Self::AddSessionMidiClip { .. }
                 | Self::SetSessionSlotLength { .. }
+                | Self::SetSessionClip(_)
                 | Self::SessionSlotToArrangement { .. }
                 | Self::ConsolidateClips { .. }
         )
@@ -339,6 +425,11 @@ impl Edit {
                 track: track(track_id)?,
                 scene,
                 length_beats: length_beats.max(0.25),
+            },
+            Self::SetSessionClip(edit) => Command::SetSessionSlot {
+                track: track(edit.track_id)?,
+                scene: edit.scene,
+                settings: edit.settings()?,
             },
             Self::SessionSlotToArrangement {
                 track_id,

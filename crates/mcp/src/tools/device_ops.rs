@@ -2,7 +2,7 @@
 // Device grouping wire names adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_racks::{RackKind, grouping::Family};
-use ndms_session::{Command, DeviceKind, ProjectSession, RackEdit, Stamp};
+use ndms_session::{DeviceKind, ProjectSession, RackEdit, Stamp};
 use serde_json::{Value, json};
 
 use super::{index, session_error, track_id};
@@ -48,16 +48,21 @@ pub(super) fn edit(
 
     if name == "set_effect_rack_chain_instrument" {
         let kind = integer("instrumentKind", -1)?;
-        let slot = index(args, "deviceIndex")?;
         let chain = index(args, "chain")?;
-        let Some(rack) = track.and_then(|track| session.device_id(track, DeviceKind::Audio, slot))
+        let Some(track) = track else {
+            return Ok(json!(false));
+        };
+        let Some(rack) = super::rack::Target::resolve(session, track, DeviceKind::Audio, args)?
         else {
             return Ok(json!(false));
         };
-        let Ok(state) = session.rack_state(rack) else {
+        let Ok(root) = session.rack_state(rack.root) else {
             return Ok(json!(false));
         };
-        if state.kind != RackKind::Audio
+        let Ok(state) = rack.select(&root) else {
+            return Ok(json!(false));
+        };
+        if state.kind == RackKind::Midi
             || state.chains.get(chain).is_none()
             || matches!(kind, 3 | 4 | 19 | 20)
             || !ndms_instruments::REGISTRATIONS
@@ -69,13 +74,10 @@ pub(super) fn edit(
         session
             .apply(
                 stamp,
-                &[Command::EditRack {
-                    rack,
-                    edit: RackEdit::SetChainInstrument {
-                        chain,
-                        instrument_kind: kind,
-                    },
-                }],
+                &[rack.command(RackEdit::SetChainInstrument {
+                    chain,
+                    instrument_kind: kind,
+                })],
             )
             .map_err(session_error)?;
         return Ok(json!(true));

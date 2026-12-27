@@ -187,9 +187,9 @@ pub(crate) fn apply(
             set(&mut rack.mode, i32::from(*mode))
         }
         RackEdit::SetDryWet { value } => {
-            if rack.kind != RackKind::Audio {
+            if rack.kind != RackKind::Audio && outer_chain.is_none() {
                 return Err(SessionError::InvalidEdit(
-                    "dry/wet requires an audio effect rack",
+                    "dry/wet requires an effect rack address",
                 ));
             }
             set(&mut rack.dry_wet, unit(*value)?)
@@ -280,7 +280,7 @@ fn set_macro(
         changed |= set(&mut rack.macro_names[index], name.to_owned());
     }
     if value_changed {
-        rack.apply_initial_macros()?;
+        rack.apply_macro(index, rack.macro_values[index])?;
     }
     Ok(changed)
 }

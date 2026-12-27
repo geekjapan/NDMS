@@ -95,7 +95,7 @@ fn assert_key_sample(document: &ProjectDocument, root: &Path) {
                 .unwrap(),
         )
         .unwrap();
-    assert!(path.starts_with(root.join("samples")));
+    assert!(path.starts_with(root.canonicalize().unwrap().join("samples")));
     let (pcm, channels) = Audio::read_with_channels(&path).unwrap();
     assert_eq!((pcm.sample_rate, channels), (RATE, 1));
     assert_eq!(pcm.frames, [[32767.0 / 32768.0; 2], [0.0; 2]]);

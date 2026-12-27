@@ -514,6 +514,46 @@ fn track_creation_patch_can_feed_its_id_to_a_following_edit() {
 }
 
 #[test]
+fn session_clip_patch_accepts_a_partial_update_in_a_published_run() {
+    let mut patch = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"Name scene clip"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"track","type":"value.param","params":{"name":"target","kind":"track"}},
+            {"id":"set","type":"op.set_session_clip","params":{"scene":0,"name":"Renamed"}}
+        ],
+        "wires":[{"from":"start.fired","to":"set.run"},{"from":"track.out","to":"set.trackId"}]
+    });
+    let (_scratch, project_path, _) = bundle("toolPatch", &patch.to_string());
+    let project = project_path.join("project.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+    manifest["tracks"] = json!([{"type":1,"sessionSlots":[{
+        "scene":0,"lengthBeats":2,"name":"Before","launchMode":2
+    }]}]);
+    fs::write(&project, manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&project_path).unwrap());
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let declaration = inspect(&host, &session, &review).tool.unwrap();
+    let target = u64::from(session.track_id(0).unwrap());
+    let cancel = Cancellation::default();
+    let run = host
+        .prepare_published_tool(&session, &review, &declaration, json!({"target":target}))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["name"], "Renamed");
+    assert_eq!(slot["launchMode"], 2);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest()["tracks"], manifest["tracks"]);
+
+    patch["blocks"][0]["type"] = json!("event.bar");
+    assert!(ndms_scripts::validate_tool_patch(&patch.to_string()).is_err());
+}
+
+#[test]
 fn stopping_event_watch_preserves_full_history_and_rejects_late_events() {
     use std::time::{Duration, Instant};
 

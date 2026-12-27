@@ -53,7 +53,7 @@ pub enum RackMappingTarget {
 }
 
 pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, SessionError> {
-    let changed = match *edit {
+    let (changed, macro_index) = match *edit {
         RackEdit::AddMapping {
             macro_index,
             target,
@@ -65,7 +65,7 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
             }
             let (min, max) = range(min, max)?;
             let (chain, device, parameter) = target.address(rack)?;
-            if let Some(existing) = rack.mappings.iter_mut().find(|entry| {
+            let changed = if let Some(existing) = rack.mappings.iter_mut().find(|entry| {
                 (entry.chain, entry.device, entry.parameter) == (chain, device, parameter)
             }) {
                 // A duplicate destination reassigns the knob and keeps its range and curve.
@@ -86,7 +86,8 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
                     curve: RackMappingCurve::Linear as i32,
                 });
                 true
-            }
+            };
+            (changed, macro_index)
         }
         RackEdit::RemoveMapping { index } => {
             if index >= rack.mappings.len() {
@@ -110,12 +111,13 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
             if let Some(curve) = curve {
                 changed |= set(&mut entry.curve, curve as i32);
             }
-            changed
+            (changed, entry.macro_index as usize)
         }
         _ => unreachable!(),
     };
     if changed {
-        rack.apply_initial_macros()?;
+        let value = *rack.macro_values.get(macro_index).ok_or_else(bad_mapping)?;
+        rack.apply_macro(macro_index, value)?;
     }
     Ok(changed)
 }

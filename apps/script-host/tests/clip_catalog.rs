@@ -14,7 +14,7 @@ use std::path::Path;
 
 use ndms_project::ProjectDocument;
 use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
-use ndms_session::{Command, ProjectSession};
+use ndms_session::{Command, ProjectSession, SessionError};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -101,6 +101,124 @@ fn approved_launcher_edits_feed_arrangement_reads_and_one_undo() {
     session.undo(output.stamp).unwrap();
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
+}
+
+#[test]
+fn session_clip_settings_follow_script_order_and_one_undo() {
+    let note = json!({"pitch":62,"start":0,"length":1,"velocity":0.75});
+    let mut session = session(json!([{"type":1,"sessionSlots":[{
+        "scene":0,"lengthBeats":2,"name":"Original","notes":[note],"chanceA":20,"future":{"keep":true}
+    }]}]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        export default tool({can:'change', run() {
+            const {id:trackId} = nota.get_overview().tracks[0];
+            const added = nota.add_session_midi_clip({trackId, scene:1});
+            const settings = nota.set_session_clip({trackId, scene:0, name:'Verse', color:5,
+                launchMode:' Gate ', quantBeats:2, legato:true, loop:false, velocityAmount:1.5,
+                followA:'jump', chanceA:110, followB:'again', chanceB:25, followBeats:4,
+                jumpScene:2, followBypass:true});
+            nota.set_session_clip({trackId, scene:0, name:'Updated verse'});
+            nota.set_session_clip({trackId, scene:1, name:'New slot', quantBeats:-3});
+            const copy = nota.session_slot_to_arrangement({trackId, scene:0, startBeat:4});
+            const newCopy = nota.session_slot_to_arrangement({trackId, scene:1, startBeat:8});
+            const clips = nota.get_overview().tracks[0].clips;
+            return {added, settings, names:[clips[copy].name,clips[newCopy].name]};
+        }})
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let output = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        output.result,
+        json!({"added":null,"settings":null,"names":["Updated verse","New slot"]})
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(
+        track["sessionSlots"][0],
+        json!({
+            "scene":0,"lengthBeats":2,"name":"Updated verse","notes":[note],"future":{"keep":true},
+            "color":5,"launchMode":1,"quant":2.0,"legato":true,"loop":false,"velocityAmount":1.0,
+            "followA":9,"chanceA":100,"followB":2,"chanceB":25,"followBeats":4.0,
+            "jumpScene":2,"followBypass":true
+        })
+    );
+    assert_eq!(track["sessionSlots"][1]["name"], "New slot");
+    assert!(track["sessionSlots"][1]["quant"].is_null());
+    assert_eq!(track["midiClips"][0]["name"], "Updated verse");
+    assert_eq!(track["midiClips"][0]["notes"], json!([note]));
+    assert_eq!(track["midiClips"][1]["name"], "New slot");
+    session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn session_clip_settings_reject_invalid_cancelled_and_stale_batches() {
+    let mut session = session(json!([{"type":1,"sessionSlots":[{"scene":0,"lengthBeats":2}]}]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let source = r#"tool({ can:'change', run() {
+        const trackId = nota.get_overview().tracks[0].id;
+        nota.set_session_clip({trackId, scene:0, name:'Verse'});
+    }})"#;
+    for restricted in [
+        source.replace("can:'change'", "can:'read'"),
+        source.replace("scene:0", "scene:1"),
+        source.replace("name:'Verse'", "name:'Verse', unknown:true"),
+        source.replace("name:'Verse'", "name:'x'.repeat(512)"),
+        "nota.set_session_clip({trackId:1,scene:0,name:'Verse'});".into(),
+    ] {
+        assert!(
+            matches!(
+                stage(&host, &session, &restricted, &cancel),
+                Err(ScriptError::Rejected(_))
+            ),
+            "{restricted}"
+        );
+    }
+    let invalid = source.replace("name:'Verse'", "name:'Verse', jumpScene:4");
+    let staged = stage(&host, &session, &invalid, &cancel).unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Session(_))
+    ));
+    let cancelled = Cancellation::default();
+    let staged = stage(&host, &session, source, &cancelled).unwrap();
+    cancelled.cancel();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancelled),
+        Err(ScriptError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let track = session.track_id(0).unwrap();
+    let newer = session
+        .apply(
+            stamp,
+            &[Command::RenameTrack {
+                track,
+                name: "Newer".into(),
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Session(SessionError::Stale { .. }))
+    ));
+    assert_eq!(session.stamp(), newer);
+    assert_eq!(session.document().manifest()["tracks"][0]["name"], "Newer");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["sessionSlots"],
+        before["tracks"][0]["sessionSlots"]
+    );
 }
 
 #[test]

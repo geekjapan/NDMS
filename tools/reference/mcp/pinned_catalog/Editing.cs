@@ -110,7 +110,73 @@ internal static class Editing
                 throw new InvalidOperationException("The pinned reorder did not produce an Undo step");
             observed.Add("move_track_with_return", new { before, after, undo = Order() });
         }
+        ObserveMidiEditing(observed, dispatch, refresh);
+        ObserveTrackEditing(observed, dispatch, refresh);
         return new { nota_revision = revision, native_sha256 = hash, editing = observed };
+    }
+
+    private static object ObserveStep<T>(Engine engine, ProjectTools project, Func<Task> edit, Func<T> read)
+    {
+        engine.History.Clear();
+        T before = read();
+        edit().GetAwaiter().GetResult();
+        T after = read();
+        bool undone = project.Undo().GetAwaiter().GetResult();
+        T undo = read();
+        bool redone = project.Redo().GetAwaiter().GetResult();
+        return new { before, after, undone, undo, redone, redo = read() };
+    }
+
+    private static void ObserveMidiEditing(Dictionary<string, object> observed, IEngineDispatch dispatch, IArrangementRefresh refresh)
+    {
+        using var engine = new Engine();
+        var project = new ProjectTools(engine.Tracks, engine.Transport, engine.History, dispatch, refresh);
+        var instruments = new InstrumentTools(engine.Tracks, engine.Mixer, engine.Audio, engine.History, dispatch, refresh);
+        var midi = new MidiTools(engine.Tracks, engine.Transport, engine.Midi, engine.History, dispatch, refresh);
+        int track = instruments.AddInstrumentTrack(6).GetAwaiter().GetResult();
+        ProjectTools.TrackInfo Track() => project.GetOverview().GetAwaiter().GetResult().Tracks.Single(row => row.Id == track);
+        var instrument = Track();
+        observed.Add("add_instrument_track", new { instrument.Type, instrument.InstrumentKind });
+
+        int clip = midi.AddMidiClip(track, 4, 4).GetAwaiter().GetResult();
+        ProjectTools.ClipInfo Clip() => Track().Clips.Single(row => row.Index == clip);
+        MidiTools.Note[] Notes() => midi.GetClipNotes(track, clip).GetAwaiter().GetResult();
+        MidiTools.ClipController[] Controllers() => midi.GetClipControllers(track, clip).GetAwaiter().GetResult();
+        object ClipAndNotes() => new { clip = Clip(), notes = Notes() };
+        observed.Add("add_midi_clip", new { clipIndex = clip, after = ClipAndNotes() });
+
+        midi.AddNotes(track, clip, [new(61, 0.5, 0.5, 0.75f)]).GetAwaiter().GetResult();
+        observed.Add("add_notes", ObserveStep(engine, project,
+            () => midi.AddNotes(track, clip, [new(67, 1.5, 0.25, 0.5f)]), Notes));
+        observed.Add("get_clip_notes", Notes());
+        observed.Add("move_clip", ObserveStep(engine, project, () => midi.MoveClip(track, clip, 8), ClipAndNotes));
+        observed.Add("trim_clip", ObserveStep(engine, project, () => midi.TrimClip(track, clip, 8.25, 3.5), ClipAndNotes));
+        observed.Add("set_clip_controller", ObserveStep(engine, project,
+            () => midi.SetClipController(track, clip, "mod_wheel", [new(0, 0.25f), new(3, 0.5f)]), Controllers));
+        observed.Add("get_clip_controllers", Controllers());
+    }
+
+    private static void ObserveTrackEditing(Dictionary<string, object> observed, IEngineDispatch dispatch, IArrangementRefresh refresh)
+    {
+        using var engine = new Engine();
+        var project = new ProjectTools(engine.Tracks, engine.Transport, engine.History, dispatch, refresh);
+        var tracks = new TrackTools(engine.Tracks, engine.Mixer, engine.History, dispatch, refresh);
+        int first = tracks.AddAudioTrack().GetAwaiter().GetResult();
+        int second = tracks.AddAudioTrack().GetAwaiter().GetResult();
+        ProjectTools.TrackInfo[] Overview() => project.GetOverview().GetAwaiter().GetResult().Tracks;
+        var labels = new Dictionary<int, string> { [first] = "first", [second] = "second" };
+        string[] Order() => Overview().Select(row => labels[row.Id]).ToArray();
+        observed.Add("move_track", ObserveStep(engine, project, () => tracks.MoveTrack(second, 0), Order));
+
+        int group = tracks.AddGroupTrack().GetAwaiter().GetResult();
+        observed.Add("add_group_track", new { Overview().Single(row => row.Id == group).Type });
+        bool Member() => Overview().Single(row => row.Id == second).GroupId == group;
+        observed.Add("set_track_group", ObserveStep(engine, project, () => tracks.SetTrackGroup(second, group), Member));
+        bool Linked() => tracks.GetGroupLink(group).GetAwaiter().GetResult();
+        bool changed = false;
+        var link = ObserveStep(engine, project, async () => changed = await tracks.SetGroupLink(group, true), Linked);
+        observed.Add("set_group_link", new { changed, history = link });
+        observed.Add("get_group_link", Linked());
     }
 
     private sealed class SyncDispatch : IEngineDispatch

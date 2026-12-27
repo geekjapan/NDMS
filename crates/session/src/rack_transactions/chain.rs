@@ -235,9 +235,8 @@ fn replace_instrument(
         ));
     }
     let replacement = instrument(rack.kind, kind)?;
-    let audio_only = rack.kind == RackKind::Audio;
     let chain = at_mut(rack, position)?;
-    if !audio_only && chain.instrument.kind == kind && chain.instrument.plugin_id.is_empty() {
+    if chain.instrument == replacement && chain.sampler.is_none() {
         return Ok(false);
     }
     if let Some(nested) = chain.instrument.payload.rack() {
@@ -253,10 +252,7 @@ fn replace_instrument(
         unreachable!()
     };
     clear_instrument_addresses(manifest, track, host, position);
-    chain.instrument = replacement;
-    chain.sampler = None;
-    rack.mappings
-        .retain(|mapping| mapping.chain != position as i32 || mapping.device != -1);
+    rack.replace_chain_instrument(position, replacement)?;
     Ok(true)
 }
 

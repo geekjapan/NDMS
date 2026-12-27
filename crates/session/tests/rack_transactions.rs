@@ -800,3 +800,52 @@ fn moving_the_outer_chain_preserves_edited_drum_addresses_and_undo() {
     assert_eq!(session.rack_state(rack).unwrap(), original);
     assert_eq!(session.document().manifest(), &original_manifest);
 }
+
+#[test]
+fn replacing_a_nested_sampler_resets_its_sample_and_keeps_macros_undoable() {
+    let (mut session, rack) = nested_drum_session(false);
+    let command = |edit| Command::EditNestedDrumRack {
+        rack,
+        outer_chain: 1,
+        edit,
+    };
+    let update = command(RackEdit::SetChainInstrument {
+        chain: 0,
+        instrument_kind: 1,
+    });
+    session
+        .apply(
+            session.stamp(),
+            &[command(RackEdit::AddMapping {
+                macro_index: 2,
+                target: RackMappingTarget::Instrument {
+                    chain: 0,
+                    parameter: 0,
+                },
+                min: 0.25,
+                max: 0.75,
+            })],
+        )
+        .unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let drum = before.chains[1].instrument.payload.rack().unwrap();
+    assert_eq!(
+        drum.chains[0].sampler.as_ref().unwrap().samples,
+        [0.5, -0.25]
+    );
+    let stamp = session.stamp();
+    session.apply(stamp, &[update]).unwrap();
+    assert_ne!(session.stamp(), stamp);
+    let after = session.rack_state(rack).unwrap();
+    let reset = after.chains[1].instrument.payload.rack().unwrap();
+    assert_eq!(reset.mappings, drum.mappings);
+    let sample = reset.chains[0].sampler.as_ref().unwrap();
+    assert_eq!((sample.frames, sample.channels), (0, 0));
+    assert!(sample.samples.is_empty());
+    assert_eq!(
+        reset.chains[0].instrument.payload.bytes(),
+        Some([].as_slice())
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}

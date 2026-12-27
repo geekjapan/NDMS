@@ -90,6 +90,17 @@ pub struct Chain {
     pub midi: Vec<Child>,
 }
 
+impl Chain {
+    /// Public rack queries use -2 for an empty slot and -1 for a plug-in.
+    pub fn instrument_kind(&self) -> i32 {
+        if self.instrument.kind == -1 && self.instrument.plugin_id.is_empty() {
+            -2
+        } else {
+            self.instrument.kind
+        }
+    }
+}
+
 impl Default for Chain {
     fn default() -> Self {
         Self {
@@ -723,6 +734,30 @@ impl Writer {
 }
 
 impl RackState {
+    pub fn replace_chain_instrument(
+        &mut self,
+        position: usize,
+        source: Child,
+    ) -> Result<(), RackError> {
+        let chain = self
+            .chains
+            .get_mut(position)
+            .ok_or(RackError::Invalid("rack chain index"))?;
+        // Instrument parameters stay wired by index. Removing a source or replacing
+        // a nested rack invalidates its parameter or macro namespace.
+        if chain.instrument.kind < 0
+            || source.kind < 0
+            || chain.instrument.payload.rack().is_some()
+            || source.payload.rack().is_some()
+        {
+            self.mappings
+                .retain(|mapping| mapping.chain != position as i32 || mapping.device != -1);
+        }
+        chain.instrument = source;
+        chain.sampler = None;
+        Ok(())
+    }
+
     /// Applies the initial macro values in the order used when Nota restores a rack.
     pub fn apply_initial_macros(&mut self) -> Result<(), RackError> {
         self.apply_macros_at_depth(0)
@@ -1065,14 +1100,14 @@ fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<()
     let Some(_) = registration.parameters.get(parameter) else {
         return Ok(());
     };
-    if child.kind == 17 {
+    if matches!(child.kind, 5 | 17 | 18) {
         *payload = ndms_instruments::with_parameter_value(
             child.kind,
             Some(payload),
             parameter,
             target.clamp(0.0, 1.0),
         )
-        .map_err(|_| RackError::Invalid("macro target Mosaic state"))?;
+        .map_err(|_| RackError::Invalid("macro target instrument state"))?;
         return Ok(());
     }
     let start = match child.kind {

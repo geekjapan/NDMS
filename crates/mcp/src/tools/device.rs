@@ -4,14 +4,15 @@
 use ndms_instruments::REGISTRATIONS;
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
-use ndms_racks::{Child, RackKind, RackState};
+use ndms_racks::{Child, RackState};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, SIDECHAIN_ROUTE_CAPACITY, Stamp, TrackId,
+    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, SIDECHAIN_ROUTE_CAPACITY, Stamp,
+    TrackId,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
-use super::{index, items, session_error, track_at, twin};
+use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
 mod raw;
@@ -406,18 +407,16 @@ fn rack_parameters(child: &Child, address: RackRef) -> Result<Vec<Value>, String
     })
 }
 
-fn rack_id(session: &ProjectSession, args: &Value) -> Result<DeviceId, String> {
+fn rack_target(session: &ProjectSession, args: &Value) -> Result<Target, String> {
     let (track, _) = track_at(session, args)?;
-    let (kind, slot) = if args.get("deviceIndex").is_some() {
-        (DeviceKind::Audio, index(args, "deviceIndex")?)
+    let kind = if args.get("deviceIndex").is_some() {
+        DeviceKind::Audio
     } else if args.get("midiIndex").is_some() {
-        (DeviceKind::Midi, index(args, "midiIndex")?)
+        DeviceKind::Midi
     } else {
-        (DeviceKind::Instrument, 0)
+        DeviceKind::Instrument
     };
-    session
-        .device_id(track, kind, slot)
-        .ok_or_else(|| "Unknown rack device".into())
+    Target::resolve(session, track, kind, args)?.ok_or_else(|| "Unknown rack device".into())
 }
 
 fn curve_name(curve: i32) -> &'static str {
@@ -429,9 +428,9 @@ fn curve_name(curve: i32) -> &'static str {
 }
 
 fn rack_controls(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let rack = session
-        .rack_state(rack_id(session, args)?)
-        .map_err(session_error)?;
+    let target = rack_target(session, args)?;
+    let root = session.rack_state(target.root).map_err(session_error)?;
+    let rack = target.select(&root)?;
     if name.starts_with("list_") {
         let midi = name == "list_midi_rack_mappings";
         return Ok(json!(rack.mappings.iter().enumerate().map(|(index, item)| {
@@ -475,22 +474,14 @@ fn rack_edit(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    let rack = rack_id(session, args)?;
+    let rack = rack_target(session, args)?;
     let chain = index(args, "chain")?;
-    let (command, result) = if name.starts_with("duplicate_") {
+    let (edit, result) = if name.starts_with("duplicate_") {
         let next = chain.checked_add(1).ok_or("Invalid chain index")?;
-        (
-            Command::DuplicateRackChain {
-                rack,
-                chain,
-                index: next,
-            },
-            json!(next),
-        )
+        (RackEdit::DuplicateChain { chain, index: next }, json!(next))
     } else {
         (
-            Command::MoveRackChild {
-                rack,
+            RackEdit::MoveChild {
                 chain,
                 kind: DeviceKind::Midi,
                 slot: index(args, "from")?,
@@ -499,29 +490,18 @@ fn rack_edit(
             json!(true),
         )
     };
-    session.apply(stamp, &[command]).map_err(session_error)?;
+    session
+        .apply(stamp, &[rack.command(edit)])
+        .map_err(session_error)?;
     Ok(result)
 }
 
 fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let rack_id = rack_id(session, args)?;
-    let top = session.rack_state(rack_id).map_err(session_error)?;
-    let rack = match (name, args["nestedChain"].as_i64()) {
-        ("get_rack", Some(nested)) if nested >= 0 => {
-            let chain = top
-                .chains
-                .get(usize::try_from(nested).map_err(|_| "Unknown nested rack chain")?)
-                .ok_or("Unknown nested rack chain")?;
-            chain
-                .instrument
-                .payload
-                .rack()
-                .ok_or("That chain has no nested rack")?
-        }
-        _ => &top,
-    };
+    let target = rack_target(session, args)?;
+    let root = session.rack_state(target.root).map_err(session_error)?;
+    let rack = target.select(&root)?;
     let mode = match rack.mode {
-        1 if rack.kind == RackKind::Audio => "series",
+        1 if name == "get_effect_rack" => "series",
         1 | 2 => "select",
         _ => "parallel",
     };
@@ -542,7 +522,7 @@ fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Va
     }
     let chains = rack.chains.iter().enumerate().map(|(index, chain)| {
         let mut entry = json!({
-            "index":index,"instrumentKind":chain.instrument.kind,"instrumentName":name_for(DeviceKind::Instrument, chain.instrument.kind).unwrap_or_default(),
+            "index":index,"instrumentKind":chain.instrument_kind(),"instrumentName":name_for(DeviceKind::Instrument, chain.instrument.kind).unwrap_or_default(),
             "triggerNote":chain.trigger,"gain":chain.gain,"pan":chain.pan,"mute":chain.mute,
             "solo":chain.solo,"deviceCount":chain.effects.len()
         });
@@ -580,7 +560,7 @@ pub(super) fn query(
         | "list_macro_mappings" => rack_controls(name, args, session),
         "list_rack_chain_midi_fx" => {
             let rack = session
-                .rack_state(rack_id(session, args)?)
+                .rack_state(rack_target(session, args)?.root)
                 .map_err(session_error)?;
             let chain = rack
                 .chains

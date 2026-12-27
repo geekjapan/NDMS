@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Rack tool wire formats adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use ndms_racks::{
+    RackKind, RackState,
+    grouping::{DRUM_BASE, MIDI_BASE},
+};
 use ndms_session::{
-    Command, DeviceKind, ProjectSession, RackEdit, RackMappingCurve, RackMappingTarget,
-    RackMixParameter, Stamp,
+    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RackMappingCurve, RackMappingTarget,
+    RackMixParameter, Stamp, TrackId,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +24,66 @@ fn optional_integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
     (!args[key].is_null())
         .then(|| integer(args, key))
         .transpose()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Target {
+    pub root: DeviceId,
+    pub outer_chain: Option<usize>,
+}
+
+impl Target {
+    pub fn resolve(
+        session: &ProjectSession,
+        track: TrackId,
+        kind: DeviceKind,
+        args: &Value,
+    ) -> Result<Option<Self>, String> {
+        let (root_kind, slot, outer_chain) = match kind {
+            DeviceKind::Audio => match integer(args, "deviceIndex")? {
+                host if host <= DRUM_BASE => {
+                    (DeviceKind::Instrument, 0, Some((DRUM_BASE - host) as usize))
+                }
+                host if host <= MIDI_BASE => (DeviceKind::Midi, (MIDI_BASE - host) as usize, None),
+                -1 => (DeviceKind::Instrument, 0, None),
+                slot @ 0.. => (kind, slot as usize, None),
+                _ => return Err("Unknown rack device index".into()),
+            },
+            DeviceKind::Midi => (kind, index(args, "midiIndex")?, None),
+            DeviceKind::Instrument => {
+                let nested =
+                    optional_integer(args, "nestedChain")?.and_then(|v| usize::try_from(v).ok());
+                (kind, 0, nested)
+            }
+        };
+        Ok(session
+            .device_id(track, root_kind, slot)
+            .map(|root| Self { root, outer_chain }))
+    }
+
+    pub fn select(self, root: &RackState) -> Result<&RackState, String> {
+        let Some(outer) = self.outer_chain else {
+            return Ok(root);
+        };
+        root.chains
+            .get(outer)
+            .filter(|chain| root.kind == RackKind::Instrument && chain.instrument.kind == 4)
+            .and_then(|chain| chain.instrument.payload.rack())
+            .filter(|rack| rack.kind == RackKind::Drum)
+            .ok_or_else(|| "Unknown nested drum rack".into())
+    }
+
+    pub fn command(self, edit: RackEdit) -> Command {
+        let rack = self.root;
+        match self.outer_chain {
+            Some(outer_chain) => Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit,
+            },
+            None => Command::EditRack { rack, edit },
+        }
+    }
 }
 
 fn note_number(note: &str) -> Option<u8> {
@@ -82,7 +146,7 @@ fn mapping_target(
     let chain = usize::try_from(chain).map_err(|_| "Invalid chain index")?;
     let parameter = usize::try_from(parameter).map_err(|_| "Invalid parameter index")?;
     match (kind, device) {
-        (DeviceKind::Instrument, -2) => {
+        (DeviceKind::Audio | DeviceKind::Instrument, -2) => {
             let parameter = [
                 RackMixParameter::Gain,
                 RackMixParameter::Pan,
@@ -94,7 +158,9 @@ fn mapping_target(
             .ok_or("Unknown chain mix parameter")?;
             Ok(RackMappingTarget::ChainMix { chain, parameter })
         }
-        (DeviceKind::Instrument, -1) => Ok(RackMappingTarget::Instrument { chain, parameter }),
+        (DeviceKind::Audio | DeviceKind::Instrument, -1) => {
+            Ok(RackMappingTarget::Instrument { chain, parameter })
+        }
         (DeviceKind::Instrument, ..=-1000) => {
             let slot = usize::try_from(-1000_i64 - i64::from(device))
                 .map_err(|_| "Invalid rack MIDI slot")?;
@@ -125,22 +191,23 @@ pub(super) fn edit(
     stamp: Stamp,
 ) -> Result<Value, String> {
     let (track, _) = track_at(session, args)?;
-    let (kind, slot) = if name.contains("midi_rack") {
-        (DeviceKind::Midi, index(args, "midiIndex")?)
+    let kind = if name.contains("midi_rack") {
+        DeviceKind::Midi
     } else if name.contains("effect_rack") {
-        (DeviceKind::Audio, index(args, "deviceIndex")?)
+        DeviceKind::Audio
     } else if matches!(name, "set_macro_curve" | "set_mapping_range") {
         match optional_integer(args, "deviceIndex")? {
-            None | Some(-1) => (DeviceKind::Instrument, 0),
-            Some(slot) if slot >= 0 => (DeviceKind::Audio, slot as usize),
+            None | Some(-1) => DeviceKind::Instrument,
+            Some(0..) => DeviceKind::Audio,
             _ => return Err("Unknown rack device index".into()),
         }
     } else {
-        (DeviceKind::Instrument, 0)
+        DeviceKind::Instrument
     };
-    let rack = session.device_id(track, kind, slot).ok_or("Unknown rack")?;
-    let before = session.rack_state(rack).map_err(session_error)?;
-    let wrap = |edit| Command::EditRack { rack, edit };
+    let rack = Target::resolve(session, track, kind, args)?.ok_or("Unknown rack")?;
+    let root = session.rack_state(rack.root).map_err(session_error)?;
+    let before = rack.select(&root)?;
+    let wrap = |edit| rack.command(edit);
 
     if name == "set_macro_curve" {
         let macro_index = integer(args, "macro")?;
@@ -303,6 +370,8 @@ pub(super) fn edit(
             let add = RackEdit::AddChain {
                 instrument_kind: if kind == DeviceKind::Instrument {
                     Some(integer(args, "instrumentKind")?)
+                } else if matches!(before.kind, RackKind::Instrument | RackKind::Drum) {
+                    optional_integer(args, "instrumentKind")?
                 } else {
                     None
                 },
@@ -409,7 +478,8 @@ pub(super) fn edit(
                 max: number(max).unwrap_or(1.),
             });
             let preview = session.preview(stamp, &[command]).map_err(session_error)?;
-            let after = preview.rack_state(rack).map_err(session_error)?;
+            let root = preview.rack_state(rack.root).map_err(session_error)?;
+            let after = rack.select(&root)?;
             let stored_device = if kind == DeviceKind::Midi && device >= 0 {
                 (-1000_i32)
                     .checked_sub(device)

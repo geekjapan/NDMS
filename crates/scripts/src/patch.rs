@@ -247,17 +247,28 @@ impl<'a> Graph<'a> {
                         .ok_or_else(|| invalid(id, "unknown operation"))?;
                     if matches!(
                         operation,
-                        "add_audio_track" | "add_return_track" | "add_group_track"
+                        "add_audio_track"
+                            | "add_return_track"
+                            | "add_group_track"
+                            | "set_session_clip"
                     ) && self.block(event)?.kind != "event.run"
                     {
-                        return Err(invalid(id, "track creation requires an On run block"));
+                        let issue = if operation == "set_session_clip" {
+                            "session clip edits require an On run block"
+                        } else {
+                            "track creation requires an On run block"
+                        };
+                        return Err(invalid(id, issue));
                     }
                     let mut arguments = Vec::new();
                     for field in fields {
                         if !self.values.contains_key(&(id, field))
                             && !block.params.contains_key(*field)
                         {
-                            if (operation, *field) == ("add_session_midi_clip", "lengthBeats") {
+                            if (operation, *field) == ("add_session_midi_clip", "lengthBeats")
+                                || (operation == "set_session_clip"
+                                    && !matches!(*field, "trackId" | "scene"))
+                            {
                                 continue;
                             }
                             return Err(invalid(id, "missing operation input"));

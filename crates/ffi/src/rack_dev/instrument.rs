@@ -18,9 +18,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_kind(
     chain: i32,
 ) -> i32 {
     read(e, t, host, -2, |rack| {
-        let instrument = child(rack, chain)?;
-        // -1 identifies a plug-in. An empty chain has no instrument (-2).
-        (instrument.kind != -1 || !instrument.plugin_id.is_empty()).then_some(instrument.kind)
+        Some(at(&rack.chains, chain)?.instrument_kind())
     })
 }
 
@@ -267,9 +265,8 @@ pub extern "C" fn nota_rackdev_set_chain_instrument(
                             && route["slot"].as_i64() == Some(-1))
                     });
                 }
-                c.instrument = instrument;
-                c.sampler = None;
-                rack.mappings.retain(|m| (m.chain, m.device) != (chain, -1));
+                rack.replace_chain_instrument(index(chain)?, instrument)
+                    .map_err(|_| INVALID)?;
                 Ok(1)
             },
             |ids, _| ids.replace_instrument(t, Some((host, chain))),

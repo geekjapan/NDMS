@@ -42,15 +42,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if approved {
         publish(&mut server, &session)?;
     }
+    let mut runtime = (approved && server.has_toolset("session")).then(|| SessionRuntimeView {
+        stamp: session.stamp(),
+        position_beats: 0.,
+        active_slots: vec![],
+    });
+    server.set_session_runtime(runtime.clone())?;
     server.poll(&mut session);
     println!("{}", server.local_addr());
     let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
+    std::thread::scope(|scope| -> io::Result<()> {
         scope.spawn(|| {
             let _ = io::stdin().read(&mut [0]);
             done.store(true, Ordering::Release);
         });
         while !done.load(Ordering::Acquire) {
+            if let Some(view) = &mut runtime
+                && view.stamp != session.stamp()
+            {
+                view.stamp = session.stamp();
+                server.set_session_runtime(Some(view.clone()))?;
+            }
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -62,7 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-    });
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -123,11 +136,6 @@ fn publish(
         server.set_recorder_requests_enabled(true);
     }
     if server.has_toolset("session") {
-        server.set_session_runtime(Some(SessionRuntimeView {
-            stamp,
-            position_beats: 0.,
-            active_slots: vec![],
-        }))?;
         server.set_session_actions(&[
             SessionActionKind::LaunchScene,
             SessionActionKind::LaunchSlot,

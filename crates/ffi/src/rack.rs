@@ -474,10 +474,8 @@ pub extern "C" fn nota_rack_set_chain_instrument(
                 }
                 let chain = chain_mut(rack, index)?;
                 let was_nested = chain.instrument.kind == 4;
-                chain.instrument = child_instrument(kind)?;
-                chain.sampler = None;
-                rack.mappings
-                    .retain(|mapping| mapping.chain != index || mapping.device != -1);
+                rack.replace_chain_instrument(index as usize, child_instrument(kind)?)
+                    .map_err(|_| BAD)?;
                 if was_nested && let LinkOwner::Track(track) = owner {
                     let bus = &mut manifest["tracks"][track];
                     for key in ["nestedSidechains", "nestedCcRoutes"] {

@@ -521,7 +521,7 @@ static TOOLS: &[Tool] = &[
     tool!("add_midi_rack_mapping", ["devices"], Change, "Assign a MIDI rack macro to a supported parameter or the selector.", "trackId":"integer", "midiIndex":"integer", "macro":"integer", "chain":"integer", "device":"integer", "param":"integer", "min":"number?" = 0, "max":"number?" = 1),
     tool!("remove_midi_rack_mapping", ["devices"], Destroy, "Remove the indexed MIDI macro mapping.", "trackId":"integer", "midiIndex":"integer", "index":"integer"),
     tool!("set_midi_rack_mapping", ["devices"], Change, "Edit the range or response curve of a MIDI rack mapping.", "trackId":"integer", "midiIndex":"integer", "index":"integer", "min":"number?", "max":"number?", "curve":"string?"),
-    tool!("add_rack_chain", ["instruments"], Change, "Append a chain using a supported native built-in instrument.", "trackId":"integer", "instrumentKind":"integer"),
+    tool!("add_rack_chain", ["instruments"], Change, "Append a built-in instrument chain. For a nested Drum Rack (kind 4), use get_rack with nestedChain or effect rack tools with deviceIndex = -100000 - chain.", "trackId":"integer", "instrumentKind":"integer"),
     tool!("remove_rack_chain", ["instruments"], Destroy, "Remove an instrument rack chain and its mappings.", "trackId":"integer", "chain":"integer"),
     tool!("set_chain_name", ["instruments"], Change, "Rename an instrument rack chain.", "trackId":"integer", "chain":"integer", "name":"string"),
     tool!("set_chain_instrument", ["instruments"], Change, "Replace a chain instrument with a supported built-in.", "trackId":"integer", "chain":"integer", "instrumentKind":"integer"),

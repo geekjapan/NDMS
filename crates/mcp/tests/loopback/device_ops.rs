@@ -308,8 +308,115 @@ fn edits_effect_rack_source_state_without_changing_the_audio_insert_chain() {
             true
         );
         let rack = result(&client.tool("get_effect_rack", target, None));
-        assert_eq!(rack["chains"][0]["instrumentKind"], -1);
+        assert_eq!(rack["chains"][0]["instrumentKind"], -2);
     });
     session.redo(session.stamp()).unwrap();
     ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+}
+
+#[test]
+fn nested_drum_effect_address_edits_only_the_selected_rack() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let track = result(&client.tool("add_instrument_track", json!({"kind":3}), None));
+        for kind in [6, 4, 4] {
+            result(&client.tool(
+                "add_rack_chain",
+                json!({"trackId":track,"instrumentKind":kind}),
+                None,
+            ));
+        }
+        let call = |name, mut args: Value| {
+            args["trackId"] = track.clone();
+            args["deviceIndex"] = json!(-100001);
+            result(&client.tool(name, args, None))
+        };
+        let read = || call("get_effect_rack", json!({}));
+        let bad = |host| json!({"trackId":track,"deviceIndex":host,"value":0.125});
+        let top = result(&client.tool(
+            "get_effect_rack",
+            json!({"trackId":track,"deviceIndex":-1}),
+            None,
+        ));
+        assert_eq!(top["chains"].as_array().unwrap().len(), 3);
+        for host in [-2, -1000, -99999, -100000, -100003, i32::MIN] {
+            let rejected = client.tool("set_effect_rack_volume", bad(host), None);
+            assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+        }
+        assert_eq!(
+            call("add_effect_rack_chain", json!({"instrumentKind":6})),
+            0
+        );
+        assert_eq!(read()["chains"][0]["instrumentKind"], 6);
+        assert_eq!(
+            call(
+                "add_effect_rack_mapping",
+                json!({"macro":0,"chain":-1,"targetDevice":-3,"paramIndex":0})
+            ),
+            0
+        );
+        call("set_effect_rack_chain_select", json!({"value":0.75}));
+        call("set_effect_rack_drywet", json!({"value":0.375}));
+        call("set_effect_rack_macro", json!({"macro":2,"value":0.5}));
+        assert_eq!(call("get_effect_rack_macros", json!({}))[2]["value"], 0.5);
+        assert_eq!(read()["chainSelect"], 0.75);
+        assert_eq!(read()["dryWet"], 0.375);
+        assert_eq!(call("remove_effect_rack_mapping", json!({"index":0})), true);
+        assert_eq!(
+            call(
+                "add_effect_rack_mapping",
+                json!({"macro":1,"chain":0,"targetDevice":-1,"paramIndex":0})
+            ),
+            0
+        );
+        assert_eq!(
+            call("list_effect_rack_mappings", json!({}))[0]["deviceIndex"],
+            -1
+        );
+        assert_eq!(
+            call(
+                "set_effect_rack_chain_instrument",
+                json!({"chain":0,"instrumentKind":1})
+            ),
+            true
+        );
+        assert_eq!(
+            call("list_effect_rack_mappings", json!({}))[0]["deviceIndex"],
+            -1
+        );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(read()["chains"][0]["instrumentKind"], 6);
+        assert_eq!(
+            call("list_effect_rack_mappings", json!({}))[0]["deviceIndex"],
+            -1
+        );
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        assert_eq!(
+            call(
+                "add_effect_rack_mapping",
+                json!({"macro":0,"chain":0,"targetDevice":-2,"paramIndex":0})
+            ),
+            1
+        );
+        call("set_effect_rack_macro", json!({"macro":0,"value":0.625}));
+        assert_eq!(read()["chains"][0]["gain"], 0.625);
+        assert_eq!(call("duplicate_effect_rack_chain", json!({"chain":0})), 1);
+        assert_eq!(read()["chains"][1]["instrumentKind"], 1);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        let nested = |chain| {
+            result(&client.tool(
+                "get_rack",
+                json!({"trackId":track,"nestedChain":chain}),
+                None,
+            ))
+        };
+        let pads = nested(1);
+        assert_eq!(pads["chains"].as_array().unwrap().len(), 1);
+        assert_eq!(pads["chains"][0]["instrumentKind"], 1);
+        assert_eq!(nested(2)["chains"], json!([]));
+        let top = result(&client.tool("get_rack", json!({"trackId":track}), None));
+        assert_eq!(top["chains"][0]["instrumentKind"], 6);
+        assert_eq!(top["chains"][1]["instrumentKind"], 4);
+    });
 }
