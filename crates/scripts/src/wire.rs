@@ -77,6 +77,17 @@ pub(crate) struct DeviceAddress {
     _rack: Option<()>,
 }
 
+impl DeviceAddress {
+    pub(crate) fn flat(track: u32, chain: DeviceKind, index: usize) -> Self {
+        Self {
+            track,
+            chain,
+            index,
+            _rack: None,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(
     tag = "operation",
@@ -85,6 +96,16 @@ pub(crate) struct DeviceAddress {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    ApplyFactoryPreset {
+        id: String,
+        #[serde(default)]
+        target_track_id: i64,
+    },
+    ApplyFactoryPresetInPlace {
+        id: String,
+        track_id: u32,
+        device_index: i32,
+    },
     SetTrackInstrument {
         track_id: u32,
         #[serde(deserialize_with = "builtin_instrument_kind")]
@@ -1099,6 +1120,11 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_audio_track", &[]),
     ("add_instrument_track", &["kind"]),
     ("set_track_instrument", &["trackId", "kind"]),
+    ("apply_factory_preset", &["id", "targetTrackId"]),
+    (
+        "apply_factory_preset_in_place",
+        &["id", "trackId", "deviceIndex"],
+    ),
     ("add_return_track", &[]),
     ("set_macro", &["trackId", "macro", "value"]),
     ("set_macro_name", &["trackId", "macro", "name"]),
@@ -1510,6 +1536,10 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_midi_rack", &["trackId", "midiIndex"]),
     ("list_instrument_kinds", &[]),
     ("list_factory_presets", &[]),
+    (
+        "read_preset_state",
+        &["trackId", "deviceIndex", "midiEffect"],
+    ),
     ("list_drum_kits", &[]),
     ("get_overview", &[]),
     ("get_transport", &[]),
@@ -1582,7 +1612,9 @@ impl Edit {
     pub(crate) fn requires_change_tool(&self) -> bool {
         matches!(
             self,
-            Self::SetDeviceSidechain { .. }
+            Self::ApplyFactoryPreset { .. }
+                | Self::ApplyFactoryPresetInPlace { .. }
+                | Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
                 | Self::SetTrackInstrument { .. }
                 | Self::Mosaic { .. }
@@ -1831,6 +1863,9 @@ impl Edit {
         }
         Ok(match self {
             Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
+            Self::ApplyFactoryPreset { .. } | Self::ApplyFactoryPresetInPlace { .. } => {
+                unreachable!("handled factory preset edit")
+            }
             Self::GroupDevices { .. } | Self::UngroupRack { .. } => {
                 return Err(ScriptError::Input("rack grouping requires a staged layout"));
             }

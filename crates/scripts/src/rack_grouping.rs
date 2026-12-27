@@ -567,6 +567,7 @@ fn new_device(family: DeviceKind, kind: i32) -> Device {
         name: None,
         bypassed: false,
         parameters: family.builtin_parameter_defaults(kind),
+        preset_tag: None,
         rack: None,
     }
 }
@@ -596,6 +597,7 @@ fn take_run(
 fn restored(mut device: Device, family: DeviceKind) -> Device {
     device.id = None;
     device.name = None;
+    device.preset_tag = None;
     if family == DeviceKind::Instrument && device.kind == 1 {
         device.parameters = None;
     }

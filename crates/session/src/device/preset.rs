@@ -2,6 +2,8 @@
 // Preset semantics adapted from Nota DAW PresetService.cs and PresetEdit.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::{collections::BTreeMap, sync::OnceLock};
+
 use ndms_effects::ParameterInfo;
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
@@ -35,8 +37,52 @@ pub struct PresetPatch {
     pub values: Vec<Option<f32>>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct PresetTag {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryPreset {
+    pub id: String,
+    pub category: String,
+    pub kind: DeviceKind,
+    pub builtin_kind: i32,
+    named_params: BTreeMap<String, f32>,
+}
+
+impl FactoryPreset {
+    pub fn name(&self) -> &str {
+        self.id.split_once('/').expect("factory preset group").1
+    }
+
+    pub fn patch(&self, reset: bool) -> Option<PresetPatch> {
+        PresetPatch::factory(self.kind, self.builtin_kind, &self.named_params, reset)
+    }
+}
+
+pub fn factory_catalog() -> &'static [FactoryPreset] {
+    static PRESETS: OnceLock<Vec<FactoryPreset>> = OnceLock::new();
+    PRESETS.get_or_init(|| {
+        include_str!("preset/factory.jsonl")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                serde_json::from_str::<FactoryPreset>(line).expect("compiled factory preset")
+            })
+            .filter(|preset| preset.patch(false).is_some())
+            .collect()
+    })
+}
+
+pub fn read_address(index: i32, midi_effect: bool) -> (DeviceKind, usize) {
+    if index < 0 {
+        (DeviceKind::Instrument, 0)
+    } else if midi_effect {
+        (DeviceKind::Midi, index as usize)
+    } else {
+        (DeviceKind::Audio, index as usize)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PresetTag {
     id: String,
     name: String,
     loaded: Vec<f32>,
@@ -47,6 +93,28 @@ pub struct PresetState {
     pub id: String,
     pub name: String,
     pub modified: bool,
+}
+
+impl PresetState {
+    pub fn sanitized(mut self) -> Self {
+        if !self.id.is_empty()
+            && !valid_preset_name(&self.id)
+            && !factory_catalog().iter().any(|preset| preset.id == self.id)
+        {
+            self.id.clear();
+        }
+        if !valid_preset_name(&self.name) {
+            self.name.clear();
+        }
+        self
+    }
+}
+
+pub fn valid_preset_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 120
+        && !name.starts_with('.')
+        && !name.contains(|ch: char| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
 }
 
 struct Control {
@@ -302,6 +370,49 @@ pub fn capture(
     ))
 }
 
+impl PresetTag {
+    pub fn new(id: String, name: String, loaded: Vec<f32>) -> Self {
+        Self { id, name, loaded }
+    }
+
+    pub fn capture(device: &Value, parameter_count: usize) -> Option<Self> {
+        let tag = &device[TAG];
+        if tag["id"].as_str()?.len() > 128
+            || tag["name"].as_str()?.len() > 120
+            || tag["loaded"].as_array()?.len() > parameter_count
+        {
+            return None;
+        }
+        Self::deserialize(tag).ok()
+    }
+
+    pub fn state(
+        &self,
+        kind: DeviceKind,
+        builtin: i32,
+        values: impl IntoIterator<Item = f32>,
+    ) -> PresetState {
+        let Some(controls) = controls(kind, builtin) else {
+            return PresetState::default();
+        };
+        let modified =
+            self.loaded
+                .iter()
+                .zip(values)
+                .zip(controls)
+                .any(|((base, value), control)| {
+                    control.compare
+                        && (base - value).abs()
+                            > (control.maximum - control.minimum).max(1e-6) * 1e-4
+                });
+        PresetState {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            modified,
+        }
+    }
+}
+
 pub fn state(
     session: &ProjectSession,
     track: TrackId,
@@ -312,23 +423,8 @@ pub fn state(
         let device = read_node(session, track, kind, index)?;
         let tag = PresetTag::deserialize(&device[TAG]).ok()?;
         let builtin = code(device, kind).ok()?;
-        let controls = controls(kind, builtin)?;
         let values = current_values(session.document(), device, kind, builtin).ok()?;
-        let modified =
-            tag.loaded
-                .iter()
-                .zip(values)
-                .zip(controls)
-                .any(|((base, value), control)| {
-                    control.compare
-                        && (base - value).abs()
-                            > (control.maximum - control.minimum).max(1e-6) * 1e-4
-                });
-        Some(PresetState {
-            id: tag.id,
-            name: tag.name,
-            modified,
-        })
+        Some(tag.state(kind, builtin, values))
     })();
     tagged.unwrap_or_default()
 }

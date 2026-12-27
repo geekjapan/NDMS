@@ -8,8 +8,9 @@ use crate::{ScriptError, ScriptTransport};
 use serde_json::Value;
 
 use crate::effect_rack::InsertRack;
+use crate::wire::DeviceAddress;
 #[cfg(feature = "worker")]
-use crate::wire::{DeviceAddress, Edit, loop_range};
+use crate::wire::{Edit, loop_range};
 
 pub(crate) const RETURN_BUSES: usize = 4;
 pub(crate) const RETURN_TRACK_TYPE: u64 = 2;
@@ -208,6 +209,7 @@ impl Track {
                 instrument.kind = 0;
             }
             instrument.parameters = snapshot(node, DeviceKind::Instrument);
+            instrument.capture_preset_tag(node);
             self.parameter_instrument = Some(instrument);
         }
     }
@@ -241,6 +243,7 @@ impl DeviceChain {
                 .map(|node| {
                     let mut device = Device::capture(node, kind_field);
                     device.parameters = parameters(node);
+                    device.capture_preset_tag(node);
                     device
                 })
                 .collect(),
@@ -288,6 +291,8 @@ pub(crate) struct Device {
     pub(crate) bypassed: bool,
     pub(crate) parameters: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preset_tag: Option<ndms_session::preset::PresetTag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rack: Option<InsertRack>,
 }
 
@@ -306,8 +311,15 @@ impl Device {
                 .map(|name| name.chars().take(256).collect()),
             bypassed: node["bypassed"].as_bool().unwrap_or(false),
             parameters: None,
+            preset_tag: None,
             rack: None,
         }
+    }
+
+    fn capture_preset_tag(&mut self, node: &Value) {
+        self.preset_tag = self.parameters.as_ref().and_then(|parameters| {
+            ndms_session::preset::PresetTag::capture(node, parameters.len())
+        });
     }
 
     #[cfg(feature = "worker")]
@@ -439,8 +451,13 @@ impl ProjectView {
             track.audio_devices.list(false)
         }
     }
+}
 
-    fn parameter_device_mut(&mut self, device: DeviceAddress) -> Result<&mut Device, String> {
+impl ProjectView {
+    pub(crate) fn parameter_device_mut(
+        &mut self,
+        device: DeviceAddress,
+    ) -> Result<&mut Device, String> {
         let track = self
             .tracks
             .iter_mut()
@@ -465,7 +482,10 @@ impl ProjectView {
         };
         found.ok_or_else(|| "unknown or inaccessible built-in device address".into())
     }
+}
 
+#[cfg(feature = "worker")]
+impl ProjectView {
     pub(crate) fn device_parameters(
         &mut self,
         device: DeviceAddress,
@@ -655,6 +675,7 @@ impl ProjectView {
                 name: None,
                 bypassed: false,
                 parameters: chain.builtin_parameter_defaults(kind),
+                preset_tag: None,
                 rack: InsertRack::appended(chain, kind),
             });
             return Ok(index.into());

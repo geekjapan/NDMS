@@ -2,12 +2,10 @@
 // Tool names and wire shapes adapted from Nota DAW PresetTools.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
-
-use ndms_session::preset::{self, PresetPatch, PresetTarget};
+use ndms_session::preset::{
+    self, PresetPatch, PresetTarget, factory_catalog, read_address, valid_preset_name as valid_name,
+};
 use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::tools;
@@ -15,43 +13,9 @@ use crate::tools;
 const UNKNOWN: &str = "Unknown factory preset.";
 pub const USER_PRESET_LIMIT: usize = 512;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FactoryPreset {
-    id: String,
-    category: String,
-    kind: DeviceKind,
-    builtin_kind: i32,
-    named_params: BTreeMap<String, f32>,
-}
-
-impl FactoryPreset {
-    fn name(&self) -> &str {
-        self.id.split_once('/').expect("factory preset group").1
-    }
-
-    fn patch(&self, reset: bool) -> Option<PresetPatch> {
-        PresetPatch::factory(self.kind, self.builtin_kind, &self.named_params, reset)
-    }
-}
-
-fn factory() -> &'static [FactoryPreset] {
-    static PRESETS: OnceLock<Vec<FactoryPreset>> = OnceLock::new();
-    PRESETS.get_or_init(|| {
-        include_str!("presets/factory.jsonl")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .map(|line| {
-                serde_json::from_str::<FactoryPreset>(line).expect("compiled factory preset")
-            })
-            .filter(|preset| preset.patch(false).is_some())
-            .collect()
-    })
-}
-
 pub(crate) fn factory_listing() -> Value {
     json!(
-        factory()
+        factory_catalog()
             .iter()
             .map(|preset| json!({
                 "id": preset.id,
@@ -68,14 +32,8 @@ pub(crate) fn factory_listing() -> Value {
 pub(crate) fn read(args: &Value, session: &ProjectSession) -> Result<Value, String> {
     let track = tools::track_id(args)?;
     let (kind, index) = read_address(device_index(args)?, args["midiEffect"] == true);
-    let mut state = preset::state(session, track, kind, index);
-    if !valid_name(&state.id) && !factory().iter().any(|preset| preset.id == state.id) {
-        state.id.clear();
-    }
-    if !valid_name(&state.name) {
-        state.name.clear();
-    }
-    Ok(json!(state))
+    let state = preset::state(session, track, kind, index);
+    Ok(json!(state.sanitized()))
 }
 
 pub(crate) fn apply_factory(
@@ -88,7 +46,7 @@ pub(crate) fn apply_factory(
         .as_str()
         .filter(|id| id.len() <= 128)
         .ok_or(UNKNOWN)?;
-    let Some(preset) = factory().iter().find(|preset| preset.id == id) else {
+    let Some(preset) = factory_catalog().iter().find(|preset| preset.id == id) else {
         return Ok(json!(UNKNOWN));
     };
     let in_place = name == "apply_factory_preset_in_place";
@@ -140,16 +98,6 @@ fn device_index(args: &Value) -> Result<i32, String> {
         .as_i64()
         .and_then(|value| i32::try_from(value).ok())
         .ok_or_else(|| "Invalid deviceIndex".into())
-}
-
-fn read_address(index: i32, midi: bool) -> (DeviceKind, usize) {
-    if index < 0 {
-        (DeviceKind::Instrument, 0)
-    } else if midi {
-        (DeviceKind::Midi, index as usize)
-    } else {
-        (DeviceKind::Audio, index as usize)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -260,13 +208,6 @@ impl PresetSave {
             display_name,
         })
     }
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty()
-        && name.len() <= 120
-        && !name.starts_with('.')
-        && !name.contains(|ch: char| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
 }
 
 impl crate::HostRequest {

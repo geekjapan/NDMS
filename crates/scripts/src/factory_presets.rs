@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Preset tool contracts adapted from Nota DAW Team and contributors (2026).
+
+use ndms_session::preset::{
+    FactoryPreset, PresetPatch, PresetTag, PresetTarget, factory_catalog, read_address,
+};
+use ndms_session::{BuiltinDeviceEdit, Command, DeviceKind, TrackId, TrackKind, TrackReservation};
+use serde_json::json;
+
+use crate::{
+    ScriptError,
+    arrangement::Arrangement,
+    project_view::ProjectView,
+    track_order,
+    wire::{DeviceAddress, Edit},
+};
+
+const UNKNOWN: &str = "Unknown factory preset.";
+const MATCHING: &str = "Preset needs a matching built-in device.";
+
+pub(crate) enum FactoryRequest<'a> {
+    Append { id: &'a str, track: i64 },
+    InPlace { id: &'a str, track: u32, index: i32 },
+}
+
+impl<'a> FactoryRequest<'a> {
+    pub(crate) fn from_edit(edit: &'a Edit) -> Option<Self> {
+        Some(match edit {
+            Edit::ApplyFactoryPreset {
+                id,
+                target_track_id,
+            } => Self::Append {
+                id,
+                track: *target_track_id,
+            },
+            Edit::ApplyFactoryPresetInPlace {
+                id,
+                track_id,
+                device_index,
+            } => Self::InPlace {
+                id,
+                track: *track_id,
+                index: *device_index,
+            },
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn stage(
+        self,
+        project: &mut ProjectView,
+        arrangement: &mut Arrangement,
+        reserve: impl FnOnce() -> Option<u32>,
+    ) -> Result<StagedPreset, &'static str> {
+        let id = match self {
+            Self::Append { id, .. } | Self::InPlace { id, .. } => id,
+        };
+        let Some(preset) = (id.len() <= 128)
+            .then(|| factory_catalog().iter().find(|preset| preset.id == id))
+            .flatten()
+        else {
+            return Ok(StagedPreset::Warning(UNKNOWN));
+        };
+        let in_place = matches!(self, Self::InPlace { .. });
+        let patch = preset.patch(in_place).ok_or(UNKNOWN)?;
+        let (track, index, target) = match self {
+            Self::Append { .. } if patch.kind == DeviceKind::Instrument => {
+                let Some(track) = reserve() else {
+                    return Err("factory preset track creation exceeds its limit");
+                };
+                // The factory instrument groups use the same slugs as the session registry.
+                let (name, _) = preset.id.split_once('/').expect("factory preset group");
+                project.add_track(
+                    track,
+                    TrackKind::Instrument,
+                    name,
+                    Some(patch.builtin_kind as u32),
+                );
+                arrangement.add_track(track, TrackKind::Instrument);
+                (track, 0, StagedTarget::New { track, name })
+            }
+            Self::Append { track, .. } => {
+                let Some(track) = u32::try_from(track).ok().filter(|&track| track != 0) else {
+                    return Ok(StagedPreset::Warning("Select a track first."));
+                };
+                let Some(row) = project.tracks.iter().find(|row| row.id == track) else {
+                    return Ok(StagedPreset::Warning("Select a track first."));
+                };
+                if patch.kind == DeviceKind::Midi && row.kind != "instrument" {
+                    return Ok(StagedPreset::Warning(
+                        "MIDI effects and instruments require an instrument track",
+                    ));
+                }
+                let action = BuiltinDeviceEdit::Append {
+                    chain: patch.kind,
+                    kind: patch.builtin_kind,
+                };
+                let index = project
+                    .stage_device_edit(track, action)?
+                    .as_u64()
+                    .expect("append reply is a device index") as usize;
+                project.sidechains.device_edit(track, action);
+                (track, index, StagedTarget::Append(track))
+            }
+            Self::InPlace { track, index, .. } => {
+                if !project.tracks.iter().any(|row| row.id == track) {
+                    return Ok(StagedPreset::Warning("Track not found."));
+                }
+                let (chain, index) = read_address(index, patch.kind == DeviceKind::Midi);
+                if chain != patch.kind {
+                    return Ok(StagedPreset::Warning(MATCHING));
+                }
+                let Ok(device) =
+                    project.parameter_device_mut(DeviceAddress::flat(track, chain, index))
+                else {
+                    return Ok(StagedPreset::Warning("Device not found."));
+                };
+                if device.hosted || device.kind != patch.builtin_kind {
+                    return Ok(StagedPreset::Warning(MATCHING));
+                }
+                (
+                    track,
+                    index,
+                    StagedTarget::InPlace {
+                        track,
+                        index,
+                        preset,
+                    },
+                )
+            }
+        };
+        let address = DeviceAddress::flat(track, patch.kind, index);
+        if patch.kind == DeviceKind::Audio && patch.builtin_kind == 19 {
+            // Validate Shutter's MIDI sidechain mode at each setter, as the session does.
+            for index in [16, 24] {
+                if let Some(value) = patch.values.get(index).copied().flatten() {
+                    project
+                        .sidechains
+                        .device_parameters(address, &json!([[index, value]]))?;
+                }
+            }
+        }
+        let device = project
+            .parameter_device_mut(address)
+            .map_err(|_| MATCHING)?;
+        let values = device
+            .parameters
+            .as_mut()
+            .ok_or("built-in preset parameters are unavailable")?;
+        if values.len() != patch.values.len() {
+            return Err("built-in preset parameters are unavailable");
+        }
+        for (slot, &value) in values.iter_mut().zip(&patch.values) {
+            if let Some(value) = value {
+                *slot = f64::from(value);
+            }
+        }
+        if in_place {
+            device.preset_tag = Some(PresetTag::new(
+                preset.id.clone(),
+                preset.name().into(),
+                values.iter().map(|&value| value as f32).collect(),
+            ));
+        }
+        #[cfg(feature = "worker")]
+        if patch.kind == DeviceKind::Instrument
+            && patch.builtin_kind == 1
+            && let Some(value) = patch.values[7]
+            && let Some(sample) = project.sample_infos.get_mut(&track)
+        {
+            sample.stage_loop(f64::from(value));
+        }
+        Ok(StagedPreset::Applied { target, patch })
+    }
+}
+
+pub(crate) enum StagedPreset {
+    Warning(&'static str),
+    Applied {
+        target: StagedTarget,
+        patch: PresetPatch,
+    },
+}
+
+pub(crate) enum StagedTarget {
+    New {
+        track: u32,
+        name: &'static str,
+    },
+    Append(u32),
+    InPlace {
+        track: u32,
+        index: usize,
+        preset: &'static FactoryPreset,
+    },
+}
+
+impl StagedPreset {
+    pub(crate) fn append_commands(
+        self,
+        ids: &mut Vec<(u32, TrackId)>,
+        reservation: Option<TrackReservation>,
+        commands: &mut Vec<Command>,
+    ) -> Result<(), ScriptError> {
+        let (target, patch) = match self {
+            Self::Applied { target, patch } => (target, patch),
+            Self::Warning(warning) => return Err(ScriptError::Input(warning)),
+        };
+        let (target, tag) = match target {
+            StagedTarget::New { track, name } => {
+                let reservation = reservation.ok_or(ScriptError::Input(
+                    "factory preset track creation exceeds its limit",
+                ))?;
+                let id = reservation.id();
+                commands.push(Command::CreateReservedTrack {
+                    reservation,
+                    kind: TrackKind::Instrument,
+                    name: name.into(),
+                });
+                commands.push(Command::InsertDevice {
+                    track: id,
+                    kind: DeviceKind::Instrument,
+                    builtin_kind: patch.builtin_kind,
+                    index: 0,
+                });
+                ids.push((track, id));
+                (
+                    PresetTarget::InPlace {
+                        track: id,
+                        index: 0,
+                    },
+                    None,
+                )
+            }
+            StagedTarget::Append(track) => (
+                PresetTarget::Append(track_order::resolve_track(ids, track)?),
+                None,
+            ),
+            StagedTarget::InPlace {
+                track,
+                index,
+                preset,
+            } => (
+                PresetTarget::InPlace {
+                    track: track_order::resolve_track(ids, track)?,
+                    index,
+                },
+                Some((preset.id.clone(), preset.name().into())),
+            ),
+        };
+        commands.push(Command::ApplyDevicePreset { target, patch, tag });
+        Ok(())
+    }
+}
+
+#[cfg(feature = "worker")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PresetQuery {
+    track_id: u32,
+    device_index: i32,
+    #[serde(default)]
+    midi_effect: bool,
+}
+
+#[cfg(feature = "worker")]
+impl PresetQuery {
+    pub(crate) fn read(self, project: &mut ProjectView) -> ndms_session::preset::PresetState {
+        let (chain, index) = read_address(self.device_index, self.midi_effect);
+        let tagged = (|| {
+            let device = project
+                .parameter_device_mut(DeviceAddress::flat(self.track_id, chain, index))
+                .ok()?;
+            let parameters = device.parameters.as_ref()?;
+            let tag = device.preset_tag.as_ref()?;
+            Some(
+                tag.state(
+                    chain,
+                    device.kind,
+                    parameters.iter().map(|&value| value as f32),
+                )
+                .sanitized(),
+            )
+        })();
+        tagged.unwrap_or_default()
+    }
+}

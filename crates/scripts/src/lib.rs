@@ -8,6 +8,7 @@ mod declaration;
 mod device_move;
 mod effect_rack;
 mod exchange;
+mod factory_presets;
 mod insert_macros;
 mod instrument_macros;
 mod listeners;
@@ -652,7 +653,17 @@ impl ScriptHost {
         let mut commands = Vec::with_capacity(output.edits.len());
         for mut edit in output.edits {
             project.sidechains.observe_edit(&edit);
-            if let Some((kind, name)) = edit.new_track() {
+            if let Some(request) = factory_presets::FactoryRequest::from_edit(&edit) {
+                let mut reservation = None;
+                let staged = request
+                    .stage(&mut project, &mut arrangement, || {
+                        let (id, reserved) = reserved.next()?;
+                        reservation = Some(reserved);
+                        Some(id)
+                    })
+                    .map_err(ScriptError::Input)?;
+                staged.append_commands(&mut ids, reservation, &mut commands)?;
+            } else if let Some((kind, name)) = edit.new_track() {
                 let (public_id, reservation) = reserved
                     .next()
                     .ok_or(ScriptError::Input("track creation exceeds its limit"))?;

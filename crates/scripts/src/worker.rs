@@ -235,6 +235,12 @@ fn stage_edit<'js>(
     if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
     }
+    if matches!(
+        edit,
+        Edit::ApplyFactoryPreset { .. } | Edit::ApplyFactoryPresetInPlace { .. }
+    ) {
+        return stage_factory_preset(ctx, state, edit);
+    }
     state.project.sidechains.observe_edit(&edit);
     if let Some(change) =
         crate::sidechains::Change::from_edit(&edit).map_err(|reason| state.reject(&ctx, reason))?
@@ -326,6 +332,29 @@ fn stage_edit<'js>(
         return ctx.json_parse(serialize(&result)?);
     }
     stage_project_edit(ctx, state, edit)
+}
+
+// Keep the preset staging frame off other operations' QuickJS call paths.
+#[inline(never)]
+fn stage_factory_preset<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    edit: Edit,
+) -> rquickjs::Result<Value<'js>> {
+    use crate::factory_presets::{FactoryRequest, StagedPreset};
+    let request = FactoryRequest::from_edit(&edit).expect("factory preset edit");
+    let result = request
+        .stage(&mut state.project, &mut state.arrangement, || {
+            state.new_track_ids.as_mut().and_then(Iterator::next)
+        })
+        .map_err(|reason| state.reject(&ctx, reason))?;
+    match result {
+        StagedPreset::Warning(warning) => warning.into_js(&ctx),
+        StagedPreset::Applied { .. } => {
+            state.edits.push(edit);
+            "".into_js(&ctx)
+        }
+    }
 }
 
 // Keep the remaining edit handlers' frame off the parameter reply's QuickJS parse path.
@@ -503,6 +532,8 @@ fn install_bridge<'js>(
                         | "set_device_sidechain"
                         | "set_instrument_sidechain"
                         | "move_device_to_track"
+                        | "apply_factory_preset"
+                        | "apply_factory_preset_in_place"
                 ) {
                 ctx.json_stringify_replacer(value, check_number)
                     .and_then(|value| value.map(|value| value.to_string()).transpose())
@@ -1271,6 +1302,23 @@ fn install_bridge<'js>(
     commands.set("getTrackFlag", get_track_flag)?;
     commands.set("getTrackInput", get_track_input)?;
     commands.set("getSidechain", get_sidechain)?;
+    let get_preset_state = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "preset arguments exceed their size limit",
+                ));
+            }
+            let query: crate::factory_presets::PresetQuery = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "expected trackId and deviceIndex"))?;
+            let result = query.read(&mut state.borrow_mut().project);
+            ctx.json_parse(serialize(&result)?)
+        }
+    })?;
+    commands.set("getPresetState", get_preset_state)?;
     commands.set("getDeviceList", get_device_list)?;
     commands.set("getDeviceParameters", get_device_parameters)?;
     commands.set("getTwinPattern", get_twin_pattern)?;

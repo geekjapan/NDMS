@@ -92,6 +92,7 @@ impl Edit {
                 name: selected.name.clone(),
                 bypassed: selected.bypassed,
                 parameters: selected.parameters.clone(),
+                preset_tag: selected.preset_tag.clone(),
                 rack: None,
             }
         } else {
