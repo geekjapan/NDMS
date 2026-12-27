@@ -805,6 +805,13 @@ impl Renderer {
             return;
         }
         let transport_frame = self.position;
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(clock) = &self.hosted_clock {
+            clock.hold(Some(transport_frame));
+        }
         self.position = self.preview_frame.unwrap_or(transport_frame);
         self.process_block(main, cue.as_deref_mut(), (|_, _, _| {}, |_, _, _| {}), true);
         if !audible {
@@ -812,6 +819,13 @@ impl Renderer {
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);
             }
+        }
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(clock) = &self.hosted_clock {
+            clock.hold(None);
         }
         let render_frame = self.position;
         self.position = transport_frame;

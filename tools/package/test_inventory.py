@@ -6,7 +6,30 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from inventory import collect, collect_notices, sha256, supplement_notices
+from inventory import collect, collect_notices, release_version, sha256, supplement_notices
+
+
+class ReleaseVersionTest(unittest.TestCase):
+    def test_workspace_version_is_used_and_invalid_versions_are_rejected(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+            manifest = repo / "Cargo.toml"
+            for app in ("cli", "desktop", "plugin-host", "script-host"):
+                path = repo / "apps" / app / "Cargo.toml"
+                path.parent.mkdir(parents=True)
+                path.write_text("[package]\nversion.workspace = true\n", encoding="utf-8")
+
+            manifest.write_text('[workspace.package]\nversion = "2.3.4"\n', encoding="utf-8")
+            self.assertEqual(release_version(repo), "2.3.4")
+
+            manifest.write_text('[workspace.package]\nversion = "2.3.4-beta.1"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Expected a three-part numeric release version"):
+                release_version(repo)
+
+            manifest.write_text('[workspace.package]\nversion = "2.3.4"\n', encoding="utf-8")
+            (repo / "apps/cli/Cargo.toml").write_text('[package]\nversion = "1.0.0"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "cli must inherit the workspace version"):
+                release_version(repo)
 
 
 class LocalDependencyTest(unittest.TestCase):

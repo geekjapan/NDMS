@@ -38,7 +38,7 @@ fi
 mkdir "$scratch/fixture"
 cp "$tools_dir/fixture.rs" "$scratch/fixture/main.rs"
 cp "$repo/apps/desktop/src/playback/remote/input.rs" "$scratch/fixture/input.rs"
-cp "$repo/Cargo.lock" "$scratch/fixture/Cargo.lock"
+cp "$repo/Cargo.lock" "$scratch/Cargo.lock"
 mkdir "$scratch/crates"
 cp -R "$repo/crates/remote" "$scratch/crates/remote"
 for crate in "$repo"/crates/*; do
@@ -47,20 +47,30 @@ for crate in "$repo"/crates/*; do
         ln -s "$crate" "$scratch/crates/$name"
     fi
 done
-python3 - "$scratch" <<'PY'
+python3 - "$scratch" "$repo" <<'PY'
 import json
 from pathlib import Path
 import sys
+import tomllib
 
 scratch = Path(sys.argv[1])
-header = """[package]
+with (Path(sys.argv[2]) / "Cargo.toml").open("rb") as manifest:
+    workspace = tomllib.load(manifest)["workspace"]
+header = f"""[workspace]
+resolver = {json.dumps(workspace["resolver"])}
+exclude = {json.dumps(workspace.get("exclude", []))}
+
+[workspace.package]
+version = {json.dumps(workspace["package"]["version"])}
+
+[package]
 name = "ndms_remote_browser_fixture"
 version = "0.0.0"
 edition = "2024"
 
 [[bin]]
 name = "ndms_remote_browser_fixture"
-path = "main.rs"
+path = "fixture/main.rs"
 
 [dependencies]
 serde_json = "1"
@@ -69,13 +79,13 @@ dependencies = "".join(
     f'ndms-{name} = {{ path = {json.dumps(str(scratch / "crates" / name))} }}\n'
     for name in ("engine", "midi", "project", "realtime", "remote", "session", "transport")
 )
-(scratch / "fixture" / "Cargo.toml").write_text(header + dependencies)
+(scratch / "Cargo.toml").write_text(header + dependencies)
 PY
 if [[ -n ${REMOTE_CARGO_CACHE:-} ]]; then
     cp -R "$REMOTE_CARGO_CACHE" "$scratch/target"
 fi
 build_fixture() {
-    CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$scratch/target" cargo build --offline --manifest-path "$scratch/fixture/Cargo.toml"
+    CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$scratch/target" cargo build --offline --manifest-path "$scratch/Cargo.toml"
 }
 build_fixture
 cp "$scratch/target/debug/ndms_remote_browser_fixture" "$scratch/embedded"

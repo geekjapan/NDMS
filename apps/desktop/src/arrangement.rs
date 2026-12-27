@@ -1844,6 +1844,10 @@ pub(crate) fn clip_document<'a>(
 }
 
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
+    clip["adsr"].is_null() && audio_split_supported(clip)
+}
+
+pub(crate) fn audio_split_supported(clip: &Value) -> bool {
     [
         "loop",
         "loopTiming",
@@ -1851,7 +1855,6 @@ pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
         "takeId",
         "volumeEnvelope",
         "panEnvelope",
-        "adsr",
     ]
     .iter()
     .all(|field| clip[*field].is_null())

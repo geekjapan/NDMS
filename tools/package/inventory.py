@@ -24,15 +24,14 @@ def sha256(path):
 
 
 def release_version(repo):
-    versions = {
-        tomllib.loads((repo / "apps" / name / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
-        for name in ("cli", "desktop", "plugin-host", "script-host")
-    }
-    if len(versions) != 1:
-        raise ValueError(f"Release executables disagree on version: {sorted(versions)}")
-    version = versions.pop()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    version = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError(f"Expected a three-part numeric release version, got {version}")
+    for name in ("cli", "desktop", "plugin-host", "script-host"):
+        manifest = repo / "apps" / name / "Cargo.toml"
+        package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+        if package.get("version") != {"workspace": True}:
+            raise ValueError(f"Release executable {name} must inherit the workspace version")
     return version
 
 

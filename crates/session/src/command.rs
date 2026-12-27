@@ -647,6 +647,14 @@ pub enum Command {
     DeleteNote {
         note: NoteId,
     },
+    SetNoteMute {
+        note: NoteId,
+        muted: bool,
+    },
+    SplitNote {
+        note: NoteId,
+        beat: f64,
+    },
     SetNoteExpression {
         note: NoteId,
         dimension: ExpressionDimension,
@@ -708,6 +716,12 @@ pub enum Command {
     SplitAudioClip {
         clip: ClipId,
         split_frame: u64,
+    },
+    #[serde(skip)]
+    SplitAudioClipInEditor {
+        clip: ClipId,
+        split_frame: u64,
+        fade_at_cut: bool,
     },
     SetAudioClipAdsr {
         clip: ClipId,

@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [features]
 instrument = []
+transport = []
 editor = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
 [dependencies]

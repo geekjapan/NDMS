@@ -41,7 +41,7 @@ pub(super) fn bind_realtime(
     inserts: &mut HostedInserts,
     document: &ProjectDocument,
     rate: u32,
-    tempo: &Arc<TempoMap>,
+    clock: &Arc<HostedClock>,
     binding: Binding,
     target: Target,
     host: Host,
@@ -91,13 +91,13 @@ pub(super) fn bind_realtime(
         &serde_json::json!({"automation": lanes}),
         None,
         info,
-        tempo,
+        &clock.tempo,
     )
     .ok_or(HostedInsertError::UnsupportedRouting(owner))?;
     let identifier = binding.plugin.to_string();
-    let rack = inserts.1.entry(owner).or_default();
+    let rack = inserts.racks.entry(owner).or_default();
     let plugin = Box::new(RackPlugin {
-        processor: HostedProcessor::new(host, binding.latency, tempo.clone(), automation)?,
+        processor: HostedProcessor::new(host, binding.latency, clock.clone(), automation)?,
         identifier,
         error: None,
     });
@@ -225,18 +225,18 @@ pub(super) fn bind(
         return Ok(None);
     }
     let error = Arc::new(Mutex::new(None));
-    let tempo = Arc::new(TempoMap::from_manifest(document.manifest())?);
+    let clock = inserts.clock(document, rate)?;
     for PreparedOfflineRackEffect {
         owner,
         address,
         host,
     } in effects
     {
-        let bucket = &mut inserts.1.entry(owner).or_default().effects;
+        let bucket = &mut inserts.racks.entry(owner).or_default().effects;
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };
-        binding.insert(Box::new(make_processor(owner, rate, host, &tempo, &error)?));
+        binding.insert(Box::new(make_processor(owner, rate, host, &clock, &error)?));
     }
     for PreparedOfflineRackInstrument {
         track,
@@ -248,11 +248,11 @@ pub(super) fn bind(
             node: NodeId::Track(track),
             slot: None,
         };
-        let bucket = &mut inserts.1.entry(owner).or_default().instruments;
+        let bucket = &mut inserts.racks.entry(owner).or_default().instruments;
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };
-        binding.insert(Box::new(make_processor(owner, rate, host, &tempo, &error)?));
+        binding.insert(Box::new(make_processor(owner, rate, host, &clock, &error)?));
     }
     Ok(Some(error))
 }
@@ -261,7 +261,7 @@ fn make_processor(
     owner: EffectId,
     rate: u32,
     mut host: PluginHost,
-    tempo: &Arc<TempoMap>,
+    clock: &Arc<HostedClock>,
     error: &RackFault,
 ) -> Result<RackPlugin, HostedInsertError> {
     let info = host.info();
@@ -273,8 +273,9 @@ fn make_processor(
         });
     }
     let identifier = info.descriptor.id.to_string();
-    let automation = automation::AutomationLanes::bind(&serde_json::Value::Null, None, info, tempo)
-        .ok_or(HostedInsertError::InvalidBinding(owner))?;
+    let automation =
+        automation::AutomationLanes::bind(&serde_json::Value::Null, None, info, &clock.tempo)
+            .ok_or(HostedInsertError::InvalidBinding(owner))?;
     let latency = (info.latency_frames as usize)
         .checked_add(BLOCK_FRAMES)
         .ok_or(HostedInsertError::Latency)?;
@@ -292,7 +293,7 @@ fn make_processor(
             failed: false,
         })),
         latency,
-        tempo.clone(),
+        clock.clone(),
         automation,
     )?;
     Ok(RackPlugin {

@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    AutomationPoint, AutomationTarget, ClipKind, ClipWarp, Command, DeviceKind, ProjectSession,
-    SessionError, TrackOutput, WarpMarker,
+    AutomationPoint, AutomationTarget, ClipAdsr, ClipKind, ClipWarp, Command, DeviceKind,
+    ProjectSession, SessionError, TrackOutput, WarpMarker,
 };
 use serde_json::{Value, json};
 
@@ -773,4 +773,103 @@ fn relink_uses_pcm_identity_only_on_missing_sample_fields_and_undoes_as_one_edit
             .unwrap(),
         path
     );
+}
+
+#[test]
+fn editor_split_fades_fit_short_pieces_and_their_existing_stages() {
+    let root = Scratch::new();
+    let sample = root.0.join("short.wav");
+    wav(&sample);
+    let mut session = session(json!([{"type":0}]));
+    let track = session.track_id(0).unwrap();
+    session
+        .import_audio_named(session.stamp(), track, 1.0, &root.0, &sample, "Short")
+        .unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetAudioClipTrim {
+                    clip,
+                    source_offset_frames: 0.0,
+                    length_frames: 240,
+                },
+                Command::SetAudioClipAdsr {
+                    clip,
+                    adsr: ClipAdsr {
+                        attack: 0.0045,
+                        decay: 0.00025,
+                        release: 0.001,
+                        ..ClipAdsr::default()
+                    },
+                },
+            ],
+        )
+        .unwrap();
+
+    let before = session.stamp();
+    let command = |split_frame| Command::SplitAudioClipInEditor {
+        clip,
+        split_frame,
+        fade_at_cut: true,
+    };
+    for frame in [0, 240] {
+        assert!(matches!(
+            session.apply(before, &[command(frame)]),
+            Err(SessionError::InvalidEdit(_))
+        ));
+        assert_eq!(session.stamp(), before);
+    }
+    session.apply(before, &[command(120)]).unwrap();
+
+    let halves = &session.document().manifest()["tracks"][0]["audioClips"];
+    let release_at_cut = halves[0]["adsr"]["release"].as_f64().unwrap();
+    let attack_at_cut = halves[1]["adsr"]["attack"].as_f64().unwrap();
+    assert!((release_at_cut - 0.00025).abs() < 1e-12);
+    assert!((attack_at_cut - 0.0025).abs() < 1e-12);
+    assert_eq!(halves[0]["adsr"]["attack"], 0.0045);
+    assert_eq!(halves[0]["adsr"]["decay"], 0.00025);
+    assert_eq!(halves[1]["adsr"]["release"], 0.001);
+
+    let right = session.clip_id(track, ClipKind::Audio, 1).unwrap();
+    let before = session.stamp();
+    assert!(matches!(
+        session.apply(
+            before,
+            &[Command::SplitAudioClip {
+                clip: right,
+                split_frame: 60
+            }]
+        ),
+        Err(SessionError::InvalidEdit(_))
+    ));
+    assert!(matches!(
+        session.apply(
+            before,
+            &[Command::SetAudioClipTrim {
+                clip: right,
+                source_offset_frames: 120.0,
+                length_frames: 100,
+            }]
+        ),
+        Err(SessionError::InvalidEdit(_))
+    ));
+    session
+        .apply(
+            before,
+            &[Command::SplitAudioClipInEditor {
+                clip: right,
+                split_frame: 60,
+                fade_at_cut: true,
+            }],
+        )
+        .unwrap();
+    let pieces = &session.document().manifest()["tracks"][0]["audioClips"];
+    assert_eq!(pieces.as_array().unwrap().len(), 3);
+    assert_eq!(pieces[1]["sourceOffsetFrames"], 120.0);
+    assert_eq!(pieces[2]["sourceOffsetFrames"], 180.0);
+    assert_eq!(pieces[1]["lengthFrames"], 60);
+    assert_eq!(pieces[2]["lengthFrames"], 60);
+    assert_eq!(pieces[2]["adsr"]["release"], 0.001);
 }

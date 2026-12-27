@@ -4,6 +4,7 @@ use ndms_plugins::{AudioBlock, MidiEvent, ParameterEvent, PluginError, PluginInf
 
 pub trait PluginBackend {
     fn info(&self) -> &PluginInfo;
+    fn set_transport(&mut self, _transport: Option<ndms_plugins::PluginTransport>) {}
     fn process(
         &mut self,
         input: &AudioBlock,

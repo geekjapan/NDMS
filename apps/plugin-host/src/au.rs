@@ -5,12 +5,13 @@ use std::{
     ffi::c_void,
     mem::{MaybeUninit, size_of},
     ptr::{self, NonNull},
+    rc::Rc,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, ParameterEvent, ParameterInfo, ParameterTiming, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState, wire::MAX_EVENTS,
+    PluginError, PluginId, PluginInfo, PluginState, PluginTransport, wire::MAX_EVENTS,
 };
 use objc2_audio_toolbox::*;
 use objc2_core_audio_types::*;
@@ -18,6 +19,10 @@ use objc2_core_foundation::{
     CFData, CFDictionary, CFNumber, CFPropertyListCreateData, CFPropertyListCreateWithData,
     CFPropertyListFormat, CFRetained, CFRunLoop, CFString, CFType, kCFRunLoopDefaultMode,
 };
+
+mod transport;
+
+use transport::TransportFrame;
 
 const GLOBAL: u32 = kAudioUnitScope_Global;
 const FRAMES: u32 = BLOCK_FRAMES as u32;
@@ -250,7 +255,7 @@ impl Instance {
         if unit.is_null() {
             return Ok(());
         }
-        // The render callback context remains alive until the instance has been disposed.
+        // The callback context remains alive until the instance has been disposed.
         let uninitialize = unsafe { AudioUnitUninitialize(unit) };
         let dispose = unsafe { AudioComponentInstanceDispose(unit) };
         status("AudioUnitUninitialize", uninitialize)?;
@@ -267,7 +272,9 @@ impl Drop for Instance {
 pub struct Unit {
     gestures: Option<Gestures>,
     instance: Instance,
-    context: Box<RenderContext>,
+    context: Rc<RenderContext>,
+    transport: Option<PluginTransport>,
+    last_transport: Option<PluginTransport>,
     pub info: PluginInfo,
     position: u64,
     automatic_sleep: bool,
@@ -298,8 +305,9 @@ impl Unit {
         if handle.is_null() {
             return Err(PluginError::Protocol("Audio Unit instance missing"));
         }
-        let context = Box::new(RenderContext {
+        let context = Rc::new(RenderContext {
             call: Cell::new(None),
+            sample_rate: f64::from(sample_rate),
         });
         // On an early return, dispose the unit before releasing its callback context.
         let instance = Instance(handle);
@@ -366,7 +374,7 @@ impl Unit {
             kAudioUnitScope_Output,
             &format,
         )?;
-        let user_data = ptr::from_ref(context.as_ref()).cast_mut().cast();
+        let user_data = Rc::as_ptr(&context).cast_mut().cast();
         let callback = AURenderCallbackStruct {
             inputProc: Some(pull_input),
             inputProcRefCon: user_data,
@@ -376,6 +384,7 @@ impl Unit {
             kAudioUnitScope_Input,
             &callback,
         )?;
+        transport::install(&instance, user_data)?;
         status("AudioUnitInitialize", unsafe {
             AudioUnitInitialize(handle)
         })?;
@@ -396,6 +405,8 @@ impl Unit {
             gestures,
             instance,
             context,
+            transport: None,
+            last_transport: None,
             position: 0,
             automatic_sleep: true,
             editor_visible: false,
@@ -459,10 +470,13 @@ impl Unit {
         self.instance.0
     }
 
-    pub fn reset(&self) -> Result<(), PluginError> {
+    pub fn reset(&mut self) -> Result<(), PluginError> {
         status("AudioUnitReset", unsafe {
             AudioUnitReset(self.instance.0, GLOBAL, 0)
-        })
+        })?;
+        self.transport = None;
+        self.last_transport = None;
+        Ok(())
     }
 
     pub fn set_offline(&self, offline: bool) -> Result<(), PluginError> {
@@ -635,6 +649,7 @@ impl Unit {
         time.mFlags = AudioTimeStampFlags::SampleTimeValid;
         self.context.call.set(Some(RenderCall {
             sample_time,
+            transport: TransportFrame::new(self.transport, self.last_transport),
             input: planar_input
                 .0
                 .each_mut()
@@ -673,6 +688,7 @@ impl Unit {
             return Err(PluginError::Protocol("non-finite Audio Unit output"));
         }
         self.position += u64::from(FRAMES);
+        self.last_transport = self.transport;
         Ok(std::array::from_fn(|index| {
             [output.0[0][index], output.0[1][index]]
         }))
@@ -691,11 +707,13 @@ struct StereoBuffers {
 #[derive(Clone, Copy)]
 struct RenderCall {
     sample_time: f64,
+    transport: TransportFrame,
     input: [*mut f32; 2],
 }
 
 struct RenderContext {
     call: Cell<Option<RenderCall>>,
+    sample_rate: f64,
 }
 
 unsafe extern "C-unwind" fn pull_input(
@@ -737,6 +755,9 @@ unsafe extern "C-unwind" fn pull_input(
 impl crate::backend::PluginBackend for Unit {
     fn info(&self) -> &PluginInfo {
         &self.info
+    }
+    fn set_transport(&mut self, transport: Option<PluginTransport>) {
+        self.transport = transport;
     }
     fn process(
         &mut self,

@@ -2,7 +2,7 @@
 { pkgs ? import <nixpkgs> {} }:
 let
   root = ../..;
-  version = (builtins.fromTOML (builtins.readFile (root + "/apps/desktop/Cargo.toml"))).package.version;
+  version = (builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"))).workspace.package.version;
   x11 = with pkgs; [ libx11 libxcursor libxi libxrandr libxcb libxkbcommon ];
   runtimeLibraries = with pkgs; [ alsa-lib libGL wayland ] ++ x11;
 in

@@ -68,7 +68,7 @@ pub(crate) fn renderer(
         })
         .transpose()?;
     let tempo = TempoMap::from_manifest(manifest)?;
-    let loop_window = loop_window(transport, &tempo, sample_rate)?;
+    let loop_window = loop_window(transport, &tempo, sample_rate)?.map(|window| window.frames);
     let tracks = list(manifest, "tracks")?;
     let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
     let mixer_doc = (!frozen.is_empty())
@@ -80,6 +80,11 @@ pub(crate) fn renderer(
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     let mut hosted = hosted;
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    let hosted_clock = hosted.clock.take();
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -503,6 +508,11 @@ pub(crate) fn renderer(
         sample_rate,
         position: 0,
         preview_frame: None,
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        hosted_clock,
         bypass_fade_track: None,
         duration,
         tracks: prepared,
@@ -533,11 +543,16 @@ pub(crate) fn renderer(
     Ok(renderer)
 }
 
-fn loop_window(
+pub(super) struct LoopWindow {
+    pub beats: [f64; 2],
+    pub frames: Range<u64>,
+}
+
+pub(super) fn loop_window(
     transport: &Value,
     tempo: &TempoMap,
     rate: u32,
-) -> Result<Option<Range<u64>>, RenderError> {
+) -> Result<Option<LoopWindow>, RenderError> {
     if !setting(transport, "loopOn", false)? {
         return Ok(None);
     }
@@ -546,12 +561,16 @@ fn loop_window(
     if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
         return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
     }
+    let beats = [start, end];
     let start = tempo.beat_to_frame(start, rate);
     let end = tempo.beat_to_frame(end, rate);
     if end <= start || end >= 1_u64 << 53 {
         return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
     }
-    Ok(Some(start..end))
+    Ok(Some(LoopWindow {
+        beats,
+        frames: start..end,
+    }))
 }
 
 fn without_frozen_inserts(

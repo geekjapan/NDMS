@@ -448,19 +448,89 @@ impl HostedOfflineRenderer {
     }
 }
 
+pub(crate) struct HostedClock {
+    tempo: TempoMap,
+    meter: ndms_transport::MeterMap,
+    rate: u32,
+    loop_region: Option<ndms_plugins::PluginLoop>,
+    stopped_at: std::sync::atomic::AtomicU64,
+}
+
+impl HostedClock {
+    fn prepare(document: &ProjectDocument, rate: u32) -> Result<Self, RenderError> {
+        let manifest = document.manifest();
+        let tempo = TempoMap::from_manifest(manifest)?;
+        let loop_region =
+            crate::prepare::loop_window(&manifest["transport"], &tempo, rate)?.map(|window| {
+                ndms_plugins::PluginLoop {
+                    beats: window.beats,
+                    samples: [window.frames.start as i64, window.frames.end as i64],
+                }
+            });
+        Ok(Self {
+            tempo,
+            meter: ndms_transport::MeterMap::from_manifest(manifest)?,
+            rate,
+            loop_region,
+            stopped_at: u64::MAX.into(),
+        })
+    }
+
+    pub(crate) fn hold(&self, position: Option<u64>) {
+        self.stopped_at.store(
+            position.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn snapshot(&self, frame: u64) -> ndms_plugins::PluginTransport {
+        let stopped = self.stopped_at.load(std::sync::atomic::Ordering::Relaxed);
+        let playing = stopped == u64::MAX;
+        let frame = if playing { frame } else { stopped };
+        let beat = self.tempo.frame_to_beat(frame, self.rate);
+        let meter = self.meter.at_beat(beat + 1e-10).marker;
+        let sample_position = i64::try_from(frame).unwrap_or(i64::MAX);
+        ndms_plugins::PluginTransport {
+            sample_position,
+            beat_position: beat,
+            tempo: self.tempo.bpm_at(beat),
+            numerator: meter.numerator,
+            denominator: meter.denominator,
+            playing,
+            loop_region: self
+                .loop_region
+                .filter(|region| sample_position < region.samples[1]),
+        }
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct HostedInserts(
-    HashMap<EffectId, HostedProcessor>,
-    HashMap<EffectId, ndms_racks::RackHosts>,
-);
+pub(crate) struct HostedInserts {
+    processors: HashMap<EffectId, HostedProcessor>,
+    racks: HashMap<EffectId, ndms_racks::RackHosts>,
+    pub(crate) clock: Option<Arc<HostedClock>>,
+}
 
 impl HostedInserts {
+    fn clock(
+        &mut self,
+        document: &ProjectDocument,
+        rate: u32,
+    ) -> Result<Arc<HostedClock>, RenderError> {
+        if let Some(clock) = &self.clock {
+            return Ok(clock.clone());
+        }
+        let clock = Arc::new(HostedClock::prepare(document, rate)?);
+        self.clock = Some(clock.clone());
+        Ok(clock)
+    }
+
     pub(crate) fn take_rack(&mut self, owner: EffectId) -> ndms_racks::RackHosts {
-        self.1.remove(&owner).unwrap_or_default()
+        self.racks.remove(&owner).unwrap_or_default()
     }
 
     pub(crate) fn reject_unused_racks(&self) -> Result<(), HostedInsertError> {
-        match self.1.keys().next() {
+        match self.racks.keys().next() {
             Some(owner) => Err(HostedInsertError::InvalidBinding(*owner)),
             None => Ok(()),
         }
@@ -472,7 +542,10 @@ impl HostedInserts {
         inserts: Vec<PreparedHostedInsert>,
     ) -> Result<Self, RenderError> {
         let mut bindings = Self::default();
-        let tempo = Arc::new(TempoMap::from_manifest(document.manifest())?);
+        if inserts.is_empty() {
+            return Ok(bindings);
+        }
+        let clock = bindings.clock(document, rate)?;
         for PreparedHostedInsert {
             binding,
             rack,
@@ -488,9 +561,9 @@ impl HostedInserts {
                 _control: control,
             }));
             if let Some(target) = rack {
-                rack::bind_realtime(&mut bindings, document, rate, &tempo, binding, target, host)?;
+                rack::bind_realtime(&mut bindings, document, rate, &clock, binding, target, host)?;
             } else {
-                bindings.insert(document, rate, &tempo, binding, host)?;
+                bindings.insert(document, rate, &clock, binding, host)?;
             }
         }
         Ok(bindings)
@@ -502,12 +575,15 @@ impl HostedInserts {
         inserts: Vec<PreparedOfflineHostedInsert>,
     ) -> Result<Self, RenderError> {
         let mut bindings = Self::default();
-        let tempo = Arc::new(TempoMap::from_manifest(document.manifest())?);
+        if inserts.is_empty() {
+            return Ok(bindings);
+        }
+        let clock = bindings.clock(document, rate)?;
         for PreparedOfflineHostedInsert { binding, host } in inserts {
             bindings.insert(
                 document,
                 rate,
-                &tempo,
+                &clock,
                 binding,
                 Host::Offline(Box::new(OfflineHost {
                     host,
@@ -524,7 +600,7 @@ impl HostedInserts {
         &mut self,
         document: &ProjectDocument,
         rate: u32,
-        tempo: &Arc<TempoMap>,
+        clock: &Arc<HostedClock>,
         binding: Binding,
         mut host: Host,
     ) -> Result<(), HostedInsertError> {
@@ -565,9 +641,9 @@ impl HostedInserts {
             return Err(HostedInsertError::UnsupportedRouting(insert));
         }
         let info = host.info().ok_or(HostedInsertError::NotReady)?;
-        let automation = automation::AutomationLanes::bind(owner, insert.slot, info, tempo)
+        let automation = automation::AutomationLanes::bind(owner, insert.slot, info, &clock.tempo)
             .ok_or(HostedInsertError::UnsupportedRouting(insert))?;
-        let Entry::Vacant(entry) = self.0.entry(insert) else {
+        let Entry::Vacant(entry) = self.processors.entry(insert) else {
             return Err(HostedInsertError::Duplicate(insert));
         };
         if let Host::Offline(offline) = &mut host {
@@ -582,14 +658,14 @@ impl HostedInserts {
         entry.insert(HostedProcessor::new(
             host,
             binding.latency,
-            tempo.clone(),
+            clock.clone(),
             automation,
         )?);
         Ok(())
     }
 
     pub(crate) fn take(&mut self, insert: EffectId) -> Option<HostedProcessor> {
-        self.0.remove(&insert)
+        self.processors.remove(&insert)
     }
 
     /// Strip automation already owned and validated by a hosted processor.
@@ -598,7 +674,11 @@ impl HostedInserts {
         document: &ProjectDocument,
     ) -> Result<Option<ProjectDocument>, RenderError> {
         let mut projection = None;
-        for insert in self.0.keys().filter(|insert| insert.slot.is_none()) {
+        for insert in self
+            .processors
+            .keys()
+            .filter(|insert| insert.slot.is_none())
+        {
             let NodeId::Track(track) = insert.node else {
                 continue;
             };
@@ -612,7 +692,7 @@ impl HostedInserts {
                 }
             }
         }
-        rack::strip_automation(&self.1, document.manifest(), &mut projection);
+        rack::strip_automation(&self.racks, document.manifest(), &mut projection);
         projection
             .map(|manifest| document.with_manifest(manifest))
             .transpose()
@@ -620,7 +700,7 @@ impl HostedInserts {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.processors.is_empty()
     }
 }
 
@@ -666,7 +746,8 @@ pub(crate) struct HostedProcessor {
     wet: Option<AudioBlock>,
     tile_offset: usize,
     dry: DryDelay,
-    tempo: Arc<TempoMap>,
+    clock: Arc<HostedClock>,
+    transport: Option<ndms_plugins::PluginTransport>,
     automation: automation::AutomationLanes,
     parameters: [ParameterEvent; MAX_EVENTS],
     parameter_count: usize,
@@ -679,7 +760,7 @@ impl HostedProcessor {
     fn new(
         host: Host,
         latency: usize,
-        tempo: Arc<TempoMap>,
+        clock: Arc<HostedClock>,
         automation: automation::AutomationLanes,
     ) -> Result<Self, HostedInsertError> {
         let instrument = match &host {
@@ -692,7 +773,8 @@ impl HostedProcessor {
             wet: None,
             tile_offset: 0,
             dry: DryDelay::new(latency)?,
-            tempo,
+            clock,
+            transport: None,
             automation,
             parameters: [ParameterEvent::default(); MAX_EVENTS],
             parameter_count: 0,
@@ -732,7 +814,9 @@ impl HostedProcessor {
 
     pub(crate) fn process(&mut self, frames: &mut [Frame], start: u64, mut events: &[MidiEvent]) {
         for (index, frame) in frames.iter_mut().enumerate() {
+            let absolute = start.saturating_add(index as u64);
             if self.tile_offset == 0 {
+                self.transport = Some(self.clock.snapshot(absolute));
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => host.endpoint.take_previous_wet(),
                     Host::Offline(host) => host.output.take(),
@@ -740,10 +824,9 @@ impl HostedProcessor {
                 };
             }
             let offset = self.tile_offset;
-            let absolute = start.saturating_add(index as u64);
             if !self.invalid_tile {
                 self.invalid_tile = !self.automation.append(
-                    &self.tempo,
+                    &self.clock.tempo,
                     absolute,
                     offset,
                     &mut self.parameters,
@@ -814,10 +897,12 @@ impl HostedProcessor {
                 if self.invalid_tile {
                     host.endpoint.reset_audio();
                     self.dropped_events = true;
-                } else if !host
-                    .endpoint
-                    .submit_block_with_events(&self.input, parameters, midi)
-                    && self.midi.is_some()
+                } else if !host.endpoint.submit_timed_block(
+                    &self.input,
+                    parameters,
+                    midi,
+                    self.transport,
+                ) && self.midi.is_some()
                 {
                     host.endpoint.reset_audio();
                     self.invalid_tile = true;
@@ -825,7 +910,10 @@ impl HostedProcessor {
                 }
             }
             Host::Offline(host) if !host.failed => {
-                match host.host.process_with_midi(&self.input, parameters, midi) {
+                match host
+                    .host
+                    .process_block(&self.input, parameters, midi, self.transport)
+                {
                     Ok(wet) => host.output = Some(wet),
                     Err(error) => host.fail(error),
                 }
@@ -906,5 +994,39 @@ impl DryDelay {
         }
         self.filled += 1;
         [0.0; 2]
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stopped_preview_holds_the_song_clock_and_seek_past_loop_disarms_it() {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[],
+                "transport":{"bpm":120,"timeSigNumerator":7,"timeSigDenominator":8,
+                    "loopOn":true,"loopStart":3.5,"loopEnd":5.25}
+            }))
+            .unwrap();
+        let clock = HostedClock::prepare(&document, 48_000).unwrap();
+        let first = clock.snapshot(84_000);
+        let next = clock.snapshot(84_064);
+        assert_eq!(first.beat_position, 3.5);
+        assert_eq!(first.bar_start(), 3.5);
+        assert_eq!(first.loop_region.unwrap().samples, [84_000, 126_000]);
+        assert!(first.playing && !next.changed_since(Some(first)));
+        clock.hold(Some(84_000));
+        let held = clock.snapshot(91_000);
+        assert!(!held.playing && held.changed_since(Some(first)));
+        assert_eq!(held, clock.snapshot(102_000));
+        assert_eq!(held.sample_position, first.sample_position);
+        assert!(!held.changed_since(Some(held)));
+        clock.hold(None);
+        let past = clock.snapshot(126_000);
+        assert!(past.playing && past.loop_region.is_none());
+        assert!(first.changed_since(Some(past)));
     }
 }

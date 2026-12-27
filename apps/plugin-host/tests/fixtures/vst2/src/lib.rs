@@ -24,6 +24,9 @@ const EDITOR: bool = cfg!(all(
 ));
 const PROBE: bool = cfg!(all(feature = "editor", target_os = "macos"));
 
+#[cfg(feature = "transport-probe")]
+mod transport;
+
 const ID: i32 = i32::from_be_bytes(*b"NDG2");
 const FRAMES: i32 = 64;
 const BLOCK_SIZE: isize = 64;
@@ -237,6 +240,11 @@ extern "C" fn process(
         f32::NAN
     };
     if !(0..=FRAMES).contains(&frames) {
+        return;
+    }
+    #[cfg(feature = "transport-probe")]
+    if configured {
+        transport::render(gain.host, effect, outputs);
         return;
     }
     for channel in 0..2 {

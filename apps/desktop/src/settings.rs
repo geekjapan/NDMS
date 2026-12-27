@@ -201,6 +201,8 @@ impl Language {
             "Tools" => "ツール",
             "Settings…" => "設定…",
             "Settings" => "設定",
+            "Editing" => "編集",
+            "Fade audio clips when splitting" => "音声クリップの分割位置にフェードを追加",
             "Lookahead for eligible audio tracks" => "対応する音声トラックを先読みする",
             "Lookahead uses background workers for audio clips in memory. Other tracks use live processing." => {
                 "メモリ上の音声クリップをバックグラウンドで先読みし、それ以外のトラックは再生時に処理します。"
@@ -494,16 +496,32 @@ pub(crate) struct McpListenerPreferences {
     pub(crate) toolsets: String,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub language: Language,
     pub classic: bool,
     pub stream_wav: bool,
     pub lookahead: bool,
+    pub fade_audio_on_split: bool,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            classic: false,
+            stream_wav: false,
+            lookahead: false,
+            fade_audio_on_split: true,
+            mcp_listener: None,
+            recent_instruments: Vec::new(),
+            shortcuts: BTreeMap::new(),
+        }
+    }
 }
 
 impl Preferences {
@@ -831,6 +849,12 @@ impl Settings {
             ui.separator();
             ui.add_enabled(can_change_storage && !draft.stream_wav, egui::Checkbox::new(&mut draft.lookahead, tr("Lookahead for eligible audio tracks")));
             ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
+            ui.separator();
+            ui.strong(tr("Editing"));
+            ui.checkbox(
+                &mut draft.fade_audio_on_split,
+                tr("Fade audio clips when splitting"),
+            );
             ui.separator();
             ui.strong(tr("Keyboard shortcuts"));
             egui::ScrollArea::vertical()

@@ -52,6 +52,8 @@ pub enum Request {
         events: Vec<ParameterEvent>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         midi: Vec<MidiEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<crate::PluginTransport>,
     },
     GetParameter {
         id: u32,

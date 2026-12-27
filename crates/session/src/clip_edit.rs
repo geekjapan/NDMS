@@ -68,12 +68,17 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
             let clip = edit.clip_mut(pos)?;
-            ensure_source_geometry_editable(clip)?;
+            ensure_source_geometry_editable(clip, false)?;
             check_region(*source_offset_frames, *length_frames, geometry.frames)?;
             set_number(clip, "sourceOffsetFrames", *source_offset_frames, 0.)?;
             set_length(clip, *length_frames)?;
         }
-        SplitAudioClip { clip, split_frame } => split(edit, *clip, *split_frame)?,
+        SplitAudioClip { clip, split_frame } => split(edit, *clip, *split_frame, None)?,
+        SplitAudioClipInEditor {
+            clip,
+            split_frame,
+            fade_at_cut,
+        } => split(edit, *clip, *split_frame, Some(*fade_at_cut))?,
         SetAudioClipAdsr { clip, adsr } => {
             let pos = position(edit, *clip, ClipKind::Audio)?;
             set_adsr(edit.clip_mut(pos)?, *adsr)?;
@@ -439,7 +444,10 @@ fn ensure_simple(clip: &Value, fields: &[&str]) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn ensure_source_geometry_editable(clip: &Value) -> Result<(), SessionError> {
+fn ensure_source_geometry_editable(clip: &Value, preserves_adsr: bool) -> Result<(), SessionError> {
+    if !preserves_adsr {
+        ensure_simple(clip, &["adsr"])?;
+    }
     ensure_simple(
         clip,
         &[
@@ -449,7 +457,6 @@ fn ensure_source_geometry_editable(clip: &Value) -> Result<(), SessionError> {
             "takeId",
             "volumeEnvelope",
             "panEnvelope",
-            "adsr",
         ],
     )?;
     if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
@@ -481,10 +488,15 @@ fn set_length(clip: &mut Value, length: u64) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), SessionError> {
+fn split(
+    edit: &mut Candidate<'_>,
+    id: ClipId,
+    split_frame: u64,
+    editor_fade: Option<bool>,
+) -> Result<(), SessionError> {
     let pos = position(edit, id, ClipKind::Audio)?;
     let original = edit.clip(pos);
-    ensure_source_geometry_editable(original)?;
+    ensure_source_geometry_editable(original, editor_fade.is_some())?;
     let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
     let offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.);
     let length = original["lengthFrames"].as_u64().unwrap_or(0);
@@ -501,13 +513,25 @@ fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), S
     let start = original["startBeat"].as_f64().unwrap_or(0.);
     let pitch = original["pitchSemitones"].as_f64().unwrap_or(0.);
     let map = TempoMap::from_manifest(&edit.manifest)?;
-    let elapsed = split_frame as f64 / f64::from(geometry.sample_rate) / (pitch / 12.).exp2();
-    let beat = map.beat_at_seconds(map.seconds_at(start) + elapsed);
+    let sample_rate = f64::from(geometry.sample_rate);
+    let speed = (pitch / 12.).exp2();
+    let start_seconds = map.seconds_at(start);
+    let elapsed = split_frame as f64 / sample_rate / speed;
+    let beat = map.beat_at_seconds(start_seconds + elapsed);
     if !beat.is_finite() || beat <= start {
         return Err(SessionError::InvalidEdit(
             "split does not produce a positive clip span",
         ));
     }
+    let split_adsr = editor_fade.map(|enabled| {
+        let bpm = edit.manifest["transport"]["bpm"]
+            .as_f64()
+            .filter(|bpm| *bpm > 0.0)
+            .unwrap_or(120.0);
+        let fade = if enabled { 0.004 * bpm / 60.0 } else { 0.0 };
+        let end = map.beat_at_seconds(start_seconds + length as f64 / sample_rate / speed);
+        (fade, end)
+    });
     let right_length = length - split_frame;
     let reversed = original["reversed"].as_bool().unwrap_or(false);
     let mut right = original.clone();
@@ -526,7 +550,52 @@ fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), S
     left["lengthFrames"] = json!(split_frame);
     left["joinedEdges"] = json!(2 | (edges & 1));
     object(left, "audio clip")?.remove("clipSourceId");
+    if let Some((fade, end)) = split_adsr {
+        set_cut_adsr(left, fade, beat - start, false)?;
+        set_cut_adsr(&mut right, fade, end - beat, true)?;
+    }
     edit.insert_clip(pos.track, ClipKind::Audio, right)
+}
+
+fn set_cut_adsr(
+    clip: &mut Value,
+    fade: f64,
+    length: f64,
+    new_head: bool,
+) -> Result<(), SessionError> {
+    let (stage, curve, reserved) = if new_head {
+        (
+            "attack",
+            "attackCurve",
+            clip["adsr"]["release"].as_f64().unwrap_or(0.0),
+        )
+    } else {
+        (
+            "release",
+            "releaseCurve",
+            clip["adsr"]["attack"].as_f64().unwrap_or(0.0)
+                + clip["adsr"]["decay"].as_f64().unwrap_or(0.0),
+        )
+    };
+    // Match Nota's split edge cap in played beats, leaving room for the retained ADSR.
+    let fade = if length > 1e-9 && fade > 1e-9 {
+        fade.min(length * 0.5).min((length - reserved).max(0.0))
+    } else {
+        0.0
+    };
+    if clip["adsr"].is_null() {
+        if fade <= 1e-12 {
+            return Ok(());
+        }
+        clip["adsr"] = json!({});
+    }
+    let adsr = &mut clip["adsr"];
+    if new_head {
+        set_number(adsr, "decay", 0.0, 0.0)?;
+        set_number(adsr, "decayCurve", 0.0, 0.0)?;
+    }
+    set_number(adsr, stage, if fade > 1e-12 { fade } else { 0.0 }, 0.0)?;
+    set_number(adsr, curve, 0.0, 0.0)
 }
 
 fn set_adsr(clip: &mut Value, adsr: ClipAdsr) -> Result<(), SessionError> {

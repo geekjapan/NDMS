@@ -7,7 +7,8 @@ use ndms_racks::{HostedInstrument, HostedInstrumentAddress};
 use ndms_transport::TempoMap;
 
 use super::{
-    EffectId, Host, HostedInsertError, HostedInserts, HostedProcessor, NodeId, automation,
+    EffectId, Host, HostedClock, HostedInsertError, HostedInserts, HostedProcessor, NodeId,
+    automation,
 };
 
 #[derive(Clone, Default)]
@@ -32,7 +33,13 @@ fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertErro
     let processor = HostedProcessor::new(
         Host::Trace(sink.clone()),
         BLOCK_FRAMES,
-        Arc::new(tempo),
+        Arc::new(HostedClock {
+            tempo,
+            meter: ndms_transport::MeterMap::default(),
+            rate,
+            loop_region: None,
+            stopped_at: u64::MAX.into(),
+        }),
         automation::AutomationLanes::empty(rate),
     )?;
     Ok((processor, sink))
@@ -41,7 +48,7 @@ fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertErro
 pub(crate) fn instrument(rate: u32) -> Result<(HostedInserts, TraceSink), HostedInsertError> {
     let (processor, sink) = processor(rate)?;
     let mut inserts = HostedInserts::default();
-    inserts.0.insert(
+    inserts.processors.insert(
         EffectId {
             node: NodeId::Track(0),
             slot: None,
@@ -90,7 +97,7 @@ pub(crate) fn rack_instrument(
         node: NodeId::Track(0),
         slot: None,
     };
-    inserts.1.entry(owner).or_default().instruments.insert(
+    inserts.racks.entry(owner).or_default().instruments.insert(
         HostedInstrumentAddress { drum, chain: 0 },
         Box::new(TraceRackInstrument {
             identifier,

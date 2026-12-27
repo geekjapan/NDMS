@@ -1608,8 +1608,17 @@ impl Desktop {
                     });
                 }
             }
-            Action::PanelCommands(stamp, commands) => {
+            Action::PanelCommands(stamp, mut commands) => {
                 if !commands.is_empty() {
+                    for command in &mut commands {
+                        if let Command::SplitAudioClip { clip, split_frame } = *command {
+                            *command = Command::SplitAudioClipInEditor {
+                                clip,
+                                split_frame,
+                                fade_at_cut: self.settings.current.fade_audio_on_split,
+                            };
+                        }
+                    }
                     let mut accepted = false;
                     self.edit(ctx, |session| {
                         let result = session.apply_manual(stamp, &commands);
@@ -2302,6 +2311,7 @@ mod tests {
     mod fullscreen;
     mod p22_views;
     mod recovery;
+    mod split_fades;
 
     fn project_at(root: &Path) -> std::io::Result<PathBuf> {
         let path = root.join("Current.nota");

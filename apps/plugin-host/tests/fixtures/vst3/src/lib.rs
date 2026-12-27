@@ -40,6 +40,36 @@ const AUDIO: i32 = MediaTypes_::kAudio as i32;
 const EVENT: i32 = MediaTypes_::kEvent as i32;
 const INPUT: i32 = BusDirections_::kInput as i32;
 
+unsafe fn echo_process_context(data: &ProcessData, output: &mut AudioBusBuffers) -> tresult {
+    let Some(context) = (unsafe { data.processContext.as_ref() }) else {
+        return kInvalidArgument;
+    };
+    let fields = [
+        [data.numSamples as f32, context.sampleRate as f32],
+        [
+            context.projectTimeSamples as f32,
+            context.continousTimeSamples as f32,
+        ],
+        [context.tempo as f32, context.projectTimeMusic as f32],
+        [
+            context.timeSigNumerator as f32,
+            context.timeSigDenominator as f32,
+        ],
+        [context.barPositionMusic as f32, context.state as f32],
+        [context.cycleStartMusic as f32, context.cycleEndMusic as f32],
+    ];
+    let channels = unsafe { output.__field0.channelBuffers32 };
+    for frame in 0..data.numSamples as usize {
+        let [left, right] = fields.get(frame).copied().unwrap_or_default();
+        unsafe {
+            *(*channels).add(frame) = left;
+            *(*channels.add(1)).add(frame) = right;
+        }
+    }
+    output.silenceFlags = 0;
+    kResultOk
+}
+
 fn ascii(output: &mut [c_char], value: &str) {
     for (to, from) in output.iter_mut().zip(value.bytes().chain([0])) {
         *to = from as c_char;
@@ -286,6 +316,9 @@ impl IAudioProcessorTrait for Gain {
         let output = unsafe { &mut *data.outputs };
         if output.numChannels != 2 {
             return kInvalidArgument;
+        }
+        if cfg!(feature = "transport") {
+            return unsafe { echo_process_context(data, output) };
         }
         let input = if INSTRUMENT {
             None

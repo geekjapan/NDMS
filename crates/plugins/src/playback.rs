@@ -128,6 +128,7 @@ struct Block {
 
 struct InputBlock {
     block: Block,
+    transport: Option<crate::PluginTransport>,
     parameter_count: usize,
     midi_count: usize,
     parameters: [ParameterEvent; MAX_EVENTS],
@@ -216,6 +217,16 @@ impl PluginEffect {
         parameters: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> bool {
+        self.submit_timed_block(input, parameters, midi, None)
+    }
+
+    pub fn submit_timed_block(
+        &mut self,
+        input: &AudioBlock,
+        parameters: &[ParameterEvent],
+        midi: &[MidiEvent],
+        transport: Option<crate::PluginTransport>,
+    ) -> bool {
         let revision = self.status.revision.load(Ordering::Acquire);
         let queued =
             if revision == 0 || parameters.len() > MAX_EVENTS || midi.len() > MAX_MIDI_EVENTS {
@@ -228,6 +239,7 @@ impl PluginEffect {
                         continuity: self.status.continuity.load(Ordering::Relaxed),
                         audio: *input,
                     },
+                    transport,
                     parameter_count: parameters.len(),
                     midi_count: midi.len(),
                     parameters: [ParameterEvent::default(); MAX_EVENTS],
@@ -477,10 +489,11 @@ impl PlaybackWorker {
                     host.reset()?;
                 }
                 previous = Some((block.sequence, block.continuity));
-                block.audio = host.process_with_midi(
+                block.audio = host.process_block(
                     &block.audio,
                     &packet.parameters[..packet.parameter_count],
                     &packet.midi[..packet.midi_count],
+                    packet.transport,
                 )?;
                 let _ = self.render_output.push(block);
             } else {

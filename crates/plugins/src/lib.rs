@@ -67,6 +67,64 @@ pub mod wire;
 pub const BLOCK_FRAMES: usize = 64;
 pub type AudioBlock = [[f32; 2]; BLOCK_FRAMES];
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginLoop {
+    pub beats: [f64; 2],
+    pub samples: [i64; 2],
+}
+
+/// Musical position of the first input sample, independent of plugin latency.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginTransport {
+    pub sample_position: i64,
+    pub beat_position: f64,
+    pub tempo: f64,
+    pub numerator: u32,
+    pub denominator: u32,
+    pub playing: bool,
+    pub loop_region: Option<PluginLoop>,
+}
+
+impl PluginTransport {
+    /// Native hosts flag seeks, starts, stops and cycle edits, including a loop wrap.
+    pub fn changed_since(self, previous: Option<Self>) -> bool {
+        previous.is_none_or(|last| {
+            let advance = if last.playing { BLOCK_FRAMES as i64 } else { 0 };
+            last.playing != self.playing
+                || last.loop_region != self.loop_region
+                || last.sample_position.checked_add(advance) != Some(self.sample_position)
+        })
+    }
+
+    pub fn bar_start(self) -> f64 {
+        let length = 4.0 * f64::from(self.numerator) / f64::from(self.denominator);
+        (self.beat_position / length).floor() * length
+    }
+
+    pub fn validate(self) -> Result<(), PluginError> {
+        if self.beat_position.is_finite()
+            && self.tempo.is_finite()
+            && self.tempo > 0.0
+            && (1..=i32::MAX as u32).contains(&self.numerator)
+            && (1..=i32::MAX as u32).contains(&self.denominator)
+            && self.bar_start().is_finite()
+            && self.loop_region.is_none_or(|region| {
+                let [start, end] = region.beats;
+                start.is_finite()
+                    && end.is_finite()
+                    && start < end
+                    && region.samples[0] < region.samples[1]
+            })
+        {
+            Ok(())
+        } else {
+            Err(PluginError::InvalidRequest("invalid block transport"))
+        }
+    }
+}
+
 /// The format of one explicitly selected native binary or bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -330,4 +388,57 @@ pub enum PluginError {
     Io(#[from] io::Error),
     #[error("plugin worker JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_transport_cannot_reach_the_native_host() {
+        let valid = PluginTransport {
+            sample_position: 0,
+            beat_position: 0.0,
+            tempo: 120.0,
+            numerator: 4,
+            denominator: 4,
+            playing: true,
+            loop_region: None,
+        };
+        valid.validate().unwrap();
+        for invalid in [
+            PluginTransport {
+                tempo: f64::NAN,
+                ..valid
+            },
+            PluginTransport {
+                beat_position: f64::INFINITY,
+                ..valid
+            },
+            PluginTransport {
+                denominator: 0,
+                ..valid
+            },
+            PluginTransport {
+                numerator: u32::MAX,
+                ..valid
+            },
+            PluginTransport {
+                loop_region: Some(PluginLoop {
+                    beats: [0.0, 1.0],
+                    samples: [1, 1],
+                }),
+                ..valid
+            },
+            PluginTransport {
+                loop_region: Some(PluginLoop {
+                    beats: [1.0, 0.0],
+                    samples: [0, 64],
+                }),
+                ..valid
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+    }
 }

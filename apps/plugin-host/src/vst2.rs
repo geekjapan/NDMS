@@ -4,11 +4,11 @@ use crate::backend::PluginBackend;
 use libloading::Library;
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, ParameterEvent, ParameterInfo, ParameterTiming, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState,
+    PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
 };
 use std::{
     cell::{Cell, UnsafeCell},
-    ffi::c_void,
+    ffi::{CStr, c_void},
     path::Path,
     ptr::{self, NonNull, addr_of},
     slice,
@@ -87,8 +87,8 @@ extern "C" fn host_callback(
         });
         return isize::from(control && editor::resize(effect, index, value));
     }
-    if matches!(opcode, Ok(HostOp::CanDo)) {
-        return isize::from(editor::can_resize(data));
+    if matches!(opcode, Ok(HostOp::CanDo)) && editor::can_resize(data) {
+        return 1;
     }
     HOST.with(|host| {
         // Foreign callbacks on other threads cannot use the worker's control state.
@@ -101,6 +101,10 @@ extern "C" fn host_callback(
             Ok(HostOp::GetBlockSize) => BLOCK_FRAMES as isize,
             Ok(HostOp::GetCurrentProcessLevel) => host.level.get() as isize,
             Ok(HostOp::GetTime) => host.time.get() as isize,
+            Ok(HostOp::CanDo) if !data.is_null() => {
+                let capability = unsafe { CStr::from_ptr(data.cast()) };
+                isize::from(capability == c"sendVstTimeInfo")
+            }
             _ => 0,
         }
     })
@@ -241,6 +245,8 @@ pub struct Vst2Unit {
     chunks: bool,
     offline: bool,
     position: u64,
+    transport: Option<PluginTransport>,
+    previous_transport: Option<PluginTransport>,
     info: PluginInfo,
 }
 
@@ -349,6 +355,8 @@ impl Vst2Unit {
             chunks: flags.contains(PluginFlags::PROGRAM_CHUNKS),
             offline: false,
             position: 0,
+            transport: None,
+            previous_transport: None,
             info: PluginInfo {
                 instrument: false,
                 descriptor,
@@ -369,6 +377,46 @@ impl Vst2Unit {
         Ok(())
     }
 
+    fn block_time(&self) -> TimeInfo {
+        let sample_rate = f64::from(self.plugin.host.sample_rate);
+        let Some(transport) = self.transport else {
+            return TimeInfo {
+                sample_pos: self.position as f64,
+                sample_rate,
+                flags: TimeInfoFlags::TRANSPORT_PLAYING.bits(),
+                ..TimeInfo::default()
+            };
+        };
+        let mut flags = TimeInfoFlags::PPQ_POS_VALID
+            | TimeInfoFlags::TEMPO_VALID
+            | TimeInfoFlags::BARS_VALID
+            | TimeInfoFlags::TIME_SIG_VALID;
+        flags.set(TimeInfoFlags::TRANSPORT_PLAYING, transport.playing);
+        let [cycle_start_pos, cycle_end_pos] = match transport.loop_region {
+            Some(region) => {
+                flags |= TimeInfoFlags::TRANSPORT_CYCLE_ACTIVE | TimeInfoFlags::CYCLE_POS_VALID;
+                region.beats
+            }
+            None => [0.0; 2],
+        };
+        if transport.changed_since(self.previous_transport) {
+            flags |= TimeInfoFlags::TRANSPORT_CHANGED;
+        }
+        TimeInfo {
+            sample_pos: transport.sample_position as f64,
+            sample_rate,
+            ppq_pos: transport.beat_position,
+            tempo: transport.tempo,
+            bar_start_pos: transport.bar_start(),
+            cycle_start_pos,
+            cycle_end_pos,
+            time_sig_numerator: transport.numerator as i32,
+            time_sig_denominator: transport.denominator as i32,
+            flags: flags.bits(),
+            ..TimeInfo::default()
+        }
+    }
+
     fn native_chunk(&self) -> Result<Vec<u8>, PluginError> {
         let mut data = ptr::null::<u8>();
         let length =
@@ -384,6 +432,10 @@ impl Vst2Unit {
 impl PluginBackend for Vst2Unit {
     fn info(&self) -> &PluginInfo {
         &self.info
+    }
+
+    fn set_transport(&mut self, transport: Option<PluginTransport>) {
+        self.transport = transport;
     }
 
     fn process(
@@ -432,10 +484,7 @@ impl PluginBackend for Vst2Unit {
         let inputs = planar.each_ref().map(|channel| channel.as_ptr());
         let mut outputs = output.each_mut().map(|channel| channel.as_mut_ptr());
         let host = &self.plugin.host;
-        unsafe {
-            (*host.time.get()).sample_pos = self.position as f64;
-            (*host.time.get()).flags = TimeInfoFlags::TRANSPORT_PLAYING.bits();
-        }
+        unsafe { host.time.get().write(self.block_time()) };
         host.level.set(if self.offline {
             ProcessLevel::Offline as i32
         } else {
@@ -454,6 +503,7 @@ impl PluginBackend for Vst2Unit {
             return Err(PluginError::Protocol("non-finite VST2 output"));
         }
         self.position += BLOCK_FRAMES as u64;
+        self.previous_transport = self.transport;
         Ok(std::array::from_fn(|index| {
             [
                 output[0][index],
@@ -546,6 +596,8 @@ impl PluginBackend for Vst2Unit {
     fn reset(&mut self) -> Result<(), PluginError> {
         self.plugin.stop();
         self.position = 0;
+        self.transport = None;
+        self.previous_transport = None;
         self.plugin.start();
         Ok(())
     }

@@ -298,10 +298,17 @@ mod hosted {
                     input,
                     events,
                     midi,
+                    transport,
                 } => input
                     .try_into()
                     .map_err(|_| PluginError::InvalidRequest("expected exactly 64 stereo frames"))
-                    .and_then(|input| unit.process_with_midi(&input, &events, &midi))
+                    .and_then(|input| {
+                        if let Some(position) = transport {
+                            position.validate()?;
+                        }
+                        unit.set_transport(transport);
+                        unit.process_with_midi(&input, &events, &midi)
+                    })
                     .map(|output| Reply::Audio(output.to_vec())),
                 Request::GetParameter { id } => unit.parameter(id).map(Reply::Parameter),
                 Request::ParameterText { id } => unit.parameter_text(id).map(Reply::ParameterText),

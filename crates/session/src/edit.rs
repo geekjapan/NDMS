@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod consolidate;
+mod note_split;
 
 // A candidate shares stable IDs with its base until an edit changes the layout.
 pub(crate) struct CandidateIds {
@@ -479,6 +480,21 @@ impl<'a> Candidate<'a> {
                 let (position, index) = self.note_position(*note)?;
                 self.edit_notes(position, NoteEdit::Delete { index })?;
             }
+            SetNoteMute { note, muted } => {
+                let (position, index) = self.note_position(*note)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::Field {
+                        index,
+                        key: "muted",
+                        value: json!(muted),
+                    },
+                )?;
+            }
+            SplitNote { note, beat } => {
+                let (position, index) = self.note_position(*note)?;
+                self.edit_notes(position, NoteEdit::Split { index, beat: *beat })?;
+            }
             SetNotePitch { note, pitch } => {
                 if *pitch > 127 {
                     return Err(SessionError::InvalidEdit(
@@ -548,6 +564,7 @@ impl<'a> Candidate<'a> {
             | MakeMidiLoopOccurrenceUnique { .. }
             | SetAudioClipTrim { .. }
             | SplitAudioClip { .. }
+            | SplitAudioClipInEditor { .. }
             | SetAudioClipAdsr { .. }
             | SetAudioClipWarpMode { .. }
             | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,
@@ -1396,6 +1413,10 @@ enum NoteEdit<'a> {
         index: usize,
         start: f64,
     },
+    Split {
+        index: usize,
+        beat: f64,
+    },
     Delete {
         index: usize,
     },
@@ -1420,6 +1441,7 @@ impl NoteEdit<'_> {
             Self::Move { index, .. }
             | Self::Field { index, .. }
             | Self::Duplicate { index, .. }
+            | Self::Split { index, .. }
             | Self::Delete { index }
             | Self::Expression { index, .. } => Some(*index),
         }
@@ -1462,6 +1484,12 @@ impl NoteEdit<'_> {
                 let mut copy = notes[index].clone();
                 set_number(&mut copy, "start", start, 0.)?;
                 notes.push(copy);
+                Ok(NoteIdentityChange::Append(1))
+            }
+            Self::Split { index, beat } => {
+                let (left, right) = note_split::split(&notes[index], beat)?;
+                notes[index] = left;
+                notes.push(right);
                 Ok(NoteIdentityChange::Append(1))
             }
             Self::Delete { index } => {

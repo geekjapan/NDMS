@@ -926,3 +926,79 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
         assert_eq!(telemetry.minimum_pipeline_frames, 64);
     }
 }
+
+#[test]
+#[ignore = "requires the self-built VST2 transport-probe worker and fixture"]
+fn hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps() {
+    use ndms_plugins::{BinaryFormat, StagedBinary};
+
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST2_TRANSPORT_FIXTURE").unwrap());
+    let approval = StagedBinary::stage(BinaryFormat::Vst2, &path)
+        .unwrap()
+        .approve();
+    let id: PluginId = "vst2:4e444732".parse().unwrap();
+    let (plain, _) = document();
+    let mut manifest = plain.manifest().clone();
+    manifest["master"]["devices"] = json!([{"builtinKind":-1, "pluginId":id.to_string()}]);
+    manifest["master"]["automation"] = json!([{"target":6,"points":[
+        {"beat":0,"value":120},{"beat":4,"value":120},{"beat":4,"value":60}
+    ]}]);
+    manifest["transport"] = json!({
+        "loopOn":true, "loopStart":3.984375, "loopEnd":4.0078125,
+        "meterMarkers":[{"bar":0,"numerator":4,"denominator":4},
+                        {"bar":1,"numerator":3,"denominator":8}]
+    });
+    let project = plain.with_manifest(manifest).unwrap();
+
+    // Beat 4 is frame 96,000. The 750-frame loop deliberately cuts through a native tile.
+    const START: u64 = 95_872;
+    const LENGTH: usize = 2048;
+    let check = |samples: &[[f32; 2]]| {
+        for (tile, block) in samples.chunks_exact(BLOCK_FRAMES).enumerate() {
+            let block = std::array::from_fn::<_, 6, _>(|i| block[i].map(|v| v * 1_048_576.0));
+            let frame = 95_625 + (START - 95_625 + (tile * BLOCK_FRAMES) as u64) % 750;
+            let (beat, bpm, signature) = if frame < 96_000 {
+                (frame as f64 / 24_000.0, 120.0, [4.0, 4.0])
+            } else {
+                (4.0 + (frame - 96_000) as f64 / 48_000.0, 60.0, [3.0, 8.0])
+            };
+            assert_eq!(block[0], [frame as f32, RATE as f32], "tile {tile}");
+            assert_eq!(block[1], [beat as f32, bpm]);
+            assert_eq!(block[2][1] as u32 & 6, 6, "playing and cycling");
+            assert_eq!(block[3], [3.984_375, 4.007_812_5]);
+            assert_eq!(block[4], signature);
+            assert_eq!(block[5], [64.0, 0.0]);
+        }
+    };
+
+    let host = PluginHost::open_binary(&worker(), id, &approval, RATE, TIMEOUT).unwrap();
+    let insert = PreparedOfflineHostedInsert::new(HostedNode::Master, 0, host).unwrap();
+    let mut offline = HostedOfflineRenderer::prepare(&project, RATE, vec![insert]).unwrap();
+    offline.seek(START).unwrap();
+    let reference = offline.render(LENGTH + BLOCK_FRAMES, 17).unwrap().frames;
+    check(&reference[BLOCK_FRAMES..]);
+    offline.seek(97_000).unwrap();
+    let after = offline.render(2 * BLOCK_FRAMES, 128).unwrap().frames;
+    assert_eq!(after[BLOCK_FRAMES][0] * 1_048_576.0, 97_000.0);
+    assert_eq!(
+        (after[BLOCK_FRAMES + 2][1] * 1_048_576.0) as u32 & 6,
+        2,
+        "seek past loop"
+    );
+
+    for frames in [64, 128, 512] {
+        let (control, endpoint) = live_binary(&approval, id, None, frames);
+        let insert = PreparedHostedInsert::new(HostedNode::Master, 0, endpoint, control).unwrap();
+        let mut live = Renderer::prepare_with_hosted_inserts(&project, RATE, vec![insert]).unwrap();
+        live.seek(START);
+        assert_eq!(live.main_latency(), frames);
+        let mut output = vec![[0.; 2]; LENGTH + frames];
+        for block in output.chunks_mut(frames) {
+            assert_eq!(watch_memory(|| live.process(block)), 0);
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(live.hosted_telemetry().underruns, 0);
+        check(&output[frames..]);
+        assert_eq!(output[frames..], reference[BLOCK_FRAMES..]);
+    }
+}

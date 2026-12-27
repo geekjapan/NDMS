@@ -320,6 +320,7 @@ function receive(message) {
       setStatus('blocked', denied[message.why] ?? 'Connection refused. Check the host and pair again.');
       return;
     case 'kicked':
+      model.token = '';
       savePairing('');
       clearPresses(false);
       finishGestures(false);

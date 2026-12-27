@@ -4,6 +4,7 @@
 mod fold;
 mod lanes;
 mod pattern;
+mod tools;
 mod warp;
 
 use std::collections::BTreeSet;
@@ -19,8 +20,8 @@ use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, 
 use serde_json::Value;
 
 use crate::arrangement::{
-    Selection, audio_trim_supported, clip_document, clip_id, delete_pressed, grid_step, midi_loop,
-    nudge_beat, snap_beat,
+    Selection, audio_split_supported, audio_trim_supported, clip_document, clip_id, delete_pressed,
+    grid_step, midi_loop, nudge_beat, snap_beat,
 };
 use crate::playback::TypingInput;
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
@@ -68,6 +69,7 @@ pub(crate) struct Editor {
     lanes: lanes::Lanes,
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
+    tools: tools::Tools,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +123,7 @@ impl Editor {
         if self.page != Page::Clip
             || self.drag.is_some()
             || self.note_press.is_some()
+            || self.tools.active()
             || self.note_copy.is_some()
             || self.selected_notes.is_empty()
         {
@@ -162,6 +165,7 @@ impl Editor {
         self.note_press = None;
         self.drag = None;
         self.warp_drag = None;
+        self.tools.cancel();
         self.lanes.cancel_range_gesture();
     }
 
@@ -256,6 +260,7 @@ impl Editor {
             ))
         }) else {
             self.target = None;
+            self.tools.reset_target();
             self.clear_notes();
             self.cancel_gestures();
             self.note_copy = None;
@@ -274,6 +279,7 @@ impl Editor {
         let midi = matches!(clip.content, ClipContent::Midi(_));
         if self.target != Some(id) {
             self.target = Some(id);
+            self.tools.reset_target();
             self.clear_notes();
             self.note_copy = None;
             self.cancel_gestures();
@@ -323,6 +329,11 @@ impl Editor {
                 self.duplicate_feedback = Some(DUPLICATE_UNCONFIRMED);
             }
         }
+        if let Some(selected) = self.tools.committed_selection(target) {
+            self.clear_notes();
+            self.selected_notes.extend(selected);
+            self.update_note_index(target);
+        }
         let mut commands = Vec::new();
         ui.push_id(id, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -348,6 +359,7 @@ impl Editor {
                 }
             });
             if self.page != Page::Clip || !midi {
+                self.tools.cancel();
                 self.note_press = None;
                 self.drag = None;
             }
@@ -458,6 +470,7 @@ impl Editor {
         let length = source_length(target);
         let folded = target.track_data["pianoFold"].as_bool().unwrap_or(false);
         let row_gesture = self.drag.is_some()
+            || self.tools.active()
             || ui.input(|input| input.pointer.primary_down())
                 && ui.rect_contains_pointer(ui.available_rect_before_wrap());
         let pads = if folded {
@@ -465,6 +478,14 @@ impl Editor {
         } else {
             None
         };
+        let grid_id = ui.id().with("piano-roll-grid");
+        let keyboard = ui.memory(|memory| memory.has_focus(grid_id))
+            && ui.input(|input| input.focused)
+            && !egui::Popup::is_any_open(ui.ctx());
+        let using_secondary = self.tools.using_secondary(ui, keyboard);
+        if keyboard && self.drag.is_none() && self.note_press.is_none() && !self.tools.active() {
+            self.tools.shortcuts(ui);
+        }
         let mut requested_fold = folded;
         let mut add_note = false;
         let mut duplicate = false;
@@ -513,8 +534,12 @@ impl Editor {
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
             ui.menu_button("Clip", |ui| self.midi_properties(ui, target, out));
+            ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
+                self.tools.palette(ui, using_secondary);
+            });
         });
         let fold_shortcut = self.drag.is_none()
+            && !self.tools.active()
             && ui.memory(|memory| memory.has_focus(ui.id().with("piano-roll-grid")))
             && ui.input_mut(|input| input.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F));
         if fold_shortcut {
@@ -559,11 +584,7 @@ impl Editor {
         }
         let height = ui.available_height().clamp(82.0, 520.0);
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let response = ui.interact(
-            area,
-            ui.id().with("piano-roll-grid"),
-            Sense::click_and_drag(),
-        );
+        let response = ui.interact(area, grid_id, Sense::click_and_drag());
         let controls_available = !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|memory| memory.is_above_modal_layer(response.layer_id));
         let escape = controls_available
@@ -571,7 +592,20 @@ impl Editor {
             && (response.has_focus()
                 || response.lost_focus() && ui.memory(|memory| memory.focused().is_none()))
             && shortcut_pressed(ui, Modifiers::NONE, Key::Escape);
-        let cancelled = escape
+        if response.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    grid_id,
+                    egui::EventFilter {
+                        tab: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+        let stale_tool = self.tools.stale(target.session.stamp());
+        let cancelled = stale_tool
+            || escape
             || !controls_available
             || !ui.input(|input| input.focused)
             || response.lost_focus()
@@ -580,7 +614,8 @@ impl Editor {
                     && !input.pointer.button_released(egui::PointerButton::Primary)
             });
         if cancelled {
-            let had_gesture = self.drag.take().is_some() || self.note_press.is_some();
+            let had_tool = self.tools.cancel();
+            let had_gesture = self.drag.take().is_some() || self.note_press.is_some() || had_tool;
             self.note_press = None;
             if escape {
                 if !had_gesture {
@@ -630,7 +665,7 @@ impl Editor {
         } else {
             self.zoom.clamp(4.0, 2400.0)
         };
-        if response.hovered() {
+        if response.hovered() && !self.tools.active() {
             let (zoom, scroll, shift, pointer) = ui.input(|i| {
                 (
                     i.zoom_delta(),
@@ -737,22 +772,6 @@ impl Editor {
         let click_pos = response
             .interact_pointer_pos()
             .filter(|p| canvas.contains(*p));
-        if !cancelled
-            && (response.is_pointer_button_down_on() || clicked)
-            && let Some(shift) = ui.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: pressed,
-                        pressed: true,
-                        modifiers,
-                    } if *pressed == button && canvas.contains(*pos) => Some(modifiers.shift),
-                    _ => None,
-                })
-            })
-        {
-            self.note_press = Some((target.session.stamp(), shift));
-        }
         let press = ui
             .input(|i| i.pointer.press_origin())
             .filter(|p| canvas.contains(*p));
@@ -765,7 +784,8 @@ impl Editor {
         });
         let mut marquee_hits = Vec::new();
         let mut hit = None;
-        let color = track_color(target.track.color);
+        let color = track_color(target.track.color).gamma_multiply(0.8);
+        let note_mutes = self.tools.note_mutes(target);
         for (index, note) in notes.iter().enumerate() {
             let pitch = note.pitch as u8;
             if !grid.visible_pitch(pitch)
@@ -791,13 +811,34 @@ impl Editor {
                 2.0,
                 if selected {
                     AMBER
+                } else if note_mutes.get(index) == Some(&true) {
+                    MUTED
                 } else {
-                    color.gamma_multiply(0.8)
+                    color
                 },
             );
             if selected && self.selected_notes.len() > 1 && index == self.note_index {
                 body.rect_stroke(rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
             }
+        }
+        if !cancelled && self.note_tools(ui, &response, &body, target, grid, using_secondary, out) {
+            return;
+        }
+        if !cancelled
+            && (response.is_pointer_button_down_on() || clicked)
+            && let Some(shift) = ui.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: pressed,
+                        pressed: true,
+                        modifiers,
+                    } if *pressed == button && canvas.contains(*pos) => Some(modifiers.shift),
+                    _ => None,
+                })
+            })
+        {
+            self.note_press = Some((target.session.stamp(), shift));
         }
         if drag_started
             && let (Some((stamp, shift)), Some(anchor)) = (self.note_press.take(), press)
@@ -1474,7 +1515,8 @@ impl Editor {
             return;
         }
 
-        let unsupported = !audio_trim_supported(target.data);
+        let can_trim = audio_trim_supported(target.data);
+        let supports_split = audio_split_supported(target.data);
         let tempo = &target.song.tempo;
         let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
         let begin = tempo.seconds_at(target.clip.start);
@@ -1487,9 +1529,9 @@ impl Editor {
         } else {
             play_frame
         };
-        let can_split = !unsupported && (1..length).contains(&split_frame);
+        let can_split = supports_split && (1..length).contains(&split_frame);
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!unsupported, |ui| {
+            ui.add_enabled_ui(can_trim, |ui| {
                 let new_offset = numeric_edit(
                     ui,
                     "Source in",
@@ -1525,10 +1567,12 @@ impl Editor {
                 self.anchor = 0.0;
             }
         });
-        if unsupported {
+        if !supports_split {
             ui.label(secondary(
                 "Source trim and split require a plain, unwarped clip.",
             ));
+        } else if !can_trim {
+            ui.label(secondary("Source trim requires a clip without ADSR."));
         }
         let (rect, response) = ui.allocate_exact_size(
             vec2(
@@ -2067,6 +2111,7 @@ mod tests {
 
     mod multiselect;
     mod pattern;
+    mod tools;
 
     fn fixture() -> (ProjectSession, Context) {
         let document = ProjectDocument::new();

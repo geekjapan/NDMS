@@ -325,8 +325,11 @@ async function makeClient(browser, origin, pinned) {
       return started;
     },
     cancel: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }),
-    rotate: landscape => page.setViewportSize(landscape
-      ? { width: 844, height: 390 } : { width: 390, height: 844 }),
+    async rotate(landscape) {
+      await page.setViewportSize(landscape
+        ? { width: 844, height: 390 } : { width: 390, height: 844 });
+      if (!pinned) await until(async () => await keys.count() === (landscape ? 32 : 30));
+    },
     up: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }),
     async releaseAll() {
       if (pinned) {
@@ -350,14 +353,25 @@ async function makeClient(browser, origin, pinned) {
       await available();
       check(sent.filter(type => type === 'pair').length === 1);
     },
-    async retryAfterInterrupt(reload = false) {
+    async retryAfterInterrupt(reload = false, whileReconnecting) {
       const before = welcomes;
       const hellos = sent.filter(type => type === 'hello').length;
       if (reload) await page.reload();
       else await page.evaluate(() => window.dispatchEvent(new Event('fixture-interrupt')));
+      if (whileReconnecting) await whileReconnecting();
       await until(() => welcomes > before);
       check(welcomes === before + 1 && sent.filter(type => type === 'hello').length === hellos + 1);
       check(sent.filter(type => type === 'pair').length === 1);
+    },
+    async expectKicked() {
+      await page.getByText('Disconnected by the host', { exact: true }).waitFor();
+      check(!await page.locator('#rejoin').isVisible());
+      check(await page.locator('#pair-form').isVisible());
+      check(await page.evaluate(() => sessionStorage.getItem('ndms-remote-pairing') === null));
+      const before = sockets;
+      await page.reload();
+      await page.getByText('Awaiting pairing', { exact: true }).waitFor();
+      check(sockets === before && await page.locator('#pair-form').isVisible());
     },
     close: () => context.close(),
   };
@@ -547,16 +561,22 @@ try {
       await second.down();
       const secondHeld = await expect('on', b, mark);
       check(secondHeld === firstHeld);
-      await server.owner('drop', a);
-      check(await expect('off', a, mark) === firstHeld);
-      check(!actions().slice(mark).some(event => event.action === 'off' && event.connection === b));
-      await second.up();
-      check(await expect('off', b, mark) === secondHeld);
-      await first.up();
-      check(actions().slice(mark).length === 4);
-
-      stage = `${kind}: reconnect with prior approval`;
-      await first.rejoin();
+      const releaseHeld = async () => {
+        check(await expect('off', a, mark) === firstHeld);
+        check(!actions().slice(mark).some(event => event.action === 'off' && event.connection === b));
+        await second.up();
+        check(await expect('off', b, mark) === secondHeld);
+        await first.up();
+        check(actions().slice(mark).length === 4);
+      };
+      if (pinned) {
+        await server.owner('drop', a);
+        await releaseHeld();
+        stage = `${kind}: reconnect with prior approval after a host kick`;
+        await first.rejoin();
+      } else {
+        await first.retryAfterInterrupt(false, releaseHeld);
+      }
       stage = `${kind}: resumed peer identity`;
       const resumed = await server.clients();
       check(resumed.total === 2 && resumed.clients.length === 2);
@@ -645,10 +665,19 @@ try {
       const afterReload = (await server.clients()).clients;
       check(afterReload.length === 2);
       check(afterReload.some(peer => peer.connection === rejoined.connection && !peer.control));
-      check(afterReload.some(peer => peer.connection !== b && peer.control));
+      const secondRebound = afterReload.find(peer => peer.connection !== b && peer.control);
+      check(secondRebound);
+      if (!pinned) {
+        stage = `${kind}: host kick clears browser authorization`;
+        await server.owner('drop', secondRebound.connection);
+        await second.expectKicked();
+        const remaining = (await server.clients()).clients;
+        check(remaining.length === 1 && remaining[0].connection === rejoined.connection);
+      }
       check(!first.fault() && !second.fault());
-      const release = kind === 'pinned Svelte' ? 'visibility release' : 'panic packet';
-      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, mixer and XY undo, MIDI CC, selected articulation and undo, peer touch and revoke, shared transport, rotation and touch cancellation, peer-isolated disconnect, manual reconnect, same-tab reload, track selection and follow, automatic reconnect with refreshed theme, scenes and macros`);
+      const reconnect = pinned ? 'manual return after host kick' : 'transient reconnect and host kick clears authorization';
+      const release = pinned ? 'visibility release' : 'panic packet';
+      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, mixer and XY undo, MIDI CC, selected articulation and undo, peer touch and revoke, shared transport, rotation and touch cancellation, peer-isolated disconnect, ${reconnect}, same-tab reload, track selection and follow, automatic reconnect with refreshed theme, scenes and macros`);
       console.log(`UNSUPPORTED ${kind}: custom scene titles are absent from the pinned session packet; numbered scene labels were checked`);
     } finally {
       await Promise.all([first?.close(), second?.close()]);

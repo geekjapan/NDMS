@@ -332,6 +332,19 @@ impl PluginHost {
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {
+        self.process_block(input, events, midi, None)
+    }
+
+    pub fn process_block(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+        transport: Option<crate::PluginTransport>,
+    ) -> Result<AudioBlock, PluginError> {
+        if let Some(position) = transport {
+            position.validate()?;
+        }
         if (!self.info.instrument && !midi.is_empty())
             || midi.len() > MAX_MIDI_EVENTS
             || midi.iter().any(|event| !event.is_valid())
@@ -371,6 +384,7 @@ impl PluginHost {
             input: input.to_vec(),
             events: events.to_vec(),
             midi: midi.to_vec(),
+            transport,
         })?
         else {
             return Err(PluginError::Protocol("expected rendered audio"));

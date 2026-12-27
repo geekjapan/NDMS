@@ -4,7 +4,8 @@ use std::{path::Path, rc::Rc};
 
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
-    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
+    ProcessingStatus,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 #[cfg(target_os = "macos")]
@@ -14,9 +15,9 @@ use objc2_app_kit::NSView;
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSSize;
 use plughost_core::{
-    AudioDirection, AutomationEvent, BlockContext, Event, EventData, Events, HostIdentity, Layout,
-    Note, ParameterChange, PluginKind, PluginTiming, ProcessConfig, ProcessMode, SampleFormat,
-    StatePurpose,
+    AudioDirection, AutomationEvent, BarPosition, BlockContext, Event, EventData, Events,
+    HostIdentity, Layout, LoopRegion, Note, ParameterChange, PluginKind, PluginTiming,
+    ProcessConfig, ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
     render::{Process, Tail},
 };
 use plughost_formats::{
@@ -70,6 +71,7 @@ pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
 pub struct Vst3Unit {
     plugin: Plugin,
     config: ProcessConfig,
+    context: BlockContext,
     info: PluginInfo,
     input_events: Events,
     output_events: Events,
@@ -160,6 +162,7 @@ impl Vst3Unit {
         Ok(Self {
             plugin,
             config,
+            context: BlockContext::new(BLOCK_FRAMES),
             info: PluginInfo {
                 descriptor: descriptor(&info)?,
                 sample_rate,
@@ -231,6 +234,31 @@ impl Vst3Unit {
 impl PluginBackend for Vst3Unit {
     fn info(&self) -> &PluginInfo {
         &self.info
+    }
+
+    fn set_transport(&mut self, position: Option<PluginTransport>) {
+        let context = BlockContext::new(BLOCK_FRAMES);
+        self.context = position.map_or(context, |position| {
+            let mut transport = Transport::new(position.sample_position, position.playing);
+            transport.beat_position = Some(position.beat_position);
+            transport.tempo = Some(position.tempo);
+            let bar_length = 4.0 * f64::from(position.numerator) / f64::from(position.denominator);
+            let bar_number = (position.beat_position / bar_length).floor() as i32;
+            transport.bar_position = Some(BarPosition::new(position.bar_start(), bar_number));
+            if let (Ok(numerator), Ok(denominator)) = (
+                u16::try_from(position.numerator),
+                u16::try_from(position.denominator),
+            ) && denominator.is_power_of_two()
+            {
+                transport.time_signature = Some(TimeSignature::new(numerator, denominator));
+            }
+            transport.loop_region = position.loop_region.map(|region| {
+                let [start, end] = region.beats;
+                let [sample_start, sample_end] = region.samples;
+                LoopRegion::new(start, end, sample_start, sample_end)
+            });
+            context.with_transport(transport)
+        });
     }
 
     fn process(
@@ -327,7 +355,7 @@ impl PluginBackend for Vst3Unit {
         let [left, right] = &mut output;
         Process::<f32>::process(
             &mut self.plugin,
-            &BlockContext::new(BLOCK_FRAMES),
+            &self.context,
             if self.info.instrument {
                 &[]
             } else {
