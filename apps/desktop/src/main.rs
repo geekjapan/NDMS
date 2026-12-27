@@ -1036,22 +1036,20 @@ impl Desktop {
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
         };
-        let published = self.scripts.mcp_publication();
+        if let Err(error) = self.mcp.scripts.sync_source(
+            server,
+            &workspace.session,
+            self.scripts.mcp_source_share(&workspace.session),
+        ) {
+            self.scripts.revoke_review();
+            let _ = self.mcp.scripts.withdraw_source(server);
+            self.mcp.error = Some(error);
+        }
         if let Err(error) = self
             .mcp
             .scripts
-            .sync(server, published, &workspace.session)
-            .and_then(|()| {
-                self.mcp.scripts.sync_source(
-                    server,
-                    &workspace.session,
-                    self.scripts.mcp_source_share(&workspace.session),
-                )
-            })
+            .sync(server, &mut self.scripts, &workspace.session)
         {
-            self.scripts.revoke_review();
-            let _ = self.mcp.scripts.withdraw(server);
-            let _ = self.mcp.scripts.withdraw_source(server);
             self.mcp.error = Some(error);
         }
         if self.modal.is_none() && !self.recording.capturing() && self.after_export.is_none() {

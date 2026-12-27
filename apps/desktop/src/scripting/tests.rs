@@ -160,7 +160,7 @@ fn approval_waits_for_successful_verification_without_executing_the_script() {
     let review = panel.review.as_ref().unwrap();
     assert!(review.approval.as_ref().unwrap().is_approved(fingerprint));
     assert!(review.inspection.is_none());
-    assert!(panel.mcp_publication().is_none());
+    assert!(panel.mcp_publications().next().is_none());
     assert!(panel.feedback.is_none());
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &manifest);

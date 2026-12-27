@@ -137,6 +137,17 @@ impl McpServer {
     /// Publish descriptors only after the project owner explicitly approved external use.
     /// The owner supplies the approved implementation separately when polling.
     pub fn publish_user_tools(&mut self, tools: Vec<UserTool>) -> io::Result<()> {
+        self.update_user_tools(tools, &[])
+    }
+
+    /// Replace the approved tool list, preserving pending calls for explicitly retained tools.
+    /// Each retained name must occur once, with identical metadata in both lists. The owner must
+    /// retain only tools whose approved implementations are unchanged.
+    pub fn update_user_tools(
+        &mut self,
+        tools: Vec<UserTool>,
+        retained: &[String],
+    ) -> io::Result<()> {
         if !tools.is_empty() && !self.toolsets.includes("scripting") {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -146,7 +157,7 @@ impl McpServer {
         self.publications
             .lock()
             .expect("MCP publications lock")
-            .replace(tools)
+            .replace(tools, retained)
     }
 
     /// Publish only the owner's approved snapshot. No client path is resolved on disk.

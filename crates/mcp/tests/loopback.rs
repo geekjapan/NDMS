@@ -826,6 +826,139 @@ fn user_tool_requires_explicit_publication_and_owner_dispatch() {
 }
 
 #[test]
+fn user_tool_updates_keep_only_explicitly_retained_calls() {
+    use ndms_mcp::UserTool;
+
+    fn while_pending(
+        server: &mut McpServer,
+        session: &mut ProjectSession,
+        update: impl FnOnce(&mut McpServer),
+        cancelled: bool,
+    ) {
+        let client = Client(server.local_addr());
+        thread::scope(|scope| {
+            let handle = scope.spawn(move || client.tool("user_a", json!({}), None));
+            let deadline = Instant::now() + TIMEOUT;
+            let mut invocation = None;
+            while invocation.is_none() && !handle.is_finished() && Instant::now() < deadline {
+                server.poll_with_user_tools(session, TransportView::default(), |_, request| {
+                    invocation = Some(request)
+                });
+                thread::sleep(Duration::from_millis(1));
+            }
+            let invocation = invocation.unwrap();
+            assert!(!invocation.is_cancelled());
+            update(server);
+            assert_eq!(invocation.is_cancelled(), cancelled);
+            invocation.finish(Ok(json!(120)), session.stamp());
+            let reply = handle.join().unwrap();
+            if cancelled {
+                assert_eq!(reply["result"]["isError"], true, "{reply}");
+            } else {
+                assert_eq!(result(&reply), 120);
+            }
+        });
+    }
+
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("scripting").unwrap()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    server.poll(&mut session);
+    let client = Client(server.local_addr());
+    let a = UserTool {
+        name: "user_a".into(),
+        description: "Read synthetic tempo".into(),
+        input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        read_only: true,
+    };
+    let b = UserTool {
+        name: "user_b".into(),
+        ..a.clone()
+    };
+    let changed_a = UserTool {
+        description: "Read updated synthetic tempo".into(),
+        ..a.clone()
+    };
+    let retained_a = std::slice::from_ref(&a.name);
+    server
+        .publish_user_tools(vec![a.clone(), b.clone()])
+        .unwrap();
+
+    while_pending(
+        &mut server,
+        &mut session,
+        |server| {
+            let before = client.request("tools/list", json!({}));
+            for (tools, retained) in [
+                (vec![a.clone(), b.clone()], vec!["user_unknown".into()]),
+                (
+                    vec![a.clone(), b.clone()],
+                    vec![a.name.clone(), a.name.clone()],
+                ),
+                (vec![b.clone()], vec![a.name.clone()]),
+                (vec![changed_a.clone(), b.clone()], vec![a.name.clone()]),
+            ] {
+                let error = server.update_user_tools(tools, &retained).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                assert_eq!(client.request("tools/list", json!({})), before);
+            }
+            server
+                .update_user_tools(vec![a.clone()], retained_a)
+                .unwrap();
+            assert_eq!(
+                client.tool("user_b", json!({}), None)["error"]["code"],
+                -32602
+            );
+            server
+                .update_user_tools(vec![b.clone(), a.clone()], retained_a)
+                .unwrap();
+            assert!(
+                client.request("tools/list", json!({}))["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "user_b")
+            );
+        },
+        false,
+    );
+    while_pending(
+        &mut server,
+        &mut session,
+        |server| {
+            server
+                .publish_user_tools(vec![b.clone(), a.clone()])
+                .unwrap()
+        },
+        true,
+    );
+    while_pending(
+        &mut server,
+        &mut session,
+        |server| {
+            server
+                .update_user_tools(vec![changed_a, b.clone()], std::slice::from_ref(&b.name))
+                .unwrap()
+        },
+        true,
+    );
+    while_pending(
+        &mut server,
+        &mut session,
+        |server| {
+            server
+                .update_user_tools(vec![b.clone()], std::slice::from_ref(&b.name))
+                .unwrap()
+        },
+        true,
+    );
+    assert_eq!(
+        client.tool("user_a", json!({}), None)["error"]["code"],
+        -32602
+    );
+}
+
+#[test]
 fn rack_address_changes_only_the_selected_child_and_undoes() {
     use ndms_racks::{Chain, Child, RackKind, RackState};
 

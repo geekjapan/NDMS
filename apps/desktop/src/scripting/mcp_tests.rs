@@ -85,7 +85,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(panel.review.as_ref().unwrap().inspection.is_some());
-    assert!(panel.mcp_publication().is_none());
+    assert!(panel.mcp_publications().next().is_none());
     assert!(!session.can_undo());
 
     let mut server =
@@ -112,9 +112,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
         ScriptTransport::default(),
     );
     let mut scripts = McpScripts::default();
-    scripts
-        .sync(&mut server, panel.mcp_publication(), &session)
-        .unwrap();
+    scripts.sync(&mut server, &mut panel, &session).unwrap();
     assert!(read_tools());
     server.poll(&mut session);
     server.set_loop_record_mode_view(true);
@@ -164,15 +162,11 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
     assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);
     assert!(!session.can_undo());
 
+    let publication = panel.mcp_publications().next().cloned().unwrap();
     std::fs::write(source, "// changed after approval").unwrap();
     std::thread::sleep(Duration::from_millis(260));
-    assert!(
-        scripts
-            .sync(&mut server, panel.mcp_publication(), &session)
-            .is_err()
-    );
+    assert!(scripts.sync(&mut server, &mut panel, &session).is_err());
     assert!(!read_tools());
-    let publication = panel.mcp_publication().unwrap();
     panel.revoke_review();
     assert!(
         !publication

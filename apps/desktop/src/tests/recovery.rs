@@ -263,6 +263,6 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
         true
     );
     assert!(!session.can_undo());
-    assert!(app.scripts.mcp_publication().is_none());
+    assert!(app.scripts.mcp_publications().next().is_none());
     Ok(())
 }

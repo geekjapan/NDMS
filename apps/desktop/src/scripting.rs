@@ -28,6 +28,7 @@ static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct ScriptPanel {
     scope: Option<(u64, PathBuf)>,
     review: Option<Review>,
+    kept: Vec<Arc<ScriptPublication>>,
     pending_approval: Option<PendingApproval>,
     pending: Option<Pending>,
     confirmation: Option<DestroyConfirmation>,
@@ -58,6 +59,8 @@ enum Intent {
     Inspect,
     Publish,
     Unpublish,
+    KeepPublished,
+    WithdrawKept(Arc<ScriptPublication>),
     ToggleSourceShare,
     Run,
     Cancel,
@@ -84,6 +87,7 @@ pub(crate) struct SourceShare<'a> {
     pub(crate) has_draft: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct ScriptPublication {
     pub(crate) host: ScriptHost,
     pub(crate) bundle: BundleScript,
@@ -271,6 +275,7 @@ fn display_source(source: &str) -> String {
 
 impl ScriptPanel {
     pub(crate) fn reset(&mut self) {
+        self.clear_mcp_publication();
         if let Some(review) = &mut self.review {
             review.revoke();
         }
@@ -290,8 +295,44 @@ impl ScriptPanel {
         }
     }
 
-    pub(crate) fn mcp_publication(&self) -> Option<Arc<ScriptPublication>> {
-        self.review.as_ref()?.publication.clone()
+    pub(crate) fn mcp_publications(&self) -> impl Iterator<Item = &Arc<ScriptPublication>> + Clone {
+        self.kept
+            .iter()
+            .chain(self.review.as_ref().and_then(|r| r.publication.as_ref()))
+    }
+
+    pub(crate) fn verify_publications(&mut self, session: &ProjectSession) -> Result<(), String> {
+        let mut result = Ok(());
+        self.kept.retain_mut(|p| {
+            match p.bundle.verified_relocation(session) {
+                Ok(Some(bundle)) => Arc::make_mut(p).bundle = bundle,
+                Ok(None) => {}
+                Err(error) => {
+                    p.host.revoke(p.bundle.fingerprint());
+                    result = Err(error.to_string());
+                    return false;
+                }
+            }
+            true
+        });
+        if let Some(review) = &self.review
+            && review.publication.is_some()
+            && let Err(error) = review.verify(session)
+        {
+            self.revoke_review();
+            result = Err(error);
+        }
+        result
+    }
+
+    fn withdraw_kept(kept: &mut Vec<Arc<ScriptPublication>>, item: &BundleScript) {
+        kept.retain(|p| {
+            if !p.bundle.same_item(item) {
+                return true;
+            }
+            p.host.revoke(p.bundle.fingerprint());
+            false
+        });
     }
 
     pub(crate) fn mcp_source_share<'a>(
@@ -318,6 +359,9 @@ impl ScriptPanel {
     }
 
     pub(crate) fn clear_mcp_publication(&mut self) {
+        for p in self.kept.drain(..) {
+            p.host.revoke(p.bundle.fingerprint());
+        }
         if let Some(review) = &mut self.review {
             review.publication = None;
         }
@@ -354,6 +398,34 @@ impl ScriptPanel {
         mcp_scripting_available: bool,
     ) -> Option<ScriptAction> {
         self.sync_project(session);
+        if !self.kept.is_empty() {
+            let mut withdraw = None;
+            ui.label(theme::secondary(
+                "Kept on local MCP until withdrawn, edited, or MCP stops",
+            ));
+            for p in &self.kept {
+                let index = p.bundle.index();
+                ui.push_id(("kept-tool", index), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let access = if p.declaration.can == ToolAccess::Read {
+                            "read"
+                        } else {
+                            "read and change"
+                        };
+                        ui.label(format!("{} ({access})", p.declaration.mcp_name()));
+                        if ui.add(theme::quiet_button("Withdraw")).clicked() {
+                            withdraw = Some(Intent::WithdrawKept(p.clone()));
+                        }
+                    });
+                });
+            }
+            if let Some(intent) = withdraw {
+                return Some(ScriptAction {
+                    stamp: session.stamp(),
+                    intent,
+                });
+            }
+        }
         if let Some(draft) = &mut self.draft {
             let intent = draft.show(ui);
             if let Some(Err(error)) = &self.feedback {
@@ -380,7 +452,7 @@ impl ScriptPanel {
             }
         });
         ui.label(theme::secondary(
-            "Review and approve an embedded script before running it. Approval lasts for this review.",
+            "Review and approve an embedded script before running it. Approval ends with this review unless you keep the tool on local MCP.",
         ));
         if scripts.is_empty() {
             ui.label("This project has no embedded scripts.");
@@ -677,6 +749,12 @@ impl ScriptPanel {
                 if ui.add(theme::quiet_button("Withdraw from MCP")).clicked() {
                     intent = Some(Intent::Unpublish);
                 }
+                if ui.add_enabled(!busy && mcp_scripting_available,
+                    theme::quiet_button("Keep published and close review")).on_hover_text(
+                        "Keep this tool callable until withdrawn, edited, or MCP stops. Stop sharing its source."
+                    ).clicked() {
+                    intent = Some(Intent::KeepPublished);
+                }
             } else if let Some(tool) = review
                 .inspection
                 .as_ref()
@@ -776,7 +854,11 @@ impl ScriptPanel {
             || (action.stamp != session.stamp()
                 && !matches!(
                     action.intent,
-                    Intent::Cancel | Intent::Revoke | Intent::Unpublish | Intent::StopWatch
+                    Intent::Cancel
+                        | Intent::Revoke
+                        | Intent::Unpublish
+                        | Intent::WithdrawKept(_)
+                        | Intent::StopWatch
                 ))
         {
             self.feedback = Some(Err("The project changed. Try the action again.".into()));
@@ -818,7 +900,14 @@ impl ScriptPanel {
                 self.review = None;
                 self.review = Some(Review::load(session, index)?);
             }
-            Intent::Revoke => self.revoke_review(),
+            Intent::Revoke => {
+                if let Some(review) = &self.review
+                    && review.approval.is_some()
+                {
+                    Self::withdraw_kept(&mut self.kept, &review.bundle);
+                }
+                self.revoke_review();
+            }
             Intent::StartWatch => self.start_event_watch(session)?,
             Intent::StopWatch => self.stop_event_watch(),
             Intent::Cancel => {
@@ -850,7 +939,26 @@ impl ScriptPanel {
                     edited: session.stamp() != run.stamp,
                 }));
             }
-            Intent::Unpublish => self.clear_mcp_publication(),
+            Intent::Unpublish => {
+                if let Some(review) = &mut self.review {
+                    review.publication = None;
+                }
+            }
+            Intent::WithdrawKept(tool) => Self::withdraw_kept(&mut self.kept, &tool.bundle),
+            Intent::KeepPublished => {
+                if self.busy() {
+                    return Err(
+                        "Stop the current run or event watch before closing the review.".into(),
+                    );
+                }
+                let publication = self
+                    .verified_review(session)?
+                    .publication
+                    .take()
+                    .ok_or("Publish a tool before keeping it on MCP.")?;
+                self.kept.push(publication);
+                self.review = None;
+            }
             Intent::ToggleSourceShare => {
                 let review = self.verified_review(session)?;
                 if review.shareable_declaration().is_none() {
@@ -859,6 +967,9 @@ impl ScriptPanel {
                 review.share_source = !review.share_source;
             }
             Intent::Publish => {
+                if self.kept.len() >= ndms_mcp::UserTool::MAX_PUBLISHED {
+                    return Err("Withdraw a tool before publishing another one.".into());
+                }
                 let review = self.verified_review(session)?;
                 let declaration = review
                     .inspection
@@ -867,14 +978,22 @@ impl ScriptPanel {
                     .and_then(|inspection| inspection.tool.as_ref())
                     .filter(|tool| tool.can != ToolAccess::Destroy)
                     .ok_or("Inspect a read or change tool before publishing.")?;
-                review.publication = Some(Arc::new(ScriptPublication {
+                let publication = Arc::new(ScriptPublication {
                     host: review
                         .approval
                         .clone()
                         .ok_or("Approve these bytes first.")?,
                     declaration: declaration.clone(),
                     bundle: review.bundle.clone(),
-                }));
+                });
+                if !publication.descriptor()?.validate() {
+                    return Err("This tool declaration exceeds the local MCP schema limits.".into());
+                }
+                let name = publication.declaration.mcp_name();
+                if self.kept.iter().any(|p| p.declaration.mcp_name() == name) {
+                    return Err(format!("{name} is already published. Withdraw it first."));
+                }
+                self.review.as_mut().expect("verified review").publication = Some(publication);
             }
             Intent::Approve => self.begin_approval(session, ctx, || {
                 let host =

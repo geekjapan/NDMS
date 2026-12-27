@@ -58,7 +58,7 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
         review_session_script(&session, 0).unwrap().source(),
         ORIGINAL
     );
-    assert!(panel.mcp_publication().is_none());
+    assert!(panel.mcp_publications().next().is_none());
     assert!(!panel.has_mcp_draft(&id));
 
     for intent in [Intent::Review(0), Intent::Run] {
@@ -115,7 +115,7 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
     assert_eq!(saved.source(), REPLACEMENT);
     assert!(!host.is_approved(old));
     assert!(!host.is_approved(saved.fingerprint()));
-    assert!(panel.mcp_publication().is_none());
+    assert!(panel.mcp_publications().next().is_none());
 
     let patch = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"Patch"},"blocks":[{"id":"run","type":"event.run"}],"wires":[]}"#;
     let patch_id = panel.stage_mcp_patch(&session, None, patch, "").unwrap();

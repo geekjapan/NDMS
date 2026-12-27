@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Dynamic tool discovery follows Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,9 @@ pub struct UserTool {
 }
 
 impl UserTool {
-    fn validate(&self) -> bool {
+    pub const MAX_PUBLISHED: usize = 16;
+
+    pub fn validate(&self) -> bool {
         self.name.strip_prefix("user_").is_some_and(|tail| {
             !tail.is_empty()
                 && self.name.len() <= 96
@@ -85,13 +87,13 @@ impl UserTool {
 #[derive(Default)]
 pub(crate) struct Publications {
     version: u64,
-    tools: Vec<UserTool>,
+    tools: Vec<(UserTool, u64)>,
 }
 
 impl Publications {
-    pub fn replace(&mut self, tools: Vec<UserTool>) -> io::Result<()> {
+    pub fn replace(&mut self, tools: Vec<UserTool>, retained: &[String]) -> io::Result<()> {
         let mut names = BTreeSet::new();
-        if tools.len() > 16
+        if tools.len() > UserTool::MAX_PUBLISHED
             || !tools
                 .iter()
                 .all(|tool| tool.validate() && names.insert(&tool.name))
@@ -101,23 +103,49 @@ impl Publications {
                 "Invalid or duplicate approved user tool",
             ));
         }
-        self.version = self
+        let mut retained_versions = BTreeMap::new();
+        for name in retained {
+            let version = self
+                .tools
+                .iter()
+                .find(|(tool, _)| tool.name == *name && tools.contains(tool))
+                .map(|(_, version)| *version);
+            if version
+                .is_none_or(|version| retained_versions.insert(name.as_str(), version).is_some())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid or duplicate retained user tool",
+                ));
+            }
+        }
+        let version = self
             .version
             .checked_add(1)
             .ok_or_else(|| io::Error::other("User tool revision limit"))?;
-        self.tools = tools;
+        self.tools = tools
+            .into_iter()
+            .map(|tool| {
+                let version = retained_versions
+                    .get(tool.name.as_str())
+                    .copied()
+                    .unwrap_or(version);
+                (tool, version)
+            })
+            .collect();
+        self.version = version;
         Ok(())
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = Value> {
-        self.tools.iter().map(UserTool::definition)
+        self.tools.iter().map(|(tool, _)| tool.definition())
     }
 
     pub fn accepts(&self, name: &str, arguments: &Value) -> bool {
         self.tools
             .iter()
-            .find(|tool| tool.name == name)
-            .is_some_and(|tool| {
+            .find(|(tool, _)| tool.name == name)
+            .is_some_and(|(tool, _)| {
                 arguments.as_object().is_some_and(|args| {
                     args.keys()
                         .all(|key| tool.input_schema["properties"].get(key).is_some())
@@ -128,8 +156,8 @@ impl Publications {
     pub fn resolve(&self, name: &str) -> Option<u64> {
         self.tools
             .iter()
-            .any(|tool| tool.name == name)
-            .then_some(self.version)
+            .find(|(tool, _)| tool.name == name)
+            .map(|(_, version)| *version)
     }
 }
 

@@ -58,7 +58,7 @@ fn javascript_draft_routes_through_compile_only_host_and_grant() {
         });
         assert_eq!(session.stamp(), stamp);
         assert!(session.document().manifest()["scripting"].is_null());
-        assert!(scripts.mcp_publication().is_none());
+        assert!(scripts.mcp_publications().next().is_none());
         if revoke {
             assert_eq!(response["result"]["isError"], true, "{response}");
             server.set_script_drafts_enabled(true);

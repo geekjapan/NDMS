@@ -369,6 +369,25 @@ impl ScriptPanel {
         }
     }
 
+    fn open_draft(&mut self, draft: Draft, proposed_by_mcp: bool) {
+        if let Some(original) = &draft.original {
+            Self::withdraw_kept(&mut self.kept, original);
+            if let Some(review) = &mut self.review
+                && review.bundle.same_item(original)
+            {
+                if proposed_by_mcp {
+                    // A proposed replacement is inert until the owner saves it.
+                    review.publication = None;
+                    review.share_source = false;
+                } else {
+                    review.revoke();
+                    self.review = None;
+                }
+            }
+        }
+        self.draft = Some(draft);
+    }
+
     pub(super) fn author(
         &mut self,
         intent: Intent,
@@ -383,16 +402,7 @@ impl ScriptPanel {
                     Intent::Edit(index) => Draft::open(session, index)?,
                     _ => Draft::new(),
                 };
-                if let Some(original) = &draft.original
-                    && self
-                        .review
-                        .as_ref()
-                        .is_some_and(|review| review.bundle.index() == original.index())
-                    && let Some(mut review) = self.review.take()
-                {
-                    review.revoke();
-                }
-                self.draft = Some(draft);
+                self.open_draft(draft, false);
             }
             Intent::ReviewMcpDraft => {
                 if self.draft.is_some() {
@@ -407,7 +417,7 @@ impl ScriptPanel {
                 if draft.asset.kind != ScriptAssetKind::ToolPatch {
                     draft.mcp_javascript = Some(JavaScriptReview { stamp, request });
                 }
-                self.draft = Some(draft);
+                self.open_draft(draft, true);
             }
             Intent::DiscardMcpDraft => self.mcp_draft = None,
             Intent::DiscardDraft => self.draft = None,
@@ -447,6 +457,13 @@ mod tests {
     use ndms_project::ProjectDocument;
     use ndms_scripts::{ScriptHost, ScriptTransport, review_bundle_script};
     use std::fs;
+    use std::time::{Duration, Instant};
+
+    use ndms_mcp::{McpServer, Toolsets, TransportView};
+    use serde_json::json;
+
+    use crate::mcp_scripts::McpScripts;
+    use crate::scripting::mcp_tests::http;
 
     fn dispatch(panel: &mut ScriptPanel, session: &mut ProjectSession, intent: Intent) -> bool {
         panel.dispatch(
@@ -507,6 +524,26 @@ mod tests {
         panel.author(Intent::DiscardMcpDraft, &mut session).unwrap();
         assert!(panel.author(Intent::ReviewMcpDraft, &mut session).is_err());
         assert_eq!(review_session_script(&session, 0).unwrap().source(), patch);
+
+        dispatch(&mut panel, &mut session, Intent::Review(0));
+        let host = ScriptHost::new(&std::env::current_exe().unwrap()).unwrap();
+        let review = panel.review.as_mut().unwrap();
+        let fingerprint = review.bundle.fingerprint();
+        host.approve(fingerprint);
+        review.approval = Some(host.clone());
+        for action in [Intent::DiscardDraft, Intent::SaveDraft] {
+            panel
+                .stage_mcp_patch(&session, Some(&id), &replacement, "")
+                .unwrap();
+            panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+            assert!(host.is_approved(fingerprint));
+            panel.author(action, &mut session).unwrap();
+        }
+        assert!(!host.is_approved(fingerprint));
+        assert_eq!(
+            review_session_script(&session, 0).unwrap().source(),
+            replacement
+        );
     }
 
     #[test]
@@ -516,7 +553,7 @@ mod tests {
         let id = create_tool(&mut panel, &mut session);
         assert!(panel.review.is_none());
         assert!(panel.pending.is_none());
-        assert!(panel.mcp_publication().is_none());
+        assert!(panel.mcp_publications().next().is_none());
         assert!(session.is_dirty());
 
         let root = tempfile::tempdir().unwrap();
@@ -633,30 +670,65 @@ mod tests {
         assert!(review.approval.is_none());
     }
 
+    fn approve_and_inspect(panel: &mut ScriptPanel, session: &mut ProjectSession, index: usize) {
+        let ctx = Context::default();
+        let stamp = session.stamp();
+        dispatch(panel, session, Intent::Review(index));
+        dispatch(panel, session, Intent::Approve);
+        crate::scripting::tests::wait_for_approval(panel, session, &ctx);
+        assert!(
+            panel.review.as_ref().unwrap().approval.is_some(),
+            "approval failed: {:?}",
+            panel
+                .feedback
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+        );
+        dispatch(panel, session, Intent::Inspect);
+        let limit = Instant::now() + Duration::from_secs(3);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < limit, "tool inspection did not finish");
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            panel.review.as_ref().unwrap().inspection.is_some(),
+            "inspection failed: {:?}",
+            panel
+                .feedback
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+        );
+        assert_eq!(session.stamp(), stamp);
+    }
+
     #[test]
     #[ignore = "requires sibling ndms-script-host"]
-    fn staged_tool_requires_explicit_publication_and_removal_withdraws_it() {
-        use std::time::{Duration, Instant};
-
-        use ndms_mcp::{McpServer, Toolsets};
-        use serde_json::json;
-
-        use crate::mcp_scripts::McpScripts;
-        use crate::scripting::mcp_tests::http;
-
+    fn kept_tools_are_individually_granted_routed_and_withdrawn() {
         let mut session = ProjectSession::new(ProjectDocument::new());
         let mut panel = ScriptPanel::default();
-        dispatch(&mut panel, &mut session, Intent::New);
-        let asset = &mut panel.draft.as_mut().unwrap().asset;
-        asset.name = "Synthetic read".into();
-        asset.kind = ScriptAssetKind::Tool;
-        asset.source = r#"export default tool({
-            name: "Synthetic read", description: "Return a test value",
-            can: "read", params: {}, run() { return 7; }
-        });"#
-            .into();
-        assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
-        let revision = session.stamp();
+        for (name, access, body) in [
+            ("Read tempo", "read", "return nota.get_transport().bpm;"),
+            (
+                "Write tempo",
+                "change",
+                "nota.set_tempo({ bpm: 151 }); return 151;",
+            ),
+        ] {
+            dispatch(&mut panel, &mut session, Intent::New);
+            let asset = &mut panel.draft.as_mut().unwrap().asset;
+            asset.name = name.into();
+            asset.kind = ScriptAssetKind::Tool;
+            asset.source = format!(
+                r#"export default tool({{
+                name: "{name}", description: "Synthetic", can: "{access}", params: {{}},
+                run() {{ {body} }}
+            }});"#
+            );
+            assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        }
+        let ctx = Context::default();
+        let mut scripts = McpScripts::default();
         let mut server =
             McpServer::start_with_toolsets(0, Toolsets::parse("scripting").unwrap()).unwrap();
         let endpoint = server.local_addr();
@@ -664,45 +736,311 @@ mod tests {
             http(
                 endpoint,
                 json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-            )["result"]["tools"]
+            )
+        };
+        let names = || {
+            listed()["result"]["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|tool| tool["name"] == "user_synthetic_read")
+                .filter_map(|t| {
+                    t["name"]
+                        .as_str()
+                        .filter(|n| n.starts_with("user_"))
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>()
         };
-        let mut scripts = McpScripts::default();
-        scripts
-            .sync(&mut server, panel.mcp_publication(), &session)
-            .unwrap();
-        assert!(!listed());
-        let ctx = Context::default();
-        for intent in [Intent::Review(0), Intent::Approve, Intent::Inspect] {
-            if matches!(intent, Intent::Inspect) {
-                crate::scripting::tests::wait_for_approval(&mut panel, &mut session, &ctx);
-            }
-            dispatch(&mut panel, &mut session, intent);
+        for index in 0..2 {
+            approve_and_inspect(&mut panel, &mut session, index);
+            assert_eq!(panel.mcp_publications().count(), index);
+            dispatch(&mut panel, &mut session, Intent::Publish);
+            dispatch(&mut panel, &mut session, Intent::ToggleSourceShare);
+            scripts
+                .sync_source(&mut server, &session, panel.mcp_source_share(&session))
+                .unwrap();
+            assert!(listed().to_string().contains("read_user_tool"));
+            dispatch(&mut panel, &mut session, Intent::KeepPublished);
+            assert!(panel.review.is_none());
+            scripts
+                .sync_source(&mut server, &session, panel.mcp_source_share(&session))
+                .unwrap();
+            assert!(!listed().to_string().contains("read_user_tool"));
+            scripts.sync(&mut server, &mut panel, &session).unwrap();
+            assert_eq!(names().len(), index + 1);
         }
-        let limit = Instant::now() + Duration::from_secs(3);
-        while panel.pending.is_some() && Instant::now() < limit {
-            panel.poll(&mut session, &ctx);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(panel.review.as_ref().unwrap().inspection.is_some());
-        assert_eq!(session.stamp(), revision);
-        assert!(!listed());
+        dispatch(&mut panel, &mut session, Intent::Review(0));
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_eq!(names().len(), 2);
+        dispatch(&mut panel, &mut session, Intent::Approve);
+        assert!(panel.pending_approval.is_some());
+        dispatch(&mut panel, &mut session, Intent::Revoke);
+        crate::scripting::tests::wait_for_approval(&mut panel, &mut session, &ctx);
+        assert!(panel.review.as_ref().unwrap().approval.is_none());
+        assert_eq!(panel.kept.len(), 2);
+        let original_writer = panel.kept[1].clone();
+        session.undo(session.stamp()).unwrap();
+        assert!(scripts.sync(&mut server, &mut panel, &session).is_err());
+        assert_eq!(names(), ["user_read_tempo"]);
+        assert!(
+            !original_writer
+                .host
+                .is_approved(original_writer.bundle.fingerprint())
+        );
+        session.redo(session.stamp()).unwrap();
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_eq!(names(), ["user_read_tempo"]);
+        approve_and_inspect(&mut panel, &mut session, 1);
         dispatch(&mut panel, &mut session, Intent::Publish);
-        scripts
-            .sync(&mut server, panel.mcp_publication(), &session)
-            .unwrap();
-        assert!(listed());
-
+        dispatch(&mut panel, &mut session, Intent::KeepPublished);
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        let stamp = session.stamp();
+        for (name, expected) in [("user_read_tempo", "120"), ("user_write_tempo", "151")] {
+            server.poll(&mut session);
+            let call = std::thread::spawn(move || {
+                http(
+                    endpoint,
+                    json!({
+                        "jsonrpc":"2.0","id":2,"method":"tools/call",
+                        "params":{"name":name,"arguments":{}}
+                    }),
+                )
+            });
+            let limit = Instant::now() + Duration::from_secs(3);
+            while !call.is_finished() {
+                assert!(Instant::now() < limit);
+                server.poll_with_user_tools(
+                    &mut session,
+                    TransportView::default(),
+                    |session, call| {
+                        scripts.submit(session, call, &ctx);
+                    },
+                );
+                scripts.finish(&mut session);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let response = call.join().unwrap();
+            assert_eq!(response["result"]["content"][0]["text"], expected);
+            if name == "user_read_tempo" {
+                assert_eq!(session.stamp(), stamp);
+            }
+        }
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 151.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);
+        let reader = panel.kept[0].clone();
+        dispatch(
+            &mut panel,
+            &mut session,
+            Intent::WithdrawKept(reader.clone()),
+        );
+        assert!(!reader.host.is_approved(reader.bundle.fingerprint()));
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_eq!(names(), ["user_write_tempo"]);
         dispatch(&mut panel, &mut session, Intent::Edit(0));
         panel.draft.as_mut().unwrap().confirming_removal = true;
         assert!(dispatch(&mut panel, &mut session, Intent::RemoveDraft));
-        scripts
-            .sync(&mut server, panel.mcp_publication(), &session)
-            .unwrap();
-        assert!(!listed());
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_eq!(names(), ["user_write_tempo"]);
+        assert_eq!(panel.kept[0].bundle.index(), 0);
+        session.undo(session.stamp()).unwrap();
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        let writer = panel.kept[0].clone();
+        assert_eq!(writer.bundle.index(), 1);
+        // An owner edit can arrive after a remote Redo and before the next catalogue sync.
+        session.redo(session.stamp()).unwrap();
+        dispatch(&mut panel, &mut session, Intent::Edit(0));
+        assert!(!writer.host.is_approved(writer.bundle.fingerprint()));
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert!(names().is_empty());
+        dispatch(&mut panel, &mut session, Intent::DiscardDraft);
+        for change_project in [false, true] {
+            approve_and_inspect(&mut panel, &mut session, 0);
+            dispatch(&mut panel, &mut session, Intent::Publish);
+            dispatch(&mut panel, &mut session, Intent::KeepPublished);
+            scripts.sync(&mut server, &mut panel, &session).unwrap();
+            let retained = panel.kept[0].clone();
+            if change_project {
+                session.replace(ProjectDocument::new());
+                panel.poll(&mut session, &ctx);
+            } else {
+                panel.clear_mcp_publication();
+            }
+            scripts.sync(&mut server, &mut panel, &session).unwrap();
+            assert!(names().is_empty());
+            assert!(!retained.host.is_approved(retained.bundle.fingerprint()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires sibling ndms-script-host"]
+    fn staged_tool_publication_tracks_edits_disable_undo_removal_and_reopen() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let mut panel = ScriptPanel::default();
+        dispatch(&mut panel, &mut session, Intent::New);
+        let asset = &mut panel.draft.as_mut().unwrap().asset;
+        asset.name = "Synthetic tempo".into();
+        asset.kind = ScriptAssetKind::Tool;
+        asset.source = r#"export default tool({
+            name: "Synthetic tempo", description: "Set tempo to 133",
+            can: "change", params: {},
+            run() { nota.set_tempo({ bpm: 133 }); return 133; }
+        });"#
+            .into();
+        let replacement = asset.source.replace("133", "147");
+        assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        let mut server =
+            McpServer::start_with_toolsets(0, Toolsets::parse("scripting").unwrap()).unwrap();
+        let endpoint = server.local_addr();
+        let listed = |endpoint| {
+            let response = http(
+                endpoint,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            );
+            response["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "user_synthetic_tempo")
+                .cloned()
+        };
+        let call = |endpoint| {
+            http(
+                endpoint,
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"user_synthetic_tempo","arguments":{}}
+                }),
+            )
+        };
+        let assert_unavailable = |endpoint| {
+            assert!(listed(endpoint).is_none());
+            assert_eq!(call(endpoint)["error"]["code"], -32602);
+        };
+        let ctx = Context::default();
+        let mut scripts = McpScripts::default();
+        assert_unavailable(endpoint);
+        approve_and_inspect(&mut panel, &mut session, 0);
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_unavailable(endpoint);
+        dispatch(&mut panel, &mut session, Intent::Publish);
+        let original = panel.mcp_publications().next().cloned().unwrap();
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_eq!(listed(endpoint).unwrap()["description"], "Set tempo to 133");
+
+        let mut disabled =
+            McpServer::start_with_toolsets(0, Toolsets::parse("core").unwrap()).unwrap();
+        assert!(
+            McpScripts::default()
+                .sync(&mut disabled, &mut panel, &session)
+                .is_err()
+        );
+        assert_unavailable(disabled.local_addr());
+
+        server.poll(&mut session);
+        let stale = std::thread::spawn(move || call(endpoint));
+        let mut submitted = false;
+        let limit = Instant::now() + Duration::from_secs(3);
+        while !submitted {
+            assert!(
+                Instant::now() < limit && !stale.is_finished(),
+                "old tool call did not reach the owner"
+            );
+            server.poll_with_user_tools(&mut session, TransportView::default(), |session, call| {
+                scripts.submit(session, call, &ctx);
+                submitted = true;
+            });
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        dispatch(&mut panel, &mut session, Intent::Edit(0));
+        panel.draft.as_mut().unwrap().asset.source = replacement.clone();
+        assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        assert!(!original.host.is_approved(original.bundle.fingerprint()));
+        let updated = session.stamp();
+        scripts.finish(&mut session);
+        let response = stale.join().unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            "This user tool request is no longer current."
+        );
+        assert_eq!(session.stamp(), updated);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_unavailable(endpoint);
+
+        approve_and_inspect(&mut panel, &mut session, 0);
+        dispatch(&mut panel, &mut session, Intent::Publish);
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_eq!(listed(endpoint).unwrap()["description"], "Set tempo to 147");
+        server.poll(&mut session);
+        let current = std::thread::spawn(move || call(endpoint));
+        let limit = Instant::now() + Duration::from_secs(3);
+        while !current.is_finished() {
+            assert!(Instant::now() < limit, "replacement tool did not finish");
+            server.poll_with_user_tools(&mut session, TransportView::default(), |session, call| {
+                scripts.submit(session, call, &ctx);
+            });
+            scripts.finish(&mut session);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let response = current.join().unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(response["result"]["content"][0]["text"], "147");
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 147.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);
+        assert_eq!(
+            review_session_script(&session, 0).unwrap().source(),
+            replacement
+        );
+
+        dispatch(&mut panel, &mut session, Intent::Edit(0));
+        panel.draft.as_mut().unwrap().asset.enabled = false;
+        assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_unavailable(endpoint);
+        dispatch(&mut panel, &mut session, Intent::Review(0));
+        dispatch(&mut panel, &mut session, Intent::Approve);
+        assert!(matches!(panel.feedback, Some(Err(_))));
+        assert!(panel.pending_approval.is_none());
+        session.undo(session.stamp()).unwrap();
+        assert!(review_session_script(&session, 0).unwrap().enabled());
+        panel.poll(&mut session, &ctx);
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_unavailable(endpoint);
+
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("Synthetic.nota");
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        approve_and_inspect(&mut panel, &mut session, 0);
+        dispatch(&mut panel, &mut session, Intent::Publish);
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert!(listed(endpoint).is_some());
+        dispatch(&mut panel, &mut session, Intent::Edit(0));
+        panel.draft.as_mut().unwrap().confirming_removal = true;
+        assert!(dispatch(&mut panel, &mut session, Intent::RemoveDraft));
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert!(entries(session.document()).is_empty());
+        assert_unavailable(endpoint);
+
+        session.replace(ProjectDocument::open(&bundle).unwrap());
+        panel.poll(&mut session, &ctx);
+        dispatch(&mut panel, &mut session, Intent::Review(0));
+        assert_eq!(
+            review_session_script(&session, 0).unwrap().source(),
+            replacement
+        );
+        dispatch(&mut panel, &mut session, Intent::Run);
+        assert!(matches!(panel.feedback, Some(Err(_))));
+        assert!(panel.pending.is_none());
+        dispatch(&mut panel, &mut session, Intent::Publish);
+        assert!(matches!(panel.feedback, Some(Err(_))));
+        scripts.sync(&mut server, &mut panel, &session).unwrap();
+        assert_unavailable(endpoint);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);
+        assert!(!session.can_undo());
     }
 }
 

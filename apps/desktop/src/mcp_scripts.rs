@@ -9,14 +9,14 @@ use ndms_scripts::{Cancellation, ScriptError, ScriptTransport, StagedRun, ToolAc
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::json;
 
-use crate::scripting::{ScriptPublication, SourceShare};
+use crate::scripting::{ScriptPanel, ScriptPublication, SourceShare};
 
 const REVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(crate) struct McpScripts {
-    published: Option<Arc<ScriptPublication>>,
-    verify_at: Option<Instant>,
+    published: Vec<Arc<ScriptPublication>>,
+    verify_at: Option<(Stamp, Instant)>,
     source_view: Option<SourceView>,
     run: Option<Pending>,
 }
@@ -32,6 +32,7 @@ struct SourceView {
 type ToolResult = mpsc::Receiver<Result<StagedRun, ScriptError>>;
 
 struct Pending {
+    publication: Arc<ScriptPublication>,
     invocation: Option<UserToolInvocation>,
     cancel: Cancellation,
     result: ToolResult,
@@ -47,7 +48,8 @@ impl McpScripts {
     pub(crate) fn withdraw(&mut self, server: &mut McpServer) -> Result<(), String> {
         self.run = None;
         self.verify_at = None;
-        if self.published.take().is_some() {
+        if !self.published.is_empty() {
+            self.published.clear();
             server
                 .publish_user_tools(Vec::new())
                 .map_err(|error| error.to_string())?;
@@ -140,55 +142,55 @@ impl McpScripts {
     pub(crate) fn sync(
         &mut self,
         server: &mut McpServer,
-        publication: Option<Arc<ScriptPublication>>,
+        panel: &mut ScriptPanel,
         session: &ProjectSession,
     ) -> Result<(), String> {
-        let Some(publication) = publication else {
-            return self.withdraw(server);
-        };
-        let same_publication = self
-            .published
-            .as_ref()
-            .is_some_and(|published| Arc::ptr_eq(published, &publication));
         let now = Instant::now();
-        if same_publication && self.verify_at.is_some_and(|next| now < next) {
+        let same = |panel: &ScriptPanel| {
+            self.published
+                .iter()
+                .map(Arc::as_ptr)
+                .eq(panel.mcp_publications().map(Arc::as_ptr))
+        };
+        if same(panel)
+            && (self.published.is_empty()
+                || self
+                    .verify_at
+                    .is_some_and(|(stamp, next)| stamp == session.stamp() && now < next))
+        {
             return Ok(());
         }
-        let result = publication.bundle.verify_session(session);
-        if let Err(error) = result {
-            self.withdraw(server)?;
-            return Err(error.to_string());
+        let status = panel.verify_publications(session);
+        if !same(panel) {
+            let publications: Vec<_> = panel.mcp_publications().cloned().collect();
+            let retained = publications
+                .iter()
+                .filter(|p| self.published.iter().any(|old| Arc::ptr_eq(old, p)))
+                .map(|p| p.declaration.mcp_name())
+                .collect::<Vec<_>>();
+            let tools = publications
+                .iter()
+                .map(|p| p.descriptor())
+                .collect::<Result<_, _>>();
+            if let Err(error) = tools.and_then(|tools| {
+                server
+                    .update_user_tools(tools, &retained)
+                    .map_err(|error| error.to_string())
+            }) {
+                self.withdraw(server)?;
+                return Err(error);
+            }
+            if let Some(run) = &self.run
+                && !publications
+                    .iter()
+                    .any(|p| Arc::ptr_eq(p, &run.publication))
+            {
+                self.run = None;
+            }
+            self.published = publications;
         }
-        self.verify_at = Some(now + REVIEW_INTERVAL);
-        if same_publication {
-            return Ok(());
-        }
-        self.withdraw(server)?;
-        let declaration = &publication.declaration;
-        if declaration.can == ToolAccess::Destroy {
-            return Err("Scripts with destructive access cannot be published.".into());
-        }
-        let description = declaration.description.trim();
-        let description = if description.is_empty() {
-            format!(
-                "Runs the approved {} project tool.",
-                declaration.name.trim()
-            )
-        } else {
-            description[..description.floor_char_boundary(1024)].to_owned()
-        };
-        let tool = UserTool {
-            name: declaration.mcp_name(),
-            description,
-            input_schema: declaration.input_schema(),
-            read_only: declaration.can == ToolAccess::Read,
-        };
-        server
-            .publish_user_tools(vec![tool])
-            .map_err(|error| error.to_string())?;
-        self.published = Some(publication);
-        self.verify_at = Some(now + REVIEW_INTERVAL);
-        Ok(())
+        self.verify_at = Some((session.stamp(), now + REVIEW_INTERVAL));
+        status
     }
 
     pub(crate) fn submit(
@@ -197,10 +199,21 @@ impl McpScripts {
         invocation: UserToolInvocation,
         ctx: &Context,
     ) {
-        let pending = self.start(session, &invocation, ctx);
-        match pending {
+        let Some(publication) = self
+            .published
+            .iter()
+            .find(|p| p.declaration.mcp_name() == invocation.name())
+        else {
+            invocation.finish(
+                Err("This user tool is no longer published.".into()),
+                session.stamp(),
+            );
+            return;
+        };
+        match self.start(session, publication, &invocation, ctx) {
             Ok((cancel, result)) => {
                 self.run = Some(Pending {
+                    publication: Arc::clone(publication),
                     invocation: Some(invocation),
                     cancel,
                     result,
@@ -213,14 +226,11 @@ impl McpScripts {
     fn start(
         &self,
         session: &ProjectSession,
+        publication: &ScriptPublication,
         invocation: &UserToolInvocation,
         ctx: &Context,
     ) -> Result<(Cancellation, ToolResult), String> {
-        let publication = self.published.as_ref().ok_or("No user tool published.")?;
-        if invocation.is_cancelled()
-            || invocation.expected_stamp() != session.stamp()
-            || invocation.name() != publication.declaration.mcp_name()
-        {
+        if invocation.is_cancelled() || invocation.expected_stamp() != session.stamp() {
             return Err("This user tool request is no longer current.".into());
         }
         if self.run.is_some() {
@@ -261,7 +271,7 @@ impl McpScripts {
     }
 
     pub(crate) fn finish(&mut self, session: &mut ProjectSession) {
-        let (Some(pending), Some(publication)) = (&mut self.run, &self.published) else {
+        let Some(pending) = &mut self.run else {
             return;
         };
         let invocation = pending.invocation.as_ref().expect("pending user tool");
@@ -277,7 +287,8 @@ impl McpScripts {
             }
         };
         let result = received.and_then(|staged| {
-            publication
+            pending
+                .publication
                 .host
                 .commit(session, staged, &pending.cancel)
                 .map(|outcome| outcome.result)
@@ -287,5 +298,29 @@ impl McpScripts {
             invocation.finish(result, session.stamp());
         }
         self.run = None;
+    }
+}
+
+impl ScriptPublication {
+    pub(crate) fn descriptor(&self) -> Result<UserTool, String> {
+        let declaration = &self.declaration;
+        if declaration.can == ToolAccess::Destroy {
+            return Err("Scripts with destructive access cannot be published.".into());
+        }
+        let description = declaration.description.trim();
+        let description = if description.is_empty() {
+            format!(
+                "Runs the approved {} project tool.",
+                declaration.name.trim()
+            )
+        } else {
+            description[..description.floor_char_boundary(1024)].to_owned()
+        };
+        Ok(UserTool {
+            name: declaration.mcp_name(),
+            description,
+            input_schema: declaration.input_schema(),
+            read_only: declaration.can == ToolAccess::Read,
+        })
     }
 }

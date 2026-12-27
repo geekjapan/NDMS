@@ -41,6 +41,17 @@ impl BundleScript {
         self.index
     }
 
+    /// Identify the target of an edit or revocation even if an earlier item was removed.
+    /// Approval still requires verifying the entire entry and its source.
+    pub fn same_item(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.root == other.root
+            && match (self.entry["id"].as_str(), other.entry["id"].as_str()) {
+                (Some(id), Some(other_id)) if !id.is_empty() => id == other_id,
+                _ => self.reference == other.reference,
+            }
+    }
+
     pub fn reference(&self) -> &str {
         &self.reference
     }
@@ -78,6 +89,41 @@ impl BundleScript {
     /// Check exact bytes and metadata in the originating session generation.
     pub fn verify_session(&self, session: &ProjectSession) -> Result<(), ScriptError> {
         self.verify_current(session.document(), Some(session.stamp().generation))
+    }
+
+    /// Revalidate a retained tool after sibling edits. Only a unique script ID
+    /// may move, and the complete entry, source, generation and root must still match.
+    pub fn verified_relocation(
+        &self,
+        session: &ProjectSession,
+    ) -> Result<Option<Self>, ScriptError> {
+        if let Some(id) = self.entry["id"]
+            .as_str()
+            .filter(|id| uuid::Uuid::try_parse(id).is_ok())
+        {
+            let mut matches = session.document().manifest()["scripting"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, item)| item["id"].as_str() == Some(id));
+            let Some((index, _)) = matches.next() else {
+                return Err(ScriptError::Input("bundle script is missing"));
+            };
+            if matches.next().is_some() {
+                return Err(ScriptError::Input("duplicate bundle script ID"));
+            }
+            if index != self.index {
+                let moved = Self {
+                    index,
+                    ..self.clone()
+                };
+                moved.verify_session(session)?;
+                return Ok(Some(moved));
+            }
+        }
+        self.verify_session(session)?;
+        Ok(None)
     }
 
     fn verify_current(
