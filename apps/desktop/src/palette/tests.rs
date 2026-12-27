@@ -30,7 +30,16 @@ fn desktop(ctx: &Context) -> Desktop {
 fn frame(
     app: &mut Desktop,
     ctx: &Context,
+    events: Vec<egui::Event>,
+) -> (Vec<(NodeId, Node)>, Vec<Action>) {
+    frame_at(app, ctx, events, None)
+}
+
+fn frame_at(
+    app: &mut Desktop,
+    ctx: &Context,
     mut events: Vec<egui::Event>,
+    time: Option<f64>,
 ) -> (Vec<(NodeId, Node)>, Vec<Action>) {
     let released: Vec<_> = events
         .iter()
@@ -60,6 +69,7 @@ fn frame(
                 egui::vec2(1280.0, 900.0),
             )),
             events,
+            time,
             ..Default::default()
         },
         |ctx| {
@@ -244,4 +254,31 @@ fn palette_form_checks_typed_arguments_and_does_not_submit_after_review_changes(
         })],
     );
     assert!(matches!(outcome, FormOutcome::Cancel));
+}
+
+#[test]
+fn f0140_palette_taps_set_bpm_from_activation_time_and_keep_the_playhead() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.dispatch(Action::Seek(2.25), &ctx);
+    app.playback.playing = true;
+    for (time, bpm) in [(10.0, 120.0), (10.6, 100.0)] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("bpm tap".into())]);
+        assert!(!node(&nodes, "Tap tempo   ·   Transport").is_disabled());
+        let (_, actions) = frame_at(
+            &mut app,
+            &ctx,
+            vec![key(Key::Enter, Modifiers::NONE)],
+            Some(time),
+        );
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        assert!(app.palette.is_none());
+        let workspace = app.workspace.as_ref().unwrap();
+        assert!((workspace.song.base_bpm - bpm).abs() < 1e-9);
+        assert_eq!(app.playback.beat, 2.25);
+        assert_eq!(workspace.session.can_undo(), bpm == 100.0);
+    }
 }

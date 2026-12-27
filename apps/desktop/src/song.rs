@@ -227,6 +227,7 @@ pub struct Waveform {
     pub frames: usize,
     bin_frames: usize,
     peaks: Vec<[f32; 2]>,
+    squares: Vec<f64>,
 }
 
 impl Waveform {
@@ -236,7 +237,8 @@ impl Waveform {
             sample_rate,
             frames,
             bin_frames,
-            peaks: vec![[0.0; 2]; frames.div_ceil(bin_frames)],
+            peaks: vec![[f32::INFINITY, f32::NEG_INFINITY]; frames.div_ceil(bin_frames)],
+            squares: vec![0.0; frames.div_ceil(bin_frames)],
         }
     }
 
@@ -267,25 +269,41 @@ impl Waveform {
 
     fn add_frames(&mut self, mut start: usize, mut frames: &[[f32; 2]]) {
         while !frames.is_empty() {
-            let peak = &mut self.peaks[start / self.bin_frames];
+            let bin = start / self.bin_frames;
+            let [low, high] = &mut self.peaks[bin];
+            let squares = &mut self.squares[bin];
             let count = frames.len().min(self.bin_frames - start % self.bin_frames);
             let (chunk, remaining) = frames.split_at(count);
-            *peak = chunk.iter().flatten().fold(*peak, |[low, high], &sample| {
-                [low.min(sample), high.max(sample)]
-            });
+            for &sample in chunk.iter().flatten() {
+                *low = low.min(sample);
+                *high = high.max(sample);
+                let sample = f64::from(sample);
+                *squares += sample * sample;
+            }
             start += count;
             frames = remaining;
         }
     }
 
     pub fn peaks(&self, start: usize, end: usize) -> [f32; 2] {
-        let low = (start / self.bin_frames).min(self.peaks.len());
-        let high = end.div_ceil(self.bin_frames).min(self.peaks.len());
-        self.peaks[low..high.max(low)]
+        let [low, high, _] = self.statistics(start, end);
+        [low.min(0.0), high.max(0.0)]
+    }
+
+    pub(crate) fn statistics(&self, start: usize, end: usize) -> [f32; 3] {
+        let first = (start / self.bin_frames).min(self.peaks.len());
+        let last = end.div_ceil(self.bin_frames).min(self.peaks.len());
+        if first >= last {
+            return [0.0; 3];
+        }
+        let [low, high] = self.peaks[first..last]
             .iter()
-            .fold([0.0_f32; 2], |[low, high], [a, b]| {
+            .fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], [a, b]| {
                 [low.min(*a), high.max(*b)]
-            })
+            });
+        let samples = 2 * ((last * self.bin_frames).min(self.frames) - first * self.bin_frames);
+        let squares = self.squares[first..last].iter().sum::<f64>();
+        [low, high, (squares / samples as f64).sqrt() as f32]
     }
 }
 

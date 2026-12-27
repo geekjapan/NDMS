@@ -12,8 +12,15 @@ use crate::song::array;
 use crate::theme::{SOLO, WARNING, secondary};
 use crate::workspace_ui::project_focus;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmSet {
+    Track(TrackId),
+    Linked(usize),
+}
+
 struct ArmTrack {
-    root: Option<usize>,
+    set: ArmSet,
+    instrument: bool,
     armed: bool,
 }
 
@@ -39,7 +46,8 @@ impl GroupLinks {
                 Some((
                     id,
                     ArmTrack {
-                        root,
+                        set: root.map_or(ArmSet::Track(id), ArmSet::Linked),
+                        instrument: track["type"] == 1,
                         armed: track["armed"] == true,
                     },
                 ))
@@ -52,10 +60,52 @@ impl GroupLinks {
     }
 
     pub(crate) fn linked(&self, track: TrackId) -> bool {
+        self.tracks.get(&track).is_some_and(
+            |track| matches!(track.set, ArmSet::Linked(root) if self.member_counts[&root] > 1),
+        )
+    }
+
+    pub(crate) fn follow_selection(&self, track: TrackId) -> Vec<Command> {
+        let Some(target) = self.tracks.get(&track) else {
+            return Vec::new();
+        };
+        if !target.instrument || target.armed {
+            return Vec::new();
+        }
+        let mut previous = None;
+        for candidate in self
+            .tracks
+            .values()
+            .filter(|candidate| candidate.armed && candidate.set != target.set)
+        {
+            if !candidate.instrument || previous.is_some_and(|set| set != candidate.set) {
+                return Vec::new();
+            }
+            previous = Some(candidate.set);
+        }
+        self.arm_commands(track, target, true, false, true)
+    }
+
+    fn arm_commands(
+        &self,
+        track: TrackId,
+        target: &ArmTrack,
+        arm: bool,
+        additive: bool,
+        linked: bool,
+    ) -> Vec<Command> {
         self.tracks
-            .get(&track)
-            .and_then(|track| track.root)
-            .is_some_and(|root| self.member_counts[&root] > 1)
+            .iter()
+            .filter_map(|(&id, candidate)| {
+                let targeted = id == track || linked && target.set == candidate.set;
+                let value = if targeted {
+                    arm
+                } else {
+                    candidate.armed && (!arm || additive)
+                };
+                (candidate.armed != value).then_some(Command::SetArmed { track: id, value })
+            })
+            .collect()
     }
 
     pub(crate) fn arm_button(
@@ -63,7 +113,7 @@ impl GroupLinks {
         ui: &mut Ui,
         stamp: Stamp,
         track: TrackId,
-        name: &str,
+        label: &str,
         height: f32,
         commands: &mut Vec<Command>,
     ) {
@@ -83,22 +133,18 @@ impl GroupLinks {
                 WidgetType::Checkbox,
                 response.enabled(),
                 target.armed,
-                format!("Arm {name}"),
+                label,
             )
         });
         if project_focus(ui, response).clicked() {
             let modifiers = ui.input(|input| input.modifiers);
-            let arm = !target.armed;
-            commands.extend(self.tracks.iter().filter_map(|(&id, candidate)| {
-                let targeted = id == track
-                    || (!modifiers.alt && target.root.is_some() && target.root == candidate.root);
-                let value = if targeted {
-                    arm
-                } else {
-                    candidate.armed && (!arm || modifiers.command)
-                };
-                (candidate.armed != value).then_some(Command::SetArmed { track: id, value })
-            }));
+            commands.extend(self.arm_commands(
+                track,
+                target,
+                !target.armed,
+                modifiers.command,
+                !modifiers.alt,
+            ));
         }
     }
 }

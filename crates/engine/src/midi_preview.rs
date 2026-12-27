@@ -4,28 +4,50 @@
 use std::mem::swap;
 
 use ndms_midi::{MidiEvent, MidiPlayer, MidiTimeline};
+use ndms_mixer::{Automation, MixTarget, Mixer};
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
 use crate::{MIX_FRAMES, RenderError, Renderer, prepare::loop_window};
 
-/// A note-only Arrangement edit prepared without opening assets, instruments or plug-ins.
+/// A staged playback edit prepared without opening assets, instruments or plug-ins.
 pub struct MidiPreview {
+    edit: PreviewEdit,
+    sample_rate: f64,
+    tracks: usize,
+}
+
+enum PreviewEdit {
+    Midi(Box<MidiSchedule>),
+    Mixer {
+        target: MixTarget,
+        curve: Automation,
+        automated: bool,
+    },
+}
+
+pub(crate) struct MidiSchedule {
     pub(crate) timeline: MidiTimeline,
     pub(crate) player: MidiPlayer,
     pub(crate) loop_releases: Option<Vec<MidiEvent>>,
     pub(crate) input_events: usize,
     pub(crate) preview: bool,
-    sample_rate: f64,
-    tracks: usize,
 }
 
 impl MidiPreview {
     pub fn prepare(document: &ProjectDocument, sample_rate: f64) -> Result<Self, RenderError> {
+        let tempo = TempoMap::from_manifest(document.manifest())?;
+        Self::prepare_at_tempo(document, sample_rate, &tempo)
+    }
+
+    pub fn prepare_at_tempo(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        tempo: &TempoMap,
+    ) -> Result<Self, RenderError> {
         let manifest = document.manifest();
-        let tempo = TempoMap::from_manifest(manifest)?;
-        let window = loop_window(&manifest["transport"], &tempo, sample_rate)?;
-        let timeline = MidiTimeline::prepare(document, &tempo, sample_rate)?;
+        let window = loop_window(&manifest["transport"], tempo, sample_rate)?;
+        let timeline = MidiTimeline::prepare(document, tempo, sample_rate)?;
         let audio = window.is_none() && timeline.audio_slots().next().is_some();
         let loop_releases = window.map(|window| {
             timeline.arrangement_loop_releases_at_sample(
@@ -45,11 +67,30 @@ impl MidiPreview {
             timeline.new_player()
         };
         Ok(Self {
-            timeline,
-            player,
-            loop_releases,
-            input_events,
-            preview: true,
+            edit: PreviewEdit::Midi(Box::new(MidiSchedule {
+                timeline,
+                player,
+                loop_releases,
+                input_events,
+                preview: true,
+            })),
+            sample_rate,
+            tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
+        })
+    }
+
+    pub fn prepare_track_automation(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        target: MixTarget,
+    ) -> Result<Self, RenderError> {
+        let manifest = document.manifest();
+        Ok(Self {
+            edit: PreviewEdit::Mixer {
+                target,
+                curve: Mixer::prepare_track_automation(manifest, target)?,
+                automated: true,
+            },
             sample_rate,
             tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
         })
@@ -58,24 +99,49 @@ impl MidiPreview {
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
     }
+
+    /// A replacement may keep the rollback data only when it edits the same part of the graph.
+    pub fn replaces(&self, previous: &Self) -> bool {
+        match (&self.edit, &previous.edit) {
+            (PreviewEdit::Midi(_), PreviewEdit::Midi(_)) => true,
+            (PreviewEdit::Mixer { target, .. }, PreviewEdit::Mixer { target: old, .. }) => {
+                target == old
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Renderer {
-    /// Install a prepared schedule and return the previous schedule in the same storage.
-    /// Both timelines must describe the same graph and differ only in Arrangement notes.
+    /// Install a staged edit and return the previous data in the same storage.
+    /// The preview must describe the same graph, with only its MIDI schedule or mixer lane edited.
     pub fn swap_midi_preview(&mut self, prepared: &mut MidiPreview) -> bool {
         if prepared.sample_rate != self.sample_rate || prepared.tracks != self.tracks.len() {
             return false;
         }
-        let Some(midi) = &mut self.midi else {
-            return false;
-        };
-        if !midi.can_swap_preview(prepared) || prepared.preview && midi.live.has_pressed_keys() {
-            return false;
-        }
+        match &mut prepared.edit {
+            PreviewEdit::Midi(prepared) => {
+                let Some(midi) = &mut self.midi else {
+                    return false;
+                };
+                if !midi.can_swap_preview(prepared)
+                    || prepared.preview && midi.live.has_pressed_keys()
+                {
+                    return false;
+                }
 
-        midi.swap_preview(prepared, self.position, self.tempo.sample_phase());
-        swap(&mut self.midi_preview, &mut prepared.preview);
-        true
+                midi.swap_preview(prepared, self.position, self.tempo.sample_phase());
+                swap(&mut self.midi_preview, &mut prepared.preview);
+                true
+            }
+            PreviewEdit::Mixer {
+                target,
+                curve,
+                automated,
+            } => self
+                .mixer
+                .swap_automation(*target, curve, automated)
+                .is_ok(),
+        }
     }
 }

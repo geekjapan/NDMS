@@ -2,7 +2,6 @@
 // Freeze and bounce ABI adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-mod blob;
 mod paste;
 
 use std::{
@@ -11,14 +10,16 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use ndms_engine::RenderError;
+use ndms_engine::{
+    RenderError,
+    freeze_blob::{Frozen, MAX_FRAMES, Mapping, Routing, capture_profile, valid_rate},
+};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::{NotaEngine, NotaResult, access, state::Engine};
 
-use self::blob::{Frozen, MAX_FRAMES, Mapping, Routing, capture_profile, valid_rate};
 pub use paste::nota_track_paste_audio_frames;
 
 type PlaybackSource = (usize, Arc<Audio<f64>>, usize);
@@ -375,7 +376,7 @@ pub unsafe extern "C" fn nota_track_freeze_get_state(
         };
         let Some(size) = frozen.size() else { return 0 };
         if !out.is_null() && capacity >= size {
-            let Some(bytes) = frozen.encode(size as usize) else {
+            let Some(bytes) = frozen.encoded() else {
                 return 0;
             };
             unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
@@ -524,7 +525,7 @@ mod tests {
 
         let slowed = ndms_transport::TempoMap::constant(60.0).unwrap();
         let frozen = &state.frozen[&1];
-        let blob = frozen.encode(frozen.size().unwrap() as usize).unwrap();
+        let blob = frozen.encoded().unwrap();
         let reload = Frozen::decode(&blob, rate).unwrap();
         assert_eq!(
             reload.for_playback(&slowed, rate).unwrap().frames,

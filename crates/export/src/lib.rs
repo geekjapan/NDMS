@@ -26,7 +26,9 @@ use codec::Output;
 use peak::TruePeak;
 pub use renderer::ExportRenderer;
 pub use streaming::StreamingEncoder;
-pub use track::{FrozenTrack, bounce_range, freeze_track};
+pub use track::{
+    FreezeRenderer, FrozenTrack, bounce_range, freeze_track, freeze_track_with_progress,
+};
 
 type Frame = [f32; 2];
 
@@ -408,20 +410,13 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         progress: impl FnMut(u64, u64),
         mut write: impl FnMut(&[Frame]) -> Result<(), ExportError>,
     ) -> Result<(), ExportError> {
-        self.render_blocks_with_progress(progress, |renderer, frames| {
+        self.render_blocks(progress, |renderer, frames| {
             renderer.render_block(frames)?;
             write(frames)
         })
     }
 
     fn render_blocks(
-        &mut self,
-        process: impl FnMut(&mut R, &mut [Frame]) -> Result<(), ExportError>,
-    ) -> Result<(), ExportError> {
-        self.render_blocks_with_progress(|_, _| {}, process)
-    }
-
-    fn render_blocks_with_progress(
         &mut self,
         mut progress: impl FnMut(u64, u64),
         mut process: impl FnMut(&mut R, &mut [Frame]) -> Result<(), ExportError>,

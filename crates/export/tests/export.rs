@@ -561,6 +561,73 @@ fn four_track_wav_export_budget() {
 }
 
 #[test]
+fn freeze_captures_a_solo_suppressed_track_and_cancels_before_publication() {
+    use ndms_export::freeze_track_with_progress;
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 2, FRAMES);
+    let mut second_solo = doc.manifest().clone();
+    second_solo["tracks"][1]["solo"] = json!(true);
+    let solo = doc.with_manifest(second_solo).unwrap();
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, RATE)
+            .unwrap()
+            .render(FRAMES, 113)
+            .unwrap()
+            .frames
+    };
+    let original = render(&doc);
+    assert_ne!(render(&solo), original);
+    let cancel = AtomicBool::new(false);
+    let prepare = |doc: &ProjectDocument, rate| Ok(Renderer::prepare(doc, rate)?);
+    let mut progress = Vec::new();
+    let state = freeze_track_with_progress(
+        &solo,
+        0,
+        FRAMES as u64,
+        RATE,
+        &cancel,
+        prepare,
+        |done, total| progress.push((done, total)),
+    )
+    .unwrap()
+    .into_state()
+    .unwrap();
+    let end = FRAMES as u64 + 2 * u64::from(RATE);
+    assert_eq!(progress.first(), Some(&(0, end)));
+    assert_eq!(progress.last(), Some(&(end, end)));
+    assert!(
+        progress
+            .windows(2)
+            .all(|p| p[0].0 <= p[1].0 && p[1].1 == end)
+    );
+    let (printed, reference) = doc.with_plugin_state(state.bytes()).unwrap();
+    let mut saved = printed.manifest().clone();
+    saved["tracks"][0]["frozenState"] = json!(reference);
+    let printed = printed.with_manifest(saved).unwrap();
+    assert_eq!(render(&printed), original);
+    assert!(matches!(
+        freeze_track_with_progress(
+            &printed,
+            0,
+            FRAMES as u64,
+            RATE,
+            &cancel,
+            prepare,
+            |_, _| {}
+        ),
+        Err(ExportError::Invalid(_))
+    ));
+    let result =
+        freeze_track_with_progress(&doc, 0, FRAMES as u64, RATE, &cancel, prepare, |done, _| {
+            if done != 0 {
+                cancel.store(true, Ordering::Release);
+            }
+        });
+    assert!(matches!(result, Err(ExportError::Cancelled)));
+    assert_eq!(render(&doc), original);
+}
+
+#[test]
 fn bounce_captures_pre_fader_and_freeze_preserves_playback_and_edit_state() {
     use ndms_export::{bounce_range, freeze_track};
 

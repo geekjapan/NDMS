@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Resize gestures follow Nota ArrangementView.Sizing.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::BTreeMap;
+
+use super::*;
+
+mod persistence;
+
+const MIN_ROW: f32 = 30.0;
+const MAX_ROW: f32 = 256.0;
+const MIN_HEADER: f32 = 160.0;
+const MAX_HEADER: f32 = 480.0;
+const MIN_LANE: f32 = 240.0;
+pub(super) const SEAM: f32 = 6.0;
+
+pub(super) struct Rows(Vec<f32>);
+
+impl Rows {
+    pub(super) fn new(sizing: &Sizing, outline: &Outline, song: &Song) -> Self {
+        let mut edges = Vec::with_capacity(outline.rows.len() + 1);
+        edges.push(0.0);
+        for &index in &outline.rows {
+            edges.push(edges.last().unwrap() + sizing.height(song.tracks[index].id));
+        }
+        Self(edges)
+    }
+
+    pub(super) fn top(&self, row: usize) -> f32 {
+        self.0[row]
+    }
+
+    pub(super) fn height(&self, row: usize) -> f32 {
+        self.0[row + 1] - self.0[row]
+    }
+
+    pub(super) fn bottom(&self) -> f32 {
+        *self.0.last().unwrap()
+    }
+
+    pub(super) fn index_at(&self, y: f32) -> usize {
+        self.0.partition_point(|&edge| edge <= y).saturating_sub(1)
+    }
+
+    pub(super) fn show(
+        &self,
+        scroll: egui::ScrollArea,
+        ui: &mut Ui,
+        paint_rows: impl FnOnce(&mut Ui, std::ops::Range<usize>, f32),
+    ) -> egui::scroll_area::ScrollAreaOutput<f32> {
+        scroll.show_viewport(ui, |ui, viewport| {
+            ui.set_height(self.bottom());
+            let top = ui.max_rect().top();
+            let count = self.0.len() - 1;
+            let first = self.index_at(viewport.top()).min(count);
+            let end = (self.index_at(viewport.bottom()) + 2).min(count);
+            let visible = Rect::from_x_y_ranges(
+                ui.max_rect().x_range(),
+                top + self.top(first)..=top + self.top(end),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(visible), |ui| {
+                ui.skip_ahead_auto_ids(first);
+                paint_rows(ui, first..end, top);
+            });
+            top
+        })
+    }
+}
+
+pub(super) struct Sizing {
+    header: f32,
+    heights: BTreeMap<TrackId, f32>,
+    gesture: Option<Resize>,
+    changed: bool,
+    managed: bool,
+}
+
+impl Default for Sizing {
+    fn default() -> Self {
+        Self {
+            header: HEADER,
+            heights: BTreeMap::new(),
+            gesture: None,
+            changed: false,
+            managed: false,
+        }
+    }
+}
+
+enum Resize {
+    Header {
+        start: f32,
+        x: f32,
+    },
+    Rows {
+        start: f32,
+        y: f32,
+        targets: Vec<TrackId>,
+        moving_edges: f32,
+    },
+}
+
+impl Sizing {
+    pub(super) fn header_width(&self, available: f32) -> f32 {
+        self.header
+            .min((available - MIN_LANE).max(MIN_HEADER))
+            .min((available - 1.0).max(0.0))
+    }
+
+    fn height(&self, track: TrackId) -> f32 {
+        self.heights.get(&track).copied().unwrap_or(ROW)
+    }
+
+    fn set_header(&mut self, width: f32) -> bool {
+        let width = width.round().clamp(MIN_HEADER, MAX_HEADER);
+        if self.header == width {
+            return false;
+        }
+        self.header = width;
+        self.changed = true;
+        true
+    }
+
+    fn set_heights(&mut self, tracks: &[TrackId], height: f32) -> bool {
+        let mut changed = false;
+        for &track in tracks {
+            if self.height(track) != height {
+                if height == ROW {
+                    self.heights.remove(&track);
+                } else {
+                    self.heights.insert(track, height);
+                }
+                changed = true;
+            }
+        }
+        self.changed |= changed;
+        changed
+    }
+
+    pub(super) fn column_handle(&mut self, ui: &Ui, bounds: Rect, x: f32) {
+        let grip = Rect::from_min_max(
+            pos2(x - SEAM / 2.0, bounds.top()),
+            pos2(x + SEAM / 2.0, bounds.bottom()),
+        );
+        let response = resize_handle(
+            ui,
+            grip,
+            "arrangement-header-width",
+            "Arrangement header width",
+            true,
+        );
+        let changed = if reset(&response) {
+            self.set_header(HEADER)
+        } else if let Some(step) =
+            resize_key(ui, &response, egui::Key::ArrowLeft, egui::Key::ArrowRight)
+        {
+            self.set_header(self.header + step)
+        } else {
+            if response.drag_started_by(egui::PointerButton::Primary)
+                && let Some(pos) = ui.input(|input| input.pointer.press_origin())
+            {
+                self.gesture = Some(Resize::Header {
+                    start: self.header,
+                    x: pos.x,
+                });
+            }
+            false
+        };
+        if changed {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn scroll_resize(&self, ui: &Ui) {
+        if matches!(self.gesture, Some(Resize::Rows { .. }))
+            && ui.input(|input| {
+                input.pointer.primary_down()
+                    && input.pointer.delta().y > 0.0
+                    && input
+                        .pointer
+                        .latest_pos()
+                        .is_some_and(|point| point.y > ui.clip_rect().bottom() - 16.0)
+            })
+        {
+            ui.scroll_with_delta(vec2(0.0, -6.0));
+        }
+    }
+
+    pub(super) fn advance(&mut self, ui: &Ui, row_top: f32) {
+        let Some(gesture) = self.gesture.take() else {
+            return;
+        };
+        let (pos, down, released, cancelled) = ui.input(|input| {
+            (
+                input.pointer.latest_pos(),
+                input.pointer.primary_down(),
+                input.pointer.button_released(egui::PointerButton::Primary),
+                !input.focused || input.key_pressed(egui::Key::Escape),
+            )
+        });
+        if cancelled || (!down && !released) {
+            return;
+        }
+        if let Some(pos) = pos {
+            let changed = match &gesture {
+                Resize::Header { start, x } => self.set_header(start + pos.x - x),
+                Resize::Rows {
+                    start,
+                    y,
+                    targets,
+                    moving_edges,
+                } => {
+                    let height = start + (pos.y - row_top - y) / moving_edges;
+                    self.set_heights(targets, snap_height(height))
+                }
+            };
+            if changed {
+                ui.ctx().request_repaint();
+            }
+        }
+        if down {
+            self.gesture = Some(gesture);
+        }
+    }
+}
+
+impl Arrangement {
+    pub(crate) fn timeline_width(&self, width: f32) -> f32 {
+        (width - self.sizing.header_width(width)).max(1.0)
+    }
+
+    pub(super) fn row_resize_handle(
+        &mut self,
+        ui: &Ui,
+        header: Rect,
+        track: &Track,
+        song: &Song,
+        outline: &Outline,
+        row_top: f32,
+    ) {
+        let grip = Rect::from_min_max(
+            pos2(header.left(), header.bottom() - SEAM),
+            pos2(header.right() - SEAM / 2.0, header.bottom()),
+        );
+        let response = resize_handle(
+            ui,
+            grip,
+            ("arrangement-row-height", track.id),
+            &format!("Arrangement row height for {}", track.title),
+            false,
+        );
+        let step = resize_key(ui, &response, egui::Key::ArrowUp, egui::Key::ArrowDown);
+        let reset = reset(&response);
+        let start_drag = response.drag_started_by(egui::PointerButton::Primary);
+        if !reset && step.is_none() && !start_drag {
+            return;
+        }
+        let selected = self.header_selection(song, outline);
+        let all = start_drag && track.kind != "Return" && ui.input(|input| input.modifiers.alt);
+        let moving_edges = if all {
+            outline.position(track) + 1
+        } else {
+            selected
+                .iter()
+                .position(|&id| id == track.id)
+                .map_or(1, |index| index + 1)
+        };
+        let targets = if all {
+            song.tracks
+                .iter()
+                .filter(|track| track.kind != "Return")
+                .map(|track| track.id)
+                .collect()
+        } else if selected.contains(&track.id) {
+            selected
+        } else {
+            vec![track.id]
+        };
+        let start = self.sizing.height(track.id);
+        if reset || step.is_some() {
+            let height = step.map_or(ROW, |step| (start + step).clamp(MIN_ROW, MAX_ROW));
+            if self.sizing.set_heights(&targets, height) {
+                ui.ctx().request_repaint();
+            }
+        } else if let Some(pos) = ui.input(|input| input.pointer.press_origin()) {
+            self.sizing.gesture = Some(Resize::Rows {
+                start,
+                y: pos.y - row_top,
+                targets,
+                moving_edges: moving_edges as f32,
+            });
+        }
+    }
+}
+
+fn snap_height(height: f32) -> f32 {
+    [30.0, 54.0, 128.0]
+        .into_iter()
+        .find(|preset| (height - preset).abs() <= 4.0)
+        .unwrap_or_else(|| height.round().clamp(MIN_ROW, MAX_ROW))
+}
+
+fn resize_handle(
+    ui: &Ui,
+    grip: Rect,
+    id: impl std::hash::Hash,
+    label: &str,
+    horizontal: bool,
+) -> egui::Response {
+    let response = ui.interact(grip, ui.id().with(id), Sense::click_and_drag());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let tooltip = if horizontal {
+        "Drag or use Left/Right arrows to resize. Double-click or press Enter to reset."
+    } else {
+        "Drag or use Up/Down arrows to resize. Alt-drag resizes all tracks. Double-click or press Enter to reset."
+    };
+    let response = response
+        .on_hover_cursor(if horizontal {
+            egui::CursorIcon::ResizeHorizontal
+        } else {
+            egui::CursorIcon::ResizeVertical
+        })
+        .on_hover_text(tooltip);
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.request_focus();
+    }
+    if response.has_focus() {
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: horizontal,
+                    vertical_arrows: !horizontal,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    let response = crate::workspace_ui::project_focus(ui, response);
+    if response.hovered() || response.dragged() || response.has_focus() {
+        let color = if response.has_focus() {
+            themed(AMBER)
+        } else {
+            themed(MUTED)
+        };
+        let stroke = Stroke::new(2.0, color);
+        if horizontal {
+            ui.painter().vline(grip.center().x, grip.y_range(), stroke);
+        } else {
+            ui.painter()
+                .hline(grip.x_range(), grip.bottom() - 1.0, stroke);
+        }
+    }
+    response
+}
+
+fn reset(response: &egui::Response) -> bool {
+    response.double_clicked()
+        || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
+}
+
+fn resize_key(ui: &Ui, response: &egui::Response, less: egui::Key, more: egui::Key) -> Option<f32> {
+    if !response.has_focus() {
+        return None;
+    }
+    let step = ui.input_mut(|input| {
+        let modifiers = egui::Modifiers::NONE;
+        if input.consume_key(modifiers, less) {
+            Some(-8.0)
+        } else if input.consume_key(modifiers, more) {
+            Some(8.0)
+        } else {
+            None
+        }
+    });
+    if step.is_some() {
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    step
+}

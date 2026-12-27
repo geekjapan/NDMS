@@ -110,6 +110,14 @@ pub(crate) enum ClipStyle {
     Tinted,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum WaveformStyle {
+    #[default]
+    Smooth,
+    Solid,
+    Bars,
+}
+
 pub(crate) const SCALES: [u16; 5] = [75, 100, 125, 150, 200];
 pub(crate) const TEXT_STEPS: [(i8, &str); 4] = [
     (-1, "Smaller"),
@@ -127,6 +135,7 @@ pub(crate) struct Appearance {
     pub(crate) accent: Accent,
     pub(crate) custom_accent: [u8; 3],
     pub(crate) clip_style: ClipStyle,
+    pub(crate) waveform_style: WaveformStyle,
     pub(crate) scale: u16,
     pub(crate) text_step: i8,
 }
@@ -140,6 +149,7 @@ impl Default for Appearance {
             accent: Accent::Orange,
             custom_accent: [169, 141, 245],
             clip_style: ClipStyle::FollowLook,
+            waveform_style: WaveformStyle::Smooth,
             scale: 100,
             text_step: 0,
         }
@@ -184,6 +194,7 @@ impl Appearance {
 thread_local! {
     static COLORS: RefCell<BTreeMap<[u8; 4], Color32>> = const { RefCell::new(BTreeMap::new()) };
     static TEXT_STEP: Cell<i8> = const { Cell::new(0) };
+    static WAVEFORM_STYLE: Cell<WaveformStyle> = const { Cell::new(WaveformStyle::Smooth) };
     static SOLID_CLIPS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -199,9 +210,14 @@ pub(crate) fn solid_clips() -> bool {
     SOLID_CLIPS.get()
 }
 
+pub(crate) fn waveform_style() -> WaveformStyle {
+    WAVEFORM_STYLE.get()
+}
+
 pub(super) fn wear(look: bool, appearance: Appearance, palette: Option<Palette>) {
     TEXT_STEP.set(appearance.text_step);
     SOLID_CLIPS.set(appearance.solid_clips(look));
+    WAVEFORM_STYLE.set(appearance.waveform_style);
     COLORS.with_borrow_mut(|colors| {
         colors.clear();
         if let Some(palette) = palette {

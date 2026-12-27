@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    MixerError, NodeId,
+    MixTarget, MixerError, NodeId,
     automation::{Automation, Control, ParameterLane, ParameterTarget},
     pan::PanLaw,
 };
@@ -427,6 +427,29 @@ pub fn rack_path(row: &Value) -> Result<Option<(usize, usize)>, MixerError> {
         ))),
         _ => invalid("rack child path"),
     }
+}
+
+pub(crate) fn track_automation(doc: &Value, target: MixTarget) -> Result<Automation, MixerError> {
+    let (id, target) = match target {
+        MixTarget::Volume(id) => (id, 0),
+        MixTarget::Pan(id) => (id, 1),
+    };
+    let NodeId::Track(index) = id else {
+        return invalid("track automation target");
+    };
+    let track = list(doc, "tracks")?
+        .get(index)
+        .ok_or_else(|| MixerError::InvalidSetting("track automation target".into()))?;
+    let mut curve = Automation::default();
+    for lane in list(track, "automation")? {
+        if setting::<i64>(lane, "target", 0)? == target {
+            let candidate = read_curve(lane, "points")?;
+            if candidate.is_active() {
+                curve = candidate;
+            }
+        }
+    }
+    Ok(curve)
 }
 
 fn read_curve(node: &Value, key: &str) -> Result<Automation, MixerError> {

@@ -10,6 +10,7 @@ mod downloads;
 mod edit_grid;
 mod editor;
 mod files;
+mod freeze;
 #[cfg(target_os = "macos")]
 mod mac_quit;
 mod mcp_host;
@@ -89,6 +90,7 @@ impl Workspace {
         let session = ProjectSession::new(document);
         let song = Song::read(&session, &assets);
         let mut arrangement = Arrangement::default();
+        arrangement.load_layout(session.document().root(), &song);
         if let Some(track) = song.tracks.first() {
             arrangement.select(track.id);
         }
@@ -212,6 +214,8 @@ enum Action {
     },
     Export,
     CancelExport,
+    TrackFreeze(ndms_session::Stamp, freeze::Edit, Vec<TrackId>),
+    CancelFreeze,
     ForgetCustomApprovals,
     OpenMcp,
     OpenRemote,
@@ -393,6 +397,7 @@ struct Desktop {
     articulation: editor::articulation::Panel,
     notice: Option<Notice>,
     export: Option<files::ExportJob>,
+    freeze: Option<freeze::Job>,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
@@ -555,6 +560,7 @@ impl Desktop {
             articulation: Default::default(),
             notice: None,
             export: None,
+            freeze: None,
             export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
@@ -671,6 +677,7 @@ impl Desktop {
             self.pending_binary = None;
         }
         self.export = None;
+        self.freeze = None;
         self.export_form = None;
         self.after_export = None;
         self.analysis.discard_conversion();
@@ -744,6 +751,11 @@ impl Desktop {
             if self.after_export.is_none() {
                 self.modal = Some(Modal::ExportBeforeTransition(transition));
             }
+            return;
+        }
+        if let Some(job) = &mut self.freeze {
+            job.cancel();
+            job.transition.get_or_insert(transition);
             return;
         }
         if self.dirty() || self.device_editor.has_plugin_editor() {
@@ -881,7 +893,10 @@ impl Desktop {
             self.error("Could not save working copy", "The destination changed.");
             return false;
         };
-        if !workspace.session.is_dirty() && !self.studio.routing_layout_changed() {
+        if !workspace.session.is_dirty()
+            && !self.studio.routing_layout_changed()
+            && !workspace.arrangement.layout_changed()
+        {
             self.status("No unsaved changes");
             return true;
         }
@@ -1142,6 +1157,7 @@ impl Desktop {
                 workspace.refresh();
                 self.playback.update_graph(ctx, &workspace.session);
                 let layout = self.studio.save_routing_layout(&workspace.session);
+                let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
                 self.reset_connections();
                 let title = files::title(&path);
                 self.remember(path);
@@ -1153,6 +1169,12 @@ impl Desktop {
                 if let Err(error) = layout {
                     self.error(
                         "Project saved, but routing layout could not be saved",
+                        error,
+                    );
+                }
+                if let Err(error) = arrangement_layout {
+                    self.error(
+                        "Project saved, but Arrangement layout could not be saved",
                         error,
                     );
                 }
@@ -1188,10 +1210,12 @@ impl Desktop {
             .then(|| RoutingEdit::before(&workspace.session));
         match edit(&mut workspace.session) {
             Ok(stamp) if stamp != previous => {
-                let change = if routing.is_some_and(|before| before.matches(&workspace.session)) {
-                    GraphChange::Routing
-                } else {
-                    GraphChange::Replace
+                let change = match routing {
+                    Some(before) if before.matches(&workspace.session) => GraphChange::Routing,
+                    Some(before) => before
+                        .resized_session_slot(&workspace.session)
+                        .map_or(GraphChange::Replace, GraphChange::SessionSlotLength),
+                    None => GraphChange::Replace,
                 };
                 self.revision_changed_for_graph(ctx, change);
             }
@@ -1252,6 +1276,9 @@ impl Desktop {
     }
 
     fn play_ready(&self) -> bool {
+        if self.freeze.is_some() {
+            return false;
+        }
         self.workspace.as_ref().is_some_and(|workspace| {
             workspace.can_play()
                 || (workspace.end_beat() > 0.0
@@ -1687,6 +1714,32 @@ impl Desktop {
         }
     }
 
+    fn follow_arm_selection(&mut self, ctx: &Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let selected = workspace.selected_track();
+        let previous =
+            std::mem::replace(&mut workspace.arrangement.followed_arm_selection, selected);
+        if previous == selected
+            || self.show_welcome
+            || !self.settings.current.arm_on_select
+            || self.recording.busy()
+            || self.pending_project_save.is_some()
+        {
+            return;
+        }
+        let Some(track) = selected else {
+            return;
+        };
+        let stamp = workspace.session.stamp();
+        let commands =
+            mixer::group_link::GroupLinks::read(&workspace.session).follow_selection(track);
+        if !commands.is_empty() {
+            self.edit(ctx, |session| session.apply(stamp, &commands));
+        }
+    }
+
     fn show_selection_detail(&mut self, detail: arrangement::SelectionDetail, ctx: &Context) {
         let explicit = matches!(detail, arrangement::SelectionDetail::Open);
         if !explicit && !self.settings.current.open_detail_on_select {
@@ -1716,6 +1769,12 @@ impl Desktop {
         {
             self.stop_slot_capture(None);
             self.playback.stop();
+            return;
+        }
+        if self.recording.arrangement_count_in_transport()
+            && matches!(action, Action::Stop | Action::PlayStop)
+        {
+            self.recording_action(record::RecordingAction::Stop, ctx);
             return;
         }
         if self.recording.capturing()
@@ -1761,10 +1820,11 @@ impl Desktop {
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::ForgetCustomApprovals => {
                 let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-                if self.playback.forget_custom_approvals(session)
-                    && let Some(export) = &self.export
-                {
-                    export.cancel();
+                if self.playback.forget_custom_approvals(session) {
+                    self.cancel_freeze();
+                    if let Some(export) = &self.export {
+                        export.cancel();
+                    }
                 }
                 self.device_editor
                     .receive_custom_notice(Ok(Some(custom_devices::Notice::Forgotten)));
@@ -1801,6 +1861,10 @@ impl Desktop {
                     self.modal = Some(Modal::Export(workspace_ui::ExportForm::new(workspace)));
                 }
             }
+            Action::TrackFreeze(stamp, edit, tracks) => {
+                self.edit_track_freeze(ctx, stamp, edit, tracks);
+            }
+            Action::CancelFreeze => self.cancel_freeze(),
             Action::CancelExport => {
                 if self.after_export.is_none() {
                     self.cancel_export(None);
@@ -1886,6 +1950,9 @@ impl Desktop {
                         .approve_hosted(&workspace.session, approval.clone())
                     {
                         Ok(()) => {
+                            if let Some(job) = &self.freeze {
+                                job.cancel();
+                            }
                             self.device_editor.confirm_hosted_processing(&approval);
                             self.playback.update_graph(ctx, &workspace.session);
                             self.status(format!("Plug-in approved for this session: {plugin}"));
@@ -1920,7 +1987,12 @@ impl Desktop {
                         enabled,
                     );
                     match result {
-                        Ok(()) => self.playback.update_graph(ctx, &workspace.session),
+                        Ok(()) => {
+                            if let Some(job) = &self.freeze {
+                                job.cancel();
+                            }
+                            self.playback.update_graph(ctx, &workspace.session);
+                        }
                         Err(error) => self.error("Could not change master plug-in approval", error),
                     }
                 }
@@ -1945,7 +2017,7 @@ impl Desktop {
                 self.open_palette_transform(stamp, clip, name, ctx);
             }
             Action::RunPaletteTool(action) => {
-                if self.palette_available() {
+                if self.palette_available() && !self.recording.busy() {
                     self.scripts_visible = true;
                     let id = egui::Id::new("Scripts").with("collapsing");
                     let mut state =
@@ -2482,6 +2554,7 @@ impl Desktop {
         if self.modal.is_some()
             || self.recording.busy()
             || self.export.is_some()
+            || self.freeze.is_some()
             || self.after_export.is_some()
         {
             self.playback.withdraw_device_action();
@@ -2521,6 +2594,7 @@ impl Desktop {
             ctx,
         );
         self.tick_export(ctx);
+        self.tick_freeze(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_consolidation(ctx);
@@ -2764,6 +2838,14 @@ impl Desktop {
                         ],
                     ));
                 }
+                if input.focused
+                    && !popup_open
+                    && !self.exit_approved
+                    && shortcuts.consume(input, RetryTake)
+                    && self.recording.can_retry_take()
+                {
+                    actions.push(Action::Recording(record::RecordingAction::RetryTake));
+                }
                 if input.focused && !popup_open && shortcuts.consume(input, LoopRecordMode) {
                     actions.push(Action::Recording(record::RecordingAction::SetLoopMode {
                         replace: !self.recording.loop_record_replace(),
@@ -2927,10 +3009,21 @@ impl eframe::App for Desktop {
                 let result = session
                     .ok_or_else(|| "This project has been closed.".to_owned())
                     .and_then(|session| self.playback.apply_custom_action(session, action));
-                if matches!(result, Ok(Some(custom_devices::Notice::Revoked(_))))
-                    && let Some(export) = &self.export
-                {
-                    export.cancel();
+                if matches!(
+                    result,
+                    Ok(Some(
+                        custom_devices::Notice::Approved { .. }
+                            | custom_devices::Notice::Revoked(_)
+                    ))
+                ) {
+                    if let Some(job) = &self.freeze {
+                        job.cancel();
+                    }
+                    if let Some(export) = &self.export
+                        && matches!(result, Ok(Some(custom_devices::Notice::Revoked(_))))
+                    {
+                        export.cancel();
+                    }
                 }
                 self.device_editor.receive_custom_notice(result);
             }
@@ -2971,6 +3064,7 @@ impl eframe::App for Desktop {
         for action in actions {
             self.dispatch(action, ctx);
         }
+        self.follow_arm_selection(ctx);
         if let Some(storage) = frame.storage_mut()
             && self.playback.save_custom_approvals(storage)
         {
@@ -3058,6 +3152,7 @@ impl eframe::App for Desktop {
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {
         self.analysis.discard_conversion();
+        self.freeze = None;
         self.playback.replace_project();
         self.reset_connections();
         if let Some(export) = self.export.take() {

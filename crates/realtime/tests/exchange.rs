@@ -2643,3 +2643,72 @@ fn first_callback_captures_synchronous_scene_tempo_only_for_a_live_pass() {
         assert_eq!(control.session_event_loss(), 0);
     }
 }
+
+#[test]
+fn midi_slot_length_publication_preserves_active_phase_and_pending_launch_without_heap_work() {
+    let prepare = |length| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "sceneCount":2,
+                "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
+                    {"scene":0,"quant":0,"lengthBeats":length,"notes":[{"pitch":60,"length":0.125}]},
+                    {"scene":1,"quant":2,"lengthBeats":1.0,"notes":[{"pitch":64,"length":0.125}]}
+                ]}]
+            }))
+            .unwrap();
+        Renderer::prepare(&doc, RATE).unwrap()
+    };
+    let (mut control, mut audio) = connect(prepare(0.5), FIRST);
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    let mut pcm = [[0.; 2]; 256];
+    for _ in 0..35 {
+        audio.process(&mut pcm);
+    }
+    audio.process(&mut pcm[..40]);
+    let queued = control.queue_slot(FIRST, 0, 1).unwrap();
+    audio.process(&mut []);
+    let outcome = std::iter::from_fn(|| control.poll_session_receipt())
+        .find(|receipt| receipt.id == queued)
+        .unwrap()
+        .outcome;
+    assert_eq!(
+        outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 1,
+            frame: 48_000
+        }
+    );
+
+    for (number, length, phase) in [(1, 0.25, 125), (2, 0.5, 376)] {
+        let stamp = revision(number);
+        control
+            .publish_session_slot_length(stamp, prepare(length), (0, 0))
+            .unwrap();
+        let request = control.read_slot(stamp, 0).unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut pcm[..24])), (0, 0));
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, request);
+        assert!(matches!(receipt.outcome, SessionOutcome::SlotState {
+            track:0, pending:Some(1), active:Some(0), position_millibeats:Some(actual), ..
+        } if actual == phase));
+    }
+    for _ in 0..153 {
+        audio.process(&mut pcm);
+    }
+    let stamp = revision(2);
+    let request = control.read_slot(stamp, 0).unwrap();
+    audio.process(&mut []);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, request);
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::SlotState {
+            track: 0,
+            pending: None,
+            active: Some(1),
+            ..
+        }
+    ));
+}

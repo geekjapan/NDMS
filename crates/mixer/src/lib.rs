@@ -785,6 +785,26 @@ impl Mixer {
         Ok(())
     }
 
+    /// Read the rendered Volume or Pan lane from a staged document.
+    pub fn prepare_track_automation(
+        manifest: &serde_json::Value,
+        target: MixTarget,
+    ) -> Result<Automation, MixerError> {
+        manifest::track_automation(manifest, target)
+    }
+
+    /// Swap a prepared lane without allocating or changing remote touches or manual overrides.
+    pub fn swap_automation(
+        &mut self,
+        target: MixTarget,
+        curve: &mut Automation,
+        automated: &mut bool,
+    ) -> Result<(), AutomationError> {
+        std::mem::swap(&mut self.control(target)?.curve, curve);
+        std::mem::swap(&mut self.graph.automated, automated);
+        Ok(())
+    }
+
     pub fn automation(&mut self, target: MixTarget) -> Result<&Automation, AutomationError> {
         Ok(&self.control(target)?.curve)
     }

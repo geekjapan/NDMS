@@ -19,6 +19,7 @@ use crate::{
 mod consolidate;
 mod note_split;
 mod note_transform;
+mod pitch_expression;
 
 // A candidate shares stable IDs with its base until an edit changes the layout.
 pub(crate) struct CandidateIds {
@@ -640,13 +641,12 @@ impl<'a> Candidate<'a> {
                 let (position, index) = self.note_position(*note)?;
                 let current = &self.clip(position)["notes"][index];
                 validate_span(current["start"].as_f64().unwrap_or(0.), *length)?;
-                validate_note_expression_length(current, *length)?;
                 self.edit_notes(
                     position,
-                    NoteEdit::Field {
+                    NoteEdit::Resize {
                         index,
-                        key: "length",
-                        value: json!(length),
+                        length: *length,
+                        seconds_per_beat: pitch_expression::seconds_per_beat(&self.manifest),
                     },
                 )?;
             }
@@ -817,6 +817,31 @@ impl<'a> Candidate<'a> {
                 Some(index) => crate::hosted::insert(self, *track, *index, *plugin_id, Some(name))?,
                 None => crate::hosted::insert_instrument(self, *track, *plugin_id, Some(name))?,
             },
+            SetTrackFreeze { track, state } => {
+                let index = self.track_index(*track)?;
+                let row = &self.tracks()[index];
+                if let Some(state) = state {
+                    if !matches!(row["type"].as_i64().unwrap_or(0), 0 | 1)
+                        || row["instrument"]["builtinKind"].as_i64() == Some(19)
+                        || row["instrument"]["kind"].as_i64() == Some(19)
+                        || !row["frozenState"].is_null()
+                    {
+                        return Err(SessionError::InvalidEdit("track cannot be frozen"));
+                    }
+                    let reference = self.stage_tracked_state(state.bytes())?;
+                    self.track_mut(*track)?["frozenState"] = Value::String(reference);
+                } else {
+                    let reference = row["frozenState"]
+                        .as_str()
+                        .ok_or(SessionError::InvalidEdit("track is not frozen"))?
+                        .to_owned();
+                    self.state_prune_candidates.insert(reference);
+                    self.track_mut(*track)?
+                        .as_object_mut()
+                        .ok_or(SessionError::MalformedField("track"))?
+                        .remove("frozenState");
+                }
+            }
             SetHostedPluginState {
                 device,
                 expected_state,
@@ -824,6 +849,28 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
             }
+            GenerateNoteVibrato {
+                clip,
+                notes,
+                depth_cents,
+                rate_hz,
+                phase,
+                delay_ms,
+                fade_ms,
+                replace_bend,
+            } => pitch_expression::generate(
+                self,
+                *clip,
+                notes,
+                pitch_expression::ManualVibrato {
+                    rate: *rate_hz,
+                    depth: *depth_cents,
+                    phase: *phase,
+                    delay: *delay_ms / 1000.0,
+                    fade: *fade_ms / 1000.0,
+                },
+                *replace_bend,
+            )?,
             SetNoteExpression {
                 note,
                 dimension,
@@ -1545,6 +1592,16 @@ enum NoteEdit<'a> {
         dimension: ExpressionDimension,
         points: &'a [[f64; 2]],
     },
+    Vibrato {
+        index: usize,
+        settings: pitch_expression::ManualVibrato,
+        curve: &'a Value,
+    },
+    Resize {
+        index: usize,
+        length: f64,
+        seconds_per_beat: f64,
+    },
 }
 
 enum NoteIdentityChange {
@@ -1563,6 +1620,8 @@ impl NoteEdit<'_> {
             | Self::Duplicate { index, .. }
             | Self::Split { index, .. }
             | Self::Delete { index }
+            | Self::Vibrato { index, .. }
+            | Self::Resize { index, .. }
             | Self::Expression { index, .. } => Some(*index),
         }
     }
@@ -1615,6 +1674,25 @@ impl NoteEdit<'_> {
             Self::Delete { index } => {
                 notes.remove(index);
                 Ok(NoteIdentityChange::Delete(index))
+            }
+            Self::Vibrato {
+                index,
+                settings,
+                curve,
+            } => {
+                pitch_expression::store(&mut notes[index], settings, curve)?;
+                Ok(NoteIdentityChange::Keep)
+            }
+            Self::Resize {
+                index,
+                length,
+                seconds_per_beat,
+            } => {
+                let note = &mut notes[index];
+                pitch_expression::resize(note, length, seconds_per_beat)?;
+                validate_note_expression_length(note, length)?;
+                set_number(note, "length", length, 0.0)?;
+                Ok(NoteIdentityChange::Keep)
             }
             Self::Expression {
                 index,

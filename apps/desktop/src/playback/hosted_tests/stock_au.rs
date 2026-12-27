@@ -62,7 +62,7 @@ fn prepare(
         Vec::new(),
         GraphDestination::Publish {
             beat: 0.0,
-            keep_session: false,
+            change: crate::playback::GraphChange::Replace,
         },
     )?;
     let (prepared, result) = request.result.recv_timeout(HOST_WAIT * 2)?;

@@ -8,7 +8,7 @@ use ndms_session::Command;
 use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::GridTarget;
-use crate::settings::{Language, Preferences, Shortcut};
+use crate::settings::{ConnectionPage, Language, Preferences, Shortcut};
 use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, files, mixer};
@@ -166,6 +166,7 @@ impl Desktop {
         }
         if self.modal.is_none()
             && self.export.is_none()
+            && self.freeze.is_none()
             && let Some(path) = self.analysis.show(
                 ctx,
                 &mut self.analysis_visible,
@@ -199,7 +200,8 @@ impl Desktop {
             let can_switch = !self.playback.playing
                 && !self.playback.preparing
                 && !self.recording.busy()
-                && self.export.is_none();
+                && self.export.is_none()
+                && self.freeze.is_none();
             let previous = self.settings.current.stream_wav;
             self.settings_window(ctx, can_switch, actions);
             self.playback.set_lookahead(self.settings.current.lookahead);
@@ -210,6 +212,14 @@ impl Desktop {
                     ws.assets.set_streaming(enabled, ws.session.document(), ctx);
                 }
             }
+        }
+        if self.modal.is_none()
+            && !self.operation_modal_active()
+            && self
+                .playback
+                .show_dsp_monitor(ctx, self.settings.preview().language)
+        {
+            actions.push(Action::DeviceWindow);
         }
         self.show_palette(ctx, actions);
         self.dialog(ctx, actions);
@@ -465,6 +475,23 @@ impl Desktop {
                         && !self.show_welcome
                     {
                         ui.menu_button(tr("Transport"), |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.current.arm_on_select,
+                                    tr("Auto-arm selected track"),
+                                )
+                                .changed()
+                            {
+                                ui.close();
+                            }
+                            menu(
+                                ui,
+                                tr("Discard and retry take"),
+                                &self.settings.current.label(ctx, Shortcut::RetryTake),
+                                self.recording.can_retry_take(),
+                                Action::Recording(crate::record::RecordingAction::RetryTake),
+                                actions,
+                            );
                             menu(
                                 ui,
                                 tr("Switch MIDI loop recording mode"),
@@ -645,7 +672,7 @@ impl Desktop {
         )
         .is_empty();
         let overrides = workspace.session.has_automation_overrides();
-        let stacked = ctx.available_rect().width() < if overrides { 1640.0 } else { 1440.0 };
+        let stacked = ctx.available_rect().width() < if overrides { 1720.0 } else { 1520.0 };
         egui::TopBottomPanel::top("transport")
             .exact_height(if stacked { 86.0 } else { 68.0 })
             .frame(panel(
@@ -805,6 +832,7 @@ impl Desktop {
                                     click_disabled,
                                     actions,
                                 );
+                                self.playback.dsp_meter(ui, language);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .toggle_value(&mut self.show_inspector, tr("Inspector"))
@@ -856,6 +884,7 @@ impl Desktop {
         let tr = |s: &'static str| language.text(s);
         let session_can_start =
             self.view == View::Session && !self.playback.playing && self.play_ready();
+        let freeze_availability = self.freeze_availability();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -1000,9 +1029,9 @@ impl Desktop {
                                 .on_hover_text(tr("Fit project to timeline"))
                                 .clicked()
                             {
-                                workspace
-                                    .arrangement
-                                    .fit(workspace.song.end_beat, ui.max_rect().width() - 204.0);
+                                let width =
+                                    workspace.arrangement.timeline_width(ui.max_rect().width());
+                                workspace.arrangement.fit(workspace.song.end_beat, width);
                             }
                             if ui
                                 .add_sized([28.0, 27.0], quiet_button("+"))
@@ -1035,6 +1064,7 @@ impl Desktop {
                 workspace.arrangement.grid_settings = self.settings.current.arrangement_grid;
                 workspace.arrangement.phrase_bars = self.settings.preview().phrase_bars;
                 workspace.arrangement.show_time = self.settings.current.transport_show_time;
+                workspace.arrangement.freeze_availability = freeze_availability;
                 let input = workspace.arrangement.show(
                     ui,
                     &workspace.session,
@@ -1061,6 +1091,9 @@ impl Desktop {
                 }
                 if let Some((edit, tracks)) = input.track_edit {
                     actions.push(Action::TrackEdit(stamp, edit, tracks));
+                }
+                if let Some((edit, tracks)) = input.track_freeze {
+                    actions.push(Action::TrackFreeze(stamp, edit, tracks));
                 }
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);
@@ -2045,11 +2078,16 @@ impl Desktop {
     }
 
     fn settings_window(&mut self, ctx: &Context, can_switch: bool, actions: &mut Vec<Action>) {
-        let mcp = &mut self.mcp;
-        let can_start = self.workspace.is_some();
-        self.settings.show(ctx, can_switch, |ui, language| {
-            mcp.show(ui, can_start, language, actions);
-        });
+        let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        self.settings
+            .show(ctx, can_switch, |page, ui, language| match page {
+                ConnectionPage::Remote => {
+                    if let Some(action) = self.remote.show(ui, session) {
+                        actions.push(Action::Remote(action));
+                    }
+                }
+                ConnectionPage::Mcp => self.mcp.show(ui, session.is_some(), language, actions),
+            });
     }
 
     fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -2265,6 +2303,7 @@ impl Desktop {
         }
         let Some(modal) = self.modal.take() else {
             self.show_export_progress(ctx, actions);
+            self.show_freeze_progress(ctx, actions);
             return;
         };
         let language = self.settings.preview().language;
@@ -2549,6 +2588,8 @@ impl Desktop {
     fn render_block_reason(&self) -> &'static str {
         if self.export.is_some() {
             "A WAV export is in progress"
+        } else if self.freeze.is_some() {
+            "Freezing tracks…"
         } else if self.analysis.converting() {
             "Audio conversion is in progress"
         } else {

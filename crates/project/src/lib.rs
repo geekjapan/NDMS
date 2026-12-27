@@ -19,6 +19,7 @@ mod scripting;
 mod soundfont;
 pub use soundfont::ImportedSoundFont;
 mod staged_state;
+pub use staged_state::MAX_STATE_BYTES;
 
 pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;

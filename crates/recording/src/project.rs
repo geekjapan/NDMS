@@ -84,8 +84,12 @@ impl Recording {
                     .event_range(first, first + frame_count)
                     .iter()
                     .filter_map(|event| match *event {
-                        Event::Midi { frame, event } if event.track == plan.track_index => {
-                            Some((frame - first, event.channel, event.kind))
+                        Event::Midi {
+                            frame,
+                            pickup_frames: None,
+                            event,
+                        } if event.track == plan.track_index => {
+                            Some((i128::from(frame - first), event.channel, event.kind))
                         }
                         _ => None,
                     });
@@ -359,8 +363,14 @@ impl Recording {
                 let end = start + take.frame_count;
                 let range = self.event_range(start, end);
                 let midi = range.iter().filter_map(|event| match *event {
-                    Event::Midi { frame, event } if event.track == route.track => {
-                        Some((frame - start, event.channel, event.kind))
+                    Event::Midi {
+                        frame,
+                        pickup_frames,
+                        event,
+                    } if event.track == route.track => {
+                        let offset = pickup_frames
+                            .map_or(i128::from(frame - start), |frames| -i128::from(frames));
+                        Some((offset, event.channel, event.kind))
                     }
                     _ => None,
                 });
@@ -388,8 +398,9 @@ impl Recording {
             let song_start = messages
                 .iter()
                 .filter(|message| !message.is_empty())
-                .map(|message| timeline.beat(message.start_frame))
-                .fold(cue, f64::min);
+                .map(|message| timeline.beat(message.start_frame) + message.first_offset(timeline))
+                .fold(cue, f64::min)
+                .max(0.0);
             let song_end = takes[first..]
                 .iter()
                 .map(|take| timeline.beat(take.start_frame + take.frame_count))
@@ -412,10 +423,9 @@ impl Recording {
             let start = clip["startBeat"].as_f64().unwrap_or(0.0);
             let clip_start = start.min(song_start);
             if clip_start < start {
-                shift_midi_clip_content(clip, start - clip_start);
-                clip["startBeat"] = json!(clip_start);
+                RecordedPass::extend_midi_clip_left(clip, clip_start);
             }
-            let length = clip["lengthBeats"].as_f64().unwrap_or(0.0) + start - clip_start;
+            let length = clip["lengthBeats"].as_f64().unwrap_or(0.0);
             clip["lengthBeats"] = json!(length.max(song_end - clip_start));
             for message in &messages {
                 let offset = timeline.beat(message.start_frame) - clip_start;
@@ -586,29 +596,6 @@ pub fn select_saved_audio_take(
     Ok(preview.document().clone())
 }
 
-fn shift_midi_clip_content(clip: &mut Value, delta: f64) {
-    for (field, position) in [("notes", "start"), ("events", "beat")] {
-        if let Some(items) = clip[field].as_array_mut() {
-            for item in items {
-                if let Some(beat) = item[position].as_f64() {
-                    item[position] = json!(beat + delta);
-                }
-            }
-        }
-    }
-    if let Some(controllers) = clip["controllers"].as_array_mut() {
-        for curve in controllers {
-            if let Some(beats) = curve["beats"].as_array_mut() {
-                for beat in beats {
-                    if let Some(value) = beat.as_f64() {
-                        *beat = json!(value + delta);
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct TempoAnchor {
     frame: u64,
@@ -644,6 +631,15 @@ impl Timeline {
         match self.anchors[..index].last() {
             Some(anchor) => anchor.beat_at(frame, self.rate),
             None => self.map.frame_to_beat(frame, self.rate),
+        }
+    }
+
+    fn midi_beat(&self, start: u64, offset: i128) -> f64 {
+        if offset >= 0 {
+            self.beat(start + offset as u64)
+        } else {
+            let beat = self.beat(start);
+            beat + offset as f64 * self.map.bpm_at(beat) / (60.0 * f64::from(self.rate))
         }
     }
 
@@ -767,7 +763,7 @@ type NoteKey = (u8, u8, u64);
 #[derive(Default)]
 struct MidiPlacement {
     notes: Vec<Value>,
-    controllers: BTreeMap<(u8, u8), BTreeMap<u64, f64>>,
+    controllers: BTreeMap<(u8, u8), BTreeMap<i128, f64>>,
     events: Vec<Value>,
     start_frame: u64,
     frame_count: u64,
@@ -776,6 +772,24 @@ struct MidiPlacement {
 impl MidiPlacement {
     fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.controllers.is_empty() && self.events.is_empty()
+    }
+
+    fn first_offset(&self, timeline: &Timeline) -> f64 {
+        let first_note = self.notes.first().and_then(|note| note["start"].as_f64());
+        let first_event = self.events.first().and_then(|event| event["beat"].as_f64());
+        let first_controller = self
+            .controllers
+            .values()
+            .filter_map(|points| points.keys().next())
+            .min()
+            .map(|&frame| {
+                timeline.midi_beat(self.start_frame, frame) - timeline.beat(self.start_frame)
+            });
+        first_note
+            .into_iter()
+            .chain(first_event)
+            .chain(first_controller)
+            .fold(0.0, f64::min)
     }
 
     fn add_to_clip(
@@ -792,7 +806,11 @@ impl MidiPlacement {
                 continue;
             }
             let mut note = note.clone();
-            note["start"] = json!(local.max(0.));
+            note["start"] = json!(if played_length.is_some() {
+                local.max(0.)
+            } else {
+                local
+            });
             if let Some(end) = played_length {
                 let length = note["length"].as_f64().expect("recorded note duration");
                 note["length"] = json!(length.min(end - local.max(0.)));
@@ -801,7 +819,7 @@ impl MidiPlacement {
         }
         for (&(channel, ctl), points) in &self.controllers {
             let start = timeline.beat(self.start_frame);
-            let to_beat = |frame| offset + (timeline.beat(self.start_frame + frame) - start);
+            let to_beat = |frame| offset + (timeline.midi_beat(self.start_frame, frame) - start);
             let mut moved = points
                 .iter()
                 .filter_map(|(&frame, &value)| {
@@ -827,7 +845,7 @@ impl MidiPlacement {
                 run,
                 ctl,
                 moved,
-                played_length.unwrap_or_else(|| to_beat(self.frame_count)),
+                played_length.unwrap_or_else(|| to_beat(i128::from(self.frame_count))),
             )?;
         }
         for event in &self.events {
@@ -844,7 +862,7 @@ impl MidiPlacement {
 }
 
 struct Held {
-    start: u64,
+    start: i128,
     velocity: u8,
     articulation: Option<u16>,
     expression: [Vec<f64>; 3],
@@ -858,13 +876,13 @@ struct MidiFold {
 
 fn fold_midi(
     state: &mut MidiFold,
-    events: impl Iterator<Item = (u64, u8, MidiEventKind)>,
+    events: impl Iterator<Item = (i128, u8, MidiEventKind)>,
     take: &Take,
     timeline: &Timeline,
     next_pass: bool,
 ) -> MidiPlacement {
     let MidiFold { held, articulation } = state;
-    let beat = |offset| timeline.beat(take.start_frame + offset);
+    let beat = |offset| timeline.midi_beat(take.start_frame, offset);
     let start_beat = beat(0);
     let mut placement = MidiPlacement {
         start_frame: take.start_frame,
@@ -989,8 +1007,9 @@ fn fold_midi(
             };
             held.insert(key, carry);
         }
-        if !next_pass || beat(take.frame_count) - beat(note.start) >= 1.0 / 64.0 {
-            finish(&mut placement.notes, key, note, take.frame_count, 0);
+        let end = i128::from(take.frame_count);
+        if !next_pass || beat(end) - beat(note.start) >= 1.0 / 64.0 {
+            finish(&mut placement.notes, key, note, end, 0);
         }
     }
     placement.notes.sort_by(|left, right| {

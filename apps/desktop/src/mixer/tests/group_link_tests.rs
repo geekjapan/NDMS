@@ -203,3 +203,102 @@ fn arrangement_group_context_menu_edits_the_shared_link_flag() {
     assert!(checked(&linked, "Link tracks in Outer"));
     assert!(checked(&linked, "Arrangement link tracks in Outer"));
 }
+
+#[test]
+fn f0377_arrangement_arm_uses_shared_linked_buttons_and_one_undo() {
+    let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
+    dock.app.show_mixer = false;
+    let output = dock.frame(vec![]);
+    assert!(!checked(&output, "Arrangement arm Lead"));
+    assert!(has_node(&output, "Arrangement arm Audio"));
+    assert!(!has_node(&output, "Arrangement arm Outer"));
+    assert!(!has_node(&output, "Arrangement arm Room"));
+    let previous = dock.session().stamp();
+    dock.frame(vec![click(&output, "Arrangement arm Lead")]);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double"]);
+    assert_eq!(dock.session().stamp().revision, previous.revision + 1);
+
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+    let output = dock.frame(vec![]);
+    dock.frame_with_modifiers(
+        vec![click(&output, "Arrangement arm Double")],
+        egui::Modifiers {
+            alt: true,
+            command: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(armed_tracks(&dock), ["Double", "Other"]);
+    dock.app.view = crate::View::Session;
+    let session = dock.frame(vec![]);
+    assert!(!checked(&session, "Arm Lead"));
+    assert!(checked(&session, "Arm Double"));
+    assert!(checked(&session, "Arm Other"));
+}
+
+#[test]
+fn f0377_auto_arm_follows_instrument_selection_and_respects_manual_arms() {
+    let project = project();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":1,"name":"Spare"}));
+    let mut dock = Dock::new(
+        project.with_manifest(manifest).unwrap(),
+        vec2(1700.0, 1050.0),
+    );
+    dock.app.show_mixer = false;
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Lead")]);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Transport")]);
+    let menu = dock.frame(vec![]);
+    assert!(!checked(&menu, "Auto-arm selected track"));
+    dock.frame(vec![click(&menu, "Auto-arm selected track")]);
+    assert!(dock.app.settings.current.arm_on_select);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Double")]);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double"]);
+
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Audio")]);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double"]);
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Other")]);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Arrangement arm Other")]);
+    assert!(armed_tracks(&dock).is_empty());
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Other")]);
+    assert!(armed_tracks(&dock).is_empty());
+
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Arrangement arm Audio")]);
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Lead")]);
+    assert_eq!(armed_tracks(&dock), ["Audio"]);
+
+    let arrangement = dock.frame(vec![]);
+    dock.frame_with_modifiers(
+        vec![click(&arrangement, "Arrangement arm Other")],
+        egui::Modifiers::COMMAND,
+    );
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Arrangement arm Audio")]);
+    let arrangement = dock.frame(vec![]);
+    dock.frame_with_modifiers(
+        vec![click(&arrangement, "Arrangement arm Lead")],
+        egui::Modifiers::COMMAND,
+    );
+    let arrangement = dock.frame(vec![]);
+    dock.frame(vec![click(&arrangement, "Spare")]);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Other"]);
+}

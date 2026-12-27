@@ -252,7 +252,7 @@ mod tests {
                 Vec::new(),
                 super::super::GraphDestination::Publish {
                     beat: 0.0,
-                    keep_session: false,
+                    change: crate::playback::GraphChange::Replace,
                 },
             )
             .unwrap();

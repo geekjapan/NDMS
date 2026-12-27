@@ -21,6 +21,9 @@ pub(super) fn transport(ctx: &Context, prefs: Option<&Preferences>, actions: &mu
         if prefs.consume(input, Shortcut::Record) {
             actions.push(Action::Recording(RecordingAction::Toggle));
         }
+        if prefs.consume(input, Shortcut::RetryTake) {
+            actions.push(Action::Recording(RecordingAction::RetryTake));
+        }
     });
 }
 

@@ -333,9 +333,6 @@ impl Report<'_> {
             7,
         );
         self.bundle_asset(format_args!("{location}.frozenState"), track.frozen_state);
-        if track.frozen_state.is_some_and(|path| !path.is_empty()) {
-            self.unsupported(format_args!("{location}.frozenState"), "frozen audio");
-        }
         for (index, clip) in track.audio_clips.iter().enumerate() {
             self.clip(
                 clip,

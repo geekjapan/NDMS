@@ -91,16 +91,27 @@ pub struct InputClock {
 
 /// Host time of the first output sample of a recording's count-in.
 #[derive(Clone, Default)]
-pub struct RecordingClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+pub struct RecordingClock {
+    host_time: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    frames_after_origin: i64,
+}
 
 impl RecordingClock {
+    /// Start input at a fixed sample offset after the first count-in callback.
+    pub fn after_count_in(mut self, frames: i64) -> Self {
+        self.frames_after_origin = frames;
+        self
+    }
+
     pub fn start(&self, host_time: u64) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let _ = self.0.compare_exchange(0, host_time, Release, Relaxed);
+        let _ = self
+            .host_time
+            .compare_exchange(0, host_time, Release, Relaxed);
     }
 
     pub fn host_time(&self) -> Option<u64> {
-        let host = self.0.load(std::sync::atomic::Ordering::Acquire);
+        let host = self.host_time.load(std::sync::atomic::Ordering::Acquire);
         (host != 0).then_some(host)
     }
 }

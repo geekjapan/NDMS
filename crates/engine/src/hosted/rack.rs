@@ -218,10 +218,12 @@ pub(super) fn bind(
     inserts: &mut HostedInserts,
     document: &ProjectDocument,
     rate: f64,
-    effects: Vec<PreparedOfflineRackEffect>,
-    instruments: Vec<PreparedOfflineRackInstrument>,
+    mut effects: Vec<PreparedOfflineRackEffect>,
+    mut instruments: Vec<PreparedOfflineRackInstrument>,
     offline_mode: bool,
 ) -> Result<Option<RackFault>, RenderError> {
+    effects.retain(|effect| !is_saved_frozen(document, effect.owner.node));
+    instruments.retain(|instrument| !is_saved_frozen(document, NodeId::Track(instrument.track)));
     if effects.is_empty() && instruments.is_empty() {
         return Ok(None);
     }

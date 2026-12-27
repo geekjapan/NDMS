@@ -1315,3 +1315,55 @@ fn fractional_seek_and_wrap_preserve_the_session_slot_clock() {
     player.wrap_session_with_phase(300, 0.25);
     assert_eq!(process(&mut player, 3), [(1, false, 61)]);
 }
+
+#[test]
+fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase() {
+    let prepare = |length| {
+        timeline(
+            json!([{"type":1,"sessionSlots":[
+                {"scene":0,"quant":0,"lengthBeats":length,"notes":[
+                    {"pitch":60,"start":0.2,"length":0.1},
+                    {"pitch":62,"start":0.5,"length":0.4}
+                ]},
+                {"scene":1,"quant":2}
+            ]}]),
+            json!({"launchQuant":0}),
+        )
+    };
+    let old = prepare(1.0);
+    let next = prepare(0.5);
+    let mut active = old.new_player();
+    active.queue_slot(&old, 0, 0).unwrap();
+    let mut old_events = Vec::new();
+    active
+        .process(&old, 375, |event| {
+            old_events.push((u64::from(event.frame_offset), event))
+        })
+        .unwrap();
+    assert!(
+        notes(&old_events)
+            .iter()
+            .any(|&(frame, on, pitch, _)| (frame, on, pitch) == (250, true, 62))
+    );
+    assert_eq!(active.queue_slot(&old, 0, 1).unwrap(), 1000);
+
+    let mut prepared = next.new_player();
+    assert!(!active.rebind_resized_slot(&old, &next, &mut prepared, (0, 1)));
+    assert!(active.rebind_resized_slot(&old, &next, &mut prepared, (0, 0)));
+    assert_eq!(active.active_slot_position(&next, 0), Some(0.25));
+    assert_eq!(active.pending_slot(0), Some(1));
+    let mut events = Vec::new();
+    active
+        .process(&next, 126, |event| {
+            events.push((375 + u64::from(event.frame_offset), event))
+        })
+        .unwrap();
+    assert!(events.iter().any(|(frame, event)| *frame == 375 && matches!(event.kind, MidiEventKind::AllNotesOff)));
+    assert_eq!(
+        notes(&events)
+            .into_iter()
+            .map(|(frame, on, pitch, _)| (frame, on, pitch))
+            .collect::<Vec<_>>(),
+        [(375, true, 60), (400, false, 60)]
+    );
+}

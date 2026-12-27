@@ -12,6 +12,7 @@ pub(super) struct Source {
     tracks: Vec<(usize, u16)>,
     started: InputClock,
     output_clock: Option<ndms_io::RecordingClock>,
+    arrangement_lead_in: Option<i64>,
     gate: Option<StartGate>,
 }
 
@@ -31,7 +32,12 @@ impl StartGate {
             MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => {
                 self.held.remove(&(channel, pitch));
             }
-            MidiEventKind::AllNotesOff => self.held.retain(|(ch, _), _| *ch != channel),
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120, ..
+            } => {
+                self.held.retain(|(ch, _), _| *ch != channel);
+            }
             _ => (),
         }
     }
@@ -45,6 +51,7 @@ impl Source {
         start_frame: u64,
         quantized_start: Option<u64>,
         output_clock: Option<ndms_io::RecordingClock>,
+        arrangement_lead_in: Option<i64>,
     ) -> Result<Self, IoError> {
         let input = MidiInput::open(id)?;
         let started = InputClock {
@@ -57,6 +64,7 @@ impl Source {
             tracks,
             started,
             output_clock,
+            arrangement_lead_in,
             gate: quantized_start.map(|frame| StartGate {
                 frame,
                 held: BTreeMap::new(),
@@ -81,7 +89,11 @@ impl Source {
         };
         let elapsed =
             ndms_io::midi_host_delta_frames(clock.host_time, ndms_io::midi_host_time(), rate)?;
-        Ok(clock.frame.saturating_add_signed(elapsed))
+        Ok(clock.frame.saturating_add_signed(
+            elapsed
+                .saturating_sub(self.arrangement_lead_in.unwrap_or(0))
+                .max(0),
+        ))
     }
 
     pub(super) fn poll(
@@ -91,7 +103,7 @@ impl Source {
         generation: u64,
         stop: Option<u64>,
     ) -> Result<(), String> {
-        let clock = if let Some(status) = status {
+        let clock = if let Some(status) = status.filter(|_| self.arrangement_lead_in.is_none()) {
             let Some(clock) = status.clock else {
                 return Ok(());
             };
@@ -118,6 +130,22 @@ impl Source {
             };
             let offset = ndms_io::midi_host_delta_frames(clock.host_time, packet.host_time, rate)
                 .map_err(|error| error.to_string())?;
+            if let Some(lead_in) = self.arrangement_lead_in {
+                if let Some((frame, pickup)) =
+                    arrangement_midi_time(clock.frame, lead_in, offset, stop)
+                {
+                    route_midi(
+                        &mut self.sink,
+                        &self.tracks,
+                        generation,
+                        frame,
+                        pickup,
+                        channel,
+                        kind,
+                    );
+                }
+                continue;
+            }
             if offset < 0 && self.output_clock.is_some() {
                 if let Some(gate) = &mut self.gate {
                     gate.observe(channel, kind);
@@ -153,23 +181,52 @@ impl Source {
             stop,
             event,
             |frame, channel, kind| {
-                for &(track, channels) in tracks {
-                    if channels & (1 << channel) != 0 {
-                        sink.push(
-                            generation,
-                            frame,
-                            &[MidiEvent {
-                                track,
-                                frame_offset: 0,
-                                role: 0,
-                                channel,
-                                kind,
-                            }],
-                        );
-                    }
-                }
+                route_midi(sink, tracks, generation, frame, None, channel, kind);
             },
         );
+    }
+}
+
+fn arrangement_midi_time(
+    start: u64,
+    lead_in: i64,
+    offset: i64,
+    stop: Option<u64>,
+) -> Option<(u64, Option<u64>)> {
+    let relative = offset.max(0).saturating_sub(lead_in);
+    let frame = start.checked_add_signed(relative.max(0))?;
+    if stop.is_some_and(|stop| frame >= stop) {
+        return None;
+    }
+    let pickup = (relative < 0).then_some(relative.unsigned_abs());
+    Some((frame, pickup))
+}
+
+fn route_midi(
+    sink: &mut RecordingMidiInput,
+    tracks: &[(usize, u16)],
+    generation: u64,
+    frame: u64,
+    pickup: Option<u64>,
+    channel: u8,
+    kind: MidiEventKind,
+) {
+    for &(track, channels) in tracks {
+        if channels & (1 << channel) == 0 {
+            continue;
+        }
+        let events = [MidiEvent {
+            track,
+            frame_offset: 0,
+            role: 0,
+            channel,
+            kind,
+        }];
+        if let Some(before) = pickup {
+            sink.push_pickup(generation, before, &events);
+        } else {
+            sink.push(generation, frame, &events);
+        }
     }
 }
 
@@ -338,6 +395,133 @@ mod tests {
         assert!((notes[1]["start"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         session.undo(stamp).unwrap();
         assert!(session.document().manifest()["tracks"][0]["sessionSlots"].is_null());
+    }
+
+    #[test]
+    fn arrangement_count_in_preserves_released_and_held_notes_in_recovered_project() {
+        use ndms_project::ProjectDocument;
+        use ndms_recording::{MidiMode, MidiRoute, RecordingConfig};
+        use ndms_session::ProjectSession;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let note_on = |pitch| MidiEventKind::NoteOn {
+            note_id: 0,
+            pitch,
+            velocity: 0.8,
+        };
+        let note_off = |pitch| MidiEventKind::NoteOff {
+            note_id: 0,
+            pitch,
+            velocity: 0,
+        };
+        let lead = 96_000;
+        for (case, (start, end, clip_start, held_start, released_start, existing)) in [
+            (384_000, Some(432_001), 15.0, 0.0, 0.25, true),
+            (0, Some(48_001), 0.0, -1.0, -0.75, false),
+            (0, None, 0.0, 0.0, 0.0, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut manifest = serde_json::json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [{"type": 1, "armed": true, "instrument": {"kind": 0}}]
+            });
+            if existing {
+                manifest["tracks"][0]["midiClips"] = serde_json::json!([{
+                    "startBeat": 16, "lengthBeats": 4,
+                    "notes": [{"start": 0.125, "length": 0.25, "pitch": 72, "velocity": 0.8}]
+                }]);
+            }
+            let session =
+                ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+            let stamp = session.stamp();
+            let (mut stream, recorder) = ndms_recording::open(
+                scratch.path(),
+                RecordingConfig {
+                    generation: stamp.generation,
+                    sample_rate: 48_000,
+                    start_frame: start,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: None,
+                    project_loop: None,
+                    audio: vec![],
+                    midi: vec![MidiRoute {
+                        track: 0,
+                        mode: MidiMode::Overdub,
+                    }],
+                    session_slots: false,
+                    audio_queue_frames: 16,
+                    event_queue_capacity: 16,
+                },
+            )
+            .unwrap();
+            for (offset, kind) in [
+                (lead - 24_000, note_on(62)),
+                (lead - 18_000, note_on(60)),
+                (lead - 6_000, note_off(60)),
+                (lead + 48_000, note_off(62)),
+            ] {
+                if end.is_none() && offset >= lead {
+                    continue;
+                }
+                if let Some((frame, pickup)) = arrangement_midi_time(start, lead, offset, end) {
+                    route_midi(
+                        &mut stream.midi,
+                        &[(0, 1)],
+                        stamp.generation,
+                        frame,
+                        pickup,
+                        0,
+                        kind,
+                    );
+                }
+            }
+            let journal = recorder.directory().to_owned();
+            let finalized = recorder.finish(end.unwrap_or(start)).unwrap();
+            let recovered = ndms_recording::recover(&journal).unwrap();
+            if end.is_none() {
+                assert!(finalized.takes().is_empty());
+                assert!(recovered.takes().is_empty());
+                continue;
+            }
+            assert_eq!(
+                finalized.takes()[0].frame_count,
+                recovered.takes()[0].frame_count
+            );
+            let destination = scratch.path().join(format!("pickup-{case}.nota"));
+            let saved = recovered.commit(&session, stamp, &destination).unwrap();
+            let clip = &saved.manifest()["tracks"][0]["midiClips"][0];
+            assert_eq!(clip["startBeat"], clip_start);
+            let notes = clip["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 2 + usize::from(existing));
+            if existing {
+                assert_eq!(notes[0]["pitch"], 72);
+                assert_eq!(notes[0]["start"], 1.125);
+            }
+            let notes = &notes[usize::from(existing)..];
+            assert_eq!(notes[0]["pitch"], 62);
+            assert_eq!(notes[0]["start"], held_start);
+            assert_eq!(notes[0]["length"], 3.0);
+            assert_eq!(notes[1]["pitch"], 60);
+            assert_eq!(notes[1]["start"], released_start);
+            assert_eq!(notes[1]["length"], 0.5);
+            if !existing {
+                let mut renderer = ndms_engine::Renderer::prepare(&saved, 48_000).unwrap();
+                let mut pcm = [[0.0; 2]; 1024];
+                renderer.process(&mut pcm);
+                assert!(pcm.iter().flatten().any(|sample| sample.abs() > 0.001));
+            }
+            let mut session = session;
+            let before = session.document().manifest()["tracks"][0]["midiClips"].clone();
+            let adopted = session.commit_recorded_bundle(stamp, saved).unwrap();
+            session.undo(adopted).unwrap();
+            assert_eq!(
+                session.document().manifest()["tracks"][0]["midiClips"],
+                before
+            );
+        }
     }
 
     #[test]

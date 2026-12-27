@@ -4,15 +4,16 @@
 
 use std::ops::Range;
 
-use eframe::egui::{self, Key, Sense, Stroke, Ui, vec2};
+use eframe::egui::{self, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
 use ndms_session::{
     ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
 };
 
-use super::{SelectedClip, number, paint_audio_ruler, paint_waveform};
+use super::{SelectedClip, audio_view, edit_waveform_adsr, number, paint_audio_ruler};
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
-use crate::song::{Waveform, array};
-use crate::theme::{AMBER, GRID, SUBTLE, WELL, secondary};
+use crate::song::{ClipContent, Waveform, array};
+use crate::theme::{AMBER, GRID, SUBTLE, WELL, WaveformStyle, color, secondary, track_color};
+use serde_json::Value;
 
 const MODE_LABELS: [&str; 6] = [
     "Beats",
@@ -38,7 +39,12 @@ pub(super) fn controls(
     let clip = target.id;
     let enabled = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let editable = audio_warp_editable(target.data);
-    let mapping = read_mapping(target, source, enabled);
+    let mapping = read_mapping(
+        target.data,
+        source,
+        target.clip.end - target.clip.start,
+        enabled,
+    );
     let mode = ClipWarpMode::from_clip(target.data).ok();
     ui.horizontal(|ui| {
         let mut warp = enabled;
@@ -74,8 +80,13 @@ pub(super) fn controls(
     if enabled { mapping } else { None }
 }
 
-fn read_mapping(target: SelectedClip<'_>, source: Range<f64>, enabled: bool) -> Option<ClipWarp> {
-    let mut markers = array(&target.data["warpMarkers"])
+pub(crate) fn read_mapping(
+    data: &Value,
+    source: Range<f64>,
+    default_beats: f64,
+    enabled: bool,
+) -> Option<ClipWarp> {
+    let mut markers = array(&data["warpMarkers"])
         .iter()
         .map(|point| {
             Some(WarpMarker {
@@ -84,9 +95,9 @@ fn read_mapping(target: SelectedClip<'_>, source: Range<f64>, enabled: bool) -> 
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut beats = number(&target.data["warpBeats"], 0.0);
+    let mut beats = number(&data["warpBeats"], 0.0);
     if !enabled && markers.is_empty() && beats <= 0.0 {
-        beats = target.clip.end - target.clip.start;
+        beats = default_beats;
     }
     if markers.len() < 2 {
         if !beats.is_finite() || beats <= 0.0 || source.is_empty() {
@@ -130,6 +141,7 @@ pub(super) fn waveform(
     settings: &mut GridSettings,
     show_time: bool,
     drag: &mut Option<MarkerDrag>,
+    (adsr_drag, adsr_handles): (&mut Option<audio_view::AdsrDrag>, bool),
     out: &mut Vec<Command>,
 ) {
     settings.control(
@@ -153,7 +165,30 @@ pub(super) fn waveform(
     let response = response.on_hover_text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.");
     let stamp = target.session.stamp();
     let editable = audio_warp_editable(target.data);
-    let x = |beat: f64| rect.left() + rect.width() * (beat / mapping.beats) as f32;
+    let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
+        return;
+    };
+    let total = mapping.beats;
+    let mirror = |beat| if reverse { total - beat } else { beat };
+    let screen_x = |played: f64| rect.left() + rect.width() * (played / total) as f32;
+    let x = |content| screen_x(mirror(content));
+    let [begin, end] = play_window(target.data, total);
+    let played_start = if reverse { total - end } else { begin };
+    let length = end - begin;
+    let frame = audio_view::AdsrFrame {
+        rect: Rect::from_min_max(
+            pos2(
+                screen_x(played_start).max(rect.left() + 5.0),
+                rect.top() + super::TIME_HEADER + 5.0,
+            ),
+            pos2(
+                screen_x(played_start + length).min(rect.right() - 5.0),
+                rect.bottom() - 5.0,
+            ),
+        ),
+        length,
+    };
+    let edit = edit_waveform_adsr(&response, adsr_drag, target, frame, adsr_handles, out);
     let grid = EditGrid {
         meter: &target.song.meter,
         settings: *settings,
@@ -161,15 +196,15 @@ pub(super) fn waveform(
     };
     let mut changed = false;
     let mut commit = false;
-    if !editable || ui.input(|input| input.key_pressed(Key::Escape)) {
+    if edit.owns_pointer || !editable || ui.input(|input| input.key_pressed(Key::Escape)) {
         *drag = None;
     } else {
         let at = |px: f32| {
-            let beat = f64::from((px - rect.left()) / rect.width()).clamp(0.0, 1.0) * mapping.beats;
+            let played = f64::from((px - rect.left()) / rect.width()).clamp(0.0, 1.0) * total;
             if ui.input(|input| input.modifiers.alt) {
-                beat
+                mirror(played)
             } else {
-                grid.snap(target.clip.start + beat) - target.clip.start
+                grid.snap(target.clip.start + mirror(played)) - target.clip.start
             }
         };
         let hit = |px: f32| {
@@ -234,9 +269,9 @@ pub(super) fn waveform(
 
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 4.0, WELL);
-    painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
     let origin = target.clip.start;
-    let lines = grid.lines(origin, origin + mapping.beats, PhraseBars::Off);
+    let first = origin - played_start;
+    let lines = grid.lines(origin, origin + total, PhraseBars::Off);
     for beat in lines
         .subdivisions
         .into_iter()
@@ -245,41 +280,38 @@ pub(super) fn waveform(
         painter.vline(x(beat - origin), rect.y_range(), Stroke::new(1.0, GRID));
     }
 
-    paint_waveform(&painter, rect, target, wave, |progress| {
-        source_at(&mapping.markers, progress * mapping.beats) as usize
-    });
-    let trimmed_end = number(&target.data["warpPlayEnd"], 0.0);
-    let length = (target.clip.end - target.clip.start).clamp(0.0, mapping.beats);
-    let begin = if trimmed_end > 0.0 {
-        number(&target.data["warpPlayStart"], 0.0).clamp(0.0, mapping.beats - length)
-    } else {
-        0.0
-    };
-    let reversed = target.data["reversed"].as_bool().unwrap_or(false);
-    let material_beat = |arrangement_beat: f64| {
-        let played = arrangement_beat - origin;
-        if reversed {
-            begin + length - played
-        } else {
-            begin + played
-        }
-    };
-    let first = if reversed {
-        origin + begin + length - mapping.beats
-    } else {
-        origin - begin
-    };
+    let wave_area =
+        Rect::from_min_max(pos2(rect.left(), rect.top() + super::TIME_HEADER), rect.max);
+    let played_at = |x: f32| f64::from((x - rect.left()) / rect.width()) * total;
+    audio_view::waveform(
+        &painter,
+        wave_area,
+        wave,
+        WaveformStyle::Smooth,
+        track_color(target.track.color),
+        |x| source_at(&mapping.markers, mirror(played_at(x))),
+        |x| {
+            let played = played_at(x) - played_start;
+            let level = if (0.0..=length).contains(&played) {
+                audio_view::gain_at(edit.preview, played, length)
+            } else {
+                1.0
+            };
+            gain as f32 * level
+        },
+    );
+    frame.paint(&painter, &edit, adsr_handles, color(SUBTLE));
     paint_audio_ruler(
         &painter,
         rect,
         target.song,
         show_time,
-        [first, first + mapping.beats],
-        |beat| x(material_beat(beat)),
+        [first, first + total],
+        |beat| screen_x(beat - first),
     );
     if (0.0..=length).contains(&(position - origin)) {
         painter.vline(
-            x(material_beat(position)),
+            screen_x(position - first),
             rect.y_range(),
             Stroke::new(1.0, SUBTLE),
         );
@@ -300,7 +332,17 @@ pub(super) fn waveform(
     }
 }
 
-fn source_at(markers: &[WarpMarker], beat: f64) -> f64 {
+pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {
+    let end = number(&clip["warpPlayEnd"], 0.0);
+    if end <= 0.0 {
+        return [0.0, total];
+    }
+    let minimum = total.min(1e-4);
+    let begin = number(&clip["warpPlayStart"], 0.0).clamp(0.0, total - minimum);
+    [begin, end.clamp((begin + minimum).min(total), total)]
+}
+
+pub(crate) fn source_at(markers: &[WarpMarker], beat: f64) -> f64 {
     let next = markers.partition_point(|marker| marker.beat <= beat);
     if next == 0 {
         return markers[0].source_frame;

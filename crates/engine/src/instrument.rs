@@ -473,7 +473,7 @@ impl MidiRender {
         })
     }
 
-    pub(crate) fn can_swap_preview(&self, prepared: &crate::MidiPreview) -> bool {
+    pub(crate) fn can_swap_preview(&self, prepared: &crate::midi_preview::MidiSchedule) -> bool {
         self.mode != Schedule::Session
             && (!prepared.preview
                 || self.preview_capacity && prepared.input_events <= self.input.capacity())
@@ -481,7 +481,7 @@ impl MidiRender {
 
     pub(crate) fn swap_preview(
         &mut self,
-        prepared: &mut crate::MidiPreview,
+        prepared: &mut crate::midi_preview::MidiSchedule,
         frame: u64,
         phase: f64,
     ) {
@@ -1029,14 +1029,33 @@ impl MidiRender {
         previous: &mut Self,
         inserted: Option<usize>,
     ) -> bool {
-        if !previous.uses_player()
-            || !previous.player.rebind_session_rows(
+        self.rebind_session(previous, inserted, None)
+    }
+
+    pub(crate) fn rebind_session(
+        &mut self,
+        previous: &mut Self,
+        inserted: Option<usize>,
+        resized_slot: Option<(usize, usize)>,
+    ) -> bool {
+        if !previous.uses_player() {
+            return false;
+        }
+        let rebound = match resized_slot {
+            Some(slot) => previous.player.rebind_resized_slot(
+                &previous.timeline,
+                &self.timeline,
+                &mut self.player,
+                slot,
+            ),
+            None => previous.player.rebind_session_rows(
                 &previous.timeline,
                 &self.timeline,
                 &mut self.player,
                 inserted,
-            )
-        {
+            ),
+        };
+        if !rebound {
             return false;
         }
         std::mem::swap(&mut self.player, &mut previous.player);

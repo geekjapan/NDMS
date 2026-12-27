@@ -349,49 +349,95 @@ impl Approvals {
     }
 
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
-        let mut plan = Plan {
-            needed: contains_custom(session.document()),
-            ..Plan::default()
-        };
-        if !plan.needed {
-            return Ok(plan);
-        }
-        for (index, grant) in self.active.values().enumerate() {
-            let Some(stored) = grant.review.current_version(session) else {
-                continue;
-            };
-            let Some((row, _)) = resolve(session, grant.review.device) else {
-                continue;
-            };
-            let instance = index as u64 + 1;
-            plan.programs
-                .register(
-                    instance,
+        self.prepare_plan(session)(session.document())
+    }
+
+    pub(crate) fn prepare_plan(
+        &self,
+        session: &ProjectSession,
+    ) -> impl FnOnce(&ProjectDocument) -> Result<Plan, String> + use<> {
+        let generation = session.stamp().generation;
+        let grants: Vec<_> = self
+            .active
+            .values()
+            .enumerate()
+            .filter_map(|(index, grant)| {
+                if grant.review.generation != generation {
+                    return None;
+                }
+                let (row, _) = resolve(session, grant.review.device)?;
+                Some((
+                    index as u64 + 1,
+                    row,
+                    grant.review.clone(),
                     grant.program.clone(),
                     grant.samples.clone(),
                     grant.telemetry.clone(),
+                ))
+            })
+            .collect();
+        move |document| {
+            let mut plan = Plan {
+                needed: contains_custom(document),
+                ..Plan::default()
+            };
+            for (instance, row, review, program, samples, telemetry) in grants {
+                let node = &document.manifest()["tracks"][row.track];
+                let device = match review.device.stage {
+                    DeviceKind::Audio => &node["devices"][row.slot],
+                    DeviceKind::Midi => &node["midiEffects"][row.slot],
+                    DeviceKind::Instrument => &node["instrument"],
+                };
+                let Ok(stored) = bundle::read(document, device) else {
+                    continue;
+                };
+                if stored.identity != review.identity {
+                    continue;
+                }
+                let state = SavedState::from_parts(
+                    *program.source_fingerprint(),
+                    stored.state.values().to_vec(),
+                    stored.state.sample_fingerprints().copied(),
                 )
                 .map_err(|error| error.to_string())?;
-            let state = SavedState::from_parts(
-                *grant.program.source_fingerprint(),
-                stored.state.values().to_vec(),
-                stored.state.sample_fingerprints().copied(),
-            )
-            .map_err(|error| error.to_string())?;
-            plan.binding.insert(
-                row,
-                Binding {
-                    instance,
-                    digest: grant.program.digest(),
-                    state: state.to_bytes(),
-                },
-            );
+                plan.binding.insert(
+                    row,
+                    Binding {
+                        instance,
+                        digest: program.digest(),
+                        state: state.to_bytes(),
+                    },
+                );
+                plan.programs
+                    .register(instance, program, samples, telemetry)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(plan)
         }
-        Ok(plan)
     }
 }
 
 impl Plan {
+    pub(crate) fn has_unapproved_track_device(&self, track: usize, node: &Value) -> bool {
+        [DeviceKind::Audio, DeviceKind::Midi, DeviceKind::Instrument]
+            .into_iter()
+            .enumerate()
+            .any(|(stage, device_kind)| {
+                crate::devices_editor::stage_values(node, device_kind)
+                    .iter()
+                    .enumerate()
+                    .any(|(slot, device)| {
+                        device["bypassed"] != true
+                            && kind(device_kind, device).is_some()
+                            && !self.binding.contains_key(&Row {
+                                track,
+                                stage: stage as u8,
+                                slot,
+                            })
+                    })
+            })
+    }
+
     pub(crate) fn needed(&self) -> bool {
         self.needed
     }

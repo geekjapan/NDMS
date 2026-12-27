@@ -6,6 +6,7 @@ use std::ops::RangeInclusive;
 use eframe::egui::{Event, Id, Key, PointerButton, Pos2, Response, Ui};
 use ndms_session::{AutomationTarget, Command, Stamp};
 
+use super::super::AutomationPreview;
 use super::{Lanes, Point, append_changes, lane_value};
 
 const JUNCTION: f64 = 1.0 / 1024.0;
@@ -35,12 +36,13 @@ impl AutomationLane {
 pub(super) struct RangeGesture {
     widget: Id,
     stamp: Stamp,
+    started: u64,
     kind: GestureKind,
 }
 
 enum GestureKind {
     Select { start: f64 },
-    Move(RangeMove),
+    Move(Box<RangeMove>),
     Cancelled,
 }
 
@@ -50,6 +52,7 @@ struct RangeMove {
     last_y: f32,
     travel: f64,
     dragged: bool,
+    preview: Option<AutomationPreview>,
 }
 
 pub(super) enum Interaction {
@@ -60,6 +63,17 @@ pub(super) enum Interaction {
 }
 
 impl Lanes {
+    pub(in crate::editor) fn automation_preview(&self, stamp: Stamp) -> Option<&AutomationPreview> {
+        let gesture = self
+            .range_gesture
+            .as_ref()
+            .filter(|gesture| gesture.stamp == stamp)?;
+        match &gesture.kind {
+            GestureKind::Move(drag) => drag.preview.as_ref(),
+            _ => None,
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Automation range gestures use the graph position and session edit context"
@@ -127,13 +141,14 @@ impl Lanes {
                 })
             } else if !keys.alt && on_band(press) {
                 self.automation_range.map(|range| {
-                    GestureKind::Move(RangeMove {
+                    GestureKind::Move(Box::new(RangeMove {
                         line: RangeShift::new(points, range, lane),
                         press_y: press.y,
                         last_y: press.y,
                         travel: 0.0,
                         dragged: false,
-                    })
+                        preview: None,
+                    }))
                 })
             } else {
                 None
@@ -143,6 +158,7 @@ impl Lanes {
                 self.range_gesture = Some(RangeGesture {
                     widget: response.id,
                     stamp,
+                    started: ui.ctx().cumulative_frame_nr(),
                     kind,
                 });
             }
@@ -172,6 +188,7 @@ impl Lanes {
                     .line
                     .clamp(drag.travel / f64::from(height.max(1.0)) * width);
                 if shift == 0.0 {
+                    drag.preview = None;
                     if released && !drag.dragged {
                         self.automation_range = None;
                     }
@@ -180,6 +197,19 @@ impl Lanes {
                     let shifted = drag.line.shifted(shift);
                     if released {
                         append_changes(lane.target, points, &shifted, out);
+                    } else if drag
+                        .preview
+                        .as_ref()
+                        .is_none_or(|preview| preview.shift != shift)
+                    {
+                        let mut commands = Vec::new();
+                        append_changes(lane.target, points, &shifted, &mut commands);
+                        drag.preview = Some(AutomationPreview {
+                            gesture: (gesture.widget, gesture.started),
+                            shift,
+                            target: lane.target,
+                            commands,
+                        });
                     }
                     Interaction::Preview {
                         points: shifted,

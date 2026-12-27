@@ -4,6 +4,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
     ops::Range,
     sync::Arc,
 };
@@ -21,6 +23,7 @@ use serde_json::Value;
 use crate::{
     HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource, WarpCacheProvider, WarpClipId,
     custom::{CustomDevice, CustomPrograms},
+    freeze_blob::Frozen,
     instrument::{ClipVolume, MAX_MIDI_SOURCES, MidiRender, PlayedInstrument, SessionClip},
     metronome::Metronome,
     modulation::{Modulation, without_cv_links},
@@ -98,6 +101,13 @@ pub(crate) fn renderer(
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
     let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
+    for (index, track) in tracks.iter().enumerate() {
+        if !track["frozenState"].is_null() && !frozen.contains_key(&index) {
+            let state = read_frozen(doc, track, index, sample_rate)?;
+            let audio = state.for_playback(&tempo, sample_rate)?;
+            frozen.insert(index, (audio.into(), state.routing_latency(sample_rate)));
+        }
+    }
     let mixer_doc = (!frozen.is_empty())
         .then(|| without_frozen_inserts(doc, &frozen))
         .transpose()?;
@@ -158,12 +168,6 @@ pub(crate) fn renderer(
                     setting(track, "monitor", false)?
                         && (track_type != 0 || track["recordInput"].as_u64().unwrap_or(0) < 2),
                     "live input monitoring",
-                ),
-                (
-                    track["frozenState"]
-                        .as_str()
-                        .is_some_and(|state| !state.is_empty()),
-                    "frozen audio",
                 ),
                 (
                     !list(track, "nestedCcRoutes")?.is_empty() && track_type != 1,
@@ -331,9 +335,10 @@ pub(crate) fn renderer(
         }
         Ok(())
     };
-    for track in tracks
+    let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
+    for track in list(routed_doc.manifest(), "tracks")?
         .iter()
-        .chain(std::iter::once(&doc.manifest()["master"]))
+        .chain(std::iter::once(&routed_doc.manifest()["master"]))
     {
         let instrument = &track["instrument"];
         let listening = instrument["kind"].as_i64() == Some(11);
@@ -352,7 +357,6 @@ pub(crate) fn renderer(
             enable_part(setting(route, "source", -1)?, setting(route, "part", -1)?)?;
         }
     }
-    let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
     let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
     let modulation = Modulation::prepare(routed_doc, &mut effects, &prepared)?;
@@ -617,6 +621,48 @@ pub(super) fn loop_window(
     }))
 }
 
+fn read_frozen(
+    doc: &ProjectDocument,
+    track: &Value,
+    index: usize,
+    rate: f64,
+) -> Result<Frozen, RenderError> {
+    let invalid = |detail: &str| {
+        RenderError::InvalidSetting(format!("Track {}.frozenState: {detail}", index + 1))
+    };
+    let reference = track["frozenState"]
+        .as_str()
+        .filter(|path| path.replace('\\', "/").starts_with("plugin-states/"))
+        .ok_or_else(|| invalid("expected a plugin-states/ bundle reference"))?;
+    let decode = |bytes: &[u8]| {
+        Frozen::decode_project(bytes, rate)
+            .ok_or_else(|| invalid("unsupported or corrupt frozen audio"))
+    };
+    if let Some(bytes) = doc.staged_plugin_bytes(reference) {
+        return decode(bytes);
+    }
+    let path = doc
+        .resolve_bundle_file(reference)
+        .map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
+    let mut bytes = Vec::new();
+    let file = File::open(path).map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
+    let max = i32::MAX as u64;
+    let len = file
+        .metadata()
+        .map_err(|error| invalid(&format!("{reference:?}: {error}")))?
+        .len();
+    if len > max {
+        return Err(invalid("frozen audio exceeds the wire size limit"));
+    }
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
+    if bytes.len() as u64 > max {
+        return Err(invalid("frozen audio exceeds the wire size limit"));
+    }
+    decode(&bytes)
+}
+
 fn without_frozen_inserts(
     doc: &ProjectDocument,
     frozen: &FrozenTracks,
@@ -657,7 +703,8 @@ fn without_frozen_inserts(
             lanes.retain(|lane| !matches!(lane["target"].as_i64(), Some(2 | 3 | 4 | 7)));
         }
     }
-    for track in tracks {
+    for (index, track) in tracks.iter_mut().enumerate() {
+        without_frozen_cv_targets(track, Some(index), frozen);
         if track["mainOutput"]
             .as_u64()
             .and_then(|index| usize::try_from(index).ok())
@@ -667,8 +714,26 @@ fn without_frozen_inserts(
             track["mainOutput"] = Value::from(-1);
         }
     }
+    if let Some(master) = manifest.get_mut("master") {
+        without_frozen_cv_targets(master, None, frozen);
+    }
     doc.with_manifest(manifest)
         .map_err(|error| RenderError::InvalidSetting(error.to_string()))
+}
+
+fn without_frozen_cv_targets(owner: &mut Value, index: Option<usize>, frozen: &FrozenTracks) {
+    if let Some(links) = owner.get_mut("cvLinks").and_then(Value::as_array_mut) {
+        links.retain(|link| {
+            let target = match link.get("targetTrack") {
+                None => index,
+                Some(value) if value.as_i64() == Some(-1) => index,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|target| usize::try_from(target).ok()),
+            };
+            !target.is_some_and(|target| frozen.contains_key(&target))
+        });
+    }
 }
 
 fn frozen_audio(audio: FrozenAudio, rate: f64) -> Result<FrozenAudio, RenderError> {

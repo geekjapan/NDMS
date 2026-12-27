@@ -301,6 +301,91 @@ fn finish_drains_admitted_frames_when_input_races_stop() {
 }
 
 #[test]
+fn interrupted_count_in_recovers_released_pickups_only_after_callback_acknowledgement() {
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    use ndms_recording::{MidiMode, MidiRoute};
+    use ndms_session::ProjectSession;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [{"type": 1}]
+            }))
+            .unwrap(),
+    );
+    let stamp = session.stamp();
+    for completed in [false, true] {
+        let mut plan = config();
+        plan.generation = stamp.generation;
+        plan.start_frame = 96_000;
+        plan.audio.clear();
+        plan.midi.push(MidiRoute {
+            track: 0,
+            mode: MidiMode::Overdub,
+        });
+        let (mut stream, mut recorder) = open(scratch.path(), plan).unwrap();
+        for (before, kind) in [
+            (
+                12_000,
+                MidiEventKind::NoteOn {
+                    note_id: 0,
+                    pitch: 60,
+                    velocity: 0.8,
+                },
+            ),
+            (
+                6_000,
+                MidiEventKind::NoteOff {
+                    note_id: 0,
+                    pitch: 60,
+                    velocity: 0,
+                },
+            ),
+        ] {
+            assert_eq!(
+                stream.midi.push_pickup(
+                    stamp.generation,
+                    before,
+                    &[MidiEvent {
+                        track: 0,
+                        frame_offset: 0,
+                        role: 0,
+                        channel: 0,
+                        kind,
+                    }]
+                ),
+                1
+            );
+        }
+        if completed {
+            recorder.complete_count_in().unwrap();
+        }
+        let directory = recorder.directory().to_owned();
+        drop(recorder);
+        let recovered = (0..100)
+            .find_map(|_| match recover(&directory) {
+                Ok(recording) => Some(recording),
+                Err(RecordingError::Io { .. }) => {
+                    thread::sleep(Duration::from_millis(5));
+                    None
+                }
+                Err(error) => panic!("{error}"),
+            })
+            .expect("writer releases journal");
+        assert!(recovered.interrupted());
+        assert_eq!(recovered.takes().len(), usize::from(completed));
+        if completed {
+            let (project, _) = recovered.prepare_for_adoption(&session, stamp).unwrap();
+            let clip = &project.manifest()["tracks"][0]["midiClips"][0];
+            assert_eq!(clip["startBeat"], 3.5);
+            assert_eq!(clip["notes"][0]["length"], 0.25);
+        }
+    }
+}
+
+#[test]
 fn interrupted_take_recovers_complete_audio_without_overwriting_a_bundle() {
     let scratch = tempfile::tempdir().unwrap();
     let (mut stream, recorder) = open(scratch.path(), config()).unwrap();

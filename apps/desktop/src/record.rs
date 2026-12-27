@@ -24,6 +24,8 @@ use crate::{Action, Desktop, Workspace, files};
 
 #[cfg(test)]
 mod loop_mode_tests;
+#[cfg(test)]
+mod retry_shortcut_tests;
 
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 
@@ -188,6 +190,16 @@ impl RecordingState {
             Phase::Authorizing(..) | Phase::Capturing(_) | Phase::Finishing(..) | Phase::Saving(..)
         )
     }
+
+    pub(crate) fn can_retry_take(&self) -> bool {
+        matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping()
+            && (self.active_slot.is_some() || capture.arrangement_beat().is_some()))
+    }
+
+    pub(crate) fn arrangement_count_in_transport(&self) -> bool {
+        matches!(&self.phase, Phase::Capturing(capture) if capture.owns_count_in_transport())
+    }
+
     pub(crate) fn session_capture(&self) -> bool {
         matches!(&self.phase, Phase::Capturing(capture) if capture.is_session())
     }
@@ -347,6 +359,8 @@ impl Desktop {
                     active.cancel_waiting(&mut self.playback, capture);
                 }
                 if let Phase::Capturing(capture) = &mut self.recording.phase {
+                    capture.poll_arrangement_count_in(&mut self.playback);
+                    capture.cancel_arrangement_count_in(&mut self.playback);
                     capture.request_stop();
                 }
             }
@@ -487,6 +501,13 @@ impl Desktop {
             if self.playback.playing {
                 return Err("Stop playback before starting recording from the playhead.".into());
             }
+            let bars = self.recording.settings.count_in_bars;
+            let count_in = (bars != 0)
+                .then(|| {
+                    self.playback
+                        .plan_arrangement_count_in(&workspace.session, beat, bars)
+                })
+                .transpose()?;
             let monitor_rate = self.playback.record_monitor_rate();
             let bus = capture::arrangement_bus(&workspace.session, &self.recording.settings, beat)?
                 .map(|source| {
@@ -498,16 +519,28 @@ impl Desktop {
                 &root,
                 origin,
                 &workspace.session,
-                beat,
                 &self.recording.settings,
                 monitor_rate,
-                bus,
+                capture::Target::Arrangement {
+                    beat,
+                    bus,
+                    count_in: count_in.clone(),
+                },
             )?;
+            if let Some(plan) = count_in {
+                self.playback
+                    .start_arrangement_count_in(plan)
+                    .map_err(|error| {
+                        format!(
+                            "{error} Recovery journal: {}",
+                            capture.directory().display()
+                        )
+                    })?;
+            } else if let Some((frame, beat)) = capture.arrangement_bus_start() {
+                self.playback.start_arrangement_bus(frame, beat);
+            }
             if let Some(monitor) = monitor {
                 capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
-            }
-            if let Some((frame, beat)) = capture.arrangement_bus_start() {
-                self.playback.start_arrangement_bus(frame, beat);
             }
             capture
         };
@@ -567,6 +600,7 @@ impl Desktop {
         self.poll_session_capture();
         self.poll_slot_recording();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
+            capture.poll_arrangement_count_in(&mut self.playback);
             if !self.playback.playing {
                 capture.arrangement_output_stopped(self.playback.error.as_deref());
             }
@@ -632,6 +666,24 @@ impl Desktop {
                         return;
                     }
                     self.recording.phase = match finished.recording {
+                        Ok(recording)
+                            if finished.report.count_in_cancelled
+                                || recording.takes().is_empty()
+                                    && finished.report.problem.is_some() =>
+                        {
+                            let outcome = if finished.report.count_in_cancelled {
+                                "Arrangement recording canceled during the count-in."
+                            } else {
+                                finished
+                                    .report
+                                    .problem
+                                    .as_deref()
+                                    .unwrap_or("No take was recorded.")
+                            };
+                            self.recording.message =
+                                Some(format!("{outcome} Recovery journal: {}", journal.display()));
+                            Phase::Idle
+                        }
                         Ok(recording) => {
                             self.recording.message = finished.report.problem.clone();
                             Phase::Review(Box::new(Review {
@@ -778,6 +830,8 @@ impl RecordingState {
                 ui.label(strong(
                     if capture.stopping() {
                         "Stopping"
+                    } else if capture.count_in_waiting() {
+                        "Counting in"
                     } else if capture.awaiting_punch() {
                         "Waiting for punch in"
                     } else {
@@ -814,7 +868,7 @@ impl RecordingState {
                 }
                 if (self.active_slot.is_some() || capture.arrangement_beat().is_some())
                     && ui
-                        .add_enabled(!capture.stopping(), quiet_button("Retry take"))
+                        .add_enabled(self.can_retry_take(), quiet_button("Retry take"))
                         .clicked()
                 {
                     actions.push(Action::Recording(RecordingAction::RetryTake));
@@ -845,7 +899,7 @@ impl RecordingState {
     ) {
         let playing = playback.playing;
         ui.horizontal(|ui| {
-            ui.label("Session count-in bars");
+            ui.label("Count-in bars");
             ui.add(egui::DragValue::new(&mut self.settings.count_in_bars).range(0..=4));
         });
         ui.checkbox(&mut self.settings.session_slots, "Record Session launches");

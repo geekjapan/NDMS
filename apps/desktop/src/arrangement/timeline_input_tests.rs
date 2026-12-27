@@ -395,3 +395,6 @@ mod meter_track;
 
 #[path = "track_order_tests.rs"]
 mod track_order_tests;
+
+#[path = "sizing_tests.rs"]
+mod sizing_tests;

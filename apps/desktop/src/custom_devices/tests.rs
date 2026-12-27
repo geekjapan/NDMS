@@ -527,3 +527,85 @@ fn desktop_export_writes_approved_pcm_and_declines_a_revoked_plan() {
 }
 
 mod workflow;
+
+#[test]
+fn f0372_freeze_captures_approved_custom_dsp_and_unfreezes_in_place() {
+    use std::time::{Duration, Instant};
+
+    use crate::{Action as DesktopAction, Desktop, Workspace, freeze::Edit};
+    use ndms_engine::freeze_blob::Frozen;
+
+    let folder = tempfile::tempdir().unwrap();
+    let (session, _) = project(&folder.path().join("source.nota"));
+    let ctx = eframe::egui::Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    let mut workspace = Workspace::new(session.document().clone(), &ctx, true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while workspace.assets.validation.is_none() {
+        if workspace.assets.poll() {
+            workspace.refresh();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "custom project did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.playback.set_streaming(true);
+    let session = &workspace.session;
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    for stage in [DeviceKind::Instrument, DeviceKind::Midi, DeviceKind::Audio] {
+        let notice = app
+            .playback
+            .apply_custom_action(
+                session,
+                Action::Inspect {
+                    stamp,
+                    device: device(session, stage),
+                },
+            )
+            .unwrap();
+        let Some(Notice::Inspected { review, .. }) = notice else {
+            panic!("expected reviewed device source");
+        };
+        app.playback
+            .apply_custom_action(session, Action::Approve { stamp, review })
+            .unwrap();
+    }
+    app.workspace = Some(workspace);
+
+    app.dispatch(
+        DesktopAction::TrackFreeze(stamp, Edit::Freeze, vec![track]),
+        &ctx,
+    );
+    assert!(app.freeze.is_some());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.freeze.is_some() {
+        app.tick_freeze(&ctx);
+        assert!(Instant::now() < deadline, "custom track freeze timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let session = &app.workspace.as_ref().unwrap().session;
+    let doc = session.document();
+    let reference = doc.manifest()["tracks"][0]["frozenState"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{}", app.notice.as_ref().unwrap().message));
+    let bytes = fs::read(doc.resolve_bundle_file(reference).unwrap()).unwrap();
+    let frozen = Frozen::decode(&bytes, f64::from(RATE)).unwrap();
+    let expected = (67.0 / 127.0) * 0.5;
+    assert!((frozen.audio.frames[32][0] - expected).abs() < 1e-6);
+    let stamp = session.stamp();
+
+    app.dispatch(
+        DesktopAction::TrackFreeze(stamp, Edit::Unfreeze, vec![track]),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.track_id(0), Some(track));
+    assert!(session.document().manifest()["tracks"][0]["frozenState"].is_null());
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["kind"],
+        20
+    );
+}

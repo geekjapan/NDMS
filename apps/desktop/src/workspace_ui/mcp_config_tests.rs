@@ -15,15 +15,19 @@ fn frame(app: &mut Desktop, ctx: &Context, click: Option<NodeId>) -> egui::Platf
         })
         .into_iter()
         .collect();
-    ctx.run(
+    let mut actions = Vec::new();
+    let output = ctx.run(
         egui::RawInput {
             events,
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
             ..Default::default()
         },
-        |ctx| app.settings_window(ctx, true, &mut Vec::new()),
-    )
-    .platform_output
+        |ctx| app.settings_window(ctx, true, &mut actions),
+    );
+    for action in actions {
+        app.dispatch(action, ctx);
+    }
+    output.platform_output
 }
 
 fn control<'a>(output: &'a egui::PlatformOutput, label: &str) -> (NodeId, &'a Node) {
@@ -99,4 +103,52 @@ fn f2135_settings_copy_mcp_client_json_with_the_configured_or_bound_port() {
             [egui::OutputCommand::CopyText(endpoint)]
         );
     }
+}
+
+#[test]
+fn f2135_remote_settings_switches_to_mcp_and_controls_the_same_listener() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, vec![]);
+    app.settings.open();
+    let settings = frame(&mut app, &ctx, None);
+    let (remote, _) = control(&settings, "Remote");
+    let (mcp, _) = control(&settings, "AI control (MCP)");
+
+    let page = frame(&mut app, &ctx, Some(remote));
+    let (start, node) = control(&page, "Start on this computer");
+    assert!(node.is_disabled());
+    frame(&mut app, &ctx, Some(start));
+    assert!(!app.remote.running());
+
+    app.workspace = Some(Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    let page = frame(&mut app, &ctx, None);
+    let (start, node) = control(&page, "Start on this computer");
+    assert!(!node.is_disabled());
+    assert!(!app.remote.running());
+    frame(&mut app, &ctx, Some(start));
+    assert!(app.remote.running());
+
+    let page = frame(&mut app, &ctx, None);
+    let (pair, _) = control(&page, "New pairing code");
+    frame(&mut app, &ctx, Some(pair));
+    let page = frame(&mut app, &ctx, None);
+    control(&page, "Close pairing");
+
+    let page = frame(&mut app, &ctx, Some(mcp));
+    control(&page, "Copy MCP client JSON");
+    assert!(app.remote.running());
+    assert!(app.mcp.server.is_none());
+
+    let page = frame(&mut app, &ctx, Some(remote));
+    let (stop, _) = control(&page, "Stop Remote");
+    frame(&mut app, &ctx, Some(stop));
+    assert!(!app.remote.running());
+    let page = frame(&mut app, &ctx, None);
+    control(&page, "Start on this computer");
 }

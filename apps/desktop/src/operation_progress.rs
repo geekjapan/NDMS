@@ -51,7 +51,7 @@ pub(crate) fn show(
 
 impl Desktop {
     pub(super) fn operation_modal_active(&self) -> bool {
-        self.export.is_some() || self.analysis.converting()
+        self.export.is_some() || self.freeze.is_some() || self.analysis.converting()
     }
 
     pub(super) fn show_export_progress(&self, ctx: &Context, actions: &mut Vec<Action>) {

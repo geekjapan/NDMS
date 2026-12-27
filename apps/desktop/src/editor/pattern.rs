@@ -90,7 +90,7 @@ impl Resolution {
 pub(super) struct Pattern {
     rows: BTreeMap<u8, (Option<Resolution>, Resolution)>,
     pitch: Option<u8>,
-    page_beat: Option<usize>,
+    page_beat: Option<f64>,
     stroke: Option<Stroke>,
     pub(super) audition: Option<(usize, u8)>,
     solo_restore: BTreeSet<NoteId>,
@@ -107,7 +107,7 @@ struct Hit {
 struct Cell {
     notes: Vec<NoteId>,
     on_grid: bool,
-    off_grid: Vec<f32>,
+    off_grid: Vec<f64>,
     loudest: f64,
     audible: bool,
 }
@@ -123,7 +123,7 @@ enum Gesture {
 
 struct Stroke {
     stamp: Stamp,
-    row: (u8, Resolution, usize),
+    row: (u8, Resolution, f64, f32),
     viewport: egui::ViewportId,
     mode: Gesture,
     origin: Pos2,
@@ -294,8 +294,14 @@ impl Pattern {
             .then(|| source_cursor(target, position));
         let mut scroll_to_pitch = None;
         let width = (ui.available_width() - ROW_HEADER - 18.0).max(MIN_STEP_WIDTH);
-        let mut page_beats = 1;
-        let mut first = 0;
+        let beats_per_bar = target
+            .song
+            .meter
+            .at_beat(target.clip.start)
+            .marker
+            .beats_per_bar();
+        let mut first = 0.0;
+        let mut end = length;
         let mut beat_width = 0.0;
         let height_id = egui::Id::new("pattern-compact-rows");
         let mut compact = ui
@@ -343,11 +349,17 @@ impl Pattern {
                 .map(|r| self.rows[&r.pitch].1.ticks)
                 .min()
                 .unwrap_or(DEFAULT_RESOLUTION.ticks);
-            page_beats = ((width / MIN_STEP_WIDTH) as usize * finest / TICKS_PER_BEAT).clamp(1, 4);
-            beat_width = (width / page_beats as f32)
-                .max(MIN_STEP_WIDTH * TICKS_PER_BEAT as f32 / finest as f32);
-            let pages = ((length / page_beats as f64 - EPS).ceil() as usize).max(1);
-            let mut page = (self.page_beat.unwrap_or(anchor as usize) / page_beats).min(pages - 1);
+            let min_beat_width = MIN_STEP_WIDTH * TICKS_PER_BEAT as f32 / finest as f32;
+            let fit_beats = f64::from(width) / f64::from(min_beat_width);
+            let fit_bars = ((fit_beats + EPS) / beats_per_bar).floor();
+            let page_beats = if fit_bars >= 1.0 {
+                fit_bars * beats_per_bar
+            } else {
+                fit_beats.floor().max(1.0)
+            };
+            let pages = ((length / page_beats - EPS).ceil() as usize).max(1);
+            let mut page =
+                ((self.page_beat.unwrap_or(anchor) / page_beats + EPS) as usize).min(pages - 1);
             if ui.add_enabled(page > 0, Button::new("Previous")).clicked() {
                 page -= 1;
             }
@@ -357,12 +369,16 @@ impl Pattern {
             {
                 page += 1;
             }
-            first = page * page_beats;
+            first = page as f64 * page_beats;
+            end = (first + page_beats).min(length);
+            let visible_beats = if pages == 1 { length } else { page_beats };
+            beat_width = (width / visible_beats as f32).max(min_beat_width);
             self.page_beat = Some(first);
+            let beat = format!("{:.3}", first + 1.0);
             ui.label(secondary(format!(
                 "Page {} / {pages} · Beat {}",
                 page + 1,
-                first + 1
+                beat.trim_end_matches('0').trim_end_matches('.')
             )));
         });
 
@@ -441,9 +457,8 @@ impl Pattern {
                             },
                         );
                         let step_beats = resolution.beats();
-                        let first_step = (first * TICKS_PER_BEAT).div_ceil(resolution.ticks);
-                        let last_step =
-                            ((first + page_beats) * TICKS_PER_BEAT).div_ceil(resolution.ticks);
+                        let first_step = (first / step_beats + EPS).floor() as usize;
+                        let last_step = (end / step_beats - EPS).ceil() as usize;
                         let step_count = ((length / step_beats - EPS).ceil() as usize).max(1);
                         let end_step = last_step.min(step_count);
                         let mut cells: Vec<Cell> =
@@ -460,30 +475,21 @@ impl Pattern {
                                 cell.notes.push(hit.id);
                                 cell.on_grid |= on_grid;
                                 if !on_grid {
-                                    let offset =
-                                        (hit.beat / step_beats - step as f64).clamp(0.0, 1.0);
-                                    cell.off_grid.push(offset as f32);
+                                    cell.off_grid.push(hit.beat);
                                 }
                                 cell.audible |= !hit.muted;
                                 cell.loudest = cell.loudest.max(hit.velocity);
                             }
                         }
-                        if !cells.is_empty() {
-                            ui.add_space(
-                                (first_step as f64 * step_beats - first as f64).max(0.0) as f32
-                                    * beat_width,
-                            );
-                        }
-                        let row = (pitch, *resolution, first);
+                        let row = (pitch, *resolution, first, beat_width);
                         let mut rects = Vec::with_capacity(cells.len());
-                        ui.push_id((first, resolution.ticks, stamp.generation), |ui| {
+                        ui.push_id((first.to_bits(), resolution.ticks, stamp.generation), |ui| {
                             for (index, cell) in cells.iter().enumerate() {
                                 let step = first_step + index;
                                 let start = step as f64 * step_beats;
                                 let duration = (length - start).min(step_beats);
-                                let width = ((first + page_beats) as f64 - start).min(step_beats)
-                                    as f32
-                                    * beat_width;
+                                let visible = start.max(first)..(start + duration).min(end);
+                                let width = (visible.end - visible.start) as f32 * beat_width;
                                 let create = |velocity| Command::CreateNote {
                                     clip: target.id,
                                     pitch,
@@ -504,9 +510,8 @@ impl Pattern {
                                     index,
                                     start,
                                     vec2(width, height),
-                                    cursor.is_some_and(|beat| {
-                                        (start..start + duration).contains(&beat)
-                                    }),
+                                    &visible,
+                                    cursor.is_some_and(|beat| visible.contains(&beat)),
                                     preview,
                                 );
                                 rects.push(response.rect);
@@ -695,6 +700,7 @@ impl Cell {
         index: usize,
         start: f64,
         size: egui::Vec2,
+        visible: &std::ops::Range<f64>,
         active: bool,
         preview: Option<(Gesture, f64)>,
     ) -> egui::Response {
@@ -733,6 +739,8 @@ impl Cell {
             }
             _ => {}
         }
+        let padding = ui.spacing().button_padding.x;
+        ui.spacing_mut().button_padding.x = padding.min(size.x * 0.25);
         let response = ui
             .add_sized(
                 size,
@@ -742,6 +750,7 @@ impl Cell {
                     .truncate(),
             )
             .on_hover_text(&description);
+        ui.spacing_mut().button_padding.x = padding;
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::Button,
@@ -750,7 +759,7 @@ impl Cell {
                 &description,
             )
         });
-        let rect = response.rect.shrink(3.0);
+        let rect = response.rect.shrink2(vec2((size.x * 0.25).min(3.0), 3.0));
         if let Some(velocity) = fill {
             let top = rect.bottom() - rect.height() * velocity as f32;
             let fill = Rect::from_min_max(pos2(rect.left(), top), rect.right_bottom());
@@ -758,8 +767,9 @@ impl Cell {
                 .rect_filled(fill, 1.0, color.gamma_multiply(0.28));
         }
         if fill.is_some() && has_off_grid {
-            for &offset in &self.off_grid {
-                let x = egui::lerp(rect.x_range(), offset);
+            for &beat in self.off_grid.iter().filter(|beat| visible.contains(beat)) {
+                let fraction = (beat - visible.start) / (visible.end - visible.start);
+                let x = egui::lerp(rect.x_range(), fraction as f32);
                 ui.painter()
                     .circle_filled(pos2(x, rect.bottom()), 2.0, AMBER);
             }

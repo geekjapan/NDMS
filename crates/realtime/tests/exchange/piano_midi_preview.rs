@@ -132,3 +132,50 @@ fn excessive_chase_density_leaves_the_rolling_graph_intact() {
     assert_eq!(control.snapshot().position, 256);
     assert!(!control.snapshot().render_faulted);
 }
+
+#[test]
+fn automation_preview_restores_original_lane_across_replacements_without_allocating() {
+    use ndms_engine::{MixTarget, NodeId};
+
+    let base = document(Some(60), false);
+    let with_curve = |target, value| {
+        let mut manifest = base.manifest().clone();
+        manifest["tracks"][0]["automation"] = json!([
+            {"target":target,"points":[{"beat":0,"value":value,"curve":0}]},
+        ]);
+        base.with_manifest(manifest).unwrap()
+    };
+    let original = with_curve(0, 0.0);
+    let renderer = Renderer::prepare(&original, RATE).unwrap();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    let volume = MixTarget::Volume(NodeId::Track(0));
+    let pan = MixTarget::Pan(NodeId::Track(0));
+    let mut frames = [[0.0; 2]; 128];
+
+    control.play();
+    for value in [1.0, 0.5] {
+        control
+            .preview_midi(
+                FIRST,
+                MidiPreview::prepare_track_automation(&with_curve(0, value), RATE.into(), volume)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        assert!(frames.iter().flatten().any(|sample| sample.abs() > 1e-3));
+    }
+
+    control
+        .preview_midi(
+            FIRST,
+            MidiPreview::prepare_track_automation(&with_curve(1, -1.0), RATE.into(), pan).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert!(frames.iter().flatten().all(|&sample| sample == 0.0));
+
+    control.cancel_midi_preview();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert!(frames.iter().flatten().all(|&sample| sample == 0.0));
+    assert_eq!(control.snapshot().stamp, FIRST);
+}

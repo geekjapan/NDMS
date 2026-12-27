@@ -72,6 +72,7 @@ pub(crate) struct StudioLaunch {
     pub(crate) sample_rate: f64,
     pub(crate) beat: f64,
     pub(crate) bpm: f64,
+    pub(crate) meter_numerator: Option<u8>,
     pub(crate) playing: bool,
     pub(crate) recording_slot: Option<(TrackId, usize, bool)>,
 }

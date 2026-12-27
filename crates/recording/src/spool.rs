@@ -24,6 +24,9 @@ pub(crate) struct AudioFrame {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
+    CountInComplete {
+        frame: u64,
+    },
     LoopMode {
         frame: u64,
         replace: bool,
@@ -36,6 +39,7 @@ pub(crate) enum Event {
     },
     Midi {
         frame: u64,
+        pickup_frames: Option<u64>,
         event: MidiEvent,
     },
     Slot {
@@ -62,7 +66,8 @@ pub(crate) fn valid_session_tempo(beat: f64, bpm: f64) -> bool {
 impl Event {
     pub(crate) fn frame(self) -> u64 {
         match self {
-            Self::Midi { frame, .. }
+            Self::CountInComplete { frame }
+            | Self::Midi { frame, .. }
             | Self::Slot { frame, .. }
             | Self::LoopMode { frame, .. }
             | Self::Tempo { frame, .. } => frame,
@@ -72,6 +77,9 @@ impl Event {
 
 #[derive(Deserialize, Serialize)]
 enum WireEvent {
+    CountInComplete {
+        frame: u64,
+    },
     EventLoss(CaptureStats),
     LoopMode {
         frame: u64,
@@ -85,6 +93,8 @@ enum WireEvent {
     },
     Midi {
         frame: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pickup_frames: Option<u64>,
         track: usize,
         role: u16,
         channel: u8,
@@ -124,6 +134,7 @@ impl TryFrom<Event> for WireEvent {
 
     fn try_from(value: Event) -> Result<Self, Self::Error> {
         Ok(match value {
+            Event::CountInComplete { frame } => Self::CountInComplete { frame },
             Event::LoopMode { frame, replace } => Self::LoopMode { frame, replace },
             Event::Tempo {
                 frame,
@@ -136,7 +147,11 @@ impl TryFrom<Event> for WireEvent {
                 bpm,
                 initial,
             },
-            Event::Midi { frame, event } => {
+            Event::Midi {
+                frame,
+                pickup_frames,
+                event,
+            } => {
                 use MidiEventKind::*;
                 let kind = match event.kind {
                     NoteOn {
@@ -179,6 +194,7 @@ impl TryFrom<Event> for WireEvent {
                 };
                 Self::Midi {
                     frame,
+                    pickup_frames,
                     track: event.track,
                     role: event.role,
                     channel: event.channel,
@@ -209,6 +225,7 @@ impl TryFrom<WireEvent> for Event {
     fn try_from(value: WireEvent) -> Result<Self, Self::Error> {
         match value {
             WireEvent::EventLoss(stats) => Err(RecordingError::EventLoss(stats)),
+            WireEvent::CountInComplete { frame } => Ok(Self::CountInComplete { frame }),
             WireEvent::LoopMode { frame, replace } => Ok(Self::LoopMode { frame, replace }),
             WireEvent::Tempo {
                 frame,
@@ -228,6 +245,7 @@ impl TryFrom<WireEvent> for Event {
             }
             WireEvent::Midi {
                 frame,
+                pickup_frames,
                 track,
                 role,
                 channel,
@@ -279,7 +297,11 @@ impl TryFrom<WireEvent> for Event {
                 if !valid_midi(event) {
                     return Err(RecordingError::Data("MIDI event range"));
                 }
-                Ok(Self::Midi { frame, event })
+                Ok(Self::Midi {
+                    frame,
+                    pickup_frames,
+                    event,
+                })
             }
             WireEvent::Slot {
                 frame,
@@ -581,6 +603,20 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         config.start_frame = *frame;
     }
     let begin = config.begin();
+    if events.iter().any(|event| {
+        let valid = |frame| frame == begin && config.arrangement_pickups();
+        match *event {
+            Event::Midi {
+                frame,
+                pickup_frames: Some(frames),
+                ..
+            } => frames == 0 || !valid(frame),
+            Event::CountInComplete { frame } => !valid(frame),
+            _ => false,
+        }
+    }) {
+        return Err(RecordingError::Data("MIDI count-in timing"));
+    }
     let audio_dir = stream::audio_dir(directory);
     let streaming = match fs::symlink_metadata(&audio_dir) {
         Ok(info) if info.is_dir() => true,
@@ -602,7 +638,16 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     };
     let mut observed = events
         .iter()
-        .rfind(|event| !matches!(event, Event::LoopMode { .. }))
+        .rfind(|event| {
+            !matches!(
+                event,
+                Event::LoopMode { .. }
+                    | Event::Midi {
+                        pickup_frames: Some(_),
+                        ..
+                    }
+            )
+        })
         .map_or(begin, |event| event.frame().saturating_add(1));
     if partial {
         if streaming {
@@ -622,7 +667,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
                     manual_bpm.is_none() && !initial && *frame >= begin
                 }
                 Event::Slot { scene, .. } => scene.is_some(),
-                Event::LoopMode { .. } => false,
+                Event::LoopMode { .. } | Event::CountInComplete { .. } => false,
             })
     {
         return Ok(Recording {

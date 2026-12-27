@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use egui::{
+    Event, FullOutput, Key, Modifiers, RawInput, Shape,
+    accesskit::{Action as AccessAction, ActionRequest},
+};
+use ndms_engine::{NodeId, Renderer};
+use ndms_realtime::{GraphStamp, connect};
+use serde_json::json;
+
+fn key(key: Key, modifiers: Modifiers, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>, text_focus: bool) -> FullOutput {
+    ctx.run(
+        RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(940.0, 620.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let mut deferred = Vec::new();
+            app.shortcuts(ctx, &mut deferred);
+            let mut actions = Vec::new();
+            if text_focus {
+                egui::Area::new(egui::Id::new("synthetic-text-field")).show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                });
+            }
+            app.draw(ctx, &mut actions);
+            for action in actions.into_iter().chain(deferred) {
+                app.dispatch(action, ctx);
+            }
+        },
+    )
+}
+
+fn click(output: &FullOutput, label: &str) -> Event {
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    let (target, node) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label().is_some_and(|text| text.starts_with(label)))
+        .unwrap_or_else(|| panic!("Missing {label}"));
+    assert!(!node.is_disabled());
+    Event::AccessKitActionRequest(ActionRequest {
+        action: AccessAction::Click,
+        target: *target,
+        data: None,
+    })
+}
+
+#[test]
+fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::MAC_CMD | Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL | Modifiers::COMMAND
+    };
+    let period = |pressed| key(Key::Period, primary, pressed);
+    let palette = || {
+        vec![
+            key(Key::P, primary | Modifiers::SHIFT, true),
+            key(Key::P, primary | Modifiers::SHIFT, false),
+        ]
+    };
+    let label = "Discard and retry take   ·   Transport";
+
+    enum Entry {
+        Palette,
+        Shortcut,
+        Menu,
+    }
+    for entry in [Entry::Palette, Entry::Shortcut, Entry::Menu] {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "armed": true, "recordInput": -1}]
+            }))
+            .unwrap();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.show_welcome = false;
+
+        frame(&mut app, &ctx, vec![period(true), period(false)], false);
+        assert!(!app.recording.busy());
+        frame(&mut app, &ctx, palette(), false);
+        frame(&mut app, &ctx, vec![], false);
+        let query = || vec![Event::Text("retake".into())];
+        let output = frame(&mut app, &ctx, query(), false);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.label().is_some_and(|text| text.starts_with(label)) && node.is_disabled()
+        }));
+        assert!(app.palette.is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                key(Key::Enter, Modifiers::NONE, true),
+                key(Key::Enter, Modifiers::NONE, false),
+            ],
+            false,
+        );
+        assert!(app.palette.is_some());
+        frame(&mut app, &ctx, palette(), false);
+
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let graph = GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        };
+        let rate = 48_000;
+        let (mut control, _output) =
+            connect(Renderer::prepare(session.document(), rate).unwrap(), graph);
+        let bus = control
+            .start_bus_capture(graph, NodeId::Master, 128)
+            .unwrap();
+        let (capture, _) = Capture::start(
+            root.path(),
+            Origin::from_session(session),
+            session,
+            &app.recording.settings,
+            None,
+            capture::Target::Arrangement {
+                beat: 0.0,
+                bus: Some((rate, bus)),
+                count_in: None,
+            },
+        )
+        .unwrap();
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+
+        if matches!(entry, Entry::Palette) {
+            frame(&mut app, &ctx, palette(), false);
+            let output = frame(&mut app, &ctx, vec![], false);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            assert!(tree.nodes.iter().all(|(_, node)| {
+                node.label().is_none_or(|text| {
+                    !text.ends_with("Piano roll · Transform") && text != "Tap tempo   ·   Transport"
+                })
+            }));
+            let output = frame(&mut app, &ctx, query(), false);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.label().is_some_and(|text| text.starts_with(label)) && !node.is_disabled()
+            }));
+            frame(
+                &mut app,
+                &ctx,
+                vec![key(Key::Enter, Modifiers::NONE, true)],
+                false,
+            );
+        } else if matches!(entry, Entry::Shortcut) {
+            frame(&mut app, &ctx, vec![], true);
+            frame(&mut app, &ctx, vec![period(true)], true);
+            assert!(app.recording.can_retry_take());
+            ctx.memory_mut(|memory| {
+                let focused = memory.focused().unwrap();
+                memory.surrender_focus(focused);
+            });
+            frame(&mut app, &ctx, vec![period(true)], false);
+            assert!(app.recording.can_retry_take());
+            frame(&mut app, &ctx, vec![period(false)], false);
+
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    key(Key::Period, primary | Modifiers::SHIFT, true),
+                    key(Key::Period, primary | Modifiers::SHIFT, false),
+                ],
+                false,
+            );
+            assert!(app.recording.can_retry_take());
+            frame(&mut app, &ctx, vec![period(true)], false);
+        } else {
+            let output = frame(&mut app, &ctx, vec![], false);
+            frame(&mut app, &ctx, vec![click(&output, "Transport")], false);
+            let output = frame(&mut app, &ctx, vec![], false);
+            let badge = ctx.format_shortcut(&egui::KeyboardShortcut::new(
+                Modifiers::COMMAND,
+                Key::Period,
+            ));
+            let displayed = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                displayed.contains(&badge.as_str()),
+                "Missing {badge} in {displayed:?}"
+            );
+            frame(
+                &mut app,
+                &ctx,
+                vec![click(&output, "Discard and retry take")],
+                false,
+            );
+        }
+        assert!(app.palette.is_none());
+        assert_eq!(app.recording.message.as_deref(), Some("Restarting take…"));
+        assert!(!app.recording.can_retry_take());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+}

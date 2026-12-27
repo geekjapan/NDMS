@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::edit::{object, validate_span};
 use crate::identity::{ClipIdentity, Identities, items};
-use crate::{NoteId, SessionError};
+use crate::{NoteId, RecordedPass, SessionError};
 
 /// Project the recording back onto the old DTO shape so Save As can verify and rebase its assets.
 pub(crate) fn inspect(
@@ -244,12 +244,12 @@ fn validate_midi_clip(clip: &Value) -> Result<(), SessionError> {
         .ok_or(SessionError::MalformedField("lengthBeats"))?;
     validate_span(start, length)?;
     for note in items(&clip["notes"]) {
-        validate_note(note)?;
+        validate_note(note, start)?;
     }
     Ok(())
 }
 
-fn validate_note(note: &Value) -> Result<(), SessionError> {
+fn validate_note(note: &Value, clip_start: f64) -> Result<(), SessionError> {
     let start = if note["start"].is_null() {
         0.
     } else {
@@ -260,7 +260,14 @@ fn validate_note(note: &Value) -> Result<(), SessionError> {
     let length = note["length"]
         .as_f64()
         .ok_or(SessionError::MalformedField("note.length"))?;
-    validate_span(start, length)?;
+    if clip_start == 0.0 && start < 0.0 {
+        validate_span(0.0, length)?;
+        if !start.is_finite() || !(start + length).is_finite() {
+            return Err(SessionError::InvalidEdit("invalid recorded MIDI pickup"));
+        }
+    } else {
+        validate_span(start, length)?;
+    }
     if !note["pitch"].is_null() && note["pitch"].as_u64().is_none_or(|pitch| pitch > 127)
         || !note["velocity"].is_null()
             && !note["velocity"]
@@ -283,17 +290,31 @@ fn validate_extended_midi(old: &Value, next: &mut Value) -> Result<usize, Sessio
         .as_f64()
         .ok_or(SessionError::MalformedField("lengthBeats"))?;
     validate_span(start, length)?;
-    if length < old["lengthBeats"].as_f64().unwrap_or(0.) {
+    let old_start = old["startBeat"].as_f64().unwrap_or(0.0);
+    if start > old_start {
+        return Err(SessionError::InvalidEdit(
+            "recording moves a MIDI clip later",
+        ));
+    }
+    let mut shifted;
+    let before = if start < old_start {
+        shifted = old.clone();
+        RecordedPass::extend_midi_clip_left(&mut shifted, start);
+        &shifted
+    } else {
+        old
+    };
+    if length < before["lengthBeats"].as_f64().unwrap_or(0.) {
         return Err(SessionError::InvalidEdit("recording shrinks a MIDI clip"));
     }
-    let new_notes = appended(old, next, "notes")?;
+    let new_notes = appended(before, next, "notes")?;
     for note in new_notes {
-        validate_note(note)?;
+        validate_note(note, start)?;
     }
     let new_notes = new_notes.len();
-    appended(old, next, "events")?;
-    validate_controllers(old, next)?;
-    for key in ["lengthBeats", "notes", "events", "controllers"] {
+    appended(before, next, "events")?;
+    validate_controllers(before, next)?;
+    for key in ["startBeat", "lengthBeats", "notes", "events", "controllers"] {
         restore(old, next, key)?;
     }
     Ok(new_notes)

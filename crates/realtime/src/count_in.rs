@@ -21,22 +21,21 @@ pub enum CountInError {
     Full,
     #[error("the audio endpoint is closed")]
     Closed,
-    #[error("the Session recording graph changed")]
+    #[error("the recording graph changed")]
     Stale,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Slot {
+pub(crate) struct Boundary {
     pub(crate) stamp: GraphStamp,
     pub(crate) frame: u64,
-    pub(crate) track: usize,
-    pub(crate) scene: usize,
+    pub(crate) slot: Option<(usize, usize)>,
 }
 
 struct Request {
     version: u64,
     mixer: Box<CountInMixer>,
-    slot: Option<Slot>,
+    boundary: Option<Boundary>,
 }
 
 pub(crate) struct Control {
@@ -88,7 +87,7 @@ impl Control {
         &mut self,
         version: u64,
         mixer: Box<CountInMixer>,
-        slot: Option<Slot>,
+        boundary: Option<Boundary>,
     ) -> Result<(), CountInError> {
         self.reclaim();
         if self.outstanding == CAPACITY {
@@ -100,7 +99,7 @@ impl Control {
             .fill_from_iter([Request {
                 version,
                 mixer,
-                slot,
+                boundary,
             }]);
         self.outstanding += 1;
         Ok(())
@@ -165,8 +164,8 @@ impl Audio {
         self.active.is_some()
     }
 
-    pub(crate) fn slot(&self) -> Option<Slot> {
-        self.active.as_ref()?.slot
+    pub(crate) fn boundary(&self) -> Option<Boundary> {
+        self.active.as_ref()?.boundary
     }
 
     pub(crate) fn reject(&mut self) {

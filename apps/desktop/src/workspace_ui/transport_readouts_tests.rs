@@ -283,7 +283,12 @@ fn f0138_meter_map_owns_the_active_signature_and_bpm_typing_keeps_precision() {
 #[test]
 fn f0120_audio_ruler_tracks_the_played_origin_in_source_and_reversed_warp_views() {
     const SAMPLE: &str = "samples/pulse.wav";
-    for warped in [false, true] {
+    // The reversed view mirrors source beat 6 of 8 to x = 1 - 6/8 (Nota's FracToX).
+    for (warped, reversed, start_x) in [
+        (false, false, 0.0),
+        (true, false, 0.125),
+        (true, true, 0.25),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let bundle = temp.path().join("transport.nota");
         std::fs::create_dir_all(bundle.join("samples")).unwrap();
@@ -299,10 +304,10 @@ fn f0120_audio_ruler_tracks_the_played_origin_in_source_and_reversed_warp_views(
             clip["warpEnabled"] = json!(1);
             clip["warpMode"] = json!(0);
             clip["warpBeats"] = json!(8);
-            clip["warpPlayStart"] = json!(2);
+            clip["warpPlayStart"] = json!(1);
             clip["warpPlayEnd"] = json!(6);
             clip["warpMarkers"] = json!([{"src":0,"beat":0}, {"src":192000,"beat":8}]);
-            clip["reversed"] = json!(true);
+            clip["reversed"] = json!(reversed);
         }
         manifest["tracks"] = json!([{"type": 0, "audioClips": [clip]}]);
         std::fs::write(
@@ -365,7 +370,7 @@ fn f0120_audio_ruler_tracks_the_played_origin_in_source_and_reversed_warp_views(
             .into_iter()
             .find_map(|label| text_position(&time, label, rect))
             .expect("two seconds at the clip start");
-        let expected_x = rect.left() + rect.width() * if warped { 0.75 } else { 0.0 } + 4.0;
+        let expected_x = rect.left() + rect.width() * start_x + 4.0;
         assert!((bar.x - expected_x).abs() < 1.0);
         assert!((tick.x - expected_x).abs() < 1.0);
         assert!(text_position(&time, "2", rect).is_none());

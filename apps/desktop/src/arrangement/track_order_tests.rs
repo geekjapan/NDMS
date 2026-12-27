@@ -570,3 +570,6 @@ fn header_selection_context_menu_changes_the_selected_colors_in_one_undo() {
     track_key(&mut ui, egui::Key::Z, command());
     assert_eq!(manifest(&ui), &before);
 }
+
+#[path = "freeze_tests.rs"]
+mod freeze_tests;

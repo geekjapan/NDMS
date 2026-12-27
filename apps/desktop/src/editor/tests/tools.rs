@@ -3,6 +3,8 @@
 use super::*;
 use eframe::egui::accesskit::{Action, ActionRequest, TreeUpdate};
 
+mod pitch_expression;
+
 struct Roll {
     session: ProjectSession,
     ctx: Context,

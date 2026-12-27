@@ -8,6 +8,7 @@ use super::*;
 
 mod groups;
 mod layout;
+mod slot_length;
 
 const TRACK_MENU: TrackMenu<'static> = TrackMenu {
     language: Language::English,

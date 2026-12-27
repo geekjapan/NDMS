@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+const WIDTH: &str = "Arrangement header width";
+const RULER_CONTROL: &str = "Seek using time ruler";
+
+fn widget(frame: &FullOutput, name: &str) -> Rect {
+    bounds(control(frame, name).1)
+}
+
+fn lane(frame: &FullOutput, name: &str) -> Rect {
+    widget(frame, &format!("{name} arrangement lane"))
+}
+
+fn grip(frame: &FullOutput, name: &str) -> Pos2 {
+    widget(frame, &format!("Arrangement row height for {name}")).center()
+}
+
+fn bare() -> Harness {
+    let mut ui = Harness::new(48.0);
+    ui.app.browser_visible = false;
+    ui.app.show_inspector = false;
+    ui.app.show_mixer = false;
+    ui
+}
+
+fn press(ui: &mut Harness, at: Pos2, modifiers: Modifiers) {
+    ui.frame_with_modifiers(
+        vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+        ],
+        modifiers,
+    );
+}
+
+fn release(ui: &mut Harness, at: Pos2, modifiers: Modifiers) {
+    ui.frame_with_modifiers(
+        vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        }],
+        modifiers,
+    );
+}
+
+fn click(ui: &mut Harness, at: Pos2, modifiers: Modifiers) {
+    press(ui, at, modifiers);
+    release(ui, at, modifiers);
+}
+
+fn drag(ui: &mut Harness, from: Pos2, to: Pos2, modifiers: Modifiers) {
+    press(ui, from, modifiers);
+    ui.frame_with_modifiers(vec![Event::PointerMoved(to)], modifiers);
+    release(ui, to, modifiers);
+}
+
+fn key(ui: &mut Harness, key: egui::Key) {
+    for pressed in [true, false] {
+        ui.frame(vec![Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+}
+
+#[test]
+fn f0170_resize_divider_and_selected_rows_preserves_timeline_and_project() {
+    let mut ui = bare();
+    let initial = ui.frame(vec![]);
+    let before = ui.workspace().session.stamp();
+    let ruler_origin = widget(&initial, RULER_CONTROL).left();
+    let seam = widget(&initial, WIDTH);
+    let from = pos2(seam.center().x, seam.top() + 10.0);
+    drag(&mut ui, from, from + vec2(104.0, 0.0), Modifiers::NONE);
+    let widened = ui.frame(vec![]);
+    assert_eq!(widget(&widened, RULER_CONTROL).left(), ruler_origin + 104.0);
+    assert_eq!(lane(&widened, "Lead").left(), ruler_origin + 104.0);
+    assert_eq!(ui.workspace().arrangement.pixels_per_beat, 48.0);
+
+    click(&mut ui, widget(&widened, "Lead").center(), Modifiers::NONE);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    click(&mut ui, widget(&widened, "Bus").center(), shift);
+    let selected = ui.frame(vec![]);
+    let from = grip(&selected, "Bus");
+    drag(&mut ui, from, from + vec2(0.0, 110.0), Modifiers::NONE);
+    let grown = ui.frame(vec![]);
+    assert_eq!(lane(&grown, "Lead").height(), 128.0);
+    assert_eq!(lane(&grown, "Bus").height(), 128.0);
+    assert_eq!(lane(&grown, "Other").height(), 72.0);
+    assert_eq!(
+        lane(&grown, "Other").top() - lane(&initial, "Other").top(),
+        112.0
+    );
+    for name in ["Lead", "Bus"] {
+        assert_eq!(
+            control(&grown, name).1.toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+    }
+
+    let from = grip(&grown, "Other");
+    drag(&mut ui, from, from - vec2(0.0, 138.0), Modifiers::ALT);
+    let compact = ui.frame(vec![]);
+    for name in ["Lead", "Bus", "Other"] {
+        assert_eq!(lane(&compact, name).height(), 30.0);
+    }
+    for _ in 0..40 {
+        ui.frame(vec![]);
+    }
+    let seam = widget(&ui.frame(vec![]), WIDTH);
+    let from = pos2(seam.center().x, seam.top() + 10.0);
+    click(&mut ui, from, Modifiers::NONE);
+    click(&mut ui, from, Modifiers::NONE);
+    let restored = ui.frame(vec![]);
+    assert_eq!(widget(&restored, RULER_CONTROL).left(), ruler_origin);
+    assert_eq!(ui.workspace().session.stamp(), before);
+    assert!(!ui.workspace().session.is_dirty());
+    assert!(!ui.workspace().session.can_undo());
+}
+
+#[test]
+fn f0170_compact_controls_are_visible_and_keyboard_resize_is_available() {
+    let mut ui = bare();
+    let ws = ui.workspace();
+    let doc = ws.session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["frozenState"] = json!("state/frozen.ndms");
+    ui.app.workspace = Some(Workspace::new(
+        doc.with_manifest(manifest).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    ui.app.settings.current.language = crate::settings::Language::Japanese;
+    let initial = ui.frame(vec![]);
+    let seam = widget(&initial, WIDTH).center();
+    drag(&mut ui, seam, seam - vec2(200.0, 0.0), Modifiers::NONE);
+    let narrowed = ui.frame(vec![]);
+    assert_eq!(lane(&narrowed, "Lead").left(), 160.0);
+    let handle = grip(&narrowed, "Lead");
+    drag(&mut ui, handle, handle - vec2(0.0, 85.0), Modifiers::NONE);
+    let compact = ui.frame(vec![]);
+    let row = widget(&compact, "Lead · フリーズ済み");
+    assert_eq!(row.height(), 30.0);
+    assert!(paints_text(&compact, "フリーズ済み", row));
+    let arm = widget(&compact, "Arrangement arm Lead");
+    assert!(row.y_range().contains(arm.top()) && row.y_range().contains(arm.bottom()));
+    let handle = grip(&compact, "Lead");
+    click(&mut ui, handle, Modifiers::NONE);
+    key(&mut ui, egui::Key::ArrowDown);
+    let raised = ui.frame(vec![]);
+    assert_eq!(lane(&raised, "Lead").height(), 38.0);
+    key(&mut ui, egui::Key::Enter);
+    let reset = ui.frame(vec![]);
+    assert_eq!(lane(&reset, "Lead").height(), 72.0);
+}
+
+#[test]
+fn f0170_clip_drag_uses_the_resized_lanes() {
+    let mut ui = bare();
+    let initial = ui.frame(vec![]);
+    let lead = grip(&initial, "Lead");
+    drag(&mut ui, lead, lead + vec2(0.0, 100.0), Modifiers::NONE);
+    let grown = ui.frame(vec![]);
+    let bus = grip(&grown, "Bus");
+    drag(&mut ui, bus, bus - vec2(0.0, 100.0), Modifiers::NONE);
+    let mixed = ui.frame(vec![]);
+    assert_eq!(lane(&mixed, "Lead").height(), 172.0);
+    assert_eq!(lane(&mixed, "Bus").height(), 30.0);
+    let from = widget(&mixed, "Phrase").center();
+    let to = pos2(from.x, lane(&mixed, "Other").center().y);
+    drag(&mut ui, from, to, Modifiers::NONE);
+    let manifest = ui.workspace().session.document().manifest();
+    assert!(crate::song::array(&manifest["tracks"][0]["midiClips"]).is_empty());
+    assert!(
+        crate::song::array(&manifest["tracks"][2]["midiClips"])
+            .iter()
+            .any(|clip| clip["name"] == "Phrase" && clip["startBeat"] == 1.0)
+    );
+}
+
+#[test]
+fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    let saved = root.path().join("layout.nota");
+    let mut ui = bare();
+    let initial = ui.frame(vec![]);
+    let seam = widget(&initial, WIDTH).center();
+    drag(&mut ui, seam, seam + vec2(110.0, 0.0), Modifiers::NONE);
+    let frame = ui.frame(vec![]);
+    let row = grip(&frame, "Lead");
+    drag(&mut ui, row, row + vec2(0.0, 55.0), Modifiers::NONE);
+    assert!(ui.app.save_to(&ui.ctx, &saved, false));
+
+    let mut reopened = bare();
+    let open = |ui: &mut Harness| {
+        let doc = ProjectDocument::open(&saved).unwrap();
+        ui.app.workspace = Some(Workspace::new(doc, &ui.ctx, false));
+        ui.frame(vec![])
+    };
+    let frame = open(&mut reopened);
+    assert_eq!(lane(&frame, "Lead").left(), 314.0);
+    assert_eq!(lane(&frame, "Lead").height(), 128.0);
+    assert_eq!(lane(&frame, "Bus").height(), 72.0);
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let frame = ui.frame(vec![]);
+        let row = grip(&frame, "Bus");
+        drag(&mut ui, row, row - vec2(0.0, 18.0), Modifiers::NONE);
+        assert!(!ui.workspace().session.is_dirty());
+        assert!(ui.app.save_working_copy(&ui.ctx));
+        assert_eq!(lane(&open(&mut reopened), "Bus").height(), 54.0);
+    }
+
+    let layout = saved.join("ndms-arrangement-layout.json");
+    std::fs::write(&layout, b"{broken").unwrap();
+    let frame = open(&mut reopened);
+    assert_eq!(lane(&frame, "Lead").left(), 204.0);
+    assert_eq!(lane(&frame, "Lead").height(), 72.0);
+    assert_eq!(std::fs::read(&layout).unwrap(), b"{broken");
+
+    std::fs::remove_file(layout).unwrap();
+    let legacy = saved.join("track-view.json");
+    let original = br#"{"trackHeights":[{"index":1,"height":54}],"collapsedGroups":[7]}"#;
+    std::fs::write(&legacy, original).unwrap();
+    let frame = open(&mut reopened);
+    assert_eq!(lane(&frame, "Lead").left(), 204.0);
+    assert_eq!(lane(&frame, "Lead").height(), 72.0);
+    assert_eq!(lane(&frame, "Bus").height(), 54.0);
+    assert_eq!(std::fs::read(legacy).unwrap(), original);
+}
+
+#[test]
+fn f0170_scrolls_past_mixed_heights_and_selects_the_visible_track() {
+    let mut ui = bare();
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = Value::Array(
+        (1..=18)
+            .map(|number| json!({"type":0,"name":format!("Channel {number}")}))
+            .collect(),
+    );
+    ui.app.workspace = Some(Workspace::new(
+        document.with_manifest(manifest).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    let initial = ui.frame(vec![]);
+    let first = grip(&initial, "Channel 1");
+    drag(&mut ui, first, first + vec2(0.0, 220.0), Modifiers::NONE);
+    let grown = ui.frame(vec![]);
+    assert_eq!(lane(&grown, "Channel 1").height(), 256.0);
+    let wheel = |at: Pos2, delta: f32| {
+        vec![
+            Event::PointerMoved(at),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, delta),
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    ui.frame(wheel(lane(&grown, "Channel 1").center(), -2400.0));
+    for _ in 0..10 {
+        ui.frame(vec![]);
+    }
+    let bottom = ui.frame(vec![]);
+    let last = widget(&bottom, "Channel 18");
+    assert!(SCREEN.contains(last.center()));
+    click(&mut ui, last.center(), Modifiers::NONE);
+    assert_eq!(
+        ui.workspace().selected_track(),
+        ui.workspace().song.tracks.last().map(|track| track.id)
+    );
+    ui.frame(wheel(last.center(), 2400.0));
+    for _ in 0..10 {
+        ui.frame(vec![]);
+    }
+    let top = ui.frame(vec![]);
+    assert_eq!(lane(&top, "Channel 1"), lane(&grown, "Channel 1"));
+}

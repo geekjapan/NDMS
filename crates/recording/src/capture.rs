@@ -20,6 +20,7 @@ struct Shared {
     generation: u64,
     begin: u64,
     end: u64,
+    arrangement_pickups: bool,
     active: AtomicU64,
     failed: AtomicBool,
     stale: AtomicU64,
@@ -36,6 +37,7 @@ impl Shared {
             generation: config.generation,
             begin: config.begin(),
             end: config.punch_out.unwrap_or(u64::MAX),
+            arrangement_pickups: config.arrangement_pickups(),
             active: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             stale: AtomicU64::new(0),
@@ -174,6 +176,30 @@ pub struct MidiInput {
 
 impl MidiInput {
     pub fn push(&mut self, generation: u64, start_frame: u64, events: &[MidiEvent]) -> usize {
+        self.push_events(generation, start_frame, None, events)
+    }
+
+    /// Queue MIDI played before an Arrangement take's first frame. Pickups do not extend
+    /// the captured audio span or create a take when stopped before playback starts.
+    pub fn push_pickup(
+        &mut self,
+        generation: u64,
+        frames_before: u64,
+        events: &[MidiEvent],
+    ) -> usize {
+        if !self.shared.arrangement_pickups || frames_before == 0 {
+            return 0;
+        }
+        self.push_events(generation, self.shared.begin, Some(frames_before), events)
+    }
+
+    fn push_events(
+        &mut self,
+        generation: u64,
+        start_frame: u64,
+        pickup_frames: Option<u64>,
+        events: &[MidiEvent],
+    ) -> usize {
         let Some(_callback) = self.shared.enter(generation) else {
             return 0;
         };
@@ -192,10 +218,20 @@ impl MidiInput {
             if !self.shared.accepts(frame) {
                 continue;
             }
-            if !crate::spool::valid_midi(event) {
+            if !crate::spool::valid_midi(event)
+                || pickup_frames.is_some() && event.frame_offset != 0
+            {
                 self.shared.invalid.fetch_add(1, Ordering::Relaxed);
                 dropped += 1;
-            } else if self.producer.push(Event::Midi { frame, event }).is_ok() {
+            } else if self
+                .producer
+                .push(Event::Midi {
+                    frame,
+                    pickup_frames,
+                    event,
+                })
+                .is_ok()
+            {
                 accepted += 1;
             } else {
                 dropped += 1;
@@ -304,7 +340,7 @@ impl SessionInput {
 
 pub struct Recorder {
     midi_passes: Option<crate::passes::Passes>,
-    loop_modes: Producer<Event>,
+    control_events: Producer<Event>,
     directory: PathBuf,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<Result<(), RecordingError>>>,
@@ -318,6 +354,19 @@ impl Recorder {
 
     pub fn stats(&self) -> CaptureStats {
         self.shared.stats()
+    }
+
+    /// Persist callback acknowledgement so recovery can retain lead-in MIDI even if no
+    /// regular MIDI followed. A stopped/canceled take still uses its explicit stop frame.
+    pub fn complete_count_in(&mut self) -> Result<(), RecordingError> {
+        if !self.shared.arrangement_pickups {
+            return Ok(());
+        }
+        self.control_events
+            .push(Event::CountInComplete {
+                frame: self.shared.begin,
+            })
+            .map_err(|_| RecordingError::Worker)
     }
 
     /// Queue a mode for the first pass boundary after the capture clock position.
@@ -336,7 +385,7 @@ impl Recorder {
                 .capture_start(passes.pass_at(position).saturating_add(1))
                 .ok_or(RecordingError::TakeSize)?
         };
-        self.loop_modes
+        self.control_events
             .push(Event::LoopMode { frame, replace })
             .map_err(|_| RecordingError::Worker)
     }
@@ -440,7 +489,7 @@ pub fn open_with_manual_tempo(
         .loop_frames
         .filter(|_| !config.midi.is_empty())
         .map(|_| config.midi_passes());
-    let (loop_modes, mut mode_consumer) = RingBuffer::new(64);
+    let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
     let worker = thread::Builder::new()
         .name("ndms-recording".into())
@@ -459,7 +508,11 @@ pub fn open_with_manual_tempo(
                     }
                     let wrote = spool.drain(
                         &mut consumers,
-                        [&mut midi_consumer, &mut slot_consumer, &mut mode_consumer],
+                        [
+                            &mut midi_consumer,
+                            &mut slot_consumer,
+                            &mut control_consumer,
+                        ],
                     )?;
                     if stopped {
                         if !wrote {
@@ -481,7 +534,7 @@ pub fn open_with_manual_tempo(
         })?;
     let recorder = Recorder {
         midi_passes,
-        loop_modes,
+        control_events,
         directory,
         shared,
         worker: Some(worker),

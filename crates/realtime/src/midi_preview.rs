@@ -15,7 +15,7 @@ const CAPACITY: usize = 3;
 struct Request {
     version: u64,
     stamp: GraphStamp,
-    schedule: Box<MidiPreview>,
+    schedule: MidiPreview,
 }
 
 #[derive(Default)]
@@ -71,7 +71,7 @@ impl Control {
             .push(Request {
                 version: self.version,
                 stamp,
-                schedule: Box::new(schedule),
+                schedule,
             })
             .expect("an outstanding request reserves both queue slots");
         self.outstanding += 1;
@@ -136,6 +136,13 @@ impl Audio {
     }
 
     fn install(&mut self, mut candidate: Request, renderer: &mut Renderer) {
+        if self
+            .original
+            .as_ref()
+            .is_some_and(|original| !candidate.schedule.replaces(&original.schedule))
+        {
+            self.restore(renderer);
+        }
         if renderer.swap_midi_preview(&mut candidate.schedule) {
             if let Some(original) = &mut self.original {
                 original.version = candidate.version;

@@ -11,6 +11,8 @@ use ndms_transport::{MeterMap, TempoMap};
 
 use crate::browser::BrowserAudio;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
+use crate::editor::{audio_view, warp};
+use crate::mixer::group_link::GroupLinks;
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
 use crate::theme::{color as themed, *};
 use serde_json::Value;
@@ -18,10 +20,12 @@ use serde_json::Value;
 pub(crate) mod add_track;
 mod loop_brace;
 mod meter_track;
+mod sizing;
 mod tempo_lane;
 mod tempo_mapping;
 mod track_order;
 
+use sizing::{Rows, Sizing};
 use track_order::Outline;
 pub(crate) use track_order::TrackEdit;
 
@@ -53,23 +57,27 @@ pub struct Arrangement {
     pub pixels_per_beat: f64,
     pub follow: bool,
     pub selection: Option<Selection>,
+    pub(crate) followed_arm_selection: Option<TrackId>,
     pub(crate) master_selected: bool,
     removed_track_selection: Option<TrackId>,
     reveal_track: Option<TrackId>,
     initial_view: bool,
     selected_clip: Option<ClipId>,
     drag: Option<ClipDrag>,
+    adsr_drag: Option<audio_view::AdsrDrag>,
     drag_edges: Vec<f64>,
     picked_alone: bool,
     additional: Vec<(ClipId, bool)>,
     time_range: Option<TimeRange>,
     range_drag: Option<(usize, f64, bool, Stamp)>,
     headers: track_order::Headers,
+    sizing: Sizing,
     brace_drag: Option<loop_brace::BraceDrag>,
     meter_track: meter_track::MeterTrack,
     pub(crate) grid_settings: GridSettings,
     pub(crate) phrase_bars: PhraseBars,
     pub(crate) show_time: bool,
+    pub(crate) freeze_availability: crate::freeze::Availability,
     clipboard: Vec<ClipClipboard>,
     range_clipboard: bool,
     clipboard_error: Option<&'static str>,
@@ -87,23 +95,27 @@ impl Default for Arrangement {
             pixels_per_beat: 28.0,
             follow: false,
             selection: None,
+            followed_arm_selection: None,
             master_selected: false,
             removed_track_selection: None,
             reveal_track: None,
             initial_view: true,
             selected_clip: None,
             drag: None,
+            adsr_drag: None,
             drag_edges: Vec::new(),
             picked_alone: false,
             additional: Vec::new(),
             time_range: None,
             range_drag: None,
             headers: track_order::Headers::default(),
+            sizing: Sizing::default(),
             brace_drag: None,
             meter_track: meter_track::MeterTrack::default(),
             grid_settings: GridSettings::default(),
             phrase_bars: PhraseBars::Off,
             show_time: false,
+            freeze_availability: Default::default(),
             clipboard: Vec::new(),
             range_clipboard: false,
             clipboard_error: None,
@@ -162,6 +174,7 @@ pub struct ArrangementInput {
     pub consolidate: bool,
     pub(crate) selection_detail: Option<SelectionDetail>,
     pub(crate) track_edit: Option<(TrackEdit, Vec<TrackId>)>,
+    pub(crate) track_freeze: Option<(crate::freeze::Edit, Vec<TrackId>)>,
     pub(crate) add_track: Option<AddTrack>,
     pub midi_drop: Option<(crate::midi_drop::MidiDrop, Option<TrackId>, f64)>,
     pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
@@ -698,6 +711,7 @@ impl Arrangement {
         track_menu: TrackMenu<'_>,
     ) -> ArrangementInput {
         let (position, playing) = transport;
+        let links = GroupLinks::read(session);
         let mut result = ArrangementInput::default();
         let mut tempo_mapping = std::mem::take(&mut self.tempo_mapping);
         tempo_mapping.restore_viewport(self, &song.tempo, session.stamp());
@@ -710,7 +724,8 @@ impl Arrangement {
             self.drag = None;
         }
         let width = ui.available_width();
-        let timeline_width = (width - HEADER).max(1.0);
+        let header_width = self.sizing.header_width(width);
+        let timeline_width = self.timeline_width(width);
         if self.initial_view && assets.validation.is_some() {
             self.initial_view = false;
             if song.end_beat > 0.0 && song.end_beat < 2.0 {
@@ -727,7 +742,7 @@ impl Arrangement {
             self.first_beat = (position - span * 0.12).max(0.0);
         }
         let bounds = ui.available_rect_before_wrap();
-        let origin = bounds.left() + HEADER;
+        let origin = bounds.left() + header_width;
         if !tempo_mapping.active() && ui.rect_contains_pointer(bounds) {
             let (pointer, scroll, zoom, shifted) = ui.input(|input| {
                 (
@@ -782,7 +797,7 @@ impl Arrangement {
         let span = preview.beat(bounds.right()) - preview.beat(origin);
         ui.spacing_mut().item_spacing.y = 0.0;
         let (overview, _) = ui.allocate_exact_size(vec2(width, OVERVIEW), Sense::hover());
-        self.overview(ui, overview, song, span, position);
+        self.overview(ui, overview, origin, song, span, position);
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let ruler_canvas = Rect::from_min_max(pos2(origin, ruler.top()), ruler.max);
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -795,6 +810,7 @@ impl Arrangement {
             pos2(ruler_canvas.left() - 12.0, ruler.bottom()),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(controls));
             ui.horizontal_centered(|ui| {
                 let headers = ui.add(
                     egui::Label::new(secondary(track_menu.language.text("Tracks")))
@@ -888,27 +904,30 @@ impl Arrangement {
             .map(|candidate| candidate.id)
             .collect();
         let outline = Outline::new(session, song);
-        let scroll = egui::ScrollArea::vertical()
-            .id_salt("arrangement-tracks")
-            .max_height((body.height() - ROW).max(0.0))
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW, song.tracks.len(), |ui, range| {
+        let rows = Rows::new(&self.sizing, &outline, song);
+        let scroll = rows.show(
+            egui::ScrollArea::vertical()
+                .id_salt("arrangement-tracks")
+                .max_height((body.height() - ROW).max(0.0))
+                .auto_shrink([false, false]),
+            ui,
+            |ui, range, top| {
+                self.sizing.scroll_resize(ui);
                 if let Some(track) = self.reveal_track.take().and_then(|id| song.track(id)) {
                     let index = outline.position(track);
-                    let top = ui.cursor().top() + (index as f32 - range.start as f32) * ROW;
-                    let row = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(1.0, ROW));
+                    let row = Rect::from_min_size(
+                        pos2(ui.max_rect().left(), top + rows.top(index)),
+                        vec2(1.0, rows.height(index)),
+                    );
                     ui.scroll_to_rect(row, None);
                 }
-                let mut top = ui.cursor().top() - range.start as f32 * ROW;
-                let first_visible = range.start;
                 for index in range {
                     let manifest_row = outline.rows[index];
                     let track = &song.tracks[manifest_row];
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-                    if index == first_visible {
-                        top = row.top() - index as f32 * ROW;
-                    }
+                    let (row, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), rows.height(index)),
+                        Sense::hover(),
+                    );
                     let header = Rect::from_min_max(row.min, pos2(origin, row.bottom()));
                     let lane = Rect::from_min_max(pos2(origin, row.top()), row.max);
                     self.track_header(
@@ -918,9 +937,11 @@ impl Arrangement {
                         session,
                         song,
                         &outline,
+                        &links,
                         track_menu,
                         &mut result,
                     );
+                    self.row_resize_handle(ui, header, track, song, &outline, top);
                     let painter = ui.painter().with_clip_rect(lane);
                     painter.hline(
                         lane.x_range(),
@@ -957,11 +978,7 @@ impl Arrangement {
                             self.range_drag.filter(|(row, _, _, _)| index == *row)
                         && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
                     {
-                        let row = index
-                            .saturating_add_signed(
-                                ((pointer.y - lane.center().y) / ROW).round() as isize
-                            )
-                            .min(song.tracks.len() - 1);
+                        let row = rows.index_at(pointer.y - top).min(outline.rows.len() - 1);
                         let end = self.snap_maybe(song, scale.beat(pointer.x), modifiers.alt);
                         self.time_range = (end != start).then_some(TimeRange {
                             rows: outline.rows[start_row.min(row)..=start_row.max(row)].to_vec(),
@@ -1111,6 +1128,7 @@ impl Arrangement {
                             clip,
                             song,
                             &outline,
+                            &rows,
                             assets,
                             session,
                             &mut result,
@@ -1119,8 +1137,8 @@ impl Arrangement {
                         );
                     }
                 }
-                top
-            });
+            },
+        );
         self.finish_header_drag(
             ui,
             song,
@@ -1132,9 +1150,10 @@ impl Arrangement {
             ),
             ruler.top(),
             scroll.inner,
+            &rows,
             &mut result.commands,
         );
-        let last_row = scroll.inner + ROW * song.tracks.len() as f32;
+        let last_row = scroll.inner + rows.bottom();
         let below_tracks = Rect::from_min_max(
             pos2(
                 scroll.inner_rect.left(),
@@ -1155,6 +1174,7 @@ impl Arrangement {
         }
         if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
             self.drag = None;
+            self.adsr_drag = None;
         }
         let clip = body_canvas.intersect(scroll.inner_rect);
         let painter = ui.painter().with_clip_rect(clip);
@@ -1200,6 +1220,8 @@ impl Arrangement {
             ruler.bottom() - 0.5,
             Stroke::new(1.0, themed(LINE)),
         );
+        self.sizing.column_handle(ui, body, origin);
+        self.sizing.advance(ui, scroll.inner);
         result
     }
 
@@ -1282,14 +1304,25 @@ impl Arrangement {
             .unwrap_or(snapped)
     }
 
-    fn overview(&mut self, ui: &mut Ui, area: Rect, song: &Song, span: f64, position: f64) {
-        let gutter = Rect::from_min_max(area.min, pos2(area.left() + HEADER, area.bottom()));
+    fn overview(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        origin: f32,
+        song: &Song,
+        span: f64,
+        position: f64,
+    ) {
+        let gutter = Rect::from_min_max(area.min, pos2(origin, area.bottom()));
         ui.painter().rect_filled(area, 0.0, themed(WELL));
         ui.painter().rect_filled(gutter, 0.0, themed(PANEL));
         let rect = Rect::from_min_max(
             pos2(gutter.right() + 8.0, area.top() + 5.0),
             area.right_bottom() - vec2(8.0, 5.0),
         );
+        if !rect.is_positive() {
+            return;
+        }
         let length = song
             .end_beat
             .max(span * 1.25)
@@ -1367,6 +1400,7 @@ impl Arrangement {
         session: &ProjectSession,
         song: &Song,
         outline: &Outline,
+        links: &GroupLinks,
         track_menu: TrackMenu<'_>,
         result: &mut ArrangementInput,
     ) {
@@ -1374,7 +1408,17 @@ impl Arrangement {
             .selection
             .is_some_and(|selection| selection.track == track.id)
             || self.headers.selected(track.id);
-        let target = Rect::from_min_max(rect.min, pos2(rect.right() - 62.0, rect.bottom()));
+        let recordable = matches!(track.kind, "Audio" | "MIDI");
+        let controls = if recordable { 89.0 } else { 62.0 };
+        let content_bottom = rect.bottom() - sizing::SEAM;
+        let target = Rect::from_min_max(
+            rect.min,
+            pos2((rect.right() - controls).max(rect.left()), rect.bottom()),
+        );
+        let compact = rect.height() < 68.0;
+        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
+        let frozen = crate::freeze::Edit::of(&tracks[track.number - 1])
+            == Some(crate::freeze::Edit::Unfreeze);
         let response = ui.interact(
             target,
             ui.id().with(("track-header", track.id)),
@@ -1385,10 +1429,18 @@ impl Arrangement {
             },
         );
         response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &track.title)
+            let label = if compact && frozen {
+                format!("{} · {}", track.title, track_menu.language.text("Frozen"))
+            } else {
+                track.title.clone()
+            };
+            WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
         if track.kind != "Return" {
-            let title = Rect::from_min_max(target.min, pos2(target.right(), target.top() + 32.0));
+            let title = Rect::from_min_max(
+                target.min,
+                pos2(target.right(), (target.top() + 32.0).min(content_bottom)),
+            );
             self.start_header_drag(&response, ui, title, track.id, session.stamp());
         }
         if response.clicked() {
@@ -1407,7 +1459,6 @@ impl Arrangement {
             response.request_focus();
         }
         self.headers.register_focus(&response);
-        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let group_link = (track.kind == "Group").then(|| {
             tracks
                 .get(track.number - 1)
@@ -1422,6 +1473,14 @@ impl Arrangement {
                 vec![track.id]
             };
             self.track_edit_menu(ui, track_menu.language, session, song, &targets, result);
+            crate::freeze::menu(
+                ui,
+                track_menu.language,
+                self.freeze_availability,
+                session,
+                &targets,
+                &mut result.track_freeze,
+            );
             if let Some(linked) = group_link {
                 let mut on = linked;
                 let changed = ui
@@ -1466,20 +1525,45 @@ impl Arrangement {
             rect.bottom() - 0.5,
             Stroke::new(1.0, themed(LINE)),
         );
-        painter.text(
-            rect.left_top() + vec2(12.0, 23.0),
-            Align2::LEFT_CENTER,
-            format!("{:02}", track.number),
-            numeric(11.0),
-            themed(SUBTLE),
-        );
-        let indent = outline.depth(track).min(5) as f32 * 9.0;
+        let title_y = if compact {
+            if frozen {
+                6.0
+            } else {
+                (content_bottom - rect.top()) / 2.0
+            }
+        } else {
+            23.0
+        };
+        let compact_link = compact && group_link.is_some();
+        if !(compact && frozen || compact_link) {
+            painter.text(
+                rect.left_top() + vec2(12.0, title_y),
+                Align2::LEFT_CENTER,
+                format!("{:02}", track.number),
+                numeric(11.0),
+                themed(SUBTLE),
+            );
+        }
+        let title_x = if compact && frozen || compact_link {
+            6.0
+        } else {
+            38.0
+        };
+        let link_size = if compact { 36.0 } else { 45.0 };
+        let link_left = (rect.left() + 84.0).min(target.right() - link_size - 3.0);
+        let title_right = if compact_link {
+            link_left
+        } else {
+            target.right()
+        };
+        let indent = (outline.depth(track).min(5) as f32 * 9.0)
+            .min((title_right - rect.left() - title_x - 25.0).max(0.0));
         title(
             painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
-            pos2(rect.left() + 38.0 + indent, rect.top() + 23.0),
+            pos2(rect.left() + title_x + indent, rect.top() + title_y),
             &track.title,
-            target.right() - rect.left() - 43.0 - indent,
-            13.0,
+            title_right - rect.left() - title_x - 5.0 - indent,
+            if compact { 11.0 } else { 13.0 },
             themed(INK),
         );
         let track_kind = if link_root(tracks, track.number - 1).is_some() {
@@ -1487,18 +1571,44 @@ impl Arrangement {
         } else {
             track.kind.into()
         };
-        painter.text(
-            rect.left_top() + vec2(38.0, 43.0),
-            Align2::LEFT_CENTER,
-            track_kind,
-            readable(11.0),
-            themed(MUTED),
-        );
-        if let Some(linked) = group_link {
-            let key = Rect::from_min_size(
-                pos2(rect.left() + 84.0, rect.top() + 33.0),
-                vec2(45.0, 20.0),
+        if !compact {
+            title(
+                painter.with_clip_rect(target),
+                rect.left_top() + vec2(38.0, 43.0),
+                &track_kind,
+                target.width() - 39.0,
+                11.0,
+                themed(MUTED),
             );
+        }
+        if frozen {
+            let (x, y, height, size) = if compact {
+                (6.0, 12.0, 12.0, 10.0)
+            } else {
+                (38.0, 50.0, 16.0, 11.0)
+            };
+            let label = Rect::from_min_size(
+                rect.left_top() + vec2(x, y),
+                vec2((target.width() - x).max(0.0), height),
+            );
+            ui.place(
+                label,
+                egui::Label::new(
+                    egui::RichText::new(track_menu.language.text("Frozen"))
+                        .size(size)
+                        .color(themed(SOLO)),
+                )
+                .truncate()
+                .sense(Sense::hover()),
+            );
+        }
+        if let Some(linked) = group_link {
+            let y = if compact {
+                rect.top() + title_y - 10.0
+            } else {
+                rect.top() + 33.0
+            };
+            let key = Rect::from_min_size(pos2(link_left, y), vec2(link_size, 20.0));
             let response = ui
                 .push_id(
                     ("group-link", track.id, stamp.generation, stamp.revision),
@@ -1522,7 +1632,16 @@ impl Arrangement {
             }
         }
         let mute = Rect::from_min_size(
-            pos2(rect.right() - 57.0, rect.center().y - 11.0),
+            pos2(
+                target.right() + 5.0,
+                if recordable && !compact {
+                    rect.top() + 12.0
+                } else if !compact {
+                    rect.center().y - 11.0
+                } else {
+                    (content_bottom + rect.top()) / 2.0 - 11.0
+                },
+            ),
             vec2(22.0, 22.0),
         );
         let solo = mute.translate(vec2(27.0, 0.0));
@@ -1546,6 +1665,23 @@ impl Arrangement {
                 value: !track.solo,
             });
         }
+        if recordable {
+            let arm = solo.translate(vec2(27.0, 0.0));
+            let mut ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("header-arm", track.id))
+                    .max_rect(arm)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            links.arm_button(
+                &mut ui,
+                stamp,
+                track.id,
+                &format!("Arrangement arm {}", track.title),
+                arm.height(),
+                commands,
+            );
+        }
     }
 
     #[expect(
@@ -1563,6 +1699,7 @@ impl Arrangement {
         clip: &Clip,
         song: &Song,
         outline: &Outline,
+        rows: &Rows,
         assets: &Assets,
         session: &ProjectSession,
         input: &mut ArrangementInput,
@@ -1577,10 +1714,7 @@ impl Arrangement {
         let right = scale
             .x(clip.end)
             .max(left + if clip.end > clip.start { 6.0 } else { 52.0 });
-        let rect = Rect::from_min_max(
-            pos2(left, lane.top() + 8.0),
-            pos2(right, lane.bottom() - 8.0),
-        );
+        let rect = clip_rect(left, right, lane.top(), lane.height());
         let shown = rect.intersect(lane);
         if !shown.is_positive() {
             return;
@@ -1594,6 +1728,25 @@ impl Arrangement {
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &clip.title)
         });
+        let authored = clip_document(session, track, index);
+        let waveform_area = Rect::from_min_max(
+            pos2(rect.left() + 2.0, rect.top() + 20.0),
+            rect.max - vec2(2.0, 3.0),
+        );
+        let adsr_frame = audio_view::AdsrFrame {
+            rect: waveform_area.shrink2(vec2(4.0, 4.0)),
+            length: clip.end - clip.start,
+        };
+        let adsr_edit = matches!(clip.content, ClipContent::Audio { .. }).then(|| {
+            audio_view::adsr_interaction(
+                &response,
+                &mut self.adsr_drag,
+                (id, session.stamp()),
+                adsr_frame,
+                audio_view::read_adsr(authored),
+            )
+        });
+        let shaping = adsr_edit.as_ref().is_some_and(|edit| edit.owns_pointer);
         let partner = selected_partners.contains(&id);
         let selecting =
             response.clicked() || response.secondary_clicked() || response.drag_started();
@@ -1626,7 +1779,7 @@ impl Arrangement {
                 let alone = additional.map(|position| self.additional[position].1);
                 self.additional.retain(|(candidate, _)| *candidate != id);
                 if !response.secondary_clicked() || !selected {
-                    self.picked_alone = modifiers.alt || alone.unwrap_or(false);
+                    self.picked_alone = (modifiers.alt && !shaping) || alone.unwrap_or(false);
                 }
                 self.selected_clip = Some(id);
                 self.master_selected = false;
@@ -1640,7 +1793,17 @@ impl Arrangement {
                 }
             }
         }
-        let authored = clip_document(session, track, index);
+        if let Some(adsr) = adsr_edit.as_ref().and_then(|edit| edit.commit) {
+            commands.extend(
+                linked_targets(session, song, track, index, self.picked_alone)
+                    .into_iter()
+                    .filter(|target| matches!(target.clip.content, ClipContent::Audio { .. }))
+                    .map(|target| Command::SetAudioClipAdsr {
+                        clip: target.id,
+                        adsr,
+                    }),
+            );
+        }
         let audio_trim =
             matches!(clip.content, ClipContent::Audio { .. }) && audio_trim_supported(authored);
         let midi = matches!(clip.content, ClipContent::Midi(_));
@@ -1654,7 +1817,9 @@ impl Arrangement {
                 None
             }
         };
-        let response = if response.hover_pos().is_some_and(|p| edge_at(p.x).is_some()) {
+        let response = if adsr_edit.as_ref().is_some_and(|edit| edit.hovered()) {
+            response.on_hover_cursor(egui::CursorIcon::Grab)
+        } else if response.hover_pos().is_some_and(|p| edge_at(p.x).is_some()) {
             response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         } else {
             response.on_hover_cursor(egui::CursorIcon::Grab)
@@ -1785,7 +1950,8 @@ impl Arrangement {
                 ui.close();
             }
         });
-        if response.drag_started_by(egui::PointerButton::Primary)
+        if !shaping
+            && response.drag_started_by(egui::PointerButton::Primary)
             && let Some(cursor) = ui.input(|input| input.pointer.press_origin())
         {
             self.collect_drag_edges(session, song);
@@ -1810,7 +1976,14 @@ impl Arrangement {
                 original_beat + delta,
                 ui.input(|input| input.modifiers.alt),
             );
-            let row_offset = ((pointer.y - lane.center().y) / ROW).round() as isize;
+            let source_row = outline.position(track);
+            let rows_top = lane.top() - rows.top(source_row);
+            let row_offset = rows.index_at(pointer.y - rows_top) as isize - source_row as isize;
+            let preview = |row: usize, start: f64, end: f64| {
+                let left = scale.x(start);
+                let right = scale.x(end).max(left + 1.0);
+                clip_rect(left, right, rows_top + rows.top(row), rows.height(row))
+            };
             let scope = self.selected_scope(session, song);
             let linked = scope.len() > 1;
             let mut edits = Vec::new();
@@ -1845,9 +2018,7 @@ impl Arrangement {
                         previews.clear();
                         break;
                     };
-                    let y = (outline.position(item.track) as f32 - outline.position(track) as f32)
-                        * ROW;
-                    previews.push(drag_rect(rect, scale, trim.start, trim.end, y));
+                    previews.push(preview(outline.position(item.track), trim.start, trim.end));
                     edits.extend(trim.commands);
                 }
             } else if pointer.x >= lane.left()
@@ -1859,10 +2030,10 @@ impl Arrangement {
                 for item in scope {
                     let start = item.clip.start + target - clip.start;
                     let end = start + item.clip.end - item.clip.start;
-                    let y = (outline.position(item.track) as f32 - outline.position(track) as f32
-                        + row_offset as f32)
-                        * ROW;
-                    previews.push(drag_rect(rect, scale, start, end, y));
+                    let row = outline
+                        .position(item.track)
+                        .saturating_add_signed(row_offset);
+                    previews.push(preview(row, start, end));
                 }
                 edits = moved;
             }
@@ -1932,10 +2103,6 @@ impl Arrangement {
             band.width() - 10.0,
             10.0,
             contrast_ink(title_fill),
-        );
-        let waveform_area = Rect::from_min_max(
-            pos2(rect.left() + 2.0, band.bottom() + 3.0),
-            rect.max - vec2(2.0, 3.0),
         );
         let inner = waveform_area.intersect(lane);
         if !inner.is_positive() {
@@ -2017,42 +2184,60 @@ impl Arrangement {
                 if clip.end <= clip.start {
                     return;
                 }
-                let offset_time = song.tempo.seconds_at(clip.start);
-                let duration = song.tempo.seconds_at(clip.end) - offset_time;
-                let pitch_ratio =
-                    (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
-                let sample_at = |x| {
-                    let seconds =
-                        (song.tempo.seconds_at(scale.beat(x)) - offset_time).clamp(0.0, duration);
-                    let seconds = if *reverse {
-                        duration - seconds
-                    } else {
-                        seconds
-                    };
-                    source_start.saturating_add(
-                        (seconds * f64::from(waveform.sample_rate) * pitch_ratio) as usize,
-                    )
-                };
-                let level = (*gain * track.volume).clamp(0.0, 8.0) as f32;
-                let middle = inner.center().y;
-                let amplitude = inner.height() * 0.47;
-                painter.hline(
-                    inner.x_range(),
-                    middle,
-                    Stroke::new(1.0, detail.gamma_multiply(0.27)),
+                let begin = song.tempo.seconds_at(clip.start);
+                let duration = song.tempo.seconds_at(clip.end) - begin;
+                let frames_per_second = f64::from(waveform.sample_rate)
+                    * (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
+                let offset = authored["sourceOffsetFrames"]
+                    .as_f64()
+                    .unwrap_or(*source_start as f64);
+                let length = authored["lengthFrames"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .map_or(duration * frames_per_second, |n| n as f64);
+                let source_end = (offset + length).min(waveform.frames as f64).max(offset);
+                let warp = (authored["warpEnabled"].as_i64().unwrap_or(0) != 0)
+                    .then(|| {
+                        warp::read_mapping(authored, offset..source_end, adsr_frame.length, true)
+                    })
+                    .flatten();
+                let trim = warp
+                    .as_ref()
+                    .map(|mapping| warp::play_window(authored, mapping.beats));
+                let edit = adsr_edit.expect("audio clips have an ADSR view");
+                audio_view::waveform(
+                    &painter.with_clip_rect(inner),
+                    waveform_area,
+                    waveform,
+                    waveform_style(),
+                    detail,
+                    |x| {
+                        let beat = scale.beat(x);
+                        if let (Some(mapping), Some([low, high])) = (&warp, trim) {
+                            let elapsed = (beat - clip.start).clamp(0.0, high - low);
+                            let content = if *reverse {
+                                high - elapsed
+                            } else {
+                                low + elapsed
+                            };
+                            warp::source_at(&mapping.markers, content)
+                        } else {
+                            let seconds =
+                                (song.tempo.seconds_at(beat) - begin).clamp(0.0, duration);
+                            let frames = seconds * frames_per_second;
+                            if *reverse {
+                                (source_end - frames).max(offset)
+                            } else {
+                                (offset + frames).min(source_end)
+                            }
+                        }
+                    },
+                    |x| {
+                        let beat = scale.beat(x) - clip.start;
+                        *gain as f32 * audio_view::gain_at(edit.preview, beat, adsr_frame.length)
+                    },
                 );
-                let mut x = inner.left();
-                while x < inner.right() {
-                    let a = sample_at(x);
-                    let b = sample_at(x + 2.0);
-                    let [minimum, maximum] = waveform.peaks(a.min(b), a.max(b).saturating_add(1));
-                    if maximum > minimum && level > 0.0 {
-                        let y1 = middle - (maximum * level).min(1.0) * amplitude;
-                        let y2 = middle - (minimum * level).max(-1.0) * amplitude;
-                        painter.line_segment([pos2(x, y1), pos2(x, y2)], Stroke::new(1.0, detail));
-                    }
-                    x += 2.0;
-                }
+                adsr_frame.paint(&painter, &edit, selected || response.hovered(), detail);
             }
         }
     }
@@ -2225,11 +2410,8 @@ fn move_targets(
         .collect()
 }
 
-fn drag_rect(rect: Rect, scale: Scale<'_>, start: f64, end: f64, y: f32) -> Rect {
-    Rect::from_min_max(
-        pos2(scale.x(start), rect.top() + y),
-        pos2(scale.x(end).max(scale.x(start) + 1.0), rect.bottom() + y),
-    )
+fn clip_rect(left: f32, right: f32, top: f32, height: f32) -> Rect {
+    Rect::from_min_max(pos2(left, top + 8.0), pos2(right, top + height - 8.0))
 }
 
 fn clip_location(track: &Track, index: usize) -> Option<(ClipKind, usize)> {

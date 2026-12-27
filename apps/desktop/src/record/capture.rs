@@ -37,6 +37,7 @@ use ndms_transport::TempoMap;
 use serde_json::Value;
 
 use super::{Finished, Origin, RECORDING_STOP_GRACE};
+use crate::playback::{ArrangementCountIn, Playback};
 
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
@@ -318,6 +319,7 @@ pub(super) struct CaptureReport {
     pub(super) problem: Option<String>,
     pub(super) monitor_note: Option<String>,
     pub(super) monitor_dropped: u64,
+    pub(super) count_in_cancelled: bool,
 }
 
 pub(super) struct Capture {
@@ -330,6 +332,8 @@ pub(super) struct Capture {
     rate: u32,
     span: Range,
     arrangement_beat: Option<f64>,
+    count_in: Option<ArrangementCountIn>,
+    count_in_waiting: bool,
     delay: u64,
     now: u64,
     stop: Option<(u64, Instant)>,
@@ -373,10 +377,11 @@ impl BusInput {
     }
 }
 
-enum Target {
+pub(super) enum Target {
     Arrangement {
         beat: f64,
         bus: Option<(u32, BusCapture)>,
+        count_in: Option<ArrangementCountIn>,
     },
     Slot(SessionTakePlan, Option<ndms_io::RecordingClock>),
 }
@@ -395,51 +400,20 @@ impl Capture {
         root: &Path,
         origin: Origin,
         session: &ProjectSession,
-        beat: f64,
-        settings: &Settings,
-        monitor_rate: Option<u32>,
-        bus: Option<(u32, BusCapture)>,
-    ) -> Result<(Self, Option<OutputMonitor>), String> {
-        Self::start_request(
-            root,
-            origin,
-            session,
-            settings,
-            monitor_rate,
-            Target::Arrangement { beat, bus },
-        )
-    }
-
-    pub(super) fn start_slot(
-        root: &Path,
-        origin: Origin,
-        session: &ProjectSession,
-        plan: SessionTakePlan,
-        settings: &Settings,
-        monitor_rate: Option<u32>,
-        clock: Option<ndms_io::RecordingClock>,
-    ) -> Result<(Self, Option<OutputMonitor>), String> {
-        Self::start_request(
-            root,
-            origin,
-            session,
-            settings,
-            monitor_rate,
-            Target::Slot(plan, clock),
-        )
-    }
-
-    fn start_request(
-        root: &Path,
-        origin: Origin,
-        session: &ProjectSession,
         settings: &Settings,
         monitor_rate: Option<u32>,
         target: Target,
     ) -> Result<(Self, Option<OutputMonitor>), String> {
-        let (beat, slot, bus, clock) = match target {
-            Target::Arrangement { beat, bus } => (beat, None, bus, None),
-            Target::Slot(plan, clock) => (plan.start_beat, Some(plan), None, clock),
+        let (beat, slot, bus, count_in, clock) = match target {
+            Target::Arrangement {
+                beat,
+                bus,
+                count_in,
+            } => {
+                let clock = count_in.as_ref().map(|plan| plan.clock.clone());
+                (beat, None, bus, count_in, clock)
+            }
+            Target::Slot(plan, clock) => (plan.start_beat, Some(plan), None, None, clock),
         };
         let tracks = session.document().manifest()["tracks"]
             .as_array()
@@ -505,11 +479,24 @@ impl Capture {
         let channels = device.as_ref().map_or(0, |device| device.config().channels);
         let rate = device.as_ref().map_or_else(
             || {
-                bus.as_ref()
-                    .map_or_else(|| slot.map_or(48_000, |plan| plan.rate), |(rate, _)| *rate)
+                bus.as_ref().map_or_else(
+                    || {
+                        slot.map_or_else(
+                            || count_in.as_ref().map_or(48_000, |plan| plan.rate),
+                            |plan| plan.rate,
+                        )
+                    },
+                    |(rate, _)| *rate,
+                )
             },
             |device| device.config().sample_rate,
         );
+        if count_in.as_ref().is_some_and(|plan| rate != plan.rate) {
+            return Err(
+                "Arrangement count-in requires the input and output to use the same sample rate."
+                    .into(),
+            );
+        }
         if slot.is_some_and(|plan| rate != plan.rate) {
             return Err("The Session input and playback must use the same sample rate.".into());
         }
@@ -637,6 +624,7 @@ impl Capture {
                     span.start,
                     slot.and(span.punch_in),
                     clock.clone(),
+                    count_in.as_ref().map(|plan| plan.frames),
                 )
             })
             .transpose()
@@ -651,9 +639,13 @@ impl Capture {
             .zip(stream.audio)
             .map(|(channels, sink)| InputRoute { channels, sink })
             .collect();
+        let audio_clock = match (&count_in, clock) {
+            (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.frames)),
+            (_, clock) => clock,
+        };
         let input = device
             .map(|device| {
-                device.start_recording(generation, span.start, routes, input_monitor, clock)
+                device.start_recording(generation, span.start, routes, input_monitor, audio_clock)
             })
             .transpose()
             .map_err(|error| {
@@ -674,6 +666,8 @@ impl Capture {
                 now: span.start,
                 span,
                 arrangement_beat: slot.is_none().then_some(beat),
+                count_in_waiting: count_in.is_some(),
+                count_in,
                 delay,
                 stop: None,
                 report: CaptureReport {
@@ -733,6 +727,8 @@ impl Capture {
             rate,
             span,
             arrangement_beat: None,
+            count_in: None,
+            count_in_waiting: false,
             delay: 0,
             now: frame,
             stop: None,
@@ -960,17 +956,61 @@ impl Capture {
     }
 
     pub(super) fn arrangement_bus_start(&self) -> Option<(u64, f64)> {
-        self.bus.as_ref()?;
+        if self.bus.is_none() && self.count_in.is_none() {
+            return None;
+        }
         Some((self.span.start, self.arrangement_beat?))
     }
 
+    pub(super) fn owns_count_in_transport(&self) -> bool {
+        self.count_in.is_some()
+    }
+
+    pub(super) fn count_in_waiting(&self) -> bool {
+        self.count_in_waiting
+    }
+
+    pub(super) fn cancel_arrangement_count_in(&mut self, playback: &mut Playback) {
+        if self.count_in_waiting
+            && playback.slot_count_pending()
+            && let Some((frame, beat)) = self.arrangement_bus_start()
+        {
+            self.report.count_in_cancelled = true;
+            self.count_in_waiting = false;
+            playback.stop_arrangement_bus(frame, beat);
+            self.stop_at(frame);
+        }
+    }
+
+    pub(super) fn poll_arrangement_count_in(&mut self, playback: &mut Playback) {
+        if self.stopping() || !self.count_in_waiting {
+            return;
+        }
+        let Some(plan) = &self.count_in else { return };
+        match playback.arrangement_count_in_playing(plan) {
+            Some(false) => {}
+            Some(true) => {
+                self.count_in_waiting = false;
+                if let Err(error) = self.recorder.complete_count_in() {
+                    self.report.problem.get_or_insert_with(|| error.to_string());
+                }
+            }
+            None => {
+                self.stop_at(self.span.start);
+                self.report.problem.get_or_insert_with(|| {
+                    "Playback changed before the Arrangement count-in finished.".into()
+                });
+            }
+        }
+    }
+
     pub(super) fn arrangement_output_stopped(&mut self, error: Option<&str>) {
-        if self.bus.is_none() {
+        if self.bus.is_none() && self.count_in.is_none() {
             return;
         }
         if let Some(error) = error {
             self.report.problem.get_or_insert_with(|| {
-                format!("Internal bus capture stopped. {error} Recorded data was retained.")
+                format!("Arrangement playback stopped. {error} Recorded data was retained.")
             });
         }
         self.request_stop();
@@ -990,7 +1030,11 @@ impl Capture {
         if let Some(bus) = &self.bus {
             bus.capture.seal();
         }
-        let frame = self.current_frame();
+        let frame = if self.count_in_waiting {
+            self.span.start
+        } else {
+            self.current_frame()
+        };
         let frame = self
             .span
             .punch_out
@@ -1156,6 +1200,74 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn arrangement_count_in_stop_keeps_the_journal_and_leaves_the_project_unchanged() {
+        use crate::record::{Phase, RecordingAction};
+        use eframe::egui::Context;
+        use ndms_project::ProjectDocument;
+
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [{"type": 0, "armed": true, "recordInput": -1}]
+            }))
+            .unwrap();
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(tmp.path().to_owned());
+        app.recording.settings.count_in_bars = 1;
+        app.playback.beat = 4.0;
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.connect_recording_test_clock(session);
+        let stamp = session.stamp();
+
+        app.recording_action(RecordingAction::Start, &ctx);
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            panic!("expected a count-in: {:?}", app.recording.message);
+        };
+        let journal = capture.directory().to_owned();
+        assert!(app.playback.slot_count_pending());
+        app.dispatch(crate::Action::Stop, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.recording.capturing() && Instant::now() < deadline {
+            app.recording_tick(&ctx);
+            std::thread::yield_now();
+        }
+        assert!(matches!(app.recording.phase, Phase::Idle));
+        assert!(!app.playback.slot_count_pending());
+        assert!(!app.playback.playing);
+        assert_eq!(app.playback.beat, 4.0);
+        assert!(
+            app.recording
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("canceled")
+        );
+        assert!(
+            ndms_recording::recover(&journal)
+                .unwrap()
+                .takes()
+                .is_empty()
+        );
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+        app.playback.start_arrangement_bus(96_000, 4.0);
+        app.recording_action(RecordingAction::Start, &ctx);
+        assert!(matches!(app.recording.phase, Phase::Idle));
+        assert!(app.playback.playing);
+        assert!(!app.playback.slot_count_pending());
+        assert!(
+            app.recording
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Stop playback")
+        );
+    }
+
+    #[test]
     fn input_pick_uses_one_based_manifest_and_checks_the_full_pair() {
         let track = json!({"inputFirst": 2, "inputWidth": 2});
         let (first, width) = hardware_channels(&track).unwrap();
@@ -1233,10 +1345,13 @@ mod tests {
                 scratch.path(),
                 origin,
                 &session,
-                0.1,
                 &settings,
                 Some(rate),
-                Some((rate, tap)),
+                Target::Arrangement {
+                    beat: 0.1,
+                    bus: Some((rate, tap)),
+                    count_in: None,
+                },
             )
             .unwrap();
             assert!(monitor.is_none());
@@ -1337,10 +1452,13 @@ mod tests {
             scratch.path(),
             origin,
             &session,
-            0.0,
             &Settings::default(),
             None,
-            Some((rate, tap)),
+            Target::Arrangement {
+                beat: 0.0,
+                bus: Some((rate, tap)),
+                count_in: None,
+            },
         )
         .unwrap();
 
@@ -1591,10 +1709,13 @@ mod tests {
                 scratch.path(),
                 origin,
                 &session,
-                0.0,
                 &Settings::default(),
                 None,
-                Some((rate, tap)),
+                Target::Arrangement {
+                    beat: 0.0,
+                    bus: Some((rate, tap)),
+                    count_in: None,
+                },
             )
             .unwrap();
             app.recording.phase = Phase::Capturing(Box::new(capture));
@@ -1712,6 +1833,8 @@ mod tests {
             rate,
             span,
             arrangement_beat: Some(0.0),
+            count_in: None,
+            count_in_waiting: false,
             delay: 0,
             now: pass + 100,
             stop: None,
@@ -1980,6 +2103,8 @@ mod tests {
                 project_loop: None,
             },
             arrangement_beat: Some(1.0),
+            count_in: None,
+            count_in_waiting: false,
             delay: 0,
             now: 25_000,
             stop: None,

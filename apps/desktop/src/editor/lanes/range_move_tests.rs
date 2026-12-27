@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+use std::time::{Duration, Instant};
+
 use eframe::egui::{
     CentralPanel, Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect,
     Shape, pos2, vec2,
 };
-use ndms_midi::{MidiEventKind, MidiTimeline};
+use ndms_engine::{ExternalMidiOutput, Renderer};
+use ndms_midi::{MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_project::ProjectDocument;
+use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
 use ndms_session::{Command, ProjectSession};
 use serde_json::{Value, json};
 
 use super::{AMBER_WELL, WELL, array, lane_value, point};
 use crate::arrangement::Selection;
 use crate::editor::{Editor, Page};
+use crate::playback::piano_preview::{PianoPreview, Request};
 use crate::song::{Assets, Song};
 
 struct Harness {
@@ -21,12 +30,15 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(automation: Value) -> Self {
+    fn new(automation: Value, instrument: u8) -> Self {
         let document = ProjectDocument::new();
         let mut manifest = document.manifest().clone();
         manifest["tracks"] = json!([{
             "name": "Test", "type": 1, "volume": 0.5,
-            "midiClips": [{"startBeat": 0, "lengthBeats": 4}],
+            "instrument": {"kind": instrument},
+            "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": [
+                {"start": 0, "length": 4, "pitch": 60, "velocity": 0.85}
+            ]}],
             "automation": automation,
         }]);
         let ctx = Context::default();
@@ -118,12 +130,78 @@ impl Harness {
         }));
     }
 
+    fn escape(&mut self) {
+        let (_, commands) = self.frame(
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert!(commands.is_empty());
+    }
+
     fn lane(&self, index: usize) -> &Value {
         &self.session.document().manifest()["tracks"][0]["automation"][index]["points"]
     }
 
     fn stamp(&self) -> ndms_session::Stamp {
         self.session.stamp()
+    }
+}
+
+struct PreviewPlayer {
+    control: Control,
+    audio: AudioEndpoint,
+    preview: PianoPreview,
+    frames: [[f32; 2]; 128],
+}
+
+impl PreviewPlayer {
+    fn new(harness: &Harness, renderer: Renderer) -> Self {
+        let stamp = harness.stamp();
+        let (mut control, audio) = connect(
+            renderer,
+            GraphStamp {
+                revision: stamp.revision,
+                generation: stamp.generation,
+            },
+        );
+        control.seek_beat(2.0);
+        control.play();
+        Self {
+            control,
+            audio,
+            preview: PianoPreview::default(),
+            frames: [[0.0; 2]; 128],
+        }
+    }
+
+    fn block(&mut self, harness: &Harness) -> &[[f32; 2]] {
+        let request = harness
+            .editor
+            .automation_preview(harness.stamp())
+            .and_then(|preview| Request::automation(&harness.session, preview));
+        self.preview
+            .update(&harness.ctx, Some(&mut self.control), request)
+            .unwrap();
+        self.audio.process(&mut self.frames);
+        &self.frames
+    }
+
+    fn until(&mut self, harness: &Harness, observed: impl Fn(&[[f32; 2]]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !observed(self.block(harness)) {
+            self.control.seek_beat(2.0);
+            assert!(
+                Instant::now() < deadline,
+                "drag preview did not reach playback"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -169,14 +247,17 @@ fn points(data: &Value) -> Vec<super::Point> {
 
 #[test]
 fn selected_volume_moves_vertically_with_fine_preview_escape_and_one_undo() {
-    let mut harness = Harness::new(json!([
-        {"target":0,"points":[
-            {"beat":0.0,"value":0.25,"curve":0.6},
-            {"beat":2.0,"value":0.5,"curve":-0.5},
-            {"beat":4.0,"value":0.75,"curve":0.0}
-        ]},
-        {"target":1,"points":[{"beat":2.0,"value":-0.5,"curve":0.0}]},
-    ]));
+    let mut harness = Harness::new(
+        json!([
+            {"target":0,"points":[
+                {"beat":0.0,"value":0.25,"curve":0.6},
+                {"beat":2.0,"value":0.5,"curve":-0.5},
+                {"beat":4.0,"value":0.75,"curve":0.0}
+            ]},
+            {"target":1,"points":[{"beat":2.0,"value":-0.5,"curve":0.0}]},
+        ]),
+        0,
+    );
     let before = harness.lane(0).clone();
     let pan = harness.lane(1).clone();
     let stamp = harness.stamp();
@@ -191,17 +272,7 @@ fn selected_volume_moves_vertically_with_fine_preview_escape_and_one_undo() {
     let preview = harness.drag(moved, Modifiers::NONE);
     text(&preview, "+25 %");
     assert_eq!(harness.lane(0), &before);
-    let cancelled = harness.frame(
-        vec![Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }],
-        Modifiers::NONE,
-    );
-    assert!(cancelled.1.is_empty());
+    harness.escape();
     assert!(harness.pointer(moved, false, Modifiers::NONE).1.is_empty());
     assert_eq!(harness.stamp(), stamp);
     assert!(!harness.session.can_undo());
@@ -271,12 +342,15 @@ fn selected_volume_moves_vertically_with_fine_preview_escape_and_one_undo() {
 
 #[test]
 fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
-    let mut harness = Harness::new(json!([
-        {"target":7,"paramIndex":64,"points":[
-            {"beat":0.0,"value":0.25,"curve":0.0},
-            {"beat":4.0,"value":0.75,"curve":0.0}
-        ]},
-    ]));
+    let mut harness = Harness::new(
+        json!([
+            {"target":7,"paramIndex":64,"points":[
+                {"beat":0.0,"value":0.25,"curve":0.0},
+                {"beat":4.0,"value":0.75,"curve":0.0}
+            ]},
+        ]),
+        19,
+    );
     let (output, _) = harness.frame(vec![], Modifiers::NONE);
     let menu = harness.click(text(&output, "MIDI switches"));
     let menu = if menu
@@ -305,6 +379,35 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
     let preview = harness.drag(high, Modifiers::NONE);
     text(&preview, "+1 level");
     let before = harness.lane(0).clone();
+    let mut renderer = Renderer::prepare(harness.session.document(), 32_768.0).unwrap();
+    let last_pedal = Arc::new(AtomicU8::new(0));
+    struct Pedal(Arc<AtomicU8>);
+    impl ExternalMidiOutput for Pedal {
+        fn submit(&mut self, events: &[MidiEvent], _: f64) {
+            for event in events {
+                if let MidiEventKind::ControlChange {
+                    controller: 64,
+                    value,
+                } = event.kind
+                {
+                    self.0.store(value, Ordering::Relaxed);
+                }
+            }
+        }
+        fn flush(&mut self) {}
+    }
+    assert!(renderer.connect_external_midi(0, Box::new(Pedal(Arc::clone(&last_pedal)))));
+    let mut player = PreviewPlayer::new(&harness, renderer);
+    player.until(&harness, |_| last_pedal.load(Ordering::Relaxed) == 127);
+    assert_eq!(harness.lane(0), &before);
+    assert!(!harness.session.can_undo());
+    harness.escape();
+    player.block(&harness);
+    assert_eq!(last_pedal.load(Ordering::Relaxed), 32);
+    assert!(harness.pointer(high, false, Modifiers::NONE).1.is_empty());
+
+    assert!(harness.pointer(press, true, Modifiers::NONE).1.is_empty());
+    harness.drag(high, Modifiers::NONE);
     let (_, commands) = harness.pointer(high, false, Modifiers::NONE);
     harness.session.apply(harness.stamp(), &commands).unwrap();
     let running = MidiTimeline::prepare(
@@ -338,4 +441,66 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
     harness.session.undo(harness.stamp()).unwrap();
     assert_eq!(harness.lane(0), &before);
     assert!(!harness.session.can_undo());
+}
+
+#[test]
+fn rolling_playback_auditions_volume_and_pan_then_escape_restores_the_lane() {
+    let peak = |frames: &[[f32; 2]], channel| -> f32 {
+        frames
+            .iter()
+            .map(|frame| f32::abs(frame[channel]))
+            .fold(0.0, f32::max)
+    };
+
+    for (lane, volume, channel) in [("Volume", 0.0, 0), ("Pan", 0.5, 1)] {
+        let mut harness = Harness::new(
+            json!([
+                {"target":0,"points":[{"beat":0.0,"value":volume},{"beat":4.0,"value":volume}]},
+                {"target":1,"points":[{"beat":0.0,"value":-1.0},{"beat":4.0,"value":-1.0}]}
+            ]),
+            0,
+        );
+        let renderer = Renderer::prepare(harness.session.document(), 48_000.0).unwrap();
+        let mut player = PreviewPlayer::new(&harness, renderer);
+
+        let (output, _) = harness.frame(vec![], Modifiers::NONE);
+        let output = harness.click(text(&output, lane));
+        let rect = plot(&output);
+        let stamp = harness.stamp();
+        assert_eq!(peak(player.block(&harness), channel), 0.0);
+        harness.select(rect);
+        let press = rect.center();
+        let moved = press - vec2(0.0, rect.height() * 0.75);
+        assert!(harness.pointer(press, true, Modifiers::NONE).1.is_empty());
+        harness.drag(moved, Modifiers::NONE);
+        player.until(&harness, |frames| peak(frames, channel) > 0.01);
+
+        harness.drag(press, Modifiers::NONE);
+        assert_eq!(peak(player.block(&harness), channel), 0.0);
+        harness.drag(moved, Modifiers::NONE);
+        player.until(&harness, |frames| peak(frames, channel) > 0.01);
+
+        harness.escape();
+        assert_eq!(peak(player.block(&harness), channel), 0.0);
+        assert!(harness.pointer(moved, false, Modifiers::NONE).1.is_empty());
+        assert_eq!(harness.stamp(), stamp);
+        assert!(!harness.session.can_undo());
+
+        let track = harness.session.track_id(0).unwrap();
+        let manual = if lane == "Volume" {
+            Command::SetVolume { track, value: 0.0 }
+        } else {
+            Command::SetPan { track, value: -1.0 }
+        };
+        harness.session.apply_manual(stamp, &[manual]).unwrap();
+        let renderer =
+            Renderer::prepare(&harness.session.playback_document().unwrap(), 48_000.0).unwrap();
+        let mut player = PreviewPlayer::new(&harness, renderer);
+        assert!(harness.pointer(press, true, Modifiers::NONE).1.is_empty());
+        harness.drag(moved, Modifiers::NONE);
+        for _ in 0..8 {
+            assert_eq!(peak(player.block(&harness), channel), 0.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }

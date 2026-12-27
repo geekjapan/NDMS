@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ProjectError;
 
-const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StagedState {

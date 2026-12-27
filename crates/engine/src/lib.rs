@@ -49,6 +49,7 @@ pub use parallel::{
 };
 mod mixer_meter;
 pub use mixer_meter::{MixerLevel, MixerMeterReader};
+pub mod freeze_blob;
 mod prepare;
 mod rack;
 mod rack_observation;

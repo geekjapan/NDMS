@@ -14,6 +14,17 @@ pub(crate) struct SlotCountIn {
     pub(crate) frames: u64,
 }
 
+#[derive(Clone)]
+pub(crate) struct ArrangementCountIn {
+    pub(crate) rate: u32,
+    pub(crate) clock: ndms_io::RecordingClock,
+    pub(crate) frames: i64,
+    stamp: ndms_realtime::GraphStamp,
+    frame: u64,
+    beat: f64,
+    count: SlotCountIn,
+}
+
 impl SlotCountIn {
     pub(crate) fn new(
         session: &ndms_session::ProjectSession,
@@ -115,6 +126,96 @@ impl Playback {
             .start_bus_capture(stamp, node, 32_768)
             .map_err(|error| error.to_string())?;
         Ok((output.sample_rate(), capture))
+    }
+
+    pub(crate) fn plan_arrangement_count_in(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        beat: f64,
+        bars: u8,
+    ) -> Result<ArrangementCountIn, String> {
+        let stamp = super::stamp(session);
+        let snapshot = self
+            .arrangement_count_in_snapshot(stamp)
+            .filter(|snapshot| !snapshot.playing && !self.playing)
+            .ok_or("Connect the audio output and wait for the Arrangement transport to stop.")?;
+        let rate = snapshot
+            .device_rate()
+            .ok_or("Recording requires an integral device sample rate.")?;
+        let tempo = session
+            .playback_tempo()
+            .map_err(|error| error.to_string())?;
+        let count = SlotCountIn::new(session, beat, tempo.bpm_at(beat), rate, bars)?;
+        let frames = i64::try_from(count.frames).map_err(|_| "The count-in is too long.")?;
+        Ok(ArrangementCountIn {
+            rate,
+            clock: ndms_io::RecordingClock::default(),
+            frames,
+            stamp,
+            frame: tempo.beat_to_frame(beat, rate),
+            beat,
+            count,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_recording_test_clock(&mut self, session: &ndms_session::ProjectSession) {
+        let stamp = super::stamp(session);
+        let negotiation = ndms_io::Output::negotiate_silent();
+        let rate = negotiation.config().sample_rate;
+        let renderer = ndms_engine::Renderer::prepare(session.document(), rate).unwrap();
+        self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
+        self.graph_target = Some(stamp);
+    }
+
+    fn arrangement_count_in_snapshot(
+        &mut self,
+        stamp: ndms_realtime::GraphStamp,
+    ) -> Option<ndms_realtime::Snapshot> {
+        if self.preparing || self.graph_target != Some(stamp) {
+            return None;
+        }
+        self.input_clock()?;
+        let snapshot = self.output.as_mut()?.control().snapshot();
+        (snapshot.stamp == stamp).then_some(snapshot)
+    }
+
+    pub(crate) fn start_arrangement_count_in(
+        &mut self,
+        plan: ArrangementCountIn,
+    ) -> Result<(), String> {
+        self.arrangement_count_in_snapshot(plan.stamp)
+            .filter(|snapshot| {
+                !snapshot.playing && !self.playing && snapshot.device_rate() == Some(plan.rate)
+            })
+            .ok_or("Playback changed before the Arrangement recording started.")?;
+        let output = self.output.as_mut().expect("clock has output");
+        let mixer = output.clocked_count_in_mixer(
+            plan.clock,
+            plan.count.mixer(plan.rate, self.click_sounds.clone()),
+        );
+        output
+            .control()
+            .play_after_arrangement_count_in(plan.stamp, plan.frame, plan.count.frames, mixer)
+            .map_err(|error| error.to_string())?;
+        self.external_midi.playing(true);
+        self.arrangement_bus_recording = true;
+        self.playing = true;
+        self.beat = plan.beat;
+        self.error = None;
+        Ok(())
+    }
+
+    pub(crate) fn arrangement_count_in_playing(
+        &mut self,
+        plan: &ArrangementCountIn,
+    ) -> Option<bool> {
+        let pending = self.slot_count_pending();
+        let snapshot = self.arrangement_count_in_snapshot(plan.stamp)?;
+        if pending {
+            return Some(false);
+        }
+        (snapshot.playing && plan.clock.host_time().is_some()).then_some(true)
     }
 
     pub(crate) fn start_arrangement_bus(&mut self, frame: u64, beat: f64) {
@@ -339,6 +440,57 @@ mod tests {
     use ndms_session::{ProjectSession, SessionTakePlan};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn arrangement_count_in_routes_click_to_cue_and_keeps_it_out_of_the_bus_take() {
+        let rate = 48_000;
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "transport": {"bpm": 120, "metronomeOn": true, "meterMarkers": [
+                        {"bar": 0, "numerator": 4, "denominator": 4},
+                        {"bar": 1, "numerator": 7, "denominator": 8}
+                    ]},
+                    "tracks": [{"type": 0, "armed": true, "recordInput": -1}]
+                }))
+                .unwrap(),
+        );
+        let stamp = super::super::stamp(&session);
+        let mut renderer = Renderer::prepare(session.document(), rate).unwrap();
+        assert!(renderer.set_click_output(ClickDestination::Cue, 0.5));
+        let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp);
+        let mut bus = control
+            .start_bus_capture(stamp, ndms_engine::NodeId::Master, 64)
+            .unwrap();
+        let count_in = SlotCountIn::new(&session, 4.5, 120.0, rate, 1).unwrap();
+        assert_eq!(count_in.frames, 84_000);
+        let sound = Some(Arc::new(Audio {
+            sample_rate: rate,
+            frames: vec![[0.5; 2]],
+        }));
+        let callback = |_, _, _, _: &mut [[f32; 2]]| {};
+        control
+            .play_after_arrangement_count_in(
+                stamp,
+                108_000,
+                count_in.frames,
+                count_in.mixer(rate, [sound.clone(), sound]),
+            )
+            .unwrap();
+        let mut prefix = vec![0.0; 83_997 * 4];
+        audio.process_interleaved_with_cue(&mut prefix, 4, [0, 1, 2, 3], |x| x, callback);
+        assert_eq!(&prefix[..4], &[0.0, 0.0, 0.25, 0.25]);
+        assert_eq!(control.snapshot().position, 108_000);
+        assert_eq!(control.count_in_remaining(), 3);
+        assert_eq!(bus.available_frames(), 0);
+
+        let mut pcm = [[1.0; 2]; 8];
+        audio.process_interleaved_with_cue(&mut [0.0; 32], 4, [0, 1, 2, 3], |x| x, callback);
+        assert_eq!(control.snapshot().position, 108_005);
+        assert_eq!(bus.read(&mut pcm), 5);
+        assert_eq!(pcm[..5], [[0.0; 2]; 5]);
+    }
 
     #[test]
     fn session_count_in_uses_destination_meter_and_starts_on_the_remainder_of_its_callback() {

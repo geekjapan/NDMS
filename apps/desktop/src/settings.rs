@@ -30,6 +30,8 @@ pub enum Shortcut {
     Play,
     Stop,
     Record,
+    #[serde(rename = "transport.retryTake")]
+    RetryTake,
     Metronome,
     Loop,
     #[serde(rename = "transport.loopRecordMode")]
@@ -99,7 +101,7 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 26] = [
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 27] = [
     (
         New,
         "New project",
@@ -180,6 +182,11 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 26] = [
         Record,
         "Record",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::R),
+    ),
+    (
+        RetryTake,
+        "Discard and retry take",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Period),
     ),
     (
         Metronome,
@@ -270,6 +277,8 @@ impl Language {
             "Scenes down" => "シーンを縦に並べる",
             "Scenes across" => "シーンを横に並べる",
             "More Session controls" => "その他のセッション操作",
+            "Double length" => "長さを2倍にする",
+            "Halve length" => "長さを半分にする",
             "Session Inspector" => "セッションインスペクター",
             "Select a scene or slot to inspect." => {
                 "確認するシーンまたはスロットを選択してください。"
@@ -307,6 +316,9 @@ impl Language {
             "Follow look" => "外観に合わせる",
             "Solid" => "単色",
             "Tinted" => "淡色",
+            "Waveform" => "波形",
+            "Smooth" => "滑らか",
+            "Bars" => "バー",
             "Colour theme" => "配色テーマ",
             "Dark" => "ダーク",
             "Light" => "ライト",
@@ -476,6 +488,29 @@ impl Language {
             "Untitled" => "名称未設定",
             "Audio output and MIDI ports" => "音声出力と MIDI ポート",
             "Audio format" => "音声フォーマット",
+            "DSP monitor" => "DSP モニター",
+            "DSP load" => "DSP 負荷",
+            "DSP load history" => "DSP 負荷の履歴",
+            "Overview" => "概要",
+            "Processing breakdown" => "処理の内訳",
+            "Live" => "計測中",
+            "Paused" => "一時停止中",
+            "Resume" => "再開",
+            "Reset history" => "履歴をリセット",
+            "History range" => "履歴の表示範囲",
+            "Average DSP load" => "DSP 平均負荷",
+            "Peak DSP load" => "DSP 最大負荷",
+            "Audio dropouts" => "音切れ",
+            "Estimated processing / buffer budget" => "推定処理時間 / バッファの制限時間",
+            "Audio callback CPU (one logical CPU)" => {
+                "音声コールバックの CPU 使用率（論理 CPU 1 基あたり）"
+            }
+            "Hosted plug-ins: underruns / late blocks" => "外部プラグイン：供給不足 / 遅延ブロック",
+            "Disk streaming: underruns / read errors" => {
+                "ディスクストリーミング：供給不足 / 読み込みエラー"
+            }
+            "Lookahead cache: hits / misses" => "先読みキャッシュ：ヒット / ミス",
+            "Unavailable" => "計測値なし",
             "Audio settings…" => "音声設定…",
             "Buffer size" => "バッファサイズ",
             "Device default" => "デバイス既定",
@@ -512,6 +547,7 @@ impl Language {
             "time" => "時間",
             "Click" => "クリック",
             "Transport" => "トランスポート",
+            "Auto-arm selected track" => "選択トラックを自動で録音待機",
             "MIDI loop recording mode" => "MIDIループ録音モード",
             "Switch MIDI loop recording mode" => "MIDIループ録音モードを切り替える",
             "Overdub" => "オーバーダブ",
@@ -544,6 +580,7 @@ impl Language {
             "4/4 · Common time" => "4/4 · 四拍子",
             "3/4 · Waltz" => "3/4 · ワルツ",
             "Tap tempo" => "タップテンポ",
+            "Discard and retry take" => "テイクを破棄して録り直す",
             "Tap the beat to set the tempo" => "拍に合わせてタップしてテンポを設定",
             "Re-enable automation" => "オートメーションを再有効化",
             "Beat" => "拍",
@@ -689,6 +726,7 @@ impl Language {
             "Local MCP · Running" => "ローカル MCP · 実行中",
             "Local MCP…" => "ローカル MCP…",
             "Remote control" => "リモート操作",
+            "Remote" => "リモート",
             "AI control (MCP)" => "AI 操作 (MCP)",
             "Copy MCP client JSON" => "MCP クライアント設定 JSON をコピー",
             "Start the server to copy the automatically selected port." => {
@@ -697,6 +735,57 @@ impl Language {
             "Remote Control · Running" => "リモート操作 · 実行中",
             "Remote Control…" => "リモート操作…",
             "Cancelling…" => "キャンセル中…",
+            "Freeze track" => "トラックをフリーズ",
+            "Freeze {count} tracks" => "{count} トラックをフリーズ",
+            "Unfreeze track" => "トラックのフリーズを解除",
+            "Unfreeze {count} tracks" => "{count} トラックのフリーズを解除",
+            "Frozen" => "フリーズ済み",
+            "Tracks frozen" => "トラックをフリーズしました",
+            "Tracks unfrozen" => "トラックのフリーズを解除しました",
+            "Freezing tracks…" => "トラックをフリーズ中…",
+            "Preparing track freeze…" => "フリーズを準備中…",
+            "Rendering track" => "レンダリング中のトラック",
+            "Cancel freeze" => "フリーズをキャンセル",
+            "Track freeze cancelled" => "フリーズをキャンセルしました",
+            "Could not freeze tracks" => "トラックをフリーズできませんでした",
+            "Could not unfreeze tracks" => "トラックのフリーズを解除できませんでした",
+            "The freeze worker stopped." => "フリーズ処理が停止しました。",
+            "The project changed before the freeze edit." => {
+                "フリーズの操作前にプロジェクトが変更されました。"
+            }
+            "The project changed while tracks were being frozen." => {
+                "フリーズ中にプロジェクトが変更されました。"
+            }
+            "The selected tracks cannot change freeze state." => {
+                "選択したトラックのフリーズ状態を変更できません。"
+            }
+            "Finish recording before changing freeze state." => {
+                "フリーズ状態を変更するには録音を終了してください。"
+            }
+            "Stop playback before freezing tracks." => "フリーズするには再生を停止してください。",
+            "Another operation is in progress." => "別の処理を実行中です。",
+            "Waiting for the arrangement to load…" => "アレンジメントの読み込み中…",
+            "There are no arrangement clips to freeze." => {
+                "アレンジメントにフリーズ対象のクリップがありません。"
+            }
+            "The arrangement is too long to freeze." => {
+                "アレンジメントが長すぎるためフリーズできません。"
+            }
+            "Approve active hosted plug-ins before freezing this track." => {
+                "フリーズするには、有効なプラグインを承認してください。"
+            }
+            "Approve active Custom DSP before freezing this track." => {
+                "フリーズするには、有効な Custom DSP を承認してください。"
+            }
+            "A track rack could not be read for freeze." => {
+                "フリーズに必要なトラックのラックを読み込めませんでした。"
+            }
+            "A rack contains an active device unavailable for freeze." => {
+                "ラックにフリーズで利用できない有効なデバイスがあります。"
+            }
+            "Hosted plug-in freeze is unavailable on this platform." => {
+                "このプラットフォームではプラグインをフリーズできません。"
+            }
             "Cancel export" => "書き出しをキャンセル",
             "Preparing export…" => "書き出しを準備中…",
             "Rendering audio…" => "音声をレンダリング中…",
@@ -827,6 +916,7 @@ pub struct Preferences {
     pub open_detail_on_select: bool,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
+    pub(crate) arm_on_select: bool,
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
@@ -863,6 +953,7 @@ impl Default for Preferences {
             open_detail_on_select: false,
             arrangement_show_meter_track: false,
             transport_show_time: false,
+            arm_on_select: false,
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
             dock_placement: Default::default(),
@@ -915,6 +1006,7 @@ impl Preferences {
             SaveAs,
             Consolidate,
             Record,
+            RetryTake,
             Loop,
             LoopRecordMode,
             BrowserBack,
@@ -926,8 +1018,12 @@ impl Preferences {
         .chain(displaced)
         {
             if !prefs.is_edited(id)
-                && prefs.shortcuts.iter().any(|(&other, &key)| {
-                    key == prefs.binding(id) && !shares_loop_binding(id, other, key)
+                && commands().any(|(other, ..)| {
+                    let binding = prefs.binding(id);
+                    other != id
+                        && (prefs.slot_binding(other, Slot::Alternative) == Some(binding)
+                            || (prefs.shortcuts.get(&other) == Some(&binding)
+                                && !shares_loop_binding(id, other, binding)))
                 })
             {
                 let default = prefs.binding(id);
@@ -943,7 +1039,10 @@ impl Preferences {
                     )
                     .find(|&key| {
                         valid_replacement(id, key)
-                            && commands().all(|(other, ..)| prefs.binding(other) != key)
+                            && commands().all(|(other, ..)| {
+                                prefs.binding(other) != key
+                                    && prefs.slot_binding(other, Slot::Alternative) != Some(key)
+                            })
                     })
                     .expect("there are more function keys than other assignable commands");
                 prefs.shortcuts.insert(id, fallback);
@@ -1026,6 +1125,7 @@ impl Preferences {
                         | Play
                         | Stop
                         | Record
+                        | RetryTake
                         | Metronome
                 ) && matches!(event, Event::Key { repeat: true, .. }));
             !matches
@@ -1134,6 +1234,12 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionPage {
+    Remote,
+    Mcp,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
     #[default]
@@ -1144,7 +1250,7 @@ enum Page {
     Library,
     Shortcuts,
     AudioEngine,
-    Mcp,
+    Connection(ConnectionPage),
 }
 
 impl Page {
@@ -1157,7 +1263,8 @@ impl Page {
             Self::Library => "Library",
             Self::Shortcuts => "Shortcuts",
             Self::AudioEngine => "Audio engine",
-            Self::Mcp => "AI control (MCP)",
+            Self::Connection(ConnectionPage::Remote) => "Remote",
+            Self::Connection(ConnectionPage::Mcp) => "AI control (MCP)",
         }
     }
     fn show(
@@ -1167,13 +1274,13 @@ impl Page {
         appearance_editor: &mut appearance::Editor,
         shortcut_editor: &mut shortcuts::Editor,
         can_change_storage: bool,
-        mcp_panel: impl FnOnce(&mut egui::Ui, Language),
+        connection_panel: impl FnOnce(ConnectionPage, &mut egui::Ui, Language),
     ) {
         let lang = draft.language;
         let tr = |s: &'static str| lang.text(s);
         match self {
             Page::Appearance => appearance_editor.show(ui, draft),
-            Page::Mcp => mcp_panel(ui, lang),
+            Page::Connection(page) => connection_panel(page, ui, lang),
             Page::Layout => draft.dock_placement.show(ui, lang),
             Page::Language => {
                 ui.horizontal(|ui| {
@@ -1346,7 +1453,7 @@ impl Settings {
         &mut self,
         ctx: &Context,
         can_change_storage: bool,
-        mut mcp_panel: impl FnMut(&mut egui::Ui, Language),
+        mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, Language),
     ) {
         let Some(draft) = self.draft.as_mut() else {
             return;
@@ -1376,7 +1483,13 @@ impl Settings {
                                 Page::Shortcuts,
                             ][..],
                         ),
-                        ("Remote control", &[Page::Mcp][..]),
+                        (
+                            "Remote control",
+                            &[
+                                Page::Connection(ConnectionPage::Remote),
+                                Page::Connection(ConnectionPage::Mcp),
+                            ][..],
+                        ),
                     ] {
                         ui.strong(tr(group));
                         for &page in pages {
@@ -1401,7 +1514,7 @@ impl Settings {
                                 &mut self.appearance_editor,
                                 &mut self.shortcut_editor,
                                 can_change_storage,
-                                &mut mcp_panel,
+                                &mut connection_panel,
                             )
                         });
                 });
@@ -1474,6 +1587,16 @@ mod tests {
     }
 
     #[test]
+    fn f0377_auto_arm_is_opt_in_and_persists_as_a_preference() {
+        let mut storage = Store("(classic:true)".into());
+        let mut preferences = Preferences::load(Some(&storage));
+        assert!(!preferences.arm_on_select);
+        preferences.arm_on_select = true;
+        eframe::set_value(&mut storage, "preferences", &preferences);
+        assert!(Preferences::load(Some(&storage)).arm_on_select);
+    }
+
+    #[test]
     fn edit_grid_preferences_load_older_profiles_and_save_each_editor_independently() {
         use crate::edit_grid::{EditGrid, PhraseBars};
         let mut storage = Store("(classic:true,piano_roll_label_all_notes:true)".into());
@@ -1532,6 +1655,7 @@ mod tests {
             (SaveAs, Save),
             (Export, Consolidate),
             (Export, Record),
+            (Export, RetryTake),
             (Export, Loop),
             (Export, LoopRecordMode),
             (Export, BrowserBack),
@@ -1550,6 +1674,15 @@ mod tests {
             assert_eq!(loaded.binding(Rename), old.binding(Rename));
             assert_ne!(loaded.binding(key), defaults.binding(key));
         }
+
+        let mut old = Preferences::default();
+        let period = Some(defaults.binding(RetryTake));
+        old.alternate_shortcuts.insert(Export, period);
+        eframe::set_value(&mut store, "preferences", &old);
+        let loaded = Preferences::load(Some(&store));
+        assert_eq!(loaded.conflict(), None);
+        assert_eq!(loaded.slot_binding(Export, Slot::Alternative), period);
+        assert_ne!(loaded.slot_binding(RetryTake, Slot::Primary), period);
     }
 
     #[test]

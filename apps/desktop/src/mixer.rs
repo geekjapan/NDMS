@@ -345,7 +345,7 @@ fn strip(
                 ui,
                 stamp,
                 track.id,
-                &track.title,
+                &format!("Arm {}", track.title),
                 height,
                 &mut input.commands,
             );
@@ -1209,12 +1209,14 @@ mod tests {
                     action,
                     crate::Action::PanelCommands(..)
                         | crate::Action::SelectTrack(_)
+                        | crate::Action::ShowSelectionDetail(_)
                         | crate::Action::SelectMixerMaster(_)
                         | crate::Action::ReenableAutomation
                         | crate::Action::Undo
                 ));
                 self.app.dispatch(action, &self.ctx);
             }
+            self.app.follow_arm_selection(&self.ctx);
             output
         }
     }

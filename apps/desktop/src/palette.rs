@@ -7,7 +7,9 @@ use ndms_session::{ClipId, Stamp};
 use serde_json::{Map, Value};
 
 use crate::editor::Editor;
+use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
+use crate::settings::Shortcut;
 use crate::{Action, Desktop, Workspace, theme};
 
 pub(crate) struct Palette {
@@ -20,7 +22,20 @@ pub(crate) struct Palette {
     form: Option<Form>,
 }
 
+#[derive(Clone, Copy)]
+enum TransportCommand {
+    TapTempo,
+    RetryTake,
+}
+
 enum ResultItem<'a> {
+    Transport {
+        command: TransportCommand,
+        name: &'static str,
+        aliases: &'static str,
+        enabled: bool,
+        shortcut: String,
+    },
     Transform {
         name: &'static str,
         description: &'static str,
@@ -32,6 +47,7 @@ enum ResultItem<'a> {
 impl ResultItem<'_> {
     fn text(&self) -> (&str, &str, &'static str) {
         match self {
+            Self::Transport { name, aliases, .. } => (name, aliases, "Transport"),
             Self::Transform {
                 name, description, ..
             } => (name, description, "Piano roll · Transform"),
@@ -50,7 +66,10 @@ impl ResultItem<'_> {
     }
 
     fn enabled(&self) -> bool {
-        !matches!(self, Self::Transform { target: None, .. })
+        !matches!(
+            self,
+            Self::Transform { target: None, .. } | Self::Transport { enabled: false, .. }
+        )
     }
 }
 
@@ -88,7 +107,7 @@ impl Desktop {
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
-            && !self.recording.busy()
+            && (!self.recording.busy() || self.recording.can_retry_take())
             && !self.exit_approved
     }
 
@@ -104,20 +123,43 @@ impl Desktop {
     }
 
     pub(crate) fn show_palette(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let available = self.palette_available();
-        let Some(palette) = &mut self.palette else {
+        if self.palette.is_none() {
             return;
-        };
-        if !available {
+        }
+        if !self.palette_available() {
             self.toggle_palette(ctx);
             return;
         }
+        let can_edit = !self.recording.busy();
+        let language = self.settings.preview().language;
+        let transport = [
+            ResultItem::Transport {
+                command: TransportCommand::TapTempo,
+                name: language.text("Tap tempo"),
+                aliases: "Tap tempo bpm beat tap",
+                enabled: self.can_tap_tempo(),
+                shortcut: String::new(),
+            },
+            ResultItem::Transport {
+                command: TransportCommand::RetryTake,
+                name: language.text("Discard and retry take"),
+                aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
+                enabled: self.recording.can_retry_take() && !self.ime_active && !self.ime_input,
+                shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
+            },
+        ];
+        let palette = self.palette.as_mut().expect("checked open palette");
         let workspace = self.workspace.as_ref().expect("palette requires a project");
         if workspace.session.stamp().generation != palette.generation {
             self.toggle_palette(ctx);
             return;
         }
-        let tool = self.scripts.palette_tool(&workspace.session);
+        let tool = can_edit
+            .then(|| self.scripts.palette_tool(&workspace.session))
+            .flatten();
+        if !can_edit && palette.form.take().is_some() {
+            palette.focus_search = true;
+        }
         let modal = egui::Modal::new(Id::new("command-palette")).show(ctx, |ui| {
             ui.set_width((ui.ctx().content_rect().width() - 36.0).clamp(0.0, 484.0));
             ui.heading("Command palette");
@@ -132,7 +174,7 @@ impl Desktop {
                 }
                 None
             } else {
-                palette.search(ui, tool.as_ref(), workspace)
+                palette.search(ui, tool.as_ref(), can_edit.then_some(workspace), transport)
             }
         });
         if let Some(action) = modal.inner {
@@ -158,6 +200,7 @@ impl Desktop {
         ctx: &Context,
     ) {
         if self.palette_available()
+            && !self.recording.busy()
             && let Some(workspace) = &mut self.workspace
             && palette_target(workspace) == Some((stamp, clip))
         {
@@ -200,13 +243,18 @@ impl Palette {
         &mut self,
         ui: &mut Ui,
         tool: Option<&PaletteTool>,
-        workspace: &Workspace,
+        workspace: Option<&Workspace>,
+        transport: [ResultItem<'_>; 2],
     ) -> Option<Action> {
-        let (up, down, enter) = ui.input_mut(|input| {
+        let (up, down, enter, enter_press) = ui.input_mut(|input| {
+            let enter_press = input.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } if *modifiers == Modifiers::NONE)
+            });
             (
                 input.consume_key(Modifiers::NONE, Key::ArrowUp),
                 input.consume_key(Modifiers::NONE, Key::ArrowDown),
                 input.consume_key(Modifiers::NONE, Key::Enter),
+                enter_press,
             )
         });
         let search = theme::text_edit(
@@ -225,16 +273,24 @@ impl Palette {
         let query = self.query.to_lowercase();
         let target = self
             .target
-            .filter(|target| Some(*target) == palette_target(workspace));
+            .filter(|target| Some(*target) == workspace.and_then(palette_target));
         let results: Vec<_> = tool
             .into_iter()
             .map(ResultItem::Tool)
             .chain(
-                Editor::palette_transforms().map(|(name, description)| ResultItem::Transform {
-                    name,
-                    description,
-                    target,
-                }),
+                workspace
+                    .into_iter()
+                    .flat_map(|_| Editor::palette_transforms())
+                    .map(|(name, description)| ResultItem::Transform {
+                        name,
+                        description,
+                        target,
+                    }),
+            )
+            .chain(
+                transport
+                    .into_iter()
+                    .filter(|item| workspace.is_some() || item.enabled()),
             )
             .filter(|item| item.matches(&query))
             .collect();
@@ -248,22 +304,29 @@ impl Palette {
             .saturating_sub(usize::from(up))
             .saturating_add(usize::from(down))
             .min(results.len() - 1);
-        let mut picked = enter.then_some(self.index);
+        let mut picked = (enter
+            && (enter_press || !matches!(results[self.index], ResultItem::Transport { .. })))
+        .then_some(self.index);
         egui::ScrollArea::vertical()
             .max_height(260.0)
             .show(ui, |ui| {
                 for (index, item) in results.iter().enumerate() {
                     let (name, description, category) = item.text();
-                    let row = ui
-                        .add_enabled(
-                            item.enabled(),
-                            egui::Button::selectable(
-                                index == self.index,
-                                format!("{name}   ·   {category}"),
-                            ),
-                        )
-                        .on_hover_text(description)
-                        .on_disabled_hover_text("Select a MIDI clip");
+                    let mut button = egui::Button::selectable(
+                        index == self.index,
+                        format!("{name}   ·   {category}"),
+                    );
+                    if let ResultItem::Transport { shortcut, .. } = item
+                        && !shortcut.is_empty()
+                    {
+                        button = button.shortcut_text(shortcut.as_str());
+                    }
+                    let mut row = ui.add_enabled(item.enabled(), button);
+                    if matches!(item, ResultItem::Transform { .. }) {
+                        row = row
+                            .on_hover_text(description)
+                            .on_disabled_hover_text("Select a MIDI clip");
+                    }
                     if (search.changed() || up || down) && index == self.index {
                         row.scroll_to_me(None);
                     }
@@ -272,7 +335,20 @@ impl Palette {
                     }
                 }
             });
-        match results.get(picked?)? {
+        let item = results.get(picked?)?;
+        if !item.enabled() {
+            return None;
+        }
+        match item {
+            ResultItem::Transport { command, .. }
+                if ui.input(|input| input.focused) && !egui::Popup::is_any_open(ui.ctx()) =>
+            {
+                Some(match command {
+                    TransportCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
+                    TransportCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
+                })
+            }
+            ResultItem::Transport { .. } => None,
             ResultItem::Transform {
                 name,
                 target: Some((stamp, clip)),

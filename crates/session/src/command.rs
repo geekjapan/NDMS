@@ -735,6 +735,16 @@ pub enum Command {
         dimension: ExpressionDimension,
         points: Vec<[f64; 2]>,
     },
+    GenerateNoteVibrato {
+        clip: ClipId,
+        notes: Vec<NoteId>,
+        depth_cents: f64,
+        rate_hz: f64,
+        phase: f64,
+        delay_ms: f64,
+        fade_ms: f64,
+        replace_bend: bool,
+    },
     SetArmed {
         track: TrackId,
         value: bool,
@@ -1085,6 +1095,11 @@ pub enum Command {
         index: Option<usize>,
         plugin_id: ndms_plugins::PluginId,
         name: String,
+    },
+    #[serde(skip)]
+    SetTrackFreeze {
+        track: TrackId,
+        state: Option<ndms_engine::freeze_blob::FrozenState>,
     },
     #[serde(skip)]
     SetHostedPluginState {

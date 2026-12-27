@@ -119,9 +119,15 @@ impl Outline {
         commands
     }
 
-    fn drop(&self, song: &Song, source: usize, y: f32) -> Option<(Vec<Command>, usize)> {
-        let row = (y / ROW).floor().max(0.0) as usize;
-        let (parent, before, gap) = if y < ROW / 2.0 {
+    fn drop(
+        &self,
+        song: &Song,
+        source: usize,
+        rows: &Rows,
+        y: f32,
+    ) -> Option<(Vec<Command>, usize)> {
+        let row = rows.index_at(y);
+        let (parent, before, gap) = if y < rows.height(0) / 2.0 {
             (None, self.rows[0], 0)
         } else if row >= self.regular_count {
             (None, song.tracks.len(), self.regular_count)
@@ -137,7 +143,7 @@ impl Outline {
                     .position(|&parent| parent == Some(target));
                 (Some(target), first_child.unwrap_or(target + 1), row + 1)
             } else {
-                let after = usize::from(y - row as f32 * ROW >= ROW / 2.0);
+                let after = usize::from(y - rows.top(row) >= rows.height(row) / 2.0);
                 (self.parents[target], target + after, row + after)
             }
         };
@@ -478,6 +484,7 @@ impl Arrangement {
         header_rows: Rect,
         above_rows: f32,
         first_row_top: f32,
+        rows: &Rows,
         commands: &mut Vec<Command>,
     ) {
         let Some(drag) = self.headers.drag else {
@@ -504,7 +511,7 @@ impl Arrangement {
         let drop = (target.contains(point) && (point.y - drag.press_y).abs() >= 5.0)
             .then(|| {
                 let source = session.track_index(drag.track)?;
-                outline.drop(song, source, point.y - first_row_top)
+                outline.drop(song, source, rows, point.y - first_row_top)
             })
             .flatten();
         if released {
@@ -514,7 +521,7 @@ impl Arrangement {
             }
         } else if let Some((_, gap)) = drop {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            let y = (first_row_top + gap as f32 * ROW)
+            let y = (first_row_top + rows.top(gap))
                 .clamp(header_rows.top() + 1.0, header_rows.bottom() - 1.0);
             ui.painter()
                 .hline(header_rows.x_range(), y, Stroke::new(2.0, AMBER));

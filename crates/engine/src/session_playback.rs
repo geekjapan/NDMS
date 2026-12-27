@@ -523,10 +523,28 @@ impl Renderer {
     }
 
     pub fn continue_session_rows(&mut self, previous: &mut Self, inserted: Option<usize>) -> bool {
+        self.rebind_session(previous, inserted, None)
+    }
+
+    /// Keep the running Session when an existing MIDI slot's length is the only edit.
+    pub fn continue_resized_session_slot(
+        &mut self,
+        previous: &mut Self,
+        slot: (usize, usize),
+    ) -> bool {
+        self.rebind_session(previous, None, Some(slot))
+    }
+
+    fn rebind_session(
+        &mut self,
+        previous: &mut Self,
+        inserted: Option<usize>,
+        resized_slot: Option<(usize, usize)>,
+    ) -> bool {
         let (Some(midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
             return false;
         };
-        if !midi.continue_session_rows(old_midi, inserted) {
+        if !midi.rebind_session(old_midi, inserted, resized_slot) {
             return false;
         }
         if self.sample_rate == previous.sample_rate {

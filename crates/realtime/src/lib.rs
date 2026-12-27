@@ -99,6 +99,7 @@ enum GraphPosition {
     Sample,
     Beat,
     Session,
+    SessionSlotLength((usize, usize)),
     Routing,
     ExternalRoutes,
     Sound(Option<usize>),
@@ -613,6 +614,16 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Session)
     }
 
+    /// Publish a graph with one authored MIDI slot length change.
+    pub fn publish_session_slot_length(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        slot: (usize, usize),
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::SessionSlotLength(slot))
+    }
+
     /// Continue Session through a mix or audio routing edit. Both graphs must have the same
     /// ordered tracks, clip content, instruments, MIDI routing and MIDI processors.
     pub fn publish_routing_edit(
@@ -794,6 +805,28 @@ impl Control {
         self.schedule_count_in(frames, mixer, None)
     }
 
+    /// Seek and count in on the matching Arrangement graph before the first recording sample.
+    pub fn play_after_arrangement_count_in(
+        &mut self,
+        stamp: GraphStamp,
+        frame: u64,
+        frames: u64,
+        mixer: Box<CountInMixer>,
+    ) -> Result<(), CountInError> {
+        if stamp != self.intent.stamp {
+            return Err(CountInError::Stale);
+        }
+        self.schedule_count_in(
+            frames,
+            mixer,
+            Some(count_in::Boundary {
+                stamp,
+                frame,
+                slot: None,
+            }),
+        )
+    }
+
     /// Queue an empty Session recording on the first playback sample after the count-in.
     /// A zero-length prefix still calls the mixer once to open the capture clock.
     /// The mixer writes a unity-gain click to Main scratch for routing by the renderer.
@@ -811,11 +844,10 @@ impl Control {
         self.schedule_count_in(
             frames,
             mixer,
-            Some(count_in::Slot {
+            Some(count_in::Boundary {
                 stamp,
                 frame,
-                track: slot.0,
-                scene: slot.1,
+                slot: Some(slot),
             }),
         )
     }
@@ -824,13 +856,17 @@ impl Control {
         &mut self,
         frames: u64,
         mixer: Box<CountInMixer>,
-        slot: Option<count_in::Slot>,
+        boundary: Option<count_in::Boundary>,
     ) -> Result<(), CountInError> {
         if !self.shared.accepting_graphs.load(Acquire) {
             return Err(CountInError::Closed);
         }
         let version = self.intent.count_in_version.wrapping_add(1);
-        self.count_in.request(version, mixer, slot)?;
+        self.count_in.request(version, mixer, boundary)?;
+        if let Some(boundary) = boundary.filter(|boundary| boundary.slot.is_none()) {
+            self.intent.position = SeekPosition::Frame(boundary.frame);
+            self.intent.seek_version = self.intent.seek_version.wrapping_add(1);
+        }
         self.midi_preview.cancel();
         self.click.preview(0, None);
         self.intent.count_in_version = version;
@@ -1393,11 +1429,15 @@ impl AudioEndpoint {
             let outgoing_position = current.renderer.position();
             let same_generation = current.stamp.generation == graph.stamp.generation;
             let continued_session = same_generation
-                && matches!(
-                    graph.position,
-                    GraphPosition::Session | GraphPosition::Routing
-                )
-                && graph.renderer.continue_session_from(&mut current.renderer);
+                && match graph.position {
+                    GraphPosition::Session | GraphPosition::Routing => {
+                        graph.renderer.continue_session_from(&mut current.renderer)
+                    }
+                    GraphPosition::SessionSlotLength(slot) => graph
+                        .renderer
+                        .continue_resized_session_slot(&mut current.renderer, slot),
+                    _ => false,
+                };
             let position = if same_generation {
                 if matches!(graph.position, GraphPosition::Beat) {
                     graph
@@ -1420,25 +1460,30 @@ impl AudioEndpoint {
             );
             let continued_sound = if same_generation {
                 match graph.position {
-                    GraphPosition::Session | GraphPosition::Routing => Some(
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    GraphPosition::Session
+                    | GraphPosition::SessionSlotLength(_)
+                    | GraphPosition::Routing => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
                             if !continued_session {
                                 graph.renderer.seek_for_graph_install(position);
                             }
                             if self.playing {
                                 graph.renderer.continue_pan_law_from(&current.renderer);
                             }
-                            if matches!(graph.position, GraphPosition::Session) {
+                            if matches!(
+                                graph.position,
+                                GraphPosition::Session | GraphPosition::SessionSlotLength(_)
+                            ) {
                                 graph.renderer.continue_gate_audio(&mut current.renderer);
                             }
                             if continued_session {
                                 graph.renderer.continue_session_wires(
                                     &mut current.renderer,
-                                    matches!(graph.position, GraphPosition::Routing),
+                                    !matches!(graph.position, GraphPosition::Session),
                                 );
                             }
-                        })),
-                    ),
+                        }),
+                    )),
                     GraphPosition::ExternalRoutes => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             if graph
@@ -1635,8 +1680,10 @@ impl AudioEndpoint {
             && !self.faulted
             && self.shared.control_alive.load(Acquire)
         {
-            let slot = self.count_in.slot();
-            if slot.is_some_and(|slot| slot.stamp != stamp || slot.frame != position) {
+            let boundary = self.count_in.boundary();
+            if boundary
+                .is_some_and(|boundary| boundary.stamp != stamp || boundary.frame != position)
+            {
                 self.count_in.reject();
                 self.playing = false;
                 frames.fill([0.0; 2]);
@@ -1650,7 +1697,7 @@ impl AudioEndpoint {
                 let (prefix, tail) = cue.split_at_mut(prefix_len);
                 (Some(prefix), Some(tail))
             });
-            let click_output = slot.map(|_| graph.renderer.click_output());
+            let click_output = boundary.map(|_| graph.renderer.click_output());
             let mix_cue = if click_output.is_none() {
                 cue_prefix.as_deref_mut()
             } else {
@@ -1679,7 +1726,7 @@ impl AudioEndpoint {
                     }
                 }
             }
-            if slot.is_some()
+            if boundary.is_some()
                 && self
                     .active
                     .as_ref()
@@ -1697,12 +1744,12 @@ impl AudioEndpoint {
             }
             self.playing = !self.count_in.is_active();
             if self.playing
-                && let Some(slot) = slot
+                && let Some((track, scene)) = boundary.and_then(|boundary| boundary.slot)
             {
                 let mut launched = false;
                 self.run_renderer(|renderer, _, _, _| {
                     launched = renderer
-                        .queue_empty_recording(slot.track, slot.scene, true, true)
+                        .queue_empty_recording(track, scene, true, true)
                         .is_ok();
                 });
                 if !launched {

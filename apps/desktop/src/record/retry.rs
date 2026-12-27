@@ -143,6 +143,8 @@ impl Desktop {
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             unreachable!("take is still capturing");
         };
+        capture.poll_arrangement_count_in(&mut self.playback);
+        capture.cancel_arrangement_count_in(&mut self.playback);
         capture.request_stop();
         self.recording.message = Some("Restarting take…".into());
     }
@@ -227,6 +229,7 @@ impl Desktop {
             Err(error) => {
                 if matches!(retry.target, Destination::Arrangement { .. })
                     && let Ok(recording) = finished.recording
+                    && !recording.takes().is_empty()
                 {
                     self.recording.phase = Phase::Review(Box::new(Review {
                         origin: finished.origin,

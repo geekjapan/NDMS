@@ -85,6 +85,10 @@ pub struct RecordingConfig {
 }
 
 impl RecordingConfig {
+    fn arrangement_pickups(&self) -> bool {
+        self.begin() == self.start_frame && !self.session_slots && !self.midi.is_empty()
+    }
+
     fn begin(&self) -> u64 {
         self.punch_in.unwrap_or(self.start_frame)
     }

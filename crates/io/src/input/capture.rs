@@ -195,6 +195,7 @@ impl Capture {
                 self.state.fail(InputProblem::CaptureClock);
                 return;
             };
+            let offset = offset.saturating_sub(clock.frames_after_origin);
             let skip = offset.unsigned_abs().min(frames as u64) as usize;
             if offset < 0 && skip == frames {
                 return;
@@ -204,7 +205,7 @@ impl Capture {
                     device_frame.saturating_add(skip as i64),
                     frames - skip,
                     samples.map(|samples| samples.get(skip * self.channels..).unwrap_or_default()),
-                    Some(output_host),
+                    (clock.frames_after_origin == 0).then_some(output_host),
                 )
             } else {
                 (device_frame, frames, samples, host_time)
@@ -401,6 +402,63 @@ mod tests {
         assert_eq!(take.audio[0].missing_frames, 0);
         let audio = Audio::read(&take.audio[0].path).unwrap();
         assert_eq!(audio.frames, [[-0.25; 2], [0.125; 2]]);
+    }
+
+    #[test]
+    fn arrangement_count_in_discards_input_prefix_without_shifting_calibrated_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (stream, recorder) = open(
+            tmp.path(),
+            RecordingConfig {
+                generation: 1,
+                sample_rate: 48_000,
+                start_frame: 100,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+                audio: vec![AudioRoute {
+                    track: 0,
+                    channels: 1,
+                    source: Source::Physical {
+                        input_frames: 1,
+                        output_frames: 1,
+                    },
+                }],
+                midi: vec![],
+                session_slots: false,
+                audio_queue_frames: 16,
+                event_queue_capacity: 16,
+            },
+        )
+        .unwrap();
+        let routes = stream
+            .audio
+            .into_iter()
+            .map(|sink| InputRoute {
+                channels: InputChannels::Mono(0),
+                sink,
+            })
+            .collect();
+        let clock = crate::RecordingClock::default();
+        let mut capture = Capture::new(1, 1, 100, routes, None).unwrap();
+        capture.sync_to_output(clock.clone().after_count_in(3), 48_000);
+        capture.process(Some(30), Some(10_000), 2, Ok(&[1.0; 2]));
+        assert_eq!(capture.state.status().next_frame, 100);
+        clock.start(20_000);
+        let crossing = [0.875, 0.875, 0.875, 0.75, 0.75, -0.25, 0.125];
+        CAPTURE_HEAP_OPS.set(Some(0));
+        capture.process(Some(32), Some(20_000), crossing.len(), Ok(&crossing));
+        assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
+        assert_eq!(capture.state.status().next_frame, 104);
+        let recording = recorder.finish(102).unwrap();
+        let take = &recording.takes()[0];
+        assert_eq!(take.start_frame, 100);
+        assert_eq!(take.audio[0].missing_frames, 0);
+        assert_eq!(
+            Audio::read(&take.audio[0].path).unwrap().frames,
+            [[-0.25; 2], [0.125; 2]]
+        );
     }
 
     #[test]

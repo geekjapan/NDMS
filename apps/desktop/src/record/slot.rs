@@ -111,14 +111,13 @@ impl Desktop {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
         let clock = count_in.map(|_| ndms_io::RecordingClock::default());
-        let (mut capture, monitor) = Capture::start_slot(
+        let (mut capture, monitor) = Capture::start(
             &root,
             origin,
             session,
-            plan,
             &self.recording.settings,
             self.playback.record_monitor_rate(),
-            clock.clone(),
+            super::capture::Target::Slot(plan, clock.clone()),
         )?;
         let boundary_queued = match count_in.zip(clock.clone()) {
             Some((count, clock)) => self

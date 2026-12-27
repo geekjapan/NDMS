@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use ndms_project::ProjectDocument;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{validate_midi_clip, validate_recorded_audio};
 use crate::SessionMedia;
@@ -34,6 +34,34 @@ enum Origin {
 }
 
 impl RecordedPass {
+    /// Expand a recorded MIDI clip left while preserving every existing item's song position.
+    pub fn extend_midi_clip_left(clip: &mut Value, start: f64) {
+        let previous = clip["startBeat"].as_f64().unwrap_or(0.0);
+        let delta = previous - start;
+        clip["startBeat"] = json!(start);
+        clip["lengthBeats"] = json!(clip["lengthBeats"].as_f64().unwrap_or(0.0) + delta);
+        for (field, position) in [("notes", "start"), ("events", "beat")] {
+            if let Some(items) = clip[field].as_array_mut() {
+                for item in items {
+                    if let Some(beat) = item[position].as_f64() {
+                        item[position] = json!(beat + delta);
+                    }
+                }
+            }
+        }
+        if let Some(controllers) = clip["controllers"].as_array_mut() {
+            for curve in controllers {
+                if let Some(beats) = curve["beats"].as_array_mut() {
+                    for beat in beats {
+                        if let Some(value) = beat.as_f64() {
+                            *beat = json!(value + delta);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn new(opening_bpm: Option<f64>) -> Self {
         Self {
             opening_bpm,

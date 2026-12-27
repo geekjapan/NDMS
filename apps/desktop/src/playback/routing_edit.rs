@@ -23,16 +23,20 @@ impl RoutingEdit {
         }
     }
 
-    pub(crate) fn matches(&self, session: &ProjectSession) -> bool {
-        let before = self.document.manifest();
-        let after = session.document().manifest();
+    fn same_tracks(&self, session: &ProjectSession) -> bool {
         self.generation == session.stamp().generation
-            && self.tracks.len() == rows(&after["tracks"]).len()
+            && self.tracks.len() == rows(&session.document().manifest()["tracks"]).len()
             && self
                 .tracks
                 .iter()
                 .enumerate()
                 .all(|(index, &id)| session.track_id(index) == Some(id))
+    }
+
+    pub(crate) fn matches(&self, session: &ProjectSession) -> bool {
+        let before = self.document.manifest();
+        let after = session.document().manifest();
+        self.same_tracks(session)
             && before != after
             && same_except(before, after, &["tracks", "transport", "master", "mixer"])
             && same_except(&before["transport"], &after["transport"], &["masterVolume"])
@@ -60,6 +64,50 @@ impl RoutingEdit {
                 }) && same_cv_links(&old["cvLinks"], &next["cvLinks"])
             })
     }
+
+    pub(crate) fn resized_session_slot(&self, session: &ProjectSession) -> Option<(usize, usize)> {
+        let before = self.document.manifest();
+        let after = session.document().manifest();
+        if !self.same_tracks(session) || !same_except(before, after, &["tracks"]) {
+            return None;
+        }
+        let mut resized = None;
+        for (track, (old, next)) in rows(&before["tracks"])
+            .iter()
+            .zip(rows(&after["tracks"]))
+            .enumerate()
+        {
+            if old == next {
+                continue;
+            }
+            if old["type"] != 1 || !same_except(old, next, &["sessionSlots"]) {
+                return None;
+            }
+            if !same_rows(&old["sessionSlots"], &next["sessionSlots"], |old, next| {
+                if old == next {
+                    return true;
+                }
+                if resized.is_some()
+                    || !old["audio"].is_null()
+                    || !same_except(old, next, &["lengthBeats"])
+                {
+                    return false;
+                }
+                let scene = if old["scene"].is_null() {
+                    Some(0)
+                } else {
+                    old["scene"]
+                        .as_u64()
+                        .and_then(|scene| usize::try_from(scene).ok())
+                };
+                resized = scene.map(|scene| (track, scene));
+                resized.is_some()
+            }) {
+                return None;
+            }
+        }
+        resized
+    }
 }
 
 fn same_cv_links(before: &Value, after: &Value) -> bool {
@@ -84,7 +132,7 @@ fn same_except(before: &Value, after: &Value, ignored: &[&str]) -> bool {
         })
 }
 
-fn same_rows(before: &Value, after: &Value, equal: impl Fn(&Value, &Value) -> bool) -> bool {
+fn same_rows(before: &Value, after: &Value, mut equal: impl FnMut(&Value, &Value) -> bool) -> bool {
     before == after
         || (before.is_array()
             && after.is_array()
@@ -178,7 +226,10 @@ mod tests {
             )
             .unwrap();
         assert!(!routed.matches(&session));
+        assert_eq!(routed.resized_session_slot(&session), Some((0, 0)));
+        let resized = RoutingEdit::before(&session);
         session.undo(session.stamp()).unwrap();
+        assert_eq!(resized.resized_session_slot(&session), Some((0, 0)));
         session
             .apply(session.stamp(), &[Command::DeleteTrack { track }])
             .unwrap();

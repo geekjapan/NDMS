@@ -10,6 +10,7 @@ struct PatternUi {
     selection: Selection,
     frame: u32,
     position: f64,
+    width: f32,
 }
 
 impl PatternUi {
@@ -40,6 +41,7 @@ impl PatternUi {
             session,
             frame: 0,
             position: 0.0,
+            width: 940.0,
         }
     }
 
@@ -53,7 +55,7 @@ impl PatternUi {
         let mut commands = Vec::new();
         let output = self.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 420.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 420.0))),
                 time: Some(f64::from(self.frame) / 60.0),
                 modifiers,
                 events,
@@ -205,6 +207,7 @@ fn pattern_rows_edit_straight_and_triplet_notes_through_undo_and_reload() {
     editor.session.undo(editor.session.stamp()).unwrap();
     assert_eq!(&array(editor.notes())[..3], array(&before));
 
+    editor.width = 910.0;
     let next = editor.text("Next", None);
     assert!(editor.click(next, Modifiers::NONE).is_empty());
     editor.text("Page 2 / 2 · Beat 5", None);
@@ -379,6 +382,57 @@ fn pattern_command_wheel_nudges_a_hit_and_escape_cancels_a_stroke() {
     );
     assert!(editor.pointer(end, false, Modifiers::NONE).is_empty());
     assert_eq!(editor.notes(), &before);
+}
+
+#[test]
+fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 2, "numerator": 7, "denominator": 8}
+    ]);
+    manifest["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(10.6);
+    let document = editor.session.document().with_manifest(manifest).unwrap();
+    editor.session = ProjectSession::new(document);
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    let row_resolution = editor.text("1/4", Some("E4"));
+    assert!(editor.click(row_resolution, Modifiers::NONE).is_empty());
+    let triplets = editor.text("1/4T", None);
+    let commands = editor.click(triplets, Modifiers::NONE);
+    editor.apply(&commands);
+
+    editor.width = 1050.0;
+    editor.text("Page 1 / 2 · Beat 1", None);
+    let next = editor.text("Next", None);
+    assert!(editor.click(next, Modifiers::NONE).is_empty());
+    editor.text("Page 2 / 2 · Beat 8", None);
+
+    editor.width = 660.0;
+    editor.text("Page 3 / 4 · Beat 8", None);
+    let previous = editor.text("Previous", None);
+    assert!(editor.click(previous, Modifiers::NONE).is_empty());
+    editor.text("Page 2 / 4 · Beat 4.5", None);
+    editor.position = 11.75;
+    let fragment = editor.text("01", Some("E4"));
+    let output = editor.draw(Vec::new(), Modifiers::NONE).0;
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Rect(rect) if rect.stroke.color == AMBER
+            && rect.stroke.width == 1.5 && rect.rect.contains(fragment))
+    }));
+
+    let before = editor.notes().clone();
+    let commands = editor.click(fragment, Modifiers::NONE);
+    assert!(
+        matches!(commands.as_slice(), [Command::CreateNote { pitch: 64, start, length, .. }]
+            if (*start - 10.0 / 3.0).abs() < 1e-12 && (*length - 2.0 / 3.0).abs() < 1e-12)
+    );
+    editor.apply(&commands);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+
+    editor.width = 415.0;
+    editor.text("Page 4 / 11 · Beat 4", None);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use eframe::egui::{self, Rect, Stroke, StrokeKind, pos2, vec2};
 
 use super::{Language, Preferences};
-use crate::theme::{self, Accent, Appearance, ClipStyle, ColorMode, Palette};
+use crate::theme::{self, Accent, Appearance, ClipStyle, ColorMode, Palette, WaveformStyle};
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -39,6 +39,16 @@ impl Editor {
                 (ClipStyle::Tinted, "Tinted"),
             ] {
                 ui.selectable_value(&mut appearance.clip_style, style, tr(label));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Waveform"));
+            for (style, label) in [
+                (WaveformStyle::Smooth, "Smooth"),
+                (WaveformStyle::Solid, "Solid"),
+                (WaveformStyle::Bars, "Bars"),
+            ] {
+                ui.selectable_value(&mut appearance.waveform_style, style, tr(label));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -241,6 +251,18 @@ fn palette_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_preference_reopens_and_old_appearance_defaults_to_smooth() {
+        let legacy: Appearance = serde_json::from_str(r#"{"clip_style":"Tinted"}"#).unwrap();
+        assert_eq!(legacy.waveform_style, WaveformStyle::Smooth);
+        let mut appearance = legacy;
+        appearance.waveform_style = WaveformStyle::Bars;
+        let encoded = serde_json::to_string(&appearance).unwrap();
+        let restored: Appearance = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.waveform_style, WaveformStyle::Bars);
+        assert_eq!(restored.clip_style, ClipStyle::Tinted);
+    }
 
     #[test]
     fn custom_accent_accepts_hex_but_refuses_grey_and_state_colours() {

@@ -513,6 +513,7 @@ fn detached_record_and_transport_respect_window_focus_ime_and_settings() {
     let keys = || {
         vec![
             key(Key::R, Modifiers::COMMAND),
+            key(Key::Period, Modifiers::COMMAND),
             key(Key::Space, Modifiers::NONE),
             key(Key::Enter, Modifiers::NONE),
         ]
@@ -521,6 +522,7 @@ fn detached_record_and_transport_respect_window_focus_ime_and_settings() {
     let mut capture = |_: &mut Desktop, action, _: &Context| {
         observed.push(match action {
             Action::Recording(crate::record::RecordingAction::Toggle) => "Record",
+            Action::Recording(crate::record::RecordingAction::RetryTake) => "Retake",
             Action::PlayStop => "Play",
             Action::Stop => "Stop",
             _ => "Other",
@@ -541,12 +543,13 @@ fn detached_record_and_transport_respect_window_focus_ime_and_settings() {
     ui.frame_with(raw(mixer_id(), true, keys()), |_, action, _| {
         observed.push(match action {
             Action::Recording(crate::record::RecordingAction::Toggle) => "Record",
+            Action::Recording(crate::record::RecordingAction::RetryTake) => "Retake",
             Action::PlayStop => "Play",
             Action::Stop => "Stop",
             _ => "Other",
         });
     });
-    assert_eq!(observed, ["Play", "Stop", "Record"]);
+    assert_eq!(observed, ["Play", "Stop", "Record", "Retake"]);
 }
 
 #[test]

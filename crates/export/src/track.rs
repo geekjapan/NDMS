@@ -9,7 +9,7 @@ use ndms_engine::{RenderError, Renderer};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 
-use crate::{ExportError, ExportOptions, Offline, check_cancel};
+use crate::{ExportError, ExportOptions, ExportRenderer, Offline, check_cancel};
 
 /// Capture exact stereo frames after track inserts and before the track fader.
 /// The project and its live transport are independent of this capture.
@@ -20,7 +20,13 @@ pub fn bounce_range(
     sample_rate: u32,
     cancel: &AtomicBool,
 ) -> Result<Audio, ExportError> {
-    capture(doc, track, range, sample_rate, cancel)
+    let options = capture_options(doc, track, range, sample_rate, cancel)?;
+    let render = Offline::new(doc, &options, cancel)?;
+    capture(
+        render,
+        |_, _| {},
+        |renderer, output, tap| renderer.process_track_tap(output, track, tap),
+    )
 }
 
 /// An uncommitted frozen playback snapshot. The original document remains editable.
@@ -28,6 +34,7 @@ pub fn bounce_range(
 pub struct FrozenTrack {
     original: ProjectDocument,
     track: usize,
+    latency: usize,
     audio: Arc<Audio>,
 }
 
@@ -38,12 +45,19 @@ impl FrozenTrack {
 
     /// Replays the captured samples through the original fader, pan and routing.
     pub fn prepare(&self, sample_rate: u32) -> Result<Renderer, RenderError> {
-        Renderer::prepare_frozen(
+        Renderer::prepare_frozen_tracks_with_latency(
             &self.original,
             sample_rate,
-            self.track,
-            Arc::clone(&self.audio),
+            [(self.track, Arc::clone(&self.audio), self.latency)],
         )
+    }
+
+    pub fn into_state(self) -> Result<ndms_engine::freeze_blob::FrozenState, ExportError> {
+        Ok(ndms_engine::freeze_blob::FrozenState::capture(
+            self.original.manifest(),
+            Arc::unwrap_or_clone(self.audio),
+            self.latency,
+        )?)
     }
 
     pub fn unfreeze(self) -> ProjectDocument {
@@ -59,6 +73,27 @@ pub fn freeze_track(
     sample_rate: u32,
     cancel: &AtomicBool,
 ) -> Result<FrozenTrack, ExportError> {
+    freeze_track_with_progress(
+        doc,
+        track,
+        end_frame,
+        sample_rate,
+        cancel,
+        crate::prepare_renderer,
+        |_, _| {},
+    )
+}
+
+/// Render one track with its own offline graph. Nothing is staged until the entire capture succeeds.
+pub fn freeze_track_with_progress<R: FreezeRenderer>(
+    doc: &ProjectDocument,
+    track: usize,
+    end_frame: u64,
+    sample_rate: u32,
+    cancel: &AtomicBool,
+    mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    progress: impl FnMut(u64, u64),
+) -> Result<FrozenTrack, ExportError> {
     if end_frame == 0 {
         return Err(ExportError::Invalid("freeze range is empty"));
     }
@@ -67,21 +102,36 @@ pub fn freeze_track(
         .ok_or(ExportError::Invalid(
             "freeze range exceeds the timeline limit",
         ))?;
-    let audio = capture(doc, track, 0..end, sample_rate, cancel)?;
+    let options = capture_options(doc, track, 0..end, sample_rate, cancel)?;
+    let row = &doc.manifest()["tracks"][track];
+    if !row["frozenState"].is_null()
+        || row["instrument"]["builtinKind"].as_i64() == Some(19)
+        || row["instrument"]["kind"].as_i64() == Some(19)
+    {
+        return Err(ExportError::Invalid(
+            "an external MIDI instrument or an already frozen track cannot be frozen",
+        ));
+    }
+    let mut render = Offline::with_renderer(doc, &options, cancel, &mut prepare)?;
+    let latency = render.renderer.prepare_freeze(track)?;
+    let audio = capture(render, progress, |renderer, output, tap| {
+        renderer.freeze_block(output, track, tap)
+    })?;
     Ok(FrozenTrack {
         original: doc.clone(),
         track,
+        latency,
         audio: Arc::new(audio),
     })
 }
 
-fn capture(
+fn capture_options(
     doc: &ProjectDocument,
     track: usize,
     range: Range<u64>,
     sample_rate: u32,
     cancel: &AtomicBool,
-) -> Result<Audio, ExportError> {
+) -> Result<ExportOptions, ExportError> {
     check_cancel(cancel)?;
     let track_value = doc.manifest()["tracks"]
         .get(track)
@@ -94,22 +144,29 @@ fn capture(
     if range.is_empty() {
         return Err(ExportError::Invalid("capture range is empty or inverted"));
     }
-    let options = ExportOptions {
+    Ok(ExportOptions {
         sample_rate,
         range: Some(range),
         ..ExportOptions::default()
-    };
-    let mut render = Offline::new(doc, &options, cancel)?;
+    })
+}
+
+fn capture<R: ExportRenderer>(
+    mut render: Offline<'_, R>,
+    progress: impl FnMut(u64, u64),
+    mut process: impl FnMut(&mut R, &mut [[f32; 2]], &mut [[f32; 2]]) -> Result<(), RenderError>,
+) -> Result<Audio, ExportError> {
+    let sample_rate = render.options.sample_rate;
     let len = usize::try_from(render.len())
         .map_err(|_| ExportError::Invalid("capture exceeds the addressable frame count"))?;
     let mut frames = Vec::new();
     frames
         .try_reserve_exact(len)
         .map_err(RenderError::OutputAllocation)?;
-    let mut scratch = vec![[0.0; 2]; options.block_size];
-    render.render_blocks(|renderer, output| {
+    let mut scratch = vec![[0.0; 2]; render.options.block_size];
+    render.render_blocks(progress, |renderer, output| {
         let tap = &mut scratch[..output.len()];
-        renderer.process_track_tap(output, track, tap)?;
+        process(renderer, output, tap)?;
         frames.extend_from_slice(tap);
         Ok(())
     })?;
@@ -117,4 +174,51 @@ fn capture(
         sample_rate,
         frames,
     })
+}
+
+/// A fresh offline graph with a pre-fader tap that ignores the track's mute/solo suppression.
+pub trait FreezeRenderer: ExportRenderer {
+    fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError>;
+    fn freeze_block(
+        &mut self,
+        output: &mut [[f32; 2]],
+        track: usize,
+        tap: &mut [[f32; 2]],
+    ) -> Result<(), RenderError>;
+}
+
+impl FreezeRenderer for Renderer {
+    fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError> {
+        self.prepare_track_capture(track)?;
+        self.track_tap_latency(track)
+            .ok_or_else(|| RenderError::InvalidSetting("invalid capture track".into()))
+    }
+
+    fn freeze_block(
+        &mut self,
+        output: &mut [[f32; 2]],
+        track: usize,
+        tap: &mut [[f32; 2]],
+    ) -> Result<(), RenderError> {
+        self.process_offline_freeze_tap(output, track, tap)
+    }
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+impl FreezeRenderer for ndms_engine::HostedOfflineRenderer {
+    fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError> {
+        self.prepare_track_capture(track)
+    }
+
+    fn freeze_block(
+        &mut self,
+        output: &mut [[f32; 2]],
+        track: usize,
+        tap: &mut [[f32; 2]],
+    ) -> Result<(), RenderError> {
+        self.process_freeze_tap(output, track, tap)
+    }
 }

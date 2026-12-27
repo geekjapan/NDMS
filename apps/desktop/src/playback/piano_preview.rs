@@ -3,101 +3,205 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::Context;
-use ndms_engine::MidiPreview;
-use ndms_realtime::{Control, GraphStamp};
-use ndms_session::{Command, ProjectSession};
+use ndms_engine::{MidiPreview, MixTarget, NodeId};
+use ndms_realtime::{Control, GraphStamp, PublishError};
+use ndms_session::{AutomationTarget, Command, ProjectSession};
+use ndms_transport::TempoMap;
+
+use crate::editor::AutomationPreview;
 
 use super::stamp;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Key {
     graph: GraphStamp,
-    edit: u64,
+    edit: Edit,
     rate: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Edit {
+    Piano(u64),
+    Automation {
+        gesture: (eframe::egui::Id, u64),
+        shift: f64,
+        mixer: Option<MixTarget>,
+    },
+}
+
+impl Key {
+    fn same_automation_drag(self, other: Self) -> bool {
+        self.graph == other.graph
+            && self.rate == other.rate
+            && matches!((self.edit, other.edit),
+                (Edit::Automation { gesture: a, .. }, Edit::Automation { gesture: b, .. })
+                    if a == b)
+    }
+}
+
+pub(crate) struct Request<'a> {
+    session: &'a ProjectSession,
+    edit: Edit,
+    commands: &'a [Command],
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn piano(session: &'a ProjectSession, edit: u64, command: &'a Command) -> Self {
+        Self {
+            session,
+            edit: Edit::Piano(edit),
+            commands: std::slice::from_ref(command),
+        }
+    }
+
+    pub(crate) fn automation(
+        session: &'a ProjectSession,
+        preview: &'a AutomationPreview,
+    ) -> Option<Self> {
+        let automated_track = |track, target| {
+            let index = session.track_index(track)?;
+            let lanes = &session.document().manifest()["tracks"][index]["automation"];
+            (!session
+                .overridden_automation(Some(track))
+                .any(|lane| lanes[lane]["target"].as_i64().unwrap_or(0) == target))
+            .then_some(NodeId::Track(index))
+        };
+        let mixer = match preview.target {
+            AutomationTarget::Volume { track } => {
+                Some(MixTarget::Volume(automated_track(track, 0)?))
+            }
+            AutomationTarget::Pan { track } => Some(MixTarget::Pan(automated_track(track, 1)?)),
+            AutomationTarget::MidiController { .. } => None,
+            _ => return None,
+        };
+        Some(Self {
+            session,
+            edit: Edit::Automation {
+                gesture: preview.gesture,
+                shift: preview.shift,
+                mixer,
+            },
+            commands: &preview.commands,
+        })
+    }
 }
 
 type Prepared = Result<MidiPreview, String>;
 
 #[derive(Default)]
-pub(super) struct PianoPreview {
+pub(crate) struct PianoPreview {
     wanted: Option<Key>,
-    preparing: Option<(Key, Receiver<Prepared>)>,
-    submitted: bool,
+    preparing: Option<(Option<Key>, Receiver<Prepared>)>,
+    submitted: Option<Key>,
 }
 
 impl PianoPreview {
-    pub(super) fn update(
+    pub(crate) fn update(
         &mut self,
         ctx: &Context,
         control: Option<&mut Control>,
-        request: Option<(&ProjectSession, u64, &Command)>,
+        request: Option<Request<'_>>,
     ) -> Result<(), String> {
         let Some(control) = control else {
             *self = Self::default();
             return Ok(());
         };
         let audio = control.snapshot();
-        let request = request.filter(|(session, _, _)| {
-            audio.stamp == stamp(session)
+        let request = request.filter(|request| {
+            audio.stamp == stamp(request.session)
                 && !audio.session_slots_active
                 && audio.pending_scene.is_none()
                 && audio.active_scene.is_none()
                 && !control.count_in_pending()
         });
-        let wanted = request.map(|(session, edit, _)| Key {
-            graph: stamp(session),
-            edit,
+        let wanted = request.as_ref().map(|request| Key {
+            graph: stamp(request.session),
+            edit: request.edit,
             rate: audio.sample_rate,
         });
         if self.wanted != wanted {
-            control.cancel_midi_preview();
+            if !self
+                .wanted
+                .zip(wanted)
+                .is_some_and(|(before, after)| before.same_automation_drag(after))
+            {
+                control.cancel_midi_preview();
+                if let Some((key, _)) = &mut self.preparing {
+                    *key = None;
+                }
+                self.submitted = None;
+            }
             self.wanted = wanted;
-            self.submitted = false;
         }
 
         if let Some((key, result)) = &self.preparing {
             let result = match result.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return Ok(()),
-                Err(TryRecvError::Disconnected) => Err("The piano preview worker stopped.".into()),
+                Err(TryRecvError::Disconnected) => {
+                    Err("The playback preview worker stopped.".into())
+                }
             };
             let key = *key;
             self.preparing = None;
-            if wanted == Some(key) {
-                self.submitted = true;
-                control
-                    .preview_midi(key.graph, result?)
-                    .map_err(|error| error.to_string())?;
+            if let Some(key) = key
+                && wanted.is_some_and(|wanted| key == wanted || key.same_automation_drag(wanted))
+            {
+                match control.preview_midi(key.graph, result?) {
+                    Ok(()) => self.submitted = Some(key),
+                    Err(PublishError::Full) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
             }
         }
-        if self.submitted && control.midi_preview_rejected() {
+        if self.submitted.is_some() && control.midi_preview_rejected() {
             control.cancel_midi_preview();
-            return Err("Piano preview unavailable while live MIDI or Session is active, or when the edit exceeds the graph's MIDI capacity.".into());
+            return Err("Playback preview unavailable while live MIDI or Session is active, or when the edit exceeds the graph's MIDI capacity.".into());
         }
-        if let Some((session, _, command)) = request
+        if let Some(request) = request
             && let Some(key) = wanted
-            && !self.submitted
+            && self.submitted != Some(key)
         {
-            let snapshot = session.command_snapshot();
-            let command = command.clone();
+            let snapshot = request.session.command_snapshot();
+            let commands = request.commands.to_vec();
+            let manual_tempo = request.session.manual_tempo_bpm();
             let ctx = ctx.clone();
             let (sender, receiver) = mpsc::channel();
             std::thread::Builder::new()
-                .name("ndms-piano-preview".into())
+                .name("ndms-playback-preview".into())
                 .spawn(move || {
                     let result = snapshot
-                        .preview(&[command])
+                        .preview(&commands)
                         .map_err(|error| error.to_string())
                         .and_then(|candidate| {
-                            MidiPreview::prepare(candidate.document(), key.rate)
-                                .map_err(|error| error.to_string())
+                            match key.edit {
+                                Edit::Automation {
+                                    mixer: Some(target),
+                                    ..
+                                } => MidiPreview::prepare_track_automation(
+                                    candidate.document(),
+                                    key.rate,
+                                    target,
+                                ),
+                                _ if let Some(bpm) = manual_tempo => TempoMap::constant(bpm)
+                                    .map_err(ndms_engine::RenderError::from)
+                                    .and_then(|tempo| {
+                                        MidiPreview::prepare_at_tempo(
+                                            candidate.document(),
+                                            key.rate,
+                                            &tempo,
+                                        )
+                                    }),
+                                _ => MidiPreview::prepare(candidate.document(), key.rate),
+                            }
+                            .map_err(|error| error.to_string())
                         });
                     if sender.send(result).is_ok() {
                         ctx.request_repaint();
                     }
                 })
                 .map_err(|error| error.to_string())?;
-            self.preparing = Some((key, receiver));
+            self.preparing = Some((Some(key), receiver));
         }
         Ok(())
     }
@@ -149,7 +253,11 @@ mod tests {
         let mut piano = PianoPreview::default();
 
         piano
-            .update(&ctx, Some(&mut control), Some((&session, 1, &command)))
+            .update(
+                &ctx,
+                Some(&mut control),
+                Some(Request::piano(&session, 1, &command)),
+            )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -166,7 +274,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             piano
-                .update(&ctx, Some(&mut control), Some((&session, 2, &command)))
+                .update(
+                    &ctx,
+                    Some(&mut control),
+                    Some(Request::piano(&session, 2, &command)),
+                )
                 .unwrap();
             audio.process(&mut samples);
             if samples.iter().flatten().any(|sample| sample.abs() > 1e-3) {

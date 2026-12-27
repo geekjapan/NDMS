@@ -27,6 +27,7 @@ const ROW_HEIGHT: f32 = 34.0;
 
 pub(super) struct SessionGrid {
     scene_count: usize,
+    meter_numerator: u8,
     launch_quant: f64,
     record_length: f64,
     follow: bool,
@@ -75,6 +76,7 @@ struct ClipSlot {
     title: String,
     audio: bool,
     held: bool,
+    length: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +172,20 @@ impl SessionGrid {
                             .unwrap_or(if audio { "Audio clip" } else { "MIDI clip" })
                             .to_owned();
                         let held = matches!(slot["launchMode"].as_u64(), Some(1 | 3));
-                        Some((scene, ClipSlot { title, audio, held }))
+                        let length = match slot.get("lengthBeats") {
+                            None | Some(Value::Null) => 4.,
+                            Some(length) if length.as_f64() == Some(0.) => 4.,
+                            Some(length) => length.as_f64().unwrap_or(f64::NAN),
+                        };
+                        Some((
+                            scene,
+                            ClipSlot {
+                                title,
+                                audio,
+                                held,
+                                length,
+                            },
+                        ))
                     })
                     .collect();
                 Some(TrackColumn {
@@ -198,6 +213,10 @@ impl SessionGrid {
         }
         Self {
             scene_count,
+            meter_numerator: manifest["transport"]["timeSigNumerator"]
+                .as_u64()
+                .unwrap_or(4)
+                .clamp(1, 32) as u8,
             launch_quant: config["launchQuant"].as_f64().unwrap_or(4.0),
             record_length: config["recordLength"].as_f64().unwrap_or(0.0),
             follow: config["follow"].as_bool().unwrap_or(true),
@@ -906,6 +925,52 @@ impl GridControls<'_> {
                 (self.stamp, self.held),
                 width,
             );
+            if let Some(slot) = track.slots.get(&scene)
+                && track.kind == TrackKind::Midi
+                && !slot.audio
+            {
+                let fallback;
+                let menu = if launch.enabled() {
+                    &launch
+                } else {
+                    fallback = ui.interact(
+                        launch.rect,
+                        launch.id.with("slot-menu"),
+                        egui::Sense::click(),
+                    );
+                    &fallback
+                };
+                let beats_per_bar = self
+                    .launch
+                    .and_then(|launch| launch.meter_numerator)
+                    .unwrap_or(grid.meter_numerator);
+                let valid =
+                    |beats| (0.25..=256. * f64::from(beats_per_bar) + 1e-9).contains(&beats);
+                menu.context_menu(|ui| {
+                    for (label, length_beats) in [
+                        ("Double length", slot.length * 2.),
+                        ("Halve length", slot.length / 2.),
+                    ] {
+                        if ui
+                            .add_enabled(
+                                !self.runtime.session_recording
+                                    && valid(slot.length)
+                                    && valid(length_beats),
+                                Button::new(self.track_menu.language.text(label)),
+                            )
+                            .clicked()
+                        {
+                            self.input.selection = Some(target);
+                            self.input.commands.push(Command::SetSessionSlotLength {
+                                track: track.id,
+                                scene,
+                                length_beats,
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if let Some((drop, _)) = crate::midi_drop::take(ui, launch.rect) {
                 self.input.midi_drop = Some((drop, track.id, scene));
             }
@@ -1235,7 +1300,11 @@ fn show_slot(
     } else if let Some(reason) = reason {
         reason.to_owned()
     } else if launch.is_none() {
-        "Start playback and wait for the Session audio graph.".to_owned()
+        format!(
+            "{title} on {} in scene {} · Start playback and wait for the Session audio graph.",
+            track.name,
+            scene + 1
+        )
     } else if live.is_none() {
         "Individual clip launching is unavailable on the current playback graph.".to_owned()
     } else if slot.is_some() {
@@ -1368,7 +1437,14 @@ fn show_track(
         ));
     } else if track.kind.editable() {
         header_width -= 26.0;
-        links.arm_button(ui, stamp, track.id, &track.name, 28.0, &mut input.commands);
+        links.arm_button(
+            ui,
+            stamp,
+            track.id,
+            &format!("Arm {}", track.name),
+            28.0,
+            &mut input.commands,
+        );
     }
     if links.linked(track.id) {
         header_width -= 18.0;

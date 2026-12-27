@@ -179,6 +179,7 @@ pub struct MidiPlayer {
     repeats: Vec<Option<Repetition>>,
     return_tracks: Vec<Option<bool>>,
     chase: Vec<bool>,
+    resized: Vec<bool>,
     scratch: Vec<Scheduled>,
     articulation: articulation::State,
     indexed_seam: Option<u64>,
@@ -221,6 +222,7 @@ impl MidiPlayer {
             repeats: vec![None; count],
             return_tracks: vec![None; count],
             chase: vec![false; count],
+            resized: vec![false; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
             articulation,
             indexed_seam: None,
@@ -271,6 +273,28 @@ impl MidiPlayer {
         replacement: &mut Self,
         inserted_row: Option<usize>,
     ) -> bool {
+        self.rebind(old, next, replacement, inserted_row, None)
+    }
+
+    /// Rebind a graph whose only authored difference is one MIDI slot's length.
+    pub fn rebind_resized_slot(
+        &mut self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        replacement: &mut Self,
+        slot: (usize, usize),
+    ) -> bool {
+        self.rebind(old, next, replacement, None, Some(slot))
+    }
+
+    fn rebind(
+        &mut self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        replacement: &mut Self,
+        inserted_row: Option<usize>,
+        resized_slot: Option<(usize, usize)>,
+    ) -> bool {
         if self.timeline_identity != old.identity
             || replacement.timeline_identity != next.identity
             || self.audio_enabled != replacement.audio_enabled
@@ -292,14 +316,31 @@ impl MidiPlayer {
                 };
                 let before = &old.tracks[track].slots[index];
                 let after = &next.tracks[track].slots[new_index];
-                if before.length() != after.length() || before.looped() != after.looped() {
+                let resize = resized_slot == Some((track, before.scene))
+                    && before.midi().is_some()
+                    && after.midi().is_some();
+                if before.looped() != after.looped()
+                    || (before.length() != after.length() && !resize)
+                {
                     return false;
                 }
             }
         }
         for (track, source) in self.sources.iter_mut().enumerate() {
-            if let Source::Slot { index, .. } = source {
-                *index = slot_after(track, *index).expect("validated active slot");
+            if let Source::Slot {
+                index, follow_at, ..
+            } = source
+            {
+                let new_index = slot_after(track, *index).expect("validated active slot");
+                let before = &old.tracks[track].slots[*index];
+                let after = &next.tracks[track].slots[new_index];
+                if before.length() != after.length() {
+                    self.resized[track] = true;
+                    if before.rules.follow_beats <= 0.0 {
+                        *follow_at += after.length() - before.length();
+                    }
+                }
+                *index = new_index;
             }
             if let Some(launch) = &mut self.launches[track] {
                 launch.timing.scene = scene_after(launch.timing.scene);
@@ -1291,6 +1332,14 @@ impl MidiPlayer {
                     flush(track, self.position, &mut self.scratch)?;
                     self.record_slot_change(track, self.sources[index], None, frame_offset);
                     self.sources[index] = Source::Arrangement;
+                    self.chase[index] = true;
+                }
+            }
+
+            for (index, track) in timeline.tracks.iter().enumerate() {
+                if std::mem::take(&mut self.resized[index]) {
+                    // The old loop's note-offs may no longer occur on the new loop's clock.
+                    flush(track, self.position, &mut self.scratch)?;
                     self.chase[index] = true;
                 }
             }

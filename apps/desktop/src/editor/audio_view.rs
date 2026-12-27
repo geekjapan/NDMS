@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Waveform painting and ADSR gestures follow Nota WaveformPainter.cs and ClipAdsrKit.cs.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use eframe::egui::{
+    Color32, CursorIcon, Key, Mesh, Painter, PointerButton, Pos2, Rect, Response, Shape, Stroke,
+    Vec2, pos2, vec2,
+};
+use ndms_session::{ClipAdsr, ClipId, Stamp};
+use serde_json::Value;
+
+use crate::song::Waveform;
+use crate::theme::{AMBER, WaveformStyle, color};
+
+pub(crate) fn waveform(
+    painter: &Painter,
+    area: Rect,
+    wave: &Waveform,
+    style: WaveformStyle,
+    ink: Color32,
+    source_at: impl Fn(f32) -> f64,
+    level_at: impl Fn(f32) -> f32,
+) {
+    let painter = painter.with_clip_rect(area);
+    let visible = painter.clip_rect();
+    if !visible.is_positive() {
+        return;
+    }
+    let pitch = match style {
+        WaveformStyle::Smooth => 1.0 / painter.ctx().pixels_per_point(),
+        WaveformStyle::Solid => 1.0,
+        WaveformStyle::Bars => 3.0,
+    };
+    let mid = area.center().y;
+    let amp = (area.height() / 2.0 - 1.0).max(0.0);
+    if amp <= 0.0 {
+        return;
+    }
+
+    let mut peak_mesh = Mesh::default();
+    let mut rms_mesh = Mesh::default();
+    let columns = (visible.width() / pitch).ceil() as usize + 2;
+    let vertices = if style == WaveformStyle::Smooth { 2 } else { 4 };
+    peak_mesh.vertices.reserve(columns * vertices);
+    peak_mesh.indices.reserve(columns * 6);
+    if style == WaveformStyle::Smooth {
+        rms_mesh.vertices.reserve(columns * 2);
+        rms_mesh.indices.reserve(columns * 6);
+    }
+    let mut column = visible.left() - (visible.left() - area.left()).rem_euclid(pitch);
+    let mut edge = None;
+    while column < visible.right() {
+        let left = column.max(area.left());
+        let right = (column + pitch).min(area.right());
+        column += pitch;
+        if right <= left {
+            continue;
+        }
+        let x = (left + right) * 0.5;
+        let a = source_at(left);
+        let b = source_at(right);
+        let first = a.min(b).floor() as usize;
+        let end = (a.max(b).ceil() as usize).max(first.saturating_add(1));
+        let gain = level_at(x).max(0.0);
+        let [lo, hi, rms] = wave.statistics(first, end).map(|value| value * gain);
+        let lo = lo.clamp(-1.0, 1.0);
+        let hi = hi.clamp(-1.0, 1.0);
+        let y = |v| mid - amp * v;
+        let top = y(hi);
+        let bottom = y(lo);
+        match style {
+            WaveformStyle::Smooth => {
+                let thickness = (pitch - (bottom - top)).max(0.0) * 0.5;
+                let peak = [top - thickness, bottom + thickness];
+                let body = [y(rms.clamp(lo, hi)), y((-rms).clamp(lo, hi))];
+                let peak_ink = ink.gamma_multiply(140.0 / 255.0);
+                if edge.is_none() {
+                    append_strip(&mut peak_mesh, left, peak, peak_ink);
+                    append_strip(&mut rms_mesh, left, body, ink);
+                }
+                append_strip(&mut peak_mesh, x, peak, peak_ink);
+                append_strip(&mut rms_mesh, x, body, ink);
+                edge = Some((right, peak, body));
+            }
+            WaveformStyle::Solid => {
+                peak_mesh.add_colored_rect(
+                    Rect::from_min_max(pos2(left, top), pos2(right, bottom.max(top + 1.0))),
+                    ink,
+                );
+            }
+            WaveformStyle::Bars => {
+                let excursion = (amp * hi.abs().max(lo.abs())).max(0.5);
+                peak_mesh.add_colored_rect(
+                    Rect::from_min_max(
+                        pos2(x - 0.5, mid - excursion),
+                        pos2(x + 0.5, mid + excursion),
+                    ),
+                    ink,
+                );
+            }
+        }
+    }
+    if let Some((right, peak, body)) = edge {
+        append_strip(
+            &mut peak_mesh,
+            right,
+            peak,
+            ink.gamma_multiply(140.0 / 255.0),
+        );
+        append_strip(&mut rms_mesh, right, body, ink);
+    }
+    if !peak_mesh.is_empty() {
+        painter.add(peak_mesh);
+    }
+    if !rms_mesh.is_empty() {
+        painter.add(rms_mesh);
+    }
+}
+
+fn append_strip(mesh: &mut Mesh, x: f32, [top, bottom]: [f32; 2], ink: Color32) {
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(pos2(x, top), ink);
+    mesh.colored_vertex(pos2(x, bottom), ink);
+    if i >= 2 {
+        mesh.indices.extend([i - 2, i - 1, i, i - 1, i + 1, i]);
+    }
+}
+
+pub(crate) fn read_adsr(data: &Value) -> ClipAdsr {
+    let data = &data["adsr"];
+    let number = |key: &str, default: f64| data[key].as_f64().unwrap_or(default);
+    ClipAdsr {
+        attack: number("attack", 0.0).max(0.0),
+        decay: number("decay", 0.0).max(0.0),
+        sustain: number("sustain", 1.0).clamp(0.0, 1.0),
+        release: number("release", 0.0).max(0.0),
+        attack_curve: number("attackCurve", 0.0).clamp(-1.0, 1.0),
+        decay_curve: number("decayCurve", 0.0).clamp(-1.0, 1.0),
+        release_curve: number("releaseCurve", 0.0).clamp(-1.0, 1.0),
+    }
+}
+
+fn shaped(fraction: f64, curve: f64) -> f64 {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let exponent = -8.0 * curve;
+    if exponent.abs() < 1e-6 {
+        fraction
+    } else {
+        (exponent * fraction).exp_m1() / exponent.exp_m1()
+    }
+}
+
+pub(crate) fn gain_at(adsr: ClipAdsr, beat: f64, length: f64) -> f32 {
+    (held_gain(adsr, beat) * release_gain(adsr, beat, length)) as f32
+}
+
+fn held_gain(adsr: ClipAdsr, beat: f64) -> f64 {
+    if beat < adsr.attack && adsr.attack > 0.0 {
+        attack_level(adsr) * shaped(beat / adsr.attack, adsr.attack_curve)
+    } else if adsr.decay > 0.0 && beat < adsr.attack + adsr.decay {
+        1.0 - (1.0 - adsr.sustain) * shaped((beat - adsr.attack) / adsr.decay, adsr.decay_curve)
+    } else {
+        adsr.sustain
+    }
+}
+
+fn release_gain(adsr: ClipAdsr, beat: f64, length: f64) -> f64 {
+    if adsr.release > 0.0 && beat > length - adsr.release {
+        1.0 - shaped(
+            (beat - (length - adsr.release)) / adsr.release,
+            adsr.release_curve,
+        )
+    } else {
+        1.0
+    }
+}
+
+fn attack_level(adsr: ClipAdsr) -> f64 {
+    if adsr.decay > 0.0 { 1.0 } else { adsr.sustain }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Attack,
+    Decay,
+    Release,
+}
+
+impl Stage {
+    fn span(self, a: ClipAdsr, length: f64) -> (f64, f64) {
+        match self {
+            Self::Attack => (0.0, a.attack),
+            Self::Decay => (a.attack, a.attack + a.decay),
+            Self::Release => (length - a.release, length),
+        }
+    }
+
+    fn levels(self, a: ClipAdsr) -> (f64, f64) {
+        match self {
+            Self::Attack => (0.0, attack_level(a)),
+            Self::Decay => (1.0, a.sustain),
+            Self::Release => (1.0, 0.0),
+        }
+    }
+
+    fn curve(self, a: &mut ClipAdsr) -> &mut f64 {
+        match self {
+            Self::Attack => &mut a.attack_curve,
+            Self::Decay => &mut a.decay_curve,
+            Self::Release => &mut a.release_curve,
+        }
+    }
+
+    fn grip(self, a: ClipAdsr, length: f64) -> (f64, f64) {
+        let (from, to) = self.span(a, length);
+        let factor = |f| {
+            let beat = from + (to - from) * f;
+            if self == Self::Release {
+                held_gain(a, beat)
+            } else {
+                release_gain(a, beat, length)
+            }
+        };
+        let middle = factor(0.5);
+        if middle > 0.01 {
+            return (0.5, middle);
+        }
+        (1..16)
+            .map(|i| {
+                let f = f64::from(i) / 16.0;
+                (f, factor(f))
+            })
+            .max_by(|(a, b), (c, d)| (a * b * (1.0 - a)).total_cmp(&(c * d * (1.0 - c))))
+            .unwrap_or((0.5, middle))
+    }
+
+    fn bend(self, mut a: ClipAdsr, length: f64, delta: f64) -> ClipAdsr {
+        let (at, factor) = self.grip(a, length);
+        let (from, to) = self.levels(a);
+        if (factor * (to - from)).abs() < 1e-4 {
+            return a;
+        }
+        let curve = self.curve(&mut a);
+        let progress = shaped(at, *curve) + delta / (factor * (to - from));
+        let (mut lo, mut hi) = (-1.0, 1.0);
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            if shaped(at, mid) < progress {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        *curve = (lo + hi) * 0.5;
+        a
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handle {
+    Attack,
+    DecaySustain,
+    Release,
+    Shared,
+    Bend(Stage),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AdsrFrame {
+    pub(crate) rect: Rect,
+    pub(crate) length: f64,
+}
+
+impl AdsrFrame {
+    fn fit(self, mut a: ClipAdsr) -> ClipAdsr {
+        a.attack = a.attack.min(self.length);
+        a.decay = a.decay.min(self.length - a.attack);
+        a.release = a.release.min(self.length);
+        a
+    }
+
+    fn x(self, beat: f64) -> f32 {
+        self.rect.left() + self.rect.width() * (beat / self.length) as f32
+    }
+
+    fn y(self, level: f64) -> f32 {
+        self.rect.bottom() - self.rect.height() * level as f32
+    }
+
+    fn points(self, a: ClipAdsr) -> [Pos2; 3] {
+        [
+            pos2(self.x(a.attack), self.y(attack_level(a))),
+            pos2(self.x(a.attack + a.decay), self.y(a.sustain)),
+            pos2(self.x(self.length - a.release), self.y(a.sustain)),
+        ]
+    }
+
+    fn hit(self, pos: Pos2, mut a: ClipAdsr, alt: bool, double: bool) -> Option<Handle> {
+        if self.rect.width() < 12.0 || self.rect.height() <= 0.0 {
+            return None;
+        }
+        let [attack, decay, release] = self.points(a);
+        let near = |p: Pos2| (p.x - pos.x).abs() <= 6.0 && (p.y - pos.y).abs() <= 6.0;
+        match (near(attack), near(decay), near(release)) {
+            (true, true, _) => return Some(Handle::Shared),
+            (_, true, _) => return Some(Handle::DecaySustain),
+            (true, _, _) => return Some(Handle::Attack),
+            (_, _, true) => return Some(Handle::Release),
+            _ => {}
+        }
+        if !alt && !double {
+            return None;
+        }
+        let beat = self.length * f64::from((pos.x - self.rect.left()) / self.rect.width());
+        for stage in [Stage::Release, Stage::Attack, Stage::Decay] {
+            let (from, to) = stage.span(a, self.length);
+            if beat <= from || beat >= to || (!alt && *stage.curve(&mut a) == 0.0) {
+                continue;
+            }
+            let (low, high) = stage.levels(a);
+            if (low - high).abs() > 1e-4
+                && (self.y(f64::from(gain_at(a, beat, self.length))) - pos.y).abs() <= 6.0
+            {
+                return Some(Handle::Bend(stage));
+            }
+        }
+        None
+    }
+
+    fn move_handle(self, handle: Handle, mut a: ClipAdsr, delta: Vec2) -> ClipAdsr {
+        let beat = f64::from(delta.x / self.rect.width()) * self.length;
+        let level = -f64::from(delta.y / self.rect.height());
+        match handle {
+            Handle::Attack => {
+                a.attack =
+                    (a.attack + beat).clamp(0.0, (self.length - a.decay - a.release).max(0.0));
+            }
+            Handle::DecaySustain => {
+                a.decay =
+                    (a.decay + beat).clamp(0.0, (self.length - a.attack - a.release).max(0.0));
+                a.sustain = (a.sustain + level).clamp(0.0, 1.0);
+            }
+            Handle::Release => {
+                a.release =
+                    (a.release - beat).clamp(0.0, (self.length - a.attack - a.decay).max(0.0));
+            }
+            Handle::Bend(stage) => return stage.bend(a, self.length, level),
+            Handle::Shared => {}
+        }
+        a
+    }
+
+    pub(crate) fn paint(
+        self,
+        painter: &Painter,
+        edit: &AdsrInteraction,
+        handles: bool,
+        ink: Color32,
+    ) {
+        let a = self.fit(edit.preview);
+        if self.rect.width() < 12.0 || self.rect.height() <= 0.0 {
+            return;
+        }
+        if handles || a != ClipAdsr::default() {
+            let mut beats = vec![
+                0.0,
+                a.attack,
+                a.attack + a.decay,
+                self.length - a.release,
+                self.length,
+            ];
+            for stage in [Stage::Attack, Stage::Decay, Stage::Release] {
+                let (from, to) = stage.span(a, self.length);
+                if to > from {
+                    beats.extend((1..16).map(|i| from + (to - from) * f64::from(i) / 16.0));
+                }
+            }
+            beats.sort_unstable_by(f64::total_cmp);
+            let points = beats
+                .iter()
+                .map(|beat| {
+                    pos2(
+                        self.x(*beat),
+                        self.y(f64::from(gain_at(a, *beat, self.length))),
+                    )
+                })
+                .collect();
+            painter.add(Shape::line(points, Stroke::new(1.2, ink)));
+        }
+        if handles || edit.owns_pointer {
+            let [attack, decay, release] = self.points(a);
+            let ink_for = |handle| {
+                if edit.hot == Some(handle)
+                    || (edit.hot == Some(Handle::Shared) && handle != Handle::Release)
+                {
+                    color(AMBER)
+                } else {
+                    ink
+                }
+            };
+            painter.rect_filled(
+                Rect::from_center_size(release, vec2(7.0, 7.0)),
+                0.0,
+                ink_for(Handle::Release),
+            );
+            painter.circle_filled(decay, 4.0, ink_for(Handle::DecaySustain));
+            painter.rect_filled(
+                Rect::from_center_size(attack, vec2(7.0, 7.0)),
+                0.0,
+                ink_for(Handle::Attack),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AdsrDrag {
+    clip: ClipId,
+    stamp: Stamp,
+    handle: Handle,
+    press: Pos2,
+}
+
+pub(crate) struct AdsrInteraction {
+    pub(crate) preview: ClipAdsr,
+    pub(crate) commit: Option<ClipAdsr>,
+    pub(crate) owns_pointer: bool,
+    hot: Option<Handle>,
+}
+
+impl AdsrInteraction {
+    pub(crate) fn hovered(&self) -> bool {
+        self.hot.is_some()
+    }
+
+    pub(crate) fn idle(adsr: ClipAdsr) -> Self {
+        Self {
+            preview: adsr,
+            commit: None,
+            owns_pointer: false,
+            hot: None,
+        }
+    }
+}
+
+pub(crate) fn adsr_interaction(
+    response: &Response,
+    drag: &mut Option<AdsrDrag>,
+    (clip, stamp): (ClipId, Stamp),
+    frame: AdsrFrame,
+    authored: ClipAdsr,
+) -> AdsrInteraction {
+    let mut result = AdsrInteraction::idle(authored);
+    let a = frame.fit(authored);
+    let (alt, escaped, focused, origin) = response.ctx.input(|i| {
+        (
+            i.modifiers.alt,
+            i.key_pressed(Key::Escape),
+            i.focused,
+            i.pointer.press_origin(),
+        )
+    });
+    if drag.as_ref().is_some_and(|d| d.stamp != stamp) {
+        *drag = None;
+    }
+    let double = response.double_clicked_by(PointerButton::Primary);
+    let active = |d: &AdsrDrag| d.clip == clip && d.stamp == stamp;
+    if escaped || !focused {
+        result.owns_pointer = drag.as_ref().is_some_and(active);
+        if result.owns_pointer {
+            *drag = None;
+        }
+        return result;
+    }
+
+    let pointer = response.interact_pointer_pos().or(response.hover_pos());
+    result.hot = pointer.and_then(|pos| frame.hit(pos, a, alt, double));
+    if let Some(hot) = result.hot.filter(|_| double) {
+        let mut next = a;
+        if matches!(hot, Handle::Attack | Handle::Shared) {
+            next.attack = 0.0;
+            next.attack_curve = 0.0;
+        }
+        if matches!(hot, Handle::DecaySustain | Handle::Shared) {
+            next.decay = 0.0;
+            next.decay_curve = 0.0;
+            next.sustain = 1.0;
+        }
+        if hot == Handle::Release {
+            next.release = 0.0;
+            next.release_curve = 0.0;
+        }
+        if let Handle::Bend(stage) = hot {
+            *stage.curve(&mut next) = 0.0;
+        }
+        result.preview = next;
+        result.commit = (next != authored).then_some(next);
+        result.owns_pointer = true;
+        return result;
+    }
+
+    if response.drag_started_by(PointerButton::Primary)
+        && let Some(press) = origin
+        && let Some(handle) = frame.hit(press, a, alt, false)
+    {
+        *drag = Some(AdsrDrag {
+            clip,
+            stamp,
+            handle,
+            press,
+        });
+    }
+    if let Some(held) = drag.as_mut().filter(|d| active(d)) {
+        result.owns_pointer = true;
+        if let Some(pointer) = pointer {
+            let delta = pointer - held.press;
+            if held.handle == Handle::Shared {
+                held.handle = if delta.y.abs() > delta.x.abs() {
+                    Handle::DecaySustain
+                } else {
+                    Handle::Attack
+                };
+            }
+            result.hot = Some(held.handle);
+            result.preview = frame.move_handle(held.handle, a, delta);
+        }
+        if response.drag_stopped_by(PointerButton::Primary) {
+            result.commit = (result.preview != authored).then_some(result.preview);
+            *drag = None;
+        }
+    }
+    if result.hot.is_some() {
+        response.clone().on_hover_cursor(CursorIcon::Grab);
+        result.owns_pointer |= response.clicked_by(PointerButton::Primary);
+    }
+    result
+}

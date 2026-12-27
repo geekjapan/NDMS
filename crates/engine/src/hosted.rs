@@ -595,8 +595,9 @@ impl HostedInserts {
     pub(crate) fn bind(
         document: &ProjectDocument,
         rate: f64,
-        inserts: Vec<PreparedHostedInsert>,
+        mut inserts: Vec<PreparedHostedInsert>,
     ) -> Result<Self, RenderError> {
+        inserts.retain(|insert| !is_saved_frozen(document, insert.binding.insert.node));
         let mut bindings = Self::default();
         if inserts.is_empty() {
             return Ok(bindings);
@@ -628,9 +629,10 @@ impl HostedInserts {
     fn bind_offline(
         document: &ProjectDocument,
         rate: f64,
-        inserts: Vec<PreparedOfflineHostedInsert>,
+        mut inserts: Vec<PreparedOfflineHostedInsert>,
         offline_mode: bool,
     ) -> Result<Self, RenderError> {
+        inserts.retain(|insert| !is_saved_frozen(document, insert.binding.insert.node));
         let mut bindings = Self::default();
         if inserts.is_empty() {
             return Ok(bindings);
@@ -756,6 +758,10 @@ impl HostedInserts {
     pub(crate) fn is_empty(&self) -> bool {
         self.processors.is_empty()
     }
+}
+
+fn is_saved_frozen(document: &ProjectDocument, owner: NodeId) -> bool {
+    matches!(owner, NodeId::Track(track) if !document.manifest()["tracks"][track]["frozenState"].is_null())
 }
 
 fn synchronous_latency(

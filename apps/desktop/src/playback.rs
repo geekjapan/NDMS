@@ -4,11 +4,12 @@
 mod asio;
 mod automation;
 mod device_actions;
+mod dsp_monitor;
 mod external_midi;
 mod mcp;
-mod piano_preview;
+pub(crate) mod piano_preview;
 mod recording;
-pub(crate) use recording::SlotCountIn;
+pub(crate) use recording::{ArrangementCountIn, SlotCountIn};
 mod remote;
 mod routing_edit;
 mod scene_capture;
@@ -110,7 +111,7 @@ impl Drop for CancelPreparation {
 enum GraphDestination {
     Publish {
         beat: f64,
-        keep_session: bool,
+        change: GraphChange,
     },
     Routing {
         beat: f64,
@@ -126,6 +127,7 @@ enum GraphDestination {
 pub(crate) enum GraphChange {
     Replace,
     SessionGates,
+    SessionSlotLength((usize, usize)),
     Routing,
 }
 
@@ -241,6 +243,7 @@ pub struct Playback {
     remote_input: remote::Input,
     output: Option<Output>,
     dropout_baseline: u64,
+    dsp_monitor: dsp_monitor::Monitor,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
     #[cfg(target_os = "linux")]
@@ -294,6 +297,34 @@ struct SlotState {
 }
 
 impl HostedPlan {
+    pub(crate) fn validate_freeze_track(
+        &self,
+        document: &ProjectDocument,
+        track: usize,
+    ) -> Result<(), &'static str> {
+        let row = &document.manifest()["tracks"][track];
+        let needs_approval = |slot, device: &serde_json::Value| {
+            device["bypassed"] != true
+                && !device["pluginId"].is_null()
+                && !self
+                    .inserts
+                    .iter()
+                    .any(|binding| binding.track == Some(track) && binding.slot == slot)
+        };
+        if needs_approval(None, &row["instrument"])
+            || crate::song::array(&row["devices"])
+                .iter()
+                .enumerate()
+                .any(|(slot, device)| needs_approval(Some(slot), device))
+        {
+            return Err("Approve active hosted plug-ins before freezing this track.");
+        }
+        if self.custom.has_unapproved_track_device(track, row) {
+            return Err("Approve active Custom DSP before freezing this track.");
+        }
+        Ok(())
+    }
+
     pub fn is_active(&self) -> bool {
         !self.inserts.is_empty()
     }
@@ -501,7 +532,7 @@ impl HostedPlan {
             &document,
             rate,
             inserts,
-            self.custom.programs(),
+            &self.custom.programs().for_offline(),
             self.policy,
         )
         .map_err(Into::into)
@@ -759,6 +790,12 @@ impl Playback {
     }
 
     pub fn hosted_plan(&self, session: &ProjectSession) -> Result<HostedPlan, String> {
+        let mut plan = self.hosted_insert_plan(session)?;
+        plan.custom = self.custom_permissions.plan(session)?;
+        Ok(plan)
+    }
+
+    fn hosted_insert_plan(&self, session: &ProjectSession) -> Result<HostedPlan, String> {
         let inserts: Result<_, _> = self
             .hosted_permissions
             .iter()
@@ -792,9 +829,27 @@ impl Playback {
             .collect();
         Ok(HostedPlan {
             inserts: inserts?,
-            custom: self.custom_permissions.plan(session)?,
+            custom: custom_devices::Plan::default(),
             policy: self.streaming,
             lookahead: self.lookahead.clone(),
+        })
+    }
+
+    pub(crate) fn freeze_plan(
+        &self,
+        session: &ProjectSession,
+    ) -> Result<impl FnOnce(&ProjectDocument) -> Result<HostedPlan, String> + use<>, String> {
+        let mut plan = self.hosted_insert_plan(session)?;
+        let rows = &session.document().manifest()["tracks"];
+        plan.inserts.retain(|binding| {
+            binding
+                .track
+                .is_none_or(|track| rows[track]["frozenState"].is_null())
+        });
+        let custom = self.custom_permissions.prepare_plan(session);
+        Ok(move |document: &ProjectDocument| {
+            plan.custom = custom(document)?;
+            Ok(plan)
         })
     }
 
@@ -1011,6 +1066,7 @@ impl Playback {
             self.startup_output_missing = None;
         }
         self.dropout_baseline = 0;
+        self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
         self.hosted_workers = workers;
         self.click_sounds_dirty = self.click_sounds.iter().any(Option::is_some);
@@ -1203,6 +1259,7 @@ impl Playback {
     fn release_output(&mut self) {
         self.external_midi.playing(false);
         self.output = None;
+        self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
         self.route.mode = OutputMode::Default;
         self.playing = false;
@@ -1246,11 +1303,13 @@ impl Playback {
         self.custom_permissions.refresh(session);
         // Unpublished revisions are folded into this graph even when their preparation failed.
         if self.unpublished_non_routing_edit
-            || change == GraphChange::SessionGates
-                && self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|job| matches!(job.destination, GraphDestination::Routing { .. }))
+            || matches!(
+                change,
+                GraphChange::SessionGates | GraphChange::SessionSlotLength(_)
+            ) && self
+                .pending
+                .as_ref()
+                .is_some_and(|job| matches!(job.destination, GraphDestination::Routing { .. }))
         {
             change = GraphChange::Replace;
         }
@@ -1298,7 +1357,7 @@ impl Playback {
                 } else {
                     GraphDestination::Publish {
                         beat: self.beat,
-                        keep_session: change == GraphChange::SessionGates,
+                        change,
                     }
                 },
             )
@@ -1308,7 +1367,11 @@ impl Playback {
                 self.pending = Some(job);
                 let target = stamp(session);
                 self.graph_target = Some(target);
-                if change == GraphChange::Routing {
+                let hold_continues = matches!(
+                    change,
+                    GraphChange::Routing | GraphChange::SessionSlotLength(_)
+                );
+                if hold_continues {
                     let slot = previous_release
                         .filter(|release| {
                             release.target.generation == target.generation
@@ -1321,7 +1384,7 @@ impl Playback {
                     self.slot_cursor = 0;
                 }
                 self.preparing = true;
-                change == GraphChange::Routing
+                hold_continues
             }
             Err(error) => {
                 self.setup_failed(error);
@@ -1413,8 +1476,13 @@ impl Playback {
                             control.publish_routing_edit(target, renderer)
                         }
                         GraphDestination::Publish {
-                            keep_session: true, ..
+                            change: GraphChange::SessionGates,
+                            ..
                         } => control.publish_session_gates(target, renderer),
+                        GraphDestination::Publish {
+                            change: GraphChange::SessionSlotLength(slot),
+                            ..
+                        } => control.publish_session_slot_length(target, renderer, slot),
                         _ => control.publish(target, renderer),
                     };
                     match result {
@@ -1769,6 +1837,7 @@ impl Playback {
                 sample_rate: snapshot.sample_rate,
                 beat: snapshot.session_beat,
                 bpm: snapshot.session_bpm,
+                meter_numerator: snapshot.session_meter.map(|meter| meter.numerator),
                 playing: snapshot.playing,
                 recording_slot: None,
                 audio_slots: snapshot.session_audio_available,
@@ -2687,7 +2756,7 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
             Vec::new(),
             GraphDestination::Publish {
                 beat: 1.0,
-                keep_session: false,
+                change: GraphChange::Replace,
             },
         )?;
         let (target, graph) = job.result.recv_timeout(Duration::from_secs(10))?;

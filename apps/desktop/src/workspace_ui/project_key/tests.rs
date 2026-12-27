@@ -100,7 +100,7 @@ fn transport_controls_remain_separate_at_minimum_and_standard_widths() {
     for language in [Language::English, Language::Japanese] {
         let mut ui = TransportUi::new(ProjectDocument::new());
         ui.app.settings.current.language = language;
-        for width in [940., 1200., 1440., 1640.] {
+        for width in [940., 1200., 1440., 1519., 1520., 1640., 1720.] {
             ui.width = width;
             ui.frame(vec![]);
             let output = ui.frame(vec![]);

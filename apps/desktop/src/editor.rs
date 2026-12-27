@@ -2,11 +2,13 @@
 // Piano-roll selection adapted from PianoRollView.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
 pub(crate) mod articulation;
+pub(crate) mod audio_view;
 mod fold;
 mod lanes;
 mod pattern;
+mod pitch_expression;
 mod tools;
-mod warp;
+pub(crate) mod warp;
 
 use std::collections::BTreeSet;
 
@@ -67,6 +69,7 @@ pub(crate) struct Editor {
     articulation_colours: bool,
     articulation_menu_stamp: Option<Stamp>,
     pattern: pattern::Pattern,
+    pitch_expression: pitch_expression::Controls,
     floating: bool,
     pub(crate) pressed_pitches: u128,
     pub(crate) single_click_adds_note: bool,
@@ -77,6 +80,7 @@ pub(crate) struct Editor {
     pub(crate) controller_lanes: ControllerLanePreferences,
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
+    adsr_drag: Option<audio_view::AdsrDrag>,
     tools: tools::Tools,
     palette_transform: Option<(Stamp, ClipId, &'static str)>,
 }
@@ -122,6 +126,13 @@ enum NoteDragKind {
     },
 }
 
+pub(crate) struct AutomationPreview {
+    pub(crate) gesture: (egui::Id, u64),
+    pub(crate) shift: f64,
+    pub(crate) target: ndms_session::AutomationTarget,
+    pub(crate) commands: Vec<Command>,
+}
+
 impl Editor {
     pub(crate) fn remote_articulation_selection(
         &self,
@@ -165,6 +176,10 @@ impl Editor {
         self.tools.generate.audition()
     }
 
+    pub(crate) fn automation_preview(&self, stamp: Stamp) -> Option<&AutomationPreview> {
+        self.lanes.automation_preview(stamp)
+    }
+
     pub(crate) fn take_pattern_audition(&mut self) -> Option<(usize, u8)> {
         self.pattern.audition.take()
     }
@@ -179,6 +194,7 @@ impl Editor {
         self.note_press = None;
         self.drag = None;
         self.warp_drag = None;
+        self.adsr_drag = None;
         self.tools.cancel();
         self.tools.generate.close();
         self.lanes.cancel_gestures();
@@ -1574,7 +1590,7 @@ impl Editor {
         }
     }
 
-    fn note_properties(&self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+    fn note_properties(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
         let Some(note) = self.note else { return };
         let data = &target.data["notes"][self.note_index];
         ui.push_id(note, |ui| {
@@ -1633,6 +1649,10 @@ impl Editor {
                         .selected_text(label)
                         .show_ui(ui, |ui| self.articulation_choices(ui, map, art, out));
                 }
+                ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
+                    self.pitch_expression
+                        .show(ui, target.id, &self.selected_notes, out);
+                });
             })
         });
     }
@@ -1782,7 +1802,7 @@ impl Editor {
             }
             take_control(ui, target, out);
         });
-        adsr_control(ui, target, out);
+        let adsr_handles = adsr_control(ui, target, out);
         let wave = match assets.waveforms.get(reference) {
             Some(Ok(wave)) => wave,
             Some(Err(_)) => {
@@ -1816,6 +1836,7 @@ impl Editor {
                 &mut self.grid_settings,
                 self.show_time,
                 &mut self.warp_drag,
+                (&mut self.adsr_drag, adsr_handles),
                 out,
             );
             return;
@@ -1885,14 +1906,31 @@ impl Editor {
                 ui.available_width(),
                 ui.available_height().clamp(55.0, 250.0),
             ),
-            Sense::click(),
+            Sense::click_and_drag(),
         );
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, true, "Audio waveform split position")
         });
+        let duration = length as f64 / (f64::from(wave.sample_rate) * ratio);
+        let shown_length = tempo.beat_at_seconds(begin + duration) - target.clip.start;
+        let frame = audio_view::AdsrFrame {
+            rect: Rect::from_min_max(
+                pos2(rect.left() + 5.0, rect.top() + TIME_HEADER + 5.0),
+                rect.max - vec2(5.0, 5.0),
+            ),
+            length: shown_length,
+        };
+        let edit = edit_waveform_adsr(
+            &response,
+            &mut self.adsr_drag,
+            target,
+            frame,
+            adsr_handles,
+            out,
+        );
         if let Some(pointer) = response
             .interact_pointer_pos()
-            .filter(|_| response.clicked())
+            .filter(|_| response.clicked() && !edit.owns_pointer)
         {
             self.anchor = (f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)
                 * length as f64)
@@ -1905,12 +1943,30 @@ impl Editor {
         }
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 4.0, WELL);
-        painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
-        paint_waveform(&painter, rect, target, wave, |progress| {
-            let progress = if *reverse { 1.0 - progress } else { progress };
-            (offset + progress * length as f64) as usize
-        });
-        let duration = length as f64 / (f64::from(wave.sample_rate) * ratio);
+        let progress = |x| f64::from((x - rect.left()) / rect.width());
+        let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
+        painter.hline(
+            wave_area.x_range(),
+            wave_area.center().y,
+            Stroke::new(1.0, GRID),
+        );
+        audio_view::waveform(
+            &painter,
+            wave_area,
+            wave,
+            WaveformStyle::Smooth,
+            track_color(target.track.color),
+            |x| {
+                let f = progress(x);
+                offset + (if *reverse { 1.0 - f } else { f }) * length as f64
+            },
+            |x| {
+                let beat =
+                    tempo.beat_at_seconds(begin + progress(x) * duration) - target.clip.start;
+                *gain as f32 * audio_view::gain_at(edit.preview, beat, shown_length)
+            },
+        );
+        frame.paint(&painter, &edit, adsr_handles, color(SUBTLE));
         paint_audio_ruler(
             &painter,
             rect,
@@ -1979,42 +2035,37 @@ fn paint_audio_ruler(
     }
 }
 
-fn paint_waveform(
-    painter: &egui::Painter,
-    rect: Rect,
+fn edit_waveform_adsr(
+    response: &egui::Response,
+    drag: &mut Option<audio_view::AdsrDrag>,
     target: SelectedClip<'_>,
-    wave: &crate::song::Waveform,
-    source_frame: impl Fn(f64) -> usize,
-) {
-    let tone = track_color(target.track.color);
-    let ClipContent::Audio { gain, .. } = target.clip.content else {
-        return;
-    };
-    let level = gain as f32;
-    let steps = (rect.width() / 2.0).ceil().max(1.0) as u64;
-    for i in 0..steps {
-        let a = source_frame(i as f64 / steps as f64);
-        let b = source_frame((i + 1) as f64 / steps as f64);
-        let [low, high] = wave.peaks(a.min(b), a.max(b).saturating_add(1));
-        let x = rect.left() + rect.width() * (i as f32 / steps as f32);
-        let y = |amplitude: f32| {
-            rect.center().y - (level * amplitude).clamp(-1.0, 1.0) * rect.height() * 0.45
-        };
-        painter.line_segment([pos2(x, y(low)), pos2(x, y(high))], Stroke::new(1.0, tone));
+    frame: audio_view::AdsrFrame,
+    enabled: bool,
+    out: &mut Vec<Command>,
+) -> audio_view::AdsrInteraction {
+    let authored = audio_view::read_adsr(target.data);
+    if !enabled {
+        *drag = None;
+        return audio_view::AdsrInteraction::idle(authored);
     }
+    let edit = audio_view::adsr_interaction(
+        response,
+        drag,
+        (target.id, target.session.stamp()),
+        frame,
+        authored,
+    );
+    if let Some(adsr) = edit.commit {
+        out.push(Command::SetAudioClipAdsr {
+            clip: target.id,
+            adsr,
+        });
+    }
+    edit
 }
 
-fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
-    let data = &target.data["adsr"];
-    let current = ClipAdsr {
-        attack: number(&data["attack"], 0.0),
-        decay: number(&data["decay"], 0.0),
-        sustain: number(&data["sustain"], 1.0),
-        release: number(&data["release"], 0.0),
-        attack_curve: number(&data["attackCurve"], 0.0),
-        decay_curve: number(&data["decayCurve"], 0.0),
-        release_curve: number(&data["releaseCurve"], 0.0),
-    };
+fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) -> bool {
+    let current = audio_view::read_adsr(target.data);
     let displayed_length = target.clip.end - target.clip.start;
     let length = target.data["loop"]["duration"]
         .as_f64()
@@ -2024,7 +2075,7 @@ fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
     } else {
         f64::MAX
     };
-    egui::CollapsingHeader::new("ADSR").show(ui, |ui| {
+    let header = egui::CollapsingHeader::new("ADSR").show(ui, |ui| {
         let stamp = target.session.stamp();
         let mut adsr = current;
         ui.push_id((stamp.generation, stamp.revision), |ui| {
@@ -2076,6 +2127,7 @@ fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
             });
         }
     });
+    header.body_returned.is_some()
 }
 
 fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
@@ -4283,3 +4335,6 @@ mod performance {
         );
     }
 }
+
+#[cfg(test)]
+mod audio_view_tests;
