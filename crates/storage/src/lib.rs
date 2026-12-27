@@ -13,6 +13,8 @@ mod filesystem;
 mod preservation;
 pub mod private;
 
+#[cfg(windows)]
+pub use filesystem::publish_new_bundle_on_windows;
 use filesystem::{Destination, Stage};
 
 #[derive(Debug, Error)]

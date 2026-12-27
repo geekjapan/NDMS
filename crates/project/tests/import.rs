@@ -416,6 +416,10 @@ fn external_roots_are_explicit_and_absolute_references_remain_scoped() {
         allowed.resolve_sample(sample.to_str().unwrap()).unwrap(),
         expected
     );
+    assert_eq!(
+        allowed.resolve_sample(expected.to_str().unwrap()).unwrap(),
+        expected
+    );
     assert!(matches!(
         allowed.resolve_sample(outside.to_str().unwrap()),
         Err(ProjectError::UnsafeReference(_))

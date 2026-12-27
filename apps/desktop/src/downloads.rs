@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -10,18 +11,20 @@ use eframe::egui::{self, Color32, Context, Id, Ui};
 use ndms_catalog::{
     Cancellation, Catalog, Error, Installed, Key, Kind, Package, Plan, Progress, Source, Store,
 };
+use ndms_mcp::{BundledSkill, bundled_skills};
+
+use crate::settings::Language;
 
 mod mcp;
 
-const BUNDLED_SKILL: &str =
-    include_str!("../../../crates/mcp/resources/skills/workflow/gain-staging.md");
-const BUNDLED_ID: &str = "gain-staging";
+const MAX_SKILL_PREVIEW_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum View {
     #[default]
     Catalog,
     Installed,
+    BuiltInSkills,
 }
 
 pub(crate) struct Downloads {
@@ -33,6 +36,7 @@ pub(crate) struct Downloads {
     installed: Vec<Installed>,
     roots_changed: bool,
     query: String,
+    skill_query: String,
     kind: Option<Kind>,
     focus_package: Option<Key>,
     selected_catalog: BTreeSet<Key>,
@@ -58,10 +62,10 @@ enum Outcome {
     Preview(Preview),
 }
 
-struct Preview {
-    title: String,
-    kind: Kind,
-    data: String,
+enum Preview {
+    Theme { title: String, data: String },
+    InstalledSkill { title: String, data: String },
+    BundledSkill(BundledSkill),
 }
 
 impl Downloads {
@@ -69,12 +73,17 @@ impl Downloads {
         Self {
             store: state_root.map(|root| Store::new(root.join("catalog"))),
             initializing: true,
-            view: View::Catalog,
+            view: if state_root.is_some() {
+                View::Catalog
+            } else {
+                View::BuiltInSkills
+            },
             catalog: None,
             source_input: String::new(),
             installed: Vec::new(),
             roots_changed: false,
             query: String::new(),
+            skill_query: String::new(),
             kind: None,
             focus_package: None,
             selected_catalog: BTreeSet::new(),
@@ -102,7 +111,7 @@ impl Downloads {
         )
     }
 
-    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool) {
+    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool, language: Language) {
         self.poll();
         if std::mem::take(&mut self.initializing) && self.store.is_some() {
             self.refresh(ctx);
@@ -113,14 +122,11 @@ impl Downloads {
             self.preview = None;
             return;
         }
-        egui::Window::new("Downloads")
+        egui::Window::new(language.text("Downloads"))
+            .id(Id::new("downloads"))
             .default_width(720.0)
             .open(open)
             .show(ctx, |ui| {
-                let Some(store) = self.store.clone() else {
-                    ui.label("Downloads need an NDMS storage folder.");
-                    return;
-                };
                 if let Some(notice) = &self.notice {
                     match notice {
                         Ok(text) => {
@@ -150,16 +156,34 @@ impl Downloads {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.view, View::Catalog, "Catalog");
-                    ui.selectable_value(&mut self.view, View::Installed, "Installed");
+                    ui.selectable_value(&mut self.view, View::Catalog, language.text("Catalog"));
+                    ui.selectable_value(
+                        &mut self.view,
+                        View::Installed,
+                        language.text("Installed"),
+                    );
+                    ui.selectable_value(
+                        &mut self.view,
+                        View::BuiltInSkills,
+                        language.text("Built-in skills"),
+                    );
                 });
-                ui.add_enabled_ui(self.active.is_none(), |ui| match self.view {
-                    View::Catalog => self.show_catalog(ui, ctx, store),
-                    View::Installed => self.show_installed(ui, ctx, store),
-                });
+                if self.view == View::BuiltInSkills {
+                    self.show_bundled_skills(ui, language);
+                } else if let Some(store) = self.store.clone() {
+                    ui.add_enabled_ui(self.active.is_none(), |ui| {
+                        if self.view == View::Catalog {
+                            self.show_catalog(ui, ctx, store);
+                        } else {
+                            self.show_installed(ui, ctx, store, language);
+                        }
+                    });
+                } else {
+                    ui.label(language.text("Downloads need an NDMS storage folder."));
+                }
             });
         self.show_confirmation(ctx);
-        self.show_preview(ctx);
+        self.show_preview(ctx, language);
     }
 
     fn show_catalog(&mut self, ui: &mut Ui, ctx: &Context, store: Store) {
@@ -296,7 +320,7 @@ impl Downloads {
         }
     }
 
-    fn show_installed(&mut self, ui: &mut Ui, ctx: &Context, store: Store) {
+    fn show_installed(&mut self, ui: &mut Ui, ctx: &Context, store: Store, language: Language) {
         if ui.button("Refresh installed packages").clicked() {
             self.refresh(ctx);
         }
@@ -343,8 +367,13 @@ impl Downloads {
                                     }
                                 },
                             );
-                            if matches!(item.key.kind, Kind::Theme | Kind::Skill)
-                                && ui.button("Preview").clicked()
+                            let preview_label = match item.key.kind {
+                                Kind::Skill => Some("Preview active skill"),
+                                Kind::Theme => Some("Preview"),
+                                _ => None,
+                            };
+                            if let Some(label) = preview_label
+                                && ui.button(language.text(label)).clicked()
                             {
                                 preview = Some((item.key.clone(), item.name.clone()));
                             }
@@ -352,38 +381,19 @@ impl Downloads {
                     });
                 }
             });
-        let bundled = Key {
-            kind: Kind::Skill,
-            id: BUNDLED_ID.into(),
-        };
-        if !self.installed.iter().any(|item| item.key == bundled) {
-            ui.horizontal(|ui| {
-                ui.label("Gain Staging · Built-in skill");
-                if ui.button("Preview").clicked() {
-                    preview = Some((bundled, "Gain Staging".into()));
-                }
-            });
-        }
         if let Some((key, title)) = preview {
             let store = store.clone();
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                let data = match key.kind {
-                    Kind::Skill => store
-                        .skill_text(
-                            &key.id,
-                            (key.id == BUNDLED_ID).then_some(("1.0.0", BUNDLED_SKILL)),
-                        )?
-                        .map(|data| data.into_owned()),
-                    Kind::Theme => store.theme_text(&key.id)?,
-                    _ => None,
-                }
-                .ok_or(Error::Unavailable)?;
-                Ok(Outcome::Preview(Preview {
-                    title,
-                    data,
-                    kind: key.kind,
-                }))
+                let preview = match key.kind {
+                    Kind::Skill => load_skill_preview(&store, &key.id, title)?,
+                    Kind::Theme => Preview::Theme {
+                        title,
+                        data: store.theme_text(&key.id)?.ok_or(Error::Unavailable)?,
+                    },
+                    _ => return Err(Error::Unavailable),
+                };
+                Ok(Outcome::Preview(preview))
             });
         }
         if ui
@@ -402,6 +412,63 @@ impl Downloads {
                 store.plan_remove(&selected).map(Outcome::Review)
             });
         }
+    }
+
+    fn show_bundled_skills(&mut self, ui: &mut Ui, language: Language) {
+        let changed = ui
+            .horizontal(|ui| {
+                let label = ui.label(language.text("Search built-in skills"));
+                crate::theme::text_edit(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.skill_query)
+                        .char_limit(256)
+                        .id_salt("built-in-skill-search"),
+                )
+                .labelled_by(label.id)
+                .changed()
+            })
+            .inner;
+        let found: Vec<_> = matching_bundled_skills(&self.skill_query).collect();
+        if found.is_empty() {
+            ui.label(language.text("No matching built-in skills."));
+        }
+        let active = match &self.preview {
+            Some(Preview::BundledSkill(skill)) => Some(skill.id),
+            _ => None,
+        };
+        let mut results = egui::ScrollArea::vertical()
+            .id_salt("built-in-skill-results")
+            .max_height(320.0);
+        if changed {
+            results = results.vertical_scroll_offset(0.0);
+        }
+        results.show_rows(
+            ui,
+            ui.spacing().interact_size.y,
+            found.len(),
+            |ui, range| {
+                for &skill in &found[range] {
+                    let label = if skill.title == skill.id {
+                        skill.title.to_owned()
+                    } else {
+                        format!("{} · {}", skill.title, skill.id)
+                    };
+                    if ui
+                        .push_id(skill.id, |ui| {
+                            ui.add(
+                                egui::Button::selectable(active == Some(skill.id), label)
+                                    .truncate(),
+                            )
+                            .on_hover_text(skill.summary)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.preview = Some(Preview::BundledSkill(skill));
+                    }
+                }
+            },
+        );
     }
 
     fn show_confirmation(&mut self, ctx: &Context) {
@@ -490,32 +557,42 @@ impl Downloads {
         }
     }
 
-    fn show_preview(&mut self, ctx: &Context) {
+    fn show_preview(&mut self, ctx: &Context, language: Language) {
         let Some(preview) = &self.preview else { return };
+        let title = match preview {
+            Preview::Theme { title, .. } | Preview::InstalledSkill { title, .. } => title,
+            Preview::BundledSkill(skill) => skill.title,
+        };
+        let scroll_id = match preview {
+            Preview::BundledSkill(skill) => ("built-in", skill.id),
+            Preview::InstalledSkill { .. } => ("installed", title),
+            Preview::Theme { .. } => ("theme", title),
+        };
         let mut open = true;
-        egui::Window::new(&preview.title)
+        egui::Window::new(title)
             .id(Id::new("catalog-data-preview"))
             .default_width(560.0)
             .open(&mut open)
             .show(ctx, |ui| {
+                match preview {
+                    Preview::BundledSkill(skill) => {
+                        ui.label(language.text("Built-in reference from the Nota skill registry. Displayed as plain text."));
+                        ui.label(format!("{} · {} · {}", skill.author, skill.license, skill.version));
+                        ui.label(skill.summary);
+                    }
+                    Preview::InstalledSkill { .. } => {
+                        ui.label(language.text("Installed package. Treat its contents as untrusted."));
+                    }
+                    Preview::Theme { .. } => {}
+                }
                 egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
                     .max_height(410.0)
                     .show(ui, |ui| {
-                        if preview.kind == Kind::Theme
-                            && let Ok(data) =
-                                serde_json::from_str::<serde_json::Value>(&preview.data)
-                            && let Some(colors) = data["colors"].as_object()
-                        {
-                            for (name, color) in colors {
-                                ui.horizontal(|ui| {
-                                    if let Some(color) = color.as_str().and_then(parse_color) {
-                                        ui.colored_label(color, "■");
-                                    }
-                                    ui.label(name);
-                                });
-                            }
-                        } else {
-                            ui.label(&preview.data);
+                        match preview {
+                            Preview::Theme { data, .. } => show_theme_preview(ui, data),
+                            Preview::InstalledSkill { data, .. } => show_skill_text(ui, data, language),
+                            Preview::BundledSkill(skill) => show_skill_text(ui, skill.text, language),
                         }
                     });
             });
@@ -579,7 +656,9 @@ impl Downloads {
         self.roots_changed = true;
         self.selected_catalog.clear();
         self.selected_installed.clear();
-        self.preview = None;
+        if !matches!(self.preview, Some(Preview::BundledSkill(_))) {
+            self.preview = None;
+        }
     }
 
     fn poll(&mut self) {
@@ -622,6 +701,56 @@ impl Drop for Downloads {
         if let Some(worker) = &self.active {
             worker.cancel.cancel();
         }
+    }
+}
+
+fn matching_bundled_skills(query: &str) -> impl Iterator<Item = BundledSkill> {
+    let query = query.to_lowercase();
+    bundled_skills().filter(move |skill| {
+        query.split_whitespace().all(|term| {
+            [skill.id, skill.title, skill.kind, skill.summary]
+                .into_iter()
+                .chain(skill.tags.iter().copied())
+                .any(|field| field.to_lowercase().contains(term))
+        })
+    })
+}
+
+fn load_skill_preview(store: &Store, id: &str, title: String) -> Result<Preview, Error> {
+    let bundled = bundled_skills().find(|skill| skill.id == id);
+    match store.skill_text(id, bundled.map(|skill| (skill.version, skill.text)))? {
+        Some(Cow::Owned(data)) => Ok(Preview::InstalledSkill { title, data }),
+        Some(Cow::Borrowed(_)) => bundled.map(Preview::BundledSkill).ok_or(Error::Unavailable),
+        None => Err(Error::Unavailable),
+    }
+}
+
+fn show_skill_text(ui: &mut Ui, data: &str, language: Language) {
+    let text = skill_preview_text(data);
+    ui.add(egui::Label::new(text).wrap().selectable(true));
+    if text.len() < data.len() {
+        ui.label(language.text("Preview shortened."));
+    }
+}
+
+fn skill_preview_text(data: &str) -> &str {
+    &data[..data.floor_char_boundary(MAX_SKILL_PREVIEW_BYTES)]
+}
+
+fn show_theme_preview(ui: &mut Ui, data: &str) {
+    if let Ok(data) = serde_json::from_str::<serde_json::Value>(data)
+        && let Some(colors) = data["colors"].as_object()
+    {
+        for (name, color) in colors {
+            ui.horizontal(|ui| {
+                if let Some(color) = color.as_str().and_then(parse_color) {
+                    ui.colored_label(color, "■");
+                }
+                ui.label(name);
+            });
+        }
+    } else {
+        ui.label(data);
     }
 }
 
@@ -700,5 +829,101 @@ fn parse_color(hex: &str) -> Option<Color32> {
             (value >> 24) as u8,
         )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn bundled_search_and_preview_need_no_installed_store() {
+        let downloads = Downloads::new(None);
+        assert!(downloads.view == View::BuiltInSkills);
+        let skills: Vec<_> = matching_bundled_skills(" ").collect();
+        assert_eq!(skills.len(), 141);
+        assert_eq!(
+            skills
+                .iter()
+                .map(|skill| skill.id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            141
+        );
+        assert!(skills.iter().all(|skill| {
+            !skill_preview_text(skill.text).is_empty()
+                && skill_preview_text(skill.text) == skill.text
+        }));
+        let hits: Vec<_> = matching_bundled_skills("LINEAR  eq-8 DEVICE").collect();
+        assert_eq!(hits.len(), 1);
+        let eq = hits[0];
+        assert_eq!(eq.title, "Nota EQ-8");
+        assert_eq!(eq.license, "CC-BY-4.0");
+        assert!(eq.text.contains("eight-band parametric EQ"));
+        assert_eq!(matching_bundled_skills("no-such-catalog-entry").count(), 0);
+    }
+
+    #[test]
+    fn installed_preview_uses_newer_verified_text_and_reverts_on_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into());
+        let directory = ".package-0123456789ab";
+        let path = root.path().join(directory);
+        fs::create_dir(&path).unwrap();
+        let file = path.join("SKILL.md");
+        let literal = "Local document. [Read](https://invalid.example/)\n";
+        fs::write(&file, literal).unwrap();
+        let key = Key {
+            kind: Kind::Skill,
+            id: "nota-eq-8".into(),
+        };
+        let mut installed = serde_json::json!({
+            "key": key, "name": "Local EQ", "version": "",
+            "license": "CC-BY-4.0", "author": "Test author", "attribution": "",
+            "publisherSource": "", "catalogSource": "", "assetSource": "",
+            "sha256": "00".repeat(32), "catalogSha256": "00".repeat(32),
+            "size": literal.len(), "installedAt": 0, "directory": directory,
+            "primarySha256": "9b667ea879f635558f2a2f25d321a9d0aadaa03c97ab64e77aef28ca15620931",
+        });
+        let receipt = root.path().join("installed.json");
+        let preview = || load_skill_preview(&store, &key.id, "Local EQ".into());
+        for version in ["0.9", "1.0", "2.0"] {
+            installed["version"] = version.into();
+            fs::write(
+                &receipt,
+                serde_json::json!({"installed": [installed]}).to_string(),
+            )
+            .unwrap();
+            if version == "2.0" {
+                assert!(
+                    matches!(preview().unwrap(), Preview::InstalledSkill { title, data }
+                    if title == "Local EQ" && data == literal)
+                );
+            } else {
+                assert!(matches!(preview().unwrap(), Preview::BundledSkill(skill)
+                    if skill.id == "nota-eq-8" && skill.title == "Nota EQ-8"));
+            }
+        }
+        fs::write(file, "Changed after verification").unwrap();
+        assert!(matches!(preview(), Err(Error::Invalid(_))));
+        let plan = store.plan_remove(std::slice::from_ref(&key)).unwrap();
+        store
+            .apply(plan, "REMOVE", &Cancellation::default(), |_| {})
+            .unwrap();
+        assert!(matches!(preview().unwrap(), Preview::BundledSkill(skill)
+            if skill.text.contains("eight-band parametric EQ")));
+    }
+
+    #[test]
+    fn skill_preview_remains_utf8_at_the_size_limit() {
+        let mut text = "x".repeat(MAX_SKILL_PREVIEW_BYTES - 1);
+        text.push_str("資料");
+        assert_eq!(
+            skill_preview_text(&text),
+            &text[..MAX_SKILL_PREVIEW_BYTES - 1]
+        );
+        assert_eq!(skill_preview_text("資料"), "資料");
     }
 }

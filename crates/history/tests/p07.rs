@@ -100,15 +100,20 @@ fn branches_and_history_only_samples_survive_explicit_saves() {
         Some(a.id.as_str())
     );
     let c_path = temp.path().join("c.nota");
-    save_version(&changed(&historical, "C", SAMPLE_A), &c_path, None).unwrap();
+    let c_doc = save_version(&changed(&historical, "C", SAMPLE_A), &c_path, None).unwrap();
     let graph = read_history(&c_path).unwrap();
     let c = graph.versions.last().unwrap();
     assert_eq!(graph.versions.len(), 3);
     assert_eq!(graph.head.as_ref(), Some(&c.id));
     assert_eq!(c.parent.as_ref(), b.parent.as_ref());
+    let saved_copy = temp.path().join("saved copy.nota");
+    let copy = ndms_storage::save_as(&c_doc, &saved_copy).unwrap();
+    assert_eq!(copy.manifest()["tracks"][0]["name"], "C");
+    assert_eq!(read_history(&saved_copy).unwrap(), graph);
     let reopened_b =
-        checkout_version(&c_path, &b.id, &temp.path().join("historical-b.nota")).unwrap();
-    let reopened_a = checkout_version(&c_path, &a.id, &temp.path().join("oldest.nota")).unwrap();
+        checkout_version(&saved_copy, &b.id, &temp.path().join("historical-b.nota")).unwrap();
+    let reopened_a =
+        checkout_version(&saved_copy, &a.id, &temp.path().join("oldest.nota")).unwrap();
     for (document, sample, frame) in [
         (&reopened_a, SAMPLE_A, [0.25, -0.25]),
         (&reopened_b, SAMPLE_B, [0.5, -0.5]),

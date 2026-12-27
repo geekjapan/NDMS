@@ -607,6 +607,25 @@ impl ProjectSession {
         Ok(preview)
     }
 
+    /// Capture a stamp-bound snapshot to render the consolidation on a worker.
+    pub fn prepare_consolidation(
+        &self,
+        tracks: Vec<TrackId>,
+        start_beat: f64,
+        end_beat: f64,
+        sample_rate: u32,
+    ) -> impl FnOnce() -> Result<EditPreview, SessionError> + use<> {
+        let stamp = self.stamp();
+        let snapshot = self.current.clone();
+        let command = Command::ConsolidateClips {
+            tracks,
+            start_beat,
+            end_beat,
+            sample_rate,
+        };
+        move || snapshot.build_preview(stamp, |candidate| candidate.apply_all(&[command]), false)
+    }
+
     fn build_preview(
         &self,
         expected: Stamp,

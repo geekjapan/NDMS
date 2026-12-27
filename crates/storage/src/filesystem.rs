@@ -337,7 +337,7 @@ impl<'a> Stage<'a> {
         };
 
         #[cfg(windows)]
-        let result = publish_on_windows(from, to);
+        let result = publish_new_bundle_on_windows(from, to);
 
         #[cfg(not(any(
             target_vendor = "apple",
@@ -357,7 +357,7 @@ impl<'a> Stage<'a> {
             }
             Err(error)
                 if error.kind() == io::ErrorKind::AlreadyExists
-                    || fs::symlink_metadata(to).is_ok() =>
+                    || (!cfg!(windows) && fs::symlink_metadata(to).is_ok()) =>
             {
                 Err(SaveError::DestinationExists(to.to_owned()))
             }
@@ -428,18 +428,28 @@ fn open_staged_directory(destination: &Destination, path: &Path) -> Result<File,
         .map_err(|error| rustix_error(path, error))
 }
 
+/// Publish a staged bundle to an unused path on the same volume, requesting write-through.
 #[cfg(windows)]
-fn publish_on_windows(from: &Path, to: &Path) -> io::Result<()> {
+pub fn publish_new_bundle_on_windows(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
-    let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
-    let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
-    // Both wide strings are NUL-terminated and live for the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(io::Error::last_os_error());
+    let mut from_wide: Vec<_> = from.as_os_str().encode_wide().collect();
+    let mut to_wide: Vec<_> = to.as_os_str().encode_wide().collect();
+    if from_wide.contains(&0) || to_wide.contains(&0) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    Ok(())
+    from_wide.push(0);
+    to_wide.push(0);
+    // Both wide strings are NUL-terminated and live for the call.
+    if unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != io::ErrorKind::AlreadyExists && fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, error));
+    }
+    Err(error)
 }
 
 pub(crate) fn relative_asset_path(value: &str) -> Result<PathBuf, SaveError> {

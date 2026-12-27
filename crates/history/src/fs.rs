@@ -291,7 +291,8 @@ pub(crate) fn publish_bundle(stage: &Path, destination: &Path) -> Result<(), His
             .map_err(|e| io_at(destination, e.into()))?;
     }
     #[cfg(windows)]
-    fs::rename(stage, destination).map_err(|e| io_at(destination, e))?;
+    ndms_storage::publish_new_bundle_on_windows(stage, destination)
+        .map_err(|e| io_at(destination, e))?;
     #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
     return Err(io_at(
         destination,
@@ -517,14 +518,31 @@ mod tests {
     #[test]
     fn publication_never_replaces_a_destination_created_during_staging() {
         let temp = tempfile::tempdir().unwrap();
-        let destination = temp.path().join("example.nota");
-        let (destination, stage) = destination_stage(&destination, Path::new("")).unwrap();
-        let bundle = stage.path().join("project.nota");
-        fs::create_dir(&bundle).unwrap();
-        fs::write(bundle.join("project.json"), b"staged manifest").unwrap();
-        fs::create_dir(&destination).unwrap();
-        assert!(publish_bundle(&bundle, &destination).is_err());
-        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
-        assert!(bundle.join("project.json").is_file());
+        for original in [None, Some(b"existing file")] {
+            let destination = temp
+                .path()
+                .join(format!("existing-{}.nota", original.is_some()));
+            let (destination, stage) = destination_stage(&destination, Path::new("")).unwrap();
+            let bundle = stage.path().join("project.nota");
+            fs::create_dir(&bundle).unwrap();
+            fs::write(bundle.join("project.json"), b"staged manifest").unwrap();
+            match original {
+                Some(contents) => fs::write(&destination, contents).unwrap(),
+                None => fs::create_dir(&destination).unwrap(),
+            }
+            assert!(matches!(
+                publish_bundle(&bundle, &destination),
+                Err(HistoryError::Io { path, source })
+                    if path == destination && source.kind() == io::ErrorKind::AlreadyExists
+            ));
+            match original {
+                Some(contents) => assert_eq!(fs::read(&destination).unwrap(), contents),
+                None => assert_eq!(fs::read_dir(&destination).unwrap().count(), 0),
+            }
+            assert_eq!(
+                fs::read(bundle.join("project.json")).unwrap(),
+                b"staged manifest"
+            );
+        }
     }
 }

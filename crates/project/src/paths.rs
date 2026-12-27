@@ -197,7 +197,7 @@ fn is_exact_regular_file_without_symlinks(path: &Path) -> bool {
 }
 
 pub(crate) fn reference_path(reference: &str) -> Result<PathBuf, ProjectError> {
-    let normalized = reference.replace('\\', "/");
+    let normalized = reference.replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR);
     let path = PathBuf::from(normalized);
     if reference.is_empty()
         || reference.contains('\0')

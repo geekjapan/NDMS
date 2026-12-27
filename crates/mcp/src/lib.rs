@@ -79,6 +79,7 @@ pub use tools::{
     SessionSlotView, Toolsets,
 };
 pub use tools::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
+pub use tools::{BundledSkill, bundled_skills};
 pub use user_tool::{UserTool, UserToolInvocation};
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -196,6 +196,7 @@ enum Action {
     },
     OpenClipEditor,
     ClipClipboard(arrangement::ClipClipboardAction),
+    ConsolidateClips,
     HostedApproval(devices_editor::HostedApproval),
     #[cfg(any(
         target_os = "macos",
@@ -304,9 +305,18 @@ struct PendingBinarySelection {
     result: std::sync::mpsc::Receiver<Result<ndms_plugins::StagedBinary, String>>,
 }
 
+struct PendingConsolidation {
+    stamp: ndms_session::Stamp,
+    previous: Vec<(TrackId, Option<ndms_session::ClipId>)>,
+    isolated: bool,
+    result:
+        std::sync::mpsc::Receiver<Result<ndms_session::EditPreview, ndms_session::SessionError>>,
+}
+
 struct Desktop {
     settings: settings::Settings,
     workspace: Option<Workspace>,
+    consolidation: Option<PendingConsolidation>,
     playback: Playback,
     devices: Devices,
     midi_monitor: midi_monitor::Monitor,
@@ -430,6 +440,7 @@ impl Desktop {
     }
     fn empty(state_root: Option<&std::path::Path>, recent: Vec<PathBuf>) -> Self {
         Self {
+            consolidation: None,
             settings: settings::Settings::default(),
             workspace: None,
             playback: Playback::default(),
@@ -1174,6 +1185,115 @@ impl Desktop {
         }
     }
 
+    fn begin_consolidation(&mut self, ctx: &Context) {
+        let language = self.settings.current.language;
+        if self.consolidation.is_some() {
+            self.status(language.text("Consolidating clips…"));
+            return;
+        }
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let selection = match workspace
+            .arrangement
+            .consolidation_selection(&workspace.session, &workspace.song)
+        {
+            Ok(selection) => selection,
+            Err(error) => {
+                self.status(language.text(error));
+                return;
+            }
+        };
+        let stamp = workspace.session.stamp();
+        let previous = selection
+            .tracks
+            .iter()
+            .map(|&track| {
+                let last = workspace
+                    .song
+                    .track(track)
+                    .and_then(|track| {
+                        arrangement::last_consolidation_clip(&workspace.session, track)
+                    })
+                    .map(|(_, id)| id);
+                (track, last)
+            })
+            .collect();
+        let prepare = workspace.session.prepare_consolidation(
+            selection.tracks,
+            selection.start,
+            selection.end,
+            self.playback.active_render_sample_rate().unwrap_or(48_000),
+        );
+        let (sender, result) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        match std::thread::Builder::new()
+            .name("ndms-consolidate".into())
+            .spawn(move || {
+                let _ = sender.send(prepare());
+                wake.request_repaint();
+            }) {
+            Ok(_) => {
+                self.consolidation = Some(PendingConsolidation {
+                    stamp,
+                    previous,
+                    isolated: selection.isolated,
+                    result,
+                });
+                self.status(language.text("Consolidating clips…"));
+            }
+            Err(error) => self.error(language.text("Could not consolidate clips"), error),
+        }
+    }
+
+    fn tick_consolidation(&mut self, ctx: &Context) {
+        if self.exit_approved || self.recording.capturing() || self.modal.is_some() {
+            return;
+        }
+        let Some(pending) = &self.consolidation else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("Clip consolidation stopped.".into())
+            }
+        };
+        let pending = self.consolidation.take().expect("pending consolidation");
+        let language = self.settings.current.language;
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        if workspace.session.stamp() != pending.stamp {
+            self.error(
+                language.text("Could not consolidate clips"),
+                language.text("The project changed while the clips were being rendered."),
+            );
+            return;
+        }
+        match result.and_then(|preview| {
+            workspace
+                .session
+                .commit_preview(preview)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(stamp) if stamp != pending.stamp => {
+                self.revision_changed(ctx);
+                let workspace = self.workspace.as_mut().expect("active workspace");
+                workspace.arrangement.select_consolidated(
+                    &workspace.session,
+                    &workspace.song,
+                    pending.previous,
+                    pending.isolated,
+                );
+                self.status(language.text("Clips consolidated"));
+            }
+            Ok(_) => self.status(language.text("The selection contains no clips to consolidate.")),
+            Err(error) => self.error(language.text("Could not consolidate clips"), error),
+        }
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
         if self.recording.slot_indicator().is_some()
             && matches!(action, Action::Stop | Action::PlayStop)
@@ -1190,6 +1310,7 @@ impl Desktop {
                     | Action::ReenableAutomation
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
+                    | Action::ConsolidateClips
                     | Action::Save
                     | Action::SaveAs { .. }
                     | Action::PlayStop
@@ -1306,6 +1427,7 @@ impl Desktop {
                     Err(error) => self.status(error),
                 }
             }
+            Action::ConsolidateClips => self.begin_consolidation(ctx),
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
                     let plugin = approval.plugin_id;
@@ -1756,6 +1878,7 @@ impl Desktop {
         self.tick_export(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
+        self.tick_consolidation(ctx);
         if let Some(workspace) = &self.workspace
             && workspace.session.is_dirty()
             && self.recovery_offer.is_none()
@@ -1873,6 +1996,9 @@ impl Desktop {
                 }
             }
             if let Some(workspace) = &mut self.workspace {
+                if self.view == View::Arrangement && shortcuts.consume(input, Consolidate) {
+                    actions.push(Action::ConsolidateClips);
+                }
                 if shortcuts.consume(input, Play) {
                     actions.push(Action::PlayStop);
                 }

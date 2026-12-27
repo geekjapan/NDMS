@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Consolidation selection follows Nota ArrangementView.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{
     self, Align2, Button, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
@@ -106,7 +108,15 @@ struct ClipClipboard {
 pub struct ArrangementInput {
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
+    pub consolidate: bool,
     pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
+}
+
+pub(crate) struct ConsolidationSelection {
+    pub tracks: Vec<TrackId>,
+    pub start: f64,
+    pub end: f64,
+    pub isolated: bool,
 }
 
 impl Arrangement {
@@ -145,6 +155,89 @@ impl Arrangement {
             }
         }
         scope
+    }
+
+    pub(crate) fn consolidation_selection(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+    ) -> Result<ConsolidationSelection, &'static str> {
+        if let Some(range) = self.time_range {
+            if range.stamp != session.stamp() {
+                return Err("The project changed after the range was selected.");
+            }
+            let tracks = crate::song::array(&session.document().manifest()["tracks"]);
+            let [start, end] = range.beats;
+            return Ok(ConsolidationSelection {
+                tracks: song
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, track)| {
+                        range.covers(tracks, *row) && matches!(track.kind, "Audio" | "MIDI")
+                    })
+                    .map(|(_, track)| track.id)
+                    .collect(),
+                start,
+                end,
+                isolated: range.bypass,
+            });
+        }
+
+        let selected = self.selected_scope(session, song);
+        if selected.is_empty() {
+            return Err("Select arrangement clips or a time range to consolidate.");
+        }
+        let mut tracks = Vec::new();
+        let mut start = f64::INFINITY;
+        let mut end = f64::NEG_INFINITY;
+        for target in selected {
+            if !tracks.contains(&target.track.id) {
+                tracks.push(target.track.id);
+            }
+            start = start.min(target.clip.start);
+            end = end.max(target.clip.end);
+        }
+        Ok(ConsolidationSelection {
+            tracks,
+            start,
+            end,
+            isolated: self.picked_alone && self.additional.iter().all(|(_, alone)| *alone),
+        })
+    }
+
+    pub(crate) fn select_consolidated(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        previous: Vec<(TrackId, Option<ClipId>)>,
+        isolated: bool,
+    ) {
+        let mut placed = previous.into_iter().filter_map(|(track, last)| {
+            let (index, id) = last_consolidation_clip(session, song.track(track)?)?;
+            (Some(id) != last).then_some((track, index, id))
+        });
+        if let Some((track, index, id)) = placed.next() {
+            self.select(track);
+            self.selection = Some(Selection {
+                track,
+                clip: Some(index),
+            });
+            self.selected_clip = Some(id);
+            self.picked_alone = isolated;
+            self.additional
+                .extend(placed.map(|(_, _, id)| (id, isolated)));
+        }
+    }
+
+    fn range_contains(&self, session: &ProjectSession, row: usize, beat: f64) -> bool {
+        self.time_range.is_some_and(|range| {
+            (range.beats[0]..=range.beats[1]).contains(&beat)
+                && range.covers(
+                    crate::song::array(&session.document().manifest()["tracks"]),
+                    row,
+                )
+        })
     }
 
     fn clipboard_scope<'a>(
@@ -188,10 +281,17 @@ impl Arrangement {
         Ok(result)
     }
 
+    pub(crate) fn has_clip_or_range_selection(&self) -> bool {
+        self.time_range.is_some()
+            || self
+                .selection
+                .is_some_and(|selection| selection.clip.is_some())
+    }
+
     pub(crate) fn clipboard_enabled(&self, action: ClipClipboardAction) -> bool {
         match action {
             ClipClipboardAction::Cut | ClipClipboardAction::Copy => {
-                self.time_range.is_some() || self.selection.is_some_and(|s| s.clip.is_some())
+                self.has_clip_or_range_selection()
             }
             ClipClipboardAction::Paste => !self.clipboard.is_empty() && self.selection.is_some(),
             ClipClipboardAction::PasteLinked => {
@@ -630,13 +730,7 @@ impl Arrangement {
                         if let Some(pointer) = empty.interact_pointer_pos() {
                             self.paste_cursor = scale.beat(pointer.x).max(0.0);
                         }
-                        let in_range = self.time_range.is_some_and(|range| {
-                            (range.beats[0]..=range.beats[1]).contains(&self.paste_cursor)
-                                && range.covers(
-                                    crate::song::array(&session.document().manifest()["tracks"]),
-                                    index,
-                                )
-                        });
+                        let in_range = self.range_contains(session, index, self.paste_cursor);
                         if !empty.secondary_clicked() || !in_range {
                             self.select(track.id);
                         }
@@ -666,6 +760,7 @@ impl Arrangement {
                         );
                     }
                     empty.context_menu(|ui| {
+                        self.consolidation_menu(ui, &mut result.consolidate);
                         for (action, label) in [
                             (ClipClipboardAction::Copy, "Copy selection"),
                             (ClipClipboardAction::Cut, "Cut selection"),
@@ -731,7 +826,7 @@ impl Arrangement {
                             song,
                             assets,
                             session,
-                            &mut result.commands,
+                            &mut result,
                             &mut drag_preview,
                             &selected_partners,
                         );
@@ -761,6 +856,21 @@ impl Arrangement {
             Stroke::new(1.0, LINE),
         );
         result
+    }
+
+    fn consolidation_menu(&self, ui: &mut Ui, consolidate: &mut bool) {
+        let label = if self.time_range.is_some() {
+            "Consolidate selection"
+        } else {
+            "Consolidate clips"
+        };
+        if ui
+            .add_enabled(self.has_clip_or_range_selection(), Button::new(label))
+            .clicked()
+        {
+            *consolidate = true;
+            ui.close();
+        }
     }
 
     fn snap_beat(&self, song: &Song, beat: f64) -> f64 {
@@ -970,10 +1080,11 @@ impl Arrangement {
         song: &Song,
         assets: &Assets,
         session: &ProjectSession,
-        commands: &mut Vec<Command>,
+        input: &mut ArrangementInput,
         drag_preview: &mut Vec<Rect>,
         selected_partners: &[ClipId],
     ) {
+        let commands = &mut input.commands;
         let Some(id) = clip_id(session, track, index) else {
             return;
         };
@@ -999,7 +1110,14 @@ impl Arrangement {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &clip.title)
         });
         let partner = selected_partners.contains(&id);
-        if response.clicked() || response.secondary_clicked() || response.drag_started() {
+        let selecting =
+            response.clicked() || response.secondary_clicked() || response.drag_started();
+        if selecting && let Some(pointer) = response.interact_pointer_pos() {
+            self.paste_cursor = scale.beat(pointer.x).max(0.0);
+        }
+        let range_context = response.secondary_clicked()
+            && self.range_contains(session, track.number - 1, self.paste_cursor);
+        if selecting && !range_context {
             let modifiers = ui.input(|input| input.modifiers);
             let add = modifiers.shift || modifiers.command;
             let additional = self
@@ -1030,9 +1148,6 @@ impl Arrangement {
                     clip: Some(index),
                 });
                 self.time_range = None;
-            }
-            if let Some(pointer) = response.interact_pointer_pos() {
-                self.paste_cursor = scale.beat(pointer.x).max(0.0);
             }
         }
         let authored = clip_document(session, track, index);
@@ -1085,9 +1200,17 @@ impl Arrangement {
             }
         }
         response.context_menu(|ui| {
+            self.consolidation_menu(ui, &mut input.consolidate);
+            let range = self.time_range.is_some();
             for (action, label) in [
-                (ClipClipboardAction::Copy, "Copy clip"),
-                (ClipClipboardAction::Cut, "Cut clip"),
+                (
+                    ClipClipboardAction::Copy,
+                    if range { "Copy selection" } else { "Copy clip" },
+                ),
+                (
+                    ClipClipboardAction::Cut,
+                    if range { "Cut selection" } else { "Cut clip" },
+                ),
                 (ClipClipboardAction::Paste, "Paste"),
                 (ClipClipboardAction::PasteLinked, "Paste linked"),
             ] {
@@ -1095,9 +1218,20 @@ impl Arrangement {
                     .add_enabled(self.clipboard_enabled(action), Button::new(label))
                     .clicked()
                 {
+                    if range
+                        && matches!(
+                            action,
+                            ClipClipboardAction::Paste | ClipClipboardAction::PasteLinked
+                        )
+                    {
+                        self.select(track.id);
+                    }
                     self.apply_clipboard(session, song, self.paste_cursor, action, commands);
                     ui.close();
                 }
+            }
+            if range {
+                return;
             }
             if matches!(clip.content, ClipContent::Midi(_)) {
                 if ui.button("Duplicate linked").clicked() {
@@ -1587,6 +1721,19 @@ fn clip_location(track: &Track, index: usize) -> Option<(ClipKind, usize)> {
 pub(crate) fn clip_id(session: &ProjectSession, track: &Track, index: usize) -> Option<ClipId> {
     let (kind, ordinal) = clip_location(track, index)?;
     session.clip_id(track.id, kind, ordinal)
+}
+
+pub(crate) fn last_consolidation_clip(
+    session: &ProjectSession,
+    track: &Track,
+) -> Option<(usize, ClipId)> {
+    let index = track.clips.iter().rposition(|clip| {
+        matches!(
+            (&clip.content, track.kind),
+            (ClipContent::Audio { .. }, "Audio") | (ClipContent::Midi(_), "MIDI")
+        )
+    })?;
+    Some((index, clip_id(session, track, index)?))
 }
 
 pub(crate) fn clip_document<'a>(
@@ -2331,3 +2478,6 @@ mod tests {
         assert_eq!(arrangement.pixels_per_beat, MAX_ZOOM);
     }
 }
+
+#[cfg(test)]
+mod consolidation_tests;

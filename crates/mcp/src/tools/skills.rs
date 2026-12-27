@@ -26,7 +26,44 @@ macro_rules! skill {
 
 const DOCUMENTS: &[&str] = &include!("skills/catalog.rs");
 
+static SKILLS: LazyLock<Vec<Skill>> = LazyLock::new(|| {
+    let mut skills: Vec<_> = DOCUMENTS
+        .iter()
+        .map(|text| Skill::from_document(text))
+        .collect();
+    skills.sort_by_key(|skill| skill.entry.id);
+    skills
+});
 static CATALOG: LazyLock<Catalog> = LazyLock::new(Catalog::new);
+
+/// Metadata and literal text of an immutable reference bundled with NDMS.
+#[derive(Clone, Copy)]
+pub struct BundledSkill {
+    pub id: &'static str,
+    pub kind: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub tags: &'static [&'static str],
+    pub version: &'static str,
+    pub author: &'static str,
+    pub license: &'static str,
+    pub text: &'static str,
+}
+
+/// List the packaged references without building the MCP full-text index.
+pub fn bundled_skills() -> impl Iterator<Item = BundledSkill> {
+    SKILLS.iter().map(|skill| BundledSkill {
+        id: skill.entry.id,
+        kind: skill.entry.kind,
+        title: skill.entry.title,
+        summary: skill.entry.summary,
+        tags: &skill.entry.tags,
+        version: skill.entry.version,
+        author: skill.author,
+        license: skill.license,
+        text: skill.text,
+    })
+}
 
 #[derive(Serialize)]
 struct DeviceTarget<'a> {
@@ -56,6 +93,8 @@ struct Entry<'a> {
 
 struct Skill {
     entry: Entry<'static>,
+    author: &'static str,
+    license: &'static str,
     text: &'static str,
     body: &'static str,
 }
@@ -108,6 +147,8 @@ impl Skill {
                     genre: fields.get("genre").copied(),
                 },
             },
+            author: fields["author"],
+            license: fields["license"],
             text,
             body,
         }
@@ -126,7 +167,7 @@ struct Posting {
 }
 
 struct Catalog {
-    skills: Vec<Skill>,
+    skills: &'static [Skill],
     aliases: HashMap<&'static str, Vec<&'static str>>,
     postings: HashMap<String, BTreeMap<usize, Posting>>,
     lengths: Vec<f64>,
@@ -135,11 +176,7 @@ struct Catalog {
 
 impl Catalog {
     fn new() -> Self {
-        let mut skills: Vec<_> = DOCUMENTS
-            .iter()
-            .map(|text| Skill::from_document(text))
-            .collect();
-        skills.sort_by_key(|skill| skill.entry.id);
+        let skills = SKILLS.as_slice();
         let aliases: HashMap<&str, Vec<&str>> =
             serde_json::from_str(include_str!("../../resources/skills/aliases.json"))
                 .expect("bundled skill aliases");
@@ -350,7 +387,7 @@ pub(super) fn read_resource(uri: &str) -> Option<Value> {
 pub(super) fn list(args: &Value) -> Result<Value, String> {
     let kind = validate_kind(args)?;
     let mut by_kind = BTreeMap::<_, Vec<_>>::new();
-    for skill in &CATALOG.skills {
+    for skill in CATALOG.skills {
         let entry = &skill.entry;
         if kind.is_none_or(|kind| kind == entry.kind) {
             by_kind.entry(entry.kind).or_default().push(entry.id);

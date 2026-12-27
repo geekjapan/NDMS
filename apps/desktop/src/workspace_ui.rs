@@ -67,7 +67,11 @@ impl Desktop {
             if let Some(path) = self.analysis.show(ctx, &mut self.analysis_visible) {
                 actions.push(Action::Transition(Transition::Open(path)));
             }
-            self.downloads.show(ctx, &mut self.downloads_visible);
+            self.downloads.show(
+                ctx,
+                &mut self.downloads_visible,
+                self.settings.preview().language,
+            );
             if let Some(roots) = self.downloads.take_sample_roots() {
                 self.browser.set_pack_roots(ctx, roots);
             }
@@ -326,6 +330,16 @@ impl Desktop {
                                         actions,
                                     );
                                 }
+                                menu(
+                                    ui,
+                                    tr("Consolidate clips"),
+                                    &self.settings.current.label(ctx, Shortcut::Consolidate),
+                                    self.consolidation.is_none()
+                                        && !self.recording.capturing()
+                                        && workspace.arrangement.has_clip_or_range_selection(),
+                                    Action::ConsolidateClips,
+                                    actions,
+                                );
                             }
                             ui.separator();
                             menu(
@@ -722,6 +736,9 @@ impl Desktop {
                 }
                 if !input.commands.is_empty() {
                     actions.push(Action::Commands(input.commands));
+                }
+                if input.consolidate {
+                    actions.push(Action::ConsolidateClips);
                 }
                 if let Some((path, track, beat)) = input.audio_drop {
                     actions.push(Action::ImportAt {
@@ -2107,6 +2124,42 @@ mod tests {
             frame(&ctx, vec![click(entry)], &mut draw);
             assert!(matches!(actions.as_slice(), [Action::ToggleFullscreen]));
         }
+    }
+
+    #[test]
+    fn edit_menu_exposes_consolidation_for_the_selected_arrangement_clip() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_offscreen(&ctx, false);
+        let mut app = Desktop::empty(None, vec![]);
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 1, "midiClips": [{"startBeat": 0, "lengthBeats": 4}]}],
+            }))
+            .unwrap();
+        let mut workspace = crate::Workspace::new(document, &ctx, false);
+        workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+        app.workspace = Some(workspace);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let label = format!(
+            "Consolidate clips {}",
+            app.settings.current.label(&ctx, Shortcut::Consolidate)
+        );
+        let click = |target| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target,
+                data: None,
+            })
+        };
+        let mut actions = Vec::new();
+        let mut draw = |ctx: &Context| app.top(ctx, &mut actions);
+        let bar = frame(&ctx, vec![], &mut draw);
+        frame(&ctx, vec![click(control(&bar, "Edit"))], &mut draw);
+        let opened = frame(&ctx, vec![], &mut draw);
+        frame(&ctx, vec![click(control(&opened, &label))], &mut draw);
+        assert!(matches!(actions.as_slice(), [Action::ConsolidateClips]));
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub enum Shortcut {
     Fullscreen,
     Undo,
     Redo,
+    Consolidate,
     Rename,
     Home,
     Play,
@@ -78,7 +79,7 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 14] = [
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 15] = [
     (
         New,
         "New project",
@@ -119,6 +120,11 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 14] = [
         Redo,
         "Redo",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z),
+    ),
+    (
+        Consolidate,
+        "Consolidate clips",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::J),
     ),
     (
         Rename,
@@ -205,10 +211,42 @@ impl Language {
             "Clip copied" => "クリップをコピーしました",
             "Paste at playhead" => "再生位置に貼り付ける",
             "Paste linked at playhead" => "再生位置にリンクして貼り付ける",
+            "Consolidate clips" => "クリップを結合",
+            "Consolidating clips…" => "クリップを結合しています…",
+            "Clips consolidated" => "クリップを結合しました",
+            "Could not consolidate clips" => "クリップを結合できませんでした",
+            "Select arrangement clips or a time range to consolidate." => {
+                "結合するクリップまたは時間範囲を選択してください。"
+            }
+            "The selection contains no clips to consolidate." => "選択範囲にクリップがありません。",
+            "The project changed after the range was selected." => {
+                "範囲の選択後にプロジェクトが変更されました。"
+            }
+            "The project changed while the clips were being rendered." => {
+                "レンダー中にプロジェクトが変更されました。"
+            }
             "Rename track…" => "トラック名を変更…",
             "Sample browser" => "素材ブラウザー",
             "Audio analysis…" => "音声解析…",
             "Downloads…" => "ダウンロード…",
+            "Downloads" => "ダウンロード",
+            "Catalog" => "カタログ",
+            "Installed" => "インストール済み",
+            "Built-in skills" => "同梱スキル資料",
+            "Downloads need an NDMS storage folder." => {
+                "ダウンロードには NDMS の保存先が必要です。"
+            }
+            "Search built-in skills" => "同梱スキル資料を検索",
+            "No matching built-in skills." => "一致する同梱スキル資料がありません。",
+            "Preview" => "プレビュー",
+            "Preview active skill" => "適用中のスキル資料をプレビュー",
+            "Built-in reference from the Nota skill registry. Displayed as plain text." => {
+                "Nota スキルレジストリの同梱資料です。プレーンテキストで表示します。"
+            }
+            "Installed package. Treat its contents as untrusted." => {
+                "インストール済みパッケージです。信頼できない内容として扱ってください。"
+            }
+            "Preview shortened." => "プレビューの一部を省略しました。",
             "Assistant…" => "アシスタント…",
             "Scripts…" => "スクリプト…",
             "Devices" => "デバイス",
@@ -423,8 +461,8 @@ impl Preferences {
         if let Some(id) = displaced {
             prefs.shortcuts.remove(&id);
         }
-        // Older profiles could assign the new save defaults or use F11 for another command.
-        for id in [Save, SaveAs].into_iter().chain(displaced) {
+        // Older profiles could use a newly registered default for another command.
+        for id in [Save, SaveAs, Consolidate].into_iter().chain(displaced) {
             if !prefs.shortcuts.contains_key(&id)
                 && prefs
                     .shortcuts
@@ -480,7 +518,8 @@ impl Preferences {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
                 if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers));
             found |= matches
-                && !(command == Fullscreen && matches!(event, Event::Key { repeat: true, .. }));
+                && !(matches!(command, Fullscreen | Consolidate)
+                    && matches!(event, Event::Key { repeat: true, .. }));
             !matches
         });
         found
@@ -767,10 +806,10 @@ mod tests {
     }
 
     #[test]
-    fn new_save_shortcuts_preserve_existing_assignments() {
+    fn new_shortcuts_preserve_existing_assignments() {
         let mut store = Store::default();
         let defaults = Preferences::default();
-        for (action, key) in [(Export, SaveAs), (SaveAs, Save)] {
+        for (action, key) in [(Export, SaveAs), (SaveAs, Save), (Export, Consolidate)] {
             let mut old = Preferences::default();
             old.shortcuts.insert(action, defaults.binding(key));
             old.shortcuts

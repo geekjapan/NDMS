@@ -278,6 +278,23 @@ fn a_destination_that_appears_before_commit_is_never_replaced() {
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 }
 
+#[cfg(windows)]
+#[test]
+fn bundle_publication_rejects_a_path_containing_nul() {
+    let root = tempdir().unwrap();
+    let stage = root.path().join("stage.nota");
+    let destination = root.path().join("copy.nota");
+    fs::create_dir(&stage).unwrap();
+    assert_eq!(
+        crate::publish_new_bundle_on_windows(&stage, &root.path().join("copy.nota\0suffix"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(stage.is_dir());
+    assert!(!destination.exists());
+}
+
 #[test]
 fn scripts_and_custom_assets_are_copied_as_data() {
     let root = tempdir().unwrap();
