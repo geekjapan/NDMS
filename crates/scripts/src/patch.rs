@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::ScriptError;
-use crate::wire::{DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, operation_fields};
+use crate::wire::{DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, READ_OPERATIONS, operation_fields};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -358,11 +358,38 @@ impl<'a> Graph<'a> {
                             | "set_session_slot_landing_rule" => {
                                 Some("session settings require an On run block")
                             }
-                            _ => None,
+                            // These edits can be staged by the worker in an event handler.
+                            "add_midi_clip"
+                            | "add_notes"
+                            | "set_clip_controller"
+                            | "move_clip"
+                            | "trim_clip"
+                            | "rename_track"
+                            | "set_track_color"
+                            | "set_track_volume"
+                            | "set_track_pan"
+                            | "set_track_mute"
+                            | "set_track_solo"
+                            | "set_send"
+                            | "set_tempo"
+                            | "set_loop" => None,
+                            _ if READ_OPERATIONS.iter().any(|(name, _)| *name == operation) => None,
+                            _ => Some("this edit requires an On run block"),
                         };
                         if let Some(issue) = issue {
                             return Err(invalid(id, issue));
                         }
+                    }
+                    if operation == "set_device_params"
+                        && !["values", "raw"].iter().any(|field| {
+                            self.values.contains_key(&(id, *field))
+                                || block
+                                    .params
+                                    .get(*field)
+                                    .is_some_and(|value| !value.is_null())
+                        })
+                    {
+                        return Err(invalid(id, "device edits need values or raw"));
                     }
                     let mut arguments = Vec::new();
                     for field in fields {
@@ -432,6 +459,10 @@ impl<'a> Graph<'a> {
                                 || (operation == "set_session_clip"
                                     && !matches!(*field, "trackId" | "scene"))
                                 || (operation == "set_scene" && *field != "scene")
+                                || (matches!(
+                                    operation,
+                                    "set_device_params" | "describe_device" | "get_device_state"
+                                ) && *field != "device")
                             {
                                 continue;
                             }

@@ -760,9 +760,9 @@ static TOOLS: &[Tool] = &[
     tool!("open_plugin_editor", ["plugins"], HostChange, "Ask the owner to open the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("close_plugin_editor", ["plugins"], HostChange, "Ask the owner to close the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?" = 0, "floatArg":"number?" = 0),
-    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child and its supported raw parameters.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
+    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child, its raw parameters, and any supported profile values.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
     tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
-    tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
+    tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in profile values or raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
     tool!(
         "list_device_kinds",
         ["devices"],

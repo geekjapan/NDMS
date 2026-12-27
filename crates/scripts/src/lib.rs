@@ -13,6 +13,7 @@ mod insert_macros;
 mod instrument_macros;
 mod listeners;
 mod midi_rack;
+mod midi_roles;
 mod mosaic;
 mod patch;
 pub use patch::validate_tool_patch;
@@ -564,6 +565,7 @@ impl ScriptHost {
             }
             public_ids
         });
+        let midi_roles = midi_roles::MidiRoles::capture(session, &views);
         Ok(ScriptRun {
             request: Request {
                 mode,
@@ -571,6 +573,7 @@ impl ScriptHost {
                 arguments,
                 project: ProjectView {
                     tracks: views,
+                    midi_roles,
                     sidechains,
                     transport,
                     tempo_automated: session.tempo_automated(),
@@ -653,7 +656,13 @@ impl ScriptHost {
         let mut commands = Vec::with_capacity(output.edits.len());
         for mut edit in output.edits {
             project.sidechains.observe_edit(&edit);
-            if let Some(request) = factory_presets::FactoryRequest::from_edit(&edit) {
+            if let Some((edit, _)) = project
+                .midi_roles
+                .stage(&project.tracks, &edit)
+                .map_err(ScriptError::Input)?
+            {
+                commands.push(Command::EditMidiOutputRole { edit });
+            } else if let Some(request) = factory_presets::FactoryRequest::from_edit(&edit) {
                 let mut reservation = None;
                 let staged = request
                     .stage(&mut project, &mut arrangement, || {

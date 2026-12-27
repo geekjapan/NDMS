@@ -27,6 +27,7 @@ impl ProjectView {
         if track.kind != "instrument" || !track.editable_instrument && track.instrument_kind != -2 {
             return Err("track has no replaceable built-in instrument");
         }
+        self.midi_roles.forget_track(id);
         self.sidechains.replace_instrument(id, kind);
         self.racks.remove(&id);
         self.rack_chains.remove(&id);

@@ -164,6 +164,47 @@ impl Meter {
     }
 }
 
+/// Format the authored EQ-3 controls without initializing an audio processor.
+pub fn eq3_summary(p: &[f32; 12]) -> String {
+    use std::fmt::Write;
+    let hz = |value: f64| {
+        if value >= 1000.0 {
+            format!("{:.1} kHz", value / 1000.0)
+        } else {
+            format!("{value:.0} Hz")
+        }
+    };
+    let frequency =
+        |low: f64, high: f32, value: f32| low * f64::from((native_log2(high) * value).exp2());
+    let stages = if p[8] >= 0.5 { 8 } else { 4 };
+    let mut text = format!(
+        "LR{stages} {} dB/oct - low/mid {} - mid/high {}",
+        stages * 6,
+        hz(frequency(50.0, 40.0, p[6])),
+        hz(frequency(500.0, 36.0, p[7]))
+    );
+    let isolator = p[10] >= 0.5;
+    let offset = if isolator { 24.0 } else { 15.0 };
+    for (band, name) in ["low", "mid", "high"].into_iter().enumerate() {
+        if p[3 + band] >= 0.5 {
+            let _ = write!(text, " | {name} kill");
+        } else {
+            let _ = write!(text, " | {name} {:+.1} dB", 30.0 * p[band] - offset);
+        }
+    }
+    let law = if isolator {
+        "isolator -24..+6 dB"
+    } else {
+        "classic +-15 dB"
+    };
+    let _ = write!(
+        text,
+        " | range {law} | output {:+.1} dB",
+        (p[9] - 0.5) * 48.0
+    );
+    text
+}
+
 impl Processor for Eq3 {
     fn reset(&mut self) {
         self.bands = None;
@@ -232,47 +273,7 @@ impl Processor for Eq3 {
     }
 
     fn device_text(&self, id: i32) -> Option<String> {
-        use std::fmt::Write;
-        if id != 0 {
-            return None;
-        }
-        let p = self.params;
-        let hz = |value: f64| {
-            if value >= 1000.0 {
-                format!("{:.1} kHz", value / 1000.0)
-            } else {
-                format!("{value:.0} Hz")
-            }
-        };
-        let frequency =
-            |low: f64, high: f32, value: f32| low * f64::from((native_log2(high) * value).exp2());
-        let stages = if p[8] >= 0.5 { 8 } else { 4 };
-        let mut text = format!(
-            "LR{stages} {} dB/oct - low/mid {} - mid/high {}",
-            stages * 6,
-            hz(frequency(50.0, 40.0, p[6])),
-            hz(frequency(500.0, 36.0, p[7]))
-        );
-        let isolator = p[10] >= 0.5;
-        let offset = if isolator { 24.0 } else { 15.0 };
-        for (band, name) in ["low", "mid", "high"].into_iter().enumerate() {
-            if p[3 + band] >= 0.5 {
-                let _ = write!(text, " | {name} kill");
-            } else {
-                let _ = write!(text, " | {name} {:+.1} dB", 30.0 * p[band] - offset);
-            }
-        }
-        let law = if isolator {
-            "isolator -24..+6 dB"
-        } else {
-            "classic +-15 dB"
-        };
-        let _ = write!(
-            text,
-            " | range {law} | output {:+.1} dB",
-            (p[9] - 0.5) * 48.0
-        );
-        Some(text)
+        (id == 0).then(|| eq3_summary(&self.params))
     }
 
     fn device_text_observed(

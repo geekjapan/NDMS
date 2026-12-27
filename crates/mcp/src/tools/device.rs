@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
+mod eq3;
 mod raw;
 mod text;
 pub use actions::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
@@ -214,7 +215,15 @@ fn from_args(args: &Value, session: &ProjectSession) -> Result<DeviceRef, String
 
 impl Resolved<'_> {
     fn identity(&self) -> Value {
-        identity(self.address.chain, self.kind, self.node["name"].as_str())
+        let mut identity = identity(self.address.chain, self.kind, self.node["name"].as_str());
+        if self.has_eq3_profile() {
+            eq3::identify(&mut identity);
+        }
+        identity
+    }
+
+    fn has_eq3_profile(&self) -> bool {
+        self.address.rack.is_none() && eq3::supports(self.address.chain, self.kind)
     }
 
     fn parameters(&self, document: &ProjectDocument) -> Result<Vec<Value>, String> {
@@ -271,10 +280,19 @@ impl Resolved<'_> {
         text_ids: &[i32],
         document: &ProjectDocument,
     ) -> Result<Value, String> {
-        let parameters = raw.then(|| self.parameters(document)).transpose()?;
-        let mut view = state(self.identity(), parameters, live);
+        let profiled = self.has_eq3_profile();
+        let parameters = (raw || profiled)
+            .then(|| self.parameters(document))
+            .transpose()?;
+        let mut view = state(self.identity(), None, live);
         if self.address.chain == DeviceKind::Audio {
             text::read(&mut view, self.node, document, text_ids);
+        }
+        if profiled && let Some(parameters) = &parameters {
+            eq3::state(&mut view, parameters);
+        }
+        if raw {
+            view["parameters"] = json!(parameters);
         }
         Ok(view)
     }
@@ -300,10 +318,11 @@ fn state(identity: Value, parameters: Option<Vec<Value>>, live: bool) -> Value {
     })
 }
 
-/// The raw device interface for a detached numeric snapshot.
+/// The device parameter interface for a detached numeric snapshot.
 pub struct ScriptDeviceParameters {
     identity: Value,
     parameters: Vec<Value>,
+    profiled: bool,
 }
 
 impl ScriptDeviceParameters {
@@ -319,9 +338,15 @@ impl ScriptDeviceParameters {
         if parameters.len() != values.len() {
             return Err("Invalid built-in parameter snapshot".into());
         }
+        let profiled = eq3::supports(kind, code);
+        let mut identity = identity(kind, code, name);
+        if profiled {
+            eq3::identify(&mut identity);
+        }
         Ok(Self {
-            identity: identity(kind, code, name),
+            identity,
             parameters,
+            profiled,
         })
     }
 
@@ -329,18 +354,50 @@ impl ScriptDeviceParameters {
         let count = self.parameters.len();
         let parameters = page_parameters(self.parameters, offset, limit)?;
         Ok(json!({
-            "identity":self.identity,"profile":null,"parameterCount":count,
+            "identity":self.identity,"profile":self.profiled.then(eq3::profile),"parameterCount":count,
             "parameters":parameters,"skill":null,"notes":["Raw built-in parameters"]
         }))
     }
 
-    pub fn state(self, raw: bool, live: bool) -> Value {
-        state(self.identity, raw.then_some(self.parameters), live)
+    /// Profiled setters report named readouts. A separate raw read still lists the parameters.
+    pub fn edit_result(self, live: bool) -> Value {
+        let raw = !self.profiled;
+        self.state(raw, live)
     }
 
-    pub fn parse(&self, input: &Value) -> Result<Vec<(usize, f64)>, String> {
-        raw::parse(input, &self.parameters)
+    pub fn state(self, raw: bool, live: bool) -> Value {
+        let mut view = state(self.identity, None, live);
+        if self.profiled {
+            eq3::state(&mut view, &self.parameters);
+        }
+        if raw {
+            view["parameters"] = json!(self.parameters);
+        }
+        view
     }
+
+    pub fn parse(&self, values: &Value, raw: &Value) -> Result<Vec<(usize, f64)>, String> {
+        parameter_changes(self.profiled, &self.parameters, values, raw)
+    }
+}
+
+fn parameter_changes(
+    profiled: bool,
+    parameters: &[Value],
+    values: &Value,
+    raw: &Value,
+) -> Result<Vec<(usize, f64)>, String> {
+    if values.is_null() {
+        return raw::parse(raw, parameters);
+    }
+    if !profiled {
+        return Err("This device interface requires raw parameter edits".into());
+    }
+    let mut changes = eq3::changes(values, parameters)?;
+    if !raw.is_null() {
+        changes.extend(raw::parse(raw, parameters)?);
+    }
+    Ok(changes)
 }
 
 fn page_parameters(
@@ -749,7 +806,11 @@ pub(super) fn query(
             let mut profile = Value::Null;
             let mut numbered = Vec::new();
             if resolved.address.rack.is_none() {
-                profile = actions::profile(&mut identity, resolved.address.chain, resolved.kind);
+                profile = if resolved.has_eq3_profile() {
+                    eq3::profile()
+                } else {
+                    actions::profile(&mut identity, resolved.address.chain, resolved.kind)
+                };
                 if resolved.address.chain == DeviceKind::Audio {
                     numbered = actions::numbered(resolved.kind);
                 }
@@ -850,7 +911,7 @@ pub(super) fn edit(
         return transfer_device(args, session, stamp);
     }
     if name == "set_device_params" {
-        if !args["values"].is_null() || !args["part"].is_null() || !args["partIndex"].is_null() {
+        if !args["part"].is_null() || !args["partIndex"].is_null() {
             return Err("This device interface requires raw parameter edits".into());
         }
         let target = resolve(from_args(args, session)?, session)?;
@@ -866,24 +927,29 @@ pub(super) fn edit(
             .map(RackRef::slot)
             .transpose()?
             .unwrap_or_default();
-        let commands = raw::parse(&args["raw"], &parameters)?
-            .into_iter()
-            .map(|(index, value)| match target.address.rack {
-                Some(address) => Command::SetRackDeviceParameter {
-                    rack: target.id,
-                    chain: address.chain,
-                    kind: address.kind,
-                    slot,
-                    index,
-                    value,
-                },
-                None => Command::SetDeviceParameter {
-                    device: target.id,
-                    index,
-                    value,
-                },
-            })
-            .collect::<Vec<_>>();
+        let commands = parameter_changes(
+            target.has_eq3_profile(),
+            &parameters,
+            &args["values"],
+            &args["raw"],
+        )?
+        .into_iter()
+        .map(|(index, value)| match target.address.rack {
+            Some(address) => Command::SetRackDeviceParameter {
+                rack: target.id,
+                chain: address.chain,
+                kind: address.kind,
+                slot,
+                index,
+                value,
+            },
+            None => Command::SetDeviceParameter {
+                device: target.id,
+                index,
+                value,
+            },
+        })
+        .collect::<Vec<_>>();
         let track = session
             .track_index(target.address.track)
             .ok_or("Unknown device.track")?;
@@ -908,7 +974,7 @@ pub(super) fn edit(
             &chain[target.address.index as usize]
         };
         let staged = Resolved { node, ..target };
-        let state = staged.state(true, transport.playing, &[], document)?;
+        let state = staged.state(!staged.has_eq3_profile(), transport.playing, &[], document)?;
         session.commit_preview(preview).map_err(session_error)?;
         return Ok(state);
     }

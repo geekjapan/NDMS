@@ -238,3 +238,125 @@ fn rack_raw_addresses_match_instrument_slot_and_text_rules() {
         }
     });
 }
+
+#[test]
+fn eq3_profile_applies_named_values_with_raw_edits_in_one_undo_step() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"devices":[
+        {"builtinKind":16,"params":[0.5,0.8,0.2,0,0,1,1,1,0,0.5]},
+        {"builtinKind":4}
+    ]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"audio"});
+        let read = || {
+            client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            )
+        };
+        let original = read();
+        let original_state = result(&original);
+        assert_eq!(original_state["readouts"]["range"], "Classic");
+        assert_eq!(original_state["readouts"]["bands"][1]["gainDb"], 9.0);
+        let desc = result(&client.tool(
+            "describe_device",
+            json!({"device":device,"offset":10,"limit":1}),
+            None,
+        ));
+        assert_eq!(desc["identity"]["profile"], "nota-eq-3");
+        assert_eq!(desc["identity"]["profileVersion"], 1);
+        assert_eq!(desc["parameterCount"], 12);
+        assert_eq!(desc["parameters"][0]["name"], "Range");
+        assert_eq!(
+            desc["profile"]["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "lowDb",
+                "midDb",
+                "highDb",
+                "lowKill",
+                "midKill",
+                "highKill",
+                "lowMidHz",
+                "midHighHz",
+                "slope",
+                "outputDb",
+                "range"
+            ]
+        );
+
+        for invalid in [
+            json!({"device":device,"values":{"lowDb":5,"slope":12}}),
+            json!({"device":device,"values":{"range":"Wide"}}),
+            json!({"device":device,"values":{"lowKill":"false"}}),
+            json!({"device":device,"values":{"gain":2}}),
+            json!({"device":device,"values":{"lowDb":4},"raw":[{"index":11,"value":2}]}),
+            json!({"device":device,"values":{"lowDb":4},"part":"band","partIndex":1}),
+            json!({"device":{"track":track,"chain":"audio","index":1},"values":{"lowDb":4}}),
+        ] {
+            let response = client.tool("set_device_params", invalid, Some(recent(&original)));
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert_eq!(result(&read()), original_state);
+        }
+
+        let edit = result(&client.tool(
+            "set_device_params",
+            json!({
+                "device":device,
+                "values":{"range":" isolator ","lowDb":-30,"highDb":-6,"lowKill":true,
+                    "midHighHz":1200,"slope":48,"outputDb":40},
+                "raw":[{"index":5,"value":0}]
+            }),
+            Some(recent(&original)),
+        ));
+        assert!(edit["parameters"].is_null());
+        let view = &edit["readouts"];
+        assert_eq!(view["range"], "Isolator");
+        assert_eq!(view["minGainDb"], -24);
+        assert_eq!(view["maxGainDb"], 6);
+        assert_eq!(view["lowMidHz"], 600.0);
+        assert_eq!(view["midHighHz"], 1200.0);
+        assert_eq!(view["slopeDbPerOct"], 48);
+        assert_eq!(view["outputDb"], 24.0);
+        assert_eq!(view["spectrumValid"], false);
+        assert_eq!(view["bands"][0]["gainDb"], -24.0);
+        assert_eq!(view["bands"][0]["killed"], true);
+        assert_eq!(view["bands"][1]["gainDb"], 6.0);
+        assert_eq!(view["bands"][2]["gainDb"], -6.0);
+        assert_eq!(view["bands"][2]["killed"], false);
+        let after = result(&read());
+        assert_eq!(&after["readouts"], view);
+        assert_eq!(after["parameters"][10]["value"], 1.0);
+
+        result(&client.tool("undo", json!({}), None));
+        assert_eq!(result(&read()), original_state);
+
+        let mixed = result(&client.tool(
+            "set_device_params",
+            json!({"device":device,"values":{"lowMidHz":1800,"midHighHz":600,"highKill":true},
+                "raw":[{"index":5,"value":0}]}),
+            None,
+        ));
+        assert_eq!(mixed["readouts"]["lowMidHz"], 300.0);
+        assert_eq!(mixed["readouts"]["midHighHz"], 600.0);
+        assert_eq!(mixed["readouts"]["bands"][2]["killed"], false);
+
+        let raw = result(&client.tool(
+            "set_device_params",
+            json!({"device":device,"raw":[{"index":5,"value":1}]}),
+            None,
+        ));
+        assert_eq!(raw["parameters"], json!(null));
+        assert_eq!(raw["readouts"]["bands"][2]["killed"], true);
+        assert_eq!(result(&read())["parameters"][5]["value"], 1.0);
+    });
+}

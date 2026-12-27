@@ -17,6 +17,7 @@ mod device_text;
 mod dynamics;
 mod eq;
 mod eq3;
+pub use eq3::eq3_summary;
 mod metadata;
 mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};

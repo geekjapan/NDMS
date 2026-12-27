@@ -174,7 +174,8 @@ fn validate_name(roles: &[Value], name: &str, except: Option<usize>) -> Result<(
     Ok(())
 }
 
-pub(crate) fn apply(manifest: &mut Value, edit: &MidiOutputRoleEdit) -> Result<(), SessionError> {
+/// Apply a typed role edit to a project manifest or a staged project projection.
+pub fn apply(manifest: &mut Value, edit: &MidiOutputRoleEdit) -> Result<(), SessionError> {
     let mut roles = rows(manifest)?.to_vec();
     let index = |id| {
         let mut matches = roles

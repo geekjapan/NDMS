@@ -33,11 +33,14 @@ pub(crate) enum RunMode {
     Event { event: String },
 }
 
+pub(crate) const WORKER_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(feature = "worker")]
 impl RunMode {
-    pub(crate) fn timeout(&self) -> Duration {
+    pub(crate) fn execution_limit(&self) -> Duration {
         match self {
             Self::Event { .. } => Duration::from_millis(50),
-            _ => Duration::from_secs(2),
+            _ => WORKER_TIMEOUT,
         }
     }
 }
@@ -105,6 +108,16 @@ pub(crate) enum Edit {
         id: String,
         track_id: u32,
         device_index: i32,
+    },
+    CreateMidiOutputRole {
+        name: String,
+    },
+    RenameMidiOutputRole {
+        role: String,
+        name: String,
+    },
+    DeleteMidiOutputRole {
+        role: String,
     },
     SetTrackInstrument {
         track_id: u32,
@@ -995,6 +1008,8 @@ fn negative_one() -> i64 {
 }
 
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
+    ("create_midi_output_role", &["name"]),
+    ("rename_midi_output_role", &["role", "name"]),
     (
         "set_mosaic_group",
         &[
@@ -1449,6 +1464,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("delete_midi_output_role", &["role"]),
     ("clear_rhythm_bank", &["trackId", "bank"]),
     ("clear_rhythm_voice", &["trackId", "voice"]),
     ("remove_rhythm_voice_fx", &["trackId", "voice", "index"]),
@@ -1489,6 +1505,7 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("list_midi_output_roles", &[]),
     ("get_device_sidechain", &["trackId", "deviceIndex"]),
     ("get_instrument_sidechain", &["trackId"]),
     ("list_sidechain_sources", &[]),
@@ -1574,6 +1591,7 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
 impl Edit {
     pub(crate) fn destructive_operation(&self) -> Option<&'static str> {
         Some(match self {
+            Self::DeleteMidiOutputRole { .. } => "delete_midi_output_role",
             Self::DeleteSectionWithContent { .. } => "delete_section_with_content",
             Self::ClearNotes { .. } => "clear_notes",
             Self::Rhythm {
@@ -1614,6 +1632,8 @@ impl Edit {
             self,
             Self::ApplyFactoryPreset { .. }
                 | Self::ApplyFactoryPresetInPlace { .. }
+                | Self::CreateMidiOutputRole { .. }
+                | Self::RenameMidiOutputRole { .. }
                 | Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
                 | Self::SetTrackInstrument { .. }
@@ -1862,6 +1882,9 @@ impl Edit {
             });
         }
         Ok(match self {
+            Self::CreateMidiOutputRole { .. }
+            | Self::RenameMidiOutputRole { .. }
+            | Self::DeleteMidiOutputRole { .. } => unreachable!("handled MIDI output role edit"),
             Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
             Self::ApplyFactoryPreset { .. } | Self::ApplyFactoryPresetInPlace { .. } => {
                 unreachable!("handled factory preset edit")

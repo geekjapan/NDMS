@@ -25,7 +25,9 @@ pub(crate) fn evaluate(
     request: &Request,
     check: impl Fn() -> Result<(), ScriptError>,
 ) -> Result<Outcome, ScriptError> {
-    let timeout = request.mode.timeout();
+    // The worker enforces the 50 ms event limit inside the interpreter.
+    // Include sandbox startup and both pipe transfers in the outer watchdog.
+    let timeout = crate::wire::WORKER_TIMEOUT;
     let request = serde_json::to_vec(request)?;
     if request.len() > MAX_REQUEST {
         return Err(ScriptError::Input("script request exceeds its size limit"));

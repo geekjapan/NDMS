@@ -27,7 +27,8 @@ mod midi_input;
 pub use midi_input::{MidiInputPort, MidiInputRouting};
 mod midi_output_role;
 pub use midi_output_role::{
-    ExternalMidiDestination, MidiOutputRoleEdit, external_midi_role, external_midi_route,
+    ExternalMidiDestination, MidiOutputRoleEdit, apply as apply_midi_output_role_edit,
+    external_midi_role, external_midi_route,
 };
 mod mosaic_authoring;
 pub use mosaic_authoring::PreparedMosaicPresetProgram;

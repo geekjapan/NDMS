@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain, getSampleInfo, getPresetState}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getOverviewTracks, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain, getSampleInfo, getPresetState}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
@@ -18,21 +18,28 @@
   const freeze = Object.freeze;
   const define = Object.defineProperty;
   const push = Function.call.bind(Array.prototype.push);
+  const parse = JSON.parse, InvalidRange = RangeError;
+  const readOverviewList = saved => {
+    if (saved[1] !== null) throw new InvalidRange(saved[1]);
+    return parse(saved[0]);
+  };
   nota.get_overview = () => {
-    const tracks = getTracks();
-    const overviewTracks = [];
+    const tracks = getOverviewTracks();
     for (let i = 0; i < tracks.length; i++) {
-      const { sends, returnIndex, muteBeforeSolo, inputs, audioDevices, midiEffects, editableInstrument, parameterInstrument, groupableInstrument, editLink, pianoFold, ...track } = tracks[i];
-      define(track, 'devices', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, false) });
-      define(track, 'midiFx', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, true) });
-      define(track, 'clips', { enumerable: true, get: () => getClips(track.id) });
-      push(overviewTracks, freeze(track));
+      const track = tracks[i];
+      // Keep the captured bytes on the bounded JS heap and parse only the lists a script reads.
+      const { devices, midiFx, clips } = track;
+      define(track, 'devices', { enumerable: true, get: () => readOverviewList(devices) });
+      define(track, 'midiFx', { enumerable: true, get: () => readOverviewList(midiFx) });
+      define(track, 'clips', { enumerable: true, get: () => readOverviewList(clips) });
+      freeze(track);
     }
-    return freeze({ ...getTransport(true), tracks: freeze(overviewTracks) });
+    return freeze({ ...getTransport(true), tracks: freeze(tracks) });
   };
   nota.get_transport = () => freeze(getTransport(false));
   nota.get_project_key = () => getProjectKey();
   nota.list_sections = () => getSections();
+  nota.list_midi_output_roles = () => reference('list_midi_output_roles', {});
   nota.get_group_link = args => getTrackFlag(args, true);
   nota.get_piano_fold = args => getTrackFlag(args, false);
   nota.get_track_input = args => getTrackInput('get_track_input', args);

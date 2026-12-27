@@ -337,6 +337,37 @@ fn listener_mixer_preview_restores_on_stop() {
     assert_eq!(session.document().manifest()["tracks"][0]["colorIndex"], -1);
 }
 
+#[cfg(unix)]
+#[test]
+fn listener_execution_budget_excludes_process_startup() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (scratch, _bundle, session) = bundle("script", "on('beat', () => nota.get_transport())");
+    let wrapper = scratch.path().join("slow-launch");
+    symlink(
+        env!("CARGO_BIN_EXE_ndms-script-host"),
+        scratch.path().join("worker"),
+    )
+    .unwrap();
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\n/bin/sleep 0.1 || exit 1\nexec ./worker\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let host = ScriptHost::new(&wrapper).unwrap();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let listener = host
+        .start_listeners(&session, &review, &inspect(&host, &session, &review))
+        .unwrap();
+    let run = listener
+        .prepare_event(&host, &session, "beat", json!({}))
+        .unwrap()
+        .unwrap();
+    host.execute(run, listener.cancellation()).unwrap();
+}
+
 #[test]
 fn stopped_or_over_budget_listener_cannot_apply_edits() {
     let (_scratch, _bundle, mut session) = bundle(
@@ -358,7 +389,8 @@ fn stopped_or_over_budget_listener_cannot_apply_edits() {
         .unwrap();
     assert!(matches!(
         host.execute(over_budget, listener.cancellation()),
-        Err(ScriptError::Rejected(_) | ScriptError::Timeout)
+        Err(ScriptError::Rejected(reason))
+            if reason == "interpreter work limit reached" || reason == "time limit reached"
     ));
     let run = listener
         .prepare_event(&host, &session, "beat", json!({}))

@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Project role conventions adapted from Nota DAW Team and contributors (2026).
+
+use std::collections::BTreeMap;
+
+use ndms_session::{MidiOutputRoleEdit, ProjectSession, SessionError, apply_midi_output_role_edit};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{project_view::Track, wire::Edit};
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MidiRoles {
+    rows: Option<Vec<Value>>,
+    followers: BTreeMap<u32, String>,
+    id_prefix: String,
+    next_id: usize,
+}
+
+impl MidiRoles {
+    pub(crate) fn capture(session: &ProjectSession, tracks: &[Track]) -> Self {
+        let manifest = session.document().manifest();
+        let stamp = session.stamp();
+        // An unavailable role list must not prevent an unrelated script from running.
+        let mut budget = crate::wire::MAX_RESPONSE / 4;
+        let saved: &[Value] = match &manifest["midiOutputRoles"] {
+            Value::Array(rows) => rows,
+            Value::Null => &[],
+            _ => return Self::default(),
+        };
+        let mut rows = Vec::new();
+        for row in saved {
+            let (Some(id), Some(name)) = (row["id"].as_str(), row["name"].as_str()) else {
+                return Self::default();
+            };
+            if id.len() + name.len() > budget {
+                return Self::default();
+            }
+            let configured = row["outputUid"].as_str().is_some_and(|uid| !uid.is_empty());
+            let role = json!({"id":id,"name":name,"configured":configured});
+            let Some(remaining) = budget.checked_sub(role.to_string().len() + 1) else {
+                return Self::default();
+            };
+            budget = remaining;
+            rows.push(role);
+        }
+        let mut followers = BTreeMap::new();
+        for (track, node) in tracks
+            .iter()
+            .zip(manifest["tracks"].as_array().into_iter().flatten())
+        {
+            if node["instrument"]["kind"] == 19
+                && let Some(role) = node["instrument"]["externalMidi"]["roleId"].as_str()
+                && !role.is_empty()
+            {
+                // Allow for JSON escaping and the numeric track key.
+                let Some(remaining) = budget.checked_sub(role.len() * 6 + 16) else {
+                    return Self::default();
+                };
+                budget = remaining;
+                followers.insert(track.id, role.to_owned());
+            }
+        }
+        Self {
+            rows: Some(rows),
+            followers,
+            id_prefix: format!(
+                "ndms-script-role-{:x}-{:x}-",
+                stamp.generation, stamp.revision
+            ),
+            next_id: 0,
+        }
+    }
+
+    pub(crate) fn forget_track(&mut self, track: u32) {
+        self.followers.remove(&track);
+    }
+
+    fn followed_role<'a>(&'a self, track: &Track) -> Option<&'a str> {
+        (track.instrument_kind == 19)
+            .then(|| self.followers.get(&track.id).map(String::as_str))
+            .flatten()
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn list(&self, tracks: &[Track]) -> Result<Vec<Value>, &'static str> {
+        let rows = self
+            .rows
+            .as_ref()
+            .ok_or("MIDI output role snapshot is unavailable")?;
+        let mut followers = BTreeMap::<_, Vec<_>>::new();
+        for track in tracks {
+            if let Some(role) = self.followed_role(track) {
+                followers
+                    .entry(role.to_ascii_lowercase())
+                    .or_default()
+                    .push(&track.name);
+            }
+        }
+        Ok(rows
+            .iter()
+            .filter_map(|role| {
+                let id = role["id"].as_str()?;
+                let used_by = followers.get(&id.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or_default();
+                let availability = if role["configured"] == true { "configured" } else { "unbound" };
+                Some(json!({"id":id,"name":role["name"],"availability":availability,"usedBy":used_by}))
+            })
+            .collect())
+    }
+
+    #[inline(never)]
+    pub(crate) fn stage(
+        &mut self,
+        tracks: &[Track],
+        edit: &Edit,
+    ) -> Result<Option<(MidiOutputRoleEdit, Value)>, &'static str> {
+        let (edit, reply) = match edit {
+            Edit::CreateMidiOutputRole { name } => {
+                let rows = self
+                    .rows
+                    .as_ref()
+                    .ok_or("MIDI output role snapshot is unavailable")?;
+                let id = loop {
+                    let id = format!("{}{}", self.id_prefix, self.next_id);
+                    self.next_id += 1;
+                    if !rows.iter().any(|row| id_matches(row, &id))
+                        && !self
+                            .followers
+                            .values()
+                            .any(|role| role.eq_ignore_ascii_case(&id))
+                    {
+                        break id;
+                    }
+                };
+                let reply = json!(id);
+                (
+                    MidiOutputRoleEdit::Create {
+                        id,
+                        name: name.clone(),
+                    },
+                    reply,
+                )
+            }
+            Edit::RenameMidiOutputRole { role, name } => (
+                MidiOutputRoleEdit::Rename {
+                    id: self.find(role)?,
+                    name: name.clone(),
+                },
+                Value::Null,
+            ),
+            Edit::DeleteMidiOutputRole { role } => (
+                MidiOutputRoleEdit::Delete {
+                    id: self.find(role)?,
+                },
+                Value::Null,
+            ),
+            _ => return Ok(None),
+        };
+        let tracks = match &edit {
+            MidiOutputRoleEdit::Delete { id }
+                if tracks
+                    .iter()
+                    .filter_map(|track| self.followed_role(track))
+                    .any(|role| role.eq_ignore_ascii_case(id)) =>
+            {
+                json!([{"instrument":{"kind":19,"externalMidi":{"roleId":id}}}])
+            }
+            _ => json!([]),
+        };
+        // The same validator runs against the full manifest at commit.
+        let mut projection = json!({"midiOutputRoles": self.rows.take(), "tracks": tracks});
+        let applied = apply_midi_output_role_edit(&mut projection, &edit);
+        self.rows = projection["midiOutputRoles"]
+            .as_array_mut()
+            .map(std::mem::take);
+        applied.map_err(|error| match error {
+            SessionError::InvalidEdit(reason) => reason,
+            _ => "invalid project MIDI output roles",
+        })?;
+        Ok(Some((edit, reply)))
+    }
+
+    fn find(&self, role: &str) -> Result<String, &'static str> {
+        let rows = self
+            .rows
+            .as_ref()
+            .ok_or("MIDI output role snapshot is unavailable")?;
+        if role.is_empty() {
+            return Err("invalid MIDI output role identifier");
+        }
+        let folded = role.to_lowercase();
+        let by_name = |row: &Value| {
+            row["name"]
+                .as_str()
+                .is_some_and(|name| name.to_lowercase() == folded)
+        };
+        // Nota resolves exact IDs before names. Accept a folded ID only as a fallback.
+        let exact = rows.iter().any(|row| row["id"] == role);
+        let use_name = !exact && rows.iter().any(by_name);
+        let mut matches = rows.iter().filter(|row| {
+            if exact {
+                row["id"] == role
+            } else if use_name {
+                by_name(row)
+            } else {
+                id_matches(row, role)
+            }
+        });
+        let row = matches.next().ok_or("unknown MIDI output role")?;
+        if matches.next().is_some() {
+            return Err("ambiguous MIDI output role");
+        }
+        row["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("invalid MIDI output role identifier")
+    }
+}
+
+fn id_matches(row: &Value, id: &str) -> bool {
+    row["id"]
+        .as_str()
+        .is_some_and(|saved| saved.eq_ignore_ascii_case(id))
+}

@@ -175,7 +175,7 @@ fn caught_malformed_or_unauthorized_writes_reject_the_run() {
         (
             "change",
             "{device, values: {gain: 2}}",
-            "device changes require raw parameter edits",
+            "invalid built-in device parameter edit",
         ),
         (
             "change",
@@ -257,4 +257,110 @@ fn a_stale_parameter_run_cannot_write_to_a_reordered_chain() {
     ));
     assert_eq!(session.document().manifest(), &reordered);
     assert_eq!(session.stamp(), stamp);
+}
+
+#[test]
+fn eq3_profile_is_available_to_scripts_and_commits_as_one_edit() {
+    let host = host();
+    let mut session = session(json!([{"type":0,"devices":[
+        {"builtinKind":16,"params":[0.2,0.3,0.9,1,0,0,1,1,0,0.5,1]}
+    ]}]));
+    let original = session.document().manifest().clone();
+    let source = r#"
+        tool({can: 'change', run() {
+            const device = {track: nota.get_overview().tracks[0].id, chain: 'audio'};
+            const desc = nota.describe_device({device, offset: 8, limit: 1});
+            const edit = nota.set_device_params({
+                device,
+                values: {range: ' classic ', lowDb: -100, lowMidHz: 1800, midHighHz: 600,
+                         slope: 48, outputDb: -100, highKill: true},
+                raw: [{index: 5, value: 0}]
+            });
+            const rawOnly = nota.set_device_params({device, raw: [{index: 5, value: 0}]});
+            const again = nota.set_device_params({device, values: {lowDb: -5}});
+            const after = nota.get_device_state({device, raw: true});
+            const r = after.readouts;
+            return {
+                profile: desc.identity.profile,
+                version: desc.profile.version,
+                control: desc.parameters[0].name,
+                supported: desc.profile.values.map(({name}) => name),
+                frequencies: [r.lowMidHz, r.midHighHz],
+                range: r.range, slope: r.slopeDbPerOct, output: r.outputDb,
+                gains: r.bands.map(band => band.gainDb),
+                kills: r.bands.map(band => band.killed),
+                clamped: edit.readouts.bands[0].gainDb,
+                valuesOnly: edit.parameters === null && rawOnly.parameters === null,
+                readback: again.readouts.summary === r.summary,
+                spectrum: r.spectrumValid,
+                normalizedLow: after.parameters[0].value
+            };
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "profile":"nota-eq-3","version":1,"control":"Slope",
+            "supported":["lowDb","midDb","highDb","lowKill","midKill","highKill","lowMidHz","midHighHz","slope","outputDb","range"],
+            "frequencies":[300,600],"range":"Classic","slope":48,"output":-24,
+            "gains":[-5,-15,3],"kills":[true,false,false],"clamped":-15,
+            "valuesOnly":true,"readback":true,"spectrum":false,
+            "normalizedLow":f64::from(1_f32 / 3.)
+        })
+    );
+    let params = &session.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert_eq!(params[0], result.result["normalizedLow"]);
+    assert_eq!(params[8], 1.0);
+    assert_eq!(params[10], 0.0);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn eq3_invalid_named_or_raw_arguments_reject_the_script_run() {
+    let host = host();
+    let session = session(json!([{"type":0,"devices":[{"builtinKind":16}]}]));
+    let original = session.document().manifest().clone();
+    let stamp = session.stamp();
+    for invalid in [
+        "{values: {lowDb: -5, slope: 36}}",
+        "{values: {lowDb: -5, range: 'Other'}}",
+        "{values: {lowDb: -5, highKill: 1}}",
+        "{values: {lowDb: NaN, highKill: true}}",
+        "{values: {midDb: Infinity, lowKill: true}}",
+        "{values: {midHighHz: -Infinity, outputDb: 1}}",
+        "{values: {lowDb: -5}, raw: [{index: 9, value: 2}]}",
+    ] {
+        let source = format!(
+            r#"
+            tool({{can: 'change', run() {{
+                const device = {{track: nota.get_overview().tracks[0].id, chain: 'audio'}};
+                nota.set_device_params({{device, values: {{highDb: -5}}}});
+                try {{ nota.set_device_params({{device, ...{invalid}}}); }}
+                catch (error) {{
+                    if (error.name !== 'NotaError' || error.tool !== 'set_device_params') throw error;
+                }}
+            }}}});
+        "#
+        );
+        host.approve(Fingerprint::of(&source).unwrap());
+        let run = host.prepare(&session, &source, json!({})).unwrap();
+        assert!(
+            matches!(
+                host.execute(run, &Cancellation::default()),
+                Err(ScriptError::Rejected(message)) if message == "invalid built-in device parameter edit"
+            ),
+            "{invalid}"
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+    }
 }

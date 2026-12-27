@@ -21,6 +21,7 @@ pub(crate) const MAX_DEVICE_PARAMETERS: usize = 8192;
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectView {
     pub tracks: Vec<Track>,
+    pub(crate) midi_roles: crate::midi_roles::MidiRoles,
     pub(crate) sidechains: crate::sidechains::Sidechains,
     pub transport: Transport,
     pub tempo_automated: bool,
@@ -70,7 +71,62 @@ pub(crate) struct Track {
     pub sends: [f64; RETURN_BUSES],
 }
 
+#[cfg(feature = "worker")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverviewTrack<'a> {
+    id: u32,
+    name: &'a str,
+    color_index: i32,
+    volume: f64,
+    pan: f64,
+    muted: bool,
+    soloed: bool,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    group_id: i64,
+    instrument_kind: i32,
+    instrument_off: bool,
+    devices: OverviewList,
+    midi_fx: OverviewList,
+    clips: OverviewList,
+}
+
+#[cfg(feature = "worker")]
+type OverviewList = (Option<String>, Option<&'static str>);
+
+#[cfg(feature = "worker")]
+fn overview_list(items: Result<impl Serialize, &'static str>) -> serde_json::Result<OverviewList> {
+    match items {
+        Ok(items) => Ok((Some(serde_json::to_string(&items)?), None)),
+        Err(reason) => Ok((None, Some(reason))),
+    }
+}
+
 impl Track {
+    #[cfg(feature = "worker")]
+    pub(crate) fn overview(
+        &self,
+        arrangement: &crate::arrangement::Arrangement,
+    ) -> serde_json::Result<OverviewTrack<'_>> {
+        Ok(OverviewTrack {
+            id: self.id,
+            name: &self.name,
+            color_index: self.color_index,
+            volume: self.volume,
+            pan: self.pan,
+            muted: self.muted,
+            soloed: self.soloed,
+            kind: &self.kind,
+            group_id: self.group_id,
+            instrument_kind: self.instrument_kind,
+            instrument_off: self.instrument_off,
+            devices: overview_list(self.audio_devices.list(false))?,
+            midi_fx: overview_list(self.midi_effects.list(true))?,
+            clips: overview_list(arrangement.clips(self.id))?,
+        })
+    }
+
     pub(crate) fn new(id: u32, track: &Value, track_at: impl FnOnce(usize) -> Option<u32>) -> Self {
         let instrument = (track["type"].as_u64() == Some(1)).then(|| &track["instrument"]);
         Self {
@@ -499,13 +555,14 @@ impl ProjectView {
     pub(crate) fn stage_device_parameters(
         &mut self,
         address: DeviceAddress,
+        named: &Value,
         raw: &mut Value,
     ) -> Result<Value, String> {
         self.stage_rhythm_raw_parameters(address)?;
         self.stage_twin_raw_parameters(address)?;
         let live = self.transport.playing;
         let device = self.parameter_device_mut(address)?;
-        let changes = device.parameter_view(address.chain)?.parse(raw)?;
+        let changes = device.parameter_view(address.chain)?.parse(named, raw)?;
         let values = device
             .parameters
             .as_mut()
@@ -517,7 +574,7 @@ impl ProjectView {
             };
         }
         let update_loop = address.chain == DeviceKind::Instrument && device.kind == 1;
-        let result = device.parameter_view(address.chain)?.state(true, live);
+        let result = device.parameter_view(address.chain)?.edit_result(live);
         if update_loop
             && let Some((_, value)) = changes.iter().rfind(|(index, _)| *index == 7)
             && let Some(sample) = self.sample_infos.get_mut(&address.track)
