@@ -112,6 +112,32 @@ struct Card<'a> {
 impl DeviceEditor {
     pub(crate) const MCP_PLUGINS_AVAILABLE: bool = false;
 
+    pub(crate) fn has_plugin_editor(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn begin_project_snapshot(
+        &mut self,
+        _session: &ProjectSession,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    pub(crate) fn poll_project_snapshot(
+        &mut self,
+        _ctx: &egui::Context,
+        _session: Option<&mut ProjectSession>,
+    ) -> std::task::Poll<Result<bool, String>> {
+        unreachable!("plug-in editors are unavailable on this platform")
+    }
+
+    pub(crate) fn finish_project_snapshot(
+        &mut self,
+        _session: Option<&ProjectSession>,
+        _captured: bool,
+    ) {
+    }
+
     pub(crate) fn editor_input(
         &mut self,
         _ctx: &egui::Context,

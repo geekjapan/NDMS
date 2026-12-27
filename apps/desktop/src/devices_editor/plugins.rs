@@ -19,6 +19,9 @@ use crate::{mixer, playback::installed_worker as worker, theme};
 
 mod binaries;
 mod mcp;
+mod project_save;
+
+use project_save::{Capture, Snapshot};
 
 use binaries::BinaryInspector;
 
@@ -47,6 +50,8 @@ struct ActiveEditor {
     request: SyncSender<HostCommand>,
     events: Receiver<HostEvent>,
     phase: Phase,
+    capture: Option<Capture>,
+    snapshot: Option<Snapshot>,
     mcp: Option<HostRequest>,
     parameters: Vec<(ParameterInfo, f32)>,
     claims: Vec<i32>,
@@ -72,6 +77,7 @@ enum Phase {
     Parameters(NativeWindow),
     Saving,
     Closing,
+    CaptureFailed,
 }
 
 #[derive(PartialEq, Eq)]
@@ -85,7 +91,8 @@ enum HostCommand {
     Claims(u64, Vec<i32>),
     Reopen,
     SetParameter { id: u32, value: f32 },
-    Save,
+    Save(Option<Vec<(u32, f32)>>),
+    Snapshot(Option<Snapshot>, SyncSender<project_save::SnapshotReply>),
     Close,
 }
 
@@ -128,6 +135,9 @@ impl super::DeviceEditor {
         let requested = claims.as_ref().map_or(&[][..], |keys| keys.as_slice());
         if visible {
             ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if editor.capture.is_some() {
+            return None;
         }
         if requested != editor.claims {
             editor.keys.clear();
@@ -188,7 +198,13 @@ impl PluginInspector {
         ctx: &Context,
         session: Option<&ProjectSession>,
     ) -> Option<DeviceEditorEdit> {
-        self.binaries.poll(ctx, session);
+        if self
+            .editor
+            .as_ref()
+            .is_none_or(|editor| editor.capture.is_none())
+        {
+            self.binaries.poll(ctx, session);
+        }
         let generation = session.map(|session| session.stamp().generation);
         self.allowed
             .retain(|(approved, _), _| Some(*approved) == generation);
@@ -253,6 +269,9 @@ impl PluginInspector {
             return None;
         }
 
+        if editor.phase == Phase::CaptureFailed {
+            return None;
+        }
         let device = editor.target.device;
         let stamp = session.expect("editor target requires a session").stamp();
         let event = editor.events.try_recv();
@@ -271,7 +290,9 @@ impl PluginInspector {
                 if !open {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                if !matches!(editor.phase, Phase::Saving | Phase::Closing) {
+                if !matches!(editor.phase, Phase::Saving | Phase::Closing)
+                    && (open || editor.phase != Phase::Opening)
+                {
                     editor.phase = if !editor.parameters.is_empty() {
                         Phase::Parameters(if open {
                             NativeWindow::Open
@@ -347,8 +368,7 @@ impl PluginInspector {
                 None
             }
             Ok(HostEvent::Failed(error)) => {
-                self.notice = Some((device, error));
-                self.editor = None;
+                self.editor_failed(device, error);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 None
             }
@@ -358,11 +378,23 @@ impl PluginInspector {
             }
             Err(TryRecvError::Disconnected) => {
                 editor.finish_mcp(Err(HostRequestError::Failed), stamp);
-                self.notice = Some((device, "The plug-in editor stopped.".into()));
-                self.editor = None;
+                self.editor_failed(device, "The plug-in editor stopped.".into());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 None
             }
+        }
+    }
+
+    fn editor_failed(&mut self, device: DeviceId, error: String) {
+        self.notice = Some((device, error));
+        if let Some(editor) = self
+            .editor
+            .as_mut()
+            .filter(|editor| editor.capture.is_some())
+        {
+            editor.phase = Phase::CaptureFailed;
+        } else {
+            self.editor = None;
         }
     }
 
@@ -475,10 +507,23 @@ impl PluginInspector {
                 ui.label(theme::secondary("Another plug-in editor is open."));
                 return;
             }
-            ui.label(theme::secondary(
-                "Save plug-in settings to apply changes to the project.",
-            ));
+            if editor.capture.is_some() {
+                ui.spinner();
+                ui.label(theme::secondary(
+                    "Reading plug-in settings for project save…",
+                ));
+                return;
+            }
             match editor.phase {
+                Phase::CaptureFailed => {
+                    if ui
+                        .button("Dismiss editor and discard its unsaved settings")
+                        .clicked()
+                    {
+                        self.editor = None;
+                        self.notice = None;
+                    }
+                }
                 Phase::Opening => {
                     ui.spinner();
                     ui.label(theme::secondary("Opening isolated editor…"));
@@ -497,6 +542,7 @@ impl PluginInspector {
                     }));
                 }
                 Phase::EditorOpen | Phase::EditorClosed | Phase::Parameters(_) => {
+                    ui.label(theme::secondary("Project Save includes these settings."));
                     let can_open_window = supports_native_editor(plugin)
                         && matches!(
                             editor.phase,
@@ -537,7 +583,15 @@ impl PluginInspector {
                         });
                     }
                     if ui.button("Save plug-in settings").clicked()
-                        && editor.request.try_send(HostCommand::Save).is_ok()
+                        && editor
+                            .request
+                            .try_send(HostCommand::Save(
+                                editor
+                                    .snapshot
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.values.clone()),
+                            ))
+                            .is_ok()
                     {
                         editor.phase = Phase::Saving;
                     }
@@ -687,6 +741,8 @@ fn start_editor(
         request,
         events,
         phase: Phase::Opening,
+        capture: None,
+        snapshot: None,
         mcp: None,
         parameters: Vec::new(),
         claims: Vec::new(),
@@ -723,6 +779,14 @@ fn automation_parameters(session: &ProjectSession, target: &Target) -> Vec<u32> 
         .collect()
 }
 
+fn editor_worker() -> Result<std::path::PathBuf, String> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(path) = std::env::var_os("NDMS_TEST_PLUGIN_HOST") {
+        return Ok(path.into());
+    }
+    worker("ndms-plugin-host")
+}
+
 fn run_editor(
     doc: &ProjectDocument,
     target: &Target,
@@ -742,7 +806,7 @@ fn run_editor(
         let _ = event.send(HostEvent::Closed);
         return Ok(());
     }
-    let worker = worker("ndms-plugin-host")?;
+    let worker = editor_worker()?;
     let mut host = match binary {
         Some(binary) if native_first => {
             PluginHost::open_binary_for_editor(&worker, plugin, binary, 48_000, WORKER_TIMEOUT)
@@ -754,8 +818,8 @@ fn run_editor(
         }
     }
     .map_err(|error| error.to_string())?;
-    if let Some(state) = initial {
-        host.restore_state(&state)
+    if let Some(state) = &initial {
+        host.restore_state(state)
             .map_err(|error| error.to_string())?;
     }
     if open_cancelled(&commands) {
@@ -770,6 +834,10 @@ fn run_editor(
             Some((id, value))
         })
         .collect();
+    let initial_snapshot = initial.map(|state| Snapshot {
+        state,
+        values: before.clone(),
+    });
     let mut open = false;
     let initial_event = if binary.is_some() && !native_first {
         HostEvent::Parameters {
@@ -827,9 +895,36 @@ fn run_editor(
                     break;
                 }
             }
-            Ok(HostCommand::Save) => {
+            Ok(HostCommand::Snapshot(applied, reply)) => {
+                let mut closed_native = false;
+                let result = (|| {
+                    if open {
+                        host.close_editor().map_err(|error| error.to_string())?;
+                        open = false;
+                        closed_native = true;
+                        if event.send(HostEvent::Window { open }).is_err() {
+                            return Err("The desktop plug-in editor stopped.".into());
+                        }
+                    }
+                    Snapshot::read(
+                        &mut host,
+                        applied.as_ref().or(initial_snapshot.as_ref()),
+                        &before,
+                    )
+                })();
+                let _ = reply.send(project_save::SnapshotReply {
+                    closed_native,
+                    result,
+                });
+            }
+            Ok(HostCommand::Save(applied)) => {
+                if open {
+                    host.close_editor().map_err(|error| error.to_string())?;
+                }
                 let state = host.save_state().map_err(|error| error.to_string())?;
-                let changed = before
+                let changed = applied
+                    .as_deref()
+                    .unwrap_or(&before)
                     .iter()
                     .filter_map(|&(id, original)| {
                         host.parameter(id)

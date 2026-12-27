@@ -8,6 +8,7 @@ mod declaration;
 mod device_move;
 mod effect_rack;
 mod exchange;
+mod factory_kits;
 mod factory_presets;
 mod insert_macros;
 mod instrument_macros;
@@ -38,6 +39,7 @@ pub use bundle::{
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+mod theme;
 mod track_inputs;
 mod track_instrument;
 mod track_order;
@@ -54,7 +56,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ndms_session::{Command, ProjectSession, SessionError, Stamp, TrackId, TrackReservation};
+use ndms_session::{
+    Command, CommandSnapshot, EditPreview, ProjectSession, SessionError, Stamp, TrackId,
+    TrackReservation,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -579,6 +584,7 @@ impl ScriptHost {
         });
         let midi_roles = midi_roles::MidiRoles::capture(session, &views);
         Ok(ScriptRun {
+            kit_source: matches!(mode, RunMode::Run).then(|| session.command_snapshot()),
             request: Request {
                 mode,
                 source: code,
@@ -601,9 +607,11 @@ impl ScriptHost {
                     rhythms,
                     sample_infos,
                     shared_versions: None,
+                    shared_appearance: None,
                     shared_samples: None,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
+                    instrument_copy_bytes: 0,
                     tempo_override_requested: false,
                     initial_tempo_curve: session.tempo_automated() || session.tempo_overridden(),
                 },
@@ -618,6 +626,7 @@ impl ScriptHost {
             review,
             event_permit: None,
             version_publication: None,
+            appearance_publication: None,
             sample_publication: None,
         })
     }
@@ -629,6 +638,7 @@ impl ScriptHost {
                 return Err(ScriptError::Cancelled);
             }
             project_history::check(run.version_publication.as_deref())?;
+            theme::check(run.appearance_publication.as_deref())?;
             sample_info::publication::check(run.sample_publication.as_deref())?;
             check_approval(
                 &self.approvals.lock().unwrap(),
@@ -673,6 +683,7 @@ impl ScriptHost {
         let mut ids = run.ids;
         let mut reserved = run.reserved.into_iter();
         let mut commands = Vec::with_capacity(output.edits.len());
+        let mut staged_kit_pads = 0;
         for mut edit in output.edits {
             project.sidechains.observe_edit(&edit);
             if let Some((edit, _)) = project
@@ -702,6 +713,28 @@ impl ScriptHost {
                     })
                     .map_err(ScriptError::Input)?;
                 staged.append_commands(&mut ids, reservation, &mut commands)?;
+            } else if let Some(kit) =
+                factory_kits::KitTrack::from_edit(&edit).map_err(ScriptError::Input)?
+            {
+                if !matches!(run.request.mode, RunMode::Run) {
+                    return Err(ScriptError::Input(
+                        "factory kit creation requires a local tool run",
+                    ));
+                }
+                let (track, reservation) = reserved
+                    .next()
+                    .ok_or(ScriptError::Input("track creation exceeds its limit"))?;
+                kit.stage(&mut project, &mut arrangement, track, &mut staged_kit_pads)
+                    .map_err(ScriptError::Input)?;
+                check()?;
+                let prepared = kit.recipe.prepare(|| check().is_err());
+                check()?;
+                ids.push((track, reservation.id()));
+                commands.push(Command::CreateReservedFactoryKitTrack {
+                    reservation,
+                    rhythm: kit.rhythm,
+                    kit: prepared?,
+                });
             } else if let Some((kind, name)) = edit.new_track() {
                 let (public_id, reservation) = reserved
                     .next()
@@ -790,7 +823,7 @@ impl ScriptHost {
                 project.sidechains.device_edit(track_id, action);
                 commands.push(edit.command(&ids)?);
             } else if let Some((transfer, _)) = edit
-                .stage_device_move(&mut project)
+                .stage_device_move(&mut project, &mut arrangement)
                 .map_err(ScriptError::Input)?
             {
                 commands.push(transfer.command(&ids)?);
@@ -987,7 +1020,20 @@ impl ScriptHost {
                 return Err(ScriptError::Input("too many staged commands"));
             }
         }
+        // Kit previewing verifies WAVs and serializes rack state. Keep both off the UI thread.
+        let prepared = if staged_kit_pads == 0 {
+            None
+        } else {
+            check()?;
+            let source = run.kit_source.ok_or(ScriptError::Input(
+                "factory kit creation requires a local tool run",
+            ))?;
+            let preview = source.preview(&commands)?;
+            check()?;
+            Some(preview)
+        };
         Ok(StagedRun {
+            prepared,
             destructive_operations,
             commands,
             stamp: run.stamp,
@@ -996,6 +1042,7 @@ impl ScriptHost {
             review: run.review,
             event_permit: run.event_permit,
             version_publication: run.version_publication,
+            appearance_publication: run.appearance_publication,
             sample_publication: run.sample_publication,
             mode: run.request.mode,
             cancel: cancel.clone(),
@@ -1086,6 +1133,7 @@ impl ScriptHost {
         transport: Option<ScriptTransport>,
     ) -> Result<RunResult, ScriptError> {
         self.verify_staged(&staged, cancel)?;
+        let mut staged = staged;
         project_history::check(staged.version_publication.as_deref())?;
         if transport.is_none_or(|live| live.playing)
             && staged
@@ -1100,13 +1148,17 @@ impl ScriptHost {
         if let Some(review) = &staged.review {
             review.verify_session(session)?;
         }
-        let preview = session.preview(staged.stamp, &staged.commands)?;
+        let preview = match staged.prepared.take() {
+            Some(preview) => preview,
+            None => session.preview(staged.stamp, &staged.commands)?,
+        };
         let cancelled = cancel.0.lock().unwrap();
         if *cancelled {
             return Err(ScriptError::Cancelled);
         }
         let approvals = self.approvals.lock().unwrap();
         check_approval(&approvals, staged.fingerprint, &staged.approval)?;
+        theme::check(staged.appearance_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
         let stamp = if staged
             .commands
@@ -1181,6 +1233,7 @@ pub enum ScriptSessionSelection {
 }
 
 pub struct ScriptRun {
+    kit_source: Option<CommandSnapshot>,
     request: Request,
     stamp: Stamp,
     fingerprint: Fingerprint,
@@ -1190,6 +1243,7 @@ pub struct ScriptRun {
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
+    appearance_publication: Option<theme::PublicationCheck>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
 }
 
@@ -1240,10 +1294,12 @@ impl ScriptRun {
 }
 
 pub struct StagedRun {
+    prepared: Option<EditPreview>,
     destructive_operations: Vec<&'static str>,
     commands: Vec<Command>,
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
+    appearance_publication: Option<theme::PublicationCheck>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
     review: Option<BundleScript>,
     mode: RunMode,

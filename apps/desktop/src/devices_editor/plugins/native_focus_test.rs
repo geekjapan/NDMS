@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command as XCommand,
     sync::mpsc::{Receiver, Sender},
     thread,
@@ -12,17 +12,22 @@ use ndms_project::ProjectDocument;
 use ndms_session::{DeviceKind, TrackKind};
 use winit::platform::x11::EventLoopBuilderExtX11;
 
-use super::super::{HostCommand, Phase, Target, worker};
+use super::super::{HostCommand, Phase, Target, editor_worker};
 use super::{BinaryFormat, BinaryInspector};
-use crate::devices_editor::DeviceEditor;
+use crate::devices_editor::{DeviceEditor, read_hosted_state};
+use crate::{Action, Desktop, Modal, Transition};
 use eframe::egui::{self, Context};
-use ndms_plugins::{EditorKeyEvent, PluginDescriptor, PluginId, StagedBinary};
+use ndms_plugins::{
+    ApprovedBinary, BLOCK_FRAMES, EditorKeyEvent, PluginDescriptor, PluginHost, PluginId,
+    StagedBinary,
+};
 use ndms_session::{Command, ProjectSession};
 use std::{
     collections::HashMap,
     sync::mpsc::{self, TryRecvError},
 };
 
+const PLUGIN: PluginId = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
 const WAIT: Duration = Duration::from_secs(5);
 const PARENT: &str = "NDMS native focus parent";
 const OTHER: &str = "NDMS native focus other window";
@@ -34,15 +39,8 @@ const RECEIVED: &str = "NDMS editor fixture - Key received";
 #[test]
 #[ignore = "requires private Xvfb with Openbox, xdotool, and the self-built VST3 editor"]
 fn native_editor_routes_keys_and_restores_parent_focus() {
-    assert_eq!(std::env::var("NDMS_TEST_XVFB").as_deref(), Ok("1"));
-    assert!(std::env::var_os("DISPLAY").is_some(), "start private Xvfb");
-    let path =
-        PathBuf::from(std::env::var_os("NDMS_TEST_VST3_EDITOR").expect("self-built fixture"));
-    let binary = StagedBinary::stage(BinaryFormat::Vst3, &path)
-        .unwrap()
-        .approve();
-    worker("ndms-plugin-host").unwrap();
-    let plugin = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+    let binary = fixture_binary();
+    editor_worker().unwrap();
     let mut session = ProjectSession::new(ProjectDocument::new());
     session
         .apply(
@@ -60,36 +58,12 @@ fn native_editor_routes_keys_and_restores_parent_focus() {
             &[Command::InsertHostedPlugin {
                 track,
                 index: 0,
-                plugin_id: plugin,
+                plugin_id: PLUGIN,
             }],
         )
         .unwrap();
-    let generation = session.stamp().generation;
-    let target = Target {
-        track,
-        device: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
-        generation,
-        reference: None,
-        plugin,
-        binary: Some(binary.clone()),
-    };
     let mut devices = DeviceEditor::default();
-    devices.plugins.binaries = BinaryInspector {
-        generation: Some(generation),
-        approved: HashMap::from([(
-            plugin,
-            (
-                PluginDescriptor {
-                    instrument: false,
-                    id: plugin,
-                    name: "NDMS VST3 Gain".into(),
-                    version: 1,
-                },
-                binary,
-            ),
-        )]),
-        ..Default::default()
-    };
+    let target = approve_fixture(&mut devices, &session, 0, &binary);
 
     let (open, requests) = mpsc::channel();
     let (observed, input) = mpsc::channel();
@@ -117,6 +91,189 @@ fn native_editor_routes_keys_and_restores_parent_focus() {
     );
     result.unwrap();
     driver.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires private Xvfb with Openbox, xdotool, and the self-built VST3 editor"]
+fn project_save_as_restores_native_vst3_editor_state() {
+    let binary = fixture_binary();
+    let host = editor_worker().unwrap();
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let source = root.path().join("Source.nota");
+    let copy = root.path().join("Copy.nota");
+    let final_copy = root.path().join("Saved before leaving.nota");
+    let mut session = ProjectSession::new(crate::project_template::new());
+    let track = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertHostedPlugin {
+                track,
+                index: 0,
+                plugin_id: PLUGIN,
+            }],
+        )
+        .unwrap();
+    let document = ndms_storage::save_as(session.document(), &source).unwrap();
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(document, &ctx);
+    app.update_save_location(false);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let target = approve_fixture(&mut app.device_editor, session, 1, &binary);
+    let generation = session.stamp().generation;
+    app.device_editor.plugins.pending_open = Some((target, true));
+
+    let pid = click_fixture(&mut app, &ctx);
+    crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(copy.clone()));
+    app.dispatch(Action::SaveAs { version: false }, &ctx);
+    finish_save(&mut app, &ctx, &copy, &source);
+    assert_eq!(app.path(), Some(copy.as_path()));
+    assert!(!app.workspace.as_ref().unwrap().session.is_dirty());
+    assert!(
+        ProjectDocument::open(&source).unwrap().manifest()["tracks"][1]["devices"][0]["state"]
+            .is_null()
+    );
+
+    let mut restored = PluginHost::open_binary(&host, PLUGIN, &binary, 48_000, WAIT).unwrap();
+    assert_eq!(restored.parameter(0).unwrap(), 0.5);
+    assert_saved_gain(&mut restored, &copy, 0.25);
+
+    let reopened_pid = click_fixture(&mut app, &ctx);
+    app.request_transition(Transition::New, &ctx);
+    let Some(Modal::Changes(transition)) = app.modal.take() else {
+        panic!("leaving should offer to save the current editor settings");
+    };
+    crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(final_copy.clone()));
+    app.save_as(&ctx, false, Some(transition));
+    finish_save(&mut app, &ctx, &final_copy, &copy);
+    assert!(app.path().is_none());
+    assert_ne!(
+        app.workspace.as_ref().unwrap().session.stamp().generation,
+        generation
+    );
+    assert_saved_gain(&mut restored, &final_copy, 0.75);
+    assert_saved_gain(&mut restored, &copy, 0.25);
+    restored.close().unwrap();
+
+    app.device_editor.poll_plugin(
+        &ctx,
+        app.workspace.as_ref().map(|workspace| &workspace.session),
+    );
+    assert!(!app.device_editor.has_plugin_editor());
+    wait_for("native editor workers to exit", || {
+        (!pid.exists() && !reopened_pid.exists()).then_some(())
+    });
+    assert!(find_window(EDITOR).is_none());
+}
+
+fn fixture_binary() -> ApprovedBinary {
+    assert_eq!(std::env::var("NDMS_TEST_XVFB").as_deref(), Ok("1"));
+    assert!(std::env::var_os("DISPLAY").is_some(), "start private Xvfb");
+    let path =
+        PathBuf::from(std::env::var_os("NDMS_TEST_VST3_EDITOR").expect("self-built fixture"));
+    StagedBinary::stage(BinaryFormat::Vst3, &path)
+        .unwrap()
+        .approve()
+}
+
+fn approve_fixture(
+    devices: &mut DeviceEditor,
+    session: &ProjectSession,
+    track_index: usize,
+    binary: &ApprovedBinary,
+) -> Target {
+    let track = session.track_id(track_index).unwrap();
+    let generation = session.stamp().generation;
+    devices.plugins.binaries = BinaryInspector {
+        generation: Some(generation),
+        approved: HashMap::from([(
+            PLUGIN,
+            (
+                PluginDescriptor {
+                    instrument: false,
+                    id: PLUGIN,
+                    name: "NDMS VST3 Gain".into(),
+                    version: 1,
+                },
+                binary.clone(),
+            ),
+        )]),
+        ..Default::default()
+    };
+    Target {
+        track,
+        device: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        generation,
+        reference: None,
+        plugin: PLUGIN,
+        binary: Some(binary.clone()),
+    }
+}
+
+fn click_fixture(app: &mut Desktop, ctx: &Context) -> PathBuf {
+    wait_for("desktop to observe the native editor", || {
+        poll_editor(app, ctx);
+        app.device_editor
+            .plugins
+            .editor
+            .as_ref()
+            .filter(|editor| editor.phase == Phase::EditorOpen)
+            .map(|_| ())
+    });
+    let editor = wait_window(EDITOR);
+    let pid: u32 = xdotool(&["getwindowpid", &editor]).parse().unwrap();
+    assert_ne!(pid, std::process::id());
+    let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+    assert!(proc_entry.exists());
+    let child = wait_window(CHILD);
+    xdotool(&["windowactivate", &editor]);
+    xdotool(&["windowfocus", &child]);
+    wait_focus(&child);
+    xdotool(&["mousemove", "--window", &child, "70", "45", "click", "1"]);
+    // The fixture renames the child after processing the key queued after the click.
+    xdotool(&["key", "a"]);
+    assert_eq!(wait_window(RECEIVED), child);
+    proc_entry
+}
+
+fn poll_editor(app: &mut Desktop, ctx: &Context) {
+    let edit = app.device_editor.poll_plugin(
+        ctx,
+        app.workspace.as_ref().map(|workspace| &workspace.session),
+    );
+    assert!(edit.is_none(), "project save must capture the native edit");
+    if let Some((_, notice)) = &app.device_editor.plugins.notice {
+        panic!("{notice}");
+    }
+}
+
+fn finish_save(app: &mut Desktop, ctx: &Context, new_copy: &Path, previous: &Path) {
+    assert!(app.pending_project_save.is_some());
+    assert!(!new_copy.exists());
+    assert_eq!(app.path(), Some(previous));
+    wait_for("desktop to finish the asynchronous save", || {
+        poll_editor(app, ctx);
+        app.tick_project_save(ctx);
+        if let Some(notice) = &app.notice {
+            assert!(!notice.error, "{}", notice.message);
+        }
+        app.pending_project_save.is_none().then_some(())
+    });
+}
+
+fn assert_saved_gain(host: &mut PluginHost, path: &Path, gain: f32) {
+    let doc = ProjectDocument::open(path).unwrap();
+    let reference = doc.manifest()["tracks"][1]["devices"][0]["state"]
+        .as_str()
+        .unwrap();
+    host.restore_state(&read_hosted_state(&doc, PLUGIN, reference).unwrap())
+        .unwrap();
+    assert_eq!(host.parameter(0).unwrap(), gain);
+    assert_eq!(
+        host.process(&[[1.0, -0.5]; BLOCK_FRAMES], &[]).unwrap(),
+        [[gain, -gain * 0.5]; BLOCK_FRAMES]
+    );
 }
 
 #[derive(Debug, PartialEq, Eq)]

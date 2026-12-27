@@ -1109,10 +1109,11 @@ fn transfer_device(
     let kind = match args["chain"].as_str() {
         Some("audio") => DeviceKind::Audio,
         Some("midi") => DeviceKind::Midi,
-        Some("instrument") => return Err("Instrument track transfers are unavailable".into()),
+        Some("instrument") => DeviceKind::Instrument,
         _ => return Err("chain must be audio, midi, or instrument".into()),
     };
-    let slot = index(args, "index")?;
+    let instrument = kind == DeviceKind::Instrument;
+    let slot = if instrument { 0 } else { index(args, "index")? };
     let device = session
         .device_id(source, kind, slot)
         .ok_or("Unknown source device")?;
@@ -1121,21 +1122,30 @@ fn transfer_device(
     let track = session.track_index(target).ok_or("Unknown target track")?;
     let chain = chain(kind);
     let destination = &session.document().manifest()["tracks"][track];
-    let insert = if args["atIndex"].is_null() || args["atIndex"] == -1 {
+    let insert = if instrument {
+        0
+    } else if args["atIndex"].is_null() || args["atIndex"] == -1 {
         items(&destination[chain]).len()
     } else {
         index(args, "atIndex")?
     };
-    let host = if kind == DeviceKind::Midi {
-        -1000 - slot as i64
-    } else {
-        slot as i64
+    let host = match kind {
+        DeviceKind::Audio => slot as i64,
+        DeviceKind::Midi => -1000 - slot as i64,
+        DeviceKind::Instrument => -1,
     };
-    let sidechain_cleared = old_track[chain][slot]["sidechainSource"].as_u64()
-        == Some(track as u64)
-        || items(&old_track["nestedSidechains"])
-            .iter()
-            .any(|row| row["host"] == host && row["source"].as_u64() == Some(track as u64));
+    let selected = if instrument {
+        &old_track[chain]
+    } else {
+        &old_track[chain][slot]
+    };
+    let sidechain_cleared = selected["sidechainSource"].as_u64() == Some(track as u64)
+        || items(&old_track["nestedSidechains"]).iter().any(|row| {
+            (row["host"] == host
+                || instrument && row["host"].as_i64().is_some_and(|host| host <= -100_000))
+                && row["source"].as_u64() == Some(track as u64)
+        });
+    let copy = args["copy"] == true;
     session
         .apply(
             stamp,
@@ -1143,12 +1153,12 @@ fn transfer_device(
                 device,
                 track: target,
                 index: insert,
-                copy: args["copy"] == true,
+                copy,
             }],
         )
         .map_err(session_error)?;
     Ok(json!({"index":insert,"sidechainCleared":sidechain_cleared,
-        "linksDropped":false,"sourceTrackRemoved":false}))
+        "linksDropped":false,"sourceTrackRemoved":instrument && !copy}))
 }
 
 fn instrument_sidechain_edit(

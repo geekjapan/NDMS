@@ -455,6 +455,51 @@ impl Sidechains {
         Ok(cleared)
     }
 
+    pub(crate) fn transfer_instrument(
+        &mut self,
+        source: u32,
+        target: u32,
+        kind: i32,
+        bypassed: bool,
+    ) -> Result<bool, &'static str> {
+        self.current()?;
+        if self.stale_sends {
+            return Err("device transfer requires unchanged send automation");
+        }
+        let source = self.tracks.get(&source).ok_or("unknown trackId")?;
+        let destination = self.tracks.get(&target).ok_or("unknown targetTrackId")?;
+        if source.frozen || destination.frozen {
+            return Err("frozen instruments cannot be transferred");
+        }
+        let instrument_host = |host: i64| matches!(host, -1 | ..=-100_000);
+        if destination
+            .nested
+            .iter()
+            .any(|(host, key)| instrument_host(*host) && key.source.is_some())
+        {
+            return Err("instrument replacement would affect routed children");
+        }
+        let mut key = source.instrument;
+        let mut nested: Vec<_> = source
+            .nested
+            .iter()
+            .filter(|(host, _)| instrument_host(*host))
+            .copied()
+            .collect();
+        let mut cleared = key.source == Some(target);
+        key.remove_source(target);
+        for (_, key) in &mut nested {
+            cleared |= key.source == Some(target);
+            key.remove_source(target);
+        }
+        self.replace_instrument(target, kind as u32);
+        let destination = self.tracks.get_mut(&target).unwrap();
+        destination.instrument = key;
+        destination.bypassed = bypassed;
+        destination.nested.extend(nested);
+        Ok(cleared)
+    }
+
     pub(crate) fn device_parameters(
         &mut self,
         address: crate::wire::DeviceAddress,
@@ -585,7 +630,10 @@ impl Sidechains {
         view.validate_graph(&project.tracks)
     }
 
-    fn validate_graph(&self, tracks: &[crate::project_view::Track]) -> Result<(), &'static str> {
+    pub(crate) fn validate_graph(
+        &self,
+        tracks: &[crate::project_view::Track],
+    ) -> Result<(), &'static str> {
         let indexes: BTreeMap<_, _> = tracks
             .iter()
             .enumerate()

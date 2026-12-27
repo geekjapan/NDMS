@@ -2838,11 +2838,14 @@ impl Engine {
     pub(crate) fn set_offline_render(
         &mut self,
         offline: bool,
-        rate: Option<u32>,
+        rate: f64,
     ) -> Result<(), NotaResult> {
         if self.runtime.running() {
             return Err(NotaResult::AlreadyRunning);
         }
+        let rate = (rate != 0.0)
+            .then(|| crate::sample_rate(rate))
+            .transpose()?;
         self.check_capture_format(offline, rate)?;
         self.set_mode(offline, rate)
     }

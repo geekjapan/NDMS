@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::edit::Candidate;
 use crate::{
     ClipKind, Command, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, TrackId,
-    TrackKind, device, rack_edit,
+    TrackKind, TrackReservation, device, rack_edit,
 };
 
 mod sound;
@@ -38,16 +38,132 @@ pub struct FactoryKitPreview {
     pub track: TrackId,
     pub pads: usize,
     preview: EditPreview,
-    backing: Vec<PreparedAudio>,
 }
 
 impl FactoryKitPreview {
     pub fn commit(self, session: &mut ProjectSession) -> Result<Stamp, SessionError> {
-        for sample in &self.backing {
-            sample.check_backing()?;
-        }
         session.commit_preview(self.preview)
     }
+}
+
+/// A bundled recipe selected by identifier. Constructing it does not access audio assets.
+#[derive(Clone, Copy)]
+pub struct FactoryKitRecipe(&'static Kit);
+
+impl FactoryKitRecipe {
+    pub fn find(id: &str) -> Option<Self> {
+        factory_kits().iter().find(|kit| kit.id == id).map(Self)
+    }
+
+    pub fn name(self) -> &'static str {
+        &self.0.name
+    }
+
+    pub fn pad_count(self) -> usize {
+        self.0.pads.len()
+    }
+
+    pub fn rhythm_voice_count(self) -> usize {
+        sound::rhythm_pads(self.0).into_iter().flatten().count()
+    }
+
+    pub fn drum_rack_state(self) -> Result<ndms_racks::RackState, SessionError> {
+        let mut rack = ndms_racks::RackState::empty(RackKind::Drum);
+        configure_rack(&mut rack, self.0)?;
+        Ok(rack)
+    }
+
+    pub fn rhythm_controls(self) -> Result<crate::ScriptRhythmControls, SessionError> {
+        device::rhythm::factory_kit_controls(self.0, &sound::rhythm_pads(self.0))
+    }
+
+    /// Prepare private backing on the owner worker without publishing to the global kit cache.
+    pub fn prepare(self, cancelled: impl Fn() -> bool) -> Result<PreparedFactoryKit, SessionError> {
+        Ok(PreparedFactoryKit {
+            recipe: self,
+            samples: render_samples(self.0, &cancelled)?,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct PreparedFactoryKit {
+    recipe: FactoryKitRecipe,
+    samples: Arc<[PreparedAudio]>,
+}
+
+impl std::fmt::Debug for PreparedFactoryKit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PreparedFactoryKit")
+            .field(&self.recipe.0.id)
+            .finish()
+    }
+}
+
+impl PartialEq for PreparedFactoryKit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.samples, &other.samples)
+    }
+}
+
+impl PreparedFactoryKit {
+    pub(crate) fn create_reserved_track(
+        &self,
+        candidate: &mut Candidate<'_>,
+        reservation: TrackReservation,
+        rhythm: bool,
+    ) -> Result<(), SessionError> {
+        let track = reservation.id();
+        candidate.create_track_with_id(TrackKind::Instrument, self.recipe.name(), Some(track))?;
+        insert_instrument(candidate, track, rhythm)?;
+        self.install(candidate, track).map(|_| ())
+    }
+
+    fn install(
+        &self,
+        candidate: &mut Candidate<'_>,
+        track: TrackId,
+    ) -> Result<usize, SessionError> {
+        let index = candidate.track_index(track)?;
+        candidate.clip_track(index, ClipKind::Midi)?;
+        let instrument = &candidate.manifest["tracks"][index]["instrument"];
+        let kit = self.recipe.0;
+        match instrument["kind"].as_i64() {
+            Some(4) => {
+                install_rack(candidate, index, kit, &self.samples)?;
+                Ok(kit.pads.len())
+            }
+            Some(12) => {
+                let pads = sound::rhythm_pads(kit);
+                device::rhythm::install_factory_kit(candidate, index, kit, &pads, &self.samples)?;
+                let selected = pads.into_iter().flatten();
+                let count = selected.clone().count();
+                candidate
+                    .prepared_samples
+                    .extend(selected.map(|pad| self.samples[pad].clone()));
+                Ok(count)
+            }
+            _ => Err(SessionError::InvalidEdit(
+                "factory kits require a native Drum Rack or Rhythm",
+            )),
+        }
+    }
+}
+
+fn insert_instrument(
+    candidate: &mut Candidate<'_>,
+    track: TrackId,
+    rhythm: bool,
+) -> Result<(), SessionError> {
+    device::apply(
+        candidate,
+        &Command::InsertDevice {
+            track,
+            kind: DeviceKind::Instrument,
+            builtin_kind: if rhythm { 12 } else { 4 },
+            index: 0,
+        },
+    )
 }
 
 struct CachedKit {
@@ -104,6 +220,18 @@ fn prepare_samples(
     if let Some(cached) = cached.filter(|pads| pads.iter().all(|pad| pad.check_backing().is_ok())) {
         return Ok(cached);
     }
+    let pads = render_samples(kit, cancelled)?;
+    *CACHE.lock().expect("factory kit cache") = Some(CachedKit {
+        id: &kit.id,
+        pads: Arc::clone(&pads),
+    });
+    Ok(pads)
+}
+
+fn render_samples(
+    kit: &Kit,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Arc<[PreparedAudio]>, SessionError> {
     let mut pads = Vec::with_capacity(kit.pads.len());
     for index in 0..kit.pads.len() {
         if cancelled() {
@@ -117,12 +245,10 @@ fn prepare_samples(
         }
         pads.push(PreparedAudio::stage(Arc::new(audio), channels)?);
     }
-    let pads: Arc<[PreparedAudio]> = pads.into();
-    *CACHE.lock().expect("factory kit cache") = Some(CachedKit {
-        id: &kit.id,
-        pads: Arc::clone(&pads),
-    });
-    Ok(pads)
+    if cancelled() {
+        return Err(SessionError::InvalidEdit("factory kit request cancelled"));
+    }
+    Ok(pads.into())
 }
 
 fn kind(session: &ProjectSession, track: TrackId) -> Result<i32, SessionError> {
@@ -170,66 +296,34 @@ impl FactoryKitWork {
         id: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<FactoryKitPreview, SessionError> {
-        let kit = factory_kits()
-            .iter()
-            .find(|kit| kit.id == id)
+        let recipe = FactoryKitRecipe::find(id)
             .ok_or(SessionError::InvalidEdit("unknown factory drum kit"))?;
-        let samples = prepare_samples(kit, &cancelled)?;
+        let prepared = PreparedFactoryKit {
+            recipe,
+            samples: prepare_samples(recipe.0, &cancelled)?,
+        };
         if cancelled() {
             return Err(SessionError::InvalidEdit("factory kit request cancelled"));
         }
         let mut affected = None;
         let mut count = 0;
-        let mut backing = Vec::new();
         let preview = self.snapshot.build_preview(
             self.stamp,
             |candidate| {
                 let track = match self.destination {
                     FactoryKitDestination::Existing(track) => track,
                     FactoryKitDestination::NewDrumRack | FactoryKitDestination::NewRhythm => {
-                        let builtin_kind = if self.destination == FactoryKitDestination::NewDrumRack
-                        {
-                            4
-                        } else {
-                            12
-                        };
-                        candidate.create_track(TrackKind::Instrument, &kit.name)?;
+                        candidate.create_track(TrackKind::Instrument, recipe.name())?;
                         let track = candidate.ids.0.last().expect("new kit track").id;
-                        device::apply(
+                        insert_instrument(
                             candidate,
-                            &Command::InsertDevice {
-                                track,
-                                kind: DeviceKind::Instrument,
-                                builtin_kind,
-                                index: 0,
-                            },
+                            track,
+                            self.destination == FactoryKitDestination::NewRhythm,
                         )?;
                         track
                     }
                 };
-                let index = candidate.track_index(track)?;
-                candidate.clip_track(index, ClipKind::Midi)?;
-                let instrument = &candidate.manifest["tracks"][index]["instrument"];
-                match instrument["kind"].as_i64() {
-                    Some(4) => {
-                        install_rack(candidate, index, kit, &samples)?;
-                        count = kit.pads.len();
-                    }
-                    Some(12) => {
-                        let pads = sound::rhythm_pads(kit);
-                        let sound = KitSound::new(kit, &pads)?;
-                        device::rhythm::install_factory_kit(
-                            candidate, index, kit, &pads, &samples, &sound,
-                        )?;
-                        backing.extend(pads.into_iter().flatten().map(|pad| samples[pad].clone()));
-                        count = backing.len();
-                    }
-                    _ => {
-                        return Err(SessionError::InvalidEdit(
-                            "factory kits require a native Drum Rack or Rhythm",
-                        ));
-                    }
-                }
+                count = prepared.install(candidate, track)?;
                 affected = Some(track);
                 Ok(())
             },
@@ -239,7 +333,6 @@ impl FactoryKitWork {
             preview,
             track: affected.expect("kit track selected"),
             pads: count,
-            backing,
         })
     }
 }
@@ -267,6 +360,31 @@ fn install_rack(
         -1,
         &vec![None; state.chains.len()],
     )?;
+    configure_rack(&mut state, kit)?;
+    for ((chain, pad), asset) in state.chains.iter_mut().zip(&kit.pads).zip(samples) {
+        let audio = asset.audio();
+        let channels = asset.channels();
+        chain.sampler = Some(EmbeddedSample {
+            root: i32::from(pad.note),
+            loop_enabled: false,
+            channels: i32::from(channels),
+            frames: audio.frames.len() as i64,
+            sample_rate: f64::from(audio.sample_rate),
+            samples: audio
+                .frames
+                .iter()
+                .flat_map(|frame| &frame[..usize::from(channels)])
+                .copied()
+                .collect(),
+        });
+    }
+    let reference = candidate.stage_tracked_state(&state.encode()?)?;
+    crate::edit::object(device::get_mut(candidate, position)?, "rack")?
+        .insert("state".into(), serde_json::json!(reference));
+    Ok(())
+}
+
+fn configure_rack(state: &mut ndms_racks::RackState, kit: &Kit) -> Result<(), SessionError> {
     let selected = (0..kit.pads.len()).map(Some).collect::<Vec<_>>();
     let sound = KitSound::new(kit, &selected)?;
     state.swing = kit.swing;
@@ -274,44 +392,26 @@ fn install_rack(
     state.chains = kit
         .pads
         .iter()
-        .zip(samples)
         .zip(sound.effects)
-        .map(|((pad, asset), effect)| {
-            let audio = asset.audio();
-            let channels = asset.channels();
-            Chain {
-                gain: pad.gain,
-                pan: pad.pan,
-                trigger: i32::from(pad.note),
-                choke_group: i32::from(pad.choke),
-                name: pad.name.clone(),
-                instrument: Child {
-                    kind: 1,
+        .map(|(pad, effect)| Chain {
+            gain: pad.gain,
+            pan: pad.pan,
+            trigger: i32::from(pad.note),
+            choke_group: i32::from(pad.choke),
+            name: pad.name.clone(),
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            effects: effect
+                .into_iter()
+                .map(|effect| Child {
+                    kind: effect.kind as i32,
+                    params: effect.values,
                     ..Child::default()
-                },
-                sampler: Some(EmbeddedSample {
-                    root: i32::from(pad.note),
-                    loop_enabled: false,
-                    channels: i32::from(channels),
-                    frames: audio.frames.len() as i64,
-                    sample_rate: f64::from(audio.sample_rate),
-                    samples: audio
-                        .frames
-                        .iter()
-                        .flat_map(|frame| &frame[..usize::from(channels)])
-                        .copied()
-                        .collect(),
-                }),
-                effects: effect
-                    .into_iter()
-                    .map(|effect| Child {
-                        kind: effect.kind as i32,
-                        params: effect.values,
-                        ..Child::default()
-                    })
-                    .collect(),
-                ..Chain::default()
-            }
+                })
+                .collect(),
+            ..Chain::default()
         })
         .collect();
     state.macro_names = sound.names.map(str::to_owned);
@@ -337,5 +437,5 @@ fn install_rack(
         })
         .collect();
     state.apply_initial_macros()?;
-    rack_edit::stage(candidate, position, &state)
+    Ok(())
 }

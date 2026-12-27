@@ -17,9 +17,9 @@ pub(crate) struct TwinTrack {
     occupied_routes: [u64; 2],
     sequencer_on: bool,
     arpeggiator: bool,
-    #[serde(skip)]
+    #[serde(default)]
     raw_parameters_edited: bool,
-    #[serde(skip)]
+    #[serde(default)]
     twin_parameters_edited: bool,
 }
 
@@ -28,9 +28,9 @@ pub(crate) struct TwinTrack {
 struct Pattern {
     steps: Vec<TwinStep>,
     motion: Vec<Motion>,
-    #[serde(skip)]
+    #[serde(default)]
     replaced: bool,
-    #[serde(skip)]
+    #[serde(default)]
     stale_motion: bool,
 }
 

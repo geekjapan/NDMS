@@ -85,7 +85,7 @@ pub(crate) struct KitSound {
 }
 
 impl KitSound {
-    pub(super) fn new(kit: &Kit, pads: &[Option<usize>]) -> Result<Self, SessionError> {
+    pub(crate) fn new(kit: &Kit, pads: &[Option<usize>]) -> Result<Self, SessionError> {
         let mut pot = Self {
             effects: Vec::with_capacity(pads.len()),
             values: [0.0; 8],

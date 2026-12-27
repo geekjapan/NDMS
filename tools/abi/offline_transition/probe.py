@@ -110,21 +110,48 @@ def exercise(lib, native, null_drivers):
                 assert start(engine) == OK
                 assert running(engine) == 1 and playing(engine) == 1 and silent(engine) == 1
                 check("active switch", lambda: set_mode(engine, 1, 48_000), ALREADY_RUNNING)
-                check("active switch invalid rate", lambda: set_mode(engine, 1, -1), INVALID_ARG)
+                for rate in (-0.0, 0.0, 0.5, 48_000.5, 2**32):
+                    check(f"active switch {rate}", lambda: set_mode(engine, 1, rate), ALREADY_RUNNING)
+                for invalid in (-1.0, math.nan, math.inf, -math.inf):
+                    check(f"active switch invalid {invalid}", lambda: set_mode(engine, 1, invalid), INVALID_ARG)
                 check("active offline", lambda: offline(engine, main, FRAMES), OK, True)
-                check("active offline explicit", lambda: offline_at(engine, main, FRAMES, 96_000), OK, True)
-                check("active explicit invalid rate", lambda: offline_at(engine, main, FRAMES, 0), INVALID_ARG)
                 check("active device", lambda: device(engine, main, FRAMES), ALREADY_RUNNING)
                 check("active device cue", lambda: device_cue(engine, main, cue, FRAMES), ALREADY_RUNNING)
+                active_rate = device_rate(engine)
+                assert beat(engine) == before and stop(engine) == OK and running(engine) == 0
+                check("offline after active control", lambda: offline(engine, main, FRAMES), OK, True)
+                check_position(6 * FRAMES, active_rate)
+
+                # The header requires stopping before the explicit call. Isolate its side effects.
+                before = beat(engine)
+                assert start(engine) == OK and running(engine) == 1 and silent(engine) == 1
+                check("active offline explicit", lambda: offline_at(engine, main, FRAMES, 96_000), OK, True)
+                check("active explicit invalid rate", lambda: offline_at(engine, main, FRAMES, 0), INVALID_ARG)
                 assert beat(engine) == before and stop(engine) == OK and running(engine) == 0
                 check("offline after stop", lambda: offline(engine, main, FRAMES), OK, True)
-                check_position(6 * FRAMES, 96_000)
+                check_position(7 * FRAMES, 96_000)
 
             result = OK if native else INVALID_ARG
             for fractional in (48_000.5, 0.5):
+                assert set_mode(engine, 1, 48_000) == seek(engine, 0.0) == OK
+                before = beat(engine)
                 check(f"fractional switch {fractional}", lambda: set_mode(engine, 1, fractional), result)
+                assert beat(engine) == before
+                check(f"implicit after switch {fractional}", lambda: offline(engine, main, FRAMES), OK, True)
+                check_position(FRAMES, fractional if native else 48_000)
+                assert set_mode(engine, 1, 48_000) == seek(engine, 0.0) == OK
+                before = beat(engine)
                 check(f"fractional render {fractional}", lambda: offline_at(engine, main, FRAMES, fractional), result, native)
+                if native:
+                    check_position(FRAMES, fractional)
+                else:
+                    assert beat(engine) == before
+            before = beat(engine)
             check("NaN render rate", lambda: offline_at(engine, main, FRAMES, math.nan), result, native)
+            if native:
+                check_position(2 * FRAMES, 0.5)
+            else:
+                assert beat(engine) == before
         finally:
             destroy(engine)
 

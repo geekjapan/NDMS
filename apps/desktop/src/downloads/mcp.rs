@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeSet,
     io,
-    path::Path,
     sync::{Arc, Mutex, mpsc},
 };
 
@@ -184,9 +183,9 @@ impl Downloads {
             }
         }
         let has_installable = entries.iter().any(|entry| entry.available);
-        let has_installed = entries
-            .iter()
-            .any(|entry| entry.installed_version.is_some());
+        let has_installed = entries.iter().any(|entry| {
+            entry.source != DownloadSource::Plugins && entry.installed_version.is_some()
+        });
         let catalog = if sources.is_empty() || entries.is_empty() {
             None
         } else {
@@ -275,6 +274,9 @@ impl Downloads {
 
     fn review_items(&self, action: &DownloadRequest) -> Option<Vec<Item>> {
         let kind = scope(action.source).2;
+        if kind == Kind::Plugin {
+            return None;
+        }
         action
             .ids
             .iter()
@@ -537,7 +539,7 @@ fn take_request(slot: &Mutex<Option<HostRequest>>) -> Option<HostRequest> {
 }
 
 fn local_catalog(catalog: &Catalog) -> bool {
-    Path::new(&catalog.source().description()).is_absolute()
+    catalog.source().is_file()
 }
 
 fn public_name(name: &str, fallback: &str) -> String {

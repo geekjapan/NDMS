@@ -4384,3 +4384,67 @@ fn cancelling_session_launches_preserves_playing_slot_and_clock() {
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
 }
+
+#[test]
+fn instrument_transfer_reports_replacement_and_track_removal_over_mcp() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":1,"name":"Source","instrument":{"kind":1},
+                 "automation":[{"target":3,"deviceIndex":-1,"paramIndex":0,
+                                "points":[{"beat":0,"value":0.25}]}]},
+                {"type":1,"name":"Target","instrument":{"kind":0}},
+                {"type":0,"name":"Audio"}
+            ]
+        }))
+        .unwrap();
+    let before = document.manifest().clone();
+    let mut session = ProjectSession::new(document);
+    let source = session.track_id(0).unwrap();
+    let target = session.track_id(1).unwrap();
+    let audio = session.track_id(2).unwrap();
+    let kind = ndms_session::DeviceKind::Instrument;
+    let instrument = session.device_id(source, kind, 0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let args = |target, copy| {
+            json!({"trackId":source,"targetTrackId":target,"chain":"instrument",
+                   "index":-999,"atIndex":999,"copy":copy})
+        };
+        let overview = client.tool("get_overview", json!({}), None);
+        let stamp = recent(&overview);
+        let incompatible = client.tool("move_device_to_track", args(audio, false), Some(stamp));
+        assert_eq!(incompatible["result"]["isError"], true);
+        assert_eq!(recent(&incompatible), stamp);
+
+        let copied = client.tool("move_device_to_track", args(target, true), Some(stamp));
+        assert_eq!(
+            result(&copied),
+            json!({"index":0,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":false})
+        );
+        let lanes = |track| result(&client.tool("list_automation", json!({"trackId":track}), None));
+        assert_eq!(lanes(target), json!([]));
+        assert_eq!(lanes(source)[0]["pointCount"], 1);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+
+        let moved = client.tool("move_device_to_track", args(target, false), None);
+        assert_eq!(
+            result(&moved),
+            json!({"index":0,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":true})
+        );
+        assert_eq!(lanes(target)[0]["deviceIndex"], -1);
+        assert_eq!(lanes(target)[0]["pointCount"], 1);
+        assert_eq!(
+            client.tool("list_automation", json!({"trackId":source}), None)["result"]["isError"],
+            true
+        );
+    });
+    assert_eq!(session.device_id(target, kind, 0), Some(instrument));
+    assert!(session.track_index(source).is_none());
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+    });
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.device_id(source, kind, 0), Some(instrument));
+}

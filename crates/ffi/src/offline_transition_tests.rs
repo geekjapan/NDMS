@@ -47,14 +47,25 @@ fn offline_transition_with_silent_output() {
     let mut cue = [MARKER; SAMPLES + 1];
     let position = nota_transport_position_beats(engine);
 
-    assert_eq!(
-        nota_engine_set_offline_render(engine, 1, OFFLINE_RATE),
-        NotaResult::AlreadyRunning
-    );
-    assert_eq!(
-        nota_engine_set_offline_render(engine, 1, -1.0),
-        NotaResult::InvalidArg
-    );
+    for rate in [
+        OFFLINE_RATE,
+        0.0,
+        -0.0,
+        48_000.5,
+        0.5,
+        f64::from(u32::MAX) + 1.0,
+    ] {
+        assert_eq!(
+            nota_engine_set_offline_render(engine, 1, rate),
+            NotaResult::AlreadyRunning
+        );
+    }
+    for rate in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            nota_engine_set_offline_render(engine, 1, rate),
+            NotaResult::InvalidArg
+        );
+    }
     assert_eq!(
         unsafe { nota_engine_render_offline_at(engine, main.as_mut_ptr(), FRAMES, 0.0) },
         NotaResult::InvalidArg
@@ -108,6 +119,12 @@ fn offline_transition_with_silent_output() {
 
     assert_eq!(nota_engine_stop(engine), NotaResult::Ok);
     assert_eq!(nota_engine_is_running(engine), 0);
+    for rate in [48_000.5, 0.5, f64::from(u32::MAX) + 1.0, f64::INFINITY] {
+        assert_eq!(
+            nota_engine_set_offline_render(engine, 1, rate),
+            NotaResult::InvalidArg
+        );
+    }
     assert_eq!(nota_transport_seek(engine, 0.0), NotaResult::Ok);
     assert_eq!(
         unsafe { nota_engine_render_offline(engine, main.as_mut_ptr(), FRAMES) },

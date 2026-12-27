@@ -14,7 +14,7 @@ use crate::edit::{Candidate, object};
 use crate::{SessionError, TrackId};
 
 mod factory_kit;
-pub(crate) use factory_kit::install_factory_kit;
+pub(crate) use factory_kit::{factory_kit_controls, install_factory_kit};
 pub(crate) mod script_controls;
 pub use script_controls::ScriptRhythmControls;
 mod tail;
@@ -634,8 +634,7 @@ pub(super) fn apply(
         update_fx_ids(&mut edit.manifest, track, change)?;
     }
     if next != original {
-        let (document, reference) = edit.document.with_plugin_state(&next)?;
-        edit.document = Cow::Owned(document);
+        let reference = edit.stage_tracked_state(&next)?;
         edit.manifest["tracks"][track]["instrument"]["state"] = json!(reference);
     }
     if let Some((row, sample)) = source_row {

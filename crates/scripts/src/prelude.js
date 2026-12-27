@@ -66,6 +66,11 @@
     }
     return freeze(returns);
   };
+  for (const name of ['list_themes', 'get_theme']) {
+    if (reads.some(([operation]) => operation === name)) {
+      nota[name] = args => reference(name, args ?? {});
+    }
+  }
   nota.get_theme_catalogue = args => reference('get_theme_catalogue', args ?? {});
   nota.validate_theme = args => reference('validate_theme', args ?? {});
   nota.list_dsp_library = args => reference('list_dsp_library', args ?? {});

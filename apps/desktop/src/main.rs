@@ -161,6 +161,23 @@ enum Transition {
     Quit,
 }
 
+enum SaveDestination {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    WorkingCopy,
+    Copy {
+        path: PathBuf,
+        version: bool,
+    },
+}
+
+struct PendingProjectSave {
+    generation: u64,
+    source: PathBuf,
+    cancelled: bool,
+    destination: SaveDestination,
+    transition: Option<Transition>,
+}
+
 enum Modal {
     Changes(Transition),
     Export(workspace_ui::ExportForm),
@@ -307,9 +324,12 @@ impl Default for McpSettings {
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-struct PendingBinarySelection {
-    request: devices_editor::BinarySelection,
-    result: std::sync::mpsc::Receiver<Result<ndms_plugins::StagedBinary, String>>,
+enum PendingBinarySelection {
+    Choosing(devices_editor::BinarySelection),
+    Staging {
+        request: devices_editor::BinarySelection,
+        result: std::sync::mpsc::Receiver<Result<ndms_plugins::StagedBinary, String>>,
+    },
 }
 
 struct PendingConsolidation {
@@ -355,6 +375,7 @@ struct Desktop {
     studio: studio::StudioState,
     recording: record::RecordingState,
     device_editor: devices_editor::DeviceEditor,
+    pending_project_save: Option<PendingProjectSave>,
     #[cfg(any(
         target_os = "macos",
         all(
@@ -512,6 +533,7 @@ impl Desktop {
                 )
             ))]
             pending_binary: None,
+            pending_project_save: None,
             scripts: scripting::ScriptPanel::default(),
             script_scene_capture: None,
             scripts_visible: false,
@@ -638,6 +660,10 @@ impl Desktop {
     }
 
     fn request_transition(&mut self, transition: Transition, ctx: &Context) {
+        if self.pending_project_save.is_some() {
+            self.status("Waiting for plug-in settings before saving…");
+            return;
+        }
         if self.recording.busy() {
             self.recording.reveal();
             self.status(
@@ -651,7 +677,7 @@ impl Desktop {
             }
             return;
         }
-        if self.dirty() {
+        if self.dirty() || self.device_editor.has_plugin_editor() {
             if matches!(transition, Transition::Quit) {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
             }
@@ -744,23 +770,149 @@ impl Desktop {
 
     fn save_current(&mut self, ctx: &Context) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(workspace) = &self.workspace
-            && let Some(target) = &workspace.working_copy
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.working_copy.is_some())
         {
-            if !workspace.session.is_dirty() {
-                self.status("No unsaved changes");
-                return true;
-            }
-            let (saved, backup) = match target.save(workspace.session.document()) {
-                Ok(saved) => saved,
-                Err(error) => {
-                    self.error("Could not save working copy", error);
-                    return false;
-                }
-            };
-            return self.adopt_saved_copy(ctx, saved, Some(&backup));
+            return self.begin_project_save(ctx, SaveDestination::WorkingCopy, None);
         }
-        self.save_as(ctx, false)
+        self.save_as(ctx, false, None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn save_working_copy(&mut self, ctx: &Context) -> bool {
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        let Some(target) = &workspace.working_copy else {
+            self.error("Could not save working copy", "The destination changed.");
+            return false;
+        };
+        if !workspace.session.is_dirty() {
+            self.status("No unsaved changes");
+            return true;
+        }
+        let (saved, backup) = match target.save(workspace.session.document()) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.error("Could not save working copy", error);
+                return false;
+            }
+        };
+        self.adopt_saved_copy(ctx, saved, Some(&backup))
+    }
+
+    fn begin_project_save(
+        &mut self,
+        ctx: &Context,
+        destination: SaveDestination,
+        transition: Option<Transition>,
+    ) -> bool {
+        if self.pending_project_save.is_some() || self.after_export.is_some() {
+            return false;
+        }
+        if self.recording.capturing() || (transition.is_some() && self.recording.busy()) {
+            self.status("Finish recording before saving or leaving this project.");
+            if let Some(transition) = transition {
+                self.finish_save_transition(transition, false, ctx);
+            }
+            return false;
+        }
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        let save = PendingProjectSave {
+            generation: workspace.session.stamp().generation,
+            source: workspace.session.document().root().to_owned(),
+            cancelled: false,
+            destination,
+            transition,
+        };
+        match self
+            .device_editor
+            .begin_project_snapshot(&workspace.session)
+        {
+            Ok(true) => {
+                self.pending_project_save = Some(save);
+                self.status("Waiting for plug-in settings before saving…");
+                ctx.request_repaint();
+                false
+            }
+            Ok(false) => self.complete_project_save(ctx, save, Ok(false)),
+            Err(error) => self.complete_project_save(ctx, save, Err(error)),
+        }
+    }
+
+    fn tick_project_save(&mut self, ctx: &Context) {
+        let Some(save) = self.pending_project_save.as_ref() else {
+            return;
+        };
+        let session = self
+            .workspace
+            .as_mut()
+            .filter(|workspace| {
+                !self.exit_approved
+                    && !self.recording.capturing()
+                    && workspace.session.stamp().generation == save.generation
+                    && workspace.session.document().root() == save.source
+            })
+            .map(|workspace| &mut workspace.session);
+        if let std::task::Poll::Ready(result) =
+            self.device_editor.poll_project_snapshot(ctx, session)
+            && let Some(save) = self.pending_project_save.take()
+        {
+            let generation = save.generation;
+            let captured = result.is_ok();
+            self.complete_project_save(ctx, save, result);
+            let session = self
+                .workspace
+                .as_ref()
+                .filter(|workspace| {
+                    !self.exit_approved && workspace.session.stamp().generation == generation
+                })
+                .map(|workspace| &workspace.session);
+            self.device_editor
+                .finish_project_snapshot(session, captured);
+        }
+    }
+
+    fn complete_project_save(
+        &mut self,
+        ctx: &Context,
+        save: PendingProjectSave,
+        snapshot: Result<bool, String>,
+    ) -> bool {
+        let saved = match snapshot {
+            Ok(edited) => {
+                if edited {
+                    self.revision_changed(ctx);
+                }
+                if save.cancelled {
+                    self.status("Project save cancelled");
+                    false
+                } else {
+                    match save.destination {
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        SaveDestination::WorkingCopy => self.save_working_copy(ctx),
+                        SaveDestination::Copy { path, version } => {
+                            self.save_to(ctx, &path, version)
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.error(
+                    "Could not capture plug-in settings. Project save cancelled",
+                    error,
+                );
+                false
+            }
+        };
+        if let Some(transition) = save.transition {
+            self.finish_save_transition(transition, saved, ctx);
+        }
+        saved
     }
 
     fn update_save_location(&mut self, new_location: bool) {
@@ -785,7 +937,10 @@ impl Desktop {
         }
     }
 
-    fn save_as(&mut self, ctx: &Context, version: bool) -> bool {
+    fn save_as(&mut self, ctx: &Context, version: bool, transition: Option<Transition>) -> bool {
+        if self.pending_project_save.is_some() || self.after_export.is_some() {
+            return false;
+        }
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -800,12 +955,25 @@ impl Desktop {
             "Save project as"
         };
         let language = self.settings.preview().language;
-        let Some(destination) =
-            files::choose_destination(language.text(dialog), &suggestion, "nota", self.parent())
-        else {
+        let destination =
+            files::choose_destination(language.text(dialog), &suggestion, "nota", self.parent());
+        self.save_as_destination(ctx, destination, version, transition)
+    }
+
+    fn save_as_destination(
+        &mut self,
+        ctx: &Context,
+        destination: Option<PathBuf>,
+        version: bool,
+        transition: Option<Transition>,
+    ) -> bool {
+        let Some(path) = destination else {
+            if let Some(transition) = transition {
+                self.finish_save_transition(transition, false, ctx);
+            }
             return false;
         };
-        self.save_to(ctx, &destination, version)
+        self.begin_project_save(ctx, SaveDestination::Copy { path, version }, transition)
     }
 
     fn save_to(&mut self, ctx: &Context, destination: &Path, version: bool) -> bool {
@@ -1065,6 +1233,9 @@ impl Desktop {
     }
 
     fn tick_mcp(&mut self, ctx: &Context) {
+        if self.pending_project_save.is_some() {
+            return;
+        }
         if let Err(error) = self.sync_mcp_grants() {
             self.stop_mcp();
             self.mcp.error = Some(error.to_string());
@@ -1168,33 +1339,38 @@ impl Desktop {
         )
     ))]
     fn tick_binary_selection(&mut self, ctx: &Context) {
-        if self.exit_approved {
+        if self.exit_approved || self.pending_project_save.is_some() {
             return;
         }
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-        if let Some(pending) = &self.pending_binary {
-            use std::sync::mpsc::TryRecvError;
+        let request = match &self.pending_binary {
+            Some(PendingBinarySelection::Staging { request, result }) => {
+                use std::sync::mpsc::TryRecvError;
 
-            let candidate = match pending.result.try_recv() {
-                Ok(candidate) => candidate,
-                Err(TryRecvError::Disconnected) => Err("Plug-in preparation stopped.".into()),
-                Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(25));
+                let candidate = match result.try_recv() {
+                    Ok(candidate) => candidate,
+                    Err(TryRecvError::Disconnected) => Err("Plug-in preparation stopped.".into()),
+                    Err(TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(25));
+                        return;
+                    }
+                };
+                self.device_editor
+                    .set_binary_candidate(*request, candidate, session);
+                self.pending_binary = None;
+                ctx.request_repaint();
+                return;
+            }
+            _ if self.modal.is_some() || self.recording.capturing() => return,
+            Some(PendingBinarySelection::Choosing(request)) => *request,
+            None => {
+                let Some(request) = self.device_editor.take_binary_selection_request() else {
                     return;
-                }
-            };
-            self.device_editor
-                .set_binary_candidate(pending.request, candidate, session);
-            self.pending_binary = None;
-            ctx.request_repaint();
-            return;
-        }
-        if self.modal.is_some() || self.recording.capturing() {
-            return;
-        }
-        let Some(request) = self.device_editor.take_binary_selection_request() else {
-            return;
+                };
+                request
+            }
         };
+        self.pending_binary = None;
         if session.is_none_or(|session| session.stamp() != request.stamp) {
             self.device_editor.set_binary_candidate(
                 request,
@@ -1203,7 +1379,11 @@ impl Desktop {
             );
             return;
         }
-        let Some(path) = files::pick_plugin_binary(request.format) else {
+        let std::task::Poll::Ready(choice) = self.downloads.pick_plugin(ctx, request.format) else {
+            self.pending_binary = Some(PendingBinarySelection::Choosing(request));
+            return;
+        };
+        let Some(choice) = choice else {
             self.device_editor.set_binary_candidate(
                 request,
                 Err("Plug-in selection canceled.".into()),
@@ -1217,8 +1397,7 @@ impl Desktop {
         if let Err(error) = std::thread::Builder::new()
             .name("ndms-plugin-selection".into())
             .spawn(move || {
-                let result = ndms_plugins::StagedBinary::stage(request.format, &path)
-                    .map_err(|error| error.to_string());
+                let result = choice.stage(request.format);
                 let _ = sender.send(result);
                 wake.request_repaint();
             })
@@ -1226,7 +1405,7 @@ impl Desktop {
             self.device_editor
                 .set_binary_candidate(request, Err(error.to_string()), session);
         } else {
-            self.pending_binary = Some(PendingBinarySelection { request, result });
+            self.pending_binary = Some(PendingBinarySelection::Staging { request, result });
         }
     }
 
@@ -1292,7 +1471,11 @@ impl Desktop {
     }
 
     fn tick_consolidation(&mut self, ctx: &Context) {
-        if self.exit_approved || self.recording.capturing() || self.modal.is_some() {
+        if self.exit_approved
+            || self.recording.capturing()
+            || self.modal.is_some()
+            || self.pending_project_save.is_some()
+        {
             return;
         }
         let Some(pending) = &self.consolidation else {
@@ -1368,6 +1551,9 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, action: Action, ctx: &Context) {
+        if self.pending_project_save.is_some() {
+            return;
+        }
         if self.recording.slot_indicator().is_some()
             && matches!(action, Action::Stop | Action::PlayStop)
         {
@@ -1424,8 +1610,9 @@ impl Desktop {
                 self.status("Forgot all remembered Custom DSP approvals on this computer.");
             }
             Action::OpenPicker => {
-                if let Some(path) =
-                    files::pick_bundle(self.parent(), self.settings.preview().language)
+                if self.pending_project_save.is_none()
+                    && let Some(path) =
+                        files::pick_bundle(self.parent(), self.settings.preview().language)
                 {
                     self.request_transition(Transition::Open(path), ctx);
                 }
@@ -1434,7 +1621,7 @@ impl Desktop {
                 self.save_current(ctx);
             }
             Action::SaveAs { version } => {
-                self.save_as(ctx, version);
+                self.save_as(ctx, version, None);
             }
             Action::Export => {
                 if self.export_ready()
@@ -1578,6 +1765,7 @@ impl Desktop {
             Action::OpenScripts => self.scripts_visible = true,
             Action::Script(action) => {
                 use ndms_scripts::ScriptSessionSelection;
+                self.sync_mcp_appearance_view();
                 if let Some(workspace) = &mut self.workspace {
                     let selected = (self.view == View::Session)
                         .then(|| self.studio.session_selection(&workspace.session))
@@ -1603,6 +1791,7 @@ impl Desktop {
                         },
                         (!self.recording.busy())
                             .then_some((&mut self.playback, &mut self.script_scene_capture)),
+                        self.mcp.server.as_ref(),
                     ) {
                         self.revision_changed(ctx);
                     }
@@ -1801,6 +1990,9 @@ impl Desktop {
     }
 
     fn poll_panels(&mut self, ctx: &Context) {
+        if self.pending_project_save.is_some() {
+            return;
+        }
         // A collapsed Assistant skips its egui body when recording starts.
         self.assistant
             .sync_manual_search(self.recording.capturing());
@@ -1868,7 +2060,10 @@ impl Desktop {
             return;
         };
         if !draining
-            && (self.modal.is_some() || self.after_export.is_some() || self.recording.capturing())
+            && (self.modal.is_some()
+                || self.pending_project_save.is_some()
+                || self.after_export.is_some()
+                || self.recording.capturing())
         {
             self.suspend_remote();
             return;
@@ -2122,7 +2317,11 @@ impl Desktop {
     }
 
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        if self.modal.is_some() || self.ime_active || self.ime_input {
+        if self.modal.is_some()
+            || self.pending_project_save.is_some()
+            || self.ime_active
+            || self.ime_input
+        {
             return;
         }
         if self.settings.is_open() {
@@ -2237,8 +2436,12 @@ impl eframe::App for Desktop {
                 }
                 self.device_editor.receive_custom_notice(result);
             }
-            if let Some(edit) = self.device_editor.poll_plugin(ctx, session) {
-                deferred.push(Action::DeviceEditorEdit(edit));
+            match self.device_editor.poll_plugin(ctx, session) {
+                Some(edit @ devices_editor::DeviceEditorEdit::HostedState { .. }) => {
+                    self.dispatch(Action::DeviceEditorEdit(edit), ctx);
+                }
+                Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
+                None => {}
             }
             if let Some(approval) = self.device_editor.poll_runtime_approval() {
                 deferred.push(Action::HostedApproval(approval));
@@ -2286,6 +2489,7 @@ impl eframe::App for Desktop {
             workspace.and_then(Workspace::selected_track),
             !self.exit_approved
                 && self.modal.is_none()
+                && self.pending_project_save.is_none()
                 && !self.settings.is_open()
                 && !self.recording.busy()
                 && self.after_export.is_none(),
@@ -2296,7 +2500,9 @@ impl eframe::App for Desktop {
         if !self.browser_visible || self.recording.busy() {
             self.browser.stop_audition();
         }
+        self.sync_mcp_appearance_view();
         self.poll_panels(ctx);
+        self.tick_project_save(ctx);
         if let Some(workspace) = &self.workspace {
             if drawn != Some(workspace.session.stamp()) && ctx.current_pass_index() == 0 {
                 // Dispatch follows drawing. Rebuild the changed controls before presenting the frame.

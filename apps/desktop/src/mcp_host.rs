@@ -144,7 +144,7 @@ impl Grants {
                 &mut self.diagnostics,
                 "Share output rate, dropouts and DSP load",
             );
-            self.appearance.controls(ui);
+            self.appearance.controls(ui, server);
             self.preview.controls(ui, server);
         }
         if server.has_toolset("export") {
@@ -274,6 +274,12 @@ impl Desktop {
         self.mcp.host = Grants::default();
         self.mcp.allow_transport = false;
         self.mcp.server = None;
+    }
+
+    pub(super) fn sync_mcp_appearance_view(&mut self) {
+        if let Some(server) = &mut self.mcp.server {
+            self.mcp.host.appearance.sync_view(server, &self.settings);
+        }
     }
 
     pub(super) fn sync_mcp_grants(&mut self) -> io::Result<()> {
@@ -446,7 +452,7 @@ impl Desktop {
     }
 
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
-        if self.review_mcp_history(ctx) {
+        if self.pending_project_save.is_some() || self.review_mcp_history(ctx) {
             return;
         }
         let Some(workspace) = self

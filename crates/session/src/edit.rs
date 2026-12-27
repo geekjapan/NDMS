@@ -46,7 +46,8 @@ pub(crate) struct Candidate<'a> {
     pub(crate) original_ids: &'a Identities,
     pattern_track_ids: Option<Vec<TrackId>>,
     pub(crate) prepared_samples: Vec<PreparedAudio>,
-    introduced_mosaic_states: BTreeSet<String>,
+    introduced_states: BTreeSet<String>,
+    pub(crate) introduced_factory_samples: BTreeSet<String>,
     pub(crate) validate_audio_routes: bool,
     pub(crate) validate_midi_routes: bool,
     pub(crate) grouping_budget: Option<ndms_racks::RackReadBudget>,
@@ -64,17 +65,18 @@ impl<'a> Candidate<'a> {
             original_ids: ids,
             pattern_track_ids: None,
             prepared_samples: Vec::new(),
-            introduced_mosaic_states: BTreeSet::new(),
+            introduced_states: BTreeSet::new(),
+            introduced_factory_samples: BTreeSet::new(),
             validate_audio_routes: false,
             validate_midi_routes: false,
             grouping_budget: None,
         }
     }
 
-    pub(crate) fn stage_mosaic_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
+    pub(crate) fn stage_tracked_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
         let (document, reference, introduced) = self.document.with_retained_plugin_state(bytes)?;
         if introduced {
-            self.introduced_mosaic_states.insert(reference.clone());
+            self.introduced_states.insert(reference.clone());
         }
         self.document = Cow::Owned(document);
         Ok(reference)
@@ -90,10 +92,15 @@ impl<'a> Candidate<'a> {
             routing::validate_midi(&self.manifest)?;
         }
         self.sync_pattern_tracks()?;
-        if !self.introduced_mosaic_states.is_empty() {
+        if !self.introduced_states.is_empty() {
             self.document
                 .to_mut()
-                .prune_staged_plugin_states(&self.manifest, self.introduced_mosaic_states);
+                .prune_staged_plugin_states(&self.manifest, self.introduced_states);
+        }
+        if !self.introduced_factory_samples.is_empty() {
+            self.document
+                .to_mut()
+                .prune_prepared_audio(&self.manifest, self.introduced_factory_samples);
         }
         Ok((self.document, self.manifest, self.ids.shared))
     }
@@ -291,6 +298,13 @@ impl<'a> Candidate<'a> {
                     return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
                 }
                 crate::track_authoring::instrument(self, *kind, Some(reservation.id()))?;
+            }
+            CreateReservedFactoryKitTrack {
+                reservation,
+                rhythm,
+                kit,
+            } => {
+                kit.create_reserved_track(self, *reservation, *rhythm)?;
             }
             CreateInstrumentTrack { kind } => {
                 crate::track_authoring::instrument(self, *kind, None)?

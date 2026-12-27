@@ -566,7 +566,7 @@ fn edit_program(
     let text = records.lines.join("\n") + "\n";
     let summary = ndms_instruments::mosaic_program_summary(&text)?;
     let state = with_mosaic_program(old.as_deref(), &text)?;
-    let reference = candidate.stage_mosaic_state(&state)?;
+    let reference = candidate.stage_tracked_state(&state)?;
     set_program_reference(candidate, index, reference)?;
     Ok(summary)
 }

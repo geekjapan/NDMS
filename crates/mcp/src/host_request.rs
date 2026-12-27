@@ -391,6 +391,7 @@ pub(crate) struct HostPublications {
     pub export: bool,
     pub appearance_changes: bool,
     pub appearance_view: Option<crate::AppearanceView>,
+    pub appearance_lease: Arc<()>,
     pub theme_templates: Option<Arc<crate::ThemeTemplates>>,
     pub theme_preview: Option<String>,
     pub theme_save: bool,

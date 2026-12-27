@@ -277,6 +277,7 @@ impl Desktop {
             && !self.exit_approved
             && !self.show_welcome
             && self.modal.is_none()
+            && self.pending_project_save.is_none()
             && !self.settings.is_open()
             && !self.recording.busy()
             && self.after_export.is_none();

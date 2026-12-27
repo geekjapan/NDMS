@@ -772,7 +772,7 @@ static TOOLS: &[Tool] = &[
     tool!("list_devices", ["devices"], Read, "List a track's audio insert effects.", "trackId":"integer"),
     tool!("add_device", ["devices"], Change, "Add a supported built-in audio effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_device", ["devices"], Destroy, "Remove an insert device.", "trackId":"integer", "deviceIndex":"integer"),
-    tool!("move_device_to_track", ["devices"], Change, "Move or copy a supported built-in audio or MIDI effect to another track. One undo step; incompatible routes are rejected.", "trackId":"integer","chain":"string","index":"integer","targetTrackId":"integer","atIndex":"integer?" = -1,"copy":"boolean?" = false),
+    tool!("move_device_to_track", ["devices"], Change, "Move or copy a supported built-in device in one undo step. An instrument replaces the target instrument and a move also removes the source track. Moves carry device automation. Copies carry no automation. Incompatible routes are rejected.", "trackId":"integer","chain":"string","index":"integer","targetTrackId":"integer","atIndex":"integer?" = -1,"copy":"boolean?" = false),
     tool!("move_device", ["devices"], Change, "Reorder an insert device.", "trackId":"integer", "fromIndex":"integer", "toIndex":"integer"),
     tool!("set_device_bypass", ["devices"], Change, "Bypass an insert effect. Index -1 addresses the instrument.", "trackId":"integer", "deviceIndex":"integer", "bypassed":"boolean"),
     tool!(

@@ -264,7 +264,11 @@ impl<'a> Graph<'a> {
                     }
                     let destructive = DESTROY_OPERATIONS
                         .iter()
-                        .any(|(name, _)| *name == operation);
+                        .any(|(name, _)| *name == operation)
+                        || (operation == "move_device_to_track"
+                            && !self.values.contains_key(&(id, "chain"))
+                            && block.params.get("chain").and_then(Value::as_str)
+                                == Some("instrument"));
                     self.destructive |= destructive;
                     if self.block(event)?.kind != "event.run" {
                         let issue = match operation {

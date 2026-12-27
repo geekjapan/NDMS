@@ -121,6 +121,15 @@ pub struct ProjectDocument {
     warnings: Arc<[String]>,
 }
 
+fn references(value: &Value, reference: &str) -> bool {
+    match value {
+        Value::String(value) => value == reference,
+        Value::Object(entries) => entries.values().any(|value| references(value, reference)),
+        Value::Array(entries) => entries.iter().any(|value| references(value, reference)),
+        _ => false,
+    }
+}
+
 impl ProjectDocument {
     pub fn open(path: &Path) -> Result<Self, ProjectError> {
         Self::open_with_roots(path, &[])
@@ -358,16 +367,6 @@ impl ProjectDocument {
         let (mut document, reference) = self.stage_plugin_state(bytes, true)?;
         let mut manifest = document.manifest().clone();
         update(&mut manifest, &reference);
-        fn references(value: &Value, reference: &str) -> bool {
-            match value {
-                Value::String(value) => value == reference,
-                Value::Object(entries) => {
-                    entries.values().any(|value| references(value, reference))
-                }
-                Value::Array(entries) => entries.iter().any(|value| references(value, reference)),
-                _ => false,
-            }
-        }
         if let Some(previous) = previous
             && previous != reference
             && !references(&manifest, previous)

@@ -18,8 +18,8 @@ mod edit;
 pub use edit::track_move_order;
 mod factory_kit;
 pub use factory_kit::{
-    FactoryKitDestination, FactoryKitPreview, FactoryKitRow, FactoryKitWork, factory_kit_catalog,
-    rendered_factory_kit,
+    FactoryKitDestination, FactoryKitPreview, FactoryKitRecipe, FactoryKitRow, FactoryKitWork,
+    PreparedFactoryKit, factory_kit_catalog, rendered_factory_kit,
 };
 mod hosted;
 mod identity;
@@ -682,48 +682,15 @@ impl ProjectSession {
         commands: &[Command],
     ) -> Result<EditPreview, SessionError> {
         self.check_stamp(expected)?;
-        let mut reserved = std::collections::HashSet::new();
-        for command in commands {
-            if let Command::CreateReservedTrack { reservation, .. }
-            | Command::CreateReservedInstrumentTrack { reservation, .. }
-            | Command::GroupReservedTracks { reservation, .. } = command
-            {
-                self.check_stamp(reservation.stamp)?;
-                if !reserved.insert(reservation.id()) {
-                    return Err(SessionError::InvalidEdit("duplicate track reservation"));
-                }
-            } else if let Command::PlaceReservedTrack { reservation, .. } = command {
-                self.check_stamp(reservation.stamp)?;
-                if !reserved.contains(&reservation.id()) {
-                    return Err(SessionError::InvalidEdit(
-                        "track must be created in this edit",
-                    ));
-                }
-            }
+        self.current.preview_commands(expected, commands)
+    }
+
+    /// Capture the committed revision for a worker that will construct an edit batch.
+    pub fn command_snapshot(&self) -> CommandSnapshot {
+        CommandSnapshot {
+            current: self.current.clone(),
+            stamp: self.stamp,
         }
-        let mut preview = self.build_preview(
-            expected,
-            |candidate| candidate.apply_all(commands),
-            commands.is_empty()
-                || edit::unchanged_note_moves(
-                    self.document().manifest(),
-                    &self.current.ids,
-                    commands,
-                ),
-        )?;
-        preview
-            .piano_folds
-            .extend(commands.iter().filter_map(|command| match command {
-                Command::SetPianoFold { track, on } => Some((*track, *on)),
-                _ => None,
-            }));
-        if !preview.piano_folds.is_empty() {
-            preview.record_history = commands
-                .iter()
-                .any(|command| !matches!(command, Command::SetPianoFold { .. }))
-                && self.changes_beyond_piano_fold(&preview);
-        }
-        Ok(preview)
     }
 
     /// Capture a stamp-bound snapshot to render the consolidation on a worker.
@@ -984,29 +951,6 @@ impl ProjectSession {
         Ok(self.stamp)
     }
 
-    fn changes_beyond_piano_fold(&self, preview: &EditPreview) -> bool {
-        if self.current.ids != preview.snapshot.ids
-            || !self.document().same_script_edits(preview.document())
-            || !self.document().same_pattern_rows(preview.document())
-        {
-            return true;
-        }
-        let mut candidate = preview.document().manifest().clone();
-        for (index, track) in self.current.ids.0.iter().enumerate() {
-            if preview.piano_folds.contains_key(&track.id)
-                && let Some(row) = candidate["tracks"][index].as_object_mut()
-            {
-                if let Some(original) = self.document().manifest()["tracks"][index].get("pianoFold")
-                {
-                    row.insert("pianoFold".into(), original.clone());
-                } else {
-                    row.remove("pianoFold");
-                }
-            }
-        }
-        &candidate != self.document().manifest()
-    }
-
     fn restore_piano_folds(&self, snapshot: &Snapshot) -> Result<Snapshot, SessionError> {
         let mut snapshot = snapshot.clone();
         if self.piano_folds.is_empty() {
@@ -1031,14 +975,7 @@ impl ProjectSession {
     }
 
     fn check_stamp(&self, expected: Stamp) -> Result<(), SessionError> {
-        if expected == self.stamp {
-            Ok(())
-        } else {
-            Err(SessionError::Stale {
-                expected,
-                current: self.stamp,
-            })
-        }
+        self.stamp.check(expected)
     }
 
     fn next_revision(&self) -> Result<u64, SessionError> {
@@ -1049,7 +986,100 @@ impl ProjectSession {
     }
 }
 
+impl Stamp {
+    fn check(self, expected: Stamp) -> Result<(), SessionError> {
+        if expected == self {
+            Ok(())
+        } else {
+            Err(SessionError::Stale {
+                expected,
+                current: self,
+            })
+        }
+    }
+}
+
+/// The input to a worker preview. The session checks the revision again at commit.
+pub struct CommandSnapshot {
+    current: Snapshot,
+    stamp: Stamp,
+}
+
+impl CommandSnapshot {
+    pub fn preview(self, commands: &[Command]) -> Result<EditPreview, SessionError> {
+        self.current.preview_commands(self.stamp, commands)
+    }
+}
+
 impl Snapshot {
+    fn preview_commands(
+        &self,
+        expected: Stamp,
+        commands: &[Command],
+    ) -> Result<EditPreview, SessionError> {
+        let mut reserved = std::collections::HashSet::new();
+        for command in commands {
+            if let Command::CreateReservedTrack { reservation, .. }
+            | Command::CreateReservedInstrumentTrack { reservation, .. }
+            | Command::CreateReservedFactoryKitTrack { reservation, .. }
+            | Command::GroupReservedTracks { reservation, .. } = command
+            {
+                expected.check(reservation.stamp)?;
+                if !reserved.insert(reservation.id()) {
+                    return Err(SessionError::InvalidEdit("duplicate track reservation"));
+                }
+            } else if let Command::PlaceReservedTrack { reservation, .. } = command {
+                expected.check(reservation.stamp)?;
+                if !reserved.contains(&reservation.id()) {
+                    return Err(SessionError::InvalidEdit(
+                        "track must be created in this edit",
+                    ));
+                }
+            }
+        }
+        let mut preview = self.build_preview(
+            expected,
+            |candidate| candidate.apply_all(commands),
+            commands.is_empty()
+                || edit::unchanged_note_moves(self.document.manifest(), &self.ids, commands),
+        )?;
+        preview
+            .piano_folds
+            .extend(commands.iter().filter_map(|command| match command {
+                Command::SetPianoFold { track, on } => Some((*track, *on)),
+                _ => None,
+            }));
+        if !preview.piano_folds.is_empty() {
+            preview.record_history = commands
+                .iter()
+                .any(|command| !matches!(command, Command::SetPianoFold { .. }))
+                && self.changes_beyond_piano_fold(&preview);
+        }
+        Ok(preview)
+    }
+
+    fn changes_beyond_piano_fold(&self, preview: &EditPreview) -> bool {
+        if self.ids != preview.snapshot.ids
+            || !self.document.same_script_edits(preview.document())
+            || !self.document.same_pattern_rows(preview.document())
+        {
+            return true;
+        }
+        let mut candidate = preview.document().manifest().clone();
+        for (index, track) in self.ids.0.iter().enumerate() {
+            if preview.piano_folds.contains_key(&track.id)
+                && let Some(row) = candidate["tracks"][index].as_object_mut()
+            {
+                if let Some(original) = self.document.manifest()["tracks"][index].get("pianoFold") {
+                    row.insert("pianoFold".into(), original.clone());
+                } else {
+                    row.remove("pianoFold");
+                }
+            }
+        }
+        &candidate != self.document.manifest()
+    }
+
     fn build_preview(
         &self,
         expected: Stamp,

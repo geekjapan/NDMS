@@ -274,6 +274,21 @@ impl ProjectDocument {
         Ok(document)
     }
 
+    /// Drop only unused grants introduced by the current edit.
+    pub fn prune_prepared_audio(
+        &mut self,
+        manifest: &serde_json::Value,
+        introduced: std::collections::BTreeSet<String>,
+    ) {
+        for reference in introduced {
+            if !super::references(manifest, &reference) {
+                let path = Path::new(&reference);
+                self.prepared_audio.remove(path);
+                self.sample_files.retain(|entry| entry.path != path);
+            }
+        }
+    }
+
     fn keep_prepared_audio(&mut self, asset: PreparedAudio) {
         if !self.prepared_audio.contains_key(&asset.path) {
             self.sample_files.push(super::SampleFile {

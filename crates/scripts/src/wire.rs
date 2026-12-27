@@ -175,6 +175,12 @@ pub(crate) enum Edit {
         edit: ndms_session::twin::TwinEdit,
     },
     AddAudioTrack {},
+    AddDrumKitTrack {
+        kit_id: String,
+    },
+    AddRhythmKitTrack {
+        kit_id: String,
+    },
     AddInstrumentTrack {
         #[serde(deserialize_with = "builtin_instrument_kind")]
         kind: u32,
@@ -1597,6 +1603,7 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
         .iter()
         .chain(DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
+        .chain(crate::theme::READ_OPERATIONS)
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)
 }
@@ -1624,6 +1631,10 @@ impl Edit {
             Self::ClearSessionSlot { .. } => "clear_session_slot",
             Self::CopySessionSlot { .. } => "copy_session_slot",
             Self::RemoveTrack { .. } => "remove_track",
+            Self::MoveDeviceToTrack {
+                chain: DeviceKind::Instrument,
+                ..
+            } => "move_device_to_track",
             Self::DeleteScene { .. } => "delete_scene",
             Self::RemoveDevice { .. } => "remove_device",
             Self::RemoveEffectRackMapping { .. } => "remove_effect_rack_mapping",
@@ -1645,6 +1656,8 @@ impl Edit {
             self,
             Self::ApplyFactoryPreset { .. }
                 | Self::ApplyFactoryPresetInPlace { .. }
+                | Self::AddDrumKitTrack { .. }
+                | Self::AddRhythmKitTrack { .. }
                 | Self::CreateMidiOutputRole { .. }
                 | Self::RenameMidiOutputRole { .. }
                 | Self::SetExternalMidiRole { .. }
@@ -1902,6 +1915,9 @@ impl Edit {
             | Self::DeleteMidiOutputRole { .. } => unreachable!("handled MIDI output role edit"),
             Self::SetExternalMidiRole { .. } => {
                 unreachable!("handled External MIDI role assignment")
+            }
+            Self::AddDrumKitTrack { .. } | Self::AddRhythmKitTrack { .. } => {
+                unreachable!("handled factory kit track edit")
             }
             Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
             Self::ApplyFactoryPreset { .. } | Self::ApplyFactoryPresetInPlace { .. } => {

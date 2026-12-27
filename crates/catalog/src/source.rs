@@ -33,6 +33,10 @@ impl Source {
         Ok(Self(Location::Http(loopback(Url::parse(address))?)))
     }
 
+    pub fn is_file(&self) -> bool {
+        matches!(self.0, Location::File { .. })
+    }
+
     pub fn description(&self) -> String {
         match &self.0 {
             Location::File { path, .. } => path.display().to_string(),

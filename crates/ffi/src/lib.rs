@@ -593,14 +593,9 @@ pub extern "C" fn nota_engine_set_offline_render(
     offline: i32,
     rate: f64,
 ) -> NotaResult {
-    let rate = if rate == 0.0 {
-        None
-    } else {
-        match sample_rate(rate) {
-            Ok(rate) => Some(rate),
-            Err(error) => return error,
-        }
-    };
+    if !rate.is_finite() || rate < 0.0 {
+        return NotaResult::InvalidArg;
+    }
     change(handle, |engine| {
         engine.set_offline_render(offline != 0, rate)
     })

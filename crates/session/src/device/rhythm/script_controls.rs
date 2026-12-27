@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{
     BANK_PARAM, FX_LIMIT, Layout, MACRO_START, PARAM_COUNT, RhythmEdit, RhythmFx, RhythmMacro,
-    RhythmMacroDestination, RhythmMacroTarget, Tail, VOICES, check_instrument,
+    RhythmMacroDestination, RhythmMacroTarget, Tail, VOICES, VoiceSample, check_instrument,
     check_state_reference, checked, defaults, initial_bytes, invalid_state, params, source_at,
     voice_samples,
 };
@@ -331,14 +331,20 @@ pub(crate) fn capture(
     check_state_reference(instrument)?;
     let bytes = super::super::read_native_state_with_limit(document, instrument, 256 * 1024)?
         .unwrap_or_else(initial_bytes);
-    let layout = Layout::parse(&bytes)?;
-    let parameters = params(&bytes, layout);
-    let samples = voice_samples(instrument)?;
+    capture_bytes(&bytes, voice_samples(instrument)?)
+}
+
+pub(super) fn capture_bytes(
+    bytes: &[u8],
+    samples: [Option<VoiceSample<'_>>; VOICES],
+) -> Result<ScriptRhythmControls, SessionError> {
+    let layout = Layout::parse(bytes)?;
+    let parameters = params(bytes, layout);
     let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
     let macros = tail.macros(&parameters)?;
     let result = ScriptRhythmControls {
         sample_sources: std::array::from_fn(|voice| {
-            source_at(&bytes, layout, voice, samples[voice])
+            source_at(bytes, layout, voice, samples[voice])
         }),
         fx: tail.script_fx()?,
         macros,

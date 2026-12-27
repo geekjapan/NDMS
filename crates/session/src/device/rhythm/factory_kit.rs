@@ -13,7 +13,8 @@ use crate::edit::{Candidate, object};
 use crate::factory_kit::{KitSound, Surface};
 
 use super::{
-    Layout, MACRO_START, RhythmMacroDestination, Tail, VOICES, check_instrument, params, read_bytes,
+    Layout, MACRO_START, RhythmMacroDestination, ScriptRhythmControls, Tail, VOICES,
+    check_instrument, initial_bytes, params, read_bytes, script_controls,
 };
 
 pub(crate) fn install_factory_kit(
@@ -22,18 +23,11 @@ pub(crate) fn install_factory_kit(
     kit: &Kit,
     pads: &[Option<usize>; VOICES],
     samples: &[PreparedAudio],
-    sound: &KitSound,
 ) -> Result<(), SessionError> {
     let instrument = &candidate.manifest["tracks"][track]["instrument"];
     check_instrument(instrument)?;
     let old = read_bytes(&candidate.document, instrument)?;
-    let layout = Layout::parse(&old)?;
-    let mut values = params(&old, layout);
-    let mut kit_tail = b"RFX1".to_vec();
-    kit_tail.extend([0; VOICES]);
-    kit_tail.extend((kit.id.len() as u32).to_le_bytes());
-    kit_tail.extend(kit.id.as_bytes());
-    let mut tail = Tail::read(&kit_tail)?;
+    let state = kit_state(kit, pads, &old)?;
     let mut backing = Vec::new();
     let mut document = candidate.document.as_ref().clone();
     for (voice, pad) in pads.iter().enumerate() {
@@ -46,7 +40,52 @@ pub(crate) fn install_factory_kit(
             "factory sample reference is not UTF-8",
         ))?;
         backing.push(json!({"voice":voice,"sample":path,"name":pad.name,"synth":false}));
+        if !document
+            .sample_files()
+            .any(|(_, file)| file == asset.path())
+        {
+            candidate.introduced_factory_samples.insert(path.to_owned());
+        }
         document = document.with_prepared_audio_asset(asset.clone())?;
+    }
+    candidate.document = Cow::Owned(document);
+    let reference = candidate.stage_tracked_state(&state)?;
+    let instrument = object(
+        &mut candidate.manifest["tracks"][track]["instrument"],
+        "Rhythm instrument",
+    )?;
+    instrument.insert("state".into(), json!(reference));
+    instrument.insert("voiceSamples".into(), json!(backing));
+    instrument.remove("rhythmDeviceIds");
+    Ok(())
+}
+
+pub(crate) fn factory_kit_controls(
+    kit: &Kit,
+    pads: &[Option<usize>; VOICES],
+) -> Result<ScriptRhythmControls, SessionError> {
+    let state = kit_state(kit, pads, &initial_bytes())?;
+    script_controls::capture_bytes(&state, [None; VOICES])
+}
+
+fn kit_state(
+    kit: &Kit,
+    pads: &[Option<usize>; VOICES],
+    old: &[u8],
+) -> Result<Vec<u8>, SessionError> {
+    let sound = KitSound::new(kit, pads)?;
+    let layout = Layout::parse(old)?;
+    let mut values = params(old, layout);
+    let mut kit_tail = b"RFX1".to_vec();
+    kit_tail.extend([0; VOICES]);
+    kit_tail.extend((kit.id.len() as u32).to_le_bytes());
+    kit_tail.extend(kit.id.as_bytes());
+    let mut tail = Tail::read(&kit_tail)?;
+    for (voice, pad) in pads.iter().enumerate() {
+        let Some(index) = *pad else {
+            continue;
+        };
+        let pad = &kit.pads[index];
         let base = voice * 7;
         let region = 60 + voice * 3;
         values[base] = 0.5;
@@ -120,14 +159,5 @@ pub(crate) fn install_factory_kit(
     state.extend_from_slice(&old[layout.selection..layout.sources]);
     state.extend(pads.iter().map(|pad| u8::from(pad.is_some())));
     state.extend(tail.encode());
-    let (document, reference) = document.with_plugin_state(&state)?;
-    let instrument = object(
-        &mut candidate.manifest["tracks"][track]["instrument"],
-        "Rhythm instrument",
-    )?;
-    instrument.insert("state".into(), json!(reference));
-    instrument.insert("voiceSamples".into(), json!(backing));
-    instrument.remove("rhythmDeviceIds");
-    candidate.document = Cow::Owned(document);
-    Ok(())
+    Ok(state)
 }

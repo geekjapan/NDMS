@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::borrow::Cow;
-
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use ndms_racks::{
@@ -289,9 +287,7 @@ pub(super) fn stage(
     position: DevicePosition,
     state: &RackState,
 ) -> Result<(), SessionError> {
-    let encoded = state.encode()?;
-    let (document, reference) = edit.document.with_plugin_state(&encoded)?;
-    edit.document = Cow::Owned(document);
+    let reference = edit.stage_tracked_state(&state.encode()?)?;
     object(device::get_mut(edit, position)?, "rack")?.insert("state".into(), json!(reference));
     Ok(())
 }

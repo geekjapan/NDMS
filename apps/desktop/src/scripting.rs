@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 
 use eframe::egui::{self, Context, ScrollArea, Ui};
-use ndms_mcp::{McpServer, SamplePublication};
+use ndms_mcp::{McpServer, SamplePublication, ThemeReadPublication};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     BundleScript, BundleScriptKind, Cancellation, ListenerSession, RunResult, ScriptError,
@@ -132,6 +132,7 @@ struct PendingApproval {
 struct RunInputs {
     versions: Option<Weak<()>>,
     session: scene_capture::Snapshot,
+    appearance: Option<ThemeReadPublication>,
 }
 
 struct Pending {
@@ -166,6 +167,15 @@ impl Pending {
                     .attach(run, stamp)
                     .and_then(|run| match history {
                         Some(history) => history.attach(run),
+                        None => Ok(run),
+                    })
+                    .and_then(|run| match inputs.appearance {
+                        Some(publication) => {
+                            let snapshot = publication.snapshot().map_err(|_| {
+                                ScriptError::Input("desktop appearance is no longer shared")
+                            })?;
+                            run.with_shared_appearance(snapshot, move || publication.is_current())
+                        }
                         None => Ok(run),
                     });
                 let _ = sender.send(result.and_then(|run| host.execute(run, &worker_cancel)));
@@ -950,11 +960,14 @@ impl ScriptPanel {
         ctx: &Context,
         transport: ScriptTransport,
         capture: Option<(&mut crate::playback::Playback, &mut Option<SceneCapture>)>,
+        mcp_server: Option<&McpServer>,
     ) -> bool {
-        self.dispatch_with_capture(action, session, ctx, transport, |session| {
-            capture
+        self.dispatch_with_capture(action, session, ctx, transport, |session| RunInputs {
+            session: capture
                 .map(|(playback, capture)| SceneCapture::start(capture, playback, session))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            appearance: mcp_server.and_then(McpServer::script_appearance_publication),
+            ..RunInputs::default()
         })
     }
 
@@ -964,7 +977,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
-        capture: impl FnOnce(&ProjectSession) -> scene_capture::Snapshot,
+        capture: impl FnOnce(&ProjectSession) -> RunInputs,
     ) -> bool {
         self.sync_project(session);
         ctx.request_repaint();
@@ -1010,7 +1023,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
-        capture: impl FnOnce(&ProjectSession) -> scene_capture::Snapshot,
+        capture: impl FnOnce(&ProjectSession) -> RunInputs,
     ) -> Result<(), String> {
         match intent {
             Intent::New
@@ -1178,7 +1191,7 @@ impl ScriptPanel {
                     } else {
                         RunInputs {
                             versions: review.share_versions.as_ref().map(Arc::downgrade),
-                            session: capture(session),
+                            ..capture(session)
                         }
                     },
                 )?);

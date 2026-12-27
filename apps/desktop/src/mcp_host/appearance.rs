@@ -25,8 +25,14 @@ pub(super) struct Reviews {
 }
 
 impl Reviews {
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.share, "Share the current desktop appearance");
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, server: &mut McpServer) {
+        if ui
+            .checkbox(&mut self.share, "Share the current desktop appearance")
+            .changed()
+            && !self.share
+        {
+            server.set_appearance_view(None);
+        }
         ui.checkbox(&mut self.allow_changes, "Review desktop appearance changes");
         ui.checkbox(&mut self.allow_save, "Review standalone theme saves");
         ui.checkbox(&mut self.allow_render, "Allow offscreen theme previews")
@@ -39,14 +45,18 @@ impl Reviews {
         if !self.allow_changes {
             settings.revert_mcp_theme();
         }
-        server.set_appearance_view(self.share.then(|| settings.mcp_appearance_view()));
+        self.sync_view(server, settings);
         server.set_appearance_requests_enabled(self.allow_changes);
+        server.set_theme_save_enabled(self.allow_save);
+        server.set_theme_render_enabled(self.allow_render);
+    }
+
+    pub(super) fn sync_view(&self, server: &mut McpServer, settings: &Settings) {
+        server.set_appearance_view(self.share.then(|| settings.mcp_appearance_view()));
         server.set_theme_templates(
             self.share.then(theme::templates),
             settings.mcp_preview_id().map(str::to_owned),
         );
-        server.set_theme_save_enabled(self.allow_save);
-        server.set_theme_render_enabled(self.allow_render);
     }
 
     fn permitted(&self, action: &HostAction) -> bool {

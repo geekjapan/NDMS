@@ -46,7 +46,8 @@ mod tools;
 mod user_tool;
 
 pub use appearance::{
-    AppearanceAction, AppearanceLook, AppearanceView, ThemeAction, ThemeReceipt, ThemeTemplates,
+    AppearanceAction, AppearanceLook, AppearanceView, ThemeAction, ThemeReadPublication,
+    ThemeReadSnapshot, ThemeReceipt, ThemeTemplates,
 };
 pub use audio_analysis::{AnalysisAction, AnalysisKind};
 pub use host_request::{

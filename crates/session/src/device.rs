@@ -379,6 +379,20 @@ fn replace_builtin_instrument(
         return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
     }
     let track = edit.track_index(track)?;
+    validate_builtin_instrument_replacement(edit, track)?;
+    replace_instrument_row(
+        &mut edit.manifest,
+        track,
+        fresh_builtin_instrument(kind as i32),
+    )?;
+    edit.ids.0[track].instrument = Some(DeviceId::new());
+    Ok(())
+}
+
+fn validate_builtin_instrument_replacement(
+    edit: &Candidate<'_>,
+    track: usize,
+) -> Result<(), SessionError> {
     let node = &edit.manifest["tracks"][track];
     let current = &node["instrument"];
     let current_kind = current["kind"].as_i64();
@@ -407,12 +421,6 @@ fn replace_builtin_instrument(
             ));
         }
     }
-    replace_instrument_row(
-        &mut edit.manifest,
-        track,
-        fresh_builtin_instrument(kind as i32),
-    )?;
-    edit.ids.0[track].instrument = Some(DeviceId::new());
     Ok(())
 }
 
@@ -1327,7 +1335,7 @@ pub(crate) fn set_native_state(
         ));
     }
     let reference = if kind == crate::mosaic_authoring::MOSAIC {
-        edit.stage_mosaic_state(bytes)?
+        edit.stage_tracked_state(bytes)?
     } else {
         let (document, reference) = edit.document.with_plugin_state(bytes)?;
         edit.document = std::borrow::Cow::Owned(document);

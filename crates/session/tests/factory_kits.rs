@@ -53,3 +53,39 @@ fn factory_kit_pcm_and_state_survive_portable_project_save() {
         [true; 8]
     );
 }
+
+#[test]
+fn worker_kit_preview_rechecks_backing_before_publishing_the_batch() {
+    use ndms_session::{Command, FactoryKitRecipe, SessionError};
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let stamp = session.stamp();
+    let snapshot = session.command_snapshot();
+    let reservation = session.reserve_track();
+    let preview = std::thread::spawn(move || {
+        let kit = FactoryKitRecipe::find("kompakt")
+            .unwrap()
+            .prepare(|| false)
+            .unwrap();
+        snapshot
+            .preview(&[
+                Command::SetTempo { bpm: 88.0 },
+                Command::CreateReservedFactoryKitTrack {
+                    reservation,
+                    rhythm: true,
+                    kit,
+                },
+            ])
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    let (_, sample) = preview.document().sample_files().next().unwrap();
+    std::fs::remove_file(sample).unwrap();
+    assert!(matches!(
+        session.commit_tempo_preview(preview),
+        Err(SessionError::Project(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.track_id(0).is_none());
+    assert!(!session.can_undo());
+}

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSE.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{
     Cancellation, Error, Kind, Package, Source,
-    catalog::{MAX_PACK_EXPANDED_BYTES, MAX_SKILL_BYTES, parse_version},
+    catalog::{Asset, MAX_PACK_EXPANDED_BYTES, MAX_SKILL_BYTES, parse_version},
     source,
 };
 
@@ -23,22 +23,27 @@ pub(crate) const MAX_FILES: usize = 8192;
 const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 const MAX_SKILL_FILES: usize = 128;
 
+pub(crate) enum Primary {
+    DataSha256(String),
+    PluginBundle(String),
+}
+
 pub(crate) fn stage(
     package: &Package,
     catalog: &Source,
     dir: &Path,
     cancel: &Cancellation,
     mut progress: impl FnMut(u64),
-) -> Result<(String, Option<String>), Error> {
+) -> Result<(String, Option<Primary>), Error> {
     cancel.check()?;
-    if package.unavailable_reason().is_some() {
-        return Err(Error::Unavailable);
-    }
     let asset = package.asset.as_ref().ok_or(Error::Unavailable)?;
     if let Some(bytes) = &asset.inline {
         check_theme(package, bytes)?;
         write(dir, Path::new("theme.json"), bytes)?;
-        return Ok((catalog.description(), Some(asset.sha256.clone())));
+        return Ok((
+            catalog.description(),
+            Some(Primary::DataSha256(asset.sha256.clone())),
+        ));
     }
 
     if asset.location.is_empty() {
@@ -63,8 +68,10 @@ pub(crate) fn stage(
         return Err(Error::Invalid("Asset SHA-256 does not match the catalog"));
     }
     archive.seek(SeekFrom::Start(0))?;
-    let primary_sha256 = stage_zip(package, archive, dir, cancel)?;
-    Ok((source.description(), primary_sha256))
+    Ok((
+        source.description(),
+        stage_zip(package, archive, dir, cancel)?,
+    ))
 }
 
 fn stage_zip(
@@ -72,10 +79,24 @@ fn stage_zip(
     file: File,
     dir: &Path,
     cancel: &Cancellation,
-) -> Result<Option<String>, Error> {
+) -> Result<Option<Primary>, Error> {
+    let plugin_archive = (package.key.kind == Kind::Plugin)
+        .then(|| file.try_clone())
+        .transpose()?;
     let mut zip = zip::ZipArchive::new(file)?;
     let is_skill = package.key.kind == Kind::Skill;
     let asset = package.asset.as_ref().ok_or(Error::Unavailable)?;
+    let plugin = (package.key.kind == Kind::Plugin)
+        .then(|| {
+            let bundle = declared_bundle(asset).ok_or(Error::Unavailable)?;
+            let name = bundle
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(Error::Unavailable)?;
+            let module = bundle.join(plugin_module(name).ok_or(Error::Unavailable)?);
+            Ok::<_, Error>((bundle, module))
+        })
+        .transpose()?;
     let (max_files, max_bytes) = if is_skill {
         (MAX_SKILL_FILES, MAX_SKILL_BYTES)
     } else {
@@ -84,12 +105,17 @@ fn stage_zip(
     if zip.len() > max_files {
         return Err(Error::Invalid("Archive contains too many entries"));
     }
+    if let Some(file) = plugin_archive {
+        check_plugin_zip(&mut zip, file, cancel)?;
+    }
     let root = if is_skill {
         None
     } else {
         asset.root.as_deref().map(safe_path).transpose()?
     };
     let mut names = BTreeSet::new();
+    let mut plugin_paths = BTreeMap::new();
+    let mut plugin_module_found = false;
     let mut bytes = 0;
     let mut audio_count = 0;
     let mut installed_bytes = 0;
@@ -100,12 +126,7 @@ fn stage_zip(
         let raw = std::str::from_utf8(entry.name_raw())
             .map_err(|_| Error::Invalid("ZIP paths must use UTF-8"))?;
         let path = safe_path(raw.trim_end_matches('/'))?;
-        let normalized: String = path
-            .to_string_lossy()
-            .nfkc()
-            .flat_map(char::to_lowercase)
-            .collect();
-        if !names.insert(normalized) {
+        if !names.insert(folded_path(&path)) {
             return Err(Error::Invalid(
                 "Archive has duplicate or case-colliding paths",
             ));
@@ -119,6 +140,12 @@ fn stage_zip(
                 "Links and special files are forbidden in packages",
             ));
         }
+        if let Some((bundle, module)) = &plugin {
+            check_plugin_path(&mut plugin_paths, &path, entry.is_dir(), bundle, module)?;
+            if entry.is_dir() && entry.size() != 0 {
+                return Err(Error::Invalid("A plug-in ZIP directory has file data"));
+            }
+        }
         if entry.is_dir() {
             continue;
         }
@@ -127,6 +154,18 @@ fn stage_zip(
             .checked_add(bytes)
             .filter(|bytes| *bytes <= max_bytes)
             .ok_or(Error::Invalid("Expanded package exceeds its size limit"))?;
+        if let Some((bundle, module)) = &plugin {
+            if let Ok(relative) = path.strip_prefix(bundle) {
+                let name = bundle.file_name().ok_or(Error::Unavailable)?;
+                let mut output = create_file(dir, &Path::new(name).join(relative))?;
+                if source::copy(&mut entry, &mut output, size, cancel, |_| {})? != size {
+                    return Err(Error::Invalid("Extracted plug-in file has the wrong size"));
+                }
+                output.sync_all()?;
+                plugin_module_found |= path == *module && size != 0;
+            }
+            continue;
+        }
         let path = match &root {
             Some(root) => match path.strip_prefix(root) {
                 Ok(path) if !path.as_os_str().is_empty() => path,
@@ -215,6 +254,18 @@ fn stage_zip(
             }
         }
     }
+    if let Some((bundle, _)) = plugin {
+        if !plugin_module_found {
+            return Err(Error::Invalid(
+                "VST3 archive has no module for this platform",
+            ));
+        }
+        let name = bundle
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(Error::Unavailable)?;
+        return Ok(Some(Primary::PluginBundle(name.into())));
+    }
     if is_skill && skill_sha256.is_none() {
         return Err(Error::Invalid(
             "Skill archive must contain SKILL.md at its root",
@@ -225,7 +276,123 @@ fn stage_zip(
             "Sample file count or expanded size does not match the catalog",
         ));
     }
-    Ok(skill_sha256)
+    Ok(skill_sha256.map(Primary::DataSha256))
+}
+
+pub(crate) fn declared_bundle(asset: &Asset) -> Option<PathBuf> {
+    let path = safe_path(asset.bundle.as_deref()?).ok()?;
+    valid_bundle_name(path.file_name()?.to_str()?).then_some(path)
+}
+
+pub(crate) fn valid_bundle_name(name: &str) -> bool {
+    !name.contains('/') && safe_path(name).is_ok() && plugin_module(name).is_some()
+}
+
+pub(crate) fn plugin_module(bundle: &str) -> Option<PathBuf> {
+    let stem = bundle
+        .strip_suffix(".vst3")
+        .filter(|stem| !stem.is_empty())?;
+    let (folder, name) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "x86_64" | "aarch64") => ("MacOS", stem.to_owned()),
+        ("linux", "x86_64") => ("x86_64-linux", format!("{stem}.so")),
+        ("linux", "aarch64") => ("aarch64-linux", format!("{stem}.so")),
+        ("windows", "x86_64") => ("x86_64-win", bundle.into()),
+        ("windows", "aarch64") => ("arm64-win", bundle.into()),
+        _ => return None,
+    };
+    Some(Path::new("Contents").join(folder).join(name))
+}
+
+fn check_plugin_zip(
+    zip: &mut zip::ZipArchive<File>,
+    mut file: File,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    if zip.offset() != 0 {
+        return Err(Error::Invalid("VST3 requires a standalone ZIP archive"));
+    }
+    // zip 6 collapses exact central-directory duplicates before exposing entries.
+    let inconsistent = Error::Invalid("VST3 ZIP has duplicate or inconsistent directory entries");
+    let central_start = zip.central_directory_start();
+    let mut next = central_start;
+    let mut ranges = Vec::with_capacity(zip.len());
+    let invalid_file = Error::Invalid("VST3 ZIP contains overlapping or inconsistent files");
+    for index in 0..zip.len() {
+        cancel.check()?;
+        let entry = zip.by_index_raw(index)?;
+        if entry.central_header_start() != next {
+            return Err(inconsistent);
+        }
+        let Some(end) = entry.data_start().checked_add(entry.compressed_size()) else {
+            return Err(invalid_file);
+        };
+        if end > central_start {
+            return Err(invalid_file);
+        }
+        ranges.push((entry.header_start(), end));
+        // The six bytes at offset 28 are the filename, extra field and comment lengths.
+        file.seek(SeekFrom::Start(next + 28))?;
+        let mut lengths = [0; 6];
+        file.read_exact(&mut lengths)?;
+        next += 46
+            + lengths
+                .chunks_exact(2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]) as u64)
+                .sum::<u64>();
+    }
+    file.seek(SeekFrom::Start(next))?;
+    let mut signature = [0; 4];
+    file.read_exact(&mut signature)?;
+    if !matches!(&signature, b"PK\x05\x06" | b"PK\x06\x06") {
+        return Err(inconsistent);
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(invalid_file);
+    }
+    Ok(())
+}
+
+fn check_plugin_path(
+    paths: &mut BTreeMap<String, (PathBuf, bool)>,
+    path: &Path,
+    directory: bool,
+    bundle: &Path,
+    module: &Path,
+) -> Result<(), Error> {
+    for prefix in path
+        .ancestors()
+        .take_while(|prefix| !prefix.as_os_str().is_empty())
+    {
+        let is_dir = prefix != path || directory;
+        let normalized = folded_path(prefix);
+        // A Windows VST3 package uses a same-named .vst3 file as its binary.
+        let allowed_vst3 = if is_dir { bundle } else { module };
+        if normalized.ends_with(".vst3") && prefix != allowed_vst3 {
+            return Err(Error::Invalid(
+                "ZIP must contain exactly the declared VST3 directory bundle",
+            ));
+        }
+        match paths.entry(normalized) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((prefix.to_owned(), is_dir));
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let (prior, prior_is_dir) = entry.get();
+                if prior != prefix || *prior_is_dir != is_dir {
+                    return Err(Error::Invalid("Archive has conflicting path components"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn folded_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .nfkc()
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn safe_path(path: &str) -> Result<PathBuf, Error> {

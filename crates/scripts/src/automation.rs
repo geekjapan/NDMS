@@ -123,7 +123,7 @@ impl AutomationView {
         let family = match kind {
             DeviceKind::Audio => ndms_session::rack_layout::GroupFamily::Effect,
             DeviceKind::Midi => ndms_session::rack_layout::GroupFamily::Midi,
-            DeviceKind::Instrument => return Err("instrument transfers are unavailable"),
+            DeviceKind::Instrument => return Err("effect transfer requires an effect chain"),
         };
         let flat = |AutomationLaneKey(target, index, _)| {
             let index = usize::try_from(index).ok()?;
@@ -196,6 +196,77 @@ impl AutomationView {
         }
         owner.lanes.extend(lanes);
         owner.overridden.extend(overrides);
+        Ok(())
+    }
+
+    pub(crate) fn transfer_instrument(
+        &mut self,
+        source: u32,
+        target: u32,
+        copy: bool,
+    ) -> Result<(), &'static str> {
+        let destination = self.owner(target)?;
+        let direct =
+            |key: AutomationLaneKey| matches!(key, AutomationLaneKey(2 | 3, index, _) if index < 0);
+        let nested = |lane: &Lane| {
+            lane.hidden
+                .is_some_and(|[_, host, _, _, _]| matches!(host, -1 | ..=-100_000))
+        };
+        if destination.lanes.iter().any(nested) {
+            return Err("instrument replacement would affect hidden automation");
+        }
+        if copy {
+            self.owners
+                .get_mut(&target)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .overridden
+                .retain(|&key| !direct(key));
+            return Ok(());
+        }
+
+        let original = self.owner(source)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for lane in &original.lanes {
+            if nested(lane) {
+                return Err("instrument transfer would affect hidden automation");
+            }
+            let Some(key) = lane.key.filter(|&key| direct(key)) else {
+                continue;
+            };
+            let mut matching = destination
+                .lanes
+                .iter()
+                .filter(|lane| lane.key == Some(key));
+            if lane.concealed
+                || lane.points.is_none()
+                || !seen.insert((key.0, key.1, key.2))
+                || matching
+                    .next()
+                    .is_some_and(|lane| lane.concealed || lane.points.is_none())
+                || matching.next().is_some()
+            {
+                return Err("instrument transfer would affect hidden or ambiguous automation");
+            }
+        }
+        let original = self.owners.remove(&source).flatten().unwrap();
+        let destination = self.owners.get_mut(&target).unwrap().as_mut().unwrap();
+        destination.overridden.retain(|&key| !direct(key));
+        for lane in original
+            .lanes
+            .into_iter()
+            .filter(|lane| lane.key.is_some_and(direct))
+        {
+            if let Some(existing) = destination.lanes.iter_mut().find(|row| row.key == lane.key) {
+                *existing = lane;
+            } else {
+                destination.lanes.push(lane);
+            }
+        }
+        destination
+            .overridden
+            .extend(original.overridden.into_iter().filter(|&key| direct(key)));
         Ok(())
     }
 

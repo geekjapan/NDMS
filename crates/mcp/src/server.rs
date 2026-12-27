@@ -476,7 +476,14 @@ impl McpServer {
             .lock()
             .expect("MCP catalog lock")
             .host
-            .appearance_view = view;
+            .set_appearance_view(view);
+    }
+
+    /// Capture the already shared, built-in appearance view for an approved local script.
+    pub fn script_appearance_publication(&self) -> Option<crate::ThemeReadPublication> {
+        self.has_toolset("settings")
+            .then(|| crate::ThemeReadPublication::capture(&self.catalogs))
+            .flatten()
     }
 
     /// Allow the appearance tools to request owner review for each change.
@@ -496,8 +503,10 @@ impl McpServer {
         preview: Option<String>,
     ) {
         let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
-        catalogs.host.theme_templates = templates.filter(|_| self.toolsets.includes("settings"));
-        catalogs.host.theme_preview = preview;
+        catalogs
+            .host
+            .set_theme_templates(templates.filter(|_| self.toolsets.includes("settings")));
+        catalogs.host.set_theme_preview(preview);
     }
 
     /// Permit review of standalone Save As requests; clients cannot name a destination.
@@ -1266,7 +1275,11 @@ fn valid_session_action(session: &ProjectSession, action: SessionAction) -> bool
 
 impl Drop for McpServer {
     fn drop(&mut self) {
-        self.catalogs.lock().expect("MCP catalog lock").samples = None;
+        {
+            let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+            catalogs.samples = None;
+            catalogs.host.set_appearance_view(None);
+        }
         *self.stamp.lock().expect("MCP stamp lock") = None;
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(false);

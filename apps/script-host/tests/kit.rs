@@ -46,7 +46,7 @@ fn approved_worker_lists_factory_metadata_and_edits_the_kit_in_one_undo_step() {
         tool({can: 'change', run({trackId}) {
             const names = ['list_drum_kits', 'set_pad_choke', 'set_pad_tune', 'set_pad_decay',
                            'set_kit_swing', 'set_kit_humanize'];
-            const unavailable = ['add_drum_kit_track', 'add_rhythm_kit_track', 'load_drum_kit'];
+            const unavailable = ['load_drum_kit'];
             const rules = nota.list();
             const catalog = names.map(name => [rules.find(row => row.name === name).safety,
                                                 Object.keys(nota.describe(name).properties).sort()]);

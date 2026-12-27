@@ -46,6 +46,8 @@ pub struct Installed {
     pub size: u64,
     pub installed_at: u64,
     directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_bundle: Option<String>,
     primary_sha256: Option<String>,
 }
 
@@ -131,6 +133,31 @@ impl Store {
         self.root.join(&package.directory)
     }
 
+    /// Returns the staged bundle path for a separate interactive binary inspection.
+    pub fn installed_plugin_path(&self, key: &Key) -> Result<Option<PathBuf>, Error> {
+        if key.kind != Kind::Plugin {
+            return Ok(None);
+        }
+        let _lock = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let Some(item) = snapshot.installed.iter().find(|item| &item.key == key) else {
+            return Ok(None);
+        };
+        let name = item.plugin_bundle.as_deref().ok_or(Error::Unavailable)?;
+        let bundle = self.data_path(item).join(name);
+        let module = bundle.join(payload::plugin_module(name).ok_or(Error::Unavailable)?);
+        if !module
+            .ancestors()
+            .skip(1)
+            .take_while(|path| path.starts_with(&bundle))
+            .all(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+            || source::regular_file(&module)?.metadata()?.len() == 0
+        {
+            return Err(Error::Invalid("Staged VST3 bundle is missing or damaged"));
+        }
+        Ok(Some(bundle))
+    }
+
     pub fn skill_text<'a>(
         &self,
         id: &str,
@@ -183,6 +210,20 @@ impl Store {
     }
 
     pub fn plan_install(&self, catalog: &Catalog, selected: &[Key]) -> Result<Plan, Error> {
+        self.plan_install_for(catalog, selected, false)
+    }
+
+    /// Only the interactive desktop Downloads flow may opt into staging VST3 ZIPs.
+    pub fn plan_desktop_install(&self, catalog: &Catalog, selected: &[Key]) -> Result<Plan, Error> {
+        self.plan_install_for(catalog, selected, true)
+    }
+
+    fn plan_install_for(
+        &self,
+        catalog: &Catalog,
+        selected: &[Key],
+        desktop: bool,
+    ) -> Result<Plan, Error> {
         let selected = selection(selected)?;
         let _lock = self.lock()?;
         let previous = self.snapshot()?;
@@ -195,8 +236,20 @@ impl Store {
                 .iter()
                 .find(|package| &package.key == key)
                 .ok_or(Error::Unavailable)?;
-            if package.unavailable_reason().is_some() {
-                return Err(Error::Unavailable);
+            let unavailable = if desktop {
+                package.desktop_unavailable_reason()
+            } else {
+                package.unavailable_reason()
+            };
+            if let Some(reason) = unavailable {
+                return Err(if desktop && package.key.kind == Kind::Plugin {
+                    Error::Invalid(reason)
+                } else {
+                    Error::Unavailable
+                });
+            }
+            if package.key.kind == Kind::Plugin && !catalog.source.is_file() {
+                return Err(Error::Invalid("VST3 ZIPs require a local file catalog"));
             }
             if let Some(asset) = package.asset.as_ref()
                 && asset.inline.is_none()
@@ -230,7 +283,19 @@ impl Store {
     }
 
     pub fn plan_remove(&self, selected: &[Key]) -> Result<Plan, Error> {
+        self.plan_remove_for(selected, false)
+    }
+
+    /// Only the interactive desktop Downloads flow may opt into removing staged VST3s.
+    pub fn plan_desktop_remove(&self, selected: &[Key]) -> Result<Plan, Error> {
+        self.plan_remove_for(selected, true)
+    }
+
+    fn plan_remove_for(&self, selected: &[Key], desktop: bool) -> Result<Plan, Error> {
         let selected = selection(selected)?;
+        if !desktop && selected.iter().any(|key| key.kind == Kind::Plugin) {
+            return Err(Error::Unavailable);
+        }
         let _lock = self.lock()?;
         let previous = self.snapshot()?;
         let removed = selected
@@ -282,10 +347,14 @@ impl Store {
                 for (index, package) in packages.into_iter().enumerate() {
                     cancel.check()?;
                     let asset = package.asset.as_ref().ok_or(Error::Unavailable)?;
-                    let directory = tempfile::Builder::new()
-                        .prefix(DIRECTORY_PREFIX)
-                        .rand_bytes(12)
-                        .tempdir_in(&self.root)?;
+                    let mut builder = tempfile::Builder::new();
+                    builder.prefix(DIRECTORY_PREFIX).rand_bytes(12);
+                    #[cfg(unix)]
+                    if package.key.kind == Kind::Plugin {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        builder.permissions(fs::Permissions::from_mode(0o700));
+                    }
+                    let directory = builder.tempdir_in(&self.root)?;
                     let mut status = Progress {
                         package: package.name.clone(),
                         position: index + 1,
@@ -294,11 +363,16 @@ impl Store {
                         expected: asset.size,
                     };
                     progress(status.clone());
-                    let (asset_source, primary_sha256) =
+                    let (asset_source, primary) =
                         payload::stage(&package, &source, directory.path(), cancel, |received| {
                             status.received = received;
                             progress(status.clone());
                         })?;
+                    let (primary_sha256, plugin_bundle) = match primary {
+                        Some(payload::Primary::DataSha256(hash)) => (Some(hash), None),
+                        Some(payload::Primary::PluginBundle(bundle)) => (None, Some(bundle)),
+                        None => (None, None),
+                    };
                     payload::sync_tree(directory.path())?;
                     snapshot.installed.retain(|item| item.key != package.key);
                     snapshot.installed.push(Installed {
@@ -313,6 +387,7 @@ impl Store {
                         catalog_sha256: sha256.clone(),
                         asset_source,
                         primary_sha256,
+                        plugin_bundle,
                         sha256: asset.sha256.clone(),
                         size: asset.size,
                         installed_at: SystemTime::now()
@@ -416,8 +491,15 @@ impl Store {
                             .as_deref()
                             .is_none_or(|hash| !valid_hash(hash)),
                         Kind::SamplePack => item.primary_sha256.is_some(),
-                        Kind::Plugin => true,
+                        Kind::Plugin => {
+                            item.primary_sha256.is_some()
+                                || item
+                                    .plugin_bundle
+                                    .as_deref()
+                                    .is_none_or(|name| !payload::valid_bundle_name(name))
+                        }
                     }
+                    || (item.key.kind != Kind::Plugin && item.plugin_bundle.is_some())
                     || !valid_directory(&item.directory)
                     || !directories.insert(&item.directory)
                     || !keys.insert(&item.key)

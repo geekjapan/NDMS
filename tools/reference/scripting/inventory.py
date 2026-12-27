@@ -79,10 +79,13 @@ def nota_api(root):
 
 
 def rust_entries(wire, catalog):
-    body = re.search(rf'const {catalog}: &\[\(&str, &\[&str\]\)\] = &\[(.*?)\n\];', wire, re.DOTALL)
-    if body is None or RUST_ENTRY.sub("", body[1]).strip():
+    body = re.search(rf'const {catalog}: &\[\(&str, &\[&str\]\)\] =\s*&\[(.*?)\];', wire, re.DOTALL)
+    entries = body[1].strip() if body else ""
+    if entries and not entries.endswith(","):
+        entries += ","
+    if body is None or RUST_ENTRY.sub("", entries).strip():
         raise ValueError(f"Unrecognized Rust operation table {catalog}")
-    return unique(RUST_ENTRY.findall(body[1]))
+    return unique(RUST_ENTRY.findall(entries))
 
 
 def ndms_api(root):
@@ -92,7 +95,11 @@ def ndms_api(root):
     require(worker, 'ctx.eval(include_str!("prelude.js"))',
             "state.local_run && state.project.shared_versions.is_some()", "let reads: Vec<_> = READ_OPERATIONS",
             'history_shared || *name != "list_versions"', 'commands.set("historyShared", history_shared)?',
-            "serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?")
+            "let local_kits = if state.borrow().local_run", "crate::factory_kits::OPERATIONS",
+            "let edits: Vec<_> = EDIT_OPERATIONS.iter().chain(local_kits).collect()",
+            "serialize(&(edits, reads, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?",
+            "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
+            '"get_theme" => theme_file_available')
     prelude = (source / "prelude.js").read_text(encoding="utf-8")
     require(prelude, "const [edits, reads, destructive] = operations;",
             "for (const [operation, fields] of [...edits, ...destructive])", "nota[operation] = args => stage(",
@@ -101,6 +108,8 @@ def ndms_api(root):
         rust_entries(wire, name)
         for name in ("EDIT_OPERATIONS", "DESTROY_OPERATIONS", "READ_OPERATIONS")
     )
+    kits = rust_entries((source / "factory_kits.rs").read_text(encoding="utf-8"), "OPERATIONS")
+    themes = rust_entries((source / "theme.rs").read_text(encoding="utf-8"), "READ_OPERATIONS")
     sample_wire = (source / "sample_info/library.rs").read_text(encoding="utf-8")
     samples = rust_entries(sample_wire, "READ_OPERATIONS")
     require(sample_wire, 'const SIMILAR: (&str, &[&str]) = ("find_similar_samples", &["path", "count"]);')
@@ -108,21 +117,25 @@ def ndms_api(root):
             ".chain(sample_operations)", "let samples_available = sample_catalog.is_some()",
             ".chain(samples_shared.then_some(&project_samples::SIMILAR))",
             'selection.is_some() || *name != "get_session_selection"')
+    conditional = re.findall(
+        r"for \(const name of \[('[a-z_0-9]+'(?:, '[a-z_0-9]+')*)\]\) \{ "
+        r"if \(reads\.some\(\(\[operation\]\) => operation === name\)\) \{ "
+        r"nota\[name\] = args => reference\(name, args \?\? \{\}\); \} \}", " ".join(prelude.split())
+    )
+    computed = unique(name.strip("'") for group in conditional for name in group.split(", "))
     require(" ".join(prelude.split()),
-            "for (const name of ['search_samples', 'get_sample_info', 'find_similar_samples']) { "
-            "if (reads.some(([operation]) => operation === name)) { "
-            "nota[name] = args => reference(name, args ?? {}); } }",
             "if (reads.some(([name]) => name === 'get_session_selection')) { "
             "nota.get_session_selection = () => reference('get_session_selection', {}); }")
-    if samples != {"search_samples", "get_sample_info"} or "get_session_selection" not in reads:
+    if (computed != unique([*samples, *themes, "find_similar_samples"])
+            or themes != {"list_themes", "get_theme"} or "get_session_selection" not in reads):
         raise ValueError("Unrecognized conditional read table")
-    reads = unique([*reads, *samples, "find_similar_samples"])
-    edits = unique([*changes, *destroys])
+    reads = unique([*reads, *computed])
+    edits = unique([*changes, *destroys, *kits])
     direct = list(DIRECT.finditer(prelude))
-    registrations = unique([*(match[1] for match in direct), *samples, "find_similar_samples"])
+    registrations = unique([*(match[1] for match in direct), *computed])
     if edits & (reads | registrations):
         raise ValueError("NDMS prelude shadows a generated edit")
-    if len(re.findall(r'\bnota\[', prelude)) != 2:
+    if len(re.findall(r'\bnota\[', prelude)) != 1 + len(conditional):
         raise ValueError("Unrecognized computed nota registration")
     entries = {
         name: {"kind": "destroy" if name in destroys else "change", "source": "crates/scripts/src/wire.rs"}
@@ -136,6 +149,10 @@ def ndms_api(root):
         raise ValueError("Unrecognized list_versions permission guard")
     entries["list_versions"]["requires"] = "local run with shared version history"
     entries["get_session_selection"]["requires"] = "local run with session selection"
+    entries["list_themes"]["requires"] = "local run with shared built-in appearance"
+    entries["get_theme"]["requires"] = "local run with shared built-in theme templates"
+    for name in kits:
+        entries[name].update(source="crates/scripts/src/factory_kits.rs", requires="local run with factory kits")
     for name in samples:
         entries[name]["requires"] = "local project sample metadata or shared sample catalog"
     entries["find_similar_samples"]["requires"] = "shared sample catalog"

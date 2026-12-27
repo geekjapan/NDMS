@@ -16,11 +16,11 @@ pub(crate) struct RhythmTrack {
     selected_voice: u8,
     banks: [[[Option<ActiveStep>; 16]; 8]; 4],
     controls: Option<ScriptRhythmControls>,
-    #[serde(skip)]
+    #[serde(default)]
     controls_edited: bool,
-    #[serde(skip)]
+    #[serde(default)]
     raw_parameters_edited: bool,
-    #[serde(skip)]
+    #[serde(default)]
     bank_selected: bool,
 }
 

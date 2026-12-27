@@ -41,10 +41,14 @@ pub(crate) struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_versions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_appearance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_samples: Option<String>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,
+    #[serde(skip)]
+    pub(crate) instrument_copy_bytes: usize,
     pub(crate) tempo_override_requested: bool,
     pub(crate) initial_tempo_curve: bool,
 }
@@ -276,6 +280,7 @@ impl Track {
             if node.is_null() || node["kind"].is_null() {
                 instrument.kind = 0;
             }
+            instrument.id = session.device_id(track_id, DeviceKind::Instrument, 0);
             instrument.parameters = snapshot(node, DeviceKind::Instrument);
             instrument.capture_preset_tag(node);
             self.parameter_instrument = Some(instrument);

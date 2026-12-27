@@ -16,6 +16,14 @@ use ndms_mcp::{BundledSkill, bundled_skills};
 use crate::settings::Language;
 
 mod mcp;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod plugin;
 
 const MAX_SKILL_PREVIEW_BYTES: usize = 32 * 1024;
 
@@ -239,13 +247,34 @@ impl Downloads {
             egui::ComboBox::from_id_salt("catalog-package-kind")
                 .selected_text(self.kind.map_or("All types", Kind::label))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.kind, None, "All types");
+                    let matches: Vec<_> = catalog.search(&self.query, None).collect();
+                    ui.selectable_value(
+                        &mut self.kind,
+                        None,
+                        format!("All types ({})", matches.len()),
+                    );
                     for kind in [Kind::Plugin, Kind::SamplePack, Kind::Theme, Kind::Skill] {
-                        ui.selectable_value(&mut self.kind, Some(kind), kind.label());
+                        let count = matches
+                            .iter()
+                            .filter(|package| package.key.kind == kind)
+                            .count();
+                        ui.selectable_value(
+                            &mut self.kind,
+                            Some(kind),
+                            format!("{} ({count})", kind.label()),
+                        );
                     }
                 });
         });
-        let found: Vec<_> = catalog.search(&self.query, self.kind).collect();
+        let unavailable = |package: &Package| {
+            if package.key.kind == Kind::Plugin && !catalog.source().is_file() {
+                Some("Choose a local catalog for VST3 packages")
+            } else {
+                package.desktop_unavailable_reason()
+            }
+        };
+        let mut found: Vec<_> = catalog.search(&self.query, self.kind).collect();
+        found.sort_by_key(|package| unavailable(package).is_some());
         let count = found.len();
         if count == 0 {
             ui.label("No matching packages.");
@@ -256,7 +285,7 @@ impl Downloads {
             .show_rows(ui, 25.0, count, |ui, range| {
                 for package in &found[range] {
                     let installed = self.installed.iter().find(|item| item.key == package.key);
-                    let unavailable = package.unavailable_reason();
+                    let unavailable = unavailable(package);
                     let status = if let Some(reason) = unavailable {
                         reason
                     } else if let Some(previous) = installed {
@@ -288,6 +317,13 @@ impl Downloads {
                                 self.focus_package = Some(package.key.clone());
                             }
                             ui.label(package.key.kind.label());
+                            if let Some(size) = package.size() {
+                                ui.label(byte_label(size));
+                            }
+                            if package.key.kind == Kind::Plugin && !package.platforms.is_empty() {
+                                ui.label(plugin_platforms(package))
+                                    .on_hover_text(package.platforms.join(", "));
+                            }
                             ui.label(status);
                         })
                     });
@@ -315,7 +351,9 @@ impl Downloads {
             let selected: Vec<_> = self.selected_catalog.iter().cloned().collect();
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                store.plan_install(&catalog, &selected).map(Outcome::Review)
+                store
+                    .plan_desktop_install(&catalog, &selected)
+                    .map(Outcome::Review)
             });
         }
     }
@@ -364,6 +402,8 @@ impl Downloads {
                                     }
                                     if item.key.kind == Kind::SamplePack {
                                         ui.label("Available in the sample browser.");
+                                    } else if item.key.kind == Kind::Plugin {
+                                        ui.label("Choose this bundle from the VST3 picker to review its contents before scanning.");
                                     }
                                 },
                             );
@@ -409,7 +449,7 @@ impl Downloads {
             let selected: Vec<_> = self.selected_installed.iter().cloned().collect();
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                store.plan_remove(&selected).map(Outcome::Review)
+                store.plan_desktop_remove(&selected).map(Outcome::Review)
             });
         }
     }
@@ -485,6 +525,9 @@ impl Downloads {
             if let Some((source, sha)) = plan.catalog_provenance() {
                 ui.label(format!("Catalog: {}", source.description()));
                 ui.label(format!("Catalog SHA-256 {sha}"));
+                if plan.packages().iter().any(|item| item.key.kind == Kind::Plugin) {
+                    ui.label("VST3 bundles contain executable code. Use a trusted catalog. Installation stores them in NDMS only. Scanning or loading requires a separate approval.");
+                }
             }
             egui::ScrollArea::vertical()
                 .max_height(300.0)
@@ -769,6 +812,20 @@ fn checkbox(ui: &mut Ui, selected: &mut BTreeSet<Key>, key: &Key, enabled: bool,
             selected.remove(key);
         }
     }
+}
+
+fn plugin_platforms(package: &Package) -> String {
+    [("macos", "Mac"), ("windows", "Windows"), ("linux", "Linux")]
+        .into_iter()
+        .filter_map(|(prefix, label)| {
+            package
+                .platforms
+                .iter()
+                .any(|platform| platform.split('-').next() == Some(prefix))
+                .then_some(label)
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn show_package(ui: &mut Ui, package: &Package) {

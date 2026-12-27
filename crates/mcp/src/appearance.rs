@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 use crate::{HostAction, HostRequest, HostRequestError, protocol};
 
+mod for_scripts;
+pub use for_scripts::{ThemeReadPublication, ThemeReadSnapshot};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppearanceLook {
     New,
@@ -143,9 +146,10 @@ impl HostRequest {
                 let receipt = action
                     .receipt(view.worn)
                     .map_err(|_| HostRequestError::Failed)?;
-                publications.host.theme_preview = None;
-                if publications.host.appearance_view.is_some() {
-                    publications.host.appearance_view = Some(view);
+                let host = &mut publications.host;
+                host.set_theme_preview(None);
+                if host.appearance_view.is_some() {
+                    host.set_appearance_view(Some(view));
                 }
                 Ok(receipt)
             })
@@ -168,23 +172,17 @@ pub struct ThemeTemplates {
 }
 
 impl ThemeTemplates {
+    fn by_look(&self, look: AppearanceLook) -> &crate::ThemeDraft {
+        match look {
+            AppearanceLook::New => &self.studio,
+            AppearanceLook::Classic => &self.classic,
+        }
+    }
+
     pub(crate) fn file(&self, args: &Value) -> Result<Value, String> {
-        let id = args["id"].as_str().unwrap_or_default();
-        let selected = match id {
-            "ndms-studio" => &self.studio,
-            "ndms-classic" => &self.classic,
-            _ => return Err("Unknown built-in theme ID".into()),
-        };
-        let requested = match args["look"]
-            .as_str()
-            .map(str::trim)
-            .filter(|look| !look.is_empty())
-        {
-            Some(look) if look.eq_ignore_ascii_case("new") => &self.studio,
-            Some(look) if look.eq_ignore_ascii_case("classic") => &self.classic,
-            Some(_) => return Err("Look must be new or classic".into()),
-            None => selected,
-        };
+        let (selected, requested) = theme_selection(args)?;
+        let selected = self.by_look(selected);
+        let requested = self.by_look(requested);
         if selected.id() == requested.id() {
             return Ok(json!(selected.document_text()));
         }
@@ -195,6 +193,26 @@ impl ThemeTemplates {
             .map(|draft| json!(draft.document_text()))
             .map_err(|_| "The owner-published built-in theme is invalid".into())
     }
+}
+
+fn theme_selection(args: &Value) -> Result<(AppearanceLook, AppearanceLook), String> {
+    use AppearanceLook::{Classic, New};
+    let selected = match args["id"].as_str() {
+        Some("ndms-studio") => New,
+        Some("ndms-classic") => Classic,
+        _ => return Err("Unknown built-in theme ID".into()),
+    };
+    let requested = match args["look"]
+        .as_str()
+        .map(str::trim)
+        .filter(|look| !look.is_empty())
+    {
+        Some(look) if look.eq_ignore_ascii_case("new") => New,
+        Some(look) if look.eq_ignore_ascii_case("classic") => Classic,
+        Some(_) => return Err("Look must be new or classic".into()),
+        None => selected,
+    };
+    Ok((selected, requested))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,7 +281,7 @@ impl HostRequest {
             Err(HostRequestError::Disconnected)
         } else {
             apply(action).map(|receipt| {
-                publications.host.theme_preview = receipt.preview.clone();
+                publications.host.set_theme_preview(receipt.preview.clone());
                 match action {
                     ThemeAction::TryOn(draft) => json!({"validation":draft.validation(),"wearing":receipt.preview.is_some()}),
                     ThemeAction::Revert => json!({"worn":receipt.worn.theme_id()}),

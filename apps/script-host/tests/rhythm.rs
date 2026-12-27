@@ -58,7 +58,9 @@ fn read_program_copy_and_read_again_commit_the_same_steps_in_one_undo() {
             const trackId = nota.get_overview().tracks[0].id;
             const original = nota.get_rhythm({trackId, bank:-1});
             const catalog = nota.list().filter(tool => tool.name.includes('rhythm'));
-            if (catalog.length !== 20 || catalog.find(tool => tool.name === 'clear_rhythm_bank').safety !== 'destroy') {
+            if (catalog.length !== 21 ||
+                catalog.find(tool => tool.name === 'add_rhythm_kit_track').safety !== 'change' ||
+                catalog.find(tool => tool.name === 'clear_rhythm_bank').safety !== 'destroy') {
                 throw Error('unexpected Rhythm catalog');
             }
             if (Object.keys(original).sort().join() !== 'bank,currentBank,selectedVoice,voices' ||

@@ -4,11 +4,14 @@
 
 use serde_json::{Value, json};
 
-use crate::edit::{Candidate, list};
+use crate::edit::{Candidate, list, object};
 use crate::identity::{DevicePosition, items};
-use crate::{DeviceId, DeviceKind, SessionError};
+use crate::{Command, DeviceId, DeviceKind, SessionError};
 
-use super::{Address, automation_address, code, decode_index, defaults, field, get, remap};
+use super::{
+    Address, automation_address, code, decode_index, defaults, field, get, remap,
+    replace_instrument_row, validate_builtin_instrument_replacement,
+};
 
 pub(super) fn transfer(
     edit: &mut Candidate<'_>,
@@ -23,9 +26,7 @@ pub(super) fn transfer(
         ));
     }
     if source.kind == DeviceKind::Instrument {
-        return Err(SessionError::InvalidEdit(
-            "instrument transfers are unavailable",
-        ));
+        return transfer_instrument(edit, source, destination, copy);
     }
     let target = &edit.manifest["tracks"][destination];
     if source.kind == DeviceKind::Midi && target["type"].as_u64() != Some(1) {
@@ -116,6 +117,147 @@ pub(super) fn transfer(
         list(target, "nestedSidechains")?.extend(nested);
     }
     edit.validate_audio_routes = true;
+    Ok(())
+}
+
+fn transfer_instrument(
+    edit: &mut Candidate<'_>,
+    source: DevicePosition,
+    destination: usize,
+    copy: bool,
+) -> Result<(), SessionError> {
+    validate_builtin_instrument_replacement(edit, source.track)?;
+    validate_builtin_instrument_replacement(edit, destination)?;
+    let links = modulation_count(&edit.manifest);
+    let mut instrument = get(edit, source).clone();
+    if instrument["kind"] == -2 {
+        return Err(SessionError::InvalidEdit("source instrument is empty"));
+    }
+    if instrument.is_null() {
+        instrument = json!({});
+    }
+    if instrument["kind"].is_null() {
+        object(&mut instrument, "instrument")?.insert("kind".into(), json!(0));
+    }
+    clear_self_key(
+        &mut instrument,
+        "sidechainSource",
+        "sidechainPart",
+        destination,
+    );
+    let is_host = |raw: &Value| {
+        raw.as_i64()
+            .and_then(|raw| decode_index(Address::Host, raw))
+            == Some((DeviceKind::Instrument, 0))
+    };
+    let nested_lane = |lane: &Value| {
+        lane["chain"].as_u64().is_some()
+            && (lane["deviceIndex"].is_null() || is_host(&lane["deviceIndex"]))
+    };
+    if items(&edit.manifest["tracks"][destination]["automation"])
+        .iter()
+        .any(nested_lane)
+    {
+        return Err(SessionError::InvalidEdit(
+            "target rack has automated children",
+        ));
+    }
+    let source_track = &mut edit.manifest["tracks"][source.track];
+    if items(&source_track["nestedCcRoutes"])
+        .iter()
+        .any(|row| is_host(&row["host"]))
+    {
+        return Err(would_disconnect());
+    }
+    let nested = select_rows(source_track, "nestedSidechains", true, |row| {
+        is_host(&row["host"])
+    })?;
+    let lanes = if copy {
+        Vec::new()
+    } else {
+        select_rows(source_track, "automation", true, |lane| {
+            direct_instrument_lane(lane) || nested_lane(lane)
+        })?
+    };
+    replace_instrument_row(&mut edit.manifest, destination, instrument)?;
+    let target = &mut edit.manifest["tracks"][destination];
+    if !lanes.is_empty() {
+        let target_lanes = list(target, "automation")?;
+        for lane in lanes {
+            merge_instrument_lane(target_lanes, lane)?;
+        }
+    }
+    if !nested.is_empty() {
+        for mut row in nested {
+            clear_self_key(&mut row, "source", "part", destination);
+            list(target, "nestedSidechains")?.push(row);
+        }
+    }
+    let source_identity = &edit.ids.0[source.track];
+    let source_track = source_identity.id;
+    let instrument_id = if copy {
+        DeviceId::new()
+    } else {
+        source_identity
+            .instrument
+            .expect("identity came from an instrument")
+    };
+    edit.ids.0[destination].instrument = Some(instrument_id);
+    if !copy {
+        edit.apply_all(&[Command::DeleteTrack {
+            track: source_track,
+        }])?;
+    }
+    if modulation_count(&edit.manifest) != links {
+        return Err(would_disconnect());
+    }
+    edit.validate_audio_routes = true;
+    Ok(())
+}
+
+fn direct_instrument_lane(lane: &Value) -> bool {
+    matches!(lane["target"].as_i64(), Some(2 | 3))
+        && (lane["deviceIndex"] == -1 || lane["deviceIndex"].is_null())
+        && lane["chain"].as_u64().is_none()
+}
+
+fn merge_instrument_lane(target: &mut Vec<Value>, mut lane: Value) -> Result<(), SessionError> {
+    fn parameter_id(lane: &Value) -> Option<&str> {
+        lane["pluginParamId"].as_str().filter(|id| !id.is_empty())
+    }
+
+    if direct_instrument_lane(&lane)
+        && let Some(existing) = target.iter_mut().find(|existing| {
+            direct_instrument_lane(existing)
+                && existing["target"] == lane["target"]
+                && parameter_id(existing) == parameter_id(&lane)
+                && (parameter_id(&lane).is_some() || existing["paramIndex"] == lane["paramIndex"])
+        })
+    {
+        let new = object(&mut lane, "automation lane")?;
+        let existing = object(existing, "automation lane")?;
+        for (field, value) in std::mem::take(new) {
+            match field.as_str() {
+                "paramIndex" | "points" => {
+                    existing.insert(field, value);
+                }
+                "target" | "deviceIndex" | "pluginParamId" | "chain" => {}
+                _ if existing
+                    .get(&field)
+                    .is_some_and(|previous| previous != &value) =>
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "instrument automation lane metadata conflicts",
+                    ));
+                }
+                _ => {
+                    existing.insert(field, value);
+                }
+            }
+        }
+    } else {
+        target.push(lane);
+    }
     Ok(())
 }
 

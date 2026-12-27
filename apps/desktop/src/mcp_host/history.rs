@@ -292,7 +292,8 @@ impl Desktop {
         };
         let mut retired = None;
         request.apply_project_history(stamp, || {
-            if self.recording.busy()
+            if self.pending_project_save.is_some()
+                || self.recording.busy()
                 || self.export.is_some()
                 || !self.mcp.host.history.share
                 || !self.mcp.host.history.allow_requests

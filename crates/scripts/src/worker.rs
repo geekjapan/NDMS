@@ -67,6 +67,13 @@ fn evaluate(request: Request) -> Outcome {
                 !sample_publication::supports_samples(&request.mode)
                     || snapshot.len() > sample_publication::MAX_BYTES
             })
+        || request
+            .project
+            .shared_appearance
+            .as_ref()
+            .is_some_and(|snapshot| {
+                !matches!(request.mode, RunMode::Run) || snapshot.len() > crate::theme::MAX_BYTES
+            })
         || request.project.tracks.len() > MAX_TRACKS
         || request.project.mosaics.len() > crate::mosaic::MAX_TRACKS
         || request.project.rhythms.len() > crate::rhythm::MAX_RHYTHM_TRACKS
@@ -154,6 +161,7 @@ struct Staging {
     log_bytes: usize,
     rejected: Option<&'static str>,
     allow_edits: bool,
+    staged_kit_pads: usize,
     local_run: bool,
     accepting_declarations: bool,
     listener: bool,
@@ -266,6 +274,36 @@ fn stage_edit<'js>(
         Edit::ApplyFactoryPreset { .. } | Edit::ApplyFactoryPresetInPlace { .. }
     ) {
         return stage_factory_preset(ctx, state, edit);
+    }
+    if let Some(kit) = crate::factory_kits::KitTrack::from_edit(&edit)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        if !state.local_run
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            )
+        {
+            return Err(state.reject(
+                &ctx,
+                "factory kit creation requires a local change tool run",
+            ));
+        }
+        let Some(track) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
+            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+        };
+        let pads = kit
+            .stage(
+                &mut state.project,
+                &mut state.arrangement,
+                track,
+                &mut state.staged_kit_pads,
+            )
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(
+            &serde_json::json!({"trackId":track,"pads":pads,"warning":""}),
+        )?);
     }
     state.project.sidechains.observe_edit(&edit);
     if let Some(change) =
@@ -418,12 +456,12 @@ fn stage_project_edit(
         return Ok(Some(result));
     }
     if let Some((track_id, action)) = edit.device_edit() {
-        let result = state.project.stage_device_edit(track_id, action)?;
-        state.project.sidechains.device_edit(track_id, action);
+        let result = project.stage_device_edit(track_id, action)?;
+        project.sidechains.device_edit(track_id, action);
         state.edits.push(edit);
         return Ok(Some(result));
     }
-    if let Some((_, reply)) = edit.stage_device_move(&mut state.project)? {
+    if let Some((_, reply)) = edit.stage_device_move(project, arrangement)? {
         state.edits.push(edit);
         return Ok(Some(reply));
     }
@@ -833,6 +871,18 @@ fn install_bridge<'js>(
             sample_catalog,
         )
     };
+    let theme_snapshot = state
+        .borrow_mut()
+        .project
+        .shared_appearance
+        .take()
+        .map(|snapshot| serde_json::from_str::<ndms_mcp::ThemeReadSnapshot>(&snapshot))
+        .transpose()
+        .map_err(|_| Exception::throw_type(ctx, "Invalid desktop appearance snapshot"))?;
+    let theme_list_available = theme_snapshot.is_some();
+    let theme_file_available = theme_snapshot
+        .as_ref()
+        .is_some_and(ndms_mcp::ThemeReadSnapshot::has_templates);
     let samples_available = sample_catalog.is_some();
     let sample_operations = if samples_available {
         project_samples::READ_OPERATIONS
@@ -843,10 +893,25 @@ fn install_bridge<'js>(
         .iter()
         .filter(|(name, _)| history_shared || *name != "list_versions")
         .filter(|(name, _)| selection.is_some() || *name != "get_session_selection")
+        .chain(
+            crate::theme::READ_OPERATIONS
+                .iter()
+                .filter(|(name, _)| match *name {
+                    "list_themes" => theme_list_available,
+                    "get_theme" => theme_file_available,
+                    _ => false,
+                }),
+        )
         .chain(sample_operations)
         .chain(samples_shared.then_some(&project_samples::SIMILAR))
         .collect();
-    let operations = serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))?;
+    let local_kits = if state.borrow().local_run {
+        crate::factory_kits::OPERATIONS
+    } else {
+        &[]
+    };
+    let edits: Vec<_> = EDIT_OPERATIONS.iter().chain(local_kits).collect();
+    let operations = serialize(&(edits, reads, DESTROY_OPERATIONS))?;
     let read_insert_macros = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, args: Value<'js>| {
@@ -1277,7 +1342,13 @@ fn install_bridge<'js>(
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
         if (!history_shared && name == "list_versions")
             || (selection.is_none() && name == "get_session_selection")
+            || (!theme_list_available && name == "list_themes")
+            || (!theme_file_available && name == "get_theme")
             || (!samples_available && project_samples::description(&name).is_some())
+            || (local_kits.is_empty()
+                && crate::factory_kits::OPERATIONS
+                    .iter()
+                    .any(|(operation, _)| *operation == name))
         {
             return Err(Exception::throw_range(&ctx, "unknown script operation"));
         }
@@ -1314,6 +1385,13 @@ fn install_bridge<'js>(
             }
             let args = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid reference arguments"))?;
+            if matches!(name.as_str(), "list_themes" | "get_theme") {
+                let snapshot = theme_snapshot.as_ref().ok_or(Error::Unknown)?;
+                let result = snapshot
+                    .query(&name, args)
+                    .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+                return ctx.json_parse(serialize(result)?);
+            }
             if history_shared && name == "list_versions" {
                 let state = state.borrow();
                 let versions = state
@@ -1428,6 +1506,14 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     if let Some(description) = project_samples::description(name) {
         let mut tool = catalog.definition(name)?;
         tool["description"] = description.into();
+        return Some(tool);
+    }
+    if crate::factory_kits::OPERATIONS
+        .iter()
+        .any(|(operation, _)| *operation == name)
+    {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = "Add an instrument track from a bundled factory kit in an approved local change tool. Returns its track ID, loaded pad or voice count, and warning.".into();
         return Some(tool);
     }
     crate::wire::operation_fields(name)?;
@@ -1671,6 +1757,8 @@ fn registered_argument_names_match_their_published_contracts() {
         .iter()
         .chain(READ_OPERATIONS)
         .chain(project_samples::READ_OPERATIONS)
+        .chain(crate::theme::READ_OPERATIONS)
+        .chain(crate::factory_kits::OPERATIONS)
         .chain(DESTROY_OPERATIONS)
     {
         let definition = script_definition(&catalog, name).unwrap();

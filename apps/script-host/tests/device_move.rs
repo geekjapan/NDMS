@@ -13,8 +13,12 @@
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
-use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
-use ndms_session::{Command, DeviceKind, ProjectSession, SessionError};
+use ndms_scripts::{
+    Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun, review_session_script,
+};
+use ndms_session::{
+    Command, DeviceKind, ProjectSession, RackEdit, ScriptAsset, ScriptAssetKind, SessionError,
+};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -287,4 +291,310 @@ fn cancellation_stale_revision_and_dependent_modulation_prevent_commit() {
     ));
     assert_eq!(dependent.document().manifest(), &before);
     assert!(!dependent.can_undo());
+}
+
+const INSTRUMENT: DeviceKind = DeviceKind::Instrument;
+
+#[test]
+fn an_instrument_copy_requires_confirmation_and_clears_its_destination_key() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = session(json!([
+        {"type":1,"instrument":{"kind":11,"sidechainSource":1,"opaque":"keep"}},
+        {"type":1,"instrument":{"kind":6}}
+    ]));
+    let from = session.track_id(0).unwrap();
+    let to = session.track_id(1).unwrap();
+    let original = session.device_id(from, INSTRUMENT, 0).unwrap();
+    let replaced = session.device_id(to, INSTRUMENT, 0).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let source = r#"
+        tool({can:'destroy',run() {
+            const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+            const report = nota.move_device_to_track({trackId,chain:'instrument',index:-42,targetTrackId,atIndex:123,copy:true});
+            return {
+                report,
+                kinds: nota.get_overview().tracks.map(t=>t.instrumentKind),
+                keys: [trackId,targetTrackId].map(id=>nota.get_instrument_sidechain({trackId:id}).sourceTrackId)
+            };
+        }});
+    "#;
+    assert!(matches!(
+        host.prepare(&session, source, json!({})),
+        Err(ScriptError::Unapproved(_))
+    ));
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(staged.destructive_operations(), ["move_device_to_track"]);
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Input(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "report":{"index":0,"sidechainCleared":true,"linksDropped":false,"sourceTrackRemoved":false},
+            "kinds":[11,11],"keys":[to,-1]
+        })
+    );
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[0], before["tracks"][0]);
+    assert_eq!(tracks[1]["instrument"]["opaque"], "keep");
+    assert_eq!(tracks[1]["instrument"]["sidechainSource"], -1);
+    let copied = session.device_id(to, INSTRUMENT, 0).unwrap();
+    assert_ne!(copied, original);
+    assert_ne!(copied, replaced);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn an_instrument_move_replaces_automation_and_keeps_its_identity_in_one_undo() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = session(json!([
+        {"type":1,"name":"Source","instrument":{"kind":6,"name":"Moving Volt","bypassed":true,"opaque":"keep"},
+            "midiClips":[{"start":0,"length":2,"notes":[]}],
+            "automation":[{"target":2,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":2,"value":0.5}]}]},
+        {"type":1,"name":"Destination","instrument":{"kind":6,"name":"Replaced Volt"},
+            "automation":[{"target":2,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.2}]},
+                          {"target":0,"points":[{"beat":1,"value":0.75}]}]}
+    ]));
+    let from = session.track_id(0).unwrap();
+    let to = session.track_id(1).unwrap();
+    let original = session.device_id(from, INSTRUMENT, 0).unwrap();
+    let replaced = session.device_id(to, INSTRUMENT, 0).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let source = r#"
+        tool({can:'destroy',run() {
+            const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+            const report = nota.move_device_to_track({trackId,chain:'instrument',index:99,targetTrackId});
+            const tracks = nota.get_overview().tracks.map(t=>[t.id,t.instrumentOff]);
+            const lanes = nota.list_automation({trackId:targetTrackId}).map(l=>[l.index,l.target,l.pointCount]);
+            const points = nota.get_automation_points({trackId:targetTrackId,laneIndex:0});
+            const device = {track:targetTrackId,chain:'instrument'};
+            const state = nota.set_device_params({device,raw:[{index:1,value:0.25}]});
+            return {report,tracks,lanes,points,name:state.identity.name,value:state.parameters[1].value};
+        }});
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(staged.destructive_operations(), ["move_device_to_track"]);
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "report":{"index":0,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":true},
+            "tracks":[[to,true]],
+            "lanes":[[0,"device_param",1],[1,"volume",1]],
+            "points":[{"beat":2,"value":0.5,"curve":0}],
+            "name":"Moving Volt","value":0.25
+        })
+    );
+    assert!(session.track_index(from).is_none());
+    assert_eq!(session.track_index(to), Some(0));
+    assert_eq!(session.device_id(to, INSTRUMENT, 0), Some(original));
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(track["instrument"]["opaque"], "keep");
+    let saved = INSTRUMENT
+        .builtin_parameter_values(session.document(), &track["instrument"])
+        .unwrap();
+    assert_eq!(saved[1], 0.25);
+    assert_eq!(track["automation"][0], before["tracks"][0]["automation"][0]);
+    assert_eq!(track["automation"][1], before["tracks"][1]["automation"][1]);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.device_id(from, INSTRUMENT, 0), Some(original));
+    assert_eq!(session.device_id(to, INSTRUMENT, 0), Some(replaced));
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn instrument_transfers_stay_atomic_on_capability_and_snapshot_rejections() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let normal = json!({"type":1,"instrument":{"kind":6}});
+    for (access, first, second, copy) in [
+        ("change", normal.clone(), normal.clone(), false),
+        ("change", normal.clone(), normal.clone(), true),
+        ("destroy", normal.clone(), json!({"type":0}), false),
+        (
+            "destroy",
+            json!({"type":1,"instrument":{"kind":6,"pluginId":"synthetic.hosted"}}),
+            normal.clone(),
+            true,
+        ),
+        (
+            "destroy",
+            normal.clone(),
+            json!({"type":1,"instrument":{"kind":6},"frozenState":"synthetic"}),
+            false,
+        ),
+        (
+            "destroy",
+            normal.clone(),
+            json!({"type":1,"instrument":{"kind":19}}),
+            true,
+        ),
+        (
+            "destroy",
+            json!({"type":1,"instrument":{"kind":6},"automation":[
+                {"target":2,"deviceIndex":-1,"paramIndex":0,"suppressRead":true,"points":[]}
+            ]}),
+            normal.clone(),
+            false,
+        ),
+        (
+            "destroy",
+            json!({"type":1,"instrument":{"kind":6},"automation":[
+                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]},
+                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]}
+            ]}),
+            normal,
+            false,
+        ),
+    ] {
+        let session = session(json!([first, second]));
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let source = format!(
+            r#"
+            tool({{can:'{access}',run() {{
+                const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+                nota.rename_track({{trackId:targetTrackId,name:'must not commit'}});
+                try {{ nota.move_device_to_track({{trackId,chain:'instrument',index:0,targetTrackId,copy:{copy}}}); }} catch {{}}
+            }}}});
+        "#
+        );
+        assert!(matches!(
+            stage(&host, &session, &source, &cancel),
+            Err(ScriptError::Rejected(_))
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn a_copied_instrument_rack_has_the_same_chains_and_independent_edits() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut seed = session(json!([
+        {"type":1,"instrument":{"kind":3}},
+        {"type":1,"instrument":{"kind":6}}
+    ]));
+    let owner = seed.track_id(0).unwrap();
+    let rack = seed.device_id(owner, INSTRUMENT, 0).unwrap();
+    seed.apply(
+        seed.stamp(),
+        &[
+            Command::EditRack {
+                rack,
+                edit: RackEdit::AddChain {
+                    instrument_kind: Some(6),
+                },
+            },
+            Command::EditRack {
+                rack,
+                edit: RackEdit::SetChainName {
+                    chain: 0,
+                    name: "Original".into(),
+                },
+            },
+        ],
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(seed.document().clone());
+    let destination = session.track_id(1).unwrap();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({can:'destroy',run() {
+            const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+            nota.move_device_to_track({trackId,chain:'instrument',index:0,targetTrackId,copy:true});
+            const names = id => nota.get_rack({trackId:id}).chains.map(c=>c.name);
+            const copied = names(targetTrackId);
+            nota.set_chain_name({trackId:targetTrackId,chain:0,name:'New'});
+            return [copied,names(trackId),names(targetTrackId)];
+        }});
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(result.result, json!([["Original"], ["Original"], ["New"]]));
+    assert_eq!(
+        session.document().manifest()["tracks"][0],
+        before["tracks"][0]
+    );
+    let rack = session.device_id(destination, INSTRUMENT, 0).unwrap();
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.chains[0].name, "New");
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn a_visual_instrument_transfer_uses_the_local_destroy_confirmation() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = session(json!([
+        {"type":1,"instrument":{"kind":6}},
+        {"type":1,"instrument":{"kind":7}}
+    ]));
+    let track_id = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let mut patch = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[{"id":"start","type":"event.run"},
+            {"id":"move","type":"op.move_device_to_track",
+             "params":{"trackId":track_id,"targetTrackId":destination,"chain":"instrument","index":0}}],
+        "wires":[{"from":"start.fired","to":"move.run"}]
+    });
+    let source = patch.to_string();
+    patch["blocks"][0]["type"] = json!("event.beat");
+    assert!(ndms_scripts::validate_tool_patch(&patch.to_string()).is_err());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::PutScript {
+                asset: ScriptAsset {
+                    id: "00000000-0000-4000-8000-000000000001".into(),
+                    kind: ScriptAssetKind::ToolPatch,
+                    name: "Move instrument".into(),
+                    source,
+                    version: 1,
+                    enabled: true,
+                    author: None,
+                    description: None,
+                },
+            }],
+        )
+        .unwrap();
+    let review = review_session_script(&session, 0).unwrap();
+    host.approve(review.fingerprint());
+    let before = session.document().manifest().clone();
+    let run = host.prepare_bundle(&session, &review, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(staged.destructive_operations(), ["move_device_to_track"]);
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(session.track_index(track_id), None);
+    assert_eq!(session.track_index(destination), Some(0));
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
 }

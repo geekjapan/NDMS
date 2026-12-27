@@ -93,7 +93,10 @@ impl Desktop {
                 self.stop_mcp();
                 self.mcp.error = Some(error.to_string());
             }
-            if !self.settings.is_open() && !self.mosaic_import_window(ctx) {
+            if self.pending_project_save.is_none()
+                && !self.settings.is_open()
+                && !self.mosaic_import_window(ctx)
+            {
                 self.mcp_reviews(ctx);
             }
             self.scripts_window(ctx, actions);
@@ -1611,6 +1614,24 @@ impl Desktop {
     }
 
     fn dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if let Some(save) = &mut self.pending_project_save {
+            let language = self.settings.preview().language;
+            let result = egui::Modal::new("saving-project".into()).show(ctx, |ui| {
+                ui.spinner();
+                let label = if save.cancelled {
+                    "Cancelling project save…"
+                } else {
+                    "Waiting for plug-in settings before saving…"
+                };
+                ui.label(language.text(label));
+                ui.add_enabled(!save.cancelled, quiet_button(language.text("Cancel")))
+                    .clicked()
+            });
+            if result.inner || result.should_close() {
+                save.cancelled = true;
+            }
+            return;
+        }
         let Some(modal) = self.modal.take() else {
             return;
         };
@@ -1675,12 +1696,24 @@ impl Desktop {
                 let result = egui::Modal::new("unsaved-changes".into()).show(ctx, |ui| {
                     ui.set_width(386.0);
                     ui.label(strong(tr("Save your changes?"), 21.0));
-                    ui.label(secondary(match language {
-                        Language::English => format!("{} has unsaved changes.", self.title()),
-                        Language::Japanese => {
-                            format!("{} に未保存の変更があります。", self.title())
-                        }
-                    }));
+                    if self.dirty() {
+                        ui.label(secondary(match language {
+                            Language::English => format!("{} has unsaved changes.", self.title()),
+                            Language::Japanese => {
+                                format!("{} に未保存の変更があります。", self.title())
+                            }
+                        }));
+                    }
+                    if self.device_editor.has_plugin_editor() {
+                        ui.label(secondary(match language {
+                            Language::English => {
+                                "The open plug-in editor may have unsaved settings."
+                            }
+                            Language::Japanese => {
+                                "開いているプラグインエディターに未保存の設定がある場合があります。"
+                            }
+                        }));
+                    }
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
                         let cancel = ui.add(quiet_button(tr("Cancel")));
@@ -1706,8 +1739,7 @@ impl Desktop {
                 });
                 match result.inner {
                     Some(Decision::Save) => {
-                        let saved = self.save_as(ctx, false);
-                        self.finish_save_transition(transition, saved, ctx);
+                        self.save_as(ctx, false, Some(transition));
                     }
                     Some(Decision::Discard) => self.perform(transition, ctx),
                     Some(Decision::Cancel) => {}

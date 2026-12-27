@@ -77,6 +77,15 @@ impl Package {
     }
 
     pub fn unavailable_reason(&self) -> Option<&'static str> {
+        self.unavailable_reason_for(false)
+    }
+
+    /// Availability for the interactive desktop catalog, including VST3 ZIP packages.
+    pub fn desktop_unavailable_reason(&self) -> Option<&'static str> {
+        self.unavailable_reason_for(true)
+    }
+
+    fn unavailable_reason_for(&self, desktop: bool) -> Option<&'static str> {
         if !valid_license(&self.license) {
             return Some("A supported license must be declared");
         }
@@ -90,11 +99,24 @@ impl Package {
         if !valid_hash(&asset.sha256) || asset.size == 0 {
             return Some("A valid SHA-256 and nonzero size are required");
         }
-        if !matches!(self.key.kind, Kind::Theme | Kind::Plugin) && asset.location.is_empty() {
+        if self.key.kind != Kind::Theme
+            && (self.key.kind != Kind::Plugin || desktop)
+            && asset.location.is_empty()
+        {
             return Some("A usable asset source is required");
         }
         match self.key.kind {
-            Kind::Plugin => Some("External plug-in binaries are listed for reference"),
+            Kind::Plugin if !desktop => Some("External plug-in binaries are listed for reference"),
+            Kind::Plugin if self.detail.trim().is_empty() => {
+                Some("A VST3 provider must be declared")
+            }
+            Kind::Plugin if asset.archive != "zip" || asset.has_inner || asset.root.is_some() => {
+                Some("Only direct VST3 ZIP packages can be staged")
+            }
+            Kind::Plugin if crate::payload::declared_bundle(asset).is_none() => {
+                Some("Declare exactly one directory bundle with a safe .vst3 path")
+            }
+            Kind::Plugin if asset.size <= MAX_PACK_BYTES => None,
             Kind::Skill if asset.size <= MAX_SKILL_ZIP_BYTES => None,
             Kind::Theme if asset.size <= MAX_THEME_BYTES => None,
             Kind::SamplePack if asset.archive != "zip" => {
@@ -132,6 +154,8 @@ pub(crate) struct Asset {
     pub sha256: String,
     pub archive: String,
     pub root: Option<String>,
+    pub has_inner: bool,
+    pub bundle: Option<String>,
     pub unpacked_size: u64,
     pub files: usize,
     pub inline: Option<Vec<u8>>,
@@ -383,6 +407,8 @@ struct RawAsset {
     sha256: String,
     archive: Option<String>,
     root: Option<String>,
+    inner: Option<Value>,
+    bundles: Option<Value>,
     #[serde(default)]
     unpacked_size: u64,
     #[serde(default)]
@@ -412,6 +438,13 @@ impl RawAsset {
             sha256: self.sha256.to_ascii_lowercase(),
             archive,
             root: self.root,
+            has_inner: self.inner.is_some(),
+            bundle: self.bundles.as_ref().and_then(Value::as_array).and_then(
+                |bundles| match bundles.as_slice() {
+                    [bundle] => bundle.as_str().map(str::to_owned),
+                    _ => None,
+                },
+            ),
             unpacked_size: self.unpacked_size,
             files: self.files,
             inline: None,
@@ -471,6 +504,8 @@ fn parse_package(kind: Kind, entry: Value) -> Result<Package, Error> {
                 sha256: source::sha256(&bytes),
                 archive: "json".into(),
                 root: None,
+                has_inner: false,
+                bundle: None,
                 unpacked_size: bytes.len() as u64,
                 files: 1,
                 inline: Some(bytes),

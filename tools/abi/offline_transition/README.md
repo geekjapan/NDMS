@@ -34,7 +34,16 @@ explicit render rate. Every render check uses guard samples.
 
 The fixed ABI accepts positive fractional rates and treats a NaN argument to
 `render_offline_at` as retaining the current rate. NDMS keeps its finite,
-whole-number rate validation. The probe records the observed results separately.
+whole-number rate validation. Of the 27 shared cases, 20 match. Four fractional
+requests and one NaN request differ in result. The two implicit renders after
+fractional switches also show different beat positions. Nota uses the requested
+rate, including 0.5 Hz, while NDMS retains the previous whole-number rate.
+
+The native probe records another 17 cases with Null drivers. The separate Rust
+test uses a software device. During playback a finite, nonnegative mode switch
+returns `AlreadyRunning` even for a fractional or oversized rate. Negative
+values, NaN and infinities return `InvalidArg`. After the control run the
+two fixtures resume at their respective device rates (44,100 and 48,000 Hz).
 
 After an inactive mode switch to a different rate, both playhead getters retain
 the beat last published by a callback. The next successful render publishes

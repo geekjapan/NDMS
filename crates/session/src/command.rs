@@ -338,6 +338,12 @@ pub enum SampleInstrumentKind {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     #[serde(skip)]
+    CreateReservedFactoryKitTrack {
+        reservation: crate::TrackReservation,
+        rhythm: bool,
+        kit: crate::PreparedFactoryKit,
+    },
+    #[serde(skip)]
     EditPatternRows {
         track: TrackId,
         edit: crate::PatternRowEdit,

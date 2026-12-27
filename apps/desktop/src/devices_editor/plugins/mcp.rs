@@ -87,13 +87,14 @@ impl PluginInspector {
         if let Some(editor) = self.editor.as_mut() {
             if editor.target.device != target.device
                 || editor.mcp.is_some()
+                || editor.capture.is_some()
                 || !editor.target.matches(session, &self.binaries)
             {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
                 return;
             }
             let command = match (&editor.phase, action.open) {
-                (Phase::Opening | Phase::Closing | Phase::Saving, _)
+                (Phase::Opening | Phase::Closing | Phase::Saving | Phase::CaptureFailed, _)
                 | (Phase::Parameters(NativeWindow::Unavailable), true) => {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
                     return;
