@@ -31,6 +31,8 @@ pub(crate) use compare::CompareEdit;
 use parameters::{AutomationEditor, parameter_groups, parameters};
 use racks::{RackInspector, rack_kind};
 
+const EXTERNAL_MIDI_KIND: i32 = 19;
+
 #[derive(Clone)]
 pub(crate) struct HostedApproval {
     pub(crate) stamp: Stamp,
@@ -402,8 +404,9 @@ impl DeviceEditor {
         let kind = device_picker(
             ui,
             label,
-            available_devices(DeviceKind::Instrument)
+            [(EXTERNAL_MIDI_KIND, "external-midi")]
                 .into_iter()
+                .chain(available_devices(DeviceKind::Instrument))
                 .filter(|(kind, _)| {
                     !matches!(menu, InstrumentMenu::Replace { current } if *kind == current)
                         && (*kind != 20 || custom)
@@ -583,6 +586,7 @@ impl DeviceEditor {
                     })
                     .and_then(|cached| cached.values.as_ref());
                 if !plugin
+                    && !external_midi(card)
                     && crate::custom_devices::kind(card.stage, card.value).is_none()
                     && rack_kind(card).is_none()
                     && unsupported(card).is_none()
@@ -700,6 +704,10 @@ impl DeviceEditor {
                 if rack_kind(card).is_some() {
                     self.racks
                         .show(ui, chain.session.stamp(), chain.track, card, commands);
+                    return;
+                }
+                if external_midi(card) {
+                    show_external_midi(ui, card, chain, commands);
                     return;
                 }
                 if let Some(reason) = unsupported(card) {
@@ -1003,6 +1011,9 @@ fn card_name(card: Card<'_>) -> String {
         }
         .into();
     }
+    if external_midi(card) {
+        return "External MIDI".into();
+    }
     kind(card)
         .and_then(|kind| registered_slug(card.stage, kind))
         .map(device_name)
@@ -1089,6 +1100,81 @@ fn device_picker(
         });
     });
     selected
+}
+
+fn external_midi(card: Card<'_>) -> bool {
+    card.stage == DeviceKind::Instrument && kind(card) == Some(EXTERNAL_MIDI_KIND)
+}
+
+fn show_external_midi(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
+    let manifest = chain.session.document().manifest();
+    let settings = &card.value["externalMidi"];
+    let role = ndms_session::external_midi_role(manifest, settings);
+    let role_name = |role: &Value| role["name"].as_str().unwrap_or("Unnamed role").to_owned();
+    let selected = role.map_or_else(
+        || {
+            if settings["roleId"].as_str().is_some_and(|id| !id.is_empty()) {
+                "Missing output role".into()
+            } else {
+                "Choose output role".into()
+            }
+        },
+        role_name,
+    );
+    let label = ui.label(theme::secondary("MIDI output role"));
+    ComboBox::from_id_salt("external-midi-role")
+        .selected_text(selected)
+        .width(ui.available_width().min(185.0))
+        .show_ui(ui, |ui| {
+            let mut found = false;
+            for entry in array(&manifest["midiOutputRoles"]) {
+                let Some(id) = entry["id"].as_str() else {
+                    continue;
+                };
+                if ndms_session::external_midi_role(manifest, &serde_json::json!({"roleId":id}))
+                    .is_none()
+                {
+                    continue;
+                }
+                found = true;
+                let is_selected = role.is_some_and(|role| std::ptr::eq(role, entry));
+                if ui.selectable_label(is_selected, role_name(entry)).clicked() && !is_selected {
+                    commands.push(Command::SetExternalMidi {
+                        track: chain.track,
+                        destination: ndms_session::ExternalMidiDestination::Role { id: id.into() },
+                    });
+                }
+            }
+            if !found {
+                ui.label(theme::secondary("No project output roles"));
+            }
+        })
+        .response
+        .labelled_by(label.id);
+
+    let port = ndms_session::external_midi_route(manifest, settings).and_then(|route| {
+        let uid = route["outputUid"].as_str().filter(|uid| !uid.is_empty())?;
+        Some(
+            route["outputName"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(uid),
+        )
+    });
+    let output = match port {
+        Some(port) => format!("Saved output: {port}"),
+        None => "No output assigned".into(),
+    };
+    ui.label(theme::secondary(output));
+    let channel = match settings["channel"]
+        .as_u64()
+        .filter(|channel| *channel <= 16)
+        .unwrap_or(1)
+    {
+        0 => "Keep channels".into(),
+        channel => format!("Channel {channel}"),
+    };
+    ui.label(theme::secondary(channel));
 }
 
 fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut Vec<Command>) {

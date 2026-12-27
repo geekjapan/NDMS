@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+const client = ['theme.js', 'client.js'].map(file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')).join('\n');
 
 class Events {
   listeners = new Map();
@@ -96,6 +96,7 @@ function harness() {
     if (!elements.has(id)) elements.set(id, new Element(id));
     return elements.get(id);
   };
+  document.documentElement = new Element('html');
   const find = document.getElementById;
   const make = tag => new Element(tag);
   document.createElement = make;
@@ -109,6 +110,7 @@ function harness() {
   });
   const play = make('button');
   play.dataset.transport = 'play';
+  document.querySelector = () => null;
   document.querySelectorAll = selector => selector === '#tabs button' ? buttons : [play];
 
   const sent = [];
@@ -137,6 +139,7 @@ function harness() {
   runInNewContext(client, {
     window, document, WebSocket: Socket, URL, URLSearchParams, performance,
     navigator: {}, history: { replaceState() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '#17181a' }),
     location: new URL('http://synthetic.invalid/#p=1234'),
     Option: function (label, value) { return Object.assign(make('option'), { textContent: label, value }); },
     localStorage: store, sessionStorage: store, matchMedia: () => new Events(),

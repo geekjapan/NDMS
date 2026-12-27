@@ -101,19 +101,19 @@ impl Midi {
                 note_id(event).unwrap_or(0),
             ]
         });
-        let velocity = (record[2].clamp(0.0, 1.0) * 127.0).round() as u8;
+        let velocity = record[2].clamp(0.0, 1.0) as f32;
         let on = record[0] != 0.0;
         let kind = if on {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch: pitch as u8,
-                velocity: velocity.max(1),
+                velocity: velocity.max(1.0 / 127.0),
             }
         } else {
             MidiEventKind::NoteOff {
                 note_id,
                 pitch: pitch as u8,
-                velocity,
+                velocity: ndms_midi::velocity_byte(velocity),
             }
         };
         let event = MidiEvent {
@@ -173,10 +173,14 @@ impl Midi {
         let (pitch, velocity, on) = match kind {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } => (pitch, velocity, velocity != 0),
+            } => (pitch, velocity, velocity > 0.0),
             MidiEventKind::NoteOff {
                 pitch, velocity, ..
-            } => (pitch, velocity, false),
+            } => (
+                pitch,
+                ndms_midi::normalized_velocity(velocity.min(127)),
+                false,
+            ),
             MidiEventKind::AllNotesOff => {
                 let frame = runner.start.saturating_add(u64::from(frame_offset));
                 self.pending.retain(|queued| queued.frame < frame);
@@ -194,7 +198,7 @@ impl Midi {
             runner.signal.event = [
                 f64::from(on),
                 f64::from(pitch),
-                f64::from(velocity.min(127)) / 127.0,
+                f64::from(velocity.min(1.0)),
                 f64::from(channel) + 1.0,
                 f64::from(frame_offset),
                 note_id(event).unwrap_or(0) as f64,
@@ -216,7 +220,14 @@ impl Midi {
                 if same_note(self.auto_release[index].input, event) {
                     let release = self.auto_release.remove(index);
                     let when = frame.saturating_add_signed(release.delay).max(runner.start);
-                    self.queue(when, note_off(release.output, frame_offset, velocity))?;
+                    self.queue(
+                        when,
+                        note_off(
+                            release.output,
+                            frame_offset,
+                            ndms_midi::velocity_byte(velocity),
+                        ),
+                    )?;
                 } else {
                     index += 1;
                 }

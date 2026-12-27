@@ -1012,7 +1012,14 @@ fn weighted_slot_gain_follows_clip_and_stops_quantized_without_resuming_arrangem
             }
         })
         .unwrap();
-    assert_eq!(onsets, [(0, 60, 32), (0, 62, 127), (125, 61, 32)]);
+    assert_eq!(
+        onsets,
+        [
+            (0, 60, crate::normalized_velocity(32)),
+            (0, 62, 1.0),
+            (125, 61, crate::normalized_velocity(32))
+        ]
+    );
     assert_eq!(player.stop_scene(&midi, 1).unwrap(), Some(500));
     assert_eq!(player.active_slot(&midi, 0).map(|slot| slot.0), Some(1));
     let mut changes = Vec::new();

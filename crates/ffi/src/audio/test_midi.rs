@@ -110,7 +110,7 @@ pub(super) fn dispatch(
                 Performance::On { pitch, velocity } => MidiEventKind::NoteOn {
                     note_id: note_id(pitch),
                     pitch,
-                    velocity,
+                    velocity: ndms_midi::normalized_velocity(velocity),
                 },
                 Performance::Off { pitch, velocity } => MidiEventKind::NoteOff {
                     note_id: note_id(pitch),
@@ -194,17 +194,25 @@ pub(super) fn dispatch(
         match event {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            }
-            | MidiEventKind::NoteOff {
-                pitch, velocity, ..
             } => {
-                let down = matches!(event, MidiEventKind::NoteOn { .. }) && velocity > 0;
                 crate::recording::record_midi(
                     engine,
                     track,
                     pitch,
-                    f32::from(velocity) / 127.0,
-                    down,
+                    velocity,
+                    velocity > 0.0,
+                    source,
+                );
+            }
+            MidiEventKind::NoteOff {
+                pitch, velocity, ..
+            } => {
+                crate::recording::record_midi(
+                    engine,
+                    track,
+                    pitch,
+                    ndms_midi::normalized_velocity(velocity),
+                    false,
                     source,
                 );
             }

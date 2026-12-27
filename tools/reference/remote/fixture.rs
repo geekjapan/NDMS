@@ -95,6 +95,7 @@ fn controls(session: &ProjectSession) -> Vec<TrackControls> {
 }
 
 struct Output {
+    input: input::Input,
     control: Control,
     audio: AudioEndpoint,
     next: Instant,
@@ -110,6 +111,7 @@ impl Output {
         audio.process(&mut block);
         assert!(block.iter().flatten().all(|sample| *sample == 0.0));
         Self {
+            input: input::Input::default(),
             control,
             audio,
             next: Instant::now(),
@@ -227,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     json!({
                         "type": "level",
                         "volume": session.document().manifest()["tracks"][0]["volume"],
+                        "pan": session.document().manifest()["tracks"][0]["pan"].as_f64().unwrap_or(0.0),
                         "canUndo": session.can_undo(),
                         "art": session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
                             .as_array().unwrap().iter().map(|note| note["articulation"].as_u64()).collect::<Vec<_>>(),
@@ -315,7 +318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for event in events.drain(..) {
             if let Some(out) = &mut output {
-                input::enqueue(&mut out.control, &session, &event).unwrap();
+                input::enqueue(&mut out.input, &mut out.control, &session, &event).unwrap();
             }
             let (action, pitch, track) = match event.action {
                 HostAction::NoteOn {

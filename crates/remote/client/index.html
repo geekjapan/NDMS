@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
+  <script src="/theme.js"></script>
   <script type="module" src="/client.js"></script>
 </head>
 <body>
@@ -21,6 +22,16 @@
         <p id="host"></p>
       </div>
       <output id="status" role="status"></output>
+      <details id="appearance-options">
+        <summary aria-label="Remote options">⋯</summary>
+        <div class="panel">
+          <label for="theme-mode">Theme</label>
+          <select id="theme-mode">
+            <option value="host">Follow NDMS</option>
+            <option value="phone">Follow phone</option>
+          </select>
+        </div>
+      </details>
     </header>
     <form id="pair-form" class="panel">
       <h2>Connect to NDMS</h2>

@@ -59,20 +59,8 @@ def prepare(case, work, fixed_synth, manifest):
             (bundle / "scope_gain.ncdp").write_bytes(reference.read_bytes())
             track["devices"] = [{"builtinKind": 28}]
         return [track]
-    state = bundle / "plugin-states"
-    state.mkdir()
     kind, source = P17.get(case, (0, "reference/synth.bin"))
-    if case == "p17-mosaic":
-        text = b"mosaic 1\nfile samples:oracle.wav\nzone f=0 root=48 klo=48 khi=55 lm=1 ls=512 le=1536\n"
-        preset = struct.pack("<4sIII", b"MOSC", 1, 0, len(text)) + text
-        with wave.open(str(bundle / "oracle.wav"), "wb") as output:
-            output.setparams((2, 2, 48_000, 2048, "NONE", "not compressed"))
-            output.writeframes(b"".join(
-                struct.pack("<hh", (i % 13 - 6) * 512, (i % 17 - 8) * 512) for i in range(2048)
-            ))
-    else:
-        preset = (fixed_synth.parent.parent / source).read_bytes()
-    (state / "synth.bin").write_bytes(preset)
+    prepare_preset(bundle, fixed_synth, kind, source)
     if case in P17:
         (bundle / "instrument-kind").write_text(str(kind))
     if case == "p12":
@@ -118,6 +106,24 @@ def prepare(case, work, fixed_synth, manifest):
          "midiEffects": [{"kind": 4, "params": VELOCITY_PARAMS}] if case == "p13" else [],
          "midiClips": [{"startBeat": 0, "lengthBeats": FRAMES / 24_000, "notes": notes}]}
     ]
+
+
+def prepare_preset(bundle, fixed_synth, kind, source, mosaic_range=(48, 55)):
+    state = bundle / "plugin-states"
+    state.mkdir()
+    if kind == 17:
+        low, high = mosaic_range
+        text = (f"mosaic 1\nfile samples:oracle.wav\n"
+                f"zone f=0 root={low} klo={low} khi={high} lm=1 ls=512 le=1536\n").encode()
+        preset = struct.pack("<4sIII", b"MOSC", 1, 0, len(text)) + text
+        with wave.open(str(bundle / "oracle.wav"), "wb") as output:
+            output.setparams((2, 2, 48_000, 2048, "NONE", "not compressed"))
+            output.writeframes(b"".join(
+                struct.pack("<hh", (i % 13 - 6) * 512, (i % 17 - 8) * 512) for i in range(2048)
+            ))
+    else:
+        preset = (fixed_synth.parent.parent / source).read_bytes()
+    (state / "synth.bin").write_bytes(preset)
 
 
 def source_frame(track, frame):
@@ -242,14 +248,14 @@ def compare_p18(case, pcm, latency):
             "builtin_kind": P18[case]}
 
 
-def read_pcm(path, frames=FRAMES):
+def read_pcm(path, frames=FRAMES, *, allow_silence=False):
     data = path.read_bytes()
     if len(data) != frames * 2 * 4:
         raise ValueError(f"{path}: PCM capture length differs")
     samples = [sample for (sample,) in struct.iter_unpack("<f", data)]
     if not all(math.isfinite(sample) and abs(sample) < 1 for sample in samples):
         raise ValueError(f"{path}: PCM is nonfinite or clips")
-    if max(map(abs, samples)) <= 1e-4:
+    if not allow_silence and max(map(abs, samples)) <= 1e-4:
         raise ValueError(f"{path}: PCM is silent")
     return samples
 

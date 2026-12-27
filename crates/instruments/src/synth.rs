@@ -272,7 +272,7 @@ impl Synth {
 }
 
 impl Synth {
-    fn note_on(&mut self, key: Key, vel: u8) {
+    fn note_on(&mut self, key: Key, vel: f32) {
         for index in 0..self.pending.len() {
             if self.pending[index].is_some_and(|pending| pending.pitch == key.pitch) {
                 let pending = self.pending[index].take().unwrap();
@@ -314,7 +314,7 @@ impl Synth {
         }
         voice.target = target;
         voice.key = key;
-        voice.velocity = velocity(vel);
+        voice.velocity = vel;
         voice.expression = Expression::new(self.global);
     }
 
@@ -371,7 +371,7 @@ impl crate::VoiceEngine for Synth {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => self.key_up(key(note_id, pitch)),
             MidiEventKind::NoteOn {

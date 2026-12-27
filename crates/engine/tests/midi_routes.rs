@@ -183,7 +183,7 @@ fn key(track: usize, pitch: u8, down: bool) -> LiveMidiEvent {
         LiveMidiKind::NoteOn {
             note_id,
             pitch,
-            velocity: 99,
+            velocity: ndms_midi::normalized_velocity(99),
         }
     } else {
         LiveMidiKind::NoteOff {

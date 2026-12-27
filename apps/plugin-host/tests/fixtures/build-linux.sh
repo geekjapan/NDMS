@@ -2,13 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 set -eu
 
-editor=
-if [ "${1:-}" = --editor ]; then
-    editor=editor
-    shift
-fi
+feature=
+case ${1:-} in
+    --editor|--transport) feature=${1#--}; shift ;;
+esac
 if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
-    echo 'usage: build-linux.sh [--editor] <existing empty scratch directory>' >&2
+    echo 'usage: build-linux.sh [--editor | --transport] <existing empty scratch directory>' >&2
     exit 2
 fi
 
@@ -31,12 +30,20 @@ build() {
 for kind in vst2 vst3; do
     cargo generate-lockfile --offline --manifest-path "$output_dir/$kind/Cargo.toml"
 done
-build "$output_dir/vst2/Cargo.toml" "$output_dir/target" --features "$editor"
-build "$output_dir/vst3/Cargo.toml" "$output_dir/target" --features "$editor"
-gain="$output_dir/NDMS ゲイン.vst3"
+build "$output_dir/vst2/Cargo.toml" "$output_dir/target" --features "$feature"
+build "$output_dir/vst3/Cargo.toml" "$output_dir/target" --features "$feature"
+name="NDMS ゲイン"
+if [ "$feature" = transport ]; then
+    name="NDMS Transport"
+fi
+gain="$output_dir/$name.vst3"
 mkdir -p "$gain/Contents/$architecture-linux"
-cp "$output_dir/target/release/libndms_fixture_vst3.so" "$gain/Contents/$architecture-linux/NDMS ゲイン.so"
-build "$output_dir/vst3/Cargo.toml" "$output_dir/target" --features "${editor:+editor,}instrument"
+cp "$output_dir/target/release/libndms_fixture_vst3.so" "$gain/Contents/$architecture-linux/$name.so"
+if [ "$feature" = transport ]; then
+    printf '%s\n' "$output_dir/target/release/libndms_fixture_vst2.so" "$gain"
+    exit
+fi
+build "$output_dir/vst3/Cargo.toml" "$output_dir/target" --features "${feature:+editor,}instrument"
 note="$output_dir/NDMS Note.vst3"
 mkdir -p "$note/Contents/$architecture-linux"
 cp "$output_dir/target/release/libndms_fixture_vst3.so" "$note/Contents/$architecture-linux/NDMS Note.so"

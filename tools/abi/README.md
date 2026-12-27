@@ -79,6 +79,33 @@ python3 tools/abi/contract.py \
 
 拡張の証跡はライブラリの SHA-256、コンパイラのターゲット、固定版 Nota のコミット、C プローブの SHA-256 に結び付く。監査は各関数の公開宣言、コードとしてのエクスポート、認可と拒否の結果、選択構造体のサイズ・整列・フィールド位置を照合する。9 件すべてが通過した場合に限り、その 9 件を拡張として報告する。他の公開名は引き続きエラーになる。元版の件数や C／.NET の判定基準は同じで、完全一致の結果は `pinned_nota_exact_complete` に残る。
 
+## VST2・VST3 が受け取る再生位置を検査する
+
+一時ディレクトリに専用のプラグインをビルドする。このモードでは音声出力にテンポや拍位置を符号化する。既存のゲイン試験とは別のファイルを指定する。
+
+```sh
+set -eu
+fixtures=$(mktemp -d)
+case $(uname -s) in
+  Darwin) sh apps/plugin-host/tests/fixtures/build-macos.sh "$fixtures" --transport ;;
+  Linux)  sh apps/plugin-host/tests/fixtures/build-linux.sh --transport "$fixtures" ;;
+  *) exit 2 ;;
+esac >"$fixtures.paths"
+export NDMS_TEST_VST2_TRANSPORT_FIXTURE="$(head -n 1 "$fixtures.paths")"
+export NDMS_TEST_VST3_TRANSPORT_FIXTURE="$(tail -n 1 "$fixtures.paths")"
+cargo +1.95.0 test --locked -p ndms-plugin-host \
+  --test vst2_transport --test vst3_transport -- --ignored
+```
+
+macOS では独立したワーカーに 64、128、512 フレームずつ渡し、テンポ変更とループ折り返しを含む結果を短いブロックの基準出力と照合する。
+
+```sh
+cargo +1.95.0 build --locked -p ndms-plugin-host
+NDMS_TEST_HOSTED_WORKER="${CARGO_TARGET_DIR:-$PWD/target}/debug/ndms-plugin-host" \
+  cargo +1.95.0 test --locked -p ndms-engine --test hosted \
+  hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps -- --ignored --exact
+```
+
 ## Linux で固定版クライアントを実行する
 
 Clang、`nm`、Python 3.11 以降、glibc の Linux aarch64 または x86-64 と .NET 10 ランタイムを使う。準備に使用する .NET 10 SDK は別の OS にあってもよい。固定版の `Nota.Engine.dll` を指定し、NuGet の取得元を空にした状態で実行ファイルを準備する。

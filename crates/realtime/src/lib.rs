@@ -635,14 +635,19 @@ impl Control {
     }
 
     /// Submit an atomic group of offset-zero events for the current graph and playhead.
+    /// Earlier revisions may submit key releases for presses continued into the current graph.
     pub fn enqueue_live_midi(
         &mut self,
         stamp: GraphStamp,
         events: &[ndms_engine::LiveMidiEvent],
     ) -> Result<(), LiveMidiSubmitError> {
+        let continued_release = stamp.generation == self.intent.stamp.generation
+            && stamp.revision < self.intent.stamp.revision
+            && !events.is_empty()
+            && events.iter().all(|event| event.is_key_release());
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(LiveMidiSubmitError::Closed)
-        } else if stamp != self.intent.stamp {
+        } else if stamp != self.intent.stamp && !continued_release {
             Err(LiveMidiSubmitError::Stale)
         } else {
             self.live.enqueue(stamp, self.intent.seek_version, events)
@@ -655,6 +660,20 @@ impl Control {
 
     pub fn delivered_controller(&self, track: usize, controller: u8) -> Option<f32> {
         self.live.receipts.as_ref()?.get(track, controller)
+    }
+
+    /// Live keys held on the current graph, excluding scheduled notes and release tails.
+    pub fn pressed_pitches(&self, stamp: GraphStamp, track: usize) -> u128 {
+        if !self
+            .snapshot_for(stamp)
+            .is_some_and(|snapshot| !snapshot.faulted && !snapshot.render_faulted)
+        {
+            return 0;
+        }
+        self.live
+            .receipts
+            .as_ref()
+            .map_or(0, |receipts| receipts.pressed_pitches(track))
     }
 
     pub fn live_midi_stats(&self) -> LiveMidiStats {

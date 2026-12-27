@@ -393,7 +393,7 @@ impl VoiceEngine for Pendulum {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let key = key(note_id, pitch);

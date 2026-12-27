@@ -133,7 +133,7 @@ fn factory_mosaic_warm_pad_loops_using_prepared_samples() {
         kind: MidiEventKind::NoteOn {
             note_id: 1,
             pitch: 60,
-            velocity: 96,
+            velocity: ndms_midi::normalized_velocity(96),
         },
     };
     let mut block = [[0.0; 2]; 256];

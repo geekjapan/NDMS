@@ -148,7 +148,7 @@ mod tests {
                 MidiEventKind::NoteOn {
                     note_id: 9,
                     pitch: 60,
-                    velocity: 100,
+                    velocity: ndms_midi::normalized_velocity(100),
                 },
             )],
         );
@@ -196,7 +196,7 @@ mod tests {
                     MidiEventKind::NoteOn {
                         note_id: 10,
                         pitch: 62,
-                        velocity: 100,
+                        velocity: ndms_midi::normalized_velocity(100),
                     },
                 ),
             ],

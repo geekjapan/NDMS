@@ -365,12 +365,14 @@ impl VoiceEngine for Monolith {
         match event.kind {
             MidiEventKind::NoteOn {
                 pitch, velocity: v, ..
-            } if pitch < 128 && v > 0 => {
-                self.note_on(pitch, velocity(v));
+            } if pitch < 128 && v > 0.0 => {
+                self.note_on(pitch, v);
             }
             MidiEventKind::NoteOff { pitch, .. }
             | MidiEventKind::NoteOn {
-                pitch, velocity: 0, ..
+                pitch,
+                velocity: 0.0,
+                ..
             } if pitch < 128 => {
                 if self.voice.pedal_channels != 0 {
                     self.voice.deferred[usize::from(pitch)] = true;

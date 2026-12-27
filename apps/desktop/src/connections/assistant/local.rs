@@ -304,3 +304,6 @@ impl LocalPanel {
         }
     }
 }
+
+#[cfg(test)]
+mod retry_tests;

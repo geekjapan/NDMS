@@ -10,7 +10,7 @@ use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
-use crate::dsp::{tanh_precise, velocity, xorshift32};
+use crate::dsp::{tanh_precise, xorshift32};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, optional};
 
 const PADS: usize = 8;
@@ -988,9 +988,9 @@ impl VoiceEngine for Rhythm {
                 pitch,
                 velocity: volume,
                 ..
-            } if volume > 0 => {
+            } if volume > 0.0 => {
                 if let Some(index) = PITCHES.iter().position(|&pad_pitch| pitch == pad_pitch) {
-                    self.trigger(index, velocity(volume));
+                    self.trigger(index, volume);
                 }
             }
             MidiEventKind::AllNotesOff => self

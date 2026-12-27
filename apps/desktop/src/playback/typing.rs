@@ -123,7 +123,7 @@ impl Typing {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: self.velocity,
+                velocity: ndms_midi::normalized_velocity(self.velocity),
             }
         } else {
             MidiEventKind::NoteOff {
@@ -368,6 +368,39 @@ mod tests {
     fn rebind_focus_loss_and_full_release_queue_cannot_strand_notes() {
         let (mut typing, session, mut control, mut audio) = setup();
         let mut keys = typing.keys.unwrap();
+        let ctx = Context::default();
+        let frame = |focused, event| {
+            let mut keys = None;
+            let _ = ctx.run(
+                eframe::egui::RawInput {
+                    focused,
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| keys = TypingInput::read(ctx),
+            );
+            keys
+        };
+        let input = frame(
+            true,
+            Event::Key {
+                key: keys[0],
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        )
+        .unwrap();
+        assert_eq!(input.0, [(keys[0], true)]);
+        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
+        peak(&mut audio, 1);
+        assert_eq!(control.pressed_pitches(stamp(&session), 0), 0);
+        assert_eq!(control.pressed_pitches(stamp(&session), 1), 1 << 60);
+        assert!(frame(false, Event::WindowFocused(false)).is_none());
+        typing.release(Some(&mut control), LOCAL);
+        peak(&mut audio, 1);
+        assert_eq!(control.pressed_pitches(stamp(&session), 1), 0);
         typing.key(Some(&mut control), EDITOR, 12, true).unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
         keys[12] = Key::R;
@@ -405,6 +438,7 @@ mod tests {
         typing.bind(Some(&mut control), None, keys);
         assert!(typing.armed.is_empty());
         assert_eq!(peak(&mut audio, 1), 0.);
+        assert_eq!(control.pressed_pitches(stamp(&session), 1), 0);
         assert_eq!(control.live_midi_stats().stale_batches, 1);
         assert_eq!(control.live_midi_stats().rejected, 1);
     }

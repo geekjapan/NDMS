@@ -16,7 +16,7 @@ use ndms_plugins::{
 use vst::api::TimeInfoFlags;
 
 #[test]
-#[ignore = "requires a self-built VST2 fixture with the transport-probe feature"]
+#[ignore = "requires a self-built VST2 fixture with the transport feature"]
 fn vst2_worker_reports_transport_for_each_native_block() {
     let path = std::env::var_os("NDMS_TEST_VST2_TRANSPORT_FIXTURE").unwrap();
     let approval = StagedBinary::stage(BinaryFormat::Vst2, Path::new(&path))

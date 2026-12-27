@@ -49,6 +49,18 @@ impl Voices {
             ArticulationAction(action) => action.as_midi(),
             kind => kind,
         };
+        let kind = match kind {
+            NoteOn {
+                note_id,
+                pitch,
+                velocity: 0.0,
+            } => NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            },
+            kind => kind,
+        };
         let master = self.fixed.unwrap_or(0);
         let note_channel = |note| {
             self.mpe.iter().position(|member| {
@@ -61,7 +73,7 @@ impl Voices {
                 note_id,
                 pitch,
                 velocity,
-            } if pitch < 128 && velocity > 0 => {
+            } if pitch < 128 && velocity > 0.0 => {
                 let channel = if let Some(channel) = self.fixed {
                     channel
                 } else {
@@ -90,14 +102,14 @@ impl Voices {
                     });
                     channel
                 };
-                (0x90, channel, pitch, velocity)
+                (
+                    0x90,
+                    channel,
+                    pitch,
+                    (velocity * 127.0).round().clamp(1.0, 127.0) as u8,
+                )
             }
             NoteOff {
-                note_id,
-                pitch,
-                velocity,
-            }
-            | NoteOn {
                 note_id,
                 pitch,
                 velocity,

@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
+
+use egui::accesskit::{Action, ActionRequest, Node, NodeId};
+use ndms_project::ProjectDocument;
+use serde_json::json;
+
+use super::super::{AssistantAction, AssistantPanel};
+use super::*;
+
+const QUESTION: &str = "How do I change the tempo?";
+const FAILURE: &str = "The local model could not answer. Retry or search the manual in Ask.";
+const REPLY: &str = r#"{"bpm":170}"#;
+const DEADLINE: Duration = Duration::from_secs(5);
+
+#[test]
+fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut panel = AssistantPanel::default();
+    panel.local.address = listener.local_addr().unwrap().to_string();
+    panel.local.name = "fixture".into();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let stamp = session.stamp();
+    let original = session.document().manifest().clone();
+
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut frame = |events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(action) = panel.show(ui, Some(&session), false) {
+                        assert!(matches!(action, AssistantAction::Search));
+                        assert!(!panel.dispatch(action, Some(&mut session), false));
+                    }
+                });
+            },
+        )
+    };
+    let initial = frame(vec![]);
+    let open = frame(vec![activate(&initial, "Local model", Action::Click)]);
+    frame(vec![activate(&open, "Enable local model", Action::Click)]);
+    let enabled = frame(vec![]);
+    let typed = frame(vec![
+        activate(&enabled, "Your request", Action::Focus),
+        egui::Event::Text(QUESTION.into()),
+    ]);
+    assert_no_request(&listener);
+    frame(vec![activate(&typed, "Send to local model", Action::Click)]);
+    drop(read_model_request(&listener));
+
+    let failed = wait_for(&mut frame, FAILURE);
+    assert!(control(&failed, "Your request").unwrap().1.value() == Some(QUESTION));
+    assert!(
+        !control(&failed, "Send to local model")
+            .unwrap()
+            .1
+            .is_disabled()
+    );
+    let manual = frame(vec![activate(
+        &failed,
+        "Search manual with this request",
+        Action::Click,
+    )]);
+    assert!(control(&manual, "Your request").unwrap().1.value() == Some(QUESTION));
+    let results = frame(vec![]);
+    assert!(control(&results, "Search manual").unwrap().1.value() == Some(QUESTION));
+    assert!(
+        nodes(&results)
+            .iter()
+            .any(|(_, node)| { node.value().is_some_and(|value| value.contains("Tempo")) })
+    );
+    assert_no_request(&listener);
+
+    frame(vec![activate(
+        &results,
+        "Send to local model",
+        Action::Click,
+    )]);
+    let mut stream = read_model_request(&listener);
+    let body = json!({"choices": [{"message": {"content": REPLY}}]}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+    let recovered = wait_for(&mut frame, REPLY);
+    assert!(control(&recovered, "Your request").unwrap().1.value() == Some(QUESTION));
+    assert_no_request(&listener);
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+fn nodes(frame: &egui::FullOutput) -> &[(NodeId, Node)] {
+    &frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+}
+
+fn control<'a>(frame: &'a egui::FullOutput, text: &str) -> Option<&'a (NodeId, Node)> {
+    nodes(frame).iter().find(|(_, node)| {
+        node.placeholder() == Some(text) || node.label().or(node.value()) == Some(text)
+    })
+}
+
+fn activate(frame: &egui::FullOutput, text: &str, action: Action) -> egui::Event {
+    egui::Event::AccessKitActionRequest(ActionRequest {
+        target: control(frame, text)
+            .unwrap_or_else(|| panic!("missing control {text}"))
+            .0,
+        action,
+        data: None,
+    })
+}
+
+fn wait_for(
+    frame: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+    text: &str,
+) -> egui::FullOutput {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let output = frame(vec![]);
+        if control(&output, text).is_some() {
+            return output;
+        }
+        assert!(Instant::now() < deadline, "model result did not appear");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_no_request(listener: &TcpListener) {
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+}
+
+fn read_model_request(listener: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + DEADLINE;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "model request did not arrive");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("synthetic listener failed: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    stream.set_write_timeout(Some(DEADLINE)).unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "POST /v1/chat/completions HTTP/1.1");
+    let mut length = None;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line.trim_end().is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        assert!(!name.eq_ignore_ascii_case("authorization"));
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        body == json!({
+            "model": "fixture",
+            "messages": [{"role": "user", "content": QUESTION}],
+            "max_tokens": 48,
+            "temperature": 0,
+            "stream": false,
+        }),
+        "the request included unexpected data"
+    );
+    stream
+}

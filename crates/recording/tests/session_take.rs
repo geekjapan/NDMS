@@ -137,7 +137,7 @@ fn midi_slot_discards_pre_boundary_notes_and_undoes_in_one_step() {
             MidiEventKind::NoteOn {
                 pitch,
                 note_id: u64::from(pitch),
-                velocity: 100,
+                velocity: ndms_midi::normalized_velocity(100),
             }
         } else {
             MidiEventKind::NoteOff {
@@ -247,7 +247,7 @@ fn manual_tempo_is_used_for_session_quantization_and_note_placement() {
                     kind: MidiEventKind::NoteOn {
                         note_id: 1,
                         pitch: 60,
-                        velocity: 80
+                        velocity: ndms_midi::normalized_velocity(80)
                     }
                 },
                 MidiEvent {

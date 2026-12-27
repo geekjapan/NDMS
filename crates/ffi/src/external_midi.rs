@@ -232,7 +232,15 @@ fn wire_word(channel: u8, kind: MidiEventKind) -> Option<u32> {
         MidiEventKind::ArticulationAction(action) => return wire_word(channel, action.as_midi()),
         MidiEventKind::NoteOn {
             pitch, velocity, ..
-        } => (0x90, pitch, velocity),
+        } => (
+            0x90,
+            pitch,
+            if velocity > 0.0 {
+                ndms_midi::velocity_byte(velocity).max(1)
+            } else {
+                0
+            },
+        ),
         MidiEventKind::NoteOff {
             pitch, velocity, ..
         } => (0x80, pitch, velocity),
@@ -1006,7 +1014,7 @@ mod tests {
             let key = note(MidiEventKind::NoteOn {
                 note_id: 1,
                 pitch: 60,
-                velocity: 91,
+                velocity: ndms_midi::normalized_velocity(91),
             });
             renderer
                 .queue_live_midi(&[LiveMidiEvent::new(key)])
@@ -1046,7 +1054,7 @@ mod tests {
         let on = note(MidiEventKind::NoteOn {
             note_id: 1,
             pitch: 61,
-            velocity: 90,
+            velocity: ndms_midi::normalized_velocity(90),
         });
         let off = note(MidiEventKind::NoteOff {
             note_id: 1,
@@ -1141,7 +1149,7 @@ mod tests {
                 &[note(MidiEventKind::NoteOn {
                     note_id: u64::from(pitch),
                     pitch,
-                    velocity: 100,
+                    velocity: ndms_midi::normalized_velocity(100),
                 })],
                 48_000,
             );
@@ -1197,7 +1205,7 @@ mod tests {
             MidiEventKind::NoteOn {
                 note_id: u64::from(pitch),
                 pitch,
-                velocity: 100,
+                velocity: ndms_midi::normalized_velocity(100),
             },
         );
     }

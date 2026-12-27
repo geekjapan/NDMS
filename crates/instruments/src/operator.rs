@@ -238,7 +238,7 @@ impl Operator {
         })
     }
 
-    fn note_on(&mut self, key: Key, velocity: u8) {
+    fn note_on(&mut self, key: Key, velocity: f32) {
         while self.pedal.take_for_pitch(key.pitch).is_some() {}
         let index = if self.mono {
             0
@@ -276,7 +276,7 @@ impl Operator {
         self.last_frequency = target;
         voice.active = true;
         voice.key = key;
-        voice.velocity = crate::dsp::velocity(velocity).into();
+        voice.velocity = velocity.into();
         voice.target = target;
         voice.expression = Expression::new(self.global);
         voice.bend = 0.0;
@@ -320,7 +320,7 @@ impl VoiceEngine for Operator {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 self.key_up(key(note_id, pitch));

@@ -878,3 +878,56 @@ fn rack_cases() -> Result<(), i32> {
 fn all_pinned_checks_are_exercised() {
     assert_eq!(run().err().unwrap_or_default(), 0);
 }
+
+#[cfg(test)]
+#[test]
+fn hosted_arrangement_matches_pinned_nota_articulation_trace() {
+    use std::fmt::Write;
+
+    let authored = clip(&[(0.0, 1), (1.0, 1), (2.0, 2), (3.0, 3), (4.0, 0)], 1.0);
+    let mut edited = authored.clone();
+    edited["notes"][1]["articulation"] = json!(2);
+    let tie = clip(&[(0.0, 1), (0.04, 3)], 0.01);
+    let mut actual = String::new();
+
+    for (name, clip, offset) in [
+        ("original", authored.clone(), 0.0),
+        ("shifted", authored, -100.0),
+        ("edited", edited, 0.0),
+        ("same-frame release", tie, 0.0),
+    ] {
+        let project = document(table(), vec![clip], offset).unwrap();
+        let (inserts, trace) = hosted::diagnostics::instrument(RATE).unwrap();
+        let mut renderer = Renderer::prepare_hosted(
+            &project,
+            RATE,
+            inserts,
+            &Default::default(),
+            StreamingPolicy::Memory,
+            [],
+        )
+        .unwrap();
+        renderer.process(&mut vec![[0.0; 2]; 144_384]);
+
+        let blocks = trace.blocks().unwrap();
+        assert_eq!(blocks.len() * ndms_plugins::BLOCK_FRAMES, 144_384);
+        writeln!(actual, "{name}").unwrap();
+        for (index, events) in blocks.iter().enumerate() {
+            for event in events {
+                let [status, data1, data2] = event.data;
+                if matches!(status & 0xf0, 0x80 | 0x90) && data1 == 60 {
+                    continue;
+                }
+                let frame = index * ndms_plugins::BLOCK_FRAMES + event.frame_offset as usize;
+                writeln!(actual, "{frame} {status:02x} {data1} {data2}").unwrap();
+            }
+        }
+    }
+
+    assert_eq!(
+        actual.lines().collect::<Vec<_>>(),
+        include_str!("../../../../tools/reference/articulation/nota-ea4778c2.txt")
+            .lines()
+            .collect::<Vec<_>>(),
+    );
+}

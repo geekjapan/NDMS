@@ -520,7 +520,7 @@ impl Sampler {
         self.pedal = false;
     }
 
-    fn note_on(&mut self, key: Key, vel: u8, audition: bool) {
+    fn note_on(&mut self, key: Key, velocity: f32, audition: bool) {
         let Some(audio) = &self.sample else { return };
         let frames = audio.frames.len() as f64;
         if frames == 0.0 {
@@ -542,7 +542,6 @@ impl Sampler {
             let end = self.params.end * frames as f32;
             f64::from(start)..f64::from(end)
         };
-        let velocity = velocity(vel);
         let vel_start = (f64::from(self.params.velstart) - 0.5) * 2.0;
         let random_start = f64::from(self.params.randstart);
         if (vel_start.abs() > 0.001 || random_start > 0.001) && region.end > region.start + 2.0 {
@@ -796,7 +795,7 @@ impl crate::VoiceEngine for Sampler {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => self.note_off(key(note_id, pitch)),
             MidiEventKind::NoteOn {
@@ -870,7 +869,7 @@ impl crate::VoiceEngine for Sampler {
                     pitch,
                     ..Key::default()
                 },
-                127,
+                1.0,
                 true,
             );
         }

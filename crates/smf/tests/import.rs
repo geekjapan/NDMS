@@ -74,7 +74,12 @@ fn multitrack_preserves_ppq_channels_fifo_release_and_discrete_controls() {
                 velocity,
             } => {
                 assert_eq!((event.channel, pitch), (1, 60));
-                notes.push((event.frame_offset, true, note_id, velocity));
+                notes.push((
+                    event.frame_offset,
+                    true,
+                    note_id,
+                    ndms_midi::velocity_byte(velocity),
+                ));
             }
             MidiEventKind::NoteOff {
                 note_id,

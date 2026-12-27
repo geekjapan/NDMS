@@ -9,7 +9,9 @@ pub use ndms_midi::{MidiEvent as MidiWireEvent, MidiEventKind as LiveMidiKind};
 
 use crate::{Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument};
 
+mod pressed;
 mod scopes;
+use pressed::{PitchMask, PressedKeys};
 use scopes::{GrainScope, LfoTap, OutputTap};
 
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
@@ -18,6 +20,7 @@ const MIDI_PITCHES: usize = 128;
 #[derive(Clone, Copy, Debug)]
 pub struct LiveMidiEvent {
     event: MidiEvent,
+    revision: u64,
     addressed_controller: bool,
     replayed: bool,
     excluded_rack_chains: u128,
@@ -27,6 +30,7 @@ impl LiveMidiEvent {
     pub fn new(event: MidiEvent) -> Self {
         Self {
             event,
+            revision: 0,
             addressed_controller: false,
             replayed: false,
             excluded_rack_chains: 0,
@@ -66,12 +70,25 @@ impl LiveMidiEvent {
                 (MidiEventKind::NoteOn { note_id: a, .. }, MidiEventKind::NoteOn { note_id: b, .. }) if a == b)
     }
 
+    /// Stamp the press before delivering it to a realtime renderer.
+    pub fn at_graph_revision(mut self, revision: u64) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    pub fn is_key_release(self) -> bool {
+        matches!(
+            self.event.kind,
+            MidiEventKind::NoteOff { .. } | MidiEventKind::NoteOn { velocity: 0.0, .. }
+        )
+    }
+
     /// Whether dropping this event could leave a note or pedal held.
     pub fn releases_hold(self) -> bool {
         matches!(
             self.event.kind,
             MidiEventKind::NoteOff { .. }
-                | MidiEventKind::NoteOn { velocity: 0, .. }
+                | MidiEventKind::NoteOn { velocity: 0.0, .. }
                 | MidiEventKind::ControlChange {
                     controller: 64..=67,
                     value: 0..=63
@@ -89,8 +106,8 @@ impl LiveMidiEvent {
         match self.event.kind {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            }
-            | MidiEventKind::NoteOff {
+            } => pitch <= 127 && (0.0..=1.0).contains(&velocity),
+            MidiEventKind::NoteOff {
                 pitch, velocity, ..
             } => pitch <= 127 && velocity <= 127,
             MidiEventKind::ControlChange { controller, value } => controller <= 127 && value <= 127,
@@ -108,6 +125,7 @@ impl LiveMidiEvent {
     pub fn addressed_controller(event: MidiEvent) -> Self {
         Self {
             event,
+            revision: 0,
             addressed_controller: true,
             replayed: false,
             excluded_rack_chains: 0,
@@ -126,9 +144,15 @@ pub enum LiveMidiError {
 
 pub struct ControllerReceipts {
     values: Vec<[AtomicU32; CONTROLLERS]>,
+    pressed: Vec<PitchMask>,
 }
 
 impl ControllerReceipts {
+    /// Live input pitches on the addressed track, independent of playback and sustain.
+    pub fn pressed_pitches(&self, track: usize) -> u128 {
+        self.pressed.get(track).map_or(0, PitchMask::read)
+    }
+
     pub fn get(&self, track: usize, controller: u8) -> Option<f32> {
         let value = self.values.get(track)?.get(usize::from(controller))?;
         let value = f32::from_bits(value.load(Relaxed));
@@ -297,7 +321,7 @@ impl SoundingTrack {
             let (pitch, down) = match event.kind {
                 MidiEventKind::NoteOn {
                     pitch, velocity, ..
-                } => (pitch, velocity > 0),
+                } => (pitch, velocity > 0.0),
                 MidiEventKind::NoteOff { pitch, .. } => (pitch, false),
                 MidiEventKind::AllNotesOff => {
                     self.counts.fill(0);
@@ -339,6 +363,7 @@ pub(crate) struct LiveMidi {
     pending: Vec<LiveMidiEvent>,
     pub(crate) replayed_notes: Vec<LiveMidiEvent>,
     receipts: Arc<ControllerReceipts>,
+    pressed: Vec<PressedKeys>,
     instruments: Option<InstrumentObserver>,
     block_start: u64,
     pub(crate) preview: bool,
@@ -346,26 +371,40 @@ pub(crate) struct LiveMidi {
 }
 
 impl LiveMidi {
-    pub(crate) fn new(tracks: usize) -> Result<Self, RenderError> {
+    pub(crate) fn new(tracks: &[TrackSource]) -> Result<Self, RenderError> {
         let mut pending = Vec::new();
         pending
             .try_reserve_exact(LIVE_MIDI_CAPACITY)
             .map_err(RenderError::MidiAllocation)?;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(tracks)
+            .try_reserve_exact(tracks.len())
             .map_err(RenderError::MidiAllocation)?;
-        values.resize_with(tracks, || {
+        values.resize_with(tracks.len(), || {
             std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits()))
         });
         let mut replayed_notes = Vec::new();
         replayed_notes
             .try_reserve_exact(LIVE_MIDI_CAPACITY)
             .map_err(RenderError::MidiAllocation)?;
+        let mut pressed = Vec::new();
+        pressed
+            .try_reserve_exact(tracks.len())
+            .map_err(RenderError::MidiAllocation)?;
+        for track in tracks {
+            pressed.push(PressedKeys::new(matches!(
+                track,
+                TrackSource::Instrument(_)
+            ))?);
+        }
         Ok(Self {
             pending,
             replayed_notes,
-            receipts: Arc::new(ControllerReceipts { values }),
+            receipts: Arc::new(ControllerReceipts {
+                values,
+                pressed: (0..tracks.len()).map(|_| PitchMask::default()).collect(),
+            }),
+            pressed,
             instruments: None,
             block_start: 0,
             preview: false,
@@ -378,6 +417,8 @@ impl LiveMidi {
     }
 
     pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
+        self.pressed[track]
+            .continue_from(&mut previous.pressed[track], &self.receipts.pressed[track]);
         for (slot, old) in self.receipts.values[track]
             .iter()
             .zip(&previous.receipts.values[track])
@@ -414,7 +455,7 @@ impl LiveMidi {
             queued.event.track != track
                 || !matches!(
                     queued.event.kind,
-                    MidiEventKind::NoteOn { velocity: 1.., .. }
+                    MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0
                 )
         });
     }
@@ -426,7 +467,14 @@ impl LiveMidi {
 
     pub(crate) fn finish_block(&mut self, frames: usize) {
         if frames != 0 {
-            self.pending.clear();
+            for item in self.pending.drain(..) {
+                let event = item.event;
+                self.pressed[event.track].apply(
+                    event,
+                    item.revision,
+                    &self.receipts.pressed[event.track],
+                );
+            }
         }
     }
 
@@ -434,6 +482,9 @@ impl LiveMidi {
         self.pending.clear();
         self.replayed_notes.clear();
         self.engaged = false;
+        for (pressed, readback) in self.pressed.iter_mut().zip(&self.receipts.pressed) {
+            pressed.clear(readback);
+        }
         if let Some(observer) = &mut self.instruments {
             for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
                 *track = SoundingTrack::default();
@@ -658,7 +709,8 @@ impl Renderer {
                 midi.live
                     .replayed_notes
                     .retain(|queued| !queued.same_note(item.event));
-                if matches!(item.event.kind, MidiEventKind::NoteOn { velocity: 1.., .. }) {
+                if matches!(item.event.kind, MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0)
+                {
                     if item.replayed && midi.live.replayed_notes.len() < LIVE_MIDI_CAPACITY {
                         midi.live.replayed_notes.push(*item);
                     } else if !item.replayed {
@@ -700,6 +752,28 @@ impl Renderer {
         }
         midi.live.engaged = true;
         Ok(())
+    }
+
+    /// Compare a release with its exact press, including presses staged in this callback.
+    /// No result means this renderer has no matching press. The caller checks the generation.
+    pub fn continued_live_release(&self, item: LiveMidiEvent, revision: u64) -> Option<bool> {
+        let (MidiEventKind::NoteOff { pitch, .. }
+        | MidiEventKind::NoteOn {
+            pitch,
+            velocity: 0.0,
+            ..
+        }) = item.event.kind
+        else {
+            return None;
+        };
+        let live = &self.midi.as_ref()?.live;
+        let origin = live.pending.iter().rev().find(|press| {
+            matches!(press.event.kind, MidiEventKind::NoteOn { pitch: held, velocity, .. } if velocity > 0.0 && held == pitch)
+                && press.same_note(item.event)
+        }).map(|press| press.revision).or_else(|| {
+            live.pressed.get(item.event.track)?.release_revision(item.event)
+        })?;
+        Some(origin <= revision)
     }
 
     pub fn has_pending_live_midi(&self) -> bool {

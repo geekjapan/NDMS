@@ -25,7 +25,7 @@ pub fn measure(path: &Path) {
             kind: MidiEventKind::NoteOn {
                 note_id: voice as u64 + 1,
                 pitch: 48 + voice as u8,
-                velocity: 1 + ((block + voice) % 127) as u8,
+                velocity: ndms_midi::normalized_velocity(1 + ((block + voice) % 127) as u8),
             },
         });
         let mut output = [input[0]; VOICES];
@@ -41,7 +41,7 @@ pub fn measure(path: &Path) {
             let kind = MidiEventKind::NoteOn {
                 note_id: index as u64 + 1,
                 pitch: 48 + index as u8,
-                velocity: 91,
+                velocity: ndms_midi::normalized_velocity(91),
             };
             assert_eq!(actual, MidiEvent { kind, ..source });
         }

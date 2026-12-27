@@ -1188,7 +1188,7 @@ fn note_on(event: &MidiEvent) -> Option<(u8, u8)> {
     match event.kind {
         MidiEventKind::NoteOn {
             pitch, velocity, ..
-        } if pitch <= 127 && velocity != 0 => Some((pitch, velocity)),
+        } if pitch <= 127 && velocity > 0.0 => Some((pitch, ndms_midi::velocity_byte(velocity))),
         _ => None,
     }
 }
@@ -1219,7 +1219,7 @@ fn route_pad(
                 note_id,
                 pitch,
                 velocity,
-            } if pitch == pad.trigger && velocity > 0 => {
+            } if pitch == pad.trigger && velocity > 0.0 => {
                 last_hit = Some(event.frame_offset);
                 MidiEventKind::NoteOn {
                     note_id,
@@ -1229,7 +1229,7 @@ fn route_pad(
             }
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } if velocity > 0 => {
+            } if velocity > 0.0 => {
                 let Some(mut candidates) = pads.get(pitch as usize).copied() else {
                     continue;
                 };
@@ -1252,7 +1252,7 @@ fn route_pad(
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             } if pitch == pad.trigger && !pad.one_shot => MidiEventKind::NoteOff {
                 note_id,
                 pitch: tuned(pitch),
@@ -1376,7 +1376,7 @@ impl Mono {
             match event.kind {
                 MidiEventKind::NoteOn {
                     pitch, velocity, ..
-                } if velocity != 0 && pitch <= 127 => {
+                } if velocity > 0.0 && pitch <= 127 => {
                     if let Some(index) = self
                         .pressed
                         .iter()
@@ -1396,7 +1396,9 @@ impl Mono {
                     );
                 }
                 MidiEventKind::NoteOn {
-                    pitch, velocity: 0, ..
+                    pitch,
+                    velocity: 0.0,
+                    ..
                 }
                 | MidiEventKind::NoteOff { pitch, .. } => {
                     let Some(index) = self.pressed.iter().position(|other| {
@@ -1470,7 +1472,7 @@ impl Mono {
 fn event_priority(event: &MidiEvent) -> u8 {
     match event.kind {
         MidiEventKind::AllNotesOff => 0,
-        MidiEventKind::NoteOff { .. } | MidiEventKind::NoteOn { velocity: 0, .. } => 1,
+        MidiEventKind::NoteOff { .. } | MidiEventKind::NoteOn { velocity: 0.0, .. } => 1,
         MidiEventKind::NoteOn { .. } => 3,
         _ => 2,
     }

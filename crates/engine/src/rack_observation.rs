@@ -170,7 +170,7 @@ mod tests {
                 kind: LiveMidiKind::NoteOn {
                     note_id: 1,
                     pitch: 60,
-                    velocity: 103,
+                    velocity: ndms_midi::normalized_velocity(103),
                 },
             })])
             .unwrap();

@@ -319,7 +319,7 @@ impl Recording {
             }
             if events.iter().any(|event| matches!(event,
                 Event::Midi { event, .. }
-                    if matches!(event.kind, MidiEventKind::NoteOn { velocity: 1.., .. })
+                    if matches!(event.kind, MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0)
                         && mode_override.unwrap_or_else(|| self.config.midi.iter().any(|route| {
                             route.track == event.track && matches!(route.mode, MidiMode::Replace)
                         }))
@@ -888,6 +888,18 @@ fn fold_midi(
         };
 
     for (frame, channel, event) in events {
+        let event = match event {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: 0.0,
+            } => MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            },
+            event => event,
+        };
         let mut controller = |number, value| {
             placement
                 .controllers
@@ -896,14 +908,14 @@ fn fold_midi(
                 .insert(frame, value);
         };
         match event {
-            MidiEventKind::NoteOn { note_id, pitch, velocity } if velocity != 0 => {
+            MidiEventKind::NoteOn { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
-                let note = Held { start: frame, velocity, articulation: articulation[usize::from(channel)], expression: Default::default() };
+                let note = Held { start: frame, velocity: ndms_midi::velocity_byte(velocity).max(1), articulation: articulation[usize::from(channel)], expression: Default::default() };
                 if let Some(previous) = held.insert(key, note) {
                     finish(&mut placement.notes, key, previous, frame, 0);
                 }
             }
-            MidiEventKind::NoteOn { note_id, pitch, velocity } | MidiEventKind::NoteOff { note_id, pitch, velocity } => {
+            MidiEventKind::NoteOff { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
                 if let Some(note) = held.remove(&key) {
                     finish(&mut placement.notes, key, note, frame, velocity);

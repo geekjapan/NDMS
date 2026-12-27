@@ -24,7 +24,7 @@ impl StartGate {
         match event {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } if velocity > 0 => {
+            } if velocity > 0.0 => {
                 self.held.insert((channel, pitch), event);
             }
             MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => {
@@ -162,7 +162,7 @@ fn decode(word: u32) -> Option<(u8, MidiEventKind)> {
         9 if b != 0 => MidiEventKind::NoteOn {
             note_id: 0,
             pitch: a,
-            velocity: b,
+            velocity: ndms_midi::normalized_velocity(b),
         },
         8 | 9 => MidiEventKind::NoteOff {
             note_id: 0,
@@ -198,7 +198,7 @@ mod tests {
                 MidiEventKind::NoteOn {
                     note_id: 0,
                     pitch: 64,
-                    velocity: 80
+                    velocity: ndms_midi::normalized_velocity(80)
                 }
             ))
         );

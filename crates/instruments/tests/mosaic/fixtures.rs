@@ -81,7 +81,7 @@ pub fn note_on(pitch: u8) -> MidiEvent {
     event(MidiEventKind::NoteOn {
         note_id: u64::from(pitch),
         pitch,
-        velocity: 100,
+        velocity: ndms_midi::normalized_velocity(100),
     })
 }
 

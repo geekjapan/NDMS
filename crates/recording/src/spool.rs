@@ -143,7 +143,7 @@ impl TryFrom<Event> for WireEvent {
                         note_id,
                         pitch,
                         velocity,
-                    } => WireKind::On(note_id, pitch, velocity),
+                    } => WireKind::On(note_id, pitch, ndms_midi::velocity_byte(velocity)),
                     NoteOff {
                         note_id,
                         pitch,
@@ -237,7 +237,7 @@ impl TryFrom<WireEvent> for Event {
                     WireKind::On(note_id, pitch, velocity) => MidiEventKind::NoteOn {
                         note_id,
                         pitch,
-                        velocity,
+                        velocity: ndms_midi::normalized_velocity(velocity),
                     },
                     WireKind::Off(note_id, pitch, velocity) => MidiEventKind::NoteOff {
                         note_id,
@@ -308,8 +308,8 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
         && match event.kind {
             NoteOn {
                 pitch, velocity, ..
-            }
-            | NoteOff {
+            } => pitch < 128 && (0.0..=1.0).contains(&velocity),
+            NoteOff {
                 pitch, velocity, ..
             } => pitch < 128 && velocity < 128,
             ControlChange { controller, value } | AddressedPedal { controller, value } => {

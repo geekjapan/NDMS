@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 [features]
 editor = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 invalid-editor = ["editor"]
-transport-probe = []
+transport = []
 
 [dependencies]
 vst = "=0.4.0"

@@ -548,7 +548,7 @@ impl Physical {
         })
     }
 
-    fn note_on(&mut self, key: Key, vel: u8) {
+    fn note_on(&mut self, key: Key, velocity: f32) {
         if let Some(released) = self.sustain.take_for_pitch(key.pitch) {
             self.release(released);
         }
@@ -577,7 +577,6 @@ impl Physical {
         if self.noise_volume > 0.0001 {
             burst.start();
         }
-        let velocity = velocity(vel);
         self.voices[index] = Voice {
             key,
             strike: Strike::Held,
@@ -634,7 +633,7 @@ impl VoiceEngine for Physical {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let key = key(note_id, pitch);

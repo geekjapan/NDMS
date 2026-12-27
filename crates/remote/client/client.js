@@ -171,8 +171,6 @@ function clearSnapshots() {
   surfaceKey = undefined;
 }
 
-const pairingKey = 'ndms-remote-pairing';
-
 function savePairing(value) {
   try {
     if (value) sessionStorage.setItem(pairingKey, value);
@@ -182,12 +180,17 @@ function savePairing(value) {
   }
 }
 
+function forgetPairing() {
+  model.token = '';
+  savePairing('');
+  remoteTheme.forget();
+}
+
 function forgetProject() {
   model.project = null;
   model.fresh = false;
   clearSnapshots();
   trackKey = undefined;
-  applyTheme();
 }
 
 function stopSocket() {
@@ -309,8 +312,7 @@ function receive(message) {
     case 'denied':
       model.code = '';
       if (message.why === 'forgotten' || message.why === 'revoked') {
-        model.token = '';
-        savePairing('');
+        forgetPairing();
       }
       clearPresses(false);
       finishGestures(false);
@@ -320,8 +322,7 @@ function receive(message) {
       setStatus('blocked', denied[message.why] ?? 'Connection refused. Check the host and pair again.');
       return;
     case 'kicked':
-      model.token = '';
-      savePairing('');
+      forgetPairing();
       clearPresses(false);
       finishGestures(false);
       finishCc(false);
@@ -445,8 +446,8 @@ function receive(message) {
       break;
     }
     case 'theme':
-      applyTheme(message);
-      break;
+      remoteTheme.receive(message);
+      return;
     case 'toast':
       if (typeof message.msg === 'string') notice(message.msg);
       return;
@@ -454,75 +455,6 @@ function receive(message) {
       return;
   }
   refresh();
-}
-
-const themeColors = {
-  '--background': 'BgApp',
-  '--panel': 'Panel',
-  '--raised': 'SurfaceRaised',
-  '--sunken': 'BgSunken',
-  '--ink': 'TextPrimary',
-  '--muted': 'TextMuted',
-  '--border': 'Rule',
-  '--accent': 'Accent',
-  '--warning': 'Warning',
-};
-const optionalThemeColors = {
-  '--scene-playing': 'Success',
-  '--scene-recording': 'Record',
-};
-const themeRadii = ['card', 'field', 'cell'];
-const validColor = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
-
-function luminance(hex) {
-  const channels = hex.match(/[0-9a-f]{2}/gi).map(pair => parseInt(pair, 16) / 255);
-  const linear = channels.map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
-  return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
-}
-
-function contrast(a, b) {
-  const first = luminance(a);
-  const second = luminance(b);
-  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
-}
-
-function applyTheme(message) {
-  const root = document.documentElement;
-  const theme = message?.th?.[message.on];
-  root.dataset.theme = theme?.dark === false ? 'light' : 'dark';
-  for (const property of [...Object.keys(themeColors), ...Object.keys(optionalThemeColors), '--accent-ink']) root.style.removeProperty(property);
-  for (const radius of themeRadii) {
-    const property = `--radius-${radius}`;
-    root.style.removeProperty(property);
-    const value = theme?.r?.[radius];
-    if (Number.isFinite(value) && value >= 0 && value <= 24) root.style.setProperty(property, `${value}px`);
-  }
-  const fallback = getComputedStyle(root);
-  const palette = Object.fromEntries(Object.entries(themeColors).map(([property, key]) => {
-    const color = theme?.c?.[key];
-    return [property, validColor(color) ? color : fallback.getPropertyValue(property).trim()];
-  }));
-  const readable = (text, ...fills) => fills.every(fill => contrast(palette[text], palette[fill]) >= 4.5);
-  if (readable('--ink', '--background', '--panel', '--raised', '--sunken') &&
-      readable('--muted', '--background', '--panel') &&
-      readable('--warning', '--background') &&
-      readable('--accent', '--background', '--panel')) {
-    const accent = palette['--accent'];
-    const candidates = Array.isArray(message?.ink) ? message.ink.slice(0, 2).filter(validColor) : [];
-    candidates.sort((a, b) => contrast(accent, b) - contrast(accent, a));
-    const accentInk = candidates[0] && contrast(accent, candidates[0]) >= 4.5 ? candidates[0] :
-      contrast(accent, '#000000') >= 4.5 ? '#000000' : '#ffffff';
-    for (const [property, key] of Object.entries(themeColors)) {
-      if (validColor(theme?.c?.[key])) root.style.setProperty(property, palette[property]);
-    }
-    if (validColor(theme?.c?.Accent)) root.style.setProperty('--accent-ink', accentInk);
-    for (const [property, key] of Object.entries(optionalThemeColors)) {
-      const color = theme?.c?.[key];
-      if (validColor(color)) root.style.setProperty(property, color);
-    }
-  }
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content',
-    getComputedStyle(root).getPropertyValue('--background').trim());
 }
 
 function button(label, action) {
@@ -1237,7 +1169,10 @@ function makeRange(label, minimum, maximum, message) {
     gestures.set(event.pointerId, { input, sendPhase });
   });
   input.addEventListener('input', () => {
-    if ([...gestures.values()].some(gesture => gesture.input === input)) {
+    const gesture = [...gestures.values()].find(gesture => gesture.input === input);
+    if (gesture?.blocked) {
+      updateSurface();
+    } else if (gesture) {
       sendPhase(0);
     } else if (sendPhase(1)) {
       sendPhase(2);
@@ -1251,7 +1186,7 @@ function finishGesture(pointer, release) {
   const gesture = gestures.get(pointer);
   if (!gesture) return;
   gestures.delete(pointer);
-  if (release) gesture.sendPhase(2);
+  if (release && !gesture.blocked) gesture.sendPhase(2);
 }
 
 function finishGestures(release) {
@@ -1261,7 +1196,7 @@ function finishGestures(release) {
 }
 
 function syncRange(input, value) {
-  if (input && Number.isFinite(value) && ![...gestures.values()].some(g => g.input === input)) {
+  if (input && Number.isFinite(value) && ![...gestures.values()].some(g => g.input === input && !g.blocked)) {
     input.value = value;
   }
 }
@@ -1473,15 +1408,20 @@ function syncReadout(row, left, right, owner, connection) {
   r.value = Number.isFinite(right) ? right : 0;
   const held = row.querySelector('.held');
   const busy = Boolean(connection && connection !== model.connection);
-  const volume = row.querySelector('#master-volume, [data-kind="vol"]');
-  volume.disabled = busy || !canControl();
-  if (busy) {
-    for (const [pointer, gesture] of gestures) {
-      if (gesture.input === volume) finishGesture(pointer, false);
-    }
-  }
   const label = busy && owner ? `${owner} has it` : '';
   if (held.textContent !== label) held.textContent = label;
+}
+
+function syncFader(input, value, connection) {
+  if (!input) return;
+  const busy = Boolean(connection && connection !== model.connection);
+  input.disabled = busy || !canControl();
+  if (busy) {
+    for (const gesture of gestures.values()) {
+      if (gesture.input === input) gesture.blocked = true;
+    }
+  }
+  syncRange(input, value);
 }
 
 function buildMixer() {
@@ -1839,12 +1779,22 @@ function buildMacros() {
 }
 
 function updateSurface() {
+  if (model.screen === 'XY' || model.screen === 'Macros') {
+    const color = track()?.color;
+    if (validColor(color)) {
+      surface.style.setProperty('--track-value', color);
+      surface.style.setProperty('--track-value-ink', remoteTheme.trackInk(color));
+    } else {
+      surface.style.removeProperty('--track-value');
+      surface.style.removeProperty('--track-value-ink');
+    }
+  }
   if (model.screen === 'Mixer' && model.mix) {
     const master = byId('master-volume');
     if (master) {
       const [value, left, right, owner, connection] = model.mix.m;
       syncReadout(master.closest('.mix-row'), left, right, owner, connection);
-      syncRange(master, value);
+      syncFader(master, value, connection);
     }
     for (const row of surface.querySelectorAll('[data-mix]')) {
       const found = model.mix.ch.find(record => record[0] === Number(row.dataset.mix));
@@ -1852,7 +1802,7 @@ function updateSurface() {
       syncReadout(row, found[6], found[7], found[8], found[9]);
       for (const [index, kind] of ['vol', 'pan', 'mute', 'solo', 'arm'].entries()) {
         const control = row.querySelector(`[data-kind="${kind}"]`);
-        if (index < 2) syncRange(control, found[index + 1]);
+        if (index < 2) syncFader(control, found[index + 1], found[index === 0 ? 9 : 10]);
         else control?.setAttribute('aria-pressed', String(Boolean(found[index + 1])));
       }
     }
@@ -1884,6 +1834,7 @@ byId('pair-form').addEventListener('submit', event => {
   const code = field.value.trim();
   field.value = '';
   if (/^[0-9]{4}$/.test(code)) {
+    forgetPairing();
     forgetProject();
     model.code = code;
     connect();
@@ -1895,7 +1846,7 @@ byId('leave').addEventListener('click', () => {
   finishGestures(true);
   finishCc(true);
   send({ t: 'bye' });
-  savePairing('');
+  forgetPairing();
   forgetProject();
   stopSocket();
   setStatus('pair', 'Disconnected');
@@ -1999,10 +1950,13 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+remoteTheme.bind(byId('theme-mode'), updateSurface);
+
 const fragment = new URLSearchParams(location.hash.slice(1));
 const code = fragment.get('p');
 if (code !== null) {
   history.replaceState(null, '', location.pathname + location.search);
+  forgetPairing();
   if (/^[0-9]{4}$/.test(code)) model.code = code;
 } else {
   try {

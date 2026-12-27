@@ -53,7 +53,7 @@ fn note(offset: u32, on: bool, pitch: u8, velocity: u8, note_id: u64) -> MidiEve
         MidiEventKind::NoteOn {
             note_id,
             pitch,
-            velocity,
+            velocity: ndms_midi::normalized_velocity(velocity),
         }
     } else {
         MidiEventKind::NoteOff {
@@ -83,7 +83,7 @@ fn note_fields(event: MidiEvent) -> (u8, u8, u8, u64) {
             pitch,
             velocity,
             note_id,
-        } => (1, pitch, velocity, note_id),
+        } => (1, pitch, ndms_midi::velocity_byte(velocity), note_id),
         MidiEventKind::NoteOff {
             pitch,
             velocity,

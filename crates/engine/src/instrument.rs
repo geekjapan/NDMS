@@ -14,7 +14,7 @@ use ndms_mixer::Automation;
 use ndms_transport::TempoMap;
 
 use crate::{
-    Frame, InstrumentKeys, LIVE_MIDI_CAPACITY, MIX_FRAMES, RenderError,
+    Frame, InstrumentKeys, LIVE_MIDI_CAPACITY, MIX_FRAMES, RenderError, TrackSource,
     instrument_automation::{AutomationClock, InstrumentAutomation},
     live_midi::LiveMidi,
     midi_automation::Sampling,
@@ -403,7 +403,7 @@ impl MidiRender {
         effects: bool,
         staged: bool,
         audio: bool,
-        tracks: usize,
+        tracks: &[TrackSource],
         (sources, loop_releases): (Vec<Vec<usize>>, Option<Vec<MidiEvent>>),
         key_sources: impl Iterator<Item = usize>,
     ) -> Result<Self, RenderError> {
@@ -445,7 +445,7 @@ impl MidiRender {
             capture_end: 0,
             transitions: allocated(PLAYER_EVENTS)?,
             audio: allocated(if audio { PLAYER_EVENTS } else { 0 })?,
-            articulation_enabled: vec![true; tracks],
+            articulation_enabled: vec![true; tracks.len()],
             input: allocated(input)?,
             output: allocated(output)?,
             intermediate: allocated(if staged { output } else { 0 })?,

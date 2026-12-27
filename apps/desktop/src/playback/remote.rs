@@ -2,6 +2,7 @@
 
 mod input;
 
+pub(super) use input::Input;
 use input::enqueue;
 use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;
@@ -49,7 +50,7 @@ impl Playback {
 
     pub(crate) fn remote_input(&mut self, session: &ProjectSession, event: &RemoteEvent) {
         if let Some(output) = &mut self.output
-            && let Err(error) = enqueue(output.control(), session, event)
+            && let Err(error) = enqueue(&mut self.remote_input, output.control(), session, event)
         {
             self.error = Some(format!("Remote MIDI input was dropped. {error}"));
         }
@@ -128,8 +129,10 @@ mod tests {
     #[test]
     fn remote_fader_touches_change_live_audio_without_editing_the_song() {
         let (session, mut control, mut audio) = setup();
+        let mut input = Input::default();
         let track = session.track_id(0).unwrap();
         enqueue(
+            &mut input,
             &mut control,
             &session,
             &RemoteEvent {
@@ -175,10 +178,12 @@ mod tests {
     #[test]
     fn same_pitch_release_expression_and_sustain_follow_client_ownership() {
         let (session, mut control, mut audio) = setup();
+        let mut input = Input::default();
         let track = session.track_id(0).unwrap();
-        let mut send = |connection, action| {
+        let mut send = |control: &mut Control, connection, action| {
             enqueue(
-                &mut control,
+                &mut input,
+                control,
                 &session,
                 &RemoteEvent {
                     connection,
@@ -200,9 +205,10 @@ mod tests {
             cc: 64,
             value,
         };
-        send(1, on.clone());
-        send(2, on);
+        send(&mut control, 1, on.clone());
+        send(&mut control, 2, on);
         send(
+            &mut control,
             1,
             HostAction::Expression {
                 track,
@@ -212,20 +218,102 @@ mod tests {
             },
         );
         assert!(render(&mut audio, 4) > 1e-3);
-        send(1, off.clone());
+        assert_eq!(control.pressed_pitches(stamp(&session), 0), 1 << 69);
+        send(&mut control, 1, off.clone());
         assert!(render(&mut audio, 1300) > 1e-3);
-        send(2, pedal(127));
-        send(2, off);
+        assert_eq!(control.pressed_pitches(stamp(&session), 0), 1 << 69);
+        send(&mut control, 2, pedal(127));
+        send(&mut control, 2, off);
         assert!(render(&mut audio, 1300) > 1e-3);
-        send(2, pedal(0));
+        assert_eq!(control.pressed_pitches(stamp(&session), 0), 0);
+        send(&mut control, 2, pedal(0));
         assert!(render(&mut audio, 1300) < 1e-6);
         assert!(!control.snapshot().playing);
         assert_eq!(control.live_midi_stats().rejected_batches, 0);
     }
 
     #[test]
+    fn key_up_before_a_routing_graph_is_published_releases_the_continued_press() {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "sceneCount":1,
+                "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
+                    {"scene":0,"lengthBeats":4,"launchMode":1,"notes":[]}
+                ]}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let initial = stamp(&session);
+        let (mut control, mut audio) = connect(
+            Renderer::prepare(session.document(), 48_000).unwrap(),
+            initial,
+        );
+        control.queue_scene(initial, 0).unwrap();
+        control.play();
+        let mut input = Input::default();
+        let event = |action| RemoteEvent {
+            connection: 1,
+            generation: initial.generation,
+            action,
+        };
+        for pitch in [60, 64] {
+            enqueue(
+                &mut input,
+                &mut control,
+                &session,
+                &event(HostAction::NoteOn {
+                    track,
+                    pitch,
+                    velocity: 0.8,
+                }),
+            )
+            .unwrap();
+        }
+        assert!(render(&mut audio, 2) > 1e-3);
+        assert_eq!(control.snapshot().active_scene, Some(0));
+        assert_eq!(control.pressed_pitches(initial, 0), (1 << 60) | (1 << 64));
+
+        session
+            .apply(
+                session.stamp(),
+                &[ndms_session::Command::SetVolume { track, value: 0.7 }],
+            )
+            .unwrap();
+        enqueue(
+            &mut input,
+            &mut control,
+            &session,
+            &event(HostAction::NoteOff { track, pitch: 60 }),
+        )
+        .unwrap();
+        let edited = stamp(&session);
+        control
+            .publish_routing_edit(
+                edited,
+                Renderer::prepare(session.document(), 48_000).unwrap(),
+            )
+            .unwrap();
+        assert!(render(&mut audio, 2) > 1e-3);
+        assert_eq!(control.snapshot().active_scene, Some(0));
+        assert_eq!(control.pressed_pitches(edited, 0), 1 << 64);
+
+        enqueue(
+            &mut input,
+            &mut control,
+            &session,
+            &event(HostAction::NoteOff { track, pitch: 64 }),
+        )
+        .unwrap();
+        assert!(render(&mut audio, 1300) < 1e-6);
+        assert_eq!(control.pressed_pitches(edited, 0), 0);
+        assert_eq!(stamp(&session), edited);
+    }
+
+    #[test]
     fn stale_or_saturated_input_does_not_strand_a_voice() {
         let (session, mut control, mut audio) = setup();
+        let mut input = Input::default();
         let track = session.track_id(0).unwrap();
         let mut event = RemoteEvent {
             connection: 1,
@@ -238,12 +326,12 @@ mod tests {
         };
         event.generation += 1;
         assert_eq!(
-            enqueue(&mut control, &session, &event),
+            enqueue(&mut input, &mut control, &session, &event),
             Err(LiveMidiSubmitError::Stale)
         );
         assert_eq!(render(&mut audio, 1), 0.0);
         event.generation -= 1;
-        enqueue(&mut control, &session, &event).unwrap();
+        enqueue(&mut input, &mut control, &session, &event).unwrap();
         assert!(render(&mut audio, 4) > 1e-3);
         event.action = HostAction::ControlChange {
             track,
@@ -252,11 +340,11 @@ mod tests {
             value: 1,
         };
         for _ in 0..LIVE_MIDI_CAPACITY {
-            enqueue(&mut control, &session, &event).unwrap();
+            enqueue(&mut input, &mut control, &session, &event).unwrap();
         }
         event.action = HostAction::NoteOff { track, pitch: 69 };
         assert_eq!(
-            enqueue(&mut control, &session, &event),
+            enqueue(&mut input, &mut control, &session, &event),
             Err(LiveMidiSubmitError::Full)
         );
         assert_eq!(render(&mut audio, 1), 0.0);

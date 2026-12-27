@@ -207,7 +207,11 @@ pub fn surface(fill: Color32, classic: bool) -> Color32 {
     }
 }
 
-fn corner_radii(classic: bool) -> (u8, u8) {
+pub(crate) fn worn_surface(fill: Color32, classic: bool) -> Color32 {
+    preview::color(surface(fill, classic))
+}
+
+pub(crate) fn corner_radii(classic: bool) -> (u8, u8) {
     if classic { (3, 3) } else { (8, 4) }
 }
 

@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::LiveMidiEvent;
+use std::collections::BTreeMap;
+
+use ndms_engine::{LIVE_MIDI_CAPACITY, LiveMidiEvent};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
-use ndms_realtime::{Control, LiveMidiSubmitError};
+use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use ndms_remote::{HostAction, RemoteEvent};
-use ndms_session::ProjectSession;
+use ndms_session::{ProjectSession, TrackId};
 
 use super::stamp;
 
+#[derive(Default)]
+pub(crate) struct Input {
+    generation: u64,
+    held: BTreeMap<(u64, TrackId, u8), (GraphStamp, usize)>,
+}
+
+/// Release against the accepted press address even while an edit is preparing.
 pub(super) fn enqueue(
+    input: &mut Input,
     control: &mut Control,
     session: &ProjectSession,
     event: &RemoteEvent,
@@ -16,6 +26,10 @@ pub(super) fn enqueue(
     let graph = stamp(session);
     if event.generation != graph.generation || event.connection >= (1 << 54) {
         return Err(LiveMidiSubmitError::Stale);
+    }
+    if input.generation != graph.generation {
+        input.held.clear();
+        input.generation = graph.generation;
     }
     // Keep 101 for remote voices separate from live controllers and scheduled keyswitches.
     let note_id = |pitch: u8| 0xa000_0000_0000_0000 | (event.connection << 7) | u64::from(pitch);
@@ -30,7 +44,7 @@ pub(super) fn enqueue(
             MidiEventKind::NoteOn {
                 note_id: note_id(pitch),
                 pitch,
-                velocity: (velocity * 127.0).round().clamp(1.0, 127.0) as u8,
+                velocity: velocity.clamp(1.0 / 127.0, 1.0) as f32,
             },
         ),
         HostAction::NoteOff { track, pitch } => (
@@ -80,19 +94,38 @@ pub(super) fn enqueue(
         ),
         _ => return Err(LiveMidiSubmitError::Stale),
     };
-    let track = session
-        .track_index(track)
-        .ok_or(LiveMidiSubmitError::Stale)?;
-    let target = &session.document().manifest()["tracks"][track];
-    if target["type"] != 1 {
-        return Err(LiveMidiSubmitError::Stale);
-    }
-    if !matches!(kind, MidiEventKind::NoteOff { .. })
-        && ndms_session::MidiInputRouting::from_track(target).channels_for(None) & (1 << channel)
-            == 0
+    let (graph, track, binding) = if let MidiEventKind::NoteOff { pitch, .. } = kind
+        && let Some((press_graph, press_track)) =
+            input.held.remove(&(event.connection, track, pitch))
     {
-        return Ok(());
-    }
+        (press_graph, press_track, None)
+    } else {
+        let index = session
+            .track_index(track)
+            .ok_or(LiveMidiSubmitError::Stale)?;
+        let target = &session.document().manifest()["tracks"][index];
+        if target["type"] != 1 {
+            return Err(LiveMidiSubmitError::Stale);
+        }
+        if !matches!(kind, MidiEventKind::NoteOff { .. })
+            && ndms_session::MidiInputRouting::from_track(target).channels_for(None)
+                & (1 << channel)
+                == 0
+        {
+            return Ok(());
+        }
+        let binding = match kind {
+            MidiEventKind::NoteOn { pitch, .. } => Some((event.connection, track, pitch)),
+            _ => None,
+        };
+        if let Some(key) = binding
+            && input.held.len() >= LIVE_MIDI_CAPACITY
+            && !input.held.contains_key(&key)
+        {
+            return Err(LiveMidiSubmitError::Full);
+        }
+        (graph, index, binding)
+    };
     let wire = MidiEvent {
         frame_offset: 0,
         track,
@@ -118,6 +151,11 @@ pub(super) fn enqueue(
     {
         // A dropped release must not leave an instrument sounding.
         control.seek(control.snapshot().position);
+    }
+    if result.is_ok()
+        && let Some(key) = binding
+    {
+        input.held.insert(key, (graph, track));
     }
     result
 }

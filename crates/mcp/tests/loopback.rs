@@ -10,6 +10,9 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, TrackKind};
 use serde_json::{Value, json};
 
+#[path = "loopback/catalog_filter.rs"]
+mod catalog_filter;
+
 #[path = "loopback/automation_controls.rs"]
 mod automation_controls;
 

@@ -17,8 +17,14 @@ pub(super) struct Parameter {
     low: f64,
     high: f64,
     unit: &'static str,
-    integral: bool,
+    control: Control,
     snapshot: bool,
+}
+
+enum Control {
+    Number { integral: bool },
+    Toggle,
+    Choice(&'static [&'static str]),
 }
 
 impl Parameter {
@@ -45,22 +51,47 @@ impl Parameter {
         };
         ui.push_id(self.index, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if let Some(value) = mixer::number(
-                    ui,
-                    self.value,
-                    self.low..=self.high,
-                    if self.integral {
-                        1.0
-                    } else {
-                        (self.high - self.low) / 250.0
-                    },
-                    if self.integral { 0 } else { 3 },
-                    &self.name,
-                ) {
+                let value = match self.control {
+                    Control::Number { integral } => {
+                        let value = mixer::number(
+                            ui,
+                            self.value,
+                            self.low..=self.high,
+                            if integral {
+                                1.0
+                            } else {
+                                (self.high - self.low) / 250.0
+                            },
+                            if integral { 0 } else { 3 },
+                            &self.name,
+                        );
+                        ui.add(egui::Label::new(theme::secondary(label.as_ref())).truncate())
+                            .on_hover_text(label.as_ref());
+                        value
+                    }
+                    Control::Toggle => {
+                        let mut checked = self.value >= 0.5;
+                        ui.checkbox(&mut checked, self.name.as_ref())
+                            .changed()
+                            .then_some(if checked { 1.0 } else { 0.0 })
+                    }
+                    Control::Choice(options) => {
+                        let current = (self.value.round() as usize).min(options.len() - 1);
+                        let mut selected = current;
+                        let response = ComboBox::from_id_salt("choice")
+                            .width(ui.available_width().min(ui.spacing().combo_width))
+                            .truncate()
+                            .show_index(ui, &mut selected, options.len(), |index| options[index])
+                            .on_hover_text(options[current]);
+                        let label =
+                            ui.add(egui::Label::new(theme::secondary(self.name.as_ref())).wrap());
+                        response.labelled_by(label.id);
+                        (selected != current).then_some(selected as f64)
+                    }
+                };
+                if let Some(value) = value {
                     changed(self.index, value);
                 }
-                ui.add(egui::Label::new(theme::secondary(label.as_ref())).truncate())
-                    .on_hover_text(label.as_ref());
             });
         });
     }
@@ -121,8 +152,22 @@ pub(super) fn parameters(
                 }),
                 low: f64::from(p.minimum),
                 high: f64::from(p.maximum),
-                unit: "",
-                integral: false,
+                unit: match (kind, index) {
+                    (4, 0) => "dB",
+                    (4, 2) => "%",
+                    (4, 4) => "Hz",
+                    (4, 16) => "dBTP",
+                    _ => "",
+                },
+                control: match (kind, index) {
+                    (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
+                    (4, 5..=8 | 11 | 15) => Control::Toggle,
+                    (4, 9) => Control::Choice(&["L/R", "M/S"]),
+                    (4, 10) => Control::Choice(&["6 dB/oct", "12 dB/oct", "24 dB/oct"]),
+                    (4, 12) => Control::Choice(&["Input", "Target"]),
+                    (4, 14) => Control::Choice(&["LUFS-S", "Peak", "RMS"]),
+                    _ => Control::Number { integral: false },
+                },
                 snapshot: p.flags & ParameterInfo::NO_PRESET == 0,
             })
             .collect(),
@@ -149,12 +194,14 @@ pub(super) fn parameters(
                             "ratio" | "choice" | "integer" => "",
                             other => other,
                         },
-                        integral: matches!(
-                            p.unit,
-                            "choice" | "integer" | "steps" | "bars" | "octaves"
-                        ) && p.default.fract() == 0.0
-                            && p.min.fract() == 0.0
-                            && p.max.fract() == 0.0,
+                        control: Control::Number {
+                            integral: matches!(
+                                p.unit,
+                                "choice" | "integer" | "steps" | "bars" | "octaves"
+                            ) && p.default.fract() == 0.0
+                                && p.min.fract() == 0.0
+                                && p.max.fract() == 0.0,
+                        },
                     })
                 })
                 .collect()
@@ -192,7 +239,7 @@ pub(super) fn parameters(
                     low: 0.0,
                     high: 1.0,
                     unit: "normalized",
-                    integral: false,
+                    control: Control::Number { integral: false },
                     snapshot: p.id != "view",
                 })
                 .collect()

@@ -35,10 +35,15 @@ struct Editor {
 
 impl Editor {
     fn open(path: &std::path::Path) -> Self {
+        Self::open_with_storage(path, None)
+    }
+
+    fn open_with_storage(path: &std::path::Path, storage: Option<&dyn eframe::Storage>) -> Self {
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
         ctx.style_mut(|style| style.animation_time = 0.0);
         let mut app = Desktop::empty(None, vec![]);
+        app.playback.load_custom_approvals(storage);
         app.perform(Transition::Open(path.to_path_buf()), &ctx);
         assert_eq!(app.path(), Some(path));
         Self {
@@ -164,7 +169,10 @@ impl Editor {
                 )
                 .unwrap()
                 .unwrap();
-            let Notice::Inspected { review, telemetry } = notice else {
+            let Notice::Inspected {
+                review, telemetry, ..
+            } = notice
+            else {
                 panic!("expected review for {stage:?}");
             };
             let expected = if head {
@@ -208,6 +216,30 @@ impl Editor {
         } else {
             assert_eq!(pcm, [[0.0; 2]; 128]);
         }
+    }
+
+    fn approved(&mut self, stage: DeviceKind, slot: usize) -> bool {
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        let mut device = device(session, stage);
+        device.id = session.device_id(device.track, stage, slot).unwrap();
+        let notice = self
+            .app
+            .playback
+            .apply_custom_action(
+                session,
+                super::Action::Inspect {
+                    stamp: session.stamp(),
+                    device,
+                },
+            )
+            .unwrap();
+        matches!(
+            notice,
+            Some(Notice::Inspected {
+                telemetry: Some(_),
+                ..
+            })
+        )
     }
 
     fn render(&self) -> [[f32; 2]; 128] {
@@ -327,9 +359,11 @@ fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants
         .perform(Transition::Open(restored.clone()), &editor.ctx);
     editor.verify(false, false);
     editor.approve_all();
+    let mut store = MemoryStorage::default();
+    eframe::App::save(&mut editor.app, &mut store);
     drop(editor);
 
-    Editor::open(&restored).verify(false, false);
+    Editor::open_with_storage(&restored, Some(&store)).verify(false, false);
 }
 
 #[test]
@@ -437,4 +471,225 @@ fn legacy_device_packages_load_as_drafts_and_need_separate_playback_approval() {
         .resolve_bundle_file(&format!("custom/samples/{fingerprint}.wav"))
         .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), wav);
+}
+
+#[derive(Default)]
+struct MemoryStorage(std::collections::BTreeMap<String, String>);
+
+impl eframe::Storage for MemoryStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn remembered_custom_dsp_survives_save_as_checkout_and_restart_until_forgotten() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let original = root.join("Original.nota");
+    project(&original);
+    let mut store = MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&original, Some(&store));
+    for (_, label, initial, source) in CASES {
+        editor.click(label);
+        editor.edit_source(initial, source);
+        editor.set_parameter("50", "25");
+        editor.click("Approve and remember on this computer");
+        editor.frame(vec![]);
+    }
+    editor.verify(false, true);
+
+    let copy = root.join("Copy.nota");
+    assert!(editor.app.save_to(&editor.ctx, &copy, false));
+    editor.verify(false, true);
+    eframe::App::save(&mut editor.app, &mut store);
+    drop(editor);
+
+    let mut editor = Editor::open_with_storage(&copy, Some(&store));
+    editor.verify(false, true);
+    let older = ndms_history::commit_version(&copy, Some("Remembered custom DSP"))
+        .unwrap()
+        .unwrap();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.set_parameter("25", "75");
+    let newer = root.join("Newer.nota");
+    assert!(editor.app.save_to(&editor.ctx, &newer, true));
+    let restored = root.join("Restored.nota");
+    editor.app.perform(
+        Transition::Checkout {
+            id: older.id,
+            destination: restored.clone(),
+        },
+        &editor.ctx,
+    );
+    assert_eq!(editor.app.path(), Some(restored.as_path()));
+    editor.verify(false, true);
+
+    editor.click("Custom Instrument");
+    editor.click("Revoke approval");
+    editor.frame(vec![]);
+    assert_eq!(editor.render(), [[0.0; 2]; 128]);
+    eframe::App::save(&mut editor.app, &mut store);
+    drop(editor);
+
+    let mut editor = Editor::open_with_storage(&restored, Some(&store));
+    assert!(!editor.approved(DeviceKind::Instrument, 0));
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    assert!(editor.approved(DeviceKind::Midi, 0));
+    editor.app.perform(Transition::New, &editor.ctx);
+    assert!(editor.app.playback.has_remembered_custom_approvals());
+    editor
+        .app
+        .dispatch(crate::Action::ForgetCustomApprovals, &editor.ctx);
+    eframe::App::save(&mut editor.app, &mut store);
+    assert!(!editor.app.playback.has_remembered_custom_approvals());
+    Editor::open_with_storage(&restored, Some(&store)).verify(false, false);
+}
+
+#[test]
+fn remembered_custom_dsp_revalidates_source_and_sample_bytes_and_revokes_matching_devices() {
+    let folder = tempfile::tempdir().unwrap();
+    let original = folder.path().canonicalize().unwrap().join("Original.nota");
+    let (session, source) = project(&original);
+    let mut manifest = session.document().manifest().clone();
+    let effects = manifest["tracks"][0]["devices"].as_array_mut().unwrap();
+    effects.push(effects[0].clone());
+    super::asset(
+        &original,
+        "project.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let mut store = MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&original, Some(&store));
+    for (_, label, _, _) in CASES {
+        editor.click(label);
+        editor.click("Inspect saved source");
+        editor.click("Approve and remember on this computer");
+        editor.frame(vec![]);
+    }
+    eframe::App::save(&mut editor.app, &mut store);
+
+    let mut editor = Editor::open_with_storage(&original, Some(&store));
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    assert!(editor.approved(DeviceKind::Audio, 1));
+    let session = &editor.app.workspace.as_ref().unwrap().session;
+    let plan = editor.app.playback.hosted_plan(session).unwrap();
+    let mut prepared = plan
+        .prepare_custom_offline(session.document(), RATE)
+        .unwrap();
+
+    let device = device(session, DeviceKind::Audio);
+    let action = super::Action::Revoke {
+        stamp: session.stamp(),
+        device,
+    };
+    editor
+        .app
+        .playback
+        .apply_custom_action(session, action)
+        .unwrap();
+    assert!(!editor.approved(DeviceKind::Audio, 0));
+    assert!(!editor.approved(DeviceKind::Audio, 1));
+    assert!(matches!(
+        prepared.process_with_cue(&mut [[0.0; 2]; 128], &mut [[0.0; 2]; 128]),
+        Err(ndms_engine::RenderError::CustomFault)
+    ));
+
+    let wav = mono_wav();
+    let sample = original.join(format!("custom/samples/{}.wav", ProgramDigest::of(&wav)));
+    let mut changed = wav.clone();
+    changed[44..48].copy_from_slice(&0.5_f32.to_le_bytes());
+    std::fs::write(&sample, changed).unwrap();
+    std::fs::write(
+        original.join(&source),
+        format!("{}\n// outside edit", super::EFFECT),
+    )
+    .unwrap();
+    let mut edited = Editor::open_with_storage(&original, Some(&store));
+    assert!(!edited.approved(DeviceKind::Audio, 0));
+    assert!(!edited.approved(DeviceKind::Audio, 1));
+    assert!(!edited.approved(DeviceKind::Instrument, 0));
+    assert!(edited.approved(DeviceKind::Midi, 0));
+    assert_eq!(edited.render(), [[0.0; 2]; 128]);
+
+    std::fs::write(&sample, wav).unwrap();
+    std::fs::write(original.join(source), super::EFFECT).unwrap();
+    assert!(Editor::open_with_storage(&original, Some(&store)).approved(DeviceKind::Audio, 0));
+    eframe::App::save(&mut editor.app, &mut store);
+    let mut reopened = Editor::open_with_storage(&original, Some(&store));
+    assert!(!reopened.approved(DeviceKind::Audio, 0));
+    assert!(!reopened.approved(DeviceKind::Audio, 1));
+    assert!(reopened.approved(DeviceKind::Instrument, 0));
+
+    reopened.click("Custom Audio Effect");
+    reopened.click("Inspect saved source");
+    reopened.click("Approve this version");
+    reopened.frame(vec![]);
+    reopened
+        .app
+        .dispatch(crate::Action::ForgetCustomApprovals, &reopened.ctx);
+    assert!(reopened.approved(DeviceKind::Audio, 0));
+    assert!(!reopened.approved(DeviceKind::Instrument, 0));
+    assert!(!reopened.approved(DeviceKind::Midi, 0));
+}
+
+#[test]
+fn remembering_requires_available_storage_and_respects_its_approval_limit() {
+    use super::remembered::{Key, STORAGE_KEY};
+
+    let folder = tempfile::tempdir().unwrap();
+    let original = folder.path().canonicalize().unwrap().join("Original.nota");
+    project(&original);
+    let approve = |editor: &mut Editor| {
+        let desktop_session = &editor.app.workspace.as_ref().unwrap().session;
+        let review = super::inspect(
+            &mut super::Approvals::default(),
+            desktop_session,
+            DeviceKind::Audio,
+        );
+        editor.app.playback.apply_custom_action(
+            desktop_session,
+            super::Action::Remember {
+                stamp: desktop_session.stamp(),
+                review,
+            },
+        )
+    };
+    let mut unavailable = Editor::open(&original);
+    let result = approve(&mut unavailable);
+    assert!(matches!(result, Err(message) if message.contains("unavailable")));
+    assert!(!unavailable.approved(DeviceKind::Audio, 0));
+
+    let mut store = MemoryStorage::default();
+    let mut keys: Vec<_> = (0..super::MAX_APPROVALS)
+        .map(|i| Key {
+            binding: *ProgramDigest::of(&i.to_le_bytes()).as_bytes(),
+            program: [0; 32],
+        })
+        .collect();
+    store
+        .0
+        .insert(STORAGE_KEY.into(), serde_json::to_string(&keys).unwrap());
+    let mut full = Editor::open_with_storage(&original, Some(&store));
+    assert!(full.app.playback.has_remembered_custom_approvals());
+    let result = approve(&mut full);
+    assert!(matches!(result, Err(message) if message.contains("limit")));
+    assert!(!full.approved(DeviceKind::Audio, 0));
+
+    keys.push(Key {
+        binding: [0; 32],
+        program: [0; 32],
+    });
+    store
+        .0
+        .insert(STORAGE_KEY.into(), serde_json::to_string(&keys).unwrap());
+    let rejected = Editor::open_with_storage(&original, Some(&store));
+    assert!(!rejected.app.playback.has_remembered_custom_approvals());
 }

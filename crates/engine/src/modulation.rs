@@ -72,9 +72,9 @@ impl MidiSignals {
             match event.kind {
                 MidiEventKind::NoteOn {
                     pitch, velocity, ..
-                } if velocity != 0 => {
+                } if velocity > 0.0 => {
                     self.held = self.held.saturating_add(1);
-                    self.velocity = f32::from(velocity) / 127.0;
+                    self.velocity = velocity;
                     self.note = f32::from(pitch) / 127.0;
                 }
                 MidiEventKind::NoteOff { .. } | MidiEventKind::NoteOn { .. } => {

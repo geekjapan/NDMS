@@ -440,7 +440,7 @@ impl Clip {
                         MidiEventKind::NoteOn {
                             note_id,
                             pitch: note.pitch,
-                            velocity: note_vel,
+                            velocity: crate::normalized_velocity(note_vel),
                         },
                     ),
                 )?;

@@ -182,13 +182,15 @@ impl RemotePanel {
         workspace: &Workspace,
         playback: &Playback,
         classic: bool,
+        skin_radii: Option<[u8; 2]>,
         selection: Option<SessionSelection>,
     ) {
         let session = &workspace.session;
         let (tracks, master) = playback.remote_meters(session);
         self.hub.set_meters(session.stamp(), tracks, master);
-        self.presentation
-            .update(&self.hub, workspace, playback, classic, selection);
+        self.presentation.update(
+            &self.hub, workspace, playback, classic, skin_radii, selection,
+        );
         if !self.capabilities.macros && self.presentation.has_controls() {
             self.capabilities.macros = true;
             self.capabilities.xy = true;

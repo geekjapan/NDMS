@@ -270,6 +270,7 @@ fn two_phones_see_live_faders_until_release_timeout_or_revocation() {
         assert_eq!(mix["m"][2], 1.0);
         assert_eq!(mix["ch"][0][8], "Synthetic");
         assert_eq!(mix["ch"][0][9], owner["conn"]);
+        assert_eq!(mix["ch"][0][10], owner["conn"]);
         assert_eq!(mix["m"][0], 0.8);
         assert_eq!(mix["m"][4], owner["conn"]);
     }
@@ -289,6 +290,7 @@ fn two_phones_see_live_faders_until_release_timeout_or_revocation() {
     let reset = second.until(|p| p["t"] == "mix" && p["m"][4] == 0);
     assert_eq!(reset["m"][0], 1.0);
     assert_eq!(reset["ch"][0][2], 0.0);
+    assert_eq!(reset["ch"][0].as_array().unwrap().len(), 10);
     session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
 
@@ -415,6 +417,7 @@ fn only_local_origin_and_embedded_assets_are_accepted() {
     assert!(page.contains("referrer-policy: no-referrer"));
     assert!(page.contains("cache-control: no-store"));
     assert!(http(addr, "/client.js").starts_with("HTTP/1.1 200"));
+    assert!(http(addr, "/theme.js").starts_with("HTTP/1.1 200"));
     assert!(http(addr, "/tests/client.test.mjs").starts_with("HTTP/1.1 404"));
     let mut request =
         tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{addr}/ws"))

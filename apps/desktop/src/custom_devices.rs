@@ -2,6 +2,7 @@
 
 mod bundle;
 pub(crate) mod import;
+mod remembered;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,6 +15,9 @@ use ndms_project::ProjectDocument;
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::{Value, json};
 
+use self::remembered::{Key, Remembered};
+
+const MAX_APPROVALS: usize = 512;
 const DISABLED_FIELD: &str = "ndmsCustomDisabled";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,6 +30,7 @@ pub(crate) struct Device {
 pub(crate) enum Action {
     Inspect { stamp: Stamp, device: Device },
     Approve { stamp: Stamp, review: Arc<Review> },
+    Remember { stamp: Stamp, review: Arc<Review> },
     Revoke { stamp: Stamp, device: Device },
     ClearFault { stamp: Stamp, device: Device },
 }
@@ -34,12 +39,15 @@ pub(crate) enum Notice {
     Inspected {
         review: Arc<Review>,
         telemetry: Option<Arc<CustomTelemetry>>,
+        remembered: bool,
     },
     Approved {
         device: Device,
         telemetry: Arc<CustomTelemetry>,
+        remembered: bool,
     },
     Revoked(Device),
+    Forgotten,
     Inactive,
     FaultCleared,
 }
@@ -64,6 +72,7 @@ struct BundleIdentity {
 }
 
 struct Consent {
+    key: Key,
     review: Arc<Review>,
     program: Program,
     token: Approval,
@@ -78,7 +87,10 @@ impl Drop for Consent {
 }
 
 #[derive(Default)]
-pub(crate) struct Approvals(BTreeMap<DeviceId, Consent>);
+pub(crate) struct Approvals {
+    active: BTreeMap<DeviceId, Consent>,
+    remembered: Remembered,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Plan {
@@ -112,11 +124,96 @@ pub(crate) fn kind(stage: DeviceKind, value: &Value) -> Option<Kind> {
 
 impl Approvals {
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.active.clear();
+    }
+
+    pub(crate) fn load(&mut self, storage: Option<&dyn eframe::Storage>) {
+        self.remembered = Remembered::load(storage);
+    }
+
+    pub(crate) fn save(&mut self, storage: &mut dyn eframe::Storage) -> bool {
+        self.remembered.save(storage)
+    }
+
+    pub(crate) fn has_remembered(&self) -> bool {
+        !self.remembered.keys.is_empty()
+    }
+
+    pub(crate) fn forget_remembered(&mut self) -> bool {
+        if !self.has_remembered() {
+            return false;
+        }
+        let before = self.active.len();
+        self.active
+            .retain(|_, grant| !self.remembered.keys.contains(&grant.key));
+        self.remembered.keys.clear();
+        self.remembered.changed = true;
+        self.active.len() != before
+    }
+
+    pub(crate) fn restore(&mut self, session: &ProjectSession) {
+        if !self.has_remembered() {
+            return;
+        }
+        let Some(tracks) = session.document().manifest()["tracks"].as_array() else {
+            return;
+        };
+        for (index, node) in tracks.iter().enumerate() {
+            let Some(track) = session.track_id(index) else {
+                continue;
+            };
+            for (stage, rows) in [
+                (
+                    DeviceKind::Audio,
+                    node["devices"].as_array().map_or(&[][..], Vec::as_slice),
+                ),
+                (
+                    DeviceKind::Midi,
+                    node["midiEffects"]
+                        .as_array()
+                        .map_or(&[][..], Vec::as_slice),
+                ),
+                (
+                    DeviceKind::Instrument,
+                    std::slice::from_ref(&node["instrument"]),
+                ),
+            ] {
+                for (slot, row) in rows.iter().enumerate() {
+                    if self.active.len() == MAX_APPROVALS {
+                        return;
+                    }
+                    if let (Some(kind), Some(id)) =
+                        (kind(stage, row), session.device_id(track, stage, slot))
+                        && let Ok(stored) = bundle::read(session.document(), row)
+                    {
+                        let binding = Key::binding(kind, &stored.identity);
+                        let start = Key {
+                            binding,
+                            program: [0; 32],
+                        };
+                        if self
+                            .remembered
+                            .keys
+                            .range(start..)
+                            .next()
+                            .is_some_and(|key| key.binding == binding)
+                        {
+                            let device = Device { track, id, stage };
+                            let review = Review::from_bundle(session, device, row, stored, kind);
+                            if let Ok(key) = review.key()
+                                && self.remembered.keys.contains(&key)
+                            {
+                                let _ = self.activate(session, review, key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn refresh(&mut self, session: &ProjectSession) {
-        self.0.retain(|_, grant| grant.review.matches(session));
+        self.active.retain(|_, grant| grant.review.matches(session));
     }
 
     pub(crate) fn apply(
@@ -127,52 +224,83 @@ impl Approvals {
         let stamp = match &action {
             Action::Inspect { stamp, .. }
             | Action::Approve { stamp, .. }
+            | Action::Remember { stamp, .. }
             | Action::Revoke { stamp, .. }
             | Action::ClearFault { stamp, .. } => *stamp,
         };
         if stamp != session.stamp() {
             return Err("The project changed. Open the current device before continuing.".into());
         }
+        let remember = matches!(action, Action::Remember { .. });
         match action {
             Action::Inspect { device, .. } => {
                 let review = Review::read(session, device)?;
                 let telemetry = self
-                    .0
+                    .active
                     .get(&device.id)
                     .filter(|grant| grant.review.identity == review.identity)
                     .map(|grant| Arc::clone(&grant.telemetry));
-                Ok(Notice::Inspected { review, telemetry })
+                let remembered = review
+                    .key()
+                    .is_ok_and(|key| self.remembered.keys.contains(&key));
+                Ok(Notice::Inspected {
+                    review,
+                    telemetry,
+                    remembered,
+                })
             }
-            Action::Approve { review, .. } => {
+            Action::Approve { review, .. } | Action::Remember { review, .. } => {
                 if !review.matches(session) {
                     return Err(
                         "The source or saved inputs changed. Review the current version.".into(),
                     );
                 }
-                let description = review.validation.as_ref().map_err(Clone::clone)?;
-                if self.0.len() >= 512 && !self.0.contains_key(&review.device.id) {
-                    return Err("This project has reached its active custom device limit.".into());
+                let key = review.key()?;
+                if remember {
+                    if !self.remembered.available {
+                        return Err("Local app storage is unavailable. You can approve for this open project.".into());
+                    }
+                    if self.remembered.keys.len() == MAX_APPROVALS
+                        && !self.remembered.keys.contains(&key)
+                    {
+                        return Err("The local Custom DSP approval limit has been reached.".into());
+                    }
                 }
-                let samples = bundle::samples(session.document(), &review.samples)?;
-                let token = Approval::for_reviewed_digest(description.digest);
-                let program = Program::load(&review.bytes, Some(token.clone()))
-                    .map_err(|error| error.to_string())?;
                 let device = review.device;
-                let telemetry = Arc::new(CustomTelemetry::default());
-                self.0.insert(
-                    device.id,
-                    Consent {
-                        review,
-                        program,
-                        token,
-                        samples,
-                        telemetry: telemetry.clone(),
-                    },
-                );
-                Ok(Notice::Approved { device, telemetry })
+                let telemetry = self.activate(session, review, key)?;
+                if remember {
+                    self.remembered.changed |= self.remembered.keys.insert(key);
+                }
+                Ok(Notice::Approved {
+                    device,
+                    telemetry,
+                    remembered: self.remembered.keys.contains(&key),
+                })
             }
             Action::Revoke { device, .. } => {
-                if self.0.remove(&device.id).is_some() {
+                let active = self.active.remove(&device.id);
+                let current_key = self
+                    .has_remembered()
+                    .then(|| {
+                        Review::read(session, device)
+                            .and_then(|review| review.key())
+                            .ok()
+                    })
+                    .flatten();
+                let mut revoked = active.is_some();
+                for key in active
+                    .as_ref()
+                    .map(|grant| grant.key)
+                    .into_iter()
+                    .chain(current_key)
+                {
+                    if self.remembered.keys.remove(&key) {
+                        self.remembered.changed = true;
+                        self.active.retain(|_, grant| grant.key != key);
+                        revoked = true;
+                    }
+                }
+                if revoked {
                     Ok(Notice::Revoked(device))
                 } else {
                     Ok(Notice::Inactive)
@@ -180,7 +308,7 @@ impl Approvals {
             }
             Action::ClearFault { device, .. } => {
                 let grant = self
-                    .0
+                    .active
                     .get(&device.id)
                     .ok_or("Approve the reviewed program first.")?;
                 if !grant.review.matches(session) {
@@ -192,6 +320,34 @@ impl Approvals {
         }
     }
 
+    fn activate(
+        &mut self,
+        session: &ProjectSession,
+        review: Arc<Review>,
+        key: Key,
+    ) -> Result<Arc<CustomTelemetry>, String> {
+        if self.active.len() == MAX_APPROVALS && !self.active.contains_key(&review.device.id) {
+            return Err("This project has reached its active custom device limit.".into());
+        }
+        let samples = bundle::samples(session.document(), &review.samples)?;
+        let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
+        let program =
+            Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
+        let telemetry = Arc::new(CustomTelemetry::default());
+        self.active.insert(
+            review.device.id,
+            Consent {
+                key,
+                review,
+                program,
+                token,
+                samples,
+                telemetry: telemetry.clone(),
+            },
+        );
+        Ok(telemetry)
+    }
+
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
         let mut plan = Plan {
             needed: contains_custom(session.document()),
@@ -200,7 +356,7 @@ impl Approvals {
         if !plan.needed {
             return Ok(plan);
         }
-        for (index, grant) in self.0.values().enumerate() {
+        for (index, grant) in self.active.values().enumerate() {
             let Some(stored) = grant.review.current_version(session) else {
                 continue;
             };
@@ -284,8 +440,18 @@ impl Review {
     fn read(session: &ProjectSession, device: Device) -> Result<Arc<Self>, String> {
         let (_, row) = resolve(session, device).ok_or("This custom device was replaced.")?;
         let stored = bundle::read(session.document(), row)?;
-        let (source, slots) = bundle::unpack(stored.source);
         let expected = kind(device.stage, row).expect("resolved custom kind");
+        Ok(Self::from_bundle(session, device, row, stored, expected))
+    }
+
+    fn from_bundle(
+        session: &ProjectSession,
+        device: Device,
+        row: &Value,
+        stored: bundle::Stored,
+        expected: Kind,
+    ) -> Arc<Self> {
+        let (source, slots) = bundle::unpack(stored.source);
         let mut bytes = Vec::new();
         let validation = ndms_session::device_patch::compile(&source, &slots)
             .map_err(|error| error.to_string())
@@ -309,7 +475,7 @@ impl Review {
             .sample_fingerprints()
             .copied()
             .unwrap_or_default();
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             device,
             source,
             validation,
@@ -325,7 +491,15 @@ impl Review {
                     .filter(|value| (*value as f32).is_finite())
                     .map(|value| value.clamp(0.0, 1.0))
             }),
-        }))
+        })
+    }
+
+    fn key(&self) -> Result<Key, String> {
+        let description = self.validation.as_ref().map_err(Clone::clone)?;
+        Ok(Key {
+            binding: Key::binding(description.kind, &self.identity),
+            program: *description.digest.as_bytes(),
+        })
     }
 
     pub(crate) fn normalized(&self, parameter: &ndms_custom::Parameter) -> f64 {

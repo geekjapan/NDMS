@@ -34,6 +34,7 @@ struct Selection {
     device: Device,
     review: Option<Arc<Review>>,
     telemetry: Option<Arc<CustomTelemetry>>,
+    remembered: bool,
     feedback: Option<Result<&'static str, String>>,
     draft: Option<Draft>,
     knobs: BTreeMap<u32, f64>,
@@ -177,9 +178,11 @@ impl Inspector {
             return;
         };
         match result {
-            Ok(Some(Notice::Inspected { review, telemetry }))
-                if current.device == review.device =>
-            {
+            Ok(Some(Notice::Inspected {
+                review,
+                telemetry,
+                remembered,
+            })) if current.device == review.device => {
                 let saved = current
                     .draft
                     .as_ref()
@@ -194,18 +197,34 @@ impl Inspector {
                 }
                 current.review = Some(review);
                 current.telemetry = telemetry;
+                current.remembered = remembered;
             }
-            Ok(Some(Notice::Approved { device, telemetry })) if current.device == device => {
+            Ok(Some(Notice::Approved {
+                device,
+                telemetry,
+                remembered,
+            })) if current.device == device => {
                 current.telemetry = Some(telemetry);
-                current.feedback = Some(Ok(
-                    "Approved. Press Play to load this version into the audio graph.",
-                ));
+                current.remembered = remembered;
+                current.feedback = Some(Ok(if remembered {
+                    "Approved and remembered on this computer. Press Play to load this version."
+                } else {
+                    "Approved for this open project. Press Play to load this version."
+                }));
             }
             Ok(Some(Notice::Revoked(device))) if current.device == device => {
                 current.telemetry = None;
+                current.remembered = false;
                 current.feedback = Some(Ok(
                     "Approval revoked. Live and prepared renders lose access to this program.",
                 ));
+            }
+            Ok(Some(Notice::Forgotten)) if current.review.is_some() => {
+                let stamp = current.stamp;
+                let device = current.device;
+                current.telemetry = None;
+                current.remembered = false;
+                self.request = Some(Action::Inspect { stamp, device });
             }
             Ok(Some(Notice::Inactive)) => {
                 current.telemetry = None;
@@ -237,6 +256,7 @@ impl Inspector {
                 device,
                 review: None,
                 telemetry: None,
+                remembered: false,
                 feedback: None,
                 draft: None,
                 knobs: BTreeMap::new(),
@@ -255,13 +275,14 @@ impl Inspector {
                 self.request = Some(Action::Inspect { stamp, device });
             }
             selection.telemetry = None;
+            selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
         }
         ui.separator();
         ui.label(theme::strong("Custom DSP", 13.0));
         ui.label(theme::secondary(
-            "Saved custom DSP starts inactive in each open project.",
+            "Custom DSP needs approval. You can remember approval for this exact source and samples.",
         ));
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -292,7 +313,7 @@ impl Inspector {
             }
             if ui
                 .button("Revoke approval")
-                .on_hover_text("Revoke this device’s approved version in this open project.")
+                .on_hover_text("Deactivate this version. If remembered, also forget it on this computer and deactivate all matching devices.")
                 .clicked()
             {
                 self.request = Some(Action::Revoke { stamp, device });
@@ -440,6 +461,22 @@ impl Inspector {
                 stamp,
                 review: Arc::clone(review),
             });
+        }
+        if ui
+            .add_enabled(
+                review.validation.is_ok() && !selection.remembered,
+                egui::Button::new("Approve and remember on this computer"),
+            )
+            .on_hover_text("Allow the same validated Custom DSP and samples when opening any project on this computer.")
+            .clicked()
+        {
+            self.request = Some(Action::Remember {
+                stamp,
+                review: Arc::clone(review),
+            });
+        }
+        if selection.remembered {
+            ui.label(theme::secondary("Approval remembered on this computer"));
         }
         if let Some(telemetry) = &selection.telemetry {
             let (fault, beat, instruction) = telemetry.fault();

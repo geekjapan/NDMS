@@ -521,7 +521,7 @@ impl Aurora {
         })
     }
 
-    fn note_on(&mut self, key: Key, value: u8) {
+    fn note_on(&mut self, key: Key, value: f32) {
         self.quiet_frames = 0;
         while let Some(released) = self.sustain.take_for_pitch(key.pitch) {
             self.release(released);
@@ -542,7 +542,7 @@ impl Aurora {
         voice.retune(key);
         self.note_sequence = self.note_sequence.saturating_add(1);
         voice.sequence = self.note_sequence;
-        voice.velocity = velocity(value);
+        voice.velocity = value;
         voice.expression = Expression::new(self.global);
         voice.random = random(&mut self.rng) * 2.0 - 1.0;
         if !legato {
@@ -860,7 +860,7 @@ impl VoiceEngine for Aurora {
                 note_id,
                 pitch,
                 velocity,
-            } if velocity != 0 => self.note_on(key(note_id, pitch), velocity),
+            } if velocity > 0.0 => self.note_on(key(note_id, pitch), velocity),
             MidiEventKind::NoteOn { note_id, pitch, .. }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let key = key(note_id, pitch);

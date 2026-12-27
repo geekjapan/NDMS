@@ -654,7 +654,7 @@ impl VoiceEngine for Volt {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let key = key(note_id, pitch);
@@ -673,7 +673,7 @@ impl VoiceEngine for Volt {
                 note_id,
                 pitch,
                 velocity: vel,
-            } => self.note_on(key(note_id, pitch), velocity(vel)),
+            } => self.note_on(key(note_id, pitch), vel),
             MidiEventKind::ControlChange {
                 controller: 1,
                 value,

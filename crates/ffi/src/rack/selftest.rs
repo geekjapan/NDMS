@@ -145,7 +145,7 @@ fn note_peak(rack: &mut InstrumentRack, pitch: u8, blocks: usize) -> f32 {
         kind: MidiEventKind::NoteOn {
             note_id: 1,
             pitch,
-            velocity: 127,
+            velocity: 1.0,
         },
     };
     let mut buffer = [[0.0; 2]; 512];

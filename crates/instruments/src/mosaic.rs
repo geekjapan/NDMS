@@ -939,7 +939,9 @@ impl VoiceEngine for Mosaic {
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {
-                pitch, velocity: 0, ..
+                pitch,
+                velocity: 0.0,
+                ..
             }
             | MidiEventKind::NoteOff { pitch, .. }
                 if pitch < 128 =>
@@ -950,7 +952,7 @@ impl VoiceEngine for Mosaic {
                 pitch,
                 velocity: value,
                 ..
-            } if pitch < 128 => self.note_on(pitch, velocity(value)),
+            } if pitch < 128 => self.note_on(pitch, value),
             MidiEventKind::ControlChange {
                 controller: 64,
                 value,

@@ -58,7 +58,7 @@ impl WireState {
                 note_id,
                 pitch,
                 velocity,
-            } if velocity > 0 => {
+            } if velocity > 0.0 => {
                 let held = self
                     .notes
                     .entry((source, event.channel, pitch, note_id))
@@ -445,10 +445,23 @@ impl Default for MpeChannels {
 
 impl MpeChannels {
     fn submit(&mut self, event: MidiEvent, channel: u8, mut send: impl FnMut(u32)) {
-        match event.kind {
+        let kind = match event.kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: 0.0,
+            } => MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            },
+            kind => kind,
+        };
+        match kind {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } if velocity > 0 => {
+            } => {
+                let velocity = ndms_midi::velocity_byte(velocity).max(1);
                 let note = &mut self.notes[usize::from(pitch)];
                 if note.channel == 0 {
                     let index = self
@@ -474,9 +487,6 @@ impl MpeChannels {
                 note.inputs |= 1 << event.channel;
             }
             MidiEventKind::NoteOff {
-                pitch, velocity, ..
-            }
-            | MidiEventKind::NoteOn {
                 pitch, velocity, ..
             } => {
                 let note = &mut self.notes[usize::from(pitch)];

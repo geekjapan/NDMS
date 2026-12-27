@@ -737,7 +737,7 @@ fn schedule(notes: &[NotaAuditionNote], samples_per_beat: f64) -> Option<Vec<Sch
             event: event(MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity,
+                velocity: ndms_midi::normalized_velocity(velocity),
             }),
         });
         timeline.push(Scheduled {
@@ -930,7 +930,7 @@ impl Rig {
 }
 
 impl Kit {
-    fn note_on(&mut self, note: u8, velocity: u8, rate: u32) {
+    fn note_on(&mut self, note: u8, velocity: f32, rate: u32) {
         for index in 0..self.pads.len() {
             if self.pads[index].note != note {
                 continue;
@@ -949,7 +949,7 @@ impl Kit {
             let pad = &mut self.pads[index];
             pad.play = Some(PadPlay {
                 position: 0.0,
-                velocity: f32::from(velocity) / 127.0,
+                velocity,
                 fade: 1.0,
                 fade_step: 0.0,
             });

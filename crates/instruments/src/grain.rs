@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, FilterCoefficients, FilterState, Stage, exp_map, pitch_ratio, rate,
-    sin_phase_fast, steps, velocity, voice_slot, xorshift32,
+    sin_phase_fast, steps, voice_slot, xorshift32,
 };
 use crate::{
     InstrumentError, Parameter, Registration, VoiceEngine, decode_params, normalized, optional,
@@ -347,7 +347,7 @@ impl Grain {
         })
     }
 
-    fn note_on(&mut self, pitch: u8, value: u8) {
+    fn note_on(&mut self, pitch: u8, value: f32) {
         let slot = voice_slot(&self.voices, |voice| voice.env);
         let pos = if self.scan_mode == 2 {
             (self.position + (f64::from(pitch) - 60.0) / 36.0).clamp(0.0, 1.0)
@@ -363,7 +363,7 @@ impl Grain {
         self.sequence = self.sequence.wrapping_add(1);
         let mut voice = Voice {
             pitch,
-            velocity: velocity(value),
+            velocity: value,
             sequence: self.sequence,
             base,
             dry_position: base,
@@ -446,7 +446,9 @@ impl VoiceEngine for Grain {
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {
-                pitch, velocity: 0, ..
+                pitch,
+                velocity: 0.0,
+                ..
             }
             | MidiEventKind::NoteOff { pitch, .. }
                 if pitch < 128 =>

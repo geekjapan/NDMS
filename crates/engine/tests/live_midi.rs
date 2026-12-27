@@ -35,7 +35,7 @@ fn preview_uses_real_voices_and_reports_only_processed_controllers() {
         MidiEventKind::NoteOn {
             note_id: u64::MAX,
             pitch: 69,
-            velocity: 91,
+            velocity: ndms_midi::normalized_velocity(91),
         },
     );
     let control = event(
@@ -134,7 +134,7 @@ fn addressed_controller_is_delivered_without_overwriting_the_shared_meter() {
         MidiEventKind::NoteOn {
             note_id: 0,
             pitch: 128,
-            velocity: 91,
+            velocity: ndms_midi::normalized_velocity(91),
         },
     );
     assert_eq!(

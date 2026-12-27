@@ -50,7 +50,7 @@ fn note_on(note_id: u64, pitch: u8) -> MidiEventKind {
     MidiEventKind::NoteOn {
         note_id,
         pitch,
-        velocity: 127,
+        velocity: 1.0,
     }
 }
 

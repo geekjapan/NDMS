@@ -89,27 +89,34 @@ impl MidiBlock {
             }
             kind => (kind, false),
         };
+        let kind = match kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: 0.0,
+            } => MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            },
+            kind => kind,
+        };
         match kind {
             MidiEventKind::NoteOn {
                 note_id: id,
                 pitch,
                 velocity,
-            } if velocity > 0 => self.press(
+            } => self.press(
                 Key {
                     id,
                     channel,
                     pitch,
                     articulation,
                 },
-                velocity,
+                ndms_midi::velocity_byte(velocity).max(1),
                 offset,
             ),
-            MidiEventKind::NoteOn {
-                note_id: id,
-                pitch,
-                velocity,
-            }
-            | MidiEventKind::NoteOff {
+            MidiEventKind::NoteOff {
                 note_id: id,
                 pitch,
                 velocity,

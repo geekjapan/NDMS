@@ -199,7 +199,7 @@ impl Key {
     fn apply(&mut self, event: MidiEventKind) {
         if let MidiKey::Trigger(trigger) = &mut self.current {
             match event {
-                MidiEventKind::NoteOn { velocity, .. } if velocity != 0 => *trigger = true,
+                MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0 => *trigger = true,
                 MidiEventKind::AllNotesOff => *trigger = false,
                 _ => {}
             }
@@ -231,7 +231,7 @@ impl Key {
             }
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } => (pitch, velocity != 0),
+            } => (pitch, velocity > 0.0),
             MidiEventKind::NoteOff { pitch, .. } => (pitch, false),
             _ => return,
         };
@@ -334,7 +334,7 @@ mod tests {
             MidiEventKind::NoteOn {
                 note_id: 0,
                 pitch,
-                velocity,
+                velocity: ndms_midi::normalized_velocity(velocity),
             },
         )
     }

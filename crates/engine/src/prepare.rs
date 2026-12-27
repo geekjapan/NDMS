@@ -468,7 +468,7 @@ pub(crate) fn renderer(
             has_midi_effects,
             staged_midi,
             allow_audio_session,
-            tracks.len(),
+            &prepared,
             (midi_sources, loop_releases),
             effects.midi_keys.sources(),
         )?)

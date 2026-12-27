@@ -33,9 +33,11 @@ pub fn measure(path: &Path) {
             let (offset, pitch, note_id, bank) = match event.kind {
                 MidiEventKind::NoteOn {
                     pitch,
-                    velocity: 91,
+                    velocity,
                     note_id,
-                } => (event.frame_offset - 1, pitch, note_id, &mut on),
+                } if velocity == ndms_midi::normalized_velocity(91) => {
+                    (event.frame_offset - 1, pitch, note_id, &mut on)
+                }
                 MidiEventKind::NoteOff { pitch, note_id, .. } => {
                     (event.frame_offset - 64, pitch, note_id, &mut off)
                 }

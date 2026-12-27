@@ -640,10 +640,12 @@ impl VoiceEngine for Keys {
                 pitch,
                 velocity: v,
                 note_id,
-            } if v > 0 && pitch < 128 => self.note_on(pitch, velocity(v), note_id, event.channel),
+            } if v > 0.0 && pitch < 128 => self.note_on(pitch, v, note_id, event.channel),
             MidiEventKind::NoteOff { pitch, .. }
             | MidiEventKind::NoteOn {
-                pitch, velocity: 0, ..
+                pitch,
+                velocity: 0.0,
+                ..
             } => {
                 self.note_off(pitch);
             }

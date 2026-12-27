@@ -1816,7 +1816,7 @@ mod tests {
             kind: MidiEventKind::NoteOn {
                 note_id: 1,
                 pitch: 61,
-                velocity: 100,
+                velocity: ndms_midi::normalized_velocity(100),
             },
         };
         assert_eq!(stream.midi.push(stamp.generation, 24_200, &[note]), 1);

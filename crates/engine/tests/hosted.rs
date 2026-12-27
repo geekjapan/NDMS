@@ -928,7 +928,7 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
 }
 
 #[test]
-#[ignore = "requires the self-built VST2 transport-probe worker and fixture"]
+#[ignore = "requires the self-built worker and a VST2 fixture with the transport feature"]
 fn hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps() {
     use ndms_plugins::{BinaryFormat, StagedBinary};
 

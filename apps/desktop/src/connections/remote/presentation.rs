@@ -21,7 +21,7 @@ const MAX_SCENES: usize = 128;
 #[derive(Default)]
 pub(super) struct Presentation {
     controls: Option<Stamp>,
-    packets: Option<(Stamp, bool, SceneStatus)>,
+    packets: Option<(Stamp, Appearance, SceneStatus)>,
     clips: Option<(Stamp, u64)>,
 }
 
@@ -34,6 +34,53 @@ struct SceneStatus {
     selection: Option<SessionSelection>,
 }
 
+const THEME_COLORS: [(&str, Color32); 22] = [
+    ("BgApp", theme::BASE),
+    ("Panel", theme::PANEL),
+    ("SurfaceHover", theme::SELECTED),
+    ("BgSunken", theme::WELL),
+    ("SurfaceRaised", theme::CONTROL),
+    ("BgWork", theme::CANVAS),
+    ("TextPrimary", theme::INK),
+    ("TextHeading", theme::INK),
+    ("TextStrong", theme::INK),
+    ("TextSecondary", theme::MUTED),
+    ("TextMuted", theme::MUTED),
+    ("TextTertiary", theme::SUBTLE),
+    ("Rule", theme::LINE),
+    ("Accent", theme::AMBER),
+    ("AccentSoft", theme::AMBER_WELL),
+    ("Warning", theme::WARNING),
+    ("Danger", theme::DANGER),
+    ("DangerBright", theme::DANGER),
+    ("Record", theme::DANGER),
+    ("Success", theme::GREEN),
+    ("Solo", theme::SOLO),
+    ("Mute", theme::MUTED),
+];
+
+#[derive(PartialEq, Eq)]
+struct Appearance {
+    classic: bool,
+    skin: Option<([Color32; THEME_COLORS.len()], [u8; 2])>,
+    track_colors: [Color32; 9],
+}
+
+impl Appearance {
+    fn new(classic: bool, skin_radii: Option<[u8; 2]>) -> Self {
+        Self {
+            classic,
+            skin: skin_radii.map(|radii| {
+                (
+                    THEME_COLORS.map(|(_, stock)| theme::worn_surface(stock, classic)),
+                    radii,
+                )
+            }),
+            track_colors: std::array::from_fn(theme::track_color),
+        }
+    }
+}
+
 impl Presentation {
     pub(super) fn update(
         &mut self,
@@ -41,6 +88,7 @@ impl Presentation {
         workspace: &Workspace,
         playback: &Playback,
         classic: bool,
+        skin_radii: Option<[u8; 2]>,
         selection: Option<SessionSelection>,
     ) {
         let session = &workspace.session;
@@ -49,22 +97,28 @@ impl Presentation {
             hub.set_controls(stamp, device_controls(session));
             self.controls = Some(stamp);
         }
-        let colors_changed = self
+        let appearance = Appearance::new(classic, skin_radii);
+        let appearance_changed = self
             .packets
             .as_ref()
-            .is_none_or(|(was, old_classic, _)| (*was, *old_classic) != (stamp, classic));
-        if colors_changed {
+            .is_none_or(|(was, previous, _)| *was != stamp || *previous != appearance);
+        if appearance_changed {
             let colors = workspace
                 .song
                 .tracks
                 .iter()
                 .take(MAX_TRACKS)
-                .map(|track| (track.id, css(theme::track_color(track.color))))
+                .map(|track| {
+                    (
+                        track.id,
+                        css(appearance.track_colors[track.color % appearance.track_colors.len()]),
+                    )
+                })
                 .collect();
             hub.set_track_colors(stamp, colors);
         }
         let revision = (stamp, workspace.assets.waveform_revision);
-        if self.clips != Some(revision) && hub.has_scenes_clients() {
+        if (self.clips != Some(revision) || appearance_changed) && hub.has_scenes_clients() {
             hub.set_session_previews(stamp, clip_previews(session, &workspace.assets));
             self.clips = Some(revision);
         }
@@ -82,7 +136,7 @@ impl Presentation {
                 status.positions = playback.remote_slot_positions(session);
             }
         }
-        if !colors_changed
+        if !appearance_changed
             && self
                 .packets
                 .as_ref()
@@ -92,9 +146,9 @@ impl Presentation {
         }
         hub.set_presentation(
             stamp.generation,
-            &[theme_packet(classic), scene_packet(session, &status)],
+            &[theme_packet(&appearance), scene_packet(session, &status)],
         );
-        self.packets = Some((stamp, classic, status));
+        self.packets = Some((stamp, appearance, status));
     }
 
     pub(super) fn clear(&mut self) {
@@ -115,32 +169,44 @@ fn css(color: Color32) -> String {
     }
 }
 
-fn theme_packet(classic: bool) -> Value {
-    let palette = |classic| {
-        let color = |shade| css(theme::surface(shade, classic));
-        json!({
-            "name": if classic {"NDMS Classic"} else {"NDMS Studio"}, "dark": true,
-            "c": {
-                "BgApp":color(theme::BASE), "Panel":color(theme::PANEL), "SurfaceHover":color(theme::SELECTED),
-                "BgSunken":color(theme::WELL), "SurfaceRaised":color(theme::CONTROL), "BgWork":color(theme::CANVAS), "TextPrimary":color(theme::INK),
-                "TextHeading":color(theme::INK), "TextStrong":color(theme::INK), "TextSecondary":color(theme::MUTED),
-                "TextMuted":color(theme::MUTED), "TextTertiary":color(theme::SUBTLE), "Rule":color(theme::LINE),
-                "Accent":color(theme::AMBER), "AccentSoft":color(theme::AMBER_WELL), "Warning":color(theme::WARNING),
-                "Danger":color(theme::DANGER), "DangerBright":color(theme::DANGER), "Record":color(theme::DANGER),
-                "Success":color(theme::GREEN), "Solo":color(theme::SOLO), "Mute":color(theme::MUTED)
-            },
-            "r": if classic { json!({"card":1,"group":1,"field":1,"cell":1,"valueBar":1,"switch":1,"fine":1}) }
-                 else { json!({"card":8,"group":7,"field":4,"cell":4,"valueBar":4,"switch":3,"fine":2}) }
-        })
+fn theme_entry(
+    name: &str,
+    classic: bool,
+    colors: [Color32; THEME_COLORS.len()],
+    radii: [u8; 2],
+) -> Value {
+    let colors: BTreeMap<_, _> = THEME_COLORS
+        .iter()
+        .zip(colors)
+        .map(|(&(token, _), color)| (token, css(color)))
+        .collect();
+    let [card, field] = radii;
+    json!({"name": name, "dark": true, "c": colors, "r": {
+        "card":card, "group":if classic {card} else {card.min(7)}, "field":field,
+        "cell":field, "valueBar":field, "switch":field.min(3), "fine":field.min(2)
+    }})
+}
+
+fn theme_packet(appearance: &Appearance) -> Value {
+    let stock = |name, classic| {
+        let (card, field) = theme::corner_radii(classic);
+        let colors = THEME_COLORS.map(|(_, stock)| theme::surface(stock, classic));
+        theme_entry(name, classic, colors, [card, field])
     };
-    let active = if classic {
+    let mut themes = json!({
+        "ndms-studio":stock("NDMS Studio", false),
+        "ndms-classic":stock("NDMS Classic", true)
+    });
+    let active = if let Some((colors, radii)) = appearance.skin {
+        themes["ndms-skin"] = theme_entry("NDMS skin", appearance.classic, colors, radii);
+        "ndms-skin"
+    } else if appearance.classic {
         "ndms-classic"
     } else {
         "ndms-studio"
     };
     json!({"t":"theme","on":active,"dark":active,"light":active,
-        "ink":["#17181A","#FFFFFF"],
-        "th":{"ndms-studio":palette(false),"ndms-classic":palette(true)}})
+        "ink":["#17181A","#FFFFFF"], "th":themes})
 }
 
 fn scene_count(session: &ProjectSession) -> usize {
@@ -754,12 +820,45 @@ mod tests {
                 matches!(knob.binding, ControlBinding::DeviceParameter { device, .. } if device == id)
             );
         }
-        assert_eq!(theme_packet(false)["on"], "ndms-studio");
-        let classic = theme_packet(true);
+        assert_eq!(
+            theme_packet(&Appearance::new(false, None))["on"],
+            "ndms-studio"
+        );
+        let classic = theme_packet(&Appearance::new(true, None));
         assert_eq!(classic["on"], "ndms-classic");
-        assert_eq!(classic["th"]["ndms-classic"]["r"]["card"], 1);
+        assert_eq!(classic["th"]["ndms-classic"]["r"]["card"], 3);
         assert_eq!(classic["th"]["ndms-classic"]["c"]["BgApp"], "#0B0A09");
         assert_eq!(classic["th"]["ndms-studio"]["c"]["Accent"], "#FFB775");
         assert_eq!(classic["ink"], json!(["#17181A", "#FFFFFF"]));
+    }
+    #[test]
+    fn remote_projects_only_the_worn_skin_palette_and_roundness() {
+        let ctx = eframe::egui::Context::default();
+        theme::apply(&ctx, false);
+        let mut draft = theme::templates().studio.data().clone();
+        draft["id"] = json!("private-synthetic-id");
+        draft["name"] = json!("Private synthetic name");
+        draft["colors"]["BgApp"] = json!("#191919");
+        draft["radius"]["steps"] = json!({"card":13,"field":7});
+        let draft = ndms_mcp::theme_template(draft).unwrap();
+        let skin =
+            theme::SkinPreview::apply(&ctx, ndms_mcp::AppearanceLook::New, &draft, true).unwrap();
+        let style = ctx.style();
+        let radii = [
+            style.visuals.window_corner_radius.nw,
+            style.visuals.widgets.inactive.corner_radius.nw,
+        ];
+        let packet = theme_packet(&Appearance::new(false, Some(radii)));
+        assert_eq!(packet["on"], "ndms-skin");
+        assert_eq!(packet["th"]["ndms-skin"]["c"]["BgApp"], "#191919");
+        assert_eq!(packet["th"]["ndms-skin"]["r"]["card"], 13);
+        assert_eq!(packet["th"]["ndms-skin"]["r"]["field"], 7);
+        assert_eq!(packet["th"]["ndms-studio"]["c"]["BgApp"], "#141619");
+        assert!(packet["th"]["private-synthetic-id"].is_null());
+        assert!(!packet.to_string().contains("Private synthetic name"));
+        drop(skin);
+        let restored = theme_packet(&Appearance::new(false, None));
+        assert_eq!(restored["on"], "ndms-studio");
+        assert!(restored["th"]["ndms-skin"].is_null());
     }
 }

@@ -533,7 +533,7 @@ impl MidiRack {
             let mask = if on {
                 let mut mask = 0;
                 for (index, branch) in self.branches.iter().enumerate() {
-                    if branch.accepts(note, velocity, select, any_solo) {
+                    if branch.accepts(note, ndms_midi::velocity_byte(velocity), select, any_solo) {
                         mask |= 1 << index;
                     }
                 }
@@ -547,7 +547,7 @@ impl MidiRack {
                 if let Some(held) = self.dry[pitch].take() {
                     push(
                         &mut self.pool,
-                        release(held, event.frame_offset, velocity),
+                        release(held, event.frame_offset, ndms_midi::velocity_byte(velocity)),
                         &mut overflow,
                     );
                 }
@@ -592,13 +592,15 @@ impl MidiRack {
                         if let Some(previous) = last[pitch] {
                             push(
                                 pool,
-                                release(previous, event.frame_offset, velocity),
+                                release(
+                                    previous,
+                                    event.frame_offset,
+                                    ndms_midi::velocity_byte(velocity),
+                                ),
                                 &mut overflow,
                             );
                         }
-                        let velocity = (f32::from(velocity) * velocity_scale)
-                            .round()
-                            .clamp(1.0, 127.0) as u8;
+                        let velocity = (velocity * velocity_scale).clamp(1.0 / 127.0, 1.0);
                         event.kind = MidiEventKind::NoteOn {
                             note_id,
                             pitch: pitch_out,
@@ -611,14 +613,18 @@ impl MidiRack {
                             event.kind = MidiEventKind::NoteOff {
                                 note_id,
                                 pitch: (i32::from(note) + transpose).clamp(0, 127) as u8,
-                                velocity,
+                                velocity: ndms_midi::velocity_byte(velocity),
                             };
                             push_event(pool, event, true, &mut overflow);
                         }
                     } else if !on && let Some(previous) = last[pitch].take() {
                         push(
                             pool,
-                            release(previous, event.frame_offset, velocity),
+                            release(
+                                previous,
+                                event.frame_offset,
+                                ndms_midi::velocity_byte(velocity),
+                            ),
                             &mut overflow,
                         );
                     }
@@ -716,10 +722,13 @@ impl MidiRack {
                 if held.count > 0 {
                     return None;
                 }
-                return held
-                    .first
-                    .take()
-                    .map(|first| release(first, event.frame_offset, velocity));
+                return held.first.take().map(|first| {
+                    release(
+                        first,
+                        event.frame_offset,
+                        ndms_midi::velocity_byte(velocity),
+                    )
+                });
             }
         }
         Some(event)
@@ -794,18 +803,23 @@ impl MidiRack {
     }
 }
 
-fn note_parts(event: MidiEvent) -> Option<(bool, u64, u8, u8)> {
+fn note_parts(event: MidiEvent) -> Option<(bool, u64, u8, f32)> {
     match event.kind {
         MidiEventKind::NoteOn {
             note_id,
             pitch,
             velocity,
-        } => Some((true, note_id, pitch.min(127), velocity.min(127))),
+        } => Some((true, note_id, pitch.min(127), velocity.clamp(0.0, 1.0))),
         MidiEventKind::NoteOff {
             note_id,
             pitch,
             velocity,
-        } => Some((false, note_id, pitch.min(127), velocity.min(127))),
+        } => Some((
+            false,
+            note_id,
+            pitch.min(127),
+            ndms_midi::normalized_velocity(velocity.min(127)),
+        )),
         _ => None,
     }
 }

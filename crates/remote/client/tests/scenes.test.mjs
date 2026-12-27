@@ -52,11 +52,12 @@ function client() {
     getElementById: id => id === 'surface' ? surface : new Element(id),
     querySelector: () => meta,
   };
+  const theme = readFileSync(new URL('../theme.js', import.meta.url), 'utf8');
   const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   // Run the renderer without the browser bootstrap or a WebSocket.
   const boundary = source.indexOf("byId('pair-form').addEventListener");
   assert.ok(boundary > 0);
-  const app = runInNewContext(source.slice(0, boundary) + `
+  const app = runInNewContext(theme + source.slice(0, boundary) + `
     model.project = { tracks: [{ id: 5, name: 'Synth', kind: 'inst', color: '#7BC4BA' }],
       you: 5, g: 4, access: 'control', scenes: 2 };
     model.scene = { n: 2, tr: [{ id: 5, c: [[3, 4, 0.25], [1, 4, 0]] }], sel: { id: 5, i: 0 } };
@@ -64,10 +65,11 @@ function client() {
     model.link = 'ready';
     model.screen = 'Scenes';
     buildScenes();
-    () => ({ receive, updateSurface, applyTheme, model, sceneSlots, clearSnapshots });
+    () => ({ receive, updateSurface, applyTheme: remoteTheme.receive, model, sceneSlots, clearSnapshots });
   `, {
     document,
-    getComputedStyle: element => ({ getPropertyValue: key => element.styles[key] ?? fallback[key] }),
+    matchMedia: () => ({ matches: true, addEventListener() {} }),
+    getComputedStyle: element => ({ getPropertyValue: key => element.styles[key] ?? fallback[key] ?? '' }),
   })();
   return { ...app, root, surface, meta };
 }
@@ -126,8 +128,8 @@ test('Scenes respects host theme colors, radii and readable-ink fallback', () =>
   app.applyTheme({ on: 'broken', th: { broken: {
     dark: false, c: { Accent: '#12190f', Success: 'url(https://invalid.example)' },
   } } });
-  assert.equal(app.root.dataset.theme, 'light');
-  assert.equal(app.root.styles['--scene-playing'], undefined);
-  assert.equal(app.root.styles['--radius-cell'], undefined);
-  assert.equal(app.root.styles['--accent'], undefined);
+  assert.equal(app.root.dataset.theme, 'dark');
+  assert.equal(app.root.styles['--scene-playing'], '#87D5A6');
+  assert.equal(app.root.styles['--radius-cell'], '1px');
+  assert.equal(app.root.styles['--accent'], '#D8A03D');
 });

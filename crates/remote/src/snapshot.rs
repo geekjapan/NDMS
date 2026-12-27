@@ -362,6 +362,8 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                         row[9] = json!(connection);
                     } else {
                         row[2] = json!(touch.value);
+                        // Preserve the ten fields read by the pinned Mixer.
+                        row.as_array_mut().unwrap().push(json!(connection));
                     }
                 }
                 Fader::MasterVolume => {

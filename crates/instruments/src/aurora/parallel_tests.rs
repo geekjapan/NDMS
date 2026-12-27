@@ -69,7 +69,7 @@ fn offline_voice_batches_are_bit_identical_and_use_multiple_workers() {
                     MidiEventKind::NoteOn {
                         note_id: u64::from(i + 1),
                         pitch: (36 + i * 2) as u8,
-                        velocity: (73 + i) as u8,
+                        velocity: ndms_midi::normalized_velocity((73 + i) as u8),
                     },
                 )
             })

@@ -702,7 +702,7 @@ impl VoiceEngine for Pentad {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: 0,
+                velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let pitch = midi_pitch(pitch);
@@ -720,7 +720,7 @@ impl VoiceEngine for Pentad {
                 let pitch = midi_pitch(pitch);
                 let count = &mut self.presses[usize::from(pitch)];
                 *count = count.saturating_add(1);
-                self.note_on(pitch, velocity(attack_velocity));
+                self.note_on(pitch, attack_velocity);
             }
             MidiEventKind::ControlChange {
                 controller: 1,

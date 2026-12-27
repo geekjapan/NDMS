@@ -88,8 +88,25 @@ async function makeClient(browser, origin, pinned) {
       constructor(...args) {
         super(...args);
         const interrupt = () => this.close();
+        const delayedMix = [];
+        this.addEventListener('message', event => {
+          if (document.documentElement.hasAttribute('data-fixture-hold-mix') &&
+              JSON.parse(event.data).t === 'mix') {
+            delayedMix.push(event.data);
+            event.stopImmediatePropagation();
+          }
+        });
+        const resumeMix = () => {
+          for (const data of delayedMix.splice(0)) {
+            this.dispatchEvent(new MessageEvent('message', { data }));
+          }
+        };
         window.addEventListener('fixture-interrupt', interrupt);
-        this.addEventListener('close', () => window.removeEventListener('fixture-interrupt', interrupt));
+        window.addEventListener('fixture-resume-mix', resumeMix);
+        this.addEventListener('close', () => {
+          window.removeEventListener('fixture-interrupt', interrupt);
+          window.removeEventListener('fixture-resume-mix', resumeMix);
+        });
       }
     };
   });
@@ -129,6 +146,8 @@ async function makeClient(browser, origin, pinned) {
   const player = page.locator(pinned ? 'button.play' : '[data-transport="play"]');
   const stop = page.getByRole('button', { name: 'Stop', exact: true });
   const trackPicker = page.locator('#tracks');
+  const mixerFader = kind => page.locator(pinned
+    ? '.mixer .strips .fader' : `[data-mix] [data-kind="${kind}"]`).first();
 
   async function available() {
     if (pinned) {
@@ -289,10 +308,20 @@ async function makeClient(browser, origin, pinned) {
       check(box);
       await page.touchscreen.tap(box.x + box.width * 0.68, box.y + box.height * 0.24);
     },
-    async dragVolume() {
-      const volume = page.locator(pinned ? '.mixer .strips .fader' : '[data-mix] [data-kind="vol"]').first();
-      await volume.scrollIntoViewIfNeeded();
-      const box = await volume.boundingBox();
+    async deferMixer(defer) {
+      await page.evaluate(defer => {
+        document.documentElement.toggleAttribute('data-fixture-hold-mix', defer);
+        if (!defer) window.dispatchEvent(new Event('fixture-resume-mix'));
+      }, defer);
+    },
+    async mixerValue(kind) {
+      return Number(await mixerFader(kind).inputValue());
+    },
+    mixerEnabled: kind => mixerFader(kind).isEnabled(),
+    async dragVolume(kind = 'vol', position = 0.36) {
+      const fader = mixerFader(kind);
+      await fader.scrollIntoViewIfNeeded();
+      const box = await fader.boundingBox();
       check(box);
       const move = (type, offset) => cdp.send('Input.dispatchTouchEvent', {
         type,
@@ -304,7 +333,8 @@ async function makeClient(browser, origin, pinned) {
       });
       await move('touchStart', 0.62);
       await move('touchMove', 0.54);
-      await move('touchMove', 0.36);
+      await move('touchMove', position);
+      return offset => move('touchMove', offset);
     },
     async playing() {
       await page.waitForFunction(selector =>
@@ -375,6 +405,31 @@ async function makeClient(browser, origin, pinned) {
     },
     close: () => context.close(),
   };
+}
+
+async function checkConflictingPan(first, second, server) {
+  check(await first.mixerValue('pan') === 0 && await second.mixerValue('pan') === 0);
+  await second.deferMixer(true);
+  await first.dragVolume('pan', 0.25);
+  const winner = await first.mixerValue('pan');
+  check(winner < 0);
+  await until(async () => (await server.level()).previews === 1);
+  const moveSecond = await second.dragVolume('pan', 0.82);
+  check(await second.mixerValue('pan') > 0);
+  await second.deferMixer(false);
+  await until(async () => await second.mixerValue('pan') === winner);
+  check(!await second.mixerEnabled('pan') && await second.mixerEnabled('vol'));
+  await first.up();
+  await until(async () => {
+    const level = await server.level();
+    return level.pan === winner && level.canUndo && !level.previews && await second.mixerEnabled('pan');
+  });
+  await moveSecond(0.95);
+  await second.up();
+  check(await first.mixerValue('pan') === winner && await second.mixerValue('pan') === winner);
+  const restored = await server.undo();
+  check(restored.pan === 0 && !restored.canUndo && !restored.previews);
+  await until(async () => await first.mixerValue('pan') === 0 && await second.mixerValue('pan') === 0);
 }
 
 let stage = 'startup';
@@ -500,10 +555,15 @@ try {
       const cleared = await server.undo();
       check(!cleared.canUndo && JSON.stringify(cleared.art) === '[1,null,1]');
       await first.select('Mixer');
-      stage = `${kind}: revoke access while a fader is held`;
       await server.owner('grant', b);
       await until(() => second.policies.at(-1) === 'control');
       await second.select('Mixer');
+      if (!pinned) {
+        stage = `${kind}: conflicting pan drags converge on both phones`;
+        await checkConflictingPan(first, second, server);
+        console.log('PASS embedded NDMS: conflicting pan drags converge on both phones with one Undo');
+      }
+      stage = `${kind}: revoke access while a fader is held`;
       await second.dragVolume();
       await until(async () => (await server.level()).previews === 1);
       await first.volumeHeld(true);

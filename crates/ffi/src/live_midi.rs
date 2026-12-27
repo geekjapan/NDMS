@@ -13,7 +13,7 @@ pub(crate) type NoteAddress = (i32, u8, u8, i32);
 
 #[derive(Clone, Default)]
 pub(crate) struct Key {
-    velocity: u8,
+    velocity: f32,
     crossed_bypass: bool,
     expression: [Option<f32>; 3],
     input: Option<InputOwner>,
@@ -288,7 +288,7 @@ impl LiveMidi {
         self.active_notes.contains_key(&address)
     }
 
-    pub(crate) fn remember_key(&mut self, address: NoteAddress, down: bool, velocity: u8) {
+    pub(crate) fn remember_key(&mut self, address: NoteAddress, down: bool, velocity: f32) {
         self.excluded_rack_replays.remove(&address);
         if down {
             self.active_notes.insert(
@@ -611,7 +611,7 @@ fn submit(
             } => MidiEventKind::NoteOn {
                 note_id: note_id(pitch),
                 pitch,
-                velocity: midi_velocity(velocity),
+                velocity,
             },
             Event::Note {
                 pitch,
@@ -700,7 +700,7 @@ fn submit(
         for id in selected {
             engine
                 .live_midi
-                .remember_key((id, channel, pitch, -1), down, midi_velocity(velocity));
+                .remember_key((id, channel, pitch, -1), down, velocity);
             crate::track_instrument::twin::record_note(
                 engine,
                 id,
@@ -1005,6 +1005,48 @@ mod tests {
         nota_engine_create, nota_engine_destroy, track_clip::nota_track_set_armed,
         track_instrument::nota_engine_add_instrument_track,
     };
+
+    #[test]
+    fn track_note_on_preserves_velocity_between_midi_steps_after_pitch_shift() {
+        fn render(velocity: f32) -> [f32; 4096] {
+            let engine = nota_engine_create();
+            let track = nota_engine_add_instrument_track(engine);
+            let scale = crate::devices::midi::nota_track_add_midi_effect(engine, track, 2);
+            assert_eq!(scale, 0);
+            assert_eq!(
+                crate::devices::midi::nota_midi_effect_set_param(engine, track, scale, 2, 12.0),
+                NotaResult::Ok,
+            );
+            assert_eq!(
+                nota_track_note_on(engine, track, 48, velocity),
+                NotaResult::Ok
+            );
+            let mut samples = [0.0; 4096];
+            assert_eq!(
+                unsafe {
+                    crate::nota_engine_render_offline_at(
+                        engine,
+                        samples.as_mut_ptr(),
+                        2048,
+                        48_000.0,
+                    )
+                },
+                NotaResult::Ok,
+            );
+            let bits = access(engine, None, None, |state| {
+                let index = state.track_index(track)?;
+                state.instrument_readback()?.sounding_notes(index)
+            });
+            assert_eq!(bits, Some([1 << 60, 0]));
+            nota_engine_destroy(engine);
+            samples
+        }
+
+        assert_eq!(midi_velocity(0.7175), midi_velocity(0.72));
+        let quiet = render(0.7175);
+        let loud = render(0.72);
+        assert!(quiet.iter().zip(loud).any(|(a, b)| (a - b).abs() > 1e-6));
+    }
 
     #[test]
     fn stop_preserves_hardware_pedals_until_the_last_keyboard_releases() {

@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, FilterCoefficients, FilterState, Key, Stage, Sustain, VOICES, glide,
-    note_frequency, phase_wrap, poly_blep, sin_phase_fast, steps, tanh_precise, velocity,
-    voice_slot, xorshift32,
+    note_frequency, phase_wrap, poly_blep, sin_phase_fast, steps, tanh_precise, voice_slot,
+    xorshift32,
 };
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
@@ -347,7 +347,7 @@ impl Flux {
         })
     }
 
-    fn note_on(&mut self, key: Key, vel: u8) {
+    fn note_on(&mut self, key: Key, vel: f32) {
         self.quiet_frames = 0;
         while let Some(released) = self.sustain.take_for_pitch(key.pitch) {
             self.release(released);
@@ -370,7 +370,7 @@ impl Flux {
             frequency,
             phase: [0.0, twin_phase, 0.0],
             detune,
-            velocity: velocity(vel),
+            velocity: vel,
             ..Voice::default()
         };
         self.voices[slot].env.start();
@@ -492,7 +492,7 @@ impl VoiceEngine for Flux {
                 note_id,
                 pitch,
                 velocity,
-            } if velocity != 0 => {
+            } if velocity > 0.0 => {
                 self.note_on(key(note_id, pitch), velocity);
             }
             MidiEventKind::NoteOn { note_id, pitch, .. }

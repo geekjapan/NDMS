@@ -165,7 +165,7 @@ fn midi(on: bool, offset: u32, pitch: u8, velocity: u8, note_id: u64) -> MidiEve
         MidiEventKind::NoteOn {
             note_id,
             pitch,
-            velocity,
+            velocity: ndms_midi::normalized_velocity(velocity),
         }
     } else {
         MidiEventKind::NoteOff {

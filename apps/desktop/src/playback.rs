@@ -233,6 +233,7 @@ impl OutputMode {
 #[derive(Default)]
 pub struct Playback {
     typing: typing::Typing,
+    remote_input: remote::Input,
     output: Option<Output>,
     #[cfg(target_os = "linux")]
     startup_output_missing: Option<Arc<AtomicBool>>,
@@ -682,17 +683,46 @@ impl Playback {
             notice,
             custom_devices::Notice::Approved { .. } | custom_devices::Notice::Revoked(_)
         ) {
-            if let Some(output) = &self.output
-                && let Ok(tempo) = session.playback_tempo()
-            {
-                let snapshot = output.snapshot();
-                if snapshot.playing {
-                    self.beat = tempo.frame_to_beat(snapshot.position, snapshot.sample_rate);
-                }
-            }
-            self.disconnect_output();
+            self.custom_permissions_changed(Some(session));
         }
         Ok(Some(notice))
+    }
+
+    pub(crate) fn load_custom_approvals(&mut self, storage: Option<&dyn eframe::Storage>) {
+        self.custom_permissions.load(storage);
+    }
+
+    pub(crate) fn save_custom_approvals(&mut self, storage: &mut dyn eframe::Storage) -> bool {
+        self.custom_permissions.save(storage)
+    }
+
+    pub(crate) fn restore_custom_approvals(&mut self, session: &ProjectSession) {
+        self.custom_permissions.restore(session);
+    }
+
+    pub(crate) fn has_remembered_custom_approvals(&self) -> bool {
+        self.custom_permissions.has_remembered()
+    }
+
+    pub(crate) fn forget_custom_approvals(&mut self, session: Option<&ProjectSession>) -> bool {
+        let active_revoked = self.custom_permissions.forget_remembered();
+        if active_revoked {
+            self.custom_permissions_changed(session);
+        }
+        active_revoked
+    }
+
+    fn custom_permissions_changed(&mut self, session: Option<&ProjectSession>) {
+        if let Some(output) = &self.output
+            && let Some(session) = session
+            && let Ok(tempo) = session.playback_tempo()
+        {
+            let snapshot = output.snapshot();
+            if snapshot.playing {
+                self.beat = tempo.frame_to_beat(snapshot.position, snapshot.sample_rate);
+            }
+        }
+        self.disconnect_output();
     }
 
     pub fn set_lookahead(&mut self, enabled: bool) {
@@ -1109,6 +1139,7 @@ impl Playback {
     fn release_output(&mut self) {
         self.external_midi.playing(false);
         self.output = None;
+        self.remote_input = remote::Input::default();
         self.route.mode = OutputMode::Default;
         self.playing = false;
         self.peak = [0.0; 2];
@@ -1673,6 +1704,17 @@ impl Playback {
                     && snapshot.hosted_unavailable == 0
                     && !snapshot.hosted_callback_exceeds_pipeline
             })
+    }
+
+    pub(crate) fn pressed_pitches(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<u128> {
+        let index = session.track_index(track)?;
+        self.studio_ready(session).then_some(())?;
+        let control = self.output.as_mut()?.control();
+        Some(control.pressed_pitches(stamp(session), index))
     }
 
     pub fn studio_ready(&self, session: &ProjectSession) -> bool {

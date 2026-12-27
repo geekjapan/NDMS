@@ -59,7 +59,7 @@ impl ProcessContext {
 #[derive(Clone, Copy, Default)]
 struct Note {
     pitch: u8,
-    velocity: u8,
+    velocity: f32,
     release: bool,
     expression: [f64; 3],
     age: u64,
@@ -71,7 +71,7 @@ impl Note {
         [
             pitch,
             440.0 * ((pitch + self.expression[0] - 69.0) / 12.0).exp2(),
-            f64::from(self.velocity) / 127.0,
+            f64::from(self.velocity),
             f64::from(!self.release),
             self.expression[1],
             self.expression[2],
@@ -155,12 +155,12 @@ impl Instrument {
         match event {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } if pitch <= 127 && velocity > 0 => {
+            } if pitch <= 127 && velocity > 0.0 => {
                 let index = self.pick(pitch);
                 self.age = self.age.wrapping_add(1);
                 let note = Note {
                     pitch,
-                    velocity: velocity.min(127),
+                    velocity: velocity.min(1.0),
                     expression: self.channel,
                     age: self.age,
                     release: false,
@@ -185,7 +185,9 @@ impl Instrument {
             }
             MidiEventKind::NoteOff { pitch, .. }
             | MidiEventKind::NoteOn {
-                pitch, velocity: 0, ..
+                pitch,
+                velocity: 0.0,
+                ..
             } => {
                 for voice in &mut self.voices {
                     if let Some(note) = &mut voice.note

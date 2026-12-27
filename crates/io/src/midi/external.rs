@@ -276,7 +276,7 @@ mod tests {
         let note = event(MidiEventKind::NoteOn {
             note_id: 3,
             pitch: 60,
-            velocity: 100,
+            velocity: 100.0 / 127.0,
         });
         source.submit(&[note], 48_000);
         let route = Route {
@@ -325,7 +325,7 @@ mod tests {
                 event(MidiEventKind::NoteOn {
                     note_id,
                     pitch,
-                    velocity: 100,
+                    velocity: 100.0 / 127.0,
                 }),
                 1,
                 &mut configured,

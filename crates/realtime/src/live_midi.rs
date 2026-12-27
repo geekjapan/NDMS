@@ -115,7 +115,7 @@ impl LiveAudio {
             let awaiting_graph = active < desired
                 && message.seek == seek
                 && message.stamp.generation == desired.generation
-                && (active..=desired).contains(&message.stamp);
+                && message.stamp <= desired;
             if message.size > count || awaiting_graph {
                 break;
             }
@@ -130,15 +130,27 @@ impl LiveAudio {
                     message.stamp.generation == first.generation
                         && (first..=active).contains(&message.stamp)
                 });
-            if message.seek != seek || !(current || continued) {
+            let same_generation = active == desired
+                && message.stamp.generation == active.generation
+                && message.stamp <= active;
+            if message.seek != seek || !(current || continued || same_generation) {
                 received.into_iter().for_each(drop);
                 self.loss.stale.fetch_add(1, Relaxed);
                 continue;
             }
             let mut accepted = 0;
             for entry in received {
-                if current || entry.event.releases_hold() {
-                    self.batch[accepted] = entry.event;
+                let revision = entry.stamp.revision;
+                let preserve_release =
+                    if same_generation && !current && entry.event.is_key_release() {
+                        renderer
+                            .continued_live_release(entry.event, revision)
+                            .unwrap_or(continued)
+                    } else {
+                        continued && entry.event.releases_hold()
+                    };
+                if current || preserve_release {
+                    self.batch[accepted] = entry.event.at_graph_revision(revision);
                     accepted += 1;
                 }
             }

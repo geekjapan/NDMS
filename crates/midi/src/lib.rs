@@ -56,7 +56,7 @@ impl ArticulationAction {
             } => MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity,
+                velocity: normalized_velocity(velocity),
             },
             Self::KeyOff { note_id, pitch } => MidiEventKind::NoteOff {
                 note_id,
@@ -71,12 +71,22 @@ impl ArticulationAction {
     }
 }
 
+/// Converts a MIDI wire velocity into the normalized instrument-event value.
+pub const fn normalized_velocity(velocity: u8) -> f32 {
+    velocity as f32 / 127.0
+}
+
+/// Converts a normalized velocity to its nearest MIDI wire byte.
+pub fn velocity_byte(velocity: f32) -> u8 {
+    (velocity.clamp(0.0, 1.0) * 127.0).round() as u8
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MidiEventKind {
     NoteOn {
         note_id: u64,
         pitch: u8,
-        velocity: u8,
+        velocity: f32,
     },
     NoteOff {
         note_id: u64,

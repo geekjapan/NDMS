@@ -322,7 +322,7 @@ fn priority(event: MidiEvent, replayed: &[LiveMidiEvent]) -> u8 {
             value: 64..,
         } if replayed.iter().any(|queued| queued.replays(event)) => 0,
         MidiEventKind::NoteOff { .. } | MidiEventKind::AllNotesOff => 1,
-        MidiEventKind::NoteOn { velocity: 0, .. } => 1,
+        MidiEventKind::NoteOn { velocity: 0.0, .. } => 1,
         MidiEventKind::NoteOn { .. } => 2,
         _ => 3,
     }
@@ -379,7 +379,7 @@ impl SourceWire {
                         if note_id == id && pitch == key)
             };
             match event.kind {
-                MidiEventKind::NoteOn { velocity: 1.., .. } => {
+                MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0 => {
                     self.overflowed |= !push_bounded(&mut self.notes, (event, [None; 3]));
                 }
                 MidiEventKind::NoteOn { note_id, pitch, .. }
@@ -548,12 +548,24 @@ impl NoteOwners {
     }
 
     fn apply(&mut self, source: usize, mut event: MidiEvent, merged: &mut Vec<MidiEvent>) -> bool {
+        if let MidiEventKind::NoteOn {
+            note_id,
+            pitch,
+            velocity: 0.0,
+        } = event.kind
+        {
+            event.kind = MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            };
+        }
         match event.kind {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
                 velocity,
-            } if velocity > 0 => {
+            } => {
                 let voice_id = if self.external {
                     note_id
                 } else {
@@ -577,12 +589,7 @@ impl NoteOwners {
                 };
                 push_bounded(&mut self.held, note) && push_bounded(merged, event)
             }
-            MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
-            }
-            | MidiEventKind::NoteOff {
+            MidiEventKind::NoteOff {
                 note_id,
                 pitch,
                 velocity,
@@ -896,7 +903,7 @@ mod tests {
         let on = MidiEventKind::NoteOn {
             note_id: 1,
             pitch: 60,
-            velocity: 100,
+            velocity: ndms_midi::normalized_velocity(100),
         };
         let bend = |value| MidiEventKind::Expression {
             note_id: 1,

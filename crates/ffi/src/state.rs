@@ -3806,7 +3806,7 @@ mod tests {
             .route_live_midi(&[event(LiveMidiKind::NoteOn {
                 note_id: 1,
                 pitch: 69,
-                velocity: 101,
+                velocity: ndms_midi::normalized_velocity(101),
             })])
             .unwrap();
         engine.render(&mut output, None, Some(48_000)).unwrap();
@@ -3883,7 +3883,7 @@ mod tests {
                 LiveMidiKind::NoteOn {
                     note_id: 1,
                     pitch: 60,
-                    velocity: 114,
+                    velocity: ndms_midi::normalized_velocity(114),
                 },
             );
             render(&mut engine, 16);

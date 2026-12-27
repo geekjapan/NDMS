@@ -326,7 +326,7 @@ mod tests {
             kind: MidiEventKind::NoteOn {
                 note_id: 1,
                 pitch: 61,
-                velocity: 100,
+                velocity: ndms_midi::normalized_velocity(100),
             },
         };
         let admitted = MidiEvent { channel: 0, ..lost };

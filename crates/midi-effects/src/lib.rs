@@ -69,17 +69,22 @@ impl Note {
                 note_id,
                 pitch,
                 velocity,
-            } => (false, note_id, pitch, velocity),
+            } => (
+                false,
+                note_id,
+                pitch,
+                ndms_midi::normalized_velocity(velocity),
+            ),
             _ => return None,
         };
-        (pitch < 128 && velocity < 128).then(|| Self {
+        (pitch < 128 && (0.0..=1.0).contains(&velocity)).then(|| Self {
             offset: event.frame_offset - origin,
             track: event.track,
             role: event.role,
             channel: event.channel,
             id,
             pitch,
-            velocity: f32::from(velocity) / 127.0,
+            velocity,
             duration: if on {
                 duration(id)
                     .map(|beats| beats as f32)
@@ -95,7 +100,7 @@ impl Note {
     }
 
     fn event(self, origin: u32) -> MidiEvent {
-        let velocity = (self.velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
+        let velocity = self.velocity.clamp(0.0, 1.0);
         let kind = if self.on {
             MidiEventKind::NoteOn {
                 note_id: self.id,
@@ -106,7 +111,7 @@ impl Note {
             MidiEventKind::NoteOff {
                 note_id: self.id,
                 pitch: self.pitch,
-                velocity,
+                velocity: ndms_midi::velocity_byte(velocity),
             }
         };
         MidiEvent {

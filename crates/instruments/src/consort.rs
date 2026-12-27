@@ -1016,17 +1016,19 @@ impl VoiceEngine for Consort {
         match event.kind {
             MidiEventKind::NoteOn {
                 pitch, velocity: v, ..
-            } if pitch < 128 && v > 0 => {
+            } if pitch < 128 && v > 0.0 => {
                 self.deferred &= !(1 << pitch);
                 if self.sequence.mode == 0 {
-                    self.play_on(pitch, velocity(v));
+                    self.play_on(pitch, v);
                 } else {
-                    self.sequence.note_on(pitch, velocity(v));
+                    self.sequence.note_on(pitch, v);
                 }
             }
             MidiEventKind::NoteOff { pitch, .. }
             | MidiEventKind::NoteOn {
-                pitch, velocity: 0, ..
+                pitch,
+                velocity: 0.0,
+                ..
             } if pitch < 128 => {
                 if self.pedal_channels != 0 {
                     self.deferred |= 1 << pitch;

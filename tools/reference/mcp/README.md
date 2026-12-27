@@ -74,3 +74,27 @@ python3 tools/reference/mcp/behavior.py /path/to/pinned-nota \
 ```
 
 A failed case or a differential mismatch gives exit code 1. The report retains both sides of every mismatch, including differences from NDMS's shared Undo behavior. If the transcript is omitted, the differential is recorded as `not_run`.
+
+## Check filter and resource consistency
+
+```sh
+python3 tools/reference/mcp/filtering.py /path/to/pinned-nota \
+    target/debug/examples/catalog_probe > filtering.json
+```
+
+Run the filter audit with the same `local-models` build as the inventory. It
+checks the selected names and published definitions for each toolset and
+combination in both fixture profiles. It sends invalid top-level arguments
+to every built-in name, so the wire response distinguishes a disclosed name
+reaching argument validation from a disabled name rejected by dispatch.
+It calls the synthetic user tool with valid arguments. The audit also reads
+both URI forms of every pinned bundled skill for every selection, checks
+that their contents stay consistent, and reports source body differences
+by digest. NDMS's adapted genre documents are described in the bundled
+skills notice.
+
+A disclosure, validation, or resource inconsistency exits with status 1.
+For valid built-in arguments and operation effects, run `behavior.py`.
+The Rust loopback test
+`external_toolsets_leave_internal_help_and_bundled_resource_reads_unchanged`
+also compares valid help calls against the local bundled-reference API.

@@ -16,6 +16,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE ?? 'playwright');
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/client.js', ['client.js', 'text/javascript']],
+  ['/theme.js', ['theme.js', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
   ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
   ['/sw.js', ['sw.js', 'text/javascript']],
@@ -161,12 +162,13 @@ test('remote gestures follow one connection and one project generation', { timeo
       timeout: 6000,
       args: ['--disable-background-networking', '--disable-component-update', '--disable-sync'],
     });
-    const page = await browser.newPage({
+    const context = await browser.newContext({
       viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true, serviceWorkers: 'block',
     });
-    page.setDefaultTimeout(2500);
-    await page.route('**/*', route => new URL(route.request().url()).origin === origin
+    await context.route('**/*', route => new URL(route.request().url()).origin === origin
       ? route.continue() : route.abort());
+    const page = await context.newPage();
+    page.setDefaultTimeout(2500);
     page.on('pageerror', error => errors.push(error.name));
     await page.goto(new URL(`#p=${code}`, origin).href);
     await page.getByText('Synthetic Host', { exact: true }).waitFor();
@@ -625,26 +627,49 @@ test('remote gestures follow one connection and one project generation', { timeo
       };
     });
     publish(peer, 'theme', {
-      on: 'studio', ink: ['#141619', '#EDEFF1'], th: {
+      on: 'studio', dark: 'studio', light: 'day', ink: ['#141619', '#EDEFF1'], th: {
+        day: { dark: false, c: { BgApp: '#f7f9f0', Accent: '#416600' } },
         studio: {
-          dark: true, font: 'Untrusted Font', r: { card: 8, field: 4 },
-          c: { BgApp: '#141619', Panel: '#1F2226', TextPrimary: '#EDEFF1', Accent: '#FFB775' },
+          dark: true, font: 'Courier New', name: 'Synthetic private name',
+          r: { card: 8, field: 4, unknown: 12 },
+          c: { BgApp: '#141619', Panel: '#1F2226', TextPrimary: '#EDEFF1', Accent: '#FFB775',
+            AccentSoft: '#473122', Record: '#FC9087', Mute: '#A7AFB8', Solo: '#99CAF3' },
         },
       },
     });
-    publish(peer, 'tp', { bpm: 126 });
+    publish(peer, 'tp', { bpm: 126, play: true, rec: true });
     await page.getByText('126.0 BPM').waitFor();
     const { font, ...studio } = await readTheme();
     assert.deepEqual(studio, {
       scheme: 'dark', background: '#141619', accent: '#FFB775', ink: '#141619',
       surfaceRadius: '8px', buttonRadius: '4px',
     });
-    assert.ok(font.includes('system-ui'));
+    assert.ok(font.startsWith('"Courier New", Geist'));
+    const colors = selector => page.locator(selector).evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.color];
+    });
+    assert.deepEqual(await colors('[data-transport="play"]'), ['rgb(255, 183, 117)', 'rgb(20, 22, 25)']);
+    assert.deepEqual(await colors('[data-transport="rec"]'), ['rgb(252, 144, 135)', 'rgb(20, 22, 25)']);
+    assert.deepEqual(await colors('#tabs [data-screen="XY"]'), ['rgb(71, 49, 34)', 'rgb(237, 239, 241)']);
+    const xyValue = page.locator('.xy-value').first();
+    assert.equal(await xyValue.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(65, 102, 0)');
+    assert.equal(await xyValue.evaluate(el => getComputedStyle(el).color), 'rgb(237, 239, 241)');
+    await page.locator('#appearance-options summary').click();
+    const themePreference = page.getByLabel('Theme', { exact: true });
+    await page.emulateMedia({ colorScheme: 'light' });
+    await themePreference.selectOption('phone');
+    assert.equal((await readTheme()).background, '#f7f9f0');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    assert.equal((await readTheme()).background, '#141619');
+    await themePreference.selectOption('host');
+    await page.locator('#appearance-options summary').click();
 
     publish(peer, 'theme', {
       on: 'classic', ink: ['#141619', '#EDEFF1'], th: {
         classic: {
-          dark: true, r: { card: 1, field: 1 },
+          dark: true, font: 'url(https://invalid.example)', r: { card: 1, field: 1 },
           c: { BgApp: '#0B0A09', Panel: '#141310', TextPrimary: '#E9E4D8', Accent: '#D8A03D' },
         },
       },
@@ -656,6 +681,8 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(classic.accent, '#D8A03D');
     assert.equal(classic.surfaceRadius, '1px');
     assert.equal(classic.buttonRadius, '1px');
+    assert.ok(classic.font.startsWith('Geist'));
+    assert.equal(classic.font.includes('invalid.example'), false);
 
     publish(peer, 'theme', {
       on: 'bad', th: { bad: {
@@ -665,11 +692,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     });
     publish(peer, 'tp', { bpm: 127 });
     await page.getByText('127.0 BPM').waitFor();
-    const fallback = await readTheme();
-    assert.equal(fallback.background, '#12190f');
-    assert.equal(fallback.accent, '#d2f27d');
-    assert.equal(fallback.buttonRadius, '8px');
-    assert.ok(Math.abs(parseFloat(fallback.surfaceRadius) - 14.4) < 0.01);
+    assert.deepEqual(await readTheme(), classic);
 
     const ccTab = page.getByRole('button', { name: 'CC', exact: true });
     const addSlider = page.getByRole('button', { name: '+ Add slider', exact: true });
@@ -865,10 +888,35 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => resumed, 'later reconnect uses the replacement project selection');
     assert.deepEqual(resumed, { track: 5, follow: false, screen: 'Macros' });
     resumed = null;
-    await page.reload();
+    let resumeScript;
+    await page.route('**/client.js', route => { resumeScript = () => route.continue(); });
+    await page.reload({ waitUntil: 'commit' });
+    await until(() => resumeScript, 'browser requested app script');
+    await page.waitForFunction(() => getComputedStyle(document.documentElement)
+      .getPropertyValue('--background').trim() === '#0B0A09');
+    assert.equal(resumed, null);
+    await resumeScript();
+    await page.unroute('**/client.js');
     await until(() => resumed, 'reload in the same tab re-authenticates');
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), ['ndms-remote-cc-sliders', 'ndms-remote-keys']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage).sort()), ['ndms-remote-pairing', 'ndms-remote-theme']);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('ndms-remote-theme'))), {
+      theme: {
+        on: {
+          dark: true,
+          c: { BgApp: '#0B0A09', Panel: '#141310', TextPrimary: '#E9E4D8', Accent: '#D8A03D' },
+          r: { card: 1, field: 1 },
+        },
+        dark: null, light: null, ink: ['#141619', '#EDEFF1'],
+      },
+      followPhone: false,
+    });
+    const freshTab = await context.newPage();
+    await freshTab.goto(origin);
+    assert.deepEqual(await freshTab.evaluate(() => Object.keys(sessionStorage)), []);
+    assert.equal(await freshTab.locator('meta[name="theme-color"]').getAttribute('content'), '#12190f');
+    await freshTab.close();
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-keys'))), {
       mode: 'Chords', octave: 3, expressive: true, key: null,
     });
@@ -884,11 +932,20 @@ test('remote gestures follow one connection and one project generation', { timeo
     peer.close();
     await page.getByText('Access revoked.', { exact: false }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Reconnect' }).count(), 0);
+    assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
+    assert.equal((await readTheme()).background, '#12190f');
 
     resumed = null;
     await page.reload();
     await page.getByText('Awaiting pairing', { exact: true }).waitFor();
     assert.equal(resumed, null);
+    await page.locator('#code').fill(code);
+    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+    await page.getByText('123.0 BPM').waitFor();
+    assert.equal((await readTheme()).scheme, 'light');
+    await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
+    assert.equal((await readTheme()).background, '#12190f');
     await page.evaluate(() => Object.defineProperty(window, 'sessionStorage', {
       get() { throw new DOMException('Disabled', 'SecurityError'); },
     }));

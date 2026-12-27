@@ -1173,10 +1173,10 @@ impl VoiceEngine for Twin {
                 note_id,
                 pitch,
                 velocity: value,
-            } if value > 0 => {
+            } if value > 0.0 => {
                 let key = key(note_id, pitch);
                 self.sustain.forget(key);
-                self.note_on(key, velocity(value));
+                self.note_on(key, value);
             }
             MidiEventKind::NoteOff {
                 note_id,

@@ -57,7 +57,7 @@ fn compare(kind: i32, slug: &str, old_num_params: usize, state: &[u8], reference
                     MidiEventKind::NoteOn {
                         note_id: 1,
                         pitch: 57,
-                        velocity: 91,
+                        velocity: ndms_midi::normalized_velocity(91),
                     },
                 ),
                 event(
@@ -126,7 +126,7 @@ fn volt_stereo_stack_and_modulation_match_native() {
                 MidiEventKind::NoteOn {
                     note_id: 1,
                     pitch: 57,
-                    velocity: 91,
+                    velocity: ndms_midi::normalized_velocity(91),
                 },
             ),
             event(
@@ -249,7 +249,7 @@ fn eight_voice_subtractive_timing() {
                     MidiEventKind::NoteOn {
                         note_id: index as u64 + 1,
                         pitch: 57,
-                        velocity: 91,
+                        velocity: ndms_midi::normalized_velocity(91),
                     },
                 )
             });

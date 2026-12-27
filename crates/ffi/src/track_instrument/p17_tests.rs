@@ -234,7 +234,7 @@ fn changing_offline_rate_discards_active_voices_and_uses_the_new_rate() {
                         kind: LiveMidiKind::NoteOn {
                             note_id: 1,
                             pitch,
-                            velocity: 102,
+                            velocity: ndms_midi::normalized_velocity(102),
                         },
                     })])
                     .is_ok()

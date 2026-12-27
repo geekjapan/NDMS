@@ -4,8 +4,8 @@ set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ] ||
     { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ] && [ "$2" != "--editor" ] &&
-        [ "$2" != "--vst2-editor" ]; }; then
-    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor | --vst2-editor]" >&2
+        [ "$2" != "--vst2-editor" ] && [ "$2" != "--transport" ]; }; then
+    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor | --vst2-editor | --transport]" >&2
     exit 2
 fi
 
@@ -29,6 +29,13 @@ if [ "$#" -eq 2 ]; then
     if [ "$2" = "--editor" ]; then
         features=instrument,editor
         label=Editor
+    elif [ "$2" = "--transport" ]; then
+        features=transport
+        label=Transport
+        target="$output_dir/vst2-$label"
+        cargo build --release --manifest-path "$fixture_dir/vst2/Cargo.toml" \
+            --features "$features" --target-dir "$target"
+        printf '%s\n' "$target/release/libndms_fixture_vst2.dylib"
     fi
     target="$output_dir/vst3-$label"
     cargo build --release --manifest-path "$fixture_dir/vst3/Cargo.toml" \

@@ -164,7 +164,7 @@ fn capture_frame(
                         && next.event.track == captured.event.track
                         && matches!(next.event.kind, MidiEventKind::NoteOn {
                             note_id, pitch: next_pitch, velocity,
-                        } if note_id == token && next_pitch == pitch && velocity > 0)
+                        } if note_id == token && next_pitch == pitch && velocity > 0.0)
                 })
             },
         )?;
@@ -189,7 +189,7 @@ fn apply(
             note_id,
             pitch,
             velocity,
-        } if velocity > 0 => {
+        } if velocity > 0.0 => {
             if presses.iter().any(|press| {
                 press.source == source && press.token == note_id && press.pitch == pitch
             }) {
@@ -199,7 +199,7 @@ fn apply(
                 source,
                 token: note_id,
                 pitch,
-                velocity,
+                velocity: ndms_midi::velocity_byte(velocity).max(1),
                 start: playing.then_some(beat),
                 expression: [None; 3],
             };

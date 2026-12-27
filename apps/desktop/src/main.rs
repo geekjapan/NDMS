@@ -185,6 +185,7 @@ enum Action {
     },
     Export,
     CancelExport,
+    ForgetCustomApprovals,
     OpenMcp,
     OpenRemote,
     OpenAssistant,
@@ -387,12 +388,13 @@ impl Desktop {
             .unwrap_or_default();
         #[cfg(target_os = "macos")]
         let quit = mac_quit::QuitMenu::install(&creation.egui_ctx)?;
-        let mut app = Self::initialize(
+        let mut app = Self::initialize_with_storage(
             &creation.egui_ctx,
             recent,
             path,
             state_root.or_else(|| eframe::storage_dir(APP_ID)),
             settings::Preferences::load(creation.storage),
+            creation.storage,
         );
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
         if let Some(replace) = creation
@@ -410,6 +412,7 @@ impl Desktop {
         Ok(app)
     }
 
+    #[cfg(test)]
     fn initialize(
         ctx: &Context,
         recent: Vec<PathBuf>,
@@ -417,8 +420,20 @@ impl Desktop {
         state_root: Option<PathBuf>,
         preferences: settings::Preferences,
     ) -> Self {
+        Self::initialize_with_storage(ctx, recent, path, state_root, preferences, None)
+    }
+
+    fn initialize_with_storage(
+        ctx: &Context,
+        recent: Vec<PathBuf>,
+        path: Option<PathBuf>,
+        state_root: Option<PathBuf>,
+        preferences: settings::Preferences,
+        storage: Option<&dyn eframe::Storage>,
+    ) -> Self {
         theme::install(ctx);
         let mut app = Self::empty(state_root.as_deref(), recent);
+        app.playback.load_custom_approvals(storage);
         if let Some(listener) = &preferences.mcp_listener {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
@@ -586,6 +601,12 @@ impl Desktop {
         self.clear_snapshot();
     }
 
+    fn restore_custom_approvals(&mut self) {
+        if let Some(workspace) = &self.workspace {
+            self.playback.restore_custom_approvals(&workspace.session);
+        }
+    }
+
     fn clear_snapshot(&mut self) {
         if self.recovery_offer.is_some() {
             return;
@@ -654,6 +675,7 @@ impl Desktop {
             Transition::Open(path) => match ProjectDocument::open(&path) {
                 Ok(document) => {
                     self.replace(document, ctx);
+                    self.restore_custom_approvals();
                     match ndms_history::read_history(&path) {
                         Ok(_) => self.status(format!("Opened {}", files::title(&path))),
                         Err(error) => {
@@ -668,6 +690,7 @@ impl Desktop {
                 match ndms_history::checkout_version(bundle, &id, &destination) {
                     Ok(document) => {
                         self.replace(document, ctx);
+                        self.restore_custom_approvals();
                         self.status(format!("Opened version as {}", files::title(&destination)));
                     }
                     Err(error) => self.error("Could not open this version", error),
@@ -1366,6 +1389,17 @@ impl Desktop {
                 ctx.request_repaint();
             }
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
+            Action::ForgetCustomApprovals => {
+                let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+                if self.playback.forget_custom_approvals(session)
+                    && let Some(export) = &self.export
+                {
+                    export.cancel();
+                }
+                self.device_editor
+                    .receive_custom_notice(Ok(Some(custom_devices::Notice::Forgotten)));
+                self.status("Forgot all remembered Custom DSP approvals on this computer.");
+            }
             Action::OpenPicker => {
                 if let Some(path) =
                     files::pick_bundle(self.parent(), self.settings.preview().language)
@@ -1831,7 +1865,14 @@ impl Desktop {
             self.remote.present(
                 workspace,
                 &self.playback,
-                self.settings.current.classic,
+                self.settings.preview().classic,
+                self.settings.mcp_preview_id().map(|_| {
+                    let style = ctx.style();
+                    [
+                        style.visuals.window_corner_radius.nw,
+                        style.visuals.widgets.inactive.corner_radius.nw,
+                    ]
+                }),
                 selection,
             );
         }
@@ -2112,7 +2153,7 @@ fn focused_text(ctx: &Context) -> Option<egui::Id> {
 }
 
 impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         #[cfg(target_os = "macos")]
@@ -2169,6 +2210,11 @@ impl eframe::App for Desktop {
         actions.extend(deferred);
         for action in actions {
             self.dispatch(action, ctx);
+        }
+        if let Some(storage) = frame.storage_mut()
+            && self.playback.save_custom_approvals(storage)
+        {
+            storage.flush();
         }
         let workspace = self.workspace.as_ref();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2277,6 +2323,7 @@ impl eframe::App for Desktop {
             &self.recording.loop_record_replace(),
         );
         self.midi_monitor.save(storage);
+        self.playback.save_custom_approvals(storage);
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {

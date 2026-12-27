@@ -290,6 +290,17 @@ impl Desktop {
                             Action::OpenScripts,
                             actions,
                         );
+                        if ui
+                            .add_enabled(
+                                self.playback.has_remembered_custom_approvals(),
+                                egui::Button::new("Forget all remembered Custom DSP approvals"),
+                            )
+                            .on_hover_text("Remove approvals saved on this computer and deactivate all matching Custom DSP in the open project.")
+                            .clicked()
+                        {
+                            actions.push(Action::ForgetCustomApprovals);
+                            ui.close();
+                        }
                         let label = if self.mcp.server.is_some() {
                             "Local MCP · Running"
                         } else {
@@ -843,14 +854,35 @@ impl Desktop {
             });
     }
 
+    fn read_clip_presses(&mut self, ctx: &Context) {
+        let workspace = self
+            .workspace
+            .as_mut()
+            .expect("clip editor requires a project");
+        let pitches = workspace
+            .arrangement
+            .selection
+            .filter(|selection| selection.clip.is_some())
+            .and_then(|selection| {
+                self.playback
+                    .pressed_pitches(&workspace.session, selection.track)
+            });
+        // The computer keyboard still drives the roll when no audio graph is available.
+        workspace.editor.pressed_pitches =
+            pitches.unwrap_or_else(|| self.playback.keyboard_pitches());
+        if pitches.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(25));
+        }
+    }
+
     fn clip_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.read_clip_presses(ctx);
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         let workspace = self
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
-        workspace.editor.typing_pitches = self.playback.keyboard_pitches();
         let height = (ctx.content_rect().height() * 0.34).clamp(178.0, 310.0);
         egui::TopBottomPanel::bottom("clip-editor-dock")
             .exact_height(height)
@@ -879,14 +911,19 @@ impl Desktop {
     }
 
     fn floating_clip_editor(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        if self.exit_approved {
+        if self.exit_approved
+            || !self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.editor.is_floating())
+        {
             return;
         }
+        self.read_clip_presses(ctx);
         let workspace = self
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
-        workspace.editor.typing_pitches = self.playback.keyboard_pitches();
         let commands = workspace.editor.detached(
             ctx,
             &workspace.session,

@@ -2040,9 +2040,9 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
                 event.kind,
                 MidiEventKind::NoteOn {
                     pitch: 60,
-                    velocity: 1..,
+                    velocity,
                     ..
-                }
+                } if velocity > 0.0
             ));
         }
 
@@ -2066,7 +2066,7 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
             let on = new_events.pop().unwrap().unwrap();
             assert_eq!(on.track, 1);
             assert!(
-                matches!(on.kind, MidiEventKind::NoteOn { pitch: key, velocity: 1.., .. } if key == pitch)
+                matches!(on.kind, MidiEventKind::NoteOn { pitch: key, velocity, .. } if key == pitch && velocity > 0.0)
             );
             presses.push(on);
         }
@@ -2082,9 +2082,9 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
             on.kind,
             MidiEventKind::NoteOn {
                 pitch: 71,
-                velocity: 1..,
+                velocity,
                 ..
-            }
+            } if velocity > 0.0
         ));
         presses.push(on);
         for press in presses {
@@ -2339,10 +2339,9 @@ fn an_external_midi_cable_edit_chases_sounded_voices_and_keeps_pending_strum_tim
         fn submit_at(&mut self, events: &[MidiEvent], _: u32, start: u64, _: ExternalMidiLive<'_>) {
             for event in events {
                 if let MidiEventKind::NoteOn {
-                    pitch,
-                    velocity: 1..,
-                    ..
+                    pitch, velocity, ..
                 } = event.kind
+                    && velocity > 0.0
                 {
                     self.0
                         .push((start + u64::from(event.frame_offset), pitch))
@@ -2453,7 +2452,7 @@ fn external_route_edits_keep_accepted_note_and_pedal_releases_from_continued_gra
             LiveMidiKind::NoteOn {
                 note_id: (1 << 63) | u64::from(pitch),
                 pitch,
-                velocity: 100,
+                velocity: 100.0 / 127.0,
             },
         )
     };

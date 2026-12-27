@@ -64,7 +64,7 @@ pub(crate) struct Editor {
     pattern: pattern::Pattern,
     floating: bool,
     typing_input: Option<TypingInput>,
-    pub(crate) typing_pitches: u128,
+    pub(crate) pressed_pitches: u128,
     page: Page,
     lanes: lanes::Lanes,
     fold_pads: FoldPads,
@@ -713,7 +713,7 @@ impl Editor {
             let pad = pad_rows.and_then(|pads| pads.iter().find(|(note, _)| *note == pitch));
             let key =
                 Rect::from_min_size(pos2(area.left(), top), vec2(gutter - 1.0, PITCH_ROW - 1.0));
-            let held = self.typing_pitches & (1 << pitch) != 0;
+            let held = self.pressed_pitches & (1 << pitch) != 0;
             let key_fill = if held {
                 AMBER
             } else if black {
@@ -2111,6 +2111,7 @@ mod tests {
 
     mod multiselect;
     mod pattern;
+    mod pressed;
     mod tools;
 
     fn fixture() -> (ProjectSession, Context) {
