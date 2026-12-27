@@ -10,7 +10,7 @@ use ndms_export::{
     ExportError, ExportFormat, ExportOptions, ExportRenderer, export_mix, export_mix_with_renderer,
     export_stems, export_stems_with_renderer,
 };
-use ndms_import::{decode, decode_with_metadata};
+use ndms_import::{InputFormat, decode, decode_with_metadata};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::json;
@@ -256,6 +256,99 @@ fn encoders_round_trip_and_dither_only_affects_sixteen_bits() {
 }
 
 #[test]
+#[ignore = "Run in release mode to check two-minute WAV, FLAC and MP3 exports"]
+fn long_streaming_exports_match_unencoded_render() {
+    const START: usize = 4093;
+    const END: usize = 120 * RATE as usize + 137;
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 1, END, |_, frame| {
+        let t = frame as f64 / f64::from(RATE);
+        let edge = frame.abs_diff(START).min(END - 1 - frame).min(512) as f32 / 512.0;
+        [
+            edge * 0.39 * (std::f64::consts::TAU * t * (431.0 + 17.0 * t)).sin() as f32,
+            edge * 0.45 * (std::f64::consts::TAU * t * (6041.0 - 17.0 * t)).sin() as f32,
+        ]
+    });
+    let reference = Renderer::prepare(&doc, RATE)
+        .unwrap()
+        .render(END, 1531)
+        .unwrap();
+    let reference = &reference.frames[START..];
+    let cancel = AtomicBool::new(false);
+
+    for (format, input_format, bits) in [
+        (ExportFormat::WavF32, InputFormat::Wav, None),
+        (ExportFormat::Wav16, InputFormat::Wav, Some(16)),
+        (ExportFormat::Wav24, InputFormat::Wav, Some(24)),
+        (ExportFormat::Flac16, InputFormat::Flac, Some(16)),
+        (ExportFormat::Flac24, InputFormat::Flac, Some(24)),
+        (ExportFormat::Mp3, InputFormat::Mp3, None),
+    ] {
+        for block_size in [257, 10_007] {
+            let label = format!("{format:?}/{block_size}");
+            let path = root.path().join(format!("output.{}", format.extension()));
+            let report = export_mix(
+                &doc,
+                &path,
+                &ExportOptions {
+                    format,
+                    range: Some(START as u64..END as u64),
+                    block_size,
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let decoded =
+                decode_with_metadata(&path).unwrap_or_else(|error| panic!("{label}: {error}"));
+            fs::remove_file(&path).unwrap();
+            assert_eq!(report.frames, reference.len() as u64, "{label}");
+            assert_eq!(decoded.metadata.format, input_format, "{label}");
+            assert_eq!(decoded.metadata.sample_rate, RATE, "{label}");
+            assert_eq!(decoded.metadata.channels, 2, "{label}");
+            assert_eq!(decoded.audio.frames.len(), reference.len(), "{label}");
+
+            if format == ExportFormat::Mp3 {
+                assert!(
+                    decoded.metadata.delay_frames.is_some_and(|delay| delay > 0),
+                    "{label}"
+                );
+                assert!(
+                    decoded
+                        .metadata
+                        .padding_frames
+                        .is_some_and(|padding| padding > 0),
+                    "{label}"
+                );
+            }
+            let unit = bits.map(|bits| (1u32 << (bits - 1)) as f32);
+            for (offset, (actual, original)) in
+                decoded.audio.frames.iter().zip(reference).enumerate()
+            {
+                for channel in 0..2 {
+                    let actual = actual[channel];
+                    let original = original[channel];
+                    if format == ExportFormat::Mp3 {
+                        assert!(
+                            (actual - original).abs() < 0.08,
+                            "{label} at frame {offset}, channel {channel}: {actual} vs {original}"
+                        );
+                    } else {
+                        let expected = unit.map_or(original, |unit| {
+                            (original * (unit - 1.0)).round_ties_even() / unit
+                        });
+                        assert_eq!(
+                            actual, expected,
+                            "{label} at frame {offset}, channel {channel}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn stems_sum_to_normalized_mix_and_tail_uses_final_meter() {
     let root = TempDir::new().unwrap();
     let doc = impulses(root.path(), 4, FRAMES);
@@ -385,18 +478,40 @@ fn publishes_only_complete_outputs_and_keeps_existing_destinations() {
     let mut playback = Renderer::prepare(&doc, RATE).unwrap();
     let mut before_cancel = [[0.0; 2]; 2048];
     playback.process(&mut before_cancel);
-    let out = root.path().join("cancelled.wav");
     let before = fs::read_dir(root.path()).unwrap().count();
-    let result = export_mix_with_renderer(&doc, &out, &options, &cancel, |doc, rate| {
-        Ok(CancelAfterBlock {
-            inner: Renderer::prepare(doc, rate)?,
-            cancel: &cancel,
-            destination: &out,
-        })
-    });
-    assert!(matches!(result, Err(ExportError::Cancelled)));
-    assert_eq!(fs::read(&out).unwrap(), b"created during export");
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), before + 1);
+    for format in [
+        ExportFormat::WavF32,
+        ExportFormat::Flac24,
+        ExportFormat::Mp3,
+    ] {
+        let out = root
+            .path()
+            .join(format!("cancelled.{}", format.extension()));
+        let options = ExportOptions {
+            format,
+            ..options.clone()
+        };
+        let result = export_mix_with_renderer(&doc, &out, &options, &cancel, |doc, rate| {
+            Ok(CancelAfterBlock {
+                inner: Renderer::prepare(doc, rate)?,
+                cancel: &cancel,
+                destination: &out,
+            })
+        });
+        assert!(matches!(result, Err(ExportError::Cancelled)), "{format:?}");
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            b"created during export",
+            "{format:?}"
+        );
+        assert_eq!(
+            fs::read_dir(root.path()).unwrap().count(),
+            before + 1,
+            "{format:?}"
+        );
+        fs::remove_file(out).unwrap();
+        cancel.store(false, Ordering::Relaxed);
+    }
     assert_eq!(playback.position(), 2048);
     let mut continued = [[0.0; 2]; 64];
     playback.process(&mut continued);
@@ -407,9 +522,6 @@ fn publishes_only_complete_outputs_and_keeps_existing_destinations() {
     assert_eq!(continued, expected.frames[2048..]);
     assert!(continued[0][0] > 0.0);
     assert!(!playback.faulted());
-    fs::remove_file(out).unwrap();
-
-    cancel.store(false, Ordering::Relaxed);
     let fail = ExportOptions {
         format: ExportFormat::Mp3,
         sample_rate: 7_000,

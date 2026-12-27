@@ -18,17 +18,17 @@ const RATE: u32 = 48_000;
 const PAGE: usize = ndms_clip::PAGE_FRAMES;
 const FRAMES: usize = 23 * PAGE + 17;
 
+fn fixture_frame(i: usize) -> [f32; 2] {
+    [
+        (i % 251 + 1) as f32 / 512.0,
+        -((i % 127 + 1) as f32) / 512.0,
+    ]
+}
+
 fn project(channels: u16) -> (TempDir, ProjectDocument, PathBuf) {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("paged.wav");
-    let frames = (0..FRAMES)
-        .map(|i| {
-            [
-                (i % 251 + 1) as f32 / 512.0,
-                -((i % 127 + 1) as f32) / 512.0,
-            ]
-        })
-        .collect();
+    let frames = (0..FRAMES).map(fixture_frame).collect();
     Audio {
         sample_rate: RATE,
         frames,
@@ -93,6 +93,137 @@ fn offline_paged_pcm_matches_memory_through_interpolation_reversal_and_loops() {
         memory.render(10_000, 333).unwrap().frames
     );
     assert_eq!(paged.position(), memory.position());
+}
+
+#[test]
+fn mixed_rate_auto_streaming_keeps_beat_lengths_and_interpolates_the_final_page() {
+    let dir = TempDir::new().unwrap();
+    let sources = [
+        ("forward.wav", RATE, 3_u32, 0.25),
+        ("reverse.wav", 44_100, 7, 8.0),
+    ];
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["tracks"] = json!([]);
+    for (channel, (name, sample_rate, trim, start_beat)) in sources.into_iter().enumerate() {
+        Audio {
+            sample_rate,
+            frames: (0..FRAMES)
+                .map(|index| {
+                    let mut frame = [0.0; 2];
+                    frame[channel] = fixture_frame(index)[channel];
+                    frame
+                })
+                .collect(),
+        }
+        .write_wav(&dir.path().join(name))
+        .unwrap();
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type": 0,
+            "volume": 1,
+            "audioClips": [{
+                "sample": name,
+                "startBeat": start_beat,
+                "sourceOffsetFrames": f64::from(trim) + if channel == 0 { 0.25 } else { 0.5 },
+                "lengthFrames": FRAMES - trim as usize,
+                "reversed": channel == 1
+            }]
+        }));
+    }
+    fs::write(dir.path().join("project.json"), manifest.to_string()).unwrap();
+    let doc = ProjectDocument::open(dir.path()).unwrap();
+    let last_page = FRAMES - 17;
+    for output_rate in [RATE, 96_000] {
+        let mut resident = Renderer::prepare(&doc, output_rate).unwrap();
+        let mut streamed = Renderer::prepare_with_streaming(
+            &doc,
+            output_rate,
+            StreamingPolicy::Auto {
+                threshold_bytes: (16 * PAGE * 8) as u64,
+            },
+        )
+        .unwrap();
+        for (name, ..) in sources {
+            assert!(streamed.is_sample_streaming(&doc.resolve_sample(name).unwrap()));
+        }
+        let prepared = streamed.streaming_stats();
+        assert_eq!(prepared.active_streams, 2);
+        assert_eq!(prepared.resident_sample_bytes, (2 * 8 * PAGE * 8) as u64);
+
+        let scale = u64::from(output_rate / RATE);
+        let starts = [6_000 * scale, 192_000 * scale];
+        let ends = std::array::from_fn::<_, 2, _>(|channel| {
+            let (_, source_rate, trim, _) = sources[channel];
+            starts[channel]
+                + ((FRAMES as u64 - trim as u64) * u64::from(output_rate))
+                    .div_ceil(u64::from(source_rate))
+        });
+        assert_eq!(streamed.duration_frames(), ends[1]);
+        assert_eq!(resident.duration_frames(), ends[1]);
+
+        // Each probe lands between the last sample of one page and the first of the 17-frame tail.
+        let seams = [
+            starts[0] + (last_page as u64 - 4) * scale,
+            starts[1] + 18 * scale,
+        ];
+        let mut actual = [[0.0; 2]; 128];
+        let mut expected = actual;
+        for (channel, landmark) in [
+            (0, seams[0]),
+            (1, seams[1]),
+            (0, ends[0]),
+            (1, ends[1]),
+            (0, seams[0]),
+            (1, seams[1]),
+        ] {
+            let start = landmark - 11;
+            streamed.seek(start);
+            resident.seek(start);
+            streamed.process_offline(&mut actual).unwrap();
+            resident.process_offline(&mut expected).unwrap();
+            assert_eq!(streamed.position(), start + actual.len() as u64);
+            assert_eq!(actual, expected, "{output_rate} Hz at frame {start}");
+
+            if landmark == seams[channel] {
+                let fraction = [0.25, 0.9625][channel];
+                let left = fixture_frame(last_page - 1)[channel];
+                let right = fixture_frame(last_page)[channel];
+                let elapsed = landmark - starts[channel];
+                let remaining = ends[channel] - landmark;
+                let edge_frames = 144.0 * scale as f32;
+                let gain = elapsed.min(remaining) as f32 / edge_frames;
+                let sample =
+                    (left + (right - left) * fraction) * gain * std::f32::consts::FRAC_1_SQRT_2;
+                assert!(
+                    (actual[11][channel] - sample).abs() < 1e-7,
+                    "{output_rate} Hz channel {channel} frame {landmark}: got {}, expected {sample}",
+                    actual[11][channel]
+                );
+                assert_ne!(actual[11][1 - channel], 0.0);
+            } else {
+                assert_ne!(actual[10][channel], 0.0);
+                assert!(actual[11..].iter().all(|frame| frame[channel] == 0.0));
+            }
+
+            streamed.seek(start);
+            streamed.preload_streaming_at(start).unwrap();
+            let sync_fills = streamed.streaming_stats().pages_served_sync;
+            streamed.process(&mut actual);
+            assert_eq!(
+                actual, expected,
+                "{output_rate} Hz callback at frame {start}"
+            );
+            assert_eq!(streamed.streaming_stats().pages_served_sync, sync_fills);
+        }
+        let final_stats = streamed.streaming_stats();
+        assert!(final_stats.pages_faulted > prepared.pages_faulted);
+        assert_eq!(
+            final_stats.resident_sample_bytes,
+            prepared.resident_sample_bytes
+        );
+        assert_eq!(final_stats.rt_underruns, 0);
+        assert_eq!(final_stats.read_errors, 0);
+    }
 }
 
 #[test]
