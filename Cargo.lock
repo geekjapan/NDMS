@@ -3256,6 +3256,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "plughost-core",
  "plughost-formats",
+ "plughost-formats-winarm",
  "serde_json",
  "vst",
  "windows-sys 0.61.2",
@@ -4054,6 +4055,15 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "objc2-core-foundation",
+ "plughost-core",
+ "vst3",
+]
+
+[[package]]
+name = "plughost-formats-winarm"
+version = "0.6.2"
+dependencies = [
+ "libloading 0.9.1",
  "plughost-core",
  "vst3",
 ]

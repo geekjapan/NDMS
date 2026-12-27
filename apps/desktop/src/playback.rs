@@ -11,16 +11,25 @@ mod scene_capture;
 mod typing;
 
 use std::collections::{BTreeMap, HashMap};
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use std::time::Instant;
 
 use eframe::egui::{self, Context, RichText, Ui};
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
 };
@@ -29,7 +38,10 @@ use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
 };
 use ndms_plugins::PluginId;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use ndms_plugins::{
     ApprovedBinary, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost,
     PluginInfo, PluginState,
@@ -46,7 +58,10 @@ use crate::theme::*;
 
 pub(crate) use routing_edit::RoutingEdit;
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 const HOST_WAIT: Duration = Duration::from_secs(3);
 
 type GraphResult = (
@@ -105,7 +120,10 @@ struct Consent {
     owner: HostedOwner,
     id: PluginId,
     generation: u64,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     binary: Option<ApprovedBinary>,
 }
 
@@ -117,7 +135,10 @@ struct HostedBinding {
     owner: HostedOwner,
     id: PluginId,
     state: Option<String>,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     binary: Option<ApprovedBinary>,
 }
 
@@ -129,14 +150,20 @@ pub struct HostedPlan {
     lookahead: Option<HybridCounters>,
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[derive(Clone)]
 struct HostedWorker {
     binding: HostedBinding,
     automation: Option<ndms_mcp::ApprovedHostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
 }
-#[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+#[cfg(not(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
 #[derive(Clone)]
 struct HostedWorker;
 
@@ -217,7 +244,10 @@ impl HostedPlan {
         .map_err(Into::into)
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     fn prepare_live(
         self,
         document: &ProjectDocument,
@@ -312,7 +342,10 @@ impl HostedPlan {
         .map_err(|error| error.to_string())
     }
 
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     fn prepare_live(
         self,
         document: &ProjectDocument,
@@ -340,7 +373,10 @@ impl HostedPlan {
         .map_err(|error| error.to_string())
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub fn prepare_offline(
         &self,
         document: &ProjectDocument,
@@ -392,7 +428,10 @@ impl HostedPlan {
     }
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 fn same_binary(left: Option<&ApprovedBinary>, right: Option<&ApprovedBinary>) -> bool {
     match (left, right) {
         (None, None) => true,
@@ -401,7 +440,10 @@ fn same_binary(left: Option<&ApprovedBinary>, right: Option<&ApprovedBinary>) ->
     }
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) fn installed_worker(name: &str) -> Result<std::path::PathBuf, String> {
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
@@ -421,7 +463,10 @@ pub(crate) fn installed_worker(name: &str) -> Result<std::path::PathBuf, String>
     Ok(path)
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 fn initial_state(
     document: &ProjectDocument,
     binding: &HostedBinding,
@@ -437,7 +482,10 @@ fn initial_state(
         .transpose()
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 fn wait_ready(
     control: &mut PluginControl,
     id: PluginId,
@@ -462,7 +510,10 @@ fn wait_ready(
     Err("The plug-in worker did not report ready in time.".into())
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 fn capture_host_state(
     control: &Arc<Mutex<PluginControl>>,
     cancelled: &AtomicBool,
@@ -517,7 +568,10 @@ impl Playback {
         if session.stamp() != approval.stamp {
             return Err("The project changed before the plug-in was approved.".into());
         }
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if approval.plugin_id.binary_format()
             != approval.binary.as_ref().map(ApprovedBinary::format)
         {
@@ -530,7 +584,10 @@ impl Playback {
             },
             id: approval.plugin_id,
             generation: approval.stamp.generation,
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             binary: approval.binary,
         };
         self.install_hosted_consent(session, consent)
@@ -616,7 +673,10 @@ impl Playback {
                     owner: permission.owner,
                     id: permission.id,
                     state,
-                    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                    #[cfg(any(
+                        unix,
+                        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                    ))]
                     binary: permission.binary.clone(),
                 }))
             })
@@ -2074,7 +2134,10 @@ mod hosted_tests {
             track,
             device,
             plugin_id: PluginId::AppleLowPass,
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             binary: None,
         };
         let approved_at = approval.stamp;
@@ -2096,7 +2159,10 @@ mod hosted_tests {
             track,
             device,
             plugin_id: PluginId::AppleLowPass,
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             binary: None,
         };
         assert!(playback.approve_hosted(&session, stale).is_err());
@@ -2106,10 +2172,9 @@ mod hosted_tests {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     #[test]
     #[ignore = "requires the self-built VST3 note fixture and installed scan/host workers"]
@@ -2214,10 +2279,9 @@ mod hosted_tests {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     #[test]
     #[ignore = "requires self-built NDMS VST2/VST3 fixtures and sibling ndms-plugin-host"]

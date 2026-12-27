@@ -269,7 +269,10 @@ unsafe fn get_state(
                 copy_state(state.as_bytes(), out, capacity)
             });
         }
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         super::rack_editor::capture_rack(engine, track, device.max(-1));
         let read = || {
             let document = engine.document();
@@ -896,7 +899,10 @@ pub extern "C" fn nota_plugin_param_id(
     )
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) fn normalized(native: f32, info: &ndms_plugins::ParameterInfo) -> f32 {
     if info.max > info.min {
         ((native - info.min) / (info.max - info.min)).clamp(0.0, 1.0)

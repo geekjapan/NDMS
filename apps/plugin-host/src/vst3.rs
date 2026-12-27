@@ -23,6 +23,8 @@ use plughost_formats::{
     HostedPlugin,
     vst3::{Module, Plugin},
 };
+#[cfg(all(windows, target_arch = "aarch64"))]
+use plughost_formats_winarm as plughost_formats;
 
 use plughost_formats::EditorView;
 

@@ -435,7 +435,10 @@ pub unsafe extern "C" fn nota_rackdev_chain_device_get_state(
     capacity: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         {
             use crate::plugin_host::rack_editor::{Target, capture_leaf};
             capture_leaf(

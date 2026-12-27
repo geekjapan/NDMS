@@ -2,7 +2,11 @@
 // Editor key and diagnostic contracts adapted from Nota's EditorKeys and EngineAutomationWrite.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-#[cfg(any(test, unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -26,11 +30,19 @@ struct Keys {
 static KEYS: LazyLock<Mutex<Keys>> = LazyLock::new(Default::default);
 
 /// The worker's delivery lease supplies releases even when its process exits unexpectedly.
-#[cfg(any(test, unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[derive(Default)]
 pub(crate) struct EditorLease(BTreeMap<i32, usize>);
 
-#[cfg(any(test, unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 impl EditorLease {
     pub(crate) fn deliver(&mut self, events: Vec<EditorKeyEvent>) {
         let Ok(mut keys) = KEYS.lock() else { return };
@@ -65,14 +77,21 @@ impl EditorLease {
     }
 }
 
-#[cfg(any(test, unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 impl Drop for EditorLease {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) fn claims() -> Vec<i32> {
     KEYS.lock()
         .map_or_else(|_| Vec::new(), |keys| keys.claimed.clone())
@@ -199,14 +218,14 @@ pub extern "C" fn nota_engine_plugin_automation_selftest(engine: *mut NotaEngine
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
-    all(windows, target_arch = "x86_64")
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 mod sleep;
 
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
-    all(windows, target_arch = "x86_64")
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_plugin_editor_sleep_selftest(catalog_index: i32) -> i32 {

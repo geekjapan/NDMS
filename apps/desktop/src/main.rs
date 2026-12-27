@@ -200,10 +200,9 @@ enum Action {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     MasterHostedApproval {
         stamp: ndms_session::Stamp,
@@ -296,10 +295,9 @@ impl Default for McpSettings {
 #[cfg(any(
     target_os = "macos",
     all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ),
-    all(windows, target_arch = "x86_64")
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 struct PendingBinarySelection {
     request: devices_editor::BinarySelection,
@@ -342,10 +340,9 @@ struct Desktop {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     pending_binary: Option<PendingBinarySelection>,
     #[cfg(target_os = "macos")]
@@ -467,10 +464,9 @@ impl Desktop {
             #[cfg(any(
                 target_os = "macos",
                 all(
-                    target_os = "linux",
-                    any(target_arch = "aarch64", target_arch = "x86_64")
-                ),
-                all(windows, target_arch = "x86_64")
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
             ))]
             pending_binary: None,
             #[cfg(target_os = "macos")]
@@ -536,10 +532,9 @@ impl Desktop {
         #[cfg(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         {
             self.pending_binary = None;
@@ -684,10 +679,9 @@ impl Desktop {
                 #[cfg(any(
                     target_os = "macos",
                     all(
-                        target_os = "linux",
-                        any(target_arch = "aarch64", target_arch = "x86_64")
-                    ),
-                    all(windows, target_arch = "x86_64")
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
                 ))]
                 {
                     self.pending_binary = None;
@@ -1125,10 +1119,9 @@ impl Desktop {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     fn tick_binary_selection(&mut self, ctx: &Context) {
         if self.exit_approved {
@@ -1344,10 +1337,9 @@ impl Desktop {
             #[cfg(any(
                 target_os = "macos",
                 all(
-                    target_os = "linux",
-                    any(target_arch = "aarch64", target_arch = "x86_64")
-                ),
-                all(windows, target_arch = "x86_64")
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
             ))]
             Action::MasterHostedApproval {
                 stamp,
@@ -1935,10 +1927,9 @@ impl eframe::App for Desktop {
         #[cfg(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         self.tick_binary_selection(ctx);
     }

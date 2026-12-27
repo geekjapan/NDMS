@@ -98,7 +98,7 @@ def collect(repo, triple, resources):
     dependencies = []
     for key in sorted(packages):
         package = packages[key]
-        if package["source"] is None:
+        if package["source"] is None and package["name"] != "plughost-formats-winarm":
             continue
         record = dependency_files(package, resources)
         if not record["notices"] and key in exact_sources:

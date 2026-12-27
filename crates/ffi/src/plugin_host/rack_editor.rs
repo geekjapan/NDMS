@@ -109,7 +109,11 @@ impl Editors {
         self.active.retain(|_, editor| editor.target.slot.is_some());
     }
 
-    #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        test,
+        target_os = "linux",
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(super) fn discard_binary_effects(&mut self) {
         self.active.retain(|_, editor| {
             editor.target.slot.is_none() || editor.id == PluginId::AppleLowPass
@@ -583,7 +587,10 @@ mod tests {
         assert_eq!(access(e, -1, -1, service), 0);
     }
 
-    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     #[test]
     #[ignore = "opens the approved synthetic VST3 effect fixture's native windows"]
     fn approved_rack_effect_editor_routes_root_and_nested_native_windows() {

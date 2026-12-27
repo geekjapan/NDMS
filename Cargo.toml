@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["crates/vendor/plughost-formats-winarm"]
 members = [
     "apps/cli",
     "apps/desktop",

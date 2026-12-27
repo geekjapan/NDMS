@@ -25,6 +25,8 @@ void nota_event(const NotaEvent *event);
             ("x86_64-unknown-linux-gnu", "T"),
             ("x86_64-w64-windows-gnu", "PE"),
             ("x86_64-pc-windows-msvc", "PE"),
+            ("aarch64-pc-windows-msvc", "PE"),
+            ("aarch64-w64-windows-gnu", "PE"),
         ):
             with self.subTest(target=triple):
                 declared = portable_contract.declare(header, "clang", triple)
@@ -102,6 +104,11 @@ void nota_event(const NotaEvent *event);
             pe[88:90] = b"\x0b\x02"
             binary.write_bytes(pe)
             contract.machine_header(binary, ("x86_64", "windows"))
+            with self.assertRaisesRegex(ValueError, "library machine"):
+                contract.machine_header(binary, ("aarch64", "windows"))
+            pe[68:70] = (0xAA64).to_bytes(2, "little")
+            binary.write_bytes(pe)
+            contract.machine_header(binary, ("aarch64", "windows"))
             pe[87] = 0
             binary.write_bytes(pe)
             with self.assertRaisesRegex(ValueError, "PE DLL"):

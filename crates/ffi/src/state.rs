@@ -243,7 +243,10 @@ pub(crate) struct Engine {
     pub(crate) twin_editors: HashMap<u64, crate::track_instrument::twin::Editor>,
     pub(crate) mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache,
     pub(crate) runtime: crate::runtime::Runtime,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) hosted: crate::plugin_host::Runtime,
     pub(crate) custom: crate::custom::CustomState,
     pub(crate) preset_tags: crate::custom::PresetTags,
@@ -309,7 +312,10 @@ impl Engine {
             twin_editors: HashMap::new(),
             mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache::default(),
             runtime: crate::runtime::Runtime::default(),
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             hosted: Default::default(),
             custom: crate::custom::CustomState::default(),
             preset_tags: crate::custom::PresetTags::default(),
@@ -332,7 +338,10 @@ impl Engine {
         let Some(revision) = self.revision.checked_add(1) else {
             return;
         };
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         self.stop_hosted_output();
         let next_take = self.next_take_id;
         let next_cv = self.next_cv_id;
@@ -1196,7 +1205,10 @@ impl Engine {
             .has_output()
             .then(|| self.routing_activity_plan());
         let track_ids = self.ordered_track_ids();
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         let incompatible = self.hosted_live_incompatible();
         self.runtime.publish_graph(
             crate::runtime::GraphSources {
@@ -1204,7 +1216,10 @@ impl Engine {
                 overrides: &overrides,
                 warp_build: &self.warp_build,
                 track_ids: &track_ids,
-                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
                 hosted: Some(crate::runtime::HostedSources {
                     runtime: &mut self.hosted,
                     routing: &self.routing_identities,
@@ -2289,7 +2304,10 @@ impl Engine {
             .runtime
             .has_output()
             .then(|| self.routing_activity.prepare(&routing, ids));
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         let incompatible = self.hosted_live_incompatible();
         self.runtime.publish_graph(
             crate::runtime::GraphSources {
@@ -2297,7 +2315,10 @@ impl Engine {
                 overrides: &overrides,
                 warp_build: &self.warp_build,
                 track_ids: ids,
-                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
                 hosted: Some(crate::runtime::HostedSources {
                     runtime: &mut self.hosted,
                     routing: &routing,
@@ -2355,7 +2376,10 @@ impl Engine {
         self.document = document;
         self.cv_identities = Arc::new(cv);
         self.routing_identities = Arc::new(routing);
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         self.hosted
             .reconcile_rack_hosts(&self.routing_identities, ids);
         self.rack_grains = Arc::new(grains);
@@ -3120,7 +3144,10 @@ impl Engine {
         result
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn hosted_nodes_active(&self) -> bool {
         if !self.hosted.has_approved_hosts() {
             return false;
@@ -3130,7 +3157,10 @@ impl Engine {
             .has_current_nodes(&self.document, &self.routing_identities, &tracks)
     }
 
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     pub(crate) fn hosted_nodes_active(&self) -> bool {
         false
     }
@@ -3197,7 +3227,10 @@ impl Engine {
             return Ok(());
         }
         let loop_landing = crate::transport::loop_landing(self, &self.tempo);
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if self.hosted_nodes_active() {
             let document = self.playback_document()?;
             if self.runtime.running()

@@ -14,30 +14,55 @@ use crate::guarded;
 mod catalog;
 pub(crate) mod device;
 mod parameter;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) mod rack_editor;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 mod rack_instrument;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 mod runtime;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) use device::normalized as normalized_stock_value;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) use runtime::Runtime;
 #[cfg(target_os = "macos")]
 pub(crate) use runtime::stock_diagnostic_host;
 
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) use rack_instrument::rack_diagnostic_host;
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) fn catalog_rack_effect(index: i32) -> Option<ndms_plugins::PluginId> {
     let entry = catalog::entry(index)?;
     (!entry.instrument).then_some(())?;
     entry.identifier.parse().ok()
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) fn catalog_rack_instrument(index: i32) -> Option<ndms_plugins::PluginId> {
     let entry = catalog::entry(index)?;
     entry.instrument.then_some(())?;

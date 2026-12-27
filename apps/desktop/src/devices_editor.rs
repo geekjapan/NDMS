@@ -14,10 +14,9 @@ mod parameters;
 #[cfg(any(
     target_os = "macos",
     all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ),
-    all(windows, target_arch = "x86_64")
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 mod plugins;
 mod racks;
@@ -33,17 +32,19 @@ pub(crate) struct HostedApproval {
     pub(crate) track: TrackId,
     pub(crate) device: DeviceId,
     pub(crate) plugin_id: ndms_plugins::PluginId,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) binary: Option<ndms_plugins::ApprovedBinary>,
 }
 
 #[cfg(any(
     target_os = "macos",
     all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ),
-    all(windows, target_arch = "x86_64")
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BinarySelection {
@@ -66,10 +67,9 @@ pub(crate) struct DeviceEditor {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     plugins: plugins::PluginInspector,
 }
@@ -97,10 +97,9 @@ struct Card<'a> {
 #[cfg(not(any(
     target_os = "macos",
     all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ),
-    all(windows, target_arch = "x86_64")
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 )))]
 impl DeviceEditor {
     pub(crate) const MCP_PLUGINS_AVAILABLE: bool = false;
@@ -194,19 +193,17 @@ impl DeviceEditor {
         #[cfg(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         return self.plugins.poll(ctx, session);
         #[cfg(not(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         )))]
         {
             let _ = (ctx, session);
@@ -246,19 +243,17 @@ impl DeviceEditor {
         #[cfg(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         self.plugins.confirm_processing(approval);
         #[cfg(not(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         )))]
         let _ = approval;
     }
@@ -267,19 +262,17 @@ impl DeviceEditor {
         #[cfg(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         return self.plugins.take_approval();
         #[cfg(not(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         )))]
         None
     }
@@ -287,10 +280,9 @@ impl DeviceEditor {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     pub(crate) fn take_binary_selection_request(&mut self) -> Option<BinarySelection> {
         self.plugins.take_binary_selection_request()
@@ -299,10 +291,9 @@ impl DeviceEditor {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     pub(crate) fn set_binary_candidate(
         &mut self,
@@ -429,10 +420,9 @@ impl DeviceEditor {
                         #[cfg(any(
                             target_os = "macos",
                             all(
-                                target_os = "linux",
-                                any(target_arch = "aarch64", target_arch = "x86_64")
-                            ),
-                            all(windows, target_arch = "x86_64")
+                                any(windows, target_os = "linux"),
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
                         ))]
                         if stage == DeviceKind::Audio {
                             self.plugins
@@ -548,20 +538,18 @@ impl DeviceEditor {
                 #[cfg(any(
                     target_os = "macos",
                     all(
-                        target_os = "linux",
-                        any(target_arch = "aarch64", target_arch = "x86_64")
-                    ),
-                    all(windows, target_arch = "x86_64")
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
                 ))]
                 let can_activate =
                     !plugin || !bypassed || self.plugins.processing_allowed(chain.session, card);
                 #[cfg(not(any(
                     target_os = "macos",
                     all(
-                        target_os = "linux",
-                        any(target_arch = "aarch64", target_arch = "x86_64")
-                    ),
-                    all(windows, target_arch = "x86_64")
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
                 )))]
                 let can_activate = !plugin || !bypassed;
                 let bypass_response = ui
@@ -623,10 +611,9 @@ impl DeviceEditor {
                 #[cfg(any(
                     target_os = "macos",
                     all(
-                        target_os = "linux",
-                        any(target_arch = "aarch64", target_arch = "x86_64")
-                    ),
-                    all(windows, target_arch = "x86_64")
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
                 ))]
                 if plugins::supported(card) {
                     self.plugins.show(ui, chain.session, chain.track, card);
@@ -832,10 +819,9 @@ fn card_name(card: Card<'_>) -> String {
     #[cfg(any(
         target_os = "macos",
         all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(windows, target_arch = "x86_64")
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     if plugins::plugin_id(card) == Some(ndms_plugins::PluginId::AppleLowPass) {
         return "Apple Lowpass".into();
@@ -1053,10 +1039,9 @@ fn sidechain(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<C
 #[cfg(any(
     target_os = "macos",
     all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ),
-    all(windows, target_arch = "x86_64")
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 pub(crate) fn read_hosted_state(
     doc: &ndms_project::ProjectDocument,

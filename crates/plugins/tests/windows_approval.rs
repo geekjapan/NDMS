@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use ndms_plugins::{BinaryFormat, StagedBinary};
 use std::{fs, path::Path};
@@ -51,8 +51,16 @@ fn rejects_hardlink_routes_and_snapshot_tampering() {
 fn approved_bundle_names_a_bounded_windows_module() {
     let root = tempfile::tempdir().unwrap();
     let bundle = root.path().join("synth.vst3");
-    let architecture = bundle.join("Contents").join("x86_64-win");
+    let (folder, other) = if cfg!(target_arch = "aarch64") {
+        ("arm64-win", "x86_64-win")
+    } else {
+        ("x86_64-win", "arm64-win")
+    };
+    let architecture = bundle.join("Contents").join(folder);
     fs::create_dir_all(&architecture).unwrap();
+    let wrong = bundle.join("Contents").join(other);
+    fs::create_dir_all(&wrong).unwrap();
+    fs::write(wrong.join("synth.vst3"), b"other architecture").unwrap();
     assert!(StagedBinary::stage(BinaryFormat::Vst3, &bundle).is_err());
     fs::write(architecture.join("synth.vst3"), b"synthetic").unwrap();
     let approval = StagedBinary::stage(BinaryFormat::Vst3, &bundle)
@@ -64,7 +72,7 @@ fn approved_bundle_names_a_bounded_windows_module() {
                 .validate_for_launch()
                 .unwrap()
                 .join("Contents")
-                .join("x86_64-win")
+                .join(folder)
                 .join("synth.vst3")
         )
         .unwrap(),

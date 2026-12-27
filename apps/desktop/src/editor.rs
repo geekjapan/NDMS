@@ -77,6 +77,15 @@ struct NoteDrag {
 }
 
 impl Editor {
+    pub(crate) fn is_floating(&self) -> bool {
+        self.floating
+    }
+
+    fn cancel_gestures(&mut self) {
+        self.drag = None;
+        self.warp_drag = None;
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -86,13 +95,12 @@ impl Editor {
         selection: Option<Selection>,
         position: f64,
     ) -> Vec<Command> {
+        let commands = self.content(ui, session, song, assets, selection, position);
         if self.floating {
-            if ui.button("Dock clip editor").clicked() {
-                self.floating = false;
-            }
+            self.cancel_gestures();
             return Vec::new();
         }
-        self.content(ui, session, song, assets, selection, position)
+        commands
     }
 
     pub(crate) fn detached(
@@ -104,10 +112,11 @@ impl Editor {
         selection: Option<Selection>,
         position: f64,
     ) -> Vec<Command> {
-        let mut open = self.floating;
-        if !open {
+        if !self.floating {
             return Vec::new();
         }
+        let mut open = true;
+        let mut dock = false;
         let mut commands = Vec::new();
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("detached-clip-editor"),
@@ -116,25 +125,32 @@ impl Editor {
                 .with_inner_size([685.0, 280.0])
                 .with_min_inner_size([390.0, 180.0]),
             |ctx, class| {
+                let content = |ui: &mut Ui| {
+                    dock = ui.button("Dock clip editor").clicked();
+                    if !dock {
+                        commands = self.content(ui, session, song, assets, selection, position);
+                    }
+                };
                 if class == egui::ViewportClass::Embedded {
                     egui::Window::new("Clip editor")
                         .id(egui::Id::new("detached-clip-editor"))
                         .open(&mut open)
                         .default_size(vec2(685.0, 280.0))
                         .min_width(390.0)
-                        .show(ctx, |ui| {
-                            commands = self.content(ui, session, song, assets, selection, position);
-                        });
+                        .show(ctx, content);
                 } else if ctx.input(|input| input.viewport().close_requested()) {
                     open = false;
                 } else {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        commands = self.content(ui, session, song, assets, selection, position);
-                    });
+                    egui::CentralPanel::default().show(ctx, content);
                 }
             },
         );
-        self.floating = open;
+        if !open || dock {
+            self.floating = false;
+            self.cancel_gestures();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return Vec::new();
+        }
         commands
     }
 
@@ -2646,6 +2662,146 @@ mod tests {
                 clip: Some(0)
             })
         );
+    }
+
+    #[test]
+    fn detached_piano_roll_follows_clip_and_returns_to_dock() {
+        use crate::{Action, Desktop};
+        use egui::accesskit::{Action as AccessAction, ActionRequest, NodeId};
+
+        fn control(output: &egui::FullOutput, label: &str) -> Option<NodeId> {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find_map(|(id, node)| {
+                    (node.supports_action(AccessAction::Click)
+                        && node.label().or(node.value()).map(str::trim_end) == Some(label))
+                    .then_some(*id)
+                })
+        }
+
+        fn activate(output: &egui::FullOutput, label: &str) -> Event {
+            Event::AccessKitActionRequest(ActionRequest {
+                target: control(output, label).unwrap_or_else(|| panic!("Missing {label:?}")),
+                action: AccessAction::Click,
+                data: None,
+            })
+        }
+
+        fn shows(output: &egui::FullOutput, label: &str, min_x: f32) -> bool {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Text(text)
+                    if text.galley.text() == label && text.pos.x >= min_x)
+            })
+        }
+
+        let (fixture, ctx) = fixture();
+        ctx.set_embed_viewports(true);
+        ctx.enable_accesskit();
+        let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        app.show_mixer = false;
+        app.replace(fixture.document().clone(), &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let from = session.track_id(0).unwrap();
+        let to = session.track_id(1).unwrap();
+        let clip = session.clip_id(from, ClipKind::Midi, 0).unwrap();
+
+        let frame = |app: &mut Desktop, events| {
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 850.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx, &mut actions),
+            );
+            assert!(
+                output
+                    .viewport_output
+                    .keys()
+                    .all(|id| *id == egui::ViewportId::ROOT)
+            );
+            for action in actions {
+                app.dispatch(action, &ctx);
+            }
+            output
+        };
+
+        let output = frame(&mut app, vec![]);
+        frame(&mut app, vec![activate(&output, "MIDI clip")]);
+        let output = frame(&mut app, vec![]);
+        frame(&mut app, vec![activate(&output, "Open clip editor")]);
+        let output = frame(&mut app, vec![]);
+        assert!(shows(&output, "First / MIDI clip", 0.0));
+        frame(&mut app, vec![activate(&output, "Float")]);
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        assert!(control(&output, "Close window").is_some());
+        assert!(
+            control(&output, "Close dock").is_none(),
+            "floating editor leaves the dock open in the main window"
+        );
+
+        app.dispatch(
+            Action::Commands(vec![Command::MoveClip {
+                clip,
+                track: to,
+                start_beat: 2.0,
+            }]),
+            &ctx,
+        );
+        let output = frame(&mut app, vec![]);
+        assert!(shows(&output, "Second / MIDI clip", 0.0));
+        assert!(
+            shows(&output, "Second", 1026.0),
+            "Inspector tracks the moved clip"
+        );
+        assert!(
+            shows(&output, "3.00", 1026.0),
+            "Inspector shows the new start beat"
+        );
+        app.dispatch(Action::SelectTrack(to), &ctx);
+        let output = frame(&mut app, vec![]);
+        assert!(shows(&output, "Select a clip in the arrangement.", 0.0));
+        assert!(!shows(&output, "Second / MIDI clip", 0.0));
+        frame(&mut app, vec![activate(&output, "Dock clip editor")]);
+        let output = frame(&mut app, vec![]);
+        assert!(control(&output, "Close dock").is_some());
+        assert!(control(&output, "Close window").is_none());
+
+        frame(&mut app, vec![activate(&output, "MIDI clip")]);
+        let output = frame(&mut app, vec![]);
+        frame(&mut app, vec![activate(&output, "Float")]);
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        frame(
+            &mut app,
+            vec![
+                activate(&output, "Add note"),
+                activate(&output, "Close window"),
+            ],
+        );
+        let output = frame(&mut app, vec![]);
+        assert!(shows(&output, "Second / MIDI clip", 0.0));
+        assert!(control(&output, "Close dock").is_some());
+        assert!(control(&output, "Close window").is_none());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+        frame(&mut app, vec![activate(&output, "Float")]);
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        app.exit_approved = true;
+        let output = frame(&mut app, vec![activate(&output, "Add note")]);
+        assert!(control(&output, "Close window").is_none());
+        assert!(control(&output, "Close dock").is_none());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     }
 
     #[test]

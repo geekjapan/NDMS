@@ -39,11 +39,17 @@ pub(crate) struct GraphSources<'a> {
     pub(crate) overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
     pub(crate) warp_build: &'a crate::warp_auto::build::WarpBuild,
     pub(crate) track_ids: &'a [i32],
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) hosted: Option<HostedSources<'a>>,
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) struct HostedSources<'a> {
     pub(crate) runtime: &'a mut crate::plugin_host::Runtime,
     pub(crate) routing: &'a crate::tracks::identity::RoutingIdentities,
@@ -57,7 +63,10 @@ impl GraphSources<'_> {
         config: &OutputConfig,
     ) -> Result<(Renderer, crate::warp_auto::build::Provider), NotaResult> {
         let mut provider = self.warp_build.provider(config.sample_rate);
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some(hosted) = self.hosted.as_mut()
             && hosted
                 .runtime
@@ -657,7 +666,10 @@ impl Runtime {
                 overrides,
                 warp_build,
                 track_ids,
-                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
                 hosted: None,
             },
             Some(routing_activity),
@@ -796,7 +808,10 @@ impl Runtime {
                     overrides: &BTreeMap::new(),
                     warp_build,
                     track_ids: &[],
-                    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                    #[cfg(any(
+                        unix,
+                        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                    ))]
                     hosted: None,
                 },
                 routing_activity,
@@ -885,9 +900,15 @@ fn submit_live_midi(
 }
 
 fn renderer_has_hosted(renderer: &Renderer) -> bool {
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     return renderer.hosted_telemetry().inserts != 0;
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     {
         let _ = renderer;
         false
@@ -895,7 +916,10 @@ fn renderer_has_hosted(renderer: &Renderer) -> bool {
 }
 
 impl Engine {
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn hosted_live_incompatible(&self) -> bool {
         self.freeze.has_frozen()
             || self.freeze.capture_track().is_some()
@@ -903,7 +927,10 @@ impl Engine {
             || self.recording.monitor.enabled()
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn stop_failed_hosted_output(&mut self) {
         let Some(output) = self.runtime.output.as_mut() else {
             return;
@@ -925,7 +952,10 @@ impl Engine {
         }
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn stop_hosted_output(&mut self) {
         if self.hosted.has_approved_hosts() && self.runtime.has_output() {
             self.stop_transport();
@@ -941,7 +971,10 @@ impl Engine {
         let playing = self.playing();
         let routing_activity = self.routing_activity_plan();
         let track_ids = self.ordered_track_ids();
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         let incompatible = self.hosted_live_incompatible();
         if let Err(error) = self.runtime.start(
             GraphSources {
@@ -949,7 +982,10 @@ impl Engine {
                 overrides: &overrides,
                 warp_build: &self.warp_build,
                 track_ids: &track_ids,
-                #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
                 hosted: Some(HostedSources {
                     runtime: &mut self.hosted,
                     routing: &self.routing_identities,

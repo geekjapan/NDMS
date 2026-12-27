@@ -59,16 +59,28 @@ pub(crate) fn renderer(
         .then(|| without_frozen_inserts(doc, &frozen))
         .transpose()?;
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     let mut hosted = hosted;
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     let hosted_mixer_doc = hosted.mixer_document(mixer_doc.as_ref().unwrap_or(doc))?;
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     let processing_doc = hosted_mixer_doc
         .as_ref()
         .or(mixer_doc.as_ref())
         .unwrap_or(doc);
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     let processing_doc = mixer_doc.as_ref().unwrap_or(doc);
 
     let mut audio_by_path = AudioLoader::new(streaming);
@@ -118,7 +130,10 @@ pub(crate) fn renderer(
                     "arrangement audio on an instrument track",
                 ));
             }
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             let (plugin, rack_hosts) = {
                 let address = ndms_mixer::EffectId {
                     node: ndms_mixer::NodeId::Track(index),
@@ -126,7 +141,10 @@ pub(crate) fn renderer(
                 };
                 (hosted.take(address), hosted.take_rack(address))
             };
-            #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+            #[cfg(not(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
             let rack_hosts = ndms_racks::RackHosts::default();
             let prepare_instrument = || {
                 TrackInstrument::prepare(
@@ -139,12 +157,18 @@ pub(crate) fn renderer(
                     (index, rack_hosts),
                 )
             };
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             let instrument = match plugin {
                 Some(hosted) => TrackInstrument::Hosted(Box::new(hosted)),
                 None => prepare_instrument()?,
             };
-            #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+            #[cfg(not(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
             let instrument = prepare_instrument()?;
             let automation = crate::instrument_automation::InstrumentAutomation::prepare(
                 doc,

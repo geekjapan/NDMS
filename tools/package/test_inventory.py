@@ -4,8 +4,33 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from inventory import sha256, supplement_notices
+from inventory import collect, sha256, supplement_notices
+
+
+class LocalDependencyTest(unittest.TestCase):
+    def test_windows_arm_host_carries_upstream_licenses(self):
+        root = Path(__file__).resolve().parents[2]
+        name = "plughost-formats-winarm"
+        crate = root / "crates/vendor" / name
+        package = {
+            "name": name,
+            "version": "0.6.2",
+            "source": None,
+            "license": "MIT OR Apache-2.0",
+            "repository": "https://github.com/emulette/plughost",
+            "manifest_path": str(crate / "Cargo.toml"),
+        }
+        metadata = json.dumps({"packages": [package]})
+        with tempfile.TemporaryDirectory() as out, patch(
+            "inventory.text", side_effect=[metadata, f"{name} v0.6.2"]
+        ):
+            [record] = collect(root, "aarch64-pc-windows-msvc", Path(out))
+            copied = {Path(p).name: sha256(Path(out) / p) for p in record["notices"]}
+            self.assertEqual(copied, {
+                file: sha256(crate / file) for file in ("LICENSE-APACHE", "LICENSE-MIT")
+            })
 
 
 class SupplementNoticesTest(unittest.TestCase):

@@ -103,7 +103,10 @@ pub unsafe extern "C" fn nota_device_get_state(
         return 0;
     }
     access(handle, 0, 0, |engine| {
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         crate::plugin_host::rack_editor::capture_rack(engine, track, index);
         let doc = engine.document();
         let bytes = node_index(engine, track)

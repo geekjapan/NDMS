@@ -31,7 +31,10 @@ impl ExportRenderer for Renderer {
     }
 
     fn validate_for_export(&self) -> Result<(), RenderError> {
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if self.hosted_telemetry().inserts != 0 {
             return Err(RenderError::Unsupported {
                 location: "Offline output".into(),
@@ -64,7 +67,10 @@ impl ExportRenderer for ParallelOfflineRenderer {
     }
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 impl ExportRenderer for ndms_engine::HostedOfflineRenderer {
     fn sample_rate(&self) -> u32 {
         ndms_engine::HostedOfflineRenderer::sample_rate(self)

@@ -22,9 +22,10 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.top(ctx, actions);
         self.footer(ctx, actions);
-        if self.workspace.is_some() {
+        if let Some(workspace) = &self.workspace {
+            let clip_docked = self.editor_visible && !workspace.editor.is_floating();
             self.transport(ctx, actions);
-            if self.editor_visible {
+            if clip_docked {
                 self.clip_dock(ctx, actions);
             } else if self.show_mixer && !self.detached {
                 self.mixer_dock(ctx, actions);
@@ -796,6 +797,9 @@ impl Desktop {
     }
 
     fn floating_clip_editor(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if self.exit_approved {
+            return;
+        }
         let workspace = self
             .workspace
             .as_mut()

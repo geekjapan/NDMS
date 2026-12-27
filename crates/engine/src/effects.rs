@@ -27,7 +27,10 @@ use crate::{
     prepare::custom_device,
     rack,
 };
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use crate::{HostedTelemetry, hosted::HostedProcessor};
 
 const SAMPLE_TOLERANCE: f64 = 1e-7;
@@ -37,7 +40,10 @@ enum Insert {
     Leaf(Effect),
     Rack(Box<AudioRack>),
     Custom(Box<CustomDevice>),
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     Hosted(Box<HostedProcessor>),
 }
 
@@ -47,7 +53,10 @@ impl Insert {
             Self::Leaf(leaf) => leaf.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack) => rack.latency_frames(),
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(hosted) => hosted.latency_frames(),
         }
     }
@@ -58,7 +67,10 @@ impl Insert {
             Self::Custom(custom) => {
                 tail_without_latency(custom.tail_frames(), custom.latency_frames())
             }
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(_) => 0,
             Self::Rack(rack) => tail_without_latency(rack.tail_frames(), rack.latency_frames()),
         }
@@ -69,7 +81,10 @@ impl Insert {
             Self::Leaf(leaf) => leaf.supports_parameter(index),
             Self::Custom(custom) => custom.supports_parameter(index),
             Self::Rack(rack) => rack.supports_parameter(index),
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(_) => false,
         }
     }
@@ -79,7 +94,10 @@ impl Insert {
             Self::Leaf(leaf) => leaf.set_parameter(index, value),
             Self::Custom(custom) => custom.set_parameter(index, value),
             Self::Rack(rack) => rack.set_parameter(index, value),
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(_) => unreachable!("validated hosted automation"),
         }
     }
@@ -89,7 +107,10 @@ impl Insert {
             Self::Leaf(leaf) => leaf.process(frames, context),
             Self::Custom(custom) => custom.process(frames, context),
             Self::Rack(rack) => rack.process(frames, context),
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(hosted) => hosted.process(frames, context.start_frame, &[]),
         }
     }
@@ -99,7 +120,10 @@ impl Insert {
             Self::Leaf(leaf) => leaf.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(hosted) => hosted.reset(),
         }
     }
@@ -435,9 +459,15 @@ impl Effects {
             (&mut hosted, custom, &mut applied_rack_parameters),
             &mut midi_keys,
         )?;
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         hosted.reject_unused_racks()?;
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if !hosted.is_empty() {
             return Err(RenderError::InvalidSetting(
                 "unused hosted insert endpoints".into(),
@@ -569,7 +599,10 @@ impl Effects {
             .all(Option::is_none)
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn hosted_telemetry(&self) -> HostedTelemetry {
         let mut total = HostedTelemetry::default();
         for insert in self.tracks.iter().flatten().chain(&self.master).flatten() {
@@ -582,12 +615,18 @@ impl Effects {
         total
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn has_realtime_hosted(&self) -> bool {
         self.hosted_telemetry().inserts != 0
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn take_hosted_error(&mut self) -> Option<ndms_plugins::PluginError> {
         self.tracks
             .iter_mut()
@@ -778,7 +817,10 @@ impl Effects {
                 };
             }
         }
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Insert::Hosted(hosted) = effect {
             hosted.process(frames, start, &[]);
             return false;
@@ -1046,7 +1088,10 @@ fn prepare_insert(
     }
     let kind = integer(device, "builtinKind", 0, location)?;
     if kind < 0 {
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if let Some(hosted) = _hosted.take(id) {
             return Ok(Some(Insert::Hosted(Box::new(hosted))));
         }
@@ -1126,7 +1171,10 @@ fn prepare_insert(
             sample_rate,
             max_block: MIX_FRAMES,
         };
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         let hosts = {
             let rack = _hosted.take_rack(id);
             if !rack.instruments.is_empty() {
@@ -1137,7 +1185,10 @@ fn prepare_insert(
             }
             rack.effects
         };
-        #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+        #[cfg(not(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        )))]
         let hosts = ndms_racks::HostedEffects::new();
         let rack = AudioRack::prepare_with_hosted(&state, spec, hosts)
             .map_err(|source| rack::error(location, source))?;
@@ -1221,7 +1272,10 @@ fn validate_automation(
         };
         let location = format!("{location}, insert {}", slot + 1);
         if lane["target"].as_i64() == Some(3) {
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             if matches!(effect, Insert::Hosted(_)) {
                 continue;
             }

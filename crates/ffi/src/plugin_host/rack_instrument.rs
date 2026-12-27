@@ -2,7 +2,11 @@
 
 use std::ffi::{CStr, c_char};
 use std::path::Path;
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +23,11 @@ use crate::{NotaEngine, NotaResult, change};
 const TIMEOUT: Duration = Duration::from_secs(2);
 static NEXT_SELECTION: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 static DIAGNOSTIC_EFFECT: Mutex<Option<Weak<Approved>>> = Mutex::new(None);
 
 /// Receipt for one pending VST3 rack plugin selection on this engine.
@@ -30,7 +38,11 @@ pub struct RackInstrumentSelection {
     pub digest: [u8; 32],
 }
 
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub type RackEffectSelection = RackInstrumentSelection;
 
 struct Pending {
@@ -151,7 +163,11 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
         };
         let _host = approved.open::<INSTRUMENT>(rate, &[], false)?;
         let approved = Arc::new(approved);
-        #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            test,
+            target_os = "linux",
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         {
             super::catalog::remember_verified_vst3(&_host.info().descriptor)?;
         }
@@ -159,7 +175,11 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
     }
 
     fn install(&mut self, approved: Arc<Approved>) -> Result<(), NotaResult> {
-        #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            test,
+            target_os = "linux",
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if !INSTRUMENT {
             let mut diagnostic = DIAGNOSTIC_EFFECT.lock().map_err(|_| NotaResult::Unknown)?;
             *diagnostic = Some(Arc::downgrade(&approved));
@@ -316,7 +336,11 @@ pub extern "C" fn ndms_pluginhost_revoke_rack_instrument(engine: *mut NotaEngine
 ///
 /// # Safety
 /// The paths and ID are NUL-terminated UTF-8. The output points to a writable receipt.
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ndms_pluginhost_stage_rack_effect(
     engine: *mut NotaEngine,
@@ -337,7 +361,11 @@ pub unsafe extern "C" fn ndms_pluginhost_stage_rack_effect(
 ///
 /// # Safety
 /// The ID is NUL-terminated UTF-8. The receipt points to a readable selection.
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ndms_pluginhost_approve_rack_effect(
     engine: *mut NotaEngine,
@@ -357,7 +385,11 @@ pub unsafe extern "C" fn ndms_pluginhost_approve_rack_effect(
     })
 }
 
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn ndms_pluginhost_cancel_rack_effect_selection(
     engine: *mut NotaEngine,
@@ -368,7 +400,11 @@ pub extern "C" fn ndms_pluginhost_cancel_rack_effect_selection(
     })
 }
 
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn ndms_pluginhost_revoke_rack_effect(engine: *mut NotaEngine) -> NotaResult {
     change(engine, |engine| {
@@ -382,7 +418,11 @@ pub extern "C" fn ndms_pluginhost_revoke_rack_effect(engine: *mut NotaEngine) ->
     })
 }
 
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(crate) fn rack_diagnostic_host(catalog_index: i32) -> Option<PluginHost> {
     let id = super::catalog_rack_effect(catalog_index)?;
     let grant = DIAGNOSTIC_EFFECT.lock().ok()?.as_ref()?.upgrade()?;

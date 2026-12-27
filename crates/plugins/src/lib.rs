@@ -11,22 +11,37 @@ pub mod automation;
 
 #[cfg(unix)]
 mod approval;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "approval/windows.rs"]
 mod approval;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[doc(hidden)]
 pub use approval::WorkerExecutable;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub use approval::{ApprovedBinary, StagedBinary};
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 mod client;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 mod playback;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub use client::{PluginHost, probe, probe_binary, scan, scan_binary};
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub use playback::{
     PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
     start_binary_playback_for_callback, start_playback, start_playback_for_callback,
@@ -35,11 +50,17 @@ pub use playback::{
 #[doc(hidden)]
 mod editor_keys;
 pub use editor_keys::{EditorKeyEvent, EditorKeyRouter, MAX_EDITOR_KEYS, editor_key_token};
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 mod processing_observer;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub use processing_observer::ProcessingObserver;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod windows_support;
 pub mod wire;
 

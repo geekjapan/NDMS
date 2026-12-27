@@ -53,10 +53,9 @@ pub fn pick_bundle(parent: Option<&Path>, language: Language) -> Option<PathBuf>
 #[cfg(any(
     target_os = "macos",
     all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ),
-    all(windows, target_arch = "x86_64")
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 pub fn pick_plugin_binary(format: ndms_plugins::BinaryFormat) -> Option<PathBuf> {
     use ndms_plugins::BinaryFormat;
@@ -234,7 +233,10 @@ impl ExportJob {
                         )
                     }
                     Some(plan) if plan.is_active() => {
-                        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+                        #[cfg(any(
+                            unix,
+                            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                        ))]
                         {
                             mode.write_with(
                                 &document,
@@ -244,7 +246,10 @@ impl ExportJob {
                                 |doc, rate| plan.prepare_offline(doc, rate, &worker_cancel),
                             )
                         }
-                        #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+                        #[cfg(not(any(
+                            unix,
+                            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                        )))]
                         {
                             Err(ExportError::Invalid(
                                 "Hosted plug-in export is unavailable on this platform.",

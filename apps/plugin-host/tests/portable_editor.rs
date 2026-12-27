@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![cfg(any(
-    all(windows, target_arch = "x86_64"),
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
+#![cfg(all(
+    any(windows, target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
 use ndms_plugins::{BLOCK_FRAMES, BinaryFormat, PluginHost, PluginId, StagedBinary};

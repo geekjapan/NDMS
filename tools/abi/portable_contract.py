@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Audit static C declarations, layouts and exports on Linux and Windows x64."""
+"""Audit static C declarations, layouts and exports on 64-bit Linux and Windows."""
 
 import argparse
 import json
@@ -112,6 +112,7 @@ def main(argv=None):
             ("aarch64", "linux"),
             ("x86_64", "linux"),
             ("x86_64", "windows"),
+            ("aarch64", "windows"),
         }:
             raise ValueError(f"unsupported portable ABI target: {args.target}")
         digest = contract.sha256(args.library)

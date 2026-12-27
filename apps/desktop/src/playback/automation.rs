@@ -5,7 +5,10 @@ use ndms_session::ProjectSession;
 
 use super::Playback;
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use super::{HostedBinding, HostedEffect, HostedOwner, PluginInfo, resolve_consent, same_binary};
 
 impl Playback {
@@ -13,13 +16,19 @@ impl Playback {
         &self,
         session: &ProjectSession,
     ) -> Vec<ApprovedHostedAutomation> {
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if self.snapshot.is_some_and(|snapshot| {
             snapshot.hosted_unavailable != 0 || snapshot.closed || snapshot.faulted
         }) {
             return Vec::new();
         }
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         return self
             .hosted_workers
             .iter()
@@ -39,7 +48,10 @@ impl Playback {
                 worker.automation.clone()
             })
             .collect();
-        #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+        #[cfg(not(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        )))]
         {
             let _ = session;
             Vec::new()
@@ -47,7 +59,10 @@ impl Playback {
     }
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(super) fn approved_parameters(
     binding: &HostedBinding,
     info: &PluginInfo,
@@ -89,10 +104,9 @@ impl Playback {
         #[cfg(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         {
             let entries: Vec<_> =
@@ -139,10 +153,9 @@ impl Playback {
         #[cfg(not(any(
             target_os = "macos",
             all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ),
-            all(windows, target_arch = "x86_64")
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         )))]
         let _ = (ui, editor, session, actions);
     }
@@ -151,10 +164,9 @@ impl Playback {
 #[cfg(any(
     target_os = "macos",
     all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ),
-    all(windows, target_arch = "x86_64")
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 impl Playback {
     pub(crate) fn set_master_hosted(

@@ -514,7 +514,11 @@ impl Runtime {
             .chain(self.rack_effect.id())
     }
 
-    #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        test,
+        target_os = "linux",
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(super) fn refresh_rack_effect(&mut self) {
         self.rack_editors.discard_binary_effects();
         self.rack_control = None;

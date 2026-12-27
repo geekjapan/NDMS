@@ -356,7 +356,11 @@ fn catalog<T>(op: impl FnOnce(&mut Catalog) -> T) -> Option<T> {
     Some(op(state.as_mut().expect("catalog initialized")))
 }
 
-#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub(super) fn remember_verified_vst3(
     descriptor: &ndms_plugins::PluginDescriptor,
 ) -> Result<(), NotaResult> {
@@ -744,13 +748,16 @@ pub unsafe extern "C" fn nota_pluginhost_is_scan_path_removed_for(
     unsafe { utf8(format).zip(utf8(path)) }.map_or(0, |(format, path)| removed(format, path))
 }
 
-#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    target_os = "linux",
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 mod portable_scan;
 
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
-    all(windows, target_arch = "x86_64")
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 mod scanner {
     use super::*;
@@ -878,7 +885,10 @@ mod scanner {
             };
             guarded(-3, || run(&worker, flags & 1 != 0).unwrap_or(-1))
         }
-        #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            target_os = "linux",
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         guarded(-3, || {
             portable_scan::run(Path::new(worker), Path::new(directory), flags & 1 != 0)
                 .unwrap_or(-1)

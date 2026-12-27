@@ -11,7 +11,10 @@ mod device_actions;
 pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};
 pub use ndms_effects::DeviceAction;
 mod external_midi;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 mod hosted;
 mod instrument;
 mod instrument_automation;
@@ -55,7 +58,10 @@ mod stereo_measure;
 pub use stereo_measure::{StereoMaster, StereoMeasure, StereoReadback};
 mod streaming;
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub mod release_diagnostics;
 pub use streaming::{
     MAX_STREAMED_CLIPS, StreamingCancellation, StreamingObserver, StreamingPolicy, StreamingStats,
@@ -79,14 +85,26 @@ pub use ndms_mixer::{
     },
 };
 use ndms_mixer::{Mixer, MixerError};
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress};
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use hosted::HostedInserts;
-#[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+#[cfg(not(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
 type HostedInserts = ();
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 pub use hosted::{
     HostedInsertError, HostedNode, HostedOfflineRenderer, HostedTelemetry, PreparedHostedInsert,
     PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
@@ -167,7 +185,10 @@ pub enum RenderError {
     },
     #[error("custom device fault during processing")]
     CustomFault,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     #[error(transparent)]
     Hosted(#[from] HostedInsertError),
     #[error("{location} cannot prepare rack: {source}")]
@@ -413,7 +434,10 @@ impl Renderer {
     }
 
     /// Build a live graph using only the explicitly supplied, already-opened endpoints.
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub fn prepare_with_hosted_inserts(
         doc: &ProjectDocument,
         rate: u32,
@@ -423,7 +447,10 @@ impl Renderer {
     }
 
     /// Assemble a realtime graph from already-opened hosts and independently approved programs.
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub fn prepare_with_hosted_inserts_and_custom(
         doc: &ProjectDocument,
         rate: u32,
@@ -433,7 +460,10 @@ impl Renderer {
         Self::prepare_with_hosted_sources(doc, rate, inserts, custom, StreamingPolicy::Memory)
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub fn prepare_with_hosted_sources(
         doc: &ProjectDocument,
         rate: u32,
@@ -445,7 +475,10 @@ impl Renderer {
         Self::prepare_hosted(doc, rate, hosted, custom, policy)
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn prepare_hosted(
         doc: &ProjectDocument,
         rate: u32,
@@ -467,7 +500,10 @@ impl Renderer {
         )
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub fn hosted_telemetry(&self) -> HostedTelemetry {
         let mut telemetry = self.effects.hosted_telemetry();
         for source in &self.tracks {
@@ -484,7 +520,10 @@ impl Renderer {
         telemetry
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn take_hosted_error(&mut self) -> Option<ndms_plugins::PluginError> {
         self.effects.take_hosted_error().or_else(|| {
             self.tracks.iter_mut().find_map(|source| match source {
@@ -1780,7 +1819,10 @@ impl Renderer {
                 feature: "an anticipative device graph".into(),
             });
         }
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         if self.hosted_telemetry().inserts != 0 {
             return Err(RenderError::Unsupported {
                 location: "Offline output".into(),

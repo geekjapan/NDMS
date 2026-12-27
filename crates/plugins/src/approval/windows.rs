@@ -65,7 +65,11 @@ impl StagedBinary {
         if temp.starts_with(&source) {
             return Err(invalid(INVALID_ARTIFACT));
         }
-        let bundle_module = directory.then(|| Path::new("Contents").join("x86_64-win").join(name));
+        #[cfg(target_arch = "x86_64")]
+        let folder = "x86_64-win";
+        #[cfg(target_arch = "aarch64")]
+        let folder = "arm64-win";
+        let bundle_module = directory.then(|| Path::new("Contents").join(folder).join(name));
 
         let (_temp_parents, temp_root, _) = pin(&temp, true)?;
         if volume_flags(&temp_root)? & FILE_PERSISTENT_ACLS == 0 {

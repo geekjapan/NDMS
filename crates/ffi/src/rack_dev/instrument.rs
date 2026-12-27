@@ -38,7 +38,10 @@ pub extern "C" fn nota_rackdev_chain_instrument_name(
         chain,
         c"".as_ptr(),
         |child| Some(string_pointer(instrument_name(child))),
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |node| Some(string_pointer(&node.info().descriptor.name)),
     )
 }
@@ -69,7 +72,10 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_count(
         chain,
         0,
         |child| Some(instrument_param_count(child)),
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |node| i32::try_from(node.info().parameters.len()).ok(),
     )
 }
@@ -89,7 +95,10 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_name(
         chain,
         c"".as_ptr(),
         |child| instrument_param_name(child, param).map(string_pointer),
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |node| {
             Some(string_pointer(
                 &node
@@ -117,7 +126,10 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_id(
         chain,
         c"".as_ptr(),
         |child| instrument_param_id(child, param).map(string_pointer),
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |node| {
             Some(string_pointer(
                 &node
@@ -146,7 +158,10 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_get(
         chain,
         0.0,
         |child| instrument_param_value(child, param),
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |node| {
             let parameter = node
                 .info()
@@ -176,7 +191,10 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_default(
         chain,
         0.0,
         |child| instrument_param_default(child, param),
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |node| {
             let parameter = node.info().parameters.get(usize::try_from(param).ok()?)?;
             Some(crate::plugin_host::normalized_stock_value(
@@ -272,7 +290,10 @@ pub unsafe extern "C" fn nota_rackdev_chain_instrument_get_state(
     cap: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         {
             use crate::plugin_host::rack_editor::{Target, capture_leaf};
             capture_leaf(

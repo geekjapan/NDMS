@@ -23,7 +23,10 @@ pub(crate) enum TrackInstrument {
     Rack(Box<InstrumentRack>, MeterMap),
     Custom(Box<CustomDevice>),
     ExternalMidi(Option<Box<dyn crate::ExternalMidiOutput>>),
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     Hosted(Box<crate::hosted::HostedProcessor>),
 }
 
@@ -281,7 +284,10 @@ impl TrackInstrument {
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
             Self::Leaf(_) | Self::ExternalMidi(_) => 0,
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(hosted) => hosted.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack, _) => rack.latency_frames(),
@@ -292,7 +298,10 @@ impl TrackInstrument {
         match self {
             Self::Leaf(leaf) => Some(leaf.tail_frames()),
             Self::ExternalMidi(_) => Some(0),
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(_) => Some(0),
             Self::Custom(custom) => Some(custom.tail_frames()),
             Self::Rack(rack, _) => {
@@ -312,7 +321,10 @@ impl TrackInstrument {
                     destination.flush();
                 }
             }
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(hosted) => hosted.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack, _) => rack.reset(),
@@ -343,7 +355,10 @@ impl TrackInstrument {
                 }
                 frames.fill([0.0; 2]);
             }
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             Self::Hosted(hosted) => hosted.process(frames, start, events),
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, f64::from(rate) * 60.0 / bpm, !keys.stopped);

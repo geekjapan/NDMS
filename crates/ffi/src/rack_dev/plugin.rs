@@ -1,24 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use std::ffi::c_char;
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use ndms_plugins::{PluginHost, PluginId};
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use crate::change;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use crate::plugin_host::{catalog_rack_effect, normalized_stock_value};
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use crate::rack::edit_rack;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use crate::rack::rack_string;
 use crate::rack::read_rack;
 use crate::state::Engine;
 use crate::{NotaEngine, NotaResult, access};
 use ndms_racks::Child;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 use ndms_racks::{Payload, RackKind};
 
 #[derive(Clone, Copy)]
@@ -38,14 +59,20 @@ impl Address {
             .get(usize::try_from(self.slot).ok()?)
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     fn plugin<'a>(&self, rack: &'a ndms_racks::RackState) -> Option<(PluginId, &'a [u8])> {
         let child = self.child(rack)?;
         (child.kind == -1).then_some(())?;
         Some((child.plugin_id.parse().ok()?, child.payload.bytes()?))
     }
 
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     fn control<R>(
         &self,
         engine: &mut Engine,
@@ -75,12 +102,18 @@ pub(super) fn restore(
     if child.kind != -1 || child.plugin_id.is_empty() {
         return None;
     }
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     {
         let _ = bytes;
         Some(Err(NotaResult::InvalidArg))
     }
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     Some((|| {
         let invalid = NotaResult::InvalidArg;
         if engine.runtime.running() || bytes.is_empty() {
@@ -104,7 +137,10 @@ pub(super) fn restore(
     })())
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 fn add(
     engine: &mut Engine,
     track: i32,
@@ -144,7 +180,10 @@ fn add(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_add_plugin_chain_device(
     e: *mut NotaEngine,
@@ -157,7 +196,10 @@ pub extern "C" fn nota_rack_add_plugin_chain_device(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_add_plugin_chain_device(
     e: *mut NotaEngine,
@@ -171,7 +213,10 @@ pub extern "C" fn nota_rackdev_add_plugin_chain_device(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_count(
     e: *const NotaEngine,
@@ -194,7 +239,10 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_count(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_name(
     e: *const NotaEngine,
@@ -222,7 +270,10 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_name(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_get(
     e: *const NotaEngine,
@@ -253,7 +304,10 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_get(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_set(
     e: *mut NotaEngine,
@@ -301,7 +355,10 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_set(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 fn add_instrument(
     engine: &mut Engine,
     track: i32,
@@ -341,7 +398,10 @@ fn add_instrument(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_add_plugin_instrument_chain(
     e: *mut NotaEngine,
@@ -353,7 +413,10 @@ pub extern "C" fn nota_rack_add_plugin_instrument_chain(
     })
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_add_plugin_instrument_chain(
     e: *mut NotaEngine,
@@ -373,9 +436,11 @@ pub(crate) fn read_instrument<T: Copy>(
     chain: i32,
     default: T,
     builtin: impl FnOnce(&Child) -> Option<T>,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))] hosted: impl FnOnce(
-        &mut PluginHost,
-    ) -> Option<T>,
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    hosted: impl FnOnce(&mut PluginHost) -> Option<T>,
 ) -> T {
     access(e, default, default, |engine| {
         let out = (|| {
@@ -384,11 +449,17 @@ pub(crate) fn read_instrument<T: Copy>(
             if child.kind != -1 || child.plugin_id.is_empty() {
                 return builtin(child);
             }
-            #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+            #[cfg(not(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
             {
                 None
             }
-            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             {
                 let plugin_id = child.plugin_id.parse().ok()?;
                 let target = engine.routing_identities.query(track, host, chain, 0, -1)?;
@@ -409,13 +480,16 @@ fn write_instrument_state(
     track: i32,
     host: i32,
     chain: i32,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))] undoable: bool,
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))] f: impl FnOnce(
-        &mut PluginHost,
-    ) -> Result<
-        Vec<u8>,
-        NotaResult,
-    >,
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    undoable: bool,
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    f: impl FnOnce(&mut PluginHost) -> Result<Vec<u8>, NotaResult>,
 ) -> Option<Result<(), NotaResult>> {
     let rack = read_rack(engine, track, host).ok()?;
     let index = usize::try_from(chain).ok()?;
@@ -423,11 +497,17 @@ fn write_instrument_state(
     if child.kind != -1 || child.plugin_id.is_empty() {
         return None;
     }
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     {
         Some(Err(NotaResult::InvalidArg))
     }
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     Some((|| {
         let invalid = NotaResult::InvalidArg;
         if engine.runtime.running() {
@@ -456,16 +536,25 @@ pub(crate) fn set_instrument_parameter(
     param: i32,
     value: f32,
 ) -> Option<Result<(), NotaResult>> {
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     let _ = (param, value);
     write_instrument_state(
         engine,
         track,
         host,
         chain,
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         false,
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |plugin| {
             let invalid = NotaResult::InvalidArg;
             if !value.is_finite() {
@@ -491,16 +580,25 @@ pub(crate) fn restore_instrument_state(
     chain: i32,
     bytes: &[u8],
 ) -> Option<Result<(), NotaResult>> {
-    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
     let _ = bytes;
     write_instrument_state(
         engine,
         track,
         host,
         chain,
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         true,
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         |plugin| {
             let state =
                 ndms_plugins::PluginState::from_bytes(plugin.info().descriptor.id, bytes.to_vec())
@@ -513,7 +611,10 @@ pub(crate) fn restore_instrument_state(
     )
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_open_chain_device_editor(
     e: *mut NotaEngine,
@@ -532,7 +633,10 @@ pub extern "C" fn nota_rack_open_chain_device_editor(
     );
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_open_chain_device_editor(
     e: *mut NotaEngine,
@@ -552,7 +656,10 @@ pub extern "C" fn nota_rackdev_open_chain_device_editor(
     );
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_open_chain_instrument_editor(
     e: *mut NotaEngine,
@@ -570,7 +677,10 @@ pub extern "C" fn nota_rack_open_chain_instrument_editor(
     );
 }
 
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_open_chain_instrument_editor(
     e: *mut NotaEngine,

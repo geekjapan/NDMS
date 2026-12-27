@@ -4,50 +4,43 @@
 mod au;
 #[cfg(any(
     target_os = "macos",
-    all(windows, target_arch = "x86_64"),
     all(
-        target_os = "linux",
+        any(windows, target_os = "linux"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod backend;
 #[cfg(target_os = "macos")]
 mod editor;
-#[cfg(any(
-    all(windows, target_arch = "x86_64"),
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
+#[cfg(all(
+    any(windows, target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[path = "portable_editor.rs"]
 mod editor;
 #[cfg(any(
     target_os = "macos",
-    all(windows, target_arch = "x86_64"),
     all(
-        target_os = "linux",
+        any(windows, target_os = "linux"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod vst2;
 #[cfg(any(
     target_os = "macos",
-    all(windows, target_arch = "x86_64"),
     all(
-        target_os = "linux",
+        any(windows, target_os = "linux"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod vst3;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod windows;
 
 #[cfg(any(
     target_os = "macos",
-    all(windows, target_arch = "x86_64"),
     all(
-        target_os = "linux",
+        any(windows, target_os = "linux"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -422,9 +415,8 @@ mod hosted {
 
 #[cfg(any(
     target_os = "macos",
-    all(windows, target_arch = "x86_64"),
     all(
-        target_os = "linux",
+        any(windows, target_os = "linux"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -432,9 +424,8 @@ pub use hosted::{run_host, run_scanner};
 
 #[cfg(not(any(
     target_os = "macos",
-    all(windows, target_arch = "x86_64"),
     all(
-        target_os = "linux",
+        any(windows, target_os = "linux"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
@@ -446,9 +437,8 @@ pub fn run_host() -> Result<(), ndms_plugins::PluginError> {
 
 #[cfg(not(any(
     target_os = "macos",
-    all(windows, target_arch = "x86_64"),
     all(
-        target_os = "linux",
+        any(windows, target_os = "linux"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
