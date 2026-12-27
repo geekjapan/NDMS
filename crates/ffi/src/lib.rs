@@ -639,19 +639,21 @@ unsafe fn render(
                             && track["recordInput"].as_u64().is_some_and(|id| id >= 2)
                     })
                 });
-        let mut main_buf = [[0.0; 2]; BLOCK];
-        let mut cue_buf = [[0.0; 2]; BLOCK];
-        let mut extended = Vec::new();
-        let (block, cue_block) = if large_monitor {
-            let size = frames.min(16_384);
-            extended.resize(if cue.is_null() { size } else { size * 2 }, [0.0; 2]);
-            extended.split_at_mut(size)
+        // Initialize only the requested frames and skip the Cue scratch when absent.
+        const SILENCE: [[f32; 2]; BLOCK * 2] = [[0.0; 2]; BLOCK * 2];
+        let mut local = [std::mem::MaybeUninit::uninit(); BLOCK * 2];
+        let mut extended;
+        let size = frames.min(if large_monitor { 16_384 } else { BLOCK });
+        let len = if cue.is_null() { size } else { 2 * size };
+        let scratch = if large_monitor {
+            extended = vec![[0.0; 2]; len];
+            extended.as_mut_slice()
         } else {
-            (main_buf.as_mut_slice(), cue_buf.as_mut_slice())
+            local[..len].write_copy_of_slice(&SILENCE[..len])
         };
+        let (block, cue_block) = scratch.split_at_mut(size);
         let mut start_beat = 0.0;
         let mut leading = 0;
-        let size = block.len();
         for start in (0..frames).step_by(size) {
             let chunk = &mut block[..(frames - start).min(size)];
             let cue_chunk = (!cue.is_null()).then(|| &mut cue_block[..chunk.len()]);

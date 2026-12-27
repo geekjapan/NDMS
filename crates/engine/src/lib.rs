@@ -242,7 +242,7 @@ pub struct Renderer {
     effects: Effects,
     midi_cc: Vec<Vec<midi_effects::CcRoute>>,
     modulation: Option<Modulation>,
-    metronome: Option<metronome::Metronome>,
+    metronome: Option<Box<metronome::Metronome>>,
     tempo: ndms_transport::TempoMap,
     midi: Option<MidiRender>,
     faulted: bool,

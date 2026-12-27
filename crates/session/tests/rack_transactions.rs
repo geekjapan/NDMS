@@ -1062,3 +1062,58 @@ fn replacing_a_nested_sampler_resets_its_sample_and_keeps_macros_undoable() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.rack_state(rack).unwrap(), before);
 }
+
+#[test]
+fn one_macro_drives_each_target_to_its_own_range_endpoints() {
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains = vec![Chain::default(); 2];
+    let (mut session, rack) = rack_session(
+        state,
+        |reference| json!([{"devices":[{"builtinKind":5,"state":reference}]}]),
+    );
+    apply(
+        &mut session,
+        rack,
+        vec![
+            RackEdit::AddMapping {
+                macro_index: 0,
+                target: RackMappingTarget::ChainMix {
+                    chain: 0,
+                    parameter: RackMixParameter::Gain,
+                },
+                min: 0.25,
+                max: 1.75,
+            },
+            RackEdit::AddMapping {
+                macro_index: 0,
+                target: RackMappingTarget::ChainMix {
+                    chain: 1,
+                    parameter: RackMixParameter::Pan,
+                },
+                min: 0.5,
+                max: -0.75,
+            },
+        ],
+    );
+    let read_targets = |session: &ProjectSession| {
+        let state = session.rack_state(rack).unwrap();
+        [state.chains[0].gain, state.chains[1].pan]
+    };
+    assert_eq!(read_targets(&session), [0.25, 0.5]);
+    for (value, targets) in [(0.5, [1.0, -0.125]), (1.0, [1.75, -0.75])] {
+        apply(
+            &mut session,
+            rack,
+            vec![RackEdit::SetMacro {
+                index: 0,
+                value: Some(value),
+                name: None,
+            }],
+        );
+        assert_eq!(read_targets(&session), targets);
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(read_targets(&session), [1.0, -0.125]);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(read_targets(&session), [1.75, -0.75]);
+}

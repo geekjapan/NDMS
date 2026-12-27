@@ -131,3 +131,90 @@ fn arpeggiator_cc_reaches_flat_and_nested_inserts_after_the_correct_midi_pass() 
         }
     }
 }
+
+#[test]
+fn midi_rack_step_cc_changes_only_the_addressed_audio_rack_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let states = dir.path().join("plugin-states");
+    std::fs::create_dir(&states).unwrap();
+
+    let mut audio_rack = RackState::empty(RackKind::Audio);
+    audio_rack.chains = vec![
+        Chain {
+            effects: vec![Child {
+                kind: 4,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        };
+        2
+    ];
+    std::fs::write(states.join("audio.bin"), audio_rack.encode().unwrap()).unwrap();
+
+    let arp = MidiEffectKind::Arpeggiator;
+    let params: Vec<_> = (0..arp.param_count())
+        .map(|index| {
+            let parameter = arp.param(index).unwrap();
+            match parameter.name.as_ref() {
+                "Rate" => 7.0,
+                "Sync" => 1.0,
+                "CC 1" => 0.0,
+                "CC 2" => 127.0,
+                _ => parameter.default,
+            }
+        })
+        .collect();
+    let mut midi_rack = RackState::empty(RackKind::Midi);
+    midi_rack.thru = false;
+    midi_rack.chains.push(Chain {
+        midi: vec![Child {
+            kind: 0,
+            params,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    std::fs::write(states.join("midi.bin"), midi_rack.encode().unwrap()).unwrap();
+
+    let mut manifest = json!({
+        "formatVersion":39,
+        "transport":{"bpm":120},
+        "tracks":[{
+            "type":1,
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":61,"start":0,"length":0.5,"velocity":1}
+            ]}],
+            "midiEffects":[{"kind":6,"state":"plugin-states/midi.bin"}],
+            "devices":[{"builtinKind":5,"state":"plugin-states/audio.bin"}],
+            "nestedCcRoutes":[{
+                "host":-1000,"chain":0,"index":0,"destDevice":0,"destChain":0,"destSlot":0,
+                "param":7,"depth":1.0
+            }]
+        }]
+    });
+    std::fs::write(dir.path().join("project.json"), manifest.to_string()).unwrap();
+    let keyed = ProjectDocument::open(dir.path()).unwrap();
+    manifest["tracks"][0]["nestedCcRoutes"] = json!([]);
+    let unkeyed = keyed.with_manifest(manifest).unwrap();
+    let render = |document| {
+        Renderer::prepare(document, 48_000)
+            .unwrap()
+            .render(4096, 128)
+            .unwrap()
+            .frames
+    };
+
+    let keyed = render(&keyed);
+    let unkeyed = render(&unkeyed);
+    assert!(unkeyed[..512].iter().any(|frame| frame[0].abs() > 1e-4));
+    assert_eq!(keyed[..512], unkeyed[..512]);
+    assert!(
+        unkeyed[3200..3500]
+            .iter()
+            .any(|frame| frame[0].abs() > 1e-4)
+    );
+    // Step 2 flips the addressed chain's left channel, cancelling it against the identical sibling.
+    for (keyed, unkeyed) in keyed[3200..3500].iter().zip(&unkeyed[3200..3500]) {
+        assert_eq!(*keyed, [0.0, unkeyed[1]]);
+    }
+}

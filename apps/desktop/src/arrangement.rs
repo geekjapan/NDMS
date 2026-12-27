@@ -49,6 +49,7 @@ pub struct Arrangement {
     time_range: Option<TimeRange>,
     range_drag: Option<(usize, f64, bool, Stamp)>,
     snap: bool,
+    grid_bar_stride: u32,
     clipboard: Vec<ClipClipboard>,
     clipboard_error: Option<&'static str>,
     paste_cursor: f64,
@@ -72,6 +73,7 @@ impl Default for Arrangement {
             time_range: None,
             range_drag: None,
             snap: true,
+            grid_bar_stride: 1,
             clipboard: Vec::new(),
             clipboard_error: None,
             paste_cursor: 0.0,
@@ -615,6 +617,7 @@ impl Arrangement {
             pixels_per_beat: self.pixels_per_beat,
         };
         let grid = Grid::new(song, self.first_beat, span, self.pixels_per_beat);
+        self.grid_bar_stride = grid.bar_stride;
 
         ui.painter().rect_filled(ruler, 0.0, PANEL);
         let controls = Rect::from_min_max(
@@ -914,10 +917,23 @@ impl Arrangement {
     }
 
     fn snap_beat(&self, song: &Song, beat: f64) -> f64 {
-        if self.snap {
-            snap_beat(&song.meter, beat, self.pixels_per_beat)
+        let beat = beat.max(0.0);
+        if !self.snap {
+            return beat;
+        }
+        let meter = &song.meter;
+        let stride = self.grid_bar_stride;
+        if stride == 1 {
+            return snap_beat(meter, beat, self.pixels_per_beat);
+        }
+        let bar = meter.bar_at_beat(beat);
+        let lower = bar - bar % stride;
+        let left = meter.beat_at_bar(lower);
+        let right = meter.beat_at_bar(lower.saturating_add(stride));
+        if beat - left < right - beat {
+            left
         } else {
-            beat.max(0.0)
+            right
         }
     }
 
@@ -2077,6 +2093,7 @@ impl Scale {
 }
 
 struct Grid {
+    bar_stride: u32,
     bars: Vec<(u32, f64)>,
     subdivisions: Vec<f64>,
 }
@@ -2102,7 +2119,11 @@ impl Grid {
                 subdivisions.extend((first..last).take(256).map(|n| beat + n as f64 * step));
             }
         }
-        Self { bars, subdivisions }
+        Self {
+            bar_stride: stride,
+            bars,
+            subdivisions,
+        }
     }
 
     fn ruler(&self, painter: &Painter, rect: Rect, scale: Scale) {
@@ -2521,3 +2542,6 @@ mod tests {
 
 #[cfg(test)]
 mod consolidation_tests;
+
+#[cfg(test)]
+mod timeline_input_tests;

@@ -81,6 +81,59 @@ fn stopped_endpoint_consumes_live_events_and_rejects_superseded_events() {
     assert_eq!(control.live_midi_stats().rejected, 2);
 }
 
+#[test]
+fn switching_projects_drops_midi_already_queued_during_playback() {
+    let old = GraphStamp {
+        generation: 1,
+        revision: 4,
+    };
+    let new = GraphStamp {
+        generation: 2,
+        revision: 0,
+    };
+    let (mut control, mut audio) = connect(renderer(), old);
+    let press = event(MidiEventKind::NoteOn {
+        note_id: u64::MAX,
+        pitch: 69,
+        velocity: 91,
+    });
+    let controller = |value| {
+        event(MidiEventKind::ControlChange {
+            controller: 1,
+            value,
+        })
+    };
+    let mut output = [0.0; 512];
+    control.play();
+    control.enqueue_live_midi(old, &[press]).unwrap();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert!(control.snapshot().playing);
+    assert_eq!(control.snapshot().position, 256);
+    assert!(output.iter().any(|sample| sample.abs() > 1e-4));
+
+    control
+        .enqueue_live_midi(old, &[press, controller(91)])
+        .unwrap();
+    control.publish(new, renderer()).unwrap();
+    control.play();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    let snapshot = control.snapshot();
+    assert_eq!(snapshot.stamp, new);
+    assert_eq!(snapshot.position, 256);
+    assert!(snapshot.playing);
+    assert_eq!(output, [0.0; 512]);
+    assert_eq!(control.delivered_controller(0, 1), None);
+    assert_eq!(control.live_midi_stats().stale_batches, 1);
+
+    control
+        .enqueue_live_midi(new, &[press, controller(45)])
+        .unwrap();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert!(output.iter().any(|sample| sample.abs() > 1e-4));
+    assert_eq!(control.delivered_controller(0, 1), Some(45.0 / 127.0));
+    assert_eq!(control.live_midi_stats().stale_batches, 1);
+}
+
 thread_local! {
     static MEMORY: Cell<Option<usize>> = const { Cell::new(None) };
 }

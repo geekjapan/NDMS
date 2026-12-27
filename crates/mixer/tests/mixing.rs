@@ -97,6 +97,44 @@ fn group_and_return_contribute_once_and_group_pan_is_unity_at_center() {
 }
 
 #[test]
+fn backward_routes_preserve_track_taps_main_and_cue() {
+    let doc = document(json!([
+        {"type": 3},
+        {"groupId": 0, "pan": -1.0, "sends": [0.5], "cue": true},
+        {"type": 2, "returnIndex": 0, "mainOutput": 0, "pan": -1.0},
+    ]));
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let mut mixer = Mixer::prepare_inserts(&doc, &tempo, 48_000, 7, |_| 0).unwrap();
+    let mut main = [[0.0; 2]];
+    let mut cue = [[0.0; 2]];
+    let mut taps = Vec::new();
+    mixer.process_inserts_tapped(
+        0,
+        &mut main,
+        Some(&mut cue),
+        |track, _, frames| {
+            assert_eq!(track, 1);
+            frames.fill([0.25, 0.125]);
+        },
+        |_, _, _, _, _| unreachable!(),
+        |id, _, frames| taps.push((id, frames[0])),
+    );
+
+    assert_eq!(mixer.group_descendants(0), &[1]);
+    assert_eq!(
+        taps,
+        [
+            (NodeId::Track(1), [0.25, 0.125]),
+            (NodeId::Track(2), [0.125, 0.0]),
+            (NodeId::Track(0), [0.375, 0.0]),
+            (NodeId::Master, [0.375, 0.0]),
+        ]
+    );
+    assert_eq!(main, [[0.375, 0.0]]);
+    assert_eq!(cue, [[0.25, 0.125]]);
+}
+
+#[test]
 fn explicit_main_none_and_master_bypass_group() {
     let mut mixer = mixer(json!([
         {"groupId": 2, "mainOutput": -1, "cue": true},

@@ -3,6 +3,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, accesskit};
+use ndms_engine::{MixerPeaks, Renderer};
+use ndms_realtime::{GraphStamp, SessionOutcome};
 use serde_json::json;
 
 use super::*;
@@ -21,11 +23,6 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let ctx = Context::default();
-        theme::install_offscreen(&ctx, false);
-        ctx.style_mut(|style| style.animation_time = 0.0);
-        ctx.enable_accesskit();
-        let mut app = Desktop::empty(None, vec![]);
         let document = ProjectDocument::new();
         let mut manifest = document.manifest().clone();
         let mut tracks: Vec<_> = (0..TRACKS - 1)
@@ -41,12 +38,21 @@ impl Harness {
         tracks.push(json!({"type": 2, "name": "Room", "returnIndex": 0}));
         manifest["tracks"] = json!(tracks);
         manifest["sceneCount"] = json!(SCENES);
-        app.workspace = Some(Workspace::new(
-            document.with_manifest(manifest).unwrap(),
-            &ctx,
-            false,
-        ));
+        Self::from_document(document.with_manifest(manifest).unwrap())
+    }
+
+    fn from_document(document: ProjectDocument) -> Self {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        ctx.enable_accesskit();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
         Self { ctx, app }
+    }
+
+    fn session(&self) -> &ProjectSession {
+        &self.app.workspace.as_ref().unwrap().session
     }
 
     fn frame(&mut self, event: Option<Event>) -> (egui::FullOutput, Duration) {
@@ -88,8 +94,12 @@ fn control<'a>(
 }
 
 fn widget_action(output: &egui::FullOutput, label: &str, value: Option<f64>) -> Event {
+    node_action(control(output, label).0, value)
+}
+
+fn node_action(target: accesskit::NodeId, value: Option<f64>) -> Event {
     Event::AccessKitActionRequest(accesskit::ActionRequest {
-        target: control(output, label).0,
+        target,
         action: if value.is_some() {
             accesskit::Action::SetValue
         } else {
@@ -203,6 +213,220 @@ fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
 #[test]
 fn parameter_edits_paint_consistent_values_in_the_desktop_views() {
     exercise(0, 2);
+}
+
+fn graph(session: &ProjectSession) -> (Renderer, std::sync::Arc<MixerPeaks>, GraphStamp) {
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let meters = renderer.observe_track_peaks();
+    meters.take();
+    let stamp = session.stamp();
+    let stamp = GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    (renderer, meters, stamp)
+}
+
+fn assert_mixer_peaks(ui: &Harness, levels: &[[f32; 2]], main: [f32; 2]) {
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let workspace = ui.app.workspace.as_ref().unwrap();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |panel| {
+                mixer::show(
+                    panel,
+                    &workspace.song,
+                    &workspace.session,
+                    workspace.selected_track(),
+                    (levels, main),
+                    true,
+                );
+            });
+        },
+    );
+    let bars: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(bar)
+                if bar.rect.height() == 5.0 && shape.clip_rect.contains_rect(bar.rect) =>
+            {
+                Some(bar)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut rails: Vec<_> = bars.iter().filter(|bar| bar.fill == theme::WELL).collect();
+    rails.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
+    assert_eq!(rails.len(), levels.len());
+    for (rail, peak) in rails.into_iter().zip(levels) {
+        let fill = bars.iter().find(|bar| {
+            bar.rect.min == rail.rect.min
+                && [theme::GREEN, theme::WARNING, theme::DANGER].contains(&bar.fill)
+        });
+        let db = 20.0 * peak[0].max(peak[1]).log10();
+        let fraction = (1.0 + db / 60.0).clamp(0.0, 1.0);
+        if fraction == 0.0 {
+            assert!(fill.is_none(), "a silent strip painted a meter fill");
+        } else {
+            let width = fill.expect("sounding strip meter fill").rect.width();
+            assert!((width - rail.rect.width() * fraction).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn modular_destination_move_reaches_mixer_and_held_session_audio_through_undo() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 1,
+            "transport": {"bpm": 120},
+            "session": {"launchQuant": 0.0625},
+            "tracks": [
+                {"type": 1, "name": "Lead", "mainOutput": -1, "volume": 0.25,
+                 "instrument": {"kind": 0}, "sends": [0.75, 0, 0, 0],
+                 "sendPre": [true, false, false, false],
+                 "sessionSlots": [{"scene": 0, "lengthBeats": 2, "launchMode": 1,
+                                   "notes": [{"pitch": 60, "start": 0, "length": 1, "velocity": 0.8}]}]},
+                {"type": 2, "name": "Room", "returnIndex": 0, "pan": -1},
+                {"type": 2, "name": "Echo", "returnIndex": 1, "pan": 1}
+            ]
+        }))
+        .unwrap();
+    let mut ui = Harness::from_document(document);
+    let (renderer, levels, stamp) = graph(ui.session());
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp);
+    control.play();
+    control.queue_scene(stamp, 0).unwrap();
+    let mut pcm = [[0.0; 2]; 512];
+
+    let assert_route = |ui: &Harness,
+                        pcm: &[[f32; 2]],
+                        levels: &MixerPeaks,
+                        snapshot: ndms_realtime::Snapshot,
+                        channel: usize| {
+        assert_eq!(snapshot.active_scene, Some(0));
+        assert!(pcm.iter().any(|sample| sample[channel].abs() > 0.01));
+        assert!(pcm.iter().all(|sample| sample[1 - channel].abs() < 0.0001));
+        let track_peaks = levels.take();
+        assert!(track_peaks[1 + channel][channel] > 0.01);
+        assert_eq!(track_peaks[2 - channel], [0.0; 2]);
+        assert_eq!(track_peaks[1 + channel], snapshot.peak);
+        assert_mixer_peaks(ui, &track_peaks, snapshot.peak);
+    };
+
+    audio.process(&mut pcm);
+    assert_route(&ui, &pcm, &levels, control.snapshot(), 0);
+    let (arrangement, _) = ui.frame(None);
+    let (mut modular, _) = ui.frame(Some(widget_action(&arrangement, "Modular", None)));
+    if !paints_text(
+        &modular,
+        "A · Room",
+        egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN),
+    ) {
+        (modular, _) = ui.frame(None);
+    }
+    let (picker, _) = modular
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == accesskit::Role::ComboBox && node.value() == Some("A · Room")
+        })
+        .expect("Modular send destination picker");
+    ui.frame(Some(node_action(*picker, None)));
+    let (popup, _) = ui.frame(None);
+    let (echo, _) = popup
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some("Echo") && node.bounds().is_some_and(|bounds| bounds.y1 < 600.0)
+        })
+        .expect("Echo option in the Modular send destination picker");
+    let routing = RoutingEdit::before(ui.session());
+    ui.frame(Some(node_action(*echo, None)));
+    assert!(routing.matches(ui.session()));
+
+    let assert_sends = |ui: &mut Harness, room: f64, echo: f64| {
+        let (frame, _) = ui.frame(None);
+        assert_number(&frame, MODULAR_SEND, room, &format!("{room:.2}"));
+        assert_number(&frame, "Echo send gain", echo, &format!("{echo:.2}"));
+        ui.frame(Some(widget_action(&frame, "Sends for Lead", None)));
+        let (mixer, _) = ui.frame(None);
+        assert_number(&mixer, MIXER_SEND, room, &format!("{room:.2}"));
+        assert_number(
+            &mixer,
+            "Lead to Echo send gain",
+            echo,
+            &format!("{echo:.2}"),
+        );
+        ui.frame(Some(widget_action(&mixer, "Sends for Lead", None)));
+    };
+    assert_sends(&mut ui, 0.0, 0.75);
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["sendPre"],
+        json!([false, true, false, false])
+    );
+
+    let (renderer, levels, stamp) = graph(ui.session());
+    let previous = control.snapshot().position;
+    control.publish_routing_edit(stamp, renderer).unwrap();
+    audio.process(&mut pcm);
+    assert_eq!(control.snapshot().stamp, stamp);
+    assert_eq!(control.snapshot().position, previous + pcm.len() as u64);
+    assert_route(&ui, &pcm, &levels, control.snapshot(), 1);
+
+    let routing = RoutingEdit::before(ui.session());
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!(routing.matches(ui.session()));
+    assert!(!ui.session().can_undo());
+    assert_sends(&mut ui, 0.75, 0.0);
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["sendPre"],
+        json!([true, false, false, false])
+    );
+    let (renderer, levels, stamp) = graph(ui.session());
+    control.publish_routing_edit(stamp, renderer).unwrap();
+    audio.process(&mut pcm);
+    assert_route(&ui, &pcm, &levels, control.snapshot(), 0);
+
+    let release = control.release_slot(stamp, 0, 0).unwrap();
+    for _ in 0..12 {
+        audio.process(&mut pcm);
+        levels.take();
+    }
+    assert!(
+        std::iter::from_fn(|| control.poll_session_receipt()).any(|receipt| {
+            receipt.id == release
+                && matches!(
+                    receipt.outcome,
+                    SessionOutcome::SlotReleased {
+                        track: 0,
+                        scene: 0,
+                        frame: Some(_)
+                    }
+                )
+        })
+    );
+    audio.process(&mut pcm);
+    assert_eq!(pcm, [[0.0; 2]; 512]);
+    assert_eq!(control.snapshot().peak, [0.0; 2]);
+    let silent = levels.take();
+    assert_eq!(silent, vec![[0.0; 2]; 3]);
+    assert_mixer_peaks(&ui, &silent, [0.0; 2]);
 }
 
 #[test]

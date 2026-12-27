@@ -597,7 +597,13 @@ impl Graph {
         let connections = Connections::new(&strips)?;
         let master_index = strips.len() - 1;
         let mut builder = Builder {
-            stages: Vec::new(),
+            stages: Vec::with_capacity(
+                1 + strips.len() * 2
+                    + strips
+                        .iter()
+                        .map(|strip| strip.effects.len())
+                        .sum::<usize>(),
+            ),
             block,
         };
         let mut taps = Vec::with_capacity(strips.len());
@@ -717,14 +723,15 @@ impl Graph {
         }
         // The native renderer prepares all of a strip's taps in one routing job.
         // Mark every key in a strip-level cycle, even when its dry tap is already available.
-        let mut key_routes = vec![Vec::new(); strips.len()];
+        let key_nodes = if keys.is_empty() { 0 } else { strips.len() };
+        let mut key_routes = vec![Vec::new(); key_nodes];
         for &(consumer, _, _, spec) in &keys {
             if let Some(source) = spec.source {
                 key_routes[source].push(consumer);
             }
         }
-        let mut visited = vec![false; strips.len()];
-        let mut pending = Vec::with_capacity(strips.len());
+        let mut visited = vec![false; key_nodes];
+        let mut pending = Vec::with_capacity(key_nodes);
         for (consumer, stage, path, spec) in keys {
             let previous = spec.source.is_some_and(|source| {
                 reachable(&key_routes, consumer, source, &mut visited, &mut pending)
@@ -953,19 +960,22 @@ impl Builder {
                 audio[input.from].push(to);
             }
         }
-        let mut candidates = audio.clone();
+        let mut candidates = Vec::new();
         for (to, stage) in self.stages.iter().enumerate() {
             for from in stage
                 .keys()
                 .filter(|key| key.previous.is_none())
                 .filter_map(|key| key.from)
             {
+                if candidates.is_empty() {
+                    candidates = audio.clone();
+                }
                 candidates[from].push(to);
             }
         }
         let mut feedback_keys = Vec::new();
-        let mut visited = vec![false; self.stages.len()];
-        let mut pending = Vec::with_capacity(self.stages.len());
+        let mut visited = vec![false; candidates.len()];
+        let mut pending = Vec::with_capacity(candidates.len());
         for (to, stage) in self.stages.iter_mut().enumerate() {
             for (child, key) in stage.keys_mut() {
                 let Some(from) = key.from else {
@@ -991,13 +1001,13 @@ impl Builder {
                 }
             }
         }
-        let order = topological(&audio)?;
+        let mut order = topological(&audio)?;
         let mut positions = vec![0; order.len()];
         for (position, &stage) in order.iter().enumerate() {
             positions[stage] = position;
         }
         let mut graph = Graph {
-            stages: Vec::<Stage>::with_capacity(order.len()),
+            stages: self.stages,
             main: positions[main],
             main_input: positions[main_input],
             cue: positions[cue],
@@ -1016,16 +1026,27 @@ impl Builder {
             capture: None,
             monitors: None,
         };
-        let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
-        for stage_index in order {
-            let mut stage = stages[stage_index].take().unwrap();
+        // Follow each permutation cycle once and mark its positions as settled.
+        for index in 0..order.len() {
+            let mut position = index;
+            while order[position] != index {
+                let next = order[position];
+                graph.stages.swap(position, next);
+                order[position] = position;
+                position = next;
+            }
+            order[position] = position;
+        }
+        for index in 0..graph.stages.len() {
+            let (ready, pending) = graph.stages.split_at_mut(index);
+            let stage = &mut pending[0];
             let own_source = matches!(stage.operation, Operation::Source(Some(_), _))
                 || stage.capture_source.is_some();
             let mut arrival = if own_source { stage.arrival } else { 0 };
             for input in &mut stage.inputs {
                 input.from = positions[input.from];
                 // Mute and solo gate audio without changing the latency of an authored route.
-                arrival = arrival.max(graph.stages[input.from].arrival);
+                arrival = arrival.max(ready[input.from].arrival);
             }
             for key in stage
                 .key
@@ -1034,7 +1055,7 @@ impl Builder {
             {
                 key.from = key.from.map(|from| positions[from]);
                 if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
-                    arrival = arrival.max(graph.stages[from].arrival);
+                    arrival = arrival.max(ready[from].arrival);
                 }
             }
             for key in stage
@@ -1043,12 +1064,12 @@ impl Builder {
                 .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
             {
                 if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
-                    key.delay = Delay::new(arrival - graph.stages[from].arrival)?;
+                    key.delay = Delay::new(arrival - ready[from].arrival)?;
                 }
             }
             for input in &mut stage.inputs {
                 if input.enabled {
-                    input.delay = Delay::new(arrival - graph.stages[input.from].arrival)?;
+                    input.delay = Delay::new(arrival - ready[input.from].arrival)?;
                 }
             }
             if own_source {
@@ -1060,7 +1081,6 @@ impl Builder {
                     .ok_or(MixerError::LatencyOverflow)?;
             }
             stage.buffer = zeroed(self.block)?;
-            graph.stages.push(stage);
         }
         Ok(graph)
     }

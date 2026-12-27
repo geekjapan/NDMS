@@ -357,7 +357,10 @@ mod tests {
         track_instrument::external_midi::{nota_external_midi_set, nota_external_midi_status},
     };
     use serde_json::json;
-    use std::{ffi::c_char, ptr::null};
+    use std::{
+        ffi::{CStr, c_char},
+        ptr::null,
+    };
 
     unsafe extern "C" {
         fn nota_track_group_devices(
@@ -370,6 +373,20 @@ mod tests {
             fx_count: i32,
         ) -> i32;
         fn nota_midi_test_port_add(handle: *mut NotaEngine, name: *const c_char) -> i32;
+        fn nota_midi_roles_set(
+            handle: *mut NotaEngine,
+            ids: *const *const c_char,
+            names: *const *const c_char,
+            output_uids: *const *const c_char,
+            output_names: *const *const c_char,
+            count: i32,
+        ) -> crate::NotaResult;
+        fn nota_midi_role_rebind(
+            handle: *mut NotaEngine,
+            role_id: *const c_char,
+            output_uid: *const c_char,
+            output_name: *const c_char,
+        ) -> crate::NotaResult;
         fn nota_midi_test_port_remove(
             handle: *mut NotaEngine,
             name: *const c_char,
@@ -449,13 +466,17 @@ mod tests {
         }
 
         fn read(&self) -> Vec<(u64, [u8; 3])> {
+            self.read_port(c"capture")
+        }
+
+        fn read_port(&self, port: &CStr) -> Vec<(u64, [u8; 3])> {
             let mut bytes = [0; 48];
             let mut due = [0; 16];
             let mut lengths = [0; 16];
             let count = unsafe {
                 nota_midi_test_output_read(
                     self.0,
-                    c"capture".as_ptr(),
+                    port.as_ptr(),
                     bytes.as_mut_ptr().cast(),
                     48,
                     due.as_mut_ptr(),
@@ -524,6 +545,67 @@ mod tests {
     }
 
     #[test]
+    fn transport_stop_releases_a_shortened_note_exactly_once_on_its_midi_target() {
+        let nanos_at = |frame: u64| frame * 1_000_000_000 / 48_000;
+        let note_packets = |messages: Vec<(u64, [u8; 3])>| {
+            messages
+                .into_iter()
+                .filter(|(_, [status, _, _])| matches!(status & 0xf0, 0x80 | 0x90))
+                .collect::<Vec<_>>()
+        };
+
+        for stop_before_shortened_release in [true, false] {
+            let engine = Engine::new();
+            engine.add();
+            let track = engine.track(
+                5,
+                json!([{
+                    "startBeat":0.0, "lengthBeats":1.0, "active":true,
+                    "notes":[{"pitch":65,"start":0.002,"length":0.125,"velocity":1.0}]
+                }]),
+            );
+            access(engine.0, (), (), |engine| {
+                let index = engine.track_index(track).unwrap();
+                engine
+                    .edit_manifest(|manifest| {
+                        manifest["tracks"][index]["midiEffects"] =
+                            json!([{"kind":3,"params":[1,1,2,250,25]}]);
+                        Result::Ok(())
+                    })
+                    .unwrap();
+            });
+            assert_eq!(nota_transport_play(engine.0), Ok);
+            engine.render();
+            assert_eq!(
+                note_packets(engine.read()),
+                [(nanos_at(48), [0x94, 65, 127])]
+            );
+
+            if !stop_before_shortened_release {
+                engine.render();
+                assert_eq!(
+                    note_packets(engine.read()),
+                    [(nanos_at(798), [0x84, 65, 0])]
+                );
+            }
+
+            assert_eq!(crate::nota_transport_stop(engine.0), Ok);
+            assert_eq!(crate::nota_transport_is_playing(engine.0), 0);
+            let after_stop = note_packets(engine.read());
+            if stop_before_shortened_release {
+                assert_eq!(after_stop, [(nanos_at(512), [0x84, 65, 0])]);
+            } else {
+                assert!(after_stop.is_empty());
+            }
+
+            for _ in 0..6 {
+                engine.render();
+            }
+            assert!(note_packets(engine.read()).is_empty());
+        }
+    }
+
+    #[test]
     fn synthetic_port_releases_each_route_and_resets_a_shared_channel_once() {
         let engine = Engine::new();
         let source = engine.add();
@@ -569,6 +651,68 @@ mod tests {
         engine.render();
         assert_eq!(engine.read()[0].1, [0x81, 69, 0]);
     }
+    #[test]
+    fn rebinding_a_role_between_connected_ports_releases_its_old_destination() {
+        let engine = Engine::new();
+        let old = engine.add();
+        let new = unsafe { nota_midi_test_port_add(engine.0, c"second".as_ptr()) };
+        assert!(new >= 0 && new != old);
+
+        let role = c"stage".as_ptr();
+        let first_uid = c"test:capture".as_ptr();
+        assert_eq!(
+            unsafe {
+                nota_midi_roles_set(
+                    engine.0,
+                    &role,
+                    &c"Stage".as_ptr(),
+                    &first_uid,
+                    &c"capture".as_ptr(),
+                    1,
+                )
+            },
+            Ok
+        );
+        let track = engine.track(2, json!([]));
+        assert!(track > 0);
+        assert_eq!(
+            unsafe { nota_external_midi_set(engine.0, track, first_uid, null(), role, 2) },
+            Ok
+        );
+        assert_eq!(nota_external_midi_status(engine.0, track), 1);
+        let packets = |port| {
+            engine
+                .read_port(port)
+                .into_iter()
+                .map(|(_, packet)| packet)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(live_midi::nota_track_note_on(engine.0, track, 60, 1.0), Ok);
+        engine.render();
+        assert_eq!(packets(c"capture"), [[0x91, 60, 127]]);
+        assert!(packets(c"second").is_empty());
+
+        assert_eq!(
+            unsafe {
+                nota_midi_role_rebind(engine.0, role, c"test:second".as_ptr(), c"second".as_ptr())
+            },
+            Ok
+        );
+        engine.render();
+        assert_eq!(nota_external_midi_status(engine.0, track), 1);
+        assert_eq!(packets(c"capture"), [[0x81, 60, 0]]);
+        assert!(packets(c"second").is_empty());
+
+        assert_eq!(live_midi::nota_track_note_on(engine.0, track, 67, 1.0), Ok);
+        engine.render();
+        assert!(packets(c"capture").is_empty());
+        assert_eq!(packets(c"second"), [[0x91, 67, 127]]);
+        assert_eq!(live_midi::nota_track_note_off(engine.0, track, 67), Ok);
+        engine.render();
+        assert!(packets(c"capture").is_empty());
+        assert_eq!(packets(c"second"), [[0x81, 67, 0]]);
+    }
+
     #[test]
     fn synthetic_input_filters_release_the_last_owner_and_keep_other_keys_sounding() {
         let engine = Engine::new();

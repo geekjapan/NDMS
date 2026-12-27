@@ -28,7 +28,10 @@ fn timed_document() -> Option<ProjectDocument> {
             "lengthBeats":1.0,
             "notes":[{"start":0.0,"length":10.0/SPB,"pitch":60,"velocity":1.0},
                      {"start":10.0/SPB,"length":54.0/SPB,"pitch":62,"velocity":1.0}],
-            "events":[{"beat":20.0/SPB,"channel":16,"controller":1,"value":64}]
+            "events":[
+                {"beat":20.0/SPB,"channel":16,"controller":1,"value":64},
+                {"beat":63.0/SPB,"channel":16,"controller":7,"value":99}
+            ]
         }]
     }))
 }
@@ -100,6 +103,7 @@ fn check_hosted_timing(document: &ProjectDocument) -> bool {
         (10, [0x80, 60, 0]),
         (10, [0x90, 62, 127]),
         (20, [0xbf, 1, 64]),
+        (63, [0xbf, 7, 99]),
     ];
     let Some(blocks) = trace.blocks() else {
         return false;
@@ -135,15 +139,24 @@ fn check_segmented_timing(document: &ProjectDocument) -> bool {
         Delivery::Event(c),
         Delivery::Render(10),
         Delivery::Event(cc),
-        Delivery::Render(44),
+        Delivery::Render(43),
+        Delivery::Event(last),
+        Delivery::Render(1),
     ] = records.as_slice()
     else {
         return false;
     };
-    if [a, live, b, c, cc]
+    if [a, live, b, c, cc, last]
         .iter()
         .any(|event| event.frame_offset != 0)
-        || [a.channel, live.channel, b.channel, c.channel, cc.channel] != [0, 0, 0, 0, 15]
+        || [
+            a.channel,
+            live.channel,
+            b.channel,
+            c.channel,
+            cc.channel,
+            last.channel,
+        ] != [0, 0, 0, 0, 15, 15]
         || !matches!(a.kind, MidiEventKind::NoteOn { pitch: 60, .. })
         || !matches!(live.kind, MidiEventKind::NoteOn { pitch: 67, .. })
         || !matches!(b.kind, MidiEventKind::NoteOff { pitch: 60, .. })
@@ -152,6 +165,11 @@ fn check_segmented_timing(document: &ProjectDocument) -> bool {
             != (MidiEventKind::ControlChange {
                 controller: 1,
                 value: 64,
+            })
+        || last.kind
+            != (MidiEventKind::ControlChange {
+                controller: 7,
+                value: 99,
             })
     {
         return false;

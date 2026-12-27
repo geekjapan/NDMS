@@ -1557,35 +1557,46 @@ mod tests {
     fn compressor_sidechain_picker_writes_and_clears_an_actual_track() {
         let ctx = test_context();
         let mut editor = DeviceEditor::default();
-        let mut session = ProjectSession::new(ProjectDocument::new());
-        session
-            .apply(
-                session.stamp(),
-                &[
-                    Command::CreateTrack {
-                        kind: TrackKind::Audio,
-                        name: "Main input".into(),
-                    },
-                    Command::CreateTrack {
-                        kind: TrackKind::Audio,
-                        name: "Key input".into(),
-                    },
-                ],
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sidechain.nota");
+        std::fs::create_dir_all(root.join("samples")).unwrap();
+        let mut key = vec![[0.0; 2]; 4096];
+        key[777..2048].fill([0.8; 2]);
+        for (name, frames) in [("program", vec![[0.05; 2]; 4096]), ("key", key)] {
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames,
+            }
+            .write_wav(&root.join(format!("samples/{name}.wav")))
             .unwrap();
+        }
+        std::fs::write(
+            root.join("project.json"),
+            serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [
+                    {"type": 0, "name": "Main input",
+                     "audioClips": [{"sample": "samples/program.wav", "startBeat": 0}],
+                     "devices": [{"builtinKind": 1, "params": [-20, 8, 0.1, 20, 0, 0, 100, 1]}]},
+                    {"type": 0, "name": "Key input", "mainOutput": -1,
+                     "audioClips": [{"sample": "samples/key.wav", "startBeat": 0}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&root).unwrap());
         let track = session.track_id(0).unwrap();
         let source = session.track_id(1).unwrap();
-        session
-            .apply(
-                session.stamp(),
-                &[Command::InsertDevice {
-                    track,
-                    kind: DeviceKind::Audio,
-                    builtin_kind: 1,
-                    index: 0,
-                }],
-            )
-            .unwrap();
+        let render = |session: &ProjectSession| {
+            ndms_engine::Renderer::prepare(session.document(), 48_000)
+                .unwrap()
+                .render(4096, 128)
+                .unwrap()
+                .frames
+        };
+        let internal_pcm = render(&session);
+        assert!(internal_pcm[1024][0] > 0.03);
         let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
         let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
         let compressor = text_position(&shapes, "Compressor");
@@ -1606,6 +1617,10 @@ mod tests {
             session.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
             1
         );
+        let keyed_pcm = render(&session);
+        assert_eq!(keyed_pcm[..777], internal_pcm[..777]);
+        assert!(keyed_pcm[1024][0] > 0.0 && keyed_pcm[1024][0] < internal_pcm[1024][0] / 2.0);
+        assert!(keyed_pcm[4095][0] > keyed_pcm[1024][0]);
         let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
         let picker = text_position(&shapes, "Key input");
         frame(&ctx, &mut editor, &session, track, Some(picker));
@@ -1621,6 +1636,19 @@ mod tests {
             session.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
             -1
         );
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        text_position(&shapes, "Internal");
+        assert_eq!(render(&session), internal_pcm);
+
+        session.undo(session.stamp()).unwrap();
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        text_position(&shapes, "Key input");
+        assert_eq!(render(&session), keyed_pcm);
+        session.undo(session.stamp()).unwrap();
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        text_position(&shapes, "Internal");
+        assert_eq!(render(&session), internal_pcm);
+        assert!(!session.can_undo());
     }
 
     #[cfg(target_os = "macos")]

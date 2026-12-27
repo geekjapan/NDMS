@@ -111,3 +111,82 @@ fn typed_sidechain_edits_change_offline_detector_and_round_trip() {
     assert_eq!(silent_snare, post);
     assert!(kick[1024][0] < silent_snare[1024][0] / 2.);
 }
+
+#[test]
+fn drum_rack_sidechain_detector_listens_only_to_the_selected_pad() {
+    use ndms_racks::{Chain, Child, EmbeddedSample, RackKind, RackState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut rack = RackState::empty(RackKind::Drum);
+    rack.chains = [36, 42]
+        .map(|pitch| Chain {
+            trigger: pitch,
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            sampler: Some(EmbeddedSample {
+                root: pitch,
+                loop_enabled: false,
+                channels: 1,
+                frames: 4096,
+                sample_rate: 48_000.0,
+                samples: vec![0.8; 4096],
+            }),
+            ..Chain::default()
+        })
+        .into();
+    fs::create_dir(root.join("plugin-states")).unwrap();
+    fs::write(root.join("plugin-states/drum.bin"), rack.encode().unwrap()).unwrap();
+    fs::create_dir(root.join("samples")).unwrap();
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.05; 2]; 4096],
+    }
+    .write_wav(&root.join("samples/program.wav"))
+    .unwrap();
+    fs::write(
+        root.join("project.json"),
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/program.wav","startBeat":0}],
+                    "devices":[{"builtinKind":1,"params":[-35,8,0.1,20,0,0,100,1]}]},
+                {"type":1,"mainOutput":-1,"instrument":{"kind":4,"state":"plugin-states/drum.bin"},
+                    "midiClips":[{"startBeat":0,"lengthBeats":0.25,
+                        "notes":[{"pitch":42,"velocity":1.0,"start":0.03,"length":0.15}]}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    let track = session.track_id(0).unwrap();
+    let drums = session.track_id(1).unwrap();
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(4096, 128)
+            .unwrap()
+            .frames
+    };
+    for pre in [true, false] {
+        let select = |part| Command::SetTrackSidechain {
+            track,
+            device_index: Some(0),
+            source: Some(drums),
+            part: Some(part),
+            tap_pre: Some(pre),
+            gain_db: Some(0.0),
+        };
+        session.apply(session.stamp(), &[select(0)]).unwrap();
+        let other_pad = render(session.document());
+        session.apply(session.stamp(), &[select(1)]).unwrap();
+        let selected_pad = render(session.document());
+
+        assert_eq!(other_pad[..720], selected_pad[..720]);
+        assert_eq!(other_pad[1024], [0.05 * std::f32::consts::FRAC_1_SQRT_2; 2]);
+        assert!(selected_pad[1024][0] < other_pad[1024][0] / 2.);
+    }
+}

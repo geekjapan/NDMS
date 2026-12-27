@@ -415,6 +415,266 @@ mod tests {
     }
 
     #[test]
+    fn transport_stop_during_count_in_leaves_no_committed_take() {
+        unsafe extern "C" {
+            fn nota_transport_set_count_in(handle: *mut crate::NotaEngine, bars: i32)
+            -> NotaResult;
+        }
+
+        let handle = crate::nota_engine_create();
+        assert_eq!(
+            crate::nota_engine_set_offline_render(handle, 1, 8_000.0),
+            NotaResult::Ok
+        );
+        assert_eq!(crate::nota_transport_set_bpm(handle, 120.0), NotaResult::Ok);
+        assert_eq!(crate::nota_transport_seek(handle, 1.0), NotaResult::Ok);
+        assert_eq!(
+            unsafe { nota_transport_set_count_in(handle, 1) },
+            NotaResult::Ok
+        );
+        let signal = Arc::new(Mutex::new(Signal {
+            samples: [0.75; 128].into(),
+            final_samples: vec![0.5; 64],
+            ..Signal::default()
+        }));
+        let mut before = None;
+        assert_eq!(
+            crate::change(handle, |engine| {
+                armed(engine, 1, 1);
+                before = Some(engine.document().manifest().clone());
+                start(engine, 1, &signal);
+                Ok(())
+            }),
+            NotaResult::Ok
+        );
+
+        let mut clicks = [[0.0; 2]; 128];
+        assert_eq!(
+            unsafe { crate::nota_engine_render_offline(handle, clicks.as_mut_ptr().cast(), 128) },
+            NotaResult::Ok
+        );
+        assert!(clicks.iter().any(|&sample| sample != [0.0; 2]));
+        assert_eq!(crate::recording::nota_engine_is_recording(handle), 1);
+        assert_eq!(crate::nota_transport_is_playing(handle), 0);
+        assert_eq!(
+            crate::access(handle, 0, 0, |engine| crate::transport::count_in_frames(
+                engine
+            )),
+            16_000 - 128
+        );
+
+        assert_eq!(crate::nota_transport_stop(handle), NotaResult::Ok);
+        assert!(signal.lock().unwrap().stopped);
+        assert_eq!(crate::recording::nota_engine_is_recording(handle), 0);
+        assert_eq!(crate::nota_transport_is_playing(handle), 0);
+        assert_eq!(crate::nota_transport_position_beats(handle), 1.0);
+        let mut after_count = vec![[0.0; 2]; 16_128];
+        assert_eq!(
+            unsafe {
+                crate::nota_engine_render_offline(handle, after_count.as_mut_ptr().cast(), 16_128)
+            },
+            NotaResult::Ok
+        );
+        assert!(after_count.iter().all(|&sample| sample == [0.0; 2]));
+        assert_eq!(crate::nota_transport_is_playing(handle), 0);
+        assert_eq!(crate::nota_transport_position_beats(handle), 1.0);
+        assert!(crate::access(handle, false, false, |engine| {
+            Some(engine.document().manifest()) == before.as_ref()
+        }));
+        crate::nota_engine_destroy(handle);
+    }
+
+    #[test]
+    fn retry_replaces_only_the_current_attempt_and_keeps_committed_loop_takes() {
+        use crate::recording::{
+            nota_engine_input_block_test, nota_engine_is_recording, nota_engine_retry_take,
+            nota_engine_set_recording,
+        };
+        use ndms_media::Audio;
+        use ndms_project::ProjectDocument;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("retried.nota");
+        let handle = crate::nota_engine_create();
+        assert_eq!(
+            crate::nota_engine_set_offline_render(handle, 1, 8_000.0),
+            NotaResult::Ok
+        );
+        assert_eq!(crate::nota_transport_set_bpm(handle, 120.0), NotaResult::Ok);
+        assert!(crate::access(handle, -1, -1, |engine| armed(engine, 1, 1)) >= 0);
+        crate::track_io::nota_engine_set_test_input_device(handle, 1);
+        assert_eq!(
+            crate::transport::nota_transport_set_loop(handle, 1, 0.0, 1.0),
+            NotaResult::Ok
+        );
+        let input = |samples: &[f32]| unsafe {
+            nota_engine_input_block_test(handle, samples.as_ptr(), samples.len() as i32, 1);
+        };
+
+        assert_eq!(nota_engine_set_recording(handle, 1), NotaResult::Ok);
+        input(&[0.125; 4_000]);
+        input(&[0.25; 4_000]);
+        assert_eq!(nota_engine_set_recording(handle, 0), NotaResult::Ok);
+        let has_clips = |count| {
+            crate::access(handle, false, false, |engine| {
+                let row = &engine.document().manifest()["tracks"][0];
+                row["takes"].as_array().unwrap().len() == 2
+                    && row["audioClips"].as_array().unwrap().len() == count
+            })
+        };
+        assert!(has_clips(1));
+
+        assert_eq!(crate::nota_transport_seek(handle, 2.0), NotaResult::Ok);
+        assert_eq!(nota_engine_set_recording(handle, 1), NotaResult::Ok);
+        input(&[0.75; 17]);
+        // Crossing into the loop materializes the outgoing audio while the attempt is active.
+        assert_eq!(crate::nota_transport_seek(handle, 0.5), NotaResult::Ok);
+        assert!(has_clips(2));
+
+        assert_eq!(nota_engine_retry_take(handle), 1);
+        assert_eq!(nota_engine_is_recording(handle), 1);
+        assert_eq!(crate::nota_transport_position_beats(handle), 2.0);
+        assert!(has_clips(1));
+
+        input(&[-0.5; 13]);
+        assert_eq!(nota_engine_set_recording(handle, 0), NotaResult::Ok);
+        assert!(crate::access(handle, false, false, |engine| {
+            ndms_storage::save_as(engine.document(), &path).is_ok()
+        }));
+        crate::nota_engine_destroy(handle);
+
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let row = &reopened.manifest()["tracks"][0];
+        let audio = |clip: &serde_json::Value| {
+            let path = reopened
+                .resolve_sample(clip["sample"].as_str().unwrap())
+                .unwrap();
+            Audio::read(&path).unwrap().frames
+        };
+        let [first, second] = row["takes"].as_array().unwrap().as_slice() else {
+            panic!("expected the two committed loop takes");
+        };
+        for (take, sample) in [(first, 0.125), (second, 0.25)] {
+            let frames = audio(take);
+            assert_eq!(frames.len(), 4_000);
+            assert!(frames.iter().all(|frame| *frame == [sample; 2]));
+        }
+        let [prior, replacement] = row["audioClips"].as_array().unwrap().as_slice() else {
+            panic!("expected the prior loop clip and its new successor");
+        };
+        assert_eq!(prior["takeId"], second["id"]);
+        assert_eq!(replacement["startBeat"], 2.0);
+        assert_eq!(audio(replacement), [[-0.5; 2]; 13]);
+    }
+
+    #[test]
+    fn immediate_save_after_transport_stop_reopens_audio_tail_and_midi_release() {
+        use ndms_midi::{MidiEventKind, MidiTimeline};
+        use ndms_project::ProjectDocument;
+        use ndms_transport::TempoMap;
+
+        unsafe extern "C" {
+            fn nota_midi_test_port_add(
+                handle: *mut crate::NotaEngine,
+                name: *const std::ffi::c_char,
+            ) -> i32;
+            fn nota_midi_test_inject(
+                handle: *mut crate::NotaEngine,
+                source: i32,
+                bytes: *const u8,
+                len: i32,
+            ) -> NotaResult;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stop-tail.nota");
+        let handle = crate::nota_engine_create();
+        assert_eq!(
+            crate::nota_engine_set_offline_render(handle, 1, 8_000.0),
+            NotaResult::Ok
+        );
+        assert_eq!(crate::nota_transport_set_bpm(handle, 120.0), NotaResult::Ok);
+        assert_eq!(crate::nota_transport_seek(handle, 1.0), NotaResult::Ok);
+        let signal = Arc::new(Mutex::new(Signal {
+            samples: [0.25; 128].into(),
+            final_samples: vec![-0.5; 13],
+            ..Signal::default()
+        }));
+        let midi_source = unsafe { nota_midi_test_port_add(handle, c"p14-synthetic".as_ptr()) };
+        assert!(midi_source > 0);
+        assert_eq!(
+            crate::change(handle, |engine| {
+                armed(engine, 1, 1);
+                engine.add_track_row(json!({
+                    "type":1,"armed":true,"instrument":{"kind":0},"midiClips":[]
+                }))?;
+                engine.add_track_row(json!({
+                    "type":1,"armed":true,"instrument":{"kind":0},"midiFromTracks":[1],
+                    "midiInputAllChannels":0,"midiClips":[]
+                }))?;
+                start(engine, 1, &signal);
+                Ok(())
+            }),
+            NotaResult::Ok
+        );
+
+        let mut output = [[0.0; 2]; 141];
+        assert_eq!(
+            unsafe { crate::nota_engine_render_offline(handle, output.as_mut_ptr().cast(), 23) },
+            NotaResult::Ok
+        );
+        let note = [0x90, 61, 96];
+        assert_eq!(
+            unsafe { nota_midi_test_inject(handle, midi_source, note.as_ptr(), note.len() as i32) },
+            NotaResult::Ok
+        );
+        assert_eq!(
+            unsafe { crate::nota_engine_render_offline(handle, output.as_mut_ptr().cast(), 118) },
+            NotaResult::Ok
+        );
+        assert!(!signal.lock().unwrap().stopped);
+        assert_eq!(crate::nota_transport_stop(handle), NotaResult::Ok);
+        assert!(crate::access(handle, false, false, |engine| {
+            ndms_storage::save_as(engine.document(), &path).is_ok()
+        }));
+        assert!(signal.lock().unwrap().stopped);
+        assert_eq!(crate::recording::nota_engine_is_recording(handle), 0);
+        crate::nota_engine_destroy(handle);
+
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let tempo = TempoMap::from_manifest(reopened.manifest()).unwrap();
+        let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(
+            tempo.beat_to_frame(clip["startBeat"].as_f64().unwrap(), 8_000),
+            4_000
+        );
+        assert_eq!(clip["lengthFrames"], 141);
+        let asset = reopened
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .unwrap();
+        let audio = ndms_media::Audio::read(&asset).unwrap();
+        assert_eq!(audio.sample_rate, 8_000);
+        let expected: Vec<_> = [[0.25; 2]; 128]
+            .into_iter()
+            .chain([[-0.5; 2]; 13])
+            .collect();
+        assert_eq!(audio.frames, expected);
+
+        let timeline = MidiTimeline::prepare(&reopened, &tempo, 8_000).unwrap();
+        let mut notes = Vec::new();
+        timeline.arrangement_events(4_000, 256, |event| match event.kind {
+            MidiEventKind::NoteOn { pitch, .. } => {
+                notes.push((event.track, event.frame_offset, true, pitch))
+            }
+            MidiEventKind::NoteOff { pitch, .. } => {
+                notes.push((event.track, event.frame_offset, false, pitch))
+            }
+            _ => {}
+        });
+        assert_eq!(notes, [(2, 23, true, 61), (2, 141, false, 61)]);
+    }
+
+    #[test]
     fn native_record_compensates_linear_latency_and_trims_at_song_start() {
         for (start, expected, offset) in [(1.0, 0.9995, 0), (0.0, 0.0, 2)] {
             let mut engine = engine();

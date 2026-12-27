@@ -135,6 +135,20 @@ fn zero_fader_and_inactive_clip_preserve_the_arrangement_end() {
 }
 
 #[test]
+fn inactive_trimmed_clip_keeps_its_delayed_end_without_playing() {
+    let doc = variant(|m| {
+        let clip = &mut m["tracks"][0]["audioClips"][0];
+        clip["active"] = json!(false);
+        clip["startBeat"] = json!(1);
+        clip["lengthFrames"] = json!(2_750);
+    });
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(renderer.duration_frames(), 26_750);
+    let rendered = renderer.render(32_768, 128).unwrap();
+    assert!(rendered.frames.iter().all(|&frame| frame == [0.0; 2]));
+}
+
+#[test]
 fn hard_left_balance_and_stereo_apply_distinct_native_matrices() {
     let mut expected = vec![[0.0; 2]; FRAMES];
     expected[257][0] = 0.25;

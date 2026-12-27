@@ -48,7 +48,7 @@ pub(crate) fn renderer(
     let metronome = setting(transport, "metronomeOn", false)?
         .then(|| {
             MeterMap::from_manifest(manifest)
-                .map(|meter| Metronome::new(meter, sample_rate, meter_lane))
+                .map(|meter| Box::new(Metronome::new(meter, sample_rate, meter_lane)))
         })
         .transpose()?;
     let tempo = TempoMap::from_manifest(manifest)?;

@@ -38,6 +38,24 @@ static void fixture(const char *path) {
     assert(fclose(file) == 0);
 }
 
+static void check_silent_buffers(NotaEngine *engine) {
+    const int sizes[] = {1, 127, 128, 511, 512, 513, 1025};
+    float main_bus[2 * 1025 + 2], cue[2 * 1025 + 2];
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        const int frames = sizes[i], end = 2 * frames + 1;
+        for (int j = 0; j <= end; ++j) main_bus[j] = cue[j] = 5.f;
+        assert(nota_engine_render_device_block_cue(engine, main_bus + 1, cue + 1, frames) == NOTA_OK);
+        assert(main_bus[0] == 5.f && main_bus[end] == 5.f && cue[0] == 5.f && cue[end] == 5.f);
+        for (int j = 1; j < end; ++j) {
+            assert(main_bus[j] == 0.f && cue[j] == 0.f);
+            main_bus[j] = 5.f;
+        }
+        assert(nota_engine_render_offline(engine, main_bus + 1, frames) == NOTA_OK);
+        assert(main_bus[0] == 5.f && main_bus[end] == 5.f);
+        for (int j = 1; j < end; ++j) assert(main_bus[j] == 0.f);
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     char path[4096];
@@ -140,6 +158,7 @@ int main(int argc, char **argv) {
     assert(nota_transport_play(engine) == NOTA_OK);
     assert(nota_engine_render_device_block_cue(engine, pcm, cue_pcm, 512) == NOTA_OK);
     assert(nota_engine_master_meter(engine, &master) == NOTA_OK && master.peak_l == 0.f);
+    check_silent_buffers(engine);
     assert(nota_engine_master_automation_selftest(NULL) == -1);
     int selftest = nota_engine_master_automation_selftest(engine);
     if (selftest != 0) fprintf(stderr, "master automation selftest failed at check %d\n", selftest);

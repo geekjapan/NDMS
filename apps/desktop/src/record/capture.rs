@@ -1573,6 +1573,111 @@ mod tests {
     }
 
     #[test]
+    fn three_recorded_loop_takes_can_each_be_selected_and_played() {
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_engine::Renderer;
+        use ndms_project::ProjectDocument;
+        use ndms_session::Command;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let rate = 48_000;
+        let pass_frames = 512;
+        let impulses = [150, 255, 352];
+        let samples = [[0.25, 0.0], [0.5, 0.0], [-0.75, 0.0]];
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"pan":-1}]}))
+            .unwrap();
+        let source = ProjectSession::new(document);
+        let generation = source.stamp().generation;
+        let (mut input, recorder) = open(
+            scratch.path(),
+            RecordingConfig {
+                generation,
+                sample_rate: rate,
+                start_frame: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: Some(pass_frames as u64),
+                project_loop: None,
+                audio: vec![AudioRoute {
+                    track: 0,
+                    channels: 2,
+                    source: Source::Internal,
+                }],
+                midi: vec![],
+                session_slots: false,
+                audio_queue_frames: pass_frames * 3,
+                event_queue_capacity: 8,
+            },
+            None,
+        )
+        .unwrap();
+        let mut pcm = vec![[0.0; 2]; pass_frames * 3];
+        for (index, (offset, sample)) in impulses.into_iter().zip(samples).enumerate() {
+            pcm[index * pass_frames + offset] = sample;
+        }
+        assert_eq!(input.audio[0].push(generation, 0, &pcm), pcm.len());
+        let recording = recorder.finish(pcm.len() as u64).unwrap();
+
+        let path = scratch.path().join("loop-takes.nota");
+        recording.commit(&source, source.stamp(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let [first, second, third] = reopened.manifest()["tracks"][0]["takes"]
+            .as_array()
+            .unwrap()
+            .as_slice()
+        else {
+            panic!("expected exactly three recorded takes");
+        };
+        let take_ids = [first, second, third].map(|take| take["id"].as_i64().unwrap() as i32);
+
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(reopened, &ctx, false));
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        for index in [0, 1, 2, 0] {
+            let take_id = take_ids[index];
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.dispatch(
+                Action::PanelCommands(
+                    session.stamp(),
+                    vec![Command::SelectAudioTake { track, take_id }],
+                ),
+                &ctx,
+            );
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(
+                session.document().manifest()["tracks"][0]["audioClips"][0]["takeId"],
+                take_id
+            );
+            let stamp = session.stamp();
+            let (mut control, mut endpoint) = ndms_realtime::connect(
+                Renderer::prepare(session.document(), rate).unwrap(),
+                GraphStamp {
+                    generation: stamp.generation,
+                    revision: stamp.revision,
+                },
+            );
+            control.play();
+            let mut output = vec![[0.0; 2]; pass_frames];
+            for block in output.chunks_mut(128) {
+                endpoint.process(block);
+            }
+            let sounding: Vec<_> = output
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, frame)| frame != [0.0; 2])
+                .collect();
+            assert_eq!(
+                sounding,
+                [(impulses[index], samples[index])],
+                "selected take {take_id}"
+            );
+        }
+    }
+
+    #[test]
     fn arrangement_retry_retains_the_prior_take_if_restart_fails() {
         use eframe::egui::Context;
         use ndms_midi::{MidiEvent, MidiEventKind};
