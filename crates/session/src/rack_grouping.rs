@@ -11,7 +11,7 @@ use ndms_racks::{
     links::LinkOwner,
 };
 
-use crate::{DeviceId, DeviceKind, ProjectSession, SessionError, Stamp, TrackId};
+use crate::{DeviceId, DeviceKind, ProjectSession, SessionError, Stamp, TrackId, edit::Candidate};
 
 impl ProjectSession {
     pub fn group_devices(
@@ -23,52 +23,17 @@ impl ProjectSession {
         effects: (i32, i32),
     ) -> Result<(RackKind, usize), SessionError> {
         self.check_stamp(stamp)?;
-        let owner = self.rack_owner(track)?;
-        let plan =
-            grouping::plan_group(self.document().manifest(), owner, midi, instrument, effects)?;
-        let node = bus(self.document().manifest(), owner);
-        if crate::identity::items(&node["devices"])[plan.effects.first..plan.effects.end()]
-            .iter()
-            .any(unavailable_effect)
-            || instrument && unavailable_instrument(&node["instrument"])
-        {
-            return Err(SessionError::InvalidEdit(
-                "use the desktop to regroup hosted or Custom devices",
-            ));
-        }
+        let mut receipt = None;
         let preview = self.build_preview(
             stamp,
             |edit| {
-                edit.document = Cow::Owned(grouping::group(
-                    &edit.document,
-                    &mut edit.manifest,
-                    owner,
-                    plan,
-                )?);
-                if let LinkOwner::Track(track) = owner {
-                    let ids = &mut edit.ids.0[track];
-                    for (kind, run, insert) in [
-                        (DeviceKind::Midi, plan.midi, plan.family == Family::Midi),
-                        (
-                            DeviceKind::Audio,
-                            plan.effects,
-                            plan.family == Family::Effect,
-                        ),
-                    ] {
-                        let Run { first, count } = run;
-                        ids.device_chain_mut(kind)
-                            .splice(first..first + count, insert.then(DeviceId::new));
-                    }
-                    if instrument {
-                        ids.instrument = Some(DeviceId::new());
-                    }
-                }
+                receipt = Some(edit.group_devices(track, midi, instrument, effects)?);
                 Ok(())
             },
             false,
         )?;
         self.commit_preview(preview)?;
-        Ok((plan.kind, plan.index))
+        Ok(receipt.expect("rack edit receipt"))
     }
 
     pub fn ungroup_rack(
@@ -79,14 +44,81 @@ impl ProjectSession {
         index: usize,
     ) -> Result<Ungrouped, SessionError> {
         self.check_stamp(stamp)?;
+        let mut receipt = None;
+        let preview = self.build_preview(
+            stamp,
+            |edit| {
+                receipt = Some(edit.ungroup_rack(track, family, index)?);
+                Ok(())
+            },
+            false,
+        )?;
+        self.commit_preview(preview)?;
+        Ok(receipt.expect("rack edit receipt"))
+    }
+}
+
+impl Candidate<'_> {
+    pub(crate) fn group_devices(
+        &mut self,
+        track: Option<TrackId>,
+        midi: (i32, i32),
+        instrument: bool,
+        effects: (i32, i32),
+    ) -> Result<(RackKind, usize), SessionError> {
+        let owner = self.rack_owner(track)?;
+        let plan = grouping::plan_group(&self.manifest, owner, midi, instrument, effects)?;
+        let node = bus(&self.manifest, owner);
+        if crate::identity::items(&node["devices"])[plan.effects.first..plan.effects.end()]
+            .iter()
+            .any(unavailable_effect)
+            || instrument && unavailable_instrument(&node["instrument"])
+        {
+            return Err(SessionError::InvalidEdit(
+                "use the desktop to regroup hosted or Custom devices",
+            ));
+        }
+        self.document = Cow::Owned(grouping::group_with_budget(
+            &self.document,
+            &mut self.manifest,
+            owner,
+            plan,
+            self.grouping_budget.as_mut(),
+        )?);
+        if let LinkOwner::Track(track) = owner {
+            let ids = &mut self.ids.0[track];
+            for (kind, run, insert) in [
+                (DeviceKind::Midi, plan.midi, plan.family == Family::Midi),
+                (
+                    DeviceKind::Audio,
+                    plan.effects,
+                    plan.family == Family::Effect,
+                ),
+            ] {
+                let Run { first, count } = run;
+                ids.device_chain_mut(kind)
+                    .splice(first..first + count, insert.then(DeviceId::new));
+            }
+            if instrument {
+                ids.instrument = Some(DeviceId::new());
+            }
+        }
+        Ok((plan.kind, plan.index))
+    }
+
+    pub(crate) fn ungroup_rack(
+        &mut self,
+        track: Option<TrackId>,
+        family: Family,
+        index: usize,
+    ) -> Result<Ungrouped, SessionError> {
         let owner = self.rack_owner(track)?;
         let (kind, field) = match family {
             Family::Effect => (RackKind::Audio, "devices"),
             Family::Midi => (RackKind::Midi, "midiEffects"),
             Family::Instrument => (RackKind::Instrument, "instrument"),
         };
-        let manifest = self.document().manifest();
-        let node = bus(manifest, owner);
+        let node = bus(&self.manifest, owner);
         let row = if family == Family::Instrument {
             &node[field]
         } else {
@@ -109,7 +141,10 @@ impl ProjectSession {
                     .ok_or(SessionError::MalformedField("rack state"))?,
             ),
         };
-        let rack = ndms_racks::read_state(self.document(), kind, state)?;
+        let rack = match self.grouping_budget.as_mut() {
+            Some(budget) => budget.read(&self.document, kind, state)?,
+            None => ndms_racks::read_state(&self.document, kind, state)?,
+        };
         if let [chain] = rack.chains.as_slice()
             && (chain
                 .effects
@@ -121,51 +156,39 @@ impl ProjectSession {
                 "use the desktop to ungroup hosted or Custom devices",
             ));
         }
-        let mut receipt = None;
-        let preview = self.build_preview(
-            stamp,
-            |edit| {
-                let (document, result) = grouping::ungroup(
-                    &edit.document,
-                    &mut edit.manifest,
-                    owner,
-                    family,
-                    index,
-                    &rack,
-                )?;
-                if let LinkOwner::Track(track) = owner {
-                    let ids = &mut edit.ids.0[track];
-                    let audio_ids = (0..result.audio_count).map(|_| DeviceId::new());
-                    let midi_ids = (0..result.midi_count).map(|_| DeviceId::new());
-                    match family {
-                        Family::Effect => {
-                            ids.audio_devices.splice(index..=index, audio_ids);
-                        }
-                        Family::Midi => {
-                            ids.midi_devices.splice(index..=index, midi_ids);
-                        }
-                        Family::Instrument => {
-                            ids.instrument = Some(DeviceId::new());
-                            ids.audio_devices.splice(..0, audio_ids);
-                            ids.midi_devices.extend(midi_ids);
-                        }
-                    }
-                }
-                edit.document = Cow::Owned(document);
-                receipt = Some(result);
-                Ok(())
-            },
-            false,
+        let (document, result) = grouping::ungroup(
+            &self.document,
+            &mut self.manifest,
+            owner,
+            family,
+            index,
+            &rack,
         )?;
-        self.commit_preview(preview)?;
-        Ok(receipt.expect("rack edit receipt"))
+        if let LinkOwner::Track(track) = owner {
+            let ids = &mut self.ids.0[track];
+            let audio_ids = (0..result.audio_count).map(|_| DeviceId::new());
+            let midi_ids = (0..result.midi_count).map(|_| DeviceId::new());
+            match family {
+                Family::Effect => {
+                    ids.audio_devices.splice(index..=index, audio_ids);
+                }
+                Family::Midi => {
+                    ids.midi_devices.splice(index..=index, midi_ids);
+                }
+                Family::Instrument => {
+                    ids.instrument = Some(DeviceId::new());
+                    ids.audio_devices.splice(..0, audio_ids);
+                    ids.midi_devices.extend(midi_ids);
+                }
+            }
+        }
+        self.document = Cow::Owned(document);
+        Ok(result)
     }
 
     fn rack_owner(&self, track: Option<TrackId>) -> Result<LinkOwner, SessionError> {
         track.map_or(Ok(LinkOwner::Master), |id| {
-            self.track_index(id)
-                .map(LinkOwner::Track)
-                .ok_or(SessionError::UnknownTrack(id))
+            self.track_index(id).map(LinkOwner::Track)
         })
     }
 }
@@ -187,4 +210,168 @@ fn unavailable_instrument(row: &Value) -> bool {
 
 fn hosted(row: &Value) -> bool {
     row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ndms_media::Audio;
+    use ndms_project::{PreparedAudio, ProjectDocument};
+    use ndms_racks::RackReadBudget;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{Command, EditPreview};
+
+    fn project(document: ProjectDocument, track: Value) -> ProjectSession {
+        ProjectSession::new(
+            document
+                .with_manifest(json!({"formatVersion":39,"tracks":[track]}))
+                .unwrap(),
+        )
+    }
+
+    fn group(track: TrackId, instrument: bool, effects: (i32, i32)) -> Command {
+        Command::GroupDevices {
+            track: Some(track),
+            midi: (-1, 0),
+            instrument,
+            effects,
+        }
+    }
+
+    fn preview(
+        session: &ProjectSession,
+        commands: &[Command],
+        bytes: usize,
+    ) -> Result<EditPreview, SessionError> {
+        session.build_preview(
+            session.stamp(),
+            |candidate| {
+                candidate.grouping_budget = Some(RackReadBudget::with_limit(bytes));
+                candidate.apply_all(commands)
+            },
+            false,
+        )
+    }
+
+    fn exhausted(result: Result<EditPreview, SessionError>) {
+        assert!(matches!(
+            result,
+            Err(SessionError::Rack(RackError::Invalid(
+                "rack read budget exceeded"
+            )))
+        ));
+    }
+
+    #[test]
+    fn child_states_previews_and_parameters_share_one_byte_limit() {
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(b"test state")
+            .unwrap();
+        let mut preview_state = String::new();
+        let doc = doc
+            .with_replaced_plugin_state(None, b"test preview", |_, reference| {
+                preview_state = reference.to_owned();
+            })
+            .unwrap();
+        let session = project(
+            doc,
+            json!({"type":0,"devices":[
+                {"builtinKind":4,"state":state,"params":[0.5]},
+                {"builtinKind":4,"state":state,"preview":preview_state,"params":[0.25]}
+            ]}),
+        );
+        let track = session.track_id(0).unwrap();
+        let group = group(track, false, (0, 2));
+        let expected = b"test state".len() * 2 + b"test preview".len() + 8;
+        exhausted(preview(
+            &session,
+            std::slice::from_ref(&group),
+            expected - 1,
+        ));
+        assert!(preview(&session, &[group], expected).is_ok());
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn generated_state_reads_keep_charging_across_group_and_ungroup() {
+        let document = ProjectDocument::new();
+        let row = json!({"type":0,"devices":[{"builtinKind":4}]});
+        let mut single = project(document.clone(), row.clone());
+        let track = single.track_id(0).unwrap();
+        single
+            .group_devices(single.stamp(), Some(track), (-1, 0), false, (0, 1))
+            .unwrap();
+        let reference = single.document().manifest()["tracks"][0]["devices"][0]["state"]
+            .as_str()
+            .unwrap();
+        let path = single.document().resolve_bundle_file(reference).unwrap();
+        let bytes = std::fs::metadata(path).unwrap().len() as usize;
+        let session = project(document, row);
+        let track = session.track_id(0).unwrap();
+        let group = group(track, false, (0, 1));
+        let ungroup = Command::UngroupRack {
+            track: Some(track),
+            family: Family::Effect,
+            index: 0,
+        };
+        let once = [group.clone(), ungroup.clone()];
+        let twice = [group.clone(), ungroup.clone(), group, ungroup];
+        assert!(preview(&session, &once, bytes).is_ok());
+        exhausted(preview(&session, &twice, bytes * 2 - 1));
+        assert!(preview(&session, &twice, bytes * 2).is_ok());
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][0]["builtinKind"],
+            4
+        );
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn sampler_file_and_decoded_pcm_are_bounded_before_embedding() {
+        const FRAMES: usize = 17;
+        let sample = PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25; 2]; FRAMES],
+            }),
+            1,
+        )
+        .unwrap();
+        let path = sample.path().to_path_buf();
+        let bytes = std::fs::metadata(&path).unwrap().len() as usize;
+        let document = ProjectDocument::new()
+            .with_prepared_audio_asset(sample)
+            .unwrap();
+        let session = project(
+            document,
+            json!({"type":1,"instrument":{
+                "kind":1,"sampler":{"sample":path}
+            }}),
+        );
+        let track = session.track_id(0).unwrap();
+        let group = group(track, true, (-1, 0));
+        exhausted(preview(&session, std::slice::from_ref(&group), bytes - 1));
+        exhausted(preview(
+            &session,
+            std::slice::from_ref(&group),
+            bytes + FRAMES * 4 - 1,
+        ));
+        let mut session = session;
+        let prepared = preview(&session, &[group], bytes + FRAMES * 4).unwrap();
+        session.commit_preview(prepared).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let state = session.rack_state(rack).unwrap();
+        let sample = state.chains[0].sampler.as_ref().unwrap();
+        assert_eq!(sample.samples, vec![0.25; FRAMES]);
+    }
 }

@@ -87,6 +87,10 @@ impl Mapping {
 }
 
 impl InsertMacroControls {
+    pub(crate) fn has_mappings(&self) -> bool {
+        !self.mappings.is_empty()
+    }
+
     pub(crate) fn capture(
         rack: &RackState,
         family: DeviceKind,
@@ -680,6 +684,7 @@ impl Edit {
         };
         if let Some(index) = applied_macro {
             controls.apply_macro_targets(kind, index, |chain, device, parameter, value| {
+                crate::rack_grouping::after_macro_target(&mut rack.restoration, device);
                 if let Some(layout) = &mut rack.layout {
                     layout.apply_macro_target(chain, device, parameter, value);
                 }

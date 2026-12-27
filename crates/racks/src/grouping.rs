@@ -2,12 +2,16 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Rack grouping follows EngineRackGrouping.cpp.
 
-use ndms_media::Audio;
+use std::fs::File;
+
+use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::{Value, json};
 
 use crate::{
-    Chain, Child, EmbeddedSample, Payload, RackError, RackKind, RackState, links::LinkOwner,
+    Chain, Child, EmbeddedSample, Payload, RackError, RackKind, RackReadBudget, RackState,
+    links::LinkOwner,
+    state::{MAX_DEVICES, MAX_PARAMS},
 };
 
 pub mod paths;
@@ -17,7 +21,7 @@ const INVALID: RackError = RackError::Invalid("invalid devices or rack links");
 pub const MIDI_BASE: i32 = -1000;
 pub const DRUM_BASE: i32 = -100_000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Effect,
     Midi,
@@ -114,17 +118,23 @@ fn instrument_track(manifest: &Value, owner: LinkOwner) -> bool {
     matches!(owner, LinkOwner::Track(_)) && read_i32(bus(manifest, owner), "type", 0) == 1
 }
 
-fn raw_state(document: &ProjectDocument, row: &Value) -> Result<Vec<u8>, RackError> {
-    let Some(reference) = row["state"].as_str().filter(|value| !value.is_empty()) else {
+fn raw_state(
+    document: &ProjectDocument,
+    reference: &Value,
+    budget: Option<&mut RackReadBudget>,
+) -> Result<Vec<u8>, RackError> {
+    let Some(reference) = reference.as_str().filter(|value| !value.is_empty()) else {
         return Ok(Vec::new());
     };
-    let file = document
-        .resolve_bundle_file(reference)
-        .map_err(|_| INVALID)?;
-    if file.metadata().map_err(|_| INVALID)?.len() > 128 * 1024 * 1024 {
-        return Err(INVALID);
+    match budget {
+        Some(budget) => budget
+            .read_payload(document, reference)
+            .map(std::borrow::Cow::into_owned),
+        None => RackReadBudget::default()
+            .read_payload(document, reference)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|_| INVALID),
     }
-    std::fs::read(file).map_err(|_| INVALID)
 }
 
 #[derive(Clone, Copy)]
@@ -151,7 +161,12 @@ impl Run {
     }
 }
 
-fn child(document: &ProjectDocument, row: &Value, family: Family) -> Result<Child, RackError> {
+fn child(
+    document: &ProjectDocument,
+    row: &Value,
+    family: Family,
+    mut budget: Option<&mut RackReadBudget>,
+) -> Result<Child, RackError> {
     let kind = read_i32(
         row,
         if family == Family::Effect {
@@ -161,15 +176,29 @@ fn child(document: &ProjectDocument, row: &Value, family: Family) -> Result<Chil
         },
         0,
     );
-    let mut blob = raw_state(document, row)?;
+    let parameters = list(row, "params");
+    if let Some(budget) = budget.as_deref_mut() {
+        if parameters.len() > MAX_PARAMS {
+            return Err(RackError::Invalid("rack item count"));
+        }
+        budget.charge((parameters.len() * size_of::<f32>()) as u64)?;
+    }
+    let mut blob = raw_state(document, &row["state"], budget.as_deref_mut())?;
     if family == Family::Instrument && kind == 1 && !row["sampler"]["params"].is_null() {
         let settings = ndms_instruments::sampler_parameter_values(&row["sampler"])?;
         if !list(&row["sampler"], "params").is_empty() {
             if blob.is_empty() {
-                blob.extend_from_slice(&crate::state::default_sampler_program());
+                let header = crate::state::default_sampler_program();
+                if let Some(budget) = budget.as_deref_mut() {
+                    budget.charge(header.len() as u64)?;
+                }
+                blob.extend_from_slice(&header);
             }
             let start = crate::sampler_parameter_start(&blob).ok_or(INVALID)?;
             if start == blob.len() {
+                if let Some(budget) = budget.as_deref_mut() {
+                    budget.charge(std::mem::size_of_val(settings.as_slice()) as u64)?;
+                }
                 blob.extend(settings.into_iter().flat_map(f32::to_le_bytes));
             }
         }
@@ -183,7 +212,7 @@ fn child(document: &ProjectDocument, row: &Value, family: Family) -> Result<Chil
     } else {
         Payload::Bytes(blob)
     };
-    let params = list(row, "params")
+    let params = parameters
         .iter()
         .map(|value| {
             value
@@ -193,12 +222,7 @@ fn child(document: &ProjectDocument, row: &Value, family: Family) -> Result<Chil
                 .ok_or(INVALID)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let preview = if let Some(reference) = row["preview"].as_str().filter(|value| !value.is_empty())
-    {
-        raw_state(document, &json!({"state":reference}))?
-    } else {
-        Vec::new()
-    };
+    let preview = raw_state(document, &row["preview"], budget)?;
     Ok(Child {
         kind,
         plugin_id: row["pluginId"].as_str().unwrap_or_default().to_owned(),
@@ -209,7 +233,11 @@ fn child(document: &ProjectDocument, row: &Value, family: Family) -> Result<Chil
     })
 }
 
-fn sampler(document: &ProjectDocument, row: &Value) -> Result<EmbeddedSample, RackError> {
+fn sampler(
+    document: &ProjectDocument,
+    row: &Value,
+    budget: Option<&mut RackReadBudget>,
+) -> Result<EmbeddedSample, RackError> {
     let mut sample = EmbeddedSample {
         root: read_i32(row, "rootNote", 60),
         loop_enabled: row["loop"].as_bool().unwrap_or(false),
@@ -220,6 +248,30 @@ fn sampler(document: &ProjectDocument, row: &Value) -> Result<EmbeddedSample, Ra
     };
     if let Some(reference) = row["sample"].as_str().filter(|sample| !sample.is_empty()) {
         let path = document.resolve_sample(reference).map_err(|_| INVALID)?;
+        if let Some(budget) = budget {
+            let file = File::open(path)?;
+            let size = file.metadata()?.len();
+            budget.charge(size)?;
+            let mut wav = WavReader::open_bounded(file, size).map_err(|_| INVALID)?;
+            let channels = usize::from(wav.channels());
+            let count = wav.len().checked_mul(channels).ok_or(INVALID)?;
+            budget.charge((count as u64) * size_of::<f32>() as u64)?;
+            sample.channels = channels as i32;
+            sample.frames = wav.len() as i64;
+            sample.sample_rate = f64::from(wav.sample_rate());
+            sample
+                .samples
+                .try_reserve_exact(count)
+                .map_err(|_| INVALID)?;
+            let mut block = [[0.; 2]; 1024];
+            for position in (0..wav.len()).step_by(block.len()) {
+                let frames = wav.read_frames(position, &mut block).map_err(|_| INVALID)?;
+                sample
+                    .samples
+                    .extend(block[..frames].iter().flat_map(|frame| &frame[..channels]));
+            }
+            return Ok(sample);
+        }
         let (audio, channels) = Audio::read_with_channels(&path).map_err(|_| INVALID)?;
         if channels > 2 {
             return Err(INVALID);
@@ -237,7 +289,7 @@ fn sampler(document: &ProjectDocument, row: &Value) -> Result<EmbeddedSample, Ra
     Ok(sample)
 }
 
-fn remap_group(
+pub fn remap_group(
     address: Address,
     grouped: Address,
     instrument: bool,
@@ -301,41 +353,26 @@ pub fn plan_group(
     with_instrument: bool,
     effects: (i32, i32),
 ) -> Result<GroupPlan, RackError> {
-    let (midi_first, midi_count) = midi;
-    let (fx_first, fx_count) = effects;
     let node = bus(manifest, owner);
     let fx = list(node, "devices");
-    let midi = list(node, "midiEffects");
-    let Some(fx_run) = Run::checked(fx_first, fx_count, fx.len()) else {
-        return Err(RackError::Invalid("no such track or device run"));
-    };
-    let Some(midi_run) = Run::checked(midi_first, midi_count, midi.len()) else {
-        return Err(RackError::Invalid("no such track or device run"));
-    };
-    let has_fx = fx_run.count != 0;
-    let has_midi = midi_run.count != 0;
-    if !has_fx && !has_midi && !with_instrument {
-        return Err(RackError::Invalid("no such track or device run"));
-    }
-    if (has_midi || with_instrument) && !instrument_track(manifest, owner) {
-        return Err(RackError::Invalid(
-            "only instrument tracks have MIDI effects and an instrument",
-        ));
-    }
+    let midi_devices = list(node, "midiEffects");
+    let plan = plan_runs(
+        midi,
+        effects,
+        with_instrument,
+        instrument_track(manifest, owner),
+        midi_devices.len(),
+        fx.len(),
+    )?;
     let instrument = with_instrument
         .then(|| Family::Instrument.pick(node, 0))
         .flatten();
     if with_instrument && instrument.is_none() {
         return Err(RackError::Invalid("no such track or device run"));
     }
-    if (with_instrument
-        && ((has_midi && midi_run.end() != midi.len()) || (has_fx && fx_run.first != 0)))
-        || (!with_instrument && has_fx && has_midi)
-    {
-        return Err(RackError::Invalid(
-            "device runs are not contiguous across the instrument",
-        ));
-    }
+    let midi_run = plan.midi;
+    let fx_run = plan.effects;
+    let midi = midi_devices;
     let fx = &fx[fx_run.first..fx_run.end()];
     let midi = &midi[midi_run.first..midi_run.end()];
     if fx.iter().any(|child| !child.is_object()) || midi.iter().any(|child| !child.is_object()) {
@@ -356,25 +393,61 @@ pub fn plan_group(
             "MIDI racks hold built-in MIDI effects only",
         ));
     }
-    if instrument.is_some_and(|inst| {
-        matches!(read_i32(inst, "kind", 0), 3 | 19 | 20)
-            || read_i32(inst, "kind", 0) == 10
-                && (inst["sampler"]["sample"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-                    || inst["sampler"]["rootNote"]
-                        .as_i64()
-                        .is_some_and(|root| root != 60)
-                    || has_saved_table(&inst["sampler"]["params"]))
-            || ["voiceSamples", "wavetables"]
-                .iter()
-                .any(|field| has_saved_table(&inst[*field]))
-    }) {
+    if instrument.is_some_and(|instrument| !can_group_instrument(instrument)) {
         return Err(RackError::Invalid(
             "this instrument cannot go in a rack chain",
         ));
     }
+    Ok(plan)
+}
 
+pub fn can_group_instrument(inst: &Value) -> bool {
+    !(matches!(read_i32(inst, "kind", 0), 3 | 19 | 20)
+        || read_i32(inst, "kind", 0) == 10
+            && (inst["sampler"]["sample"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                || inst["sampler"]["rootNote"]
+                    .as_i64()
+                    .is_some_and(|root| root != 60)
+                || has_saved_table(&inst["sampler"]["params"]))
+        || ["voiceSamples", "wavetables"]
+            .iter()
+            .any(|field| has_saved_table(&inst[*field])))
+}
+
+pub fn plan_runs(
+    midi: (i32, i32),
+    effects: (i32, i32),
+    with_instrument: bool,
+    instrument_track: bool,
+    midi_len: usize,
+    fx_len: usize,
+) -> Result<GroupPlan, RackError> {
+    let Some(fx_run) = Run::checked(effects.0, effects.1, fx_len) else {
+        return Err(RackError::Invalid("no such track or device run"));
+    };
+    let Some(midi_run) = Run::checked(midi.0, midi.1, midi_len) else {
+        return Err(RackError::Invalid("no such track or device run"));
+    };
+    let has_fx = fx_run.count != 0;
+    let has_midi = midi_run.count != 0;
+    if !has_fx && !has_midi && !with_instrument {
+        return Err(RackError::Invalid("no such track or device run"));
+    }
+    if (has_midi || with_instrument) && !instrument_track {
+        return Err(RackError::Invalid(
+            "only instrument tracks have MIDI effects and an instrument",
+        ));
+    }
+    if with_instrument
+        && ((has_midi && midi_run.end() != midi_len) || (has_fx && fx_run.first != 0))
+        || (!with_instrument && has_fx && has_midi)
+    {
+        return Err(RackError::Invalid(
+            "device runs are not contiguous across the instrument",
+        ));
+    }
     let (kind, family, at) = if with_instrument {
         (RackKind::Instrument, Family::Instrument, 0)
     } else if has_midi {
@@ -397,6 +470,16 @@ pub fn group(
     owner: LinkOwner,
     plan: GroupPlan,
 ) -> Result<ProjectDocument, RackError> {
+    group_with_budget(document, manifest, owner, plan, None)
+}
+
+pub fn group_with_budget(
+    document: &ProjectDocument,
+    manifest: &mut Value,
+    owner: LinkOwner,
+    plan: GroupPlan,
+    mut budget: Option<&mut RackReadBudget>,
+) -> Result<ProjectDocument, RackError> {
     let GroupPlan {
         kind,
         family,
@@ -410,53 +493,45 @@ pub fn group(
     let has_midi = midi_run.count != 0;
     let has_fx = fx_run.count != 0;
     let node = bus(manifest, owner);
-    let fx = list(node, "devices")[fx_run.first..fx_run.end()].to_vec();
-    let midi = list(node, "midiEffects")[midi_run.first..midi_run.end()].to_vec();
-    let instrument = with_instrument.then(|| node["instrument"].clone());
+    let fx = &list(node, "devices")[fx_run.first..fx_run.end()];
+    let midi = &list(node, "midiEffects")[midi_run.first..midi_run.end()];
+    let instrument = with_instrument.then(|| &node["instrument"]);
+    if budget.is_some() && (fx.len() > MAX_DEVICES || midi.len() > MAX_DEVICES) {
+        return Err(RackError::Invalid("rack item count"));
+    }
     let mut chain = Chain {
         effects: fx
             .iter()
-            .map(|row| child(document, row, Family::Effect))
+            .map(|row| child(document, row, Family::Effect, budget.as_deref_mut()))
             .collect::<Result<_, _>>()?,
         midi: midi
             .iter()
-            .map(|row| child(document, row, Family::Midi))
+            .map(|row| child(document, row, Family::Midi, budget.as_deref_mut()))
             .collect::<Result<_, _>>()?,
         ..Chain::default()
     };
-    if let Some(row) = &instrument {
-        chain.instrument = child(document, row, Family::Instrument)?;
+    if let Some(row) = instrument {
+        chain.instrument = child(document, row, Family::Instrument, budget.as_deref_mut())?;
         if chain.instrument.kind == 1 {
-            chain.sampler = Some(sampler(document, &row["sampler"])?);
+            chain.sampler = Some(sampler(document, &row["sampler"], budget)?);
         }
     }
     if !with_instrument {
-        chain.name = if has_fx {
-            AUDIO_NAMES
-                .get(read_i32(&fx[0], "builtinKind", 0) as usize)
-                .copied()
-                .unwrap_or("")
-                .to_owned()
-        } else {
-            [
-                "Nota Arpeggiator",
-                "Nota Chord",
-                "Nota Scale",
-                "Nota Length",
-                "Nota Velocity",
-                "Nota Random",
-            ][read_i32(&midi[0], "kind", 0) as usize]
-                .to_string()
-        };
+        chain.name = group_chain_name(
+            family,
+            if has_fx {
+                read_i32(&fx[0], "builtinKind", 0)
+            } else {
+                read_i32(&midi[0], "kind", 0)
+            },
+        )
+        .to_owned();
     }
     let mut rack = RackState::empty(kind);
     rack.chains.push(chain);
     let (document, reference) = document
         .with_plugin_state(&rack.encode().map_err(|_| INVALID)?)
         .map_err(|_| INVALID)?;
-    let map = |address| remap_group(address, grouped, with_instrument, midi_run, fx_run);
-    paths::remap(manifest, owner, map)?;
-    let node = bus_mut(manifest, owner)?;
     let route_for = |row: &Value, slot: i32| {
         let source = read_i32(row, "sidechainSource", -1);
         (source >= 0).then(|| {
@@ -473,8 +548,11 @@ pub fn group(
         .iter()
         .enumerate()
         .filter_map(|(slot, row)| route_for(row, slot as i32))
-        .chain(instrument.as_ref().and_then(|row| route_for(row, -1)))
+        .chain(instrument.and_then(|row| route_for(row, -1)))
         .collect();
+    let map = |address| remap_group(address, grouped, with_instrument, midi_run, fx_run);
+    paths::remap(manifest, owner, map)?;
+    let node = bus_mut(manifest, owner)?;
     if !keys.is_empty() {
         list_mut(node, "nestedSidechains")?.extend(keys);
     }
@@ -582,7 +660,7 @@ fn restore_sampler(
     Ok(row)
 }
 
-fn remap_ungroup(
+pub fn remap_ungroup(
     address: Address,
     grouped: Address,
     midi_start: usize,
@@ -795,6 +873,22 @@ pub fn ungroup(
             chain_mix_dropped: !mix_default,
         },
     ))
+}
+
+pub fn group_chain_name(family: Family, kind: i32) -> &'static str {
+    let names: &[&str] = match family {
+        Family::Effect => &AUDIO_NAMES,
+        Family::Midi => &[
+            "Nota Arpeggiator",
+            "Nota Chord",
+            "Nota Scale",
+            "Nota Length",
+            "Nota Velocity",
+            "Nota Random",
+        ],
+        Family::Instrument => &[],
+    };
+    names.get(kind as usize).copied().unwrap_or_default()
 }
 
 const AUDIO_NAMES: [&str; 31] = [

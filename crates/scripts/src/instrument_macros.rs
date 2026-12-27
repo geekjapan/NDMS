@@ -69,6 +69,10 @@ impl Targets {
 }
 
 impl InstrumentMacros {
+    pub(crate) fn has_mappings(&self) -> bool {
+        !self.mappings.is_empty()
+    }
+
     pub(crate) fn capture(rack: &RackState, budget: &mut usize) -> Option<Self> {
         let name_bytes: usize = rack.macro_names.iter().map(String::len).sum();
         let insert_count: usize = rack.chains.iter().map(|chain| chain.effects.len()).sum();
@@ -645,6 +649,9 @@ impl Edit {
             rack.update_nested_targets(index, project.rack_layouts.get_mut(&track_id))?;
             if let Some(layout) = project.rack_layouts.get_mut(&track_id) {
                 for entry in rack.mappings.iter().filter(|m| m.knob == index as i32) {
+                    if !matches!(entry.device, -3 | -2) {
+                        project.instrument_restorations.remove(&track_id);
+                    }
                     layout.apply_macro_target(
                         entry.chain,
                         entry.device,

@@ -218,6 +218,7 @@ fn unavailable() -> SessionError {
 pub(crate) fn apply(
     edit: &mut Candidate<'_>,
     track: Option<TrackId>,
+    expected: AutomationLaneKey,
     action: &BuiltinAutomationEdit,
 ) -> Result<(), SessionError> {
     let track_index = track.map(|track| edit.track_index(track)).transpose()?;
@@ -240,6 +241,9 @@ pub(crate) fn apply(
             AutomationLaneKey::from_lane(lane).ok_or_else(unavailable)?
         }
     };
+    if key != expected {
+        return Err(unavailable());
+    }
     let range = key.owner_range(owner, track.is_none())?;
     let mut matching = lanes
         .iter()

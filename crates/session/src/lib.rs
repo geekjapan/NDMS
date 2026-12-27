@@ -32,7 +32,8 @@ pub use midi_output_role::{
 mod mosaic_authoring;
 pub use mosaic_authoring::PreparedMosaicPresetProgram;
 pub use mosaic_authoring::{
-    MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicZoneEdit, PreparedMosaicProgram,
+    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicZoneEdit,
+    PreparedMosaicProgram,
 };
 mod note_journal;
 mod prepared_sample;
@@ -53,7 +54,7 @@ mod section_edit;
 pub use section_edit::slice_session_audio;
 pub mod session_scenes;
 mod session_slots;
-pub use session_slots::warped_audio_length;
+pub use session_slots::{SessionAudioDuration, warped_audio_length};
 mod studio;
 mod track_authoring;
 pub mod twin;

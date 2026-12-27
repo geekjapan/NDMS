@@ -4,6 +4,7 @@
 use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::iter::Peekable;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -43,8 +44,10 @@ pub(crate) struct Candidate<'a> {
     pub(crate) ids: CandidateIds,
     pub(crate) original_ids: &'a Identities,
     pub(crate) prepared_samples: Vec<PreparedAudio>,
+    introduced_mosaic_states: BTreeSet<String>,
     pub(crate) validate_audio_routes: bool,
     pub(crate) validate_midi_routes: bool,
+    pub(crate) grouping_budget: Option<ndms_racks::RackReadBudget>,
 }
 
 impl<'a> Candidate<'a> {
@@ -58,13 +61,24 @@ impl<'a> Candidate<'a> {
             },
             original_ids: ids,
             prepared_samples: Vec::new(),
+            introduced_mosaic_states: BTreeSet::new(),
             validate_audio_routes: false,
             validate_midi_routes: false,
+            grouping_budget: None,
         }
     }
 
+    pub(crate) fn stage_mosaic_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
+        let (document, reference, introduced) = self.document.with_retained_plugin_state(bytes)?;
+        if introduced {
+            self.introduced_mosaic_states.insert(reference.clone());
+        }
+        self.document = Cow::Owned(document);
+        Ok(reference)
+    }
+
     pub fn finish(
-        self,
+        mut self,
     ) -> Result<(Cow<'a, ProjectDocument>, Value, Arc<Identities>), SessionError> {
         if self.validate_audio_routes {
             routing::validate_audio(&self.manifest)?;
@@ -72,10 +86,16 @@ impl<'a> Candidate<'a> {
         if self.validate_midi_routes {
             routing::validate_midi(&self.manifest)?;
         }
+        if !self.introduced_mosaic_states.is_empty() {
+            self.document
+                .to_mut()
+                .prune_staged_plugin_states(&self.manifest, self.introduced_mosaic_states);
+        }
         Ok((self.document, self.manifest, self.ids.shared))
     }
 
     pub fn apply_all(&mut self, mut commands: &[Command]) -> Result<(), SessionError> {
+        self.grouping_budget.get_or_insert_with(Default::default);
         while let Some((command, remaining)) = commands.split_first() {
             if command.is_note_move() && remaining.first().is_some_and(Command::is_note_move) {
                 let count = commands
@@ -143,6 +163,9 @@ impl<'a> Candidate<'a> {
     fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
         use Command::*;
         match command {
+            EditMosaic { track, edit } => {
+                crate::mosaic_authoring::apply(self, *track, edit)?;
+            }
             EditTwin { track, edit } => crate::twin::apply(self, *track, edit)?,
             SetVolume { track, value } => {
                 validate_number(*value, 0., 1.5, "volume must be between 0 and 1.5")?;
@@ -320,6 +343,7 @@ impl<'a> Candidate<'a> {
             | CopySessionSlot { .. }
             | SetSessionSlotLength { .. }
             | ArrangementClipToSession { .. }
+            | ArrangementClipToSessionAt { .. }
             | SessionSlotToArrangement { .. } => crate::session_slots::apply(self, command)?,
             SetSessionLaunchQuant { .. }
             | SetSessionFollowEnabled { .. }
@@ -571,9 +595,11 @@ impl<'a> Candidate<'a> {
                 point,
             } => crate::curves::automation(self, *target, *beat, *point)?,
             AddAutomationLane { target } => crate::curves::add_automation(self, *target)?,
-            EditBuiltinAutomation { track, action } => {
-                crate::curves::builtin::apply(self, *track, action)?
-            }
+            EditBuiltinAutomation {
+                track,
+                expected,
+                action,
+            } => crate::curves::builtin::apply(self, *track, *expected, action)?,
             RemoveAutomationLane { track, index } => {
                 crate::curves::remove_automation(self, *track, *index)?
             }
@@ -597,6 +623,21 @@ impl<'a> Candidate<'a> {
             EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, None, edit)?,
             EditTrackRack { track, edit } => {
                 crate::rack_edit::apply_track_rack(self, *track, edit)?;
+            }
+            GroupDevices {
+                track,
+                midi,
+                instrument,
+                effects,
+            } => {
+                self.group_devices(*track, *midi, *instrument, *effects)?;
+            }
+            UngroupRack {
+                track,
+                family,
+                index,
+            } => {
+                self.ungroup_rack(*track, *family, *index)?;
             }
             EditInsertRack {
                 track,

@@ -7,6 +7,7 @@ use ndms_instruments::{
     Instrument, MOSAIC_SAMPLE_PREFIX, REGISTRATIONS, with_mosaic_program, with_parameter_value,
 };
 use ndms_project::PreparedAudio;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::Candidate;
@@ -19,7 +20,7 @@ use crate::{
 mod preset_load;
 pub use preset_load::PreparedMosaicPresetProgram;
 
-const MOSAIC: i32 = 17;
+pub(crate) const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
 const MAX_PROGRAM_FILES: usize = 4096;
@@ -240,17 +241,27 @@ fn store_program(
     state: &[u8],
 ) -> Result<(), SessionError> {
     let (document, reference) = document.with_plugin_state(state)?;
+    set_program_reference(candidate, index, reference)?;
+    candidate.document = Cow::Owned(document);
+    Ok(())
+}
+
+fn set_program_reference(
+    candidate: &mut Candidate<'_>,
+    index: usize,
+    reference: String,
+) -> Result<(), SessionError> {
     let instrument = crate::edit::object(
         &mut candidate.manifest["tracks"][index]["instrument"],
         "instrument",
     )?;
     instrument.insert("state".into(), json!(reference));
     instrument.remove("mosaicProgramText");
-    candidate.document = Cow::Owned(document);
     Ok(())
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MosaicGroupEdit {
     pub name: Option<String>,
     pub gain_db: Option<f64>,
@@ -259,14 +270,15 @@ pub struct MosaicGroupEdit {
     pub mode: Option<MosaicRoundRobin>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum MosaicRoundRobin {
     Sequential = 0,
     Random = 1,
     NoRepeat = 2,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MosaicZoneEdit {
     pub root: Option<u8>,
     pub key_lo: Option<u8>,
@@ -282,7 +294,7 @@ pub struct MosaicZoneEdit {
     pub release: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum MosaicLoop {
     Off = 0,
     Forward = 1,
@@ -292,7 +304,147 @@ pub enum MosaicLoop {
 const INVALID_GROUP: SessionError = SessionError::InvalidEdit("unknown Mosaic group");
 const INVALID_ZONE: SessionError = SessionError::InvalidEdit("unknown Mosaic zone");
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MosaicEdit {
+    Group {
+        index: Option<usize>,
+        changes: MosaicGroupEdit,
+    },
+    Zone {
+        index: usize,
+        changes: Option<MosaicZoneEdit>,
+    },
+}
+
+impl MosaicEdit {
+    fn apply(&self, records: &mut ProgramLines) -> Result<(), SessionError> {
+        match self {
+            Self::Group { index, changes } => {
+                let count = records.count("group");
+                let group = index.unwrap_or(count);
+                if (index.is_none() && count >= MAX_PROGRAM_FILES)
+                    || (index.is_some() && group >= count)
+                {
+                    return Err(INVALID_GROUP);
+                }
+                let mut fields = records.fields("group", group).unwrap_or_default();
+                if let Some(name) = &changes.name {
+                    if name.len() > 256 || name.chars().any(char::is_control) {
+                        return Err(SessionError::InvalidEdit("invalid Mosaic group name"));
+                    }
+                    fields.set("name", escape_name(name));
+                } else if group == count {
+                    fields.set("name", format!("Group%20{}", group + 1));
+                }
+                fields.number("gain", changes.gain_db, -60.0, 24.0)?;
+                fields.number("tune", changes.tune_cents, -1200.0, 1200.0)?;
+                fields.option("seq", changes.round_robin.map(|count| count.clamp(1, 16)));
+                fields.option("rr", changes.mode.map(|mode| mode as u8));
+                records.replace_or_add("group", group, fields);
+            }
+            Self::Zone { index, changes } => {
+                let mut fields = records.fields("zone", *index).ok_or(INVALID_ZONE)?;
+                if let Some(changes) = changes {
+                    fields.zone(changes, records.count("group"))?;
+                    records.replace_or_add("zone", *index, fields);
+                } else {
+                    records.remove("zone", *index);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stage a parameter edit against a path-free script snapshot.
+    #[doc(hidden)]
+    pub fn stage_script(&self, snapshot: &mut String) -> Result<String, SessionError> {
+        let mut records = ProgramLines::read(snapshot);
+        self.apply(&mut records)?;
+        let next = records.lines.join("\n") + "\n";
+        let summary = ndms_instruments::mosaic_program_summary(&next)?;
+        *snapshot = next;
+        Ok(summary)
+    }
+}
+
+pub(crate) fn apply(
+    candidate: &mut Candidate<'_>,
+    track: TrackId,
+    edit: &MosaicEdit,
+) -> Result<String, SessionError> {
+    edit_program(candidate, track, |_, _, records| edit.apply(records))
+}
+
 impl ProjectSession {
+    /// Capture Mosaic ordinals and numeric fields for script staging without handing
+    /// the worker any file reference, source metadata or saved name.
+    #[doc(hidden)]
+    pub fn script_mosaic_snapshot(
+        &self,
+        track: TrackId,
+        max_state_bytes: u64,
+    ) -> Result<String, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let track = &self.document().manifest()["tracks"][index];
+        if !is_mosaic(track) {
+            return Err(SessionError::InvalidEdit(
+                "track needs a native Mosaic instrument",
+            ));
+        }
+        let state = crate::device::read_native_state_with_limit(
+            self.document(),
+            &track["instrument"],
+            max_state_bytes,
+        )?;
+        let text = ndms_instruments::mosaic_program_text(state.as_deref())?;
+        ndms_instruments::mosaic_program_summary(text)?;
+        if text.is_empty() {
+            return Ok(String::new());
+        }
+
+        let mut snapshot = String::from("mosaic 1\n");
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let Some(record) = fields.next() else {
+                continue;
+            };
+            match record {
+                "file" => snapshot.push_str("file x\n"),
+                "group" | "zone" => {
+                    snapshot.push_str(record);
+                    // Keep only fields used to compute summaries or validate edits.
+                    for field in fields {
+                        if let Some((key, value)) = field.split_once('=')
+                            && matches!(
+                                key,
+                                "f" | "g"
+                                    | "klo"
+                                    | "khi"
+                                    | "vlo"
+                                    | "vhi"
+                                    | "root"
+                                    | "gain"
+                                    | "tune"
+                                    | "seq"
+                                    | "trig"
+                            )
+                            && value.parse::<f64>().is_ok_and(f64::is_finite)
+                        {
+                            snapshot.push(' ');
+                            snapshot.push_str(field);
+                        }
+                    }
+                    snapshot.push('\n');
+                }
+                _ => {}
+            }
+        }
+        Ok(snapshot)
+    }
+
     pub fn edit_mosaic_group(
         &mut self,
         expected: Stamp,
@@ -300,40 +452,14 @@ impl ProjectSession {
         group: Option<usize>,
         changes: &MosaicGroupEdit,
     ) -> Result<String, SessionError> {
-        self.check_stamp(expected)?;
-        let mut summary = String::new();
-        let preview = self.build_preview(
+        self.edit_mosaic(
             expected,
-            |candidate| {
-                summary = edit_program(candidate, track, |_, _, records| {
-                    let count = records.count("group");
-                    let adding = group.is_none();
-                    let group = group.unwrap_or(count);
-                    let mut fields = records.fields("group", group).unwrap_or_default();
-                    if (adding && count >= MAX_PROGRAM_FILES) || (!adding && group >= count) {
-                        return Err(INVALID_GROUP);
-                    }
-                    if let Some(name) = &changes.name {
-                        if name.len() > 256 || name.chars().any(char::is_control) {
-                            return Err(SessionError::InvalidEdit("invalid Mosaic group name"));
-                        }
-                        fields.set("name", escape_name(name));
-                    } else if group == count {
-                        fields.set("name", format!("Group%20{}", group + 1));
-                    }
-                    fields.number("gain", changes.gain_db, -60.0, 24.0)?;
-                    fields.number("tune", changes.tune_cents, -1200.0, 1200.0)?;
-                    fields.option("seq", changes.round_robin.map(|count| count.clamp(1, 16)));
-                    fields.option("rr", changes.mode.map(|mode| mode as u8));
-                    records.replace_or_add("group", group, fields);
-                    Ok(())
-                })?;
-                Ok(())
+            track,
+            MosaicEdit::Group {
+                index: group,
+                changes: changes.clone(),
             },
-            false,
-        )?;
-        self.commit_preview(preview)?;
-        Ok(summary)
+        )
     }
 
     pub fn edit_mosaic_zone(
@@ -343,23 +469,28 @@ impl ProjectSession {
         zone: usize,
         changes: Option<&MosaicZoneEdit>,
     ) -> Result<String, SessionError> {
+        self.edit_mosaic(
+            expected,
+            track,
+            MosaicEdit::Zone {
+                index: zone,
+                changes: changes.copied(),
+            },
+        )
+    }
+
+    fn edit_mosaic(
+        &mut self,
+        expected: Stamp,
+        track: TrackId,
+        edit: MosaicEdit,
+    ) -> Result<String, SessionError> {
         self.check_stamp(expected)?;
         let mut summary = String::new();
         let preview = self.build_preview(
             expected,
             |candidate| {
-                summary = edit_program(candidate, track, |_, _, records| {
-                    let mut fields = records.fields("zone", zone).ok_or(INVALID_ZONE)?;
-                    if let Some(changes) = changes {
-                        fields.zone(changes, records.count("group"))?;
-                    }
-                    if changes.is_some() {
-                        records.replace_or_add("zone", zone, fields);
-                    } else {
-                        records.remove("zone", zone);
-                    }
-                    Ok(())
-                })?;
+                summary = apply(candidate, track, &edit)?;
                 Ok(())
             },
             false,
@@ -435,8 +566,8 @@ fn edit_program(
     let text = records.lines.join("\n") + "\n";
     let summary = ndms_instruments::mosaic_program_summary(&text)?;
     let state = with_mosaic_program(old.as_deref(), &text)?;
-    let document = candidate.document.as_ref().clone();
-    store_program(candidate, index, &document, &state)?;
+    let reference = candidate.stage_mosaic_state(&state)?;
+    set_program_reference(candidate, index, reference)?;
     Ok(summary)
 }
 

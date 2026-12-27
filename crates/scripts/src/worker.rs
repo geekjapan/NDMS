@@ -51,6 +51,7 @@ fn evaluate(request: Request) -> Outcome {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if !request.arguments.is_object()
         || request.project.tracks.len() > MAX_TRACKS
+        || request.project.mosaics.len() > crate::mosaic::MAX_TRACKS
         || request.project.rhythms.len() > crate::rhythm::MAX_RHYTHM_TRACKS
         || request
             .new_track_ids
@@ -342,7 +343,7 @@ fn stage_edit<'js>(
         .map_err(|reason| state.reject(&ctx, reason))?
     {
         let mut automation = std::mem::take(&mut state.project.automation);
-        let staged = automation.stage(&state.project, id, action);
+        let staged = automation.stage(&state.project, id, action.as_ref());
         if id == 0
             && let Some((active, overridden)) = automation.tempo()
         {
@@ -351,11 +352,18 @@ fn stage_edit<'js>(
                 && !(state.project.initial_tempo_curve && state.project.tempo_override_requested);
         }
         state.project.automation = automation;
-        let (changed, result) = staged.map_err(|reason| state.reject(&ctx, reason))?;
-        if changed {
+        let (key, result) = staged.map_err(|reason| state.reject(&ctx, reason))?;
+        if key.is_some() {
             state.edits.push(edit);
         }
         return ctx.json_parse(serialize(&result)?);
+    }
+    if let Some((_, reply)) = edit
+        .stage_rack_grouping(&mut state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&reply)?);
     }
     if let Some((_, reply)) = edit
         .stage_insert_macros(&mut state.project)
@@ -437,10 +445,28 @@ fn install_bridge<'js>(
                     .borrow_mut()
                     .reject(&ctx, "expected an arguments object"));
             }
-            let arguments = if crate::rhythm::is_control(&operation)
+            let mosaic = crate::mosaic::is_edit(&operation);
+            if operation == "set_mosaic_zone" {
+                let sample: Value = value
+                    .as_object()
+                    .expect("object checked")
+                    .get("sampleFile")
+                    .inspect_err(|_| {
+                        state.borrow_mut().rejected = Some("expected plain edit arguments");
+                    })?;
+                if !sample.is_null() && !sample.is_undefined() {
+                    return Err(state
+                        .borrow_mut()
+                        .reject(&ctx, "sampleFile is unavailable in scripts"));
+                }
+            }
+            let arguments = if mosaic
+                || crate::rhythm::is_control(&operation)
                 || matches!(
                     operation.as_str(),
-                    "set_midi_rack_macro"
+                    "group_devices"
+                        | "ungroup_rack"
+                        | "set_midi_rack_macro"
                         | "set_midi_rack_mapping"
                         | "add_midi_rack_mapping"
                         | "add_macro_mapping"
@@ -487,6 +513,22 @@ fn install_bridge<'js>(
             else {
                 return Err(state.reject(&ctx, "expected plain edit arguments"));
             };
+            if mosaic {
+                if state.listener || state.accepting_declarations {
+                    return Err(state.reject(&ctx, "this edit requires a change tool run"));
+                }
+                let (track_id, edit) = crate::mosaic::parse(&operation, fields)
+                    .map_err(|reason| state.reject(&ctx, reason))?;
+                let summary = state
+                    .project
+                    .stage_mosaic(track_id, &edit)
+                    .map_err(|reason| {
+                        state.rejected = Some("invalid Mosaic edit");
+                        Exception::throw_type(&ctx, &reason.to_string())
+                    })?;
+                state.edits.push(Edit::Mosaic { track_id, edit });
+                return summary.into_js(&ctx);
+            }
             if rhythm {
                 let access = state.declaration.as_ref().map(|tool| tool.can);
                 if state.listener
@@ -1125,6 +1167,14 @@ fn install_bridge<'js>(
             tool["description"] =
                 "Switch a saved Rhythm voice to its built-in synth source.".into();
             tool["inputSchema"]["properties"]["source"]["enum"] = serde_json::json!(["synth"]);
+        }
+        if name == "set_mosaic_zone" {
+            tool["description"] =
+                "Edit or remove an existing native Mosaic zone. Returns its program summary. Sample assignment is unavailable in scripts.".into();
+            tool["inputSchema"]["properties"]["sampleFile"] = serde_json::json!({
+                "type": "null",
+                "description": "Sample assignment is unavailable in scripts. Omit this field or pass null."
+            });
         }
         track_inputs::describe(&name, &mut tool);
         ctx.json_parse(serialize(&tool)?)

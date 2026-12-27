@@ -9,9 +9,9 @@ const CURRENT_VERSION: u32 = 11;
 const MAX_DEPTH: usize = 1;
 const MAX_CHAINS: usize = 128;
 const MAX_MIDI_CHAINS: usize = 16;
-const MAX_DEVICES: usize = 1024;
+pub(crate) const MAX_DEVICES: usize = 1024;
 const MAX_MAPPINGS: usize = 8192;
-const MAX_PARAMS: usize = 16_384;
+pub(crate) const MAX_PARAMS: usize = 16_384;
 const MAX_STRING_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

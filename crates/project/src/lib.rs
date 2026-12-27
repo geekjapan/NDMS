@@ -290,6 +290,50 @@ impl ProjectDocument {
         Ok((document, reference))
     }
 
+    /// Stages a state using bounded in-memory storage when possible.
+    /// The flag distinguishes a new staged entry from one that was already present.
+    pub fn with_retained_plugin_state(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(Self, String, bool), ProjectError> {
+        let (mut document, reference) = self.stage_plugin_state(bytes, true)?;
+        document.validate()?;
+        let introduced = !self.staged_states.contains_key(&reference);
+        Ok((document, reference, introduced))
+    }
+
+    /// Drops candidate-created states that have no references in the final manifest.
+    pub fn prune_staged_plugin_states(
+        &mut self,
+        manifest: &Value,
+        mut introduced: BTreeSet<String>,
+    ) {
+        fn keep_references(value: &Value, introduced: &mut BTreeSet<String>) {
+            match value {
+                Value::String(reference) => {
+                    introduced.remove(reference);
+                }
+                Value::Object(entries) => {
+                    for (key, value) in entries {
+                        introduced.remove(key);
+                        keep_references(value, introduced);
+                    }
+                }
+                Value::Array(entries) => {
+                    for value in entries {
+                        keep_references(value, introduced);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        keep_references(manifest, &mut introduced);
+        for reference in introduced {
+            self.staged_states.remove(&reference);
+        }
+    }
+
     /// Replaces one manifest reference without retaining its superseded staged blob.
     pub fn with_replaced_plugin_state(
         &self,

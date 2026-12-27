@@ -268,6 +268,9 @@ impl<'a> Graph<'a> {
                     self.destructive |= destructive;
                     if self.block(event)?.kind != "event.run" {
                         let issue = match operation {
+                            _ if crate::mosaic::is_edit(operation) => {
+                                Some("Mosaic edits require an On run block")
+                            }
                             _ if rhythm_edit => Some("Rhythm edits require an On run block"),
                             "set_device_sidechain" | "set_instrument_sidechain" => {
                                 Some("sidechain edits require an On run block")
@@ -300,7 +303,9 @@ impl<'a> Graph<'a> {
                             "set_sampler_root" | "set_grain_root" => {
                                 Some("sample root edits require an On run block")
                             }
-                            "set_macro"
+                            "group_devices"
+                            | "ungroup_rack"
+                            | "set_macro"
                             | "set_macro_name"
                             | "set_macro_curve"
                             | "add_macro_mapping"
@@ -334,7 +339,7 @@ impl<'a> Graph<'a> {
                             | "set_kit_swing" | "set_kit_humanize" => {
                                 Some("drum kit edits require an On run block")
                             }
-                            "set_session_clip" => {
+                            "set_session_clip" | "arrangement_clip_to_session" => {
                                 Some("session clip edits require an On run block")
                             }
                             "set_scene"
@@ -360,9 +365,25 @@ impl<'a> Graph<'a> {
                         if !self.values.contains_key(&(id, field))
                             && !block.params.contains_key(*field)
                         {
+                            let optional_mosaic = match operation {
+                                "set_mosaic_group" => !matches!(*field, "trackId" | "group"),
+                                "set_mosaic_zone" => !matches!(*field, "trackId" | "zone"),
+                                _ => false,
+                            };
+                            if optional_mosaic {
+                                continue;
+                            }
                             if matches!(
                                 (operation, *field),
-                                ("get_rhythm", "bank")
+                                (
+                                    "group_devices",
+                                    "midiFirst"
+                                        | "midiCount"
+                                        | "withInstrument"
+                                        | "fxFirst"
+                                        | "fxCount"
+                                ) | ("ungroup_rack", "index")
+                                    | ("get_rhythm", "bank")
                                     | (
                                         "set_device_sidechain" | "set_instrument_sidechain",
                                         "sourcePart"

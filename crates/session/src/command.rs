@@ -336,6 +336,11 @@ pub enum SampleInstrumentKind {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    #[serde(skip)]
+    EditMosaic {
+        track: TrackId,
+        edit: crate::MosaicEdit,
+    },
     EditTwin {
         track: TrackId,
         edit: crate::twin::TwinEdit,
@@ -509,6 +514,13 @@ pub enum Command {
     ArrangementClipToSession {
         clip: ClipId,
         scene: usize,
+    },
+    /// Resolve the MIDI-then-audio index after earlier edits in this transaction.
+    ArrangementClipToSessionAt {
+        track: TrackId,
+        index: usize,
+        scene: usize,
+        expected_length: f64,
     },
     SetSessionLaunchQuant {
         beats: f64,
@@ -857,6 +869,7 @@ pub enum Command {
     },
     EditBuiltinAutomation {
         track: Option<TrackId>,
+        expected: crate::AutomationLaneKey,
         action: crate::BuiltinAutomationEdit,
     },
     RemoveAutomationLane {
@@ -915,6 +928,19 @@ pub enum Command {
     EditTrackRack {
         track: TrackId,
         edit: crate::RackEdit,
+    },
+    #[serde(skip)]
+    GroupDevices {
+        track: Option<TrackId>,
+        midi: (i32, i32),
+        instrument: bool,
+        effects: (i32, i32),
+    },
+    #[serde(skip)]
+    UngroupRack {
+        track: Option<TrackId>,
+        family: crate::rack_layout::GroupFamily,
+        index: usize,
     },
     #[serde(skip)]
     EditInsertRack {

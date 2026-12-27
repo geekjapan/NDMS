@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use ndms_session::{SessionNote, TrackKind};
+use ndms_project::ProjectDocument;
+use ndms_session::{SessionAudioDuration, SessionNote, TrackKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -14,6 +15,7 @@ use crate::wire::Edit;
 mod launcher;
 
 const MAX_CLIPS: usize = 2048;
+const MAX_COPY_METADATA_BYTES: usize = 128 * 1024;
 const MAX_NOTES: usize = 8192;
 const MAX_NOTES_PER_CLIP: usize = 512;
 const MAX_CONTROLLER_POINTS: usize = 8192;
@@ -31,6 +33,7 @@ type Controllers = BTreeMap<u16, Vec<ControllerPoint>>;
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
+    bpm: Option<f64>,
     launcher: Option<Value>,
     pub sections: Sections,
     #[serde(skip)]
@@ -57,6 +60,10 @@ struct ClipTrack {
 struct Clip {
     start_beat: f64,
     length_beats: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    audio_duration: Option<SessionAudioDuration>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    slot_fields: Option<Value>,
     name: String,
     is_midi: bool,
     looped: bool,
@@ -89,10 +96,12 @@ pub(crate) struct ControllerInfo<'a> {
 
 impl Arrangement {
     pub(crate) fn capture<'a>(
-        manifest: &Value,
+        document: &ProjectDocument,
         tracks: impl Iterator<Item = (u32, &'a Value)>,
     ) -> Self {
+        let manifest = document.manifest();
         let mut clip_budget = MAX_CLIPS;
+        let mut copy_budget = MAX_COPY_METADATA_BYTES;
         let mut note_budget = MAX_NOTES;
         let mut controller_budget = MAX_CONTROLLER_POINTS;
         let mut slot_budget = MAX_SLOTS;
@@ -124,7 +133,23 @@ impl Arrangement {
                     .chain(audio.iter().map(|clip| (false, clip)))
                     .take(clip_budget)
                     .map(|(is_midi, clip)| {
-                        Clip::capture(clip, is_midi, &mut note_budget, &mut controller_budget)
+                        let mut captured =
+                            Clip::capture(clip, is_midi, &mut note_budget, &mut controller_budget);
+                        if copy_budget > 0
+                            && let Some(fields) = launcher::capture_arrangement_slot(clip, is_midi)
+                        {
+                            let duration = (!is_midi)
+                                .then(|| SessionAudioDuration::capture(document, clip))
+                                .flatten();
+                            let size = serde_json::to_vec(&(&fields, duration))
+                                .map_or(usize::MAX, |row| row.len());
+                            if let Some(remaining) = copy_budget.checked_sub(size) {
+                                copy_budget = remaining;
+                                captured.slot_fields = Some(fields);
+                                captured.audio_duration = duration;
+                            }
+                        }
+                        captured
                     })
                     .collect();
                 clip_budget -= clips.len();
@@ -155,6 +180,11 @@ impl Arrangement {
         Self {
             tracks,
             scene_count,
+            bpm: if manifest["transport"]["bpm"].is_null() {
+                Some(120.)
+            } else {
+                manifest["transport"]["bpm"].as_f64()
+            },
             launcher,
             sections: Sections::capture(&manifest["sections"]),
             clips_need_refresh: false,
@@ -334,6 +364,7 @@ impl Arrangement {
             edit,
             Edit::AddMidiClip { .. }
                 | Edit::SessionSlotToArrangement { .. }
+                | Edit::ArrangementClipToSession { .. }
                 | Edit::ConsolidateClips { .. }
                 | Edit::AddNotes { .. }
                 | Edit::SetClipNotes { .. }
@@ -350,6 +381,7 @@ impl Arrangement {
                 | Edit::SetSessionSlotLength { .. }
                 | Edit::SetSessionClip(_)
                 | Edit::SessionSlotToArrangement { .. }
+                | Edit::ArrangementClipToSession { .. }
                 | Edit::SetSessionNotes { .. }
                 | Edit::SetSessionSlotStopButton { .. }
                 | Edit::SetSessionSlotTakeLength { .. }
@@ -360,6 +392,15 @@ impl Arrangement {
         self.stage_launcher_settings(edit)?;
         match edit {
             Edit::SetScene(_) => Ok(EditResult::Value(Value::Null)),
+            Edit::SetTempo { bpm } => {
+                self.bpm = Some(*bpm);
+                Ok(EditResult::Void)
+            }
+            Edit::ArrangementClipToSession {
+                track_id,
+                clip_index,
+                scene,
+            } => self.stage_arrangement_copy(*track_id, *clip_index, *scene),
             Edit::ClearSessionSlot { track_id, scene } => self.clear_slot(*track_id, *scene),
             Edit::CopySessionSlot {
                 src_track_id,
@@ -476,6 +517,9 @@ impl Arrangement {
                     return Err("slot copy exceeds the arrangement beat limit");
                 }
                 clip.length_beats = Some(length);
+                clip.slot_fields = track
+                    .launcher_slot_mut(scene)
+                    .and_then(|slot| launcher::capture_arrangement_slot(slot, false));
                 Ok(EditResult::Value(json!(track.insert_midi(clip)?)))
             }
             Edit::ConsolidateClips {
@@ -610,6 +654,61 @@ impl Arrangement {
         }
     }
 
+    fn stage_arrangement_copy(
+        &mut self,
+        track_id: u32,
+        clip_index: usize,
+        scene: usize,
+    ) -> Result<EditResult, &'static str> {
+        self.validate_scene(scene)?;
+        let Some(track) = self.tracks.get_mut(&track_id) else {
+            return Ok(EditResult::Unchanged(json!(false)));
+        };
+        let mut clip = track
+            .clips
+            .get(clip_index)
+            .ok_or("unknown or unavailable clip index")?
+            .clone();
+        if !track.launchable || track.instrument != clip.is_midi {
+            return Err("session clip kind does not match the track");
+        }
+        if track.slots()?.contains_key(&scene) {
+            return Err("destination session slot is occupied");
+        }
+        let length = if clip.is_midi {
+            clip.length_beats.ok_or("missing MIDI clip length")?
+        } else {
+            let duration = clip
+                .audio_duration
+                .ok_or("arrangement audio geometry is unavailable in the script snapshot")?;
+            match duration {
+                SessionAudioDuration::Beats(beats) => beats,
+                SessionAudioDuration::Seconds(_) => {
+                    duration.beats(self.bpm.ok_or("invalid project tempo")?)
+                }
+            }
+        };
+        if !(f64::MIN_POSITIVE..=MAX_BEAT).contains(&length) {
+            return Err("arrangement clip length is outside the session beat range");
+        }
+        let mut metadata = clip
+            .slot_fields
+            .take()
+            .ok_or("arrangement clip settings exceed the script snapshot limit or are malformed")?;
+        if !clip.name.is_empty() {
+            metadata["name"] = json!(clip.name);
+        }
+        metadata["lengthBeats"] = json!(length);
+        clip.start_beat = 0.;
+        clip.length_beats = Some(length);
+        clip.active = true;
+        clip.looped = false;
+        clip.source = None;
+        track.insert_launcher_slot(scene, metadata)?;
+        track.slots_mut()?.insert(scene, clip);
+        Ok(EditResult::ArrangementClipCopy(length))
+    }
+
     fn stage_scene_layout(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
         let count = self.scene_count.ok_or("invalid session scene count")?;
         let valid = |scene| usize::try_from(scene).is_ok_and(|scene| scene < count);
@@ -711,6 +810,7 @@ impl Arrangement {
             }
             covered.sort_by(|(_, a, _), (_, b, _)| a.start_beat.total_cmp(&b.start_beat));
             let mut merged = Clip::midi(start, end - start);
+            merged.slot_fields.clone_from(&covered[0].1.slot_fields);
             let mut replacements = Vec::with_capacity(covered.len());
             resulting_count += 1;
             for (index, clip, clip_end) in covered {
@@ -786,6 +886,7 @@ pub(crate) enum EditResult {
     Void,
     Value(Value),
     Unchanged(Value),
+    ArrangementClipCopy(f64),
 }
 
 impl EditResult {
@@ -794,6 +895,7 @@ impl EditResult {
             Self::Void => (true, None),
             Self::Value(value) => (true, Some(value)),
             Self::Unchanged(value) => (false, Some(value)),
+            Self::ArrangementClipCopy(_) => (true, Some(json!(true))),
         }
     }
 }
@@ -828,6 +930,8 @@ impl Clip {
         Self {
             start_beat: start,
             length_beats: Some(length),
+            audio_duration: None,
+            slot_fields: Some(json!({})),
             name: String::new(),
             is_midi: true,
             looped: false,
@@ -858,6 +962,8 @@ impl Clip {
             });
         Self {
             start_beat: clip["startBeat"].as_f64().unwrap_or(0.),
+            audio_duration: None,
+            slot_fields: None,
             length_beats: if is_midi {
                 clip["lengthBeats"].as_f64()
             } else {
@@ -916,8 +1022,11 @@ impl Clip {
                 "script partial consolidation requires notes without expression or probability",
             );
         }
-        if self.name.is_empty() {
+        if self.name.is_empty() && !clip.name.is_empty() {
             self.name.clone_from(&clip.name);
+            if clip.slot_fields.is_none() {
+                self.slot_fields = None;
+            }
         }
         self.has_note_playback_data |= clip.has_note_playback_data;
 
@@ -971,6 +1080,7 @@ impl Clip {
     fn remainder(&self, start: f64, end: f64, notes: Vec<SessionNote>) -> Self {
         Self {
             name: self.name.clone(),
+            slot_fields: self.slot_fields.clone(),
             active: self.active,
             notes: Some(notes),
             ..Self::midi(start, end - start)

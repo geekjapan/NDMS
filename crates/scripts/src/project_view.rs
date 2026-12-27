@@ -29,7 +29,10 @@ pub(crate) struct ProjectView {
     pub racks: std::collections::BTreeMap<u32, crate::rack::RackKind>,
     pub rack_chains: std::collections::BTreeMap<u32, crate::rack::RackChains>,
     pub rack_layouts: std::collections::BTreeMap<u32, ndms_session::rack_layout::RackLayout>,
+    pub(crate) instrument_restorations:
+        std::collections::BTreeMap<u32, crate::rack_grouping::Restoration>,
     pub rhythms: std::collections::BTreeMap<u32, crate::rhythm::RhythmTrack>,
+    pub mosaics: std::collections::BTreeMap<u32, String>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,
@@ -54,12 +57,13 @@ pub(crate) struct Track {
     pub piano_fold: bool,
     pub edit_link: bool,
     pub inputs: crate::track_inputs::TrackInputs,
-    instrument_kind: i32,
-    instrument_off: bool,
-    editable_instrument: bool,
-    parameter_instrument: Option<Device>,
-    midi_effects: DeviceChain,
-    audio_devices: DeviceChain,
+    pub(crate) instrument_kind: i32,
+    pub(crate) instrument_off: bool,
+    pub(crate) editable_instrument: bool,
+    pub(crate) parameter_instrument: Option<Device>,
+    pub(crate) groupable_instrument: bool,
+    pub(crate) midi_effects: DeviceChain,
+    pub(crate) audio_devices: DeviceChain,
     pub(crate) return_index: Option<usize>,
     pub sends: [f64; RETURN_BUSES],
 }
@@ -114,6 +118,9 @@ impl Track {
                         })
             }),
             parameter_instrument: None,
+            groupable_instrument: instrument.is_some_and(|node| {
+                node.is_object() && ndms_session::rack_layout::can_group_instrument(node)
+            }),
             midi_effects: DeviceChain::default(),
             audio_devices: DeviceChain::default(),
             return_index: track["returnIndex"]
@@ -141,25 +148,22 @@ impl Track {
         &mut self,
         session: &ProjectSession,
         track: TrackId,
-        budget: &mut usize,
-        reads: &mut ndms_session::RackReadBudget,
-        layout_budget: &mut usize,
-        macro_budget: &mut usize,
+        budget: &mut crate::rack_grouping::RackBudget,
     ) {
         for (chain, family, rack_kind) in [
             (&mut self.audio_devices, DeviceKind::Audio, 5),
             (&mut self.midi_effects, DeviceKind::Midi, 6),
         ] {
             for (index, device) in chain.0.iter_mut().flatten().enumerate() {
-                if *budget == 0 {
+                if budget.inserts == 0 {
                     return;
                 }
                 if device.hosted || device.kind != rack_kind {
                     continue;
                 }
                 device.rack = session.device_id(track, family, index).and_then(|id| {
-                    let state = session.rack_state_with_budget(id, reads).ok()?;
-                    InsertRack::capture(&state, id, family, budget, layout_budget, macro_budget)
+                    let state = session.rack_state_with_budget(id, &mut budget.reads).ok()?;
+                    budget.insert(&state, Some(id), family)
                 });
             }
         }
@@ -201,7 +205,7 @@ impl Track {
 
 #[derive(Deserialize, Serialize)]
 #[serde(transparent)]
-pub(crate) struct DeviceChain(Option<Vec<Device>>);
+pub(crate) struct DeviceChain(pub(crate) Option<Vec<Device>>);
 
 impl Default for DeviceChain {
     fn default() -> Self {
@@ -265,18 +269,18 @@ impl DeviceChain {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Device {
-    kind: i32,
-    hosted: bool,
-    name: Option<String>,
-    bypassed: bool,
-    parameters: Option<Vec<f64>>,
+pub(crate) struct Device {
+    pub(crate) kind: i32,
+    pub(crate) hosted: bool,
+    pub(crate) name: Option<String>,
+    pub(crate) bypassed: bool,
+    pub(crate) parameters: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rack: Option<InsertRack>,
+    pub(crate) rack: Option<InsertRack>,
 }
 
 impl Device {
-    fn capture(node: &Value, kind_field: &str) -> Self {
+    pub(crate) fn capture(node: &Value, kind_field: &str) -> Self {
         Self {
             kind: node[kind_field]
                 .as_i64()
@@ -365,10 +369,7 @@ impl ProjectView {
     pub(crate) fn invalidate_lane_indices(&mut self) {
         self.automation.invalidate_tracks();
     }
-}
 
-#[cfg(feature = "worker")]
-impl ProjectView {
     pub(crate) fn automation_track(&self, id: u32) -> Result<bool, &'static str> {
         if id == 0 {
             return Ok(false);
@@ -398,7 +399,10 @@ impl ProjectView {
         let device = chain.0.as_ref()?.get(index)?;
         (!device.hosted).then_some(device.kind)
     }
+}
 
+#[cfg(feature = "worker")]
+impl ProjectView {
     pub(crate) fn list_devices(
         &self,
         track_id: u32,
@@ -505,13 +509,20 @@ impl ProjectView {
         family: DeviceKind,
         index: usize,
     ) -> Result<Option<&ndms_session::rack_layout::RackLayout>, &'static str> {
-        let Some(track) = self.tracks.iter().find(|track| track.id == id) else {
-            return Ok(None);
-        };
-        let (chain, rack_kind) = match family {
-            DeviceKind::Audio => (&track.audio_devices, 5),
-            DeviceKind::Midi => (&track.midi_effects, 6),
-            DeviceKind::Instrument => return Ok(None),
+        let (chain, rack_kind) = if id == 0 {
+            if family != DeviceKind::Audio {
+                return Ok(None);
+            }
+            (&self.master_devices, 5)
+        } else {
+            let Some(track) = self.tracks.iter().find(|track| track.id == id) else {
+                return Ok(None);
+            };
+            match family {
+                DeviceKind::Audio => (&track.audio_devices, 5),
+                DeviceKind::Midi => (&track.midi_effects, 6),
+                DeviceKind::Instrument => return Ok(None),
+            }
         };
         let device = chain
             .0
@@ -594,6 +605,9 @@ impl ProjectView {
                     && track.editable_instrument
                 {
                     track.instrument_off = bypassed;
+                    if let Some(device) = &mut track.parameter_instrument {
+                        device.bypassed = bypassed;
+                    }
                     return Ok(Value::Null);
                 }
                 return Err("device is not a supported built-in");
@@ -707,6 +721,9 @@ impl ProjectView {
             && let Ok(snapshot) = ndms_session::twin::ScriptTwinSnapshot::for_new_instrument()
         {
             self.twins.insert(id, snapshot.into());
+        }
+        if instrument == Some(17) && self.mosaics.len() < crate::mosaic::MAX_TRACKS {
+            self.mosaics.insert(id, String::new());
         }
         self.sidechains.add_track(id, &row);
         self.tracks.push(track);

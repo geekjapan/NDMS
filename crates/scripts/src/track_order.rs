@@ -168,6 +168,7 @@ impl TrackOrder {
         };
         let removed = (!matches!(result, Self::Move { .. })).then_some(track);
         if let Some(id) = removed {
+            project.mosaics.remove(&id);
             project.sidechains.remove_track(id, return_slot);
             for track in &mut project.tracks {
                 track.inputs.remove_source(id);

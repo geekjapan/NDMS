@@ -29,6 +29,16 @@ struct SourceView {
     verify_at: Instant,
 }
 
+fn public_script_error(error: ScriptError) -> String {
+    match error {
+        ScriptError::Session(_) => "The project could not apply the requested changes.".into(),
+        ScriptError::Host(_) | ScriptError::Protocol(_) => "User tool worker failed.".into(),
+        ScriptError::Rejected(_) => "The script rejected the request.".into(),
+        ScriptError::Unapproved(_) | ScriptError::Revoked(_) => "Script approval required.".into(),
+        ScriptError::Cancelled | ScriptError::Timeout | ScriptError::Input(_) => error.to_string(),
+    }
+}
+
 type ToolResult = mpsc::Receiver<Result<StagedRun, ScriptError>>;
 
 struct Pending {
@@ -255,7 +265,7 @@ impl McpScripts {
                     },
                 )
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(public_script_error)?;
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
         let (send, result) = mpsc::channel();
@@ -266,7 +276,7 @@ impl McpScripts {
                 let _ = send.send(host.execute(script, &worker_cancel));
                 wake.request_repaint();
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| "Could not start the user tool worker.".to_owned())?;
         Ok((cancel, result))
     }
 
@@ -281,7 +291,7 @@ impl McpScripts {
             Err("This user tool request is no longer current.".into())
         } else {
             match pending.result.try_recv() {
-                Ok(result) => result.map_err(|error| error.to_string()),
+                Ok(result) => result.map_err(public_script_error),
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => Err("User tool worker stopped.".into()),
             }
@@ -292,7 +302,7 @@ impl McpScripts {
                 .host
                 .commit(session, staged, &pending.cancel)
                 .map(|outcome| outcome.result)
-                .map_err(|error| error.to_string())
+                .map_err(public_script_error)
         });
         if let Some(invocation) = pending.invocation.take() {
             invocation.finish(result, session.stamp());
@@ -322,5 +332,28 @@ impl ScriptPublication {
             input_schema: declaration.input_schema(),
             read_only: declaration.can == ToolAccess::Read,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_errors_omit_local_paths_and_untrusted_diagnostics() {
+        let path = "/fixture/private/project.nota";
+        let io = || std::io::Error::other(path);
+        for error in [
+            ScriptError::Host(io()),
+            ScriptError::Session(ndms_session::SessionError::Io(io())),
+            ScriptError::Rejected(path.into()),
+            ScriptError::Protocol(serde_json::Error::io(io())),
+        ] {
+            assert!(!public_script_error(error).contains(path));
+        }
+        assert_eq!(
+            public_script_error(ScriptError::Timeout),
+            ScriptError::Timeout.to_string()
+        );
     }
 }

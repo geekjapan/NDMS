@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use ndms_session::{AutomationBreakpoint, AutomationLaneKey, ProjectSession, TrackId};
+use ndms_session::{
+    AutomationBreakpoint, AutomationLaneKey, ProjectSession, TrackId,
+    rack_layout::{RackAddress, automation_address, set_automation_address},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,6 +27,8 @@ pub(crate) struct Owner {
 #[derive(Deserialize, Serialize)]
 struct Lane {
     key: Option<AutomationLaneKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hidden: Option<[i64; 5]>,
     concealed: bool,
     count: usize,
     points: Option<Vec<AutomationBreakpoint>>,
@@ -45,7 +50,7 @@ impl AutomationView {
 
     pub(crate) fn after_rack_edit(&mut self, track: u32, edit: &ndms_session::RackEdit) {
         use ndms_session::RackEdit::*;
-        // Removing nested lanes can change even the index of a top-level volume lane.
+        // Removing hidden lanes can change even the index of a top-level volume lane.
         if matches!(
             edit,
             DuplicateChain { .. }
@@ -56,6 +61,56 @@ impl AutomationView {
         ) {
             self.invalidate(track);
         }
+    }
+
+    pub(crate) fn remap_rack_grouping(
+        &mut self,
+        id: u32,
+        map: impl Fn(RackAddress) -> Option<RackAddress>,
+    ) {
+        let Some(Some(owner)) = self.owners.get_mut(&id) else {
+            return;
+        };
+        let remap = |node: &mut Value| {
+            automation_address(node).is_none_or(|address| {
+                let Some(mapped) = map(address) else {
+                    return false;
+                };
+                if mapped != address {
+                    set_automation_address(node, mapped);
+                }
+                true
+            })
+        };
+        owner.lanes.retain_mut(|lane| {
+            let mut node = if let Some([target, device, parameter, chain, slot]) = lane.hidden {
+                serde_json::json!({"target":target, "deviceIndex":device, "paramIndex":parameter, "chain":chain, "slot":slot})
+            } else if let Some(AutomationLaneKey(target, device, parameter)) = lane.key {
+                serde_json::json!({"target":target, "deviceIndex":device, "paramIndex":parameter})
+            } else {
+                return true;
+            };
+            if !remap(&mut node) {
+                return false;
+            }
+            lane.key = AutomationLaneKey::from_lane(&node);
+            lane.hidden = hidden_address(&node, lane.key);
+            true
+        });
+        owner.overridden.retain_mut(|key| {
+            let AutomationLaneKey(target, device, parameter) = *key;
+            let mut node =
+                serde_json::json!({"target":target, "deviceIndex":device, "paramIndex":parameter});
+            if let Some(mapped) = remap(&mut node)
+                .then(|| AutomationLaneKey::from_lane(&node))
+                .flatten()
+            {
+                *key = mapped;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub(crate) fn invalidate_tracks(&mut self) {
@@ -72,7 +127,8 @@ impl AutomationView {
     ) -> Self {
         let mut lane_budget = MAX_LANES;
         let mut point_budget = MAX_POINTS;
-        let owners = owners
+        let mut hidden_points = Vec::new();
+        let mut owners: BTreeMap<_, _> = owners
             .into_iter()
             .map(|(id, track, node)| {
                 if !node["automation"].is_null() && !node["automation"].is_array() {
@@ -94,27 +150,16 @@ impl AutomationView {
                 let mut owner = Owner::default();
                 for (index, lane) in lanes.iter().enumerate() {
                     let key = AutomationLaneKey::from_lane(lane);
+                    let hidden = hidden_address(lane, key);
                     let concealed = AutomationLaneKey::concealed(lane)
                         || key.is_some_and(|key| key.owner_range(node, id == 0).is_err());
-                    let points = lane["points"].as_array().map_or(&[][..], Vec::as_slice);
-                    let count = points.len();
-                    let points = if key.is_some()
-                        && !concealed
-                        && count <= point_budget
-                        && (lane["points"].is_null() || lane["points"].is_array())
-                    {
-                        point_budget -= count;
-                        points
-                            .iter()
-                            .map(|point| {
-                                Some(AutomationBreakpoint {
-                                    beat: point["beat"].as_f64()?,
-                                    value: point["value"].as_f64()?,
-                                    curve: point["curve"].as_f64().unwrap_or(0.),
-                                })
-                            })
-                            .collect()
+                    let count = lane["points"].as_array().map_or(0, Vec::len);
+                    let points = if key.is_some() && !concealed {
+                        capture_points(&lane["points"], &mut point_budget)
                     } else {
+                        if hidden.is_some() && !concealed {
+                            hidden_points.push((id, index, &lane["points"]));
+                        }
                         None
                     };
                     if let Some(key) = key.filter(|_| overridden.contains(&index)) {
@@ -122,6 +167,7 @@ impl AutomationView {
                     }
                     owner.lanes.push(Lane {
                         key,
+                        hidden,
                         concealed,
                         count,
                         points,
@@ -130,12 +176,52 @@ impl AutomationView {
                 (id, Some(owner))
             })
             .collect();
+        // A hidden lane may become visible after ungrouping. Spend the remaining budget
+        // only after securing the lanes that scripts could already read before grouping.
+        for (id, index, points) in hidden_points {
+            if let Some(Some(owner)) = owners.get_mut(&id) {
+                owner.lanes[index].points = capture_points(points, &mut point_budget);
+            }
+        }
         Self { owners }
     }
 }
 
-#[cfg(feature = "worker")]
-mod worker {
+fn capture_points(points: &Value, budget: &mut usize) -> Option<Vec<AutomationBreakpoint>> {
+    let points = if points.is_null() {
+        &[][..]
+    } else {
+        points.as_array()?.as_slice()
+    };
+    *budget = budget.checked_sub(points.len())?;
+    points
+        .iter()
+        .map(|point| {
+            Some(AutomationBreakpoint {
+                beat: point["beat"].as_f64()?,
+                value: point["value"].as_f64()?,
+                curve: point["curve"].as_f64().unwrap_or(0.),
+            })
+        })
+        .collect()
+}
+
+// A hidden lane with a slot but no chain still participates in rack remapping.
+fn hidden_address(lane: &Value, key: Option<AutomationLaneKey>) -> Option<[i64; 5]> {
+    if key.is_some() {
+        return None;
+    }
+    automation_address(lane)?;
+    Some([
+        lane["target"].as_i64()?,
+        lane["deviceIndex"].as_i64().unwrap_or(-1),
+        lane["paramIndex"].as_i64().unwrap_or(-1),
+        lane["chain"].as_i64().unwrap_or(-1),
+        lane["slot"].as_i64().unwrap_or(0),
+    ])
+}
+
+mod editing {
     use crate::project_view::ProjectView;
     use ndms_session::{
         BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS, SessionError,
@@ -146,6 +232,7 @@ mod worker {
     use super::*;
 
     impl AutomationView {
+        #[cfg(feature = "worker")]
         pub(crate) fn query(
             &self,
             project: &ProjectView,
@@ -193,17 +280,17 @@ mod worker {
             &mut self,
             project: &ProjectView,
             id: u32,
-            edit: Option<BuiltinAutomationEdit>,
-        ) -> Result<(bool, Value), &'static str> {
+            edit: Option<&BuiltinAutomationEdit>,
+        ) -> Result<(Option<AutomationLaneKey>, Value), &'static str> {
             project.automation_track(id)?;
             let Some(edit) = edit else {
-                return Ok((false, json!(-1)));
+                return Ok((None, json!(-1)));
             };
             let owner = self.owner(id)?;
-            let key = match &edit {
+            let key = match edit {
                 BuiltinAutomationEdit::Add {
                     key: AutomationLaneKey(0, ..),
-                } if id == 0 => return Ok((false, json!(-1))),
+                } if id == 0 => return Ok((None, json!(-1))),
                 BuiltinAutomationEdit::Add { key } => *key,
                 BuiltinAutomationEdit::AddInstrumentParameter { id: parameter } => {
                     let code = project
@@ -235,7 +322,7 @@ mod worker {
                 BuiltinAutomationEdit::Add { .. }
                 | BuiltinAutomationEdit::AddInstrumentParameter { .. } => {
                     if let Some((index, _)) = existing {
-                        return Ok((false, json!(index)));
+                        return Ok((None, json!(index)));
                     }
                     if owners.map(|owner| owner.lanes.len()).sum::<usize>() >= MAX_LANES {
                         return Err("automation lane snapshot limit reached");
@@ -244,11 +331,12 @@ mod worker {
                     let index = owner.lanes.len();
                     owner.lanes.push(Lane {
                         key: Some(key),
+                        hidden: None,
                         concealed: false,
                         count: 0,
                         points: Some(Vec::new()),
                     });
-                    Ok((true, json!(index)))
+                    Ok((Some(key), json!(index)))
                 }
                 BuiltinAutomationEdit::Remove { index } => {
                     self.owners
@@ -257,11 +345,11 @@ mod worker {
                         .as_mut()
                         .unwrap()
                         .lanes
-                        .remove(index);
-                    Ok((true, Value::Null))
+                        .remove(*index);
+                    Ok((Some(key), Value::Null))
                 }
                 BuiltinAutomationEdit::Replace { index, points } => {
-                    let lane = &owner.lanes[index];
+                    let lane = &owner.lanes[*index];
                     if lane.count > MAX_BUILTIN_AUTOMATION_POINTS || lane.points.is_none() {
                         return Err("existing automation points exceed the edit or snapshot limit");
                     }
@@ -273,16 +361,17 @@ mod worker {
                     if total - lane.count + points.len() > MAX_POINTS {
                         return Err("automation point snapshot limit reached");
                     }
-                    let points = key.sorted_points(&points, range).map_err(reason)?;
+                    let points = key.sorted_points(points, range).map_err(reason)?;
                     let lane =
-                        &mut self.owners.get_mut(&id).unwrap().as_mut().unwrap().lanes[index];
+                        &mut self.owners.get_mut(&id).unwrap().as_mut().unwrap().lanes[*index];
                     lane.count = points.len();
                     lane.points = Some(points);
-                    Ok((true, Value::Null))
+                    Ok((Some(key), Value::Null))
                 }
             }
         }
 
+        #[cfg(feature = "worker")]
         pub(crate) fn tempo(&self) -> Option<(bool, bool)> {
             let owner = self.owner(0).ok()?;
             let key = AutomationLaneKey(6, -1, -1);

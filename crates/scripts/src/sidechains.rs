@@ -214,6 +214,8 @@ pub(crate) struct Sidechains {
     master: Option<Input>,
     stale: bool,
     stale_sends: bool,
+    #[serde(skip)]
+    displaced: BTreeSet<u32>,
 }
 
 impl Sidechains {
@@ -267,7 +269,15 @@ impl Sidechains {
         }
     }
 
+    pub(crate) fn after_grouping(&mut self, track_id: u32) {
+        self.stale = true;
+        self.displaced.insert(track_id);
+    }
+
     pub(crate) fn device_edit(&mut self, id: u32, action: BuiltinDeviceEdit) {
+        if self.displaced.contains(&id) {
+            return;
+        }
         let Some(input) = self.tracks.get_mut(&id) else {
             return;
         };
@@ -344,7 +354,7 @@ impl Sidechains {
         address: crate::wire::DeviceAddress,
         raw: &Value,
     ) -> Result<(), &'static str> {
-        if address.chain != DeviceKind::Audio {
+        if self.displaced.contains(&address.track) || address.chain != DeviceKind::Audio {
             return Ok(());
         }
         let Some(effect) = self

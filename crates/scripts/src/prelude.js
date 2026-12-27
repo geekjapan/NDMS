@@ -22,7 +22,7 @@
     const tracks = getTracks();
     const overviewTracks = [];
     for (let i = 0; i < tracks.length; i++) {
-      const { sends, returnIndex, muteBeforeSolo, inputs, audioDevices, midiEffects, editableInstrument, parameterInstrument, editLink, pianoFold, ...track } = tracks[i];
+      const { sends, returnIndex, muteBeforeSolo, inputs, audioDevices, midiEffects, editableInstrument, parameterInstrument, groupableInstrument, editLink, pianoFold, ...track } = tracks[i];
       define(track, 'devices', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, false) });
       define(track, 'midiFx', { enumerable: true, get: () => getDeviceList({ trackId: track.id }, true) });
       define(track, 'clips', { enumerable: true, get: () => getClips(track.id) });

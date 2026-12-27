@@ -1212,11 +1212,21 @@ pub(crate) fn read_native_state_with_limit(
             Err(SessionError::MalformedField("instrument.state"))
         };
     };
-    let path = document.resolve_bundle_file(reference)?;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(max_state_bytes + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = if let Some(bytes) = document.staged_plugin_bytes(reference) {
+        if bytes.len() as u64 > max_state_bytes {
+            return Err(SessionError::InvalidEdit(
+                "instrument state exceeds maximum size",
+            ));
+        }
+        bytes.to_vec()
+    } else {
+        let path = document.resolve_bundle_file(reference)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(max_state_bytes + 1)
+            .read_to_end(&mut bytes)?;
+        bytes
+    };
     if bytes.len() as u64 > max_state_bytes {
         return Err(SessionError::InvalidEdit(
             "instrument state exceeds maximum size",
@@ -1241,8 +1251,13 @@ pub(crate) fn set_native_state(
             "instrument state edit would truncate stored parameters",
         ));
     }
-    let (document, reference) = edit.document.with_plugin_state(bytes)?;
-    edit.document = std::borrow::Cow::Owned(document);
+    let reference = if kind == crate::mosaic_authoring::MOSAIC {
+        edit.stage_mosaic_state(bytes)?
+    } else {
+        let (document, reference) = edit.document.with_plugin_state(bytes)?;
+        edit.document = std::borrow::Cow::Owned(document);
+        reference
+    };
     object(get_mut(edit, pos)?, "instrument")?.insert("state".into(), json!(reference));
     Ok(())
 }

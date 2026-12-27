@@ -88,11 +88,17 @@ pub(crate) fn stage(layout: Option<&mut RackLayout>, family: DeviceKind, edit: &
             key,
             velocity,
             select,
-        } if midi => {
-            let chain = &mut rack.chains[*chain];
+        } => {
+            let Some(chain) = rack.chains.get_mut(*chain) else {
+                return;
+            };
             update_zone(&mut chain.key, *key);
             update_zone(&mut chain.velocity, *velocity);
-            update_zone(&mut chain.select, *select);
+            if family == DeviceKind::Audio {
+                update_zone(&mut chain.velocity, *select);
+            } else {
+                update_zone(&mut chain.select, *select);
+            }
         }
         RackEdit::AddChain { instrument_kind } => {
             let kind = instrument_kind.unwrap_or(-2);

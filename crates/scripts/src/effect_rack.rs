@@ -17,6 +17,8 @@ pub(crate) struct InsertRack {
     pub(crate) chains: RackChains,
     pub(crate) layout: Option<ndms_session::rack_layout::RackLayout>,
     pub(crate) controls: Option<InsertMacroControls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restoration: Option<crate::rack_grouping::Restoration>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -29,7 +31,7 @@ pub(crate) enum RackChains {
 impl InsertRack {
     pub(crate) fn capture(
         state: &RackState,
-        id: DeviceId,
+        id: Option<DeviceId>,
         family: DeviceKind,
         budget: &mut usize,
         layout_budget: &mut usize,
@@ -79,10 +81,11 @@ impl InsertRack {
             DeviceKind::Instrument => return None,
         };
         Some(Self {
-            id: Some(id),
+            id,
             chains,
             layout: crate::rack_reads::capture(state, layout_budget),
             controls: InsertMacroControls::capture(state, family, macro_budget),
+            restoration: None,
         })
     }
 
@@ -106,6 +109,8 @@ impl InsertRack {
             chains,
             layout: Some(layout),
             controls: Some(InsertMacroControls::appended(family)),
+            restoration: (family == DeviceKind::Midi)
+                .then(crate::rack_grouping::Restoration::default),
         })
     }
 }
@@ -285,6 +290,19 @@ impl Edit {
         if let Some(controls) = &mut rack.controls {
             controls.stage_structure(&edit)?;
         }
+        if matches!(
+            edit,
+            RackEdit::AddChain {
+                instrument_kind: None
+            }
+        ) && rack
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.chains.is_empty())
+        {
+            rack.restoration = Some(crate::rack_grouping::Restoration::default());
+        }
+        crate::rack_grouping::observe_rack_edit(&mut rack.restoration, &edit);
         crate::rack_reads::stage(rack.layout.as_mut(), DeviceKind::Audio, &edit);
         project.automation.after_rack_edit(track_id, &edit);
         Ok(Some((

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Rack readback fields adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_racks::Chain;
 use serde::{Deserialize, Serialize};
 
 pub use ndms_racks::{
-    RackKind, RackState,
-    grouping::{DRUM_BASE, MIDI_BASE},
+    Chain, Child, Payload, RackKind, RackState,
+    grouping::{
+        DRUM_BASE, Family as GroupFamily, GroupPlan, MIDI_BASE, can_group_instrument,
+        group_chain_name,
+        paths::{Address as RackAddress, automation_address, set_automation_address},
+        plan_runs, remap_group, remap_ungroup,
+    },
 };
 
 /// A detached rack layout containing only readback metadata.
@@ -134,5 +138,27 @@ impl RackLayout {
             }
             _ => (),
         }
+    }
+}
+
+impl crate::DeviceKind {
+    /// Capture flattened child controls without saving a temporary device state file.
+    pub fn rack_child_parameters(self, child: &Child, row: &serde_json::Value) -> Option<Vec<f64>> {
+        if self == Self::Midi && child.payload.bytes().is_some_and(|bytes| !bytes.is_empty()) {
+            return None;
+        }
+        if self != Self::Instrument {
+            return self.builtin_parameter_values(&ndms_project::ProjectDocument::new(), row);
+        }
+        if matches!(child.kind, 1 | 4) {
+            return None;
+        }
+        let bytes = child.payload.bytes()?;
+        if bytes.len() > 256 * 1024 {
+            return None;
+        }
+        ndms_instruments::parameter_values(child.kind, (!bytes.is_empty()).then_some(bytes))
+            .ok()
+            .map(|values| values.into_iter().map(f64::from).collect())
     }
 }

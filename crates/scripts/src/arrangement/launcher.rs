@@ -43,30 +43,41 @@ pub(super) fn capture_settings(manifest: &Value, budget: &mut usize) -> Option<V
     Some(project)
 }
 
+const SLOT_FIELDS: &[&str] = &[
+    "loop",
+    "scene",
+    "lengthBeats",
+    "name",
+    "color",
+    "launchMode",
+    "quant",
+    "legato",
+    "velocityAmount",
+    "followA",
+    "followB",
+    "chanceA",
+    "chanceB",
+    "followBeats",
+    "jumpScene",
+    "followBypass",
+];
+
+pub(super) fn capture_arrangement_slot(clip: &Value, is_midi: bool) -> Option<Value> {
+    // Use the name already captured in Clip, never a truncated label.
+    if !clip["name"].is_null() && clip["name"].as_str()?.chars().nth(256).is_some() {
+        return None;
+    }
+    if is_midi {
+        fields(clip, &SLOT_FIELDS[4..])
+    } else {
+        Some(json!({}))
+    }
+}
+
 pub(super) fn capture_track(track: &Value, budget: &mut usize) -> Option<Value> {
     let mut result = json!({});
     for (key, keys) in [
-        (
-            "sessionSlots",
-            &[
-                "scene",
-                "lengthBeats",
-                "name",
-                "color",
-                "launchMode",
-                "quant",
-                "legato",
-                "loop",
-                "velocityAmount",
-                "followA",
-                "followB",
-                "chanceA",
-                "chanceB",
-                "followBeats",
-                "jumpScene",
-                "followBypass",
-            ][..],
-        ),
+        ("sessionSlots", SLOT_FIELDS),
         ("sessionNoStop", &[][..]),
         ("sessionTakeLengths", &["scene", "mode", "bars", "beats"]),
         (

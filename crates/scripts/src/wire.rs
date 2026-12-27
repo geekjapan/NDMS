@@ -85,6 +85,25 @@ pub(crate) struct DeviceAddress {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    GroupDevices {
+        track_id: u32,
+        #[serde(default)]
+        midi_first: Option<i32>,
+        #[serde(default)]
+        midi_count: Option<i32>,
+        #[serde(default)]
+        with_instrument: Option<bool>,
+        #[serde(default)]
+        fx_first: Option<i32>,
+        #[serde(default)]
+        fx_count: Option<i32>,
+    },
+    UngroupRack {
+        track_id: u32,
+        chain: crate::rack_grouping::Family,
+        #[serde(default)]
+        index: Option<i32>,
+    },
     SetDeviceSidechain {
         track_id: u32,
         device_index: usize,
@@ -99,6 +118,10 @@ pub(crate) enum Edit {
         track_id: u32,
         source_track_id: i64,
         source_part: Option<i64>,
+    },
+    Mosaic {
+        track_id: u32,
+        edit: ndms_session::MosaicEdit,
     },
     Rhythm {
         track_id: u32,
@@ -724,6 +747,11 @@ pub(crate) enum Edit {
         scene: i32,
         start_beat: f64,
     },
+    ArrangementClipToSession {
+        track_id: u32,
+        clip_index: usize,
+        scene: usize,
+    },
     ConsolidateClips {
         track_ids: Vec<u32>,
         start_beat: f64,
@@ -917,6 +945,39 @@ fn negative_one() -> i64 {
 }
 
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
+    (
+        "set_mosaic_group",
+        &[
+            "trackId",
+            "group",
+            "name",
+            "gainDb",
+            "tuneCents",
+            "roundRobin",
+            "roundRobinMode",
+        ],
+    ),
+    (
+        "set_mosaic_zone",
+        &[
+            "trackId",
+            "zone",
+            "sampleFile",
+            "root",
+            "keyLo",
+            "keyHi",
+            "velLo",
+            "velHi",
+            "tuneCents",
+            "gainDb",
+            "pan",
+            "loop",
+            "group",
+            "step",
+            "release",
+            "remove",
+        ],
+    ),
     (
         "set_device_sidechain",
         &[
@@ -1130,6 +1191,18 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_kit_humanize", &["trackId", "value"]),
     ("add_group_track", &[]),
     ("group_tracks", &["trackIds"]),
+    (
+        "group_devices",
+        &[
+            "trackId",
+            "midiFirst",
+            "midiCount",
+            "withInstrument",
+            "fxFirst",
+            "fxCount",
+        ],
+    ),
+    ("ungroup_rack", &["trackId", "chain", "index"]),
     ("move_track", &["trackId", "toIndex"]),
     ("ungroup", &["groupId"]),
     ("rename_track", &["trackId", "name"]),
@@ -1294,6 +1367,10 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     (
         "session_slot_to_arrangement",
         &["trackId", "scene", "startBeat"],
+    ),
+    (
+        "arrangement_clip_to_session",
+        &["trackId", "clipIndex", "scene"],
     ),
     ("consolidate_clips", &["trackIds", "startBeat", "endBeat"]),
     ("move_clip", &["trackId", "clipIndex", "newStartBeat"]),
@@ -1463,6 +1540,9 @@ impl Edit {
             self,
             Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
+                | Self::Mosaic { .. }
+                | Self::GroupDevices { .. }
+                | Self::UngroupRack { .. }
                 | Self::AddSessionMidiClip { .. }
                 | Self::SetChainMix { .. }
                 | Self::SetChainName { .. }
@@ -1518,6 +1598,7 @@ impl Edit {
                 | Self::SetSessionSlotTakeLength { .. }
                 | Self::SetSessionSlotLandingRule { .. }
                 | Self::SessionSlotToArrangement { .. }
+                | Self::ArrangementClipToSession { .. }
                 | Self::ConsolidateClips { .. }
                 | Self::SetProjectKey { .. }
                 | Self::SetTimeSignature { .. }
@@ -1688,11 +1769,7 @@ impl Edit {
         })
     }
 
-    pub fn command(
-        self,
-        ids: &[(u32, TrackId)],
-        automation: &crate::automation::AutomationView,
-    ) -> Result<Command, ScriptError> {
+    pub fn command(self, ids: &[(u32, TrackId)]) -> Result<Command, ScriptError> {
         let track = |id| {
             ids.iter()
                 .find(|(public_id, _)| *public_id == id)
@@ -1705,15 +1782,10 @@ impl Edit {
                 action,
             });
         }
-        if let Some((id, action)) = self.automation_edit().map_err(ScriptError::Input)? {
-            automation.owner(id).map_err(ScriptError::Input)?;
-            let action = action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;
-            return Ok(Command::EditBuiltinAutomation {
-                track: (id != 0).then(|| track(id)).transpose()?,
-                action,
-            });
-        }
         Ok(match self {
+            Self::GroupDevices { .. } | Self::UngroupRack { .. } => {
+                return Err(ScriptError::Input("rack grouping requires a staged layout"));
+            }
             Self::SetDeviceSidechain { .. } | Self::SetInstrumentSidechain { .. } => {
                 unreachable!("handled sidechain edit")
             }
@@ -1721,6 +1793,10 @@ impl Edit {
             | Self::AddInstrumentParamAutomation { .. }
             | Self::RemoveAutomationLane { .. }
             | Self::SetAutomationPoints { .. } => unreachable!("handled automation edit"),
+            Self::Mosaic { track_id, edit } => Command::EditMosaic {
+                track: track(track_id)?,
+                edit,
+            },
             Self::Rhythm { track_id, edit } => Command::EditRhythm {
                 track: track(track_id)?,
                 edit,
@@ -2053,6 +2129,9 @@ impl Edit {
                 scene,
                 rule: session_landing_rule(&action, target_scene, quant_beats)?,
             },
+            Self::ArrangementClipToSession { .. } => {
+                unreachable!("arrangement clip copy uses the staged length")
+            }
             Self::SessionSlotToArrangement {
                 track_id,
                 scene,

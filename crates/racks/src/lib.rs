@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{fs::File, io::Read};
+use std::{borrow::Cow, fs::File, io::Read};
 
 use ndms_project::ProjectDocument;
 
@@ -55,7 +55,7 @@ pub fn read_state(
     RackReadBudget::default().read(doc, kind, reference)
 }
 
-/// Charge a batch of reads against the same byte limit as one rack, even for invalid states.
+/// Charge rack state inputs against the same byte limit as one rack, even for invalid states.
 pub struct RackReadBudget(usize);
 
 impl Default for RackReadBudget {
@@ -65,6 +65,38 @@ impl Default for RackReadBudget {
 }
 
 impl RackReadBudget {
+    pub fn with_limit(bytes: usize) -> Self {
+        Self(bytes.min(MAX_BLOB_BYTES))
+    }
+
+    fn charge(&mut self, size: u64) -> Result<(), RackError> {
+        if size > self.0 as u64 {
+            return Err(RackError::Invalid("rack read budget exceeded"));
+        }
+        self.0 -= size as usize;
+        Ok(())
+    }
+
+    fn read_payload<'a>(
+        &mut self,
+        doc: &'a ProjectDocument,
+        reference: &str,
+    ) -> Result<Cow<'a, [u8]>, RackError> {
+        if let Some(bytes) = doc.staged_plugin_bytes(reference) {
+            self.charge(bytes.len() as u64)?;
+            return Ok(Cow::Borrowed(bytes));
+        }
+        let file = File::open(doc.resolve_bundle_file(reference)?)?;
+        let size = file.metadata()?.len();
+        self.charge(size)?;
+        let mut bytes = Vec::new();
+        file.take(size + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size {
+            return Err(RackError::Invalid("rack state changed during read"));
+        }
+        Ok(Cow::Owned(bytes))
+    }
+
     pub fn read(
         &mut self,
         doc: &ProjectDocument,
@@ -77,18 +109,7 @@ impl RackReadBudget {
         if !reference.replace('\\', "/").starts_with("plugin-states/") {
             return Err(RackError::Invalid("expected a plugin-states bundle path"));
         }
-        let file = File::open(doc.resolve_bundle_file(reference)?)?;
-        let size = file.metadata()?.len();
-        if size > self.0 as u64 {
-            return Err(RackError::Invalid("rack read budget exceeded"));
-        }
-        self.0 -= size as usize;
-        let mut bytes = Vec::new();
-        file.take(size + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != size {
-            return Err(RackError::Invalid("rack size changed during read"));
-        }
-        RackState::decode(kind, &bytes)
+        RackState::decode(kind, &self.read_payload(doc, reference)?)
     }
 }
 

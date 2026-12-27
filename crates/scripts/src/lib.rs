@@ -11,6 +11,7 @@ mod insert_macros;
 mod instrument_macros;
 mod listeners;
 mod midi_rack;
+mod mosaic;
 mod patch;
 pub use patch::validate_tool_patch;
 mod process;
@@ -19,6 +20,7 @@ mod process;
 pub use process::windows::serve_windows_worker;
 mod project_view;
 mod rack;
+mod rack_grouping;
 mod rack_reads;
 mod rhythm;
 mod sample_roots;
@@ -418,19 +420,20 @@ impl ScriptHost {
         let mut racks = std::collections::BTreeMap::new();
         let mut rack_chains = std::collections::BTreeMap::new();
         let mut rack_layouts = std::collections::BTreeMap::new();
-        let mut layout_budget = rack_reads::MAX_LAYOUT_BYTES;
+        let mut instrument_restorations = std::collections::BTreeMap::new();
+        let mut rack_budget = rack_grouping::RackBudget::default();
         let mut rack_chain_budget = rack::MAX_PROJECT_CHAIN_ROWS;
         let mut macro_budget = instrument_macros::MAX_MACRO_SNAPSHOT_BYTES;
         let mut rhythms = std::collections::BTreeMap::new();
         let mut rhythm_budget = rhythm::MAX_RHYTHM_TRACKS;
+        let mut mosaics = std::collections::BTreeMap::new();
+        let mut mosaic_attempts = mosaic::MAX_TRACKS;
+        let mut mosaic_bytes = mosaic::MAX_SNAPSHOT_BYTES;
         let mut twins = std::collections::BTreeMap::new();
         let mut twin_budget = twin::MAX_TWIN_TRACKS;
         let mut device_budget = project_view::MAX_DEVICES;
-        let mut rack_budget = effect_rack::MAX_RACK_SNAPSHOT_ITEMS;
-        let mut rack_reads = ndms_session::RackReadBudget::default();
-        let mut insert_macro_budget = insert_macros::MAX_INSERT_MACRO_ITEMS;
         let mut parameter_budget = project_view::MAX_DEVICE_PARAMETERS;
-        let master_devices = DeviceChain::capture(
+        let mut master_devices = DeviceChain::capture(
             &session.document().manifest()["master"]["devices"],
             "builtinKind",
             &mut device_budget,
@@ -459,14 +462,7 @@ impl ScriptHost {
                 session.document(),
                 &mut parameter_budget,
             );
-            view.capture_insert_racks(
-                session,
-                id,
-                &mut rack_budget,
-                &mut rack_reads,
-                &mut layout_budget,
-                &mut insert_macro_budget,
-            );
+            view.capture_insert_racks(session, id, &mut rack_budget);
             if twin_budget > 0 && view.is_builtin_twin() {
                 twin_budget -= 1;
                 if let Ok(snapshot) = session.script_twin_snapshot(id) {
@@ -476,14 +472,19 @@ impl ScriptHost {
             if rack_chain_budget > 0
                 && let Some(rack) = rack::RackKind::capture(track)
                 && let Some(device) = session.device_id(id, ndms_session::DeviceKind::Instrument, 0)
-                && let Ok(state) = session.rack_state_with_budget(device, &mut rack_reads)
+                && let Ok(state) = session.rack_state_with_budget(device, &mut rack_budget.reads)
                 && let Some(chains) =
                     rack::RackChains::capture(&state, &mut rack_chain_budget, &mut macro_budget)
             {
                 racks.insert(public_id, rack);
                 rack_chains.insert(public_id, chains);
-                if let Some(layout) = rack_reads::capture(&state, &mut layout_budget) {
+                if let Some(layout) = rack_reads::capture(&state, &mut rack_budget.layout) {
                     rack_layouts.insert(public_id, layout);
+                    if rack == rack::RackKind::Instrument
+                        && let Some(restoration) = rack_budget.capture(&state)
+                    {
+                        instrument_restorations.insert(public_id, restoration);
+                    }
                 }
             }
             if rhythm_budget > 0
@@ -501,11 +502,17 @@ impl ScriptHost {
                     );
                 }
             }
+            if let Some(snapshot) =
+                mosaic::capture(session, id, track, &mut mosaic_attempts, &mut mosaic_bytes)
+            {
+                mosaics.insert(public_id, snapshot);
+            }
             views.push(view);
         }
+        rack_grouping::capture_master(session, &mut master_devices, &mut rack_budget);
         let sidechains = sidechains::Sidechains::capture(session, &ids);
         let arrangement = Arrangement::capture(
-            session.document().manifest(),
+            session.document(),
             views
                 .iter()
                 .zip(tracks.into_iter().flatten())
@@ -548,7 +555,9 @@ impl ScriptHost {
                     racks,
                     rack_chains,
                     rack_layouts,
+                    instrument_restorations,
                     twins,
+                    mosaics,
                     rhythms,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
@@ -677,6 +686,13 @@ impl ScriptHost {
             {
                 commands.push(change.command(&ids)?);
                 sidechains::Sidechains::stage(&mut project, change).map_err(ScriptError::Input)?;
+            } else if let wire::Edit::Mosaic {
+                track_id,
+                edit: change,
+            } = &edit
+            {
+                project.stage_mosaic(*track_id, change)?;
+                commands.push(edit.command(&ids)?);
             } else if let Some((id, kind, root)) =
                 edit.sample_root(&project).map_err(ScriptError::Input)?
             {
@@ -690,7 +706,27 @@ impl ScriptHost {
                     .stage_device_edit(track_id, action)
                     .map_err(ScriptError::Input)?;
                 project.sidechains.device_edit(track_id, action);
-                commands.push(edit.command(&ids, &project.automation)?);
+                commands.push(edit.command(&ids)?);
+            } else if let Some((id, action)) = edit.automation_edit().map_err(ScriptError::Input)? {
+                let action =
+                    action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;
+                let mut automation = std::mem::take(&mut project.automation);
+                let (key, _) = automation
+                    .stage(&project, id, Some(&action))
+                    .map_err(ScriptError::Input)?;
+                project.automation = automation;
+                commands.push(Command::EditBuiltinAutomation {
+                    track: (id != 0)
+                        .then(|| track_order::resolve_track(&ids, id))
+                        .transpose()?,
+                    expected: key.ok_or(ScriptError::Input("unexpected no-op automation edit"))?,
+                    action,
+                });
+            } else if let Some((staged, _)) = edit
+                .stage_rack_grouping(&mut project)
+                .map_err(ScriptError::Input)?
+            {
+                commands.push(staged.command(&ids)?);
             } else if let Some((staged, _)) = edit
                 .stage_insert_macros(&mut project)
                 .map_err(ScriptError::Input)?
@@ -813,16 +849,36 @@ impl ScriptHost {
                 if let wire::Edit::SetTrackGroup { track_id, group_id } = edit {
                     project.set_track_group(track_id, group_id);
                 }
-                if validate_clip_edits {
-                    let (changed, _) = arrangement
-                        .stage(&edit)
-                        .map_err(ScriptError::Input)?
-                        .into_reply();
-                    if !changed {
-                        return Err(ScriptError::Input("unexpected no-op clip edit"));
+                let copied_length = if validate_clip_edits {
+                    match arrangement.stage(&edit).map_err(ScriptError::Input)? {
+                        arrangement::EditResult::ArrangementClipCopy(length) => Some(length),
+                        staged => {
+                            let (changed, _) = staged.into_reply();
+                            if !changed {
+                                return Err(ScriptError::Input("unexpected no-op clip edit"));
+                            }
+                            None
+                        }
                     }
-                }
-                commands.push(edit.command(&ids, &project.automation)?);
+                } else {
+                    None
+                };
+                commands.push(match (edit, copied_length) {
+                    (
+                        wire::Edit::ArrangementClipToSession {
+                            track_id,
+                            clip_index,
+                            scene,
+                        },
+                        Some(expected_length),
+                    ) => Command::ArrangementClipToSessionAt {
+                        track: track_order::resolve_track(&ids, track_id)?,
+                        index: clip_index,
+                        scene,
+                        expected_length,
+                    },
+                    (edit, _) => edit.command(&ids)?,
+                });
             }
             if commands.len() > MAX_EDITS {
                 return Err(ScriptError::Input("too many staged commands"));

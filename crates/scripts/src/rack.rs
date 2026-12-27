@@ -469,6 +469,17 @@ impl Edit {
             _ => unreachable!(),
         };
         project.automation.after_rack_edit(track_id, &edit);
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            project.instrument_restorations.entry(track_id)
+        {
+            let mut restoration = Some(entry.remove_entry().1);
+            crate::rack_grouping::observe_rack_edit(&mut restoration, &edit);
+            if let Some(restoration) = restoration {
+                project
+                    .instrument_restorations
+                    .insert(track_id, restoration);
+            }
+        }
         crate::rack_reads::stage(
             project.rack_layouts.get_mut(&track_id),
             DeviceKind::Instrument,
