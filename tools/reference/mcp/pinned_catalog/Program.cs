@@ -13,6 +13,15 @@ var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>
 var revision = version?.Split('+', 2).ElementAtOrDefault(1)
     ?? throw new InvalidOperationException("The Nota.Mcp build has no source revision");
 
+if (args is ["editing", var library, var capture, var data])
+{
+    var editing = Editing.Observe(revision, library, capture, data);
+    Console.WriteLine(JsonSerializer.Serialize(editing, McpJsonUtilities.DefaultOptions));
+    return;
+}
+if (args.Length != 0)
+    throw new ArgumentException("usage: PinnedCatalog [editing LIBRARY CAPTURE_JSON EMPTY_DATA_DIR]");
+
 var services = new ServiceCollection();
 services.AddMcpServer().WithToolsFromAssembly(assembly);
 using var provider = services.BuildServiceProvider();

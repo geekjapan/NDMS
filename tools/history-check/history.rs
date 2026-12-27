@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const NOTES: usize = 1000;
 const VERSIONS: usize = 100;
+type NoteRows = Vec<(u64, f64, f64, f64)>;
 
-fn note_view(session: &ProjectSession) -> Vec<(u64, f64, f64, f64)> {
+fn raw_note_view(session: &ProjectSession) -> NoteRows {
     session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
         .as_array()
         .unwrap()
@@ -24,6 +25,26 @@ fn note_view(session: &ProjectSession) -> Vec<(u64, f64, f64, f64)> {
                 note["start"].as_f64().unwrap(),
                 note["length"].as_f64().unwrap(),
                 note["velocity"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(feature = "raw-note-view")]
+use raw_note_view as note_view;
+
+#[cfg(not(feature = "raw-note-view"))]
+fn note_view(session: &ProjectSession) -> NoteRows {
+    session
+        .document()
+        .arrangement_midi_note_values(0, 0)
+        .unwrap()
+        .map(|note| {
+            (
+                u64::try_from(note.pitch.unwrap()).unwrap(),
+                note.start.unwrap(),
+                note.length.unwrap(),
+                note.velocity.unwrap(),
             )
         })
         .collect()
@@ -49,7 +70,8 @@ fn main() -> Result<()> {
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
         let path = |name| Path::new(request[name].as_str().unwrap());
-        let response = match request["op"].as_str().unwrap() {
+        let op = request["op"].as_str().unwrap();
+        let response = match op {
             "ping" => {
                 let start = Instant::now();
                 json!({"timer_ns":start.elapsed().as_nanos()})
@@ -58,12 +80,16 @@ fn main() -> Result<()> {
                 prepared = Some(ProjectSession::new(ProjectDocument::open(path("base"))?));
                 json!({"ready":true})
             }
-            "edit" => {
+            "edit" | "edit_raw" => {
+                let read_notes: fn(&ProjectSession) -> NoteRows = match op {
+                    "edit_raw" => raw_note_view,
+                    _ => note_view,
+                };
                 let mut session = prepared.take().expect("prepare_edit is required");
                 let track = session.track_id(0).unwrap();
                 let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
                 let t = Instant::now();
-                let commands: Vec<_> = note_view(&session)
+                let commands: Vec<_> = read_notes(&session)
                     .into_iter()
                     .enumerate()
                     .map(|(index, (_, start, _, _))| Command::MoveNote {
@@ -75,10 +101,10 @@ fn main() -> Result<()> {
                 let t = Instant::now();
                 session.apply(session.stamp(), &commands)?;
                 let commit_ns = t.elapsed().as_nanos();
-                verify_notes(&note_view(&session), 1.0);
+                verify_notes(&read_notes(&session), 1.0);
                 let t = Instant::now();
                 session.undo(session.stamp())?;
-                let restored = note_view(&session);
+                let restored = read_notes(&session);
                 let undo_state_ns = t.elapsed().as_nanos();
                 verify_notes(&restored, 0.0);
                 assert!(!session.can_undo() && session.can_redo());
@@ -124,7 +150,7 @@ fn main() -> Result<()> {
                 let t = Instant::now();
                 let session = ProjectSession::new(document);
                 let editable_ns = t.elapsed().as_nanos();
-                verify_notes(&note_view(&session), 0.0);
+                verify_notes(&raw_note_view(&session), 0.0);
                 assert_eq!(session.document().manifest()["transport"]["bpm"], 157);
                 json!({"list_ns":list_ns,"checkout_ns":checkout_ns,"editable_ns":editable_ns,
                     "restore_ns":checkout_ns+editable_ns,"selected":selected.id})

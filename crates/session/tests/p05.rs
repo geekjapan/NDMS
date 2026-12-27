@@ -318,6 +318,64 @@ fn p05_07_project_replacement_rejects_stale_commands_and_previews() {
 }
 
 #[test]
+fn move_track_indexes_regular_tracks_and_keeps_return_order_and_routing() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "tracks":[
+                {"type":0,"name":"first","mainOutput":2},
+                {"type":2,"name":"return A","returnIndex":0},
+                {"type":0,"name":"last","midiFromTracks":[0]},
+                {"type":2,"name":"return B","returnIndex":1}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let before = get(&session).clone();
+    let ids = (0..4)
+        .map(|i| session.track_id(i).unwrap())
+        .collect::<Vec<_>>();
+    apply(
+        &mut session,
+        &[Command::MoveTrack {
+            track: ids[2],
+            index: 1,
+        }],
+    );
+    assert_eq!(get(&session), &before);
+    assert!(!session.can_undo());
+    assert!(
+        session
+            .apply(
+                session.stamp(),
+                &[Command::MoveTrack {
+                    track: ids[1],
+                    index: 1
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(get(&session), &before);
+    apply(
+        &mut session,
+        &[Command::MoveTrack {
+            track: ids[0],
+            index: 1,
+        }],
+    );
+    let after = get(&session).clone();
+    for (new, old) in [2, 0, 1, 3].into_iter().enumerate() {
+        assert_eq!(session.track_id(new), Some(ids[old]));
+        assert_eq!(after["tracks"][new]["name"], before["tracks"][old]["name"]);
+    }
+    assert_eq!(after["tracks"][1]["mainOutput"], 0);
+    assert_eq!(after["tracks"][0]["midiFromTracks"], json!([1]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &after);
+}
+
+#[test]
 fn p05_08_reordering_keeps_selection_and_all_known_track_routes() {
     let mut session = fixture();
     let (track, clip, note) = targets(&session);

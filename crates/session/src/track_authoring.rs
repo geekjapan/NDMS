@@ -24,7 +24,7 @@ pub(crate) fn group(edit: &mut Candidate<'_>, tracks: &[TrackId]) -> Result<(), 
     let first_id = edit.ids.0[first].id;
     edit.create_track(TrackKind::Group, "Group")?;
     let group = edit.ids.0.last().expect("new group identity").id;
-    edit.move_track(group, insertion)?;
+    edit.insert_track_at(group, insertion)?;
     let first = edit.track_index(first_id)?;
     let parent = edit.manifest["tracks"][first]["groupId"].clone();
     // Move first so every existing reference, including the inherited parent, has its new index.

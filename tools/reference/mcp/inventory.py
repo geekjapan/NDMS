@@ -9,10 +9,12 @@ import contextlib
 import http.client
 import json
 from pathlib import Path
+import queue
 import re
 import socket
 import subprocess
 import sys
+import threading
 
 
 NOTA_REV = "ea4778c2d0b1048340542d955fdaec28642636e7"
@@ -200,8 +202,14 @@ def fixture(binary, selection, mode):
     child = subprocess.Popen(
         [binary, selection, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
+    address = queue.Queue()
+    reader = threading.Thread(target=lambda: address.put(child.stdout.readline()))
+    reader.start()
     try:
-        endpoint = child.stdout.readline().strip().split(":")
+        try:
+            endpoint = address.get(timeout=4).strip().split(":")
+        except queue.Empty as error:
+            raise ValueError("Rust fixture did not announce its loopback listener") from error
         if len(endpoint) != 2 or endpoint[0] != "127.0.0.1":
             raise ValueError("Rust fixture failed to start on loopback")
         endpoint = (endpoint[0], int(endpoint[1]))
@@ -217,7 +225,12 @@ def fixture(binary, selection, mode):
     finally:
         if child.poll() is None:
             child.terminate()
-            child.wait(timeout=4)
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        reader.join()
         child.stdin.close()
         child.stdout.close()
 

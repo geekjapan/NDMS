@@ -126,11 +126,13 @@ def build(args):
     (rust / "Cargo.toml").write_text(
         '[package]\nname = "ndms-history-check"\nversion = "0.0.0"\nedition = "2024"\n'
         '[[bin]]\nname = "ndms-history-check"\npath = "history.rs"\n'
+        '[features]\nraw-note-view = []\n'
         '[dependencies]\nserde_json = "1"\n' + dependencies
     )
     shutil.copyfile(snapshot / "Cargo.lock", rust / "Cargo.lock")
     shutil.copyfile(HERE / "history.rs", rust / "history.rs")
-    subprocess.run(["cargo", "build", "--release", "--offline", "--target-dir", rust / "target"],
+    features = ["--features", "raw-note-view"] if args.raw_note_view else []
+    subprocess.run(["cargo", "build", "--release", "--offline", *features, "--target-dir", rust / "target"],
                    cwd=rust, env=env, check=True)
     rust_binary = rust / "target/release/ndms-history-check"
     linked = command(["otool", "-L", rust_binary])
@@ -144,6 +146,7 @@ def build(args):
         "original_probe_sha256": digest(original_dll),
         "rust": frozen,
         "rust_probe_sha256": digest(rust_binary),
+        "rust_note_readback": "manifest" if args.raw_note_view else "arrangement_midi_note_values",
         "rust_probe_cargo_lock_sha256": digest(rust / "Cargo.lock"),
         "host": {"platform": platform.platform(), "architecture": platform.machine(),
                  "cores": os.cpu_count(), "load_average": os.getloadavg()},
@@ -376,6 +379,8 @@ def main():
     parser.add_argument("capture", type=Path, help="P01 capture.json")
     parser.add_argument("work", type=Path, help="existing empty directory outside the repository")
     parser.add_argument("--revision", default="HEAD", help="committed NDMS input (default HEAD)")
+    parser.add_argument("--raw-note-view", action="store_true",
+                        help="read P05 notes directly from the manifest, including on older revisions")
     parser.add_argument("--working-tree", action="store_true", help="freeze the current Rust crates for comparison")
     parser.add_argument("--pairs", type=int, default=20, help="alternating warm pairs per case (default 20)")
     args = parser.parse_args()

@@ -138,32 +138,12 @@ fn unchanged(rows: &[Value]) -> Vec<Option<usize>> {
 pub(super) fn reorder(engine: &mut Engine, id: i32, destination: i32) -> Result<(), NotaResult> {
     let source = engine.track_index(id).ok_or(NotaResult::InvalidArg)?;
     let rows = tracks(engine.document().manifest());
-    if kind(&rows[source]) == 2 {
-        return Err(NotaResult::InvalidArg);
-    }
-    let mut order = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| kind(row) != 2)
-        .map(|(index, _)| Some(index))
-        .collect::<Vec<_>>();
-    let position = order
-        .iter()
-        .position(|original| *original == Some(source))
-        .ok_or(NotaResult::InvalidArg)?;
-    let destination = destination.max(0) as usize;
-    let destination = destination.min(order.len() - 1);
-    if position == destination {
+    let Some(order) = ndms_session::track_move_order(rows, source, destination.max(0) as usize)
+        .map_err(|_| NotaResult::InvalidArg)?
+    else {
         return Ok(());
-    }
-    order.remove(position);
-    order.insert(destination, Some(source));
-    order.extend(
-        rows.iter()
-            .enumerate()
-            .filter(|(_, row)| kind(row) == 2)
-            .map(|(index, _)| Some(index)),
-    );
+    };
+    let order = order.into_iter().map(Some).collect::<Vec<_>>();
     Layout::new(engine, &order)?.commit(engine)?;
     Ok(())
 }

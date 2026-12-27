@@ -341,6 +341,7 @@ pub enum Command {
         kind: TrackKind,
         name: String,
     },
+    /// Destination counts regular tracks only. Returns keep their order.
     MoveTrack {
         track: TrackId,
         index: usize,

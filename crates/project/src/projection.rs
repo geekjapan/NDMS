@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fmt::Arguments;
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -277,16 +279,20 @@ pub(crate) fn inspect(document: &ProjectDocument) -> Result<Vec<String>, Project
         && law != "balance"
         && law != "stereo"
     {
-        report.unsupported("mixer.panLaw", law);
+        report.unsupported(format_args!("mixer.panLaw"), law);
     }
     report.features(
         &value["master"],
-        "master.",
+        format_args!("master."),
         &["modulators", "cvLinks", "nestedSidechains"],
     );
-    report.devices("master.devices", &manifest.master.devices, 30);
+    report.devices(format_args!("master.devices"), &manifest.master.devices, 30);
     for (index, track) in manifest.tracks.iter().enumerate() {
-        report.track(track, &value["tracks"][index], &format!("tracks[{index}]"));
+        report.track(
+            track,
+            &value["tracks"][index],
+            format_args!("tracks[{index}]"),
+        );
     }
     if let Some(scripting) = manifest.scripting {
         report.scripting(scripting);
@@ -300,19 +306,19 @@ struct Report<'a> {
 }
 
 impl Report<'_> {
-    fn track(&mut self, track: &Track<'_>, value: &Value, location: &str) {
+    fn track(&mut self, track: &Track<'_>, value: &Value, location: Arguments<'_>) {
         if !(0..=3).contains(&track.kind) {
             self.unsupported(
-                &format!("{location}.type"),
+                format_args!("{location}.type"),
                 &format!("track type {}", track.kind),
             );
         }
         if track.monitor == Some(true) {
-            self.unsupported(&format!("{location}.monitor"), "live input monitoring");
+            self.unsupported(format_args!("{location}.monitor"), "live input monitoring");
         }
         self.features(
             value,
-            &format!("{location}."),
+            format_args!("{location}."),
             &[
                 "modulators",
                 "cvLinks",
@@ -320,17 +326,21 @@ impl Report<'_> {
                 "nestedSidechains",
             ],
         );
-        self.devices(&format!("{location}.devices"), &track.devices, 30);
-        self.devices(&format!("{location}.midiEffects"), &track.midi_effects, 7);
-        self.bundle_asset(&format!("{location}.frozenState"), track.frozen_state);
+        self.devices(format_args!("{location}.devices"), &track.devices, 30);
+        self.devices(
+            format_args!("{location}.midiEffects"),
+            &track.midi_effects,
+            7,
+        );
+        self.bundle_asset(format_args!("{location}.frozenState"), track.frozen_state);
         if track.frozen_state.is_some_and(|path| !path.is_empty()) {
-            self.unsupported(&format!("{location}.frozenState"), "frozen audio");
+            self.unsupported(format_args!("{location}.frozenState"), "frozen audio");
         }
         for (index, clip) in track.audio_clips.iter().enumerate() {
             self.clip(
                 clip,
                 &value["audioClips"][index],
-                &format!("{location}.audioClips[{index}]"),
+                format_args!("{location}.audioClips[{index}]"),
             );
         }
         for (index, slot) in track.session_slots.iter().enumerate() {
@@ -338,63 +348,72 @@ impl Report<'_> {
                 self.clip(
                     clip,
                     &value["sessionSlots"][index]["audio"],
-                    &format!("{location}.sessionSlots[{index}].audio"),
+                    format_args!("{location}.sessionSlots[{index}].audio"),
                 );
             }
         }
-        self.samples(&format!("{location}.takes"), track.takes.as_deref(), true);
+        self.samples(
+            format_args!("{location}.takes"),
+            track.takes.as_deref(),
+            true,
+        );
         if let Some(instrument) = &track.instrument {
-            let location = format!("{location}.instrument");
+            let location = format_args!("{location}.instrument");
             if let Some(id) = instrument.plugin_id.filter(|id| !id.is_empty()) {
-                self.plugin(&location, id);
+                self.plugin(location, id);
             } else if let Some(kind) = instrument.kind
                 && !(0..=20).contains(&kind)
             {
-                self.unsupported(&location, &format!("instrument kind {kind}"));
+                self.unsupported(location, &format!("instrument kind {kind}"));
             }
-            self.bundle_asset(&format!("{location}.state"), instrument.state);
-            self.bundle_asset(&format!("{location}.preview"), instrument.preview);
+            self.bundle_asset(format_args!("{location}.state"), instrument.state);
+            self.bundle_asset(format_args!("{location}.preview"), instrument.preview);
             if let Some(reference) = instrument.sampler.as_ref().and_then(|value| value.sample)
                 && !reference.is_empty()
             {
-                self.sample(&format!("{location}.sampler.sample"), Some(reference));
+                self.sample(format_args!("{location}.sampler.sample"), Some(reference));
             }
             self.samples(
-                &format!("{location}.voiceSamples"),
+                format_args!("{location}.voiceSamples"),
                 instrument.voice_samples.as_deref(),
                 true,
             );
             self.samples(
-                &format!("{location}.mosaicSamples"),
+                format_args!("{location}.mosaicSamples"),
                 instrument.mosaic_samples.as_deref(),
                 true,
             );
             self.samples(
-                &format!("{location}.wavetables"),
+                format_args!("{location}.wavetables"),
                 instrument.wavetables.as_deref(),
                 false,
             );
         }
     }
 
-    fn clip(&mut self, clip: &AudioClip<'_>, value: &Value, location: &str) {
-        self.sample(&format!("{location}.sample"), clip.sample);
+    fn clip(&mut self, clip: &AudioClip<'_>, value: &Value, location: Arguments<'_>) {
+        self.sample(format_args!("{location}.sample"), clip.sample);
         self.features(
             value,
-            &format!("{location}."),
+            format_args!("{location}."),
             &["loop", "loopTiming", "retainedTiming"],
         );
     }
 
-    fn samples(&mut self, location: &str, samples: Option<&[SampleRef<'_>]>, required: bool) {
+    fn samples(
+        &mut self,
+        location: Arguments<'_>,
+        samples: Option<&[SampleRef<'_>]>,
+        required: bool,
+    ) {
         for (index, sample) in samples.unwrap_or_default().iter().enumerate() {
             if required || sample.sample.is_some_and(|reference| !reference.is_empty()) {
-                self.sample(&format!("{location}[{index}].sample"), sample.sample);
+                self.sample(format_args!("{location}[{index}].sample"), sample.sample);
             }
         }
     }
 
-    fn plugin(&mut self, location: &str, id: &str) {
+    fn plugin(&mut self, location: Arguments<'_>, id: &str) {
         self.warnings.push(format!(
             "{location}: plug-in {id:?} requires explicit authorization."
         ));
@@ -402,18 +421,18 @@ impl Report<'_> {
 
     // These bounds describe the v39 file format. Device configuration and
     // runtime support are validated by the renderer, before audio starts.
-    fn devices(&mut self, location: &str, devices: &[Device<'_>], max_kind: i32) {
+    fn devices(&mut self, location: Arguments<'_>, devices: &[Device<'_>], max_kind: i32) {
         for (index, device) in devices.iter().enumerate() {
-            let location = format!("{location}[{index}]");
+            let location = format_args!("{location}[{index}]");
             if let Some(id) = device.plugin_id.filter(|id| !id.is_empty()) {
-                self.plugin(&location, id);
+                self.plugin(location, id);
             } else if let Some(kind) = device.builtin_kind.or(device.kind)
                 && !(0..=max_kind).contains(&kind)
             {
-                self.unsupported(&location, &format!("device kind {kind}"));
+                self.unsupported(location, &format!("device kind {kind}"));
             }
-            self.bundle_asset(&format!("{location}.state"), device.state);
-            self.bundle_asset(&format!("{location}.preview"), device.preview);
+            self.bundle_asset(format_args!("{location}.state"), device.state);
+            self.bundle_asset(format_args!("{location}.preview"), device.preview);
         }
     }
 
@@ -431,7 +450,7 @@ impl Report<'_> {
                         .push(format!("{location}: unapproved script {label:?}."));
                 }
                 match script.file.filter(|file| !file.is_empty()) {
-                    Some(file) => self.bundle_asset(&format!("{location}.file"), Some(file)),
+                    Some(file) => self.bundle_asset(format_args!("{location}.file"), Some(file)),
                     None => self
                         .warnings
                         .push(format!("{location}.file: missing bundle reference.")),
@@ -440,22 +459,22 @@ impl Report<'_> {
         }
     }
 
-    fn features(&mut self, value: &Value, prefix: &str, keys: &[&str]) {
+    fn features(&mut self, value: &Value, prefix: Arguments<'_>, keys: &[&str]) {
         for key in keys {
             if value.get(key).is_some_and(|value| {
                 !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
             }) {
-                self.unsupported(&format!("{prefix}{key}"), key);
+                self.unsupported(format_args!("{prefix}{key}"), key);
             }
         }
     }
 
-    fn unsupported(&mut self, location: &str, description: &str) {
+    fn unsupported(&mut self, location: Arguments<'_>, description: &str) {
         self.warnings
             .push(format!("{location}: unsupported feature {description:?}."));
     }
 
-    fn sample(&mut self, location: &str, reference: Option<&str>) {
+    fn sample(&mut self, location: Arguments<'_>, reference: Option<&str>) {
         let Some(reference) = reference.filter(|reference| !reference.is_empty()) else {
             self.warnings
                 .push(format!("{location}: missing sample reference."));
@@ -467,7 +486,7 @@ impl Report<'_> {
         }
     }
 
-    fn bundle_asset(&mut self, location: &str, reference: Option<&str>) {
+    fn bundle_asset(&mut self, location: Arguments<'_>, reference: Option<&str>) {
         if let Some(reference) = reference.filter(|reference| !reference.is_empty())
             && let Err(error) = self.document.validate_bundle_file(reference)
         {

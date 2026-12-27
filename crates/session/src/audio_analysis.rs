@@ -143,7 +143,7 @@ impl AudioClipAnalysis {
                         Cow::Owned(edit.document.with_prepared_audio_asset(asset.clone())?);
                     edit.create_track(TrackKind::Audio, name)?;
                     let track = edit.ids.0.last().expect("created stem track").id;
-                    edit.move_track(track, source_track + 1 + index)?;
+                    edit.insert_track_at(track, source_track + 1 + index)?;
                     let mut clip = source.clone();
                     let data = clip
                         .as_object_mut()

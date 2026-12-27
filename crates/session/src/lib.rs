@@ -10,6 +10,7 @@ mod curves;
 mod device;
 pub mod device_patch;
 mod edit;
+pub use edit::track_move_order;
 mod factory_kit;
 pub use factory_kit::{
     FactoryKitDestination, FactoryKitPreview, FactoryKitWork, rendered_factory_kit,

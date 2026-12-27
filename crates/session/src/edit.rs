@@ -615,35 +615,51 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    pub(crate) fn move_track(
+    fn move_track(&mut self, id: TrackId, destination: usize) -> Result<(), SessionError> {
+        if destination >= self.tracks().len() {
+            return Err(SessionError::InvalidEdit(
+                "track destination index is out of bounds",
+            ));
+        }
+        let source = self.track_index(id)?;
+        if let Some(order) = track_move_order(self.tracks(), source, destination)? {
+            self.apply_track_order(order)?;
+        }
+        Ok(())
+    }
+
+    // Grouping and stem insertion use the original manifest slots, including returns.
+    pub(crate) fn insert_track_at(
         &mut self,
         id: TrackId,
         destination: usize,
     ) -> Result<(), SessionError> {
         let source = self.track_index(id)?;
-        let count = self.tracks().len();
-        if destination >= count {
-            return Err(SessionError::InvalidEdit(
-                "track destination index is out of bounds",
-            ));
-        }
-        if destination == source {
+        if source == destination {
             return Ok(());
         }
-        if track_is_return(&self.tracks()[source]) {
-            return Err(SessionError::InvalidEdit(
-                "return tracks cannot be reordered",
-            ));
+        let mut order: Vec<_> = (0..self.tracks().len()).collect();
+        if destination >= order.len() || track_is_return(&self.tracks()[source]) {
+            return Err(SessionError::InvalidEdit("invalid track insertion"));
         }
-        let mut order: Vec<_> = (0..count).collect();
         move_item(&mut order, source, destination);
-        let mut positions = vec![None; count];
+        self.apply_track_order(order)
+    }
+
+    fn apply_track_order(&mut self, order: Vec<usize>) -> Result<(), SessionError> {
+        let mut positions = vec![None; order.len()];
         for (new, old) in order.into_iter().enumerate() {
             positions[old] = Some(new);
         }
         routing::remap(&mut self.manifest, &positions)?;
-        move_item(self.tracks_mut()?, source, destination);
-        move_item(&mut self.ids.0, source, destination);
+        // Each swap fixes the item at its destination while preserving the remaining permutation.
+        for current in 0..positions.len() {
+            while let Some(next) = positions[current].filter(|&next| next != current) {
+                self.tracks_mut()?.swap(current, next);
+                self.ids.0.swap(current, next);
+                positions.swap(current, next);
+            }
+        }
         Ok(())
     }
 
@@ -966,6 +982,28 @@ impl<'a> Candidate<'a> {
         validate_note_move(&self.clip(position)["notes"][index], start)?;
         self.edit_notes(position, NoteEdit::Move { index, start })
     }
+}
+
+/// New arrangement in original manifest indices, or None for a no-op.
+/// A move counts non-return tracks and leaves returns at the end in their original order.
+pub fn track_move_order(
+    tracks: &[Value],
+    source: usize,
+    destination: usize,
+) -> Result<Option<Vec<usize>>, SessionError> {
+    let (mut regular, returns): (Vec<_>, Vec<_>) =
+        (0..tracks.len()).partition(|&i| !track_is_return(&tracks[i]));
+    let from = regular
+        .iter()
+        .position(|&i| i == source)
+        .ok_or(SessionError::InvalidEdit("a regular track is required"))?;
+    let to = destination.min(regular.len() - 1);
+    if from == to {
+        return Ok(None);
+    }
+    move_item(&mut regular, from, to);
+    regular.extend(returns);
+    Ok(Some(regular))
 }
 
 fn track_is_return(track: &Value) -> bool {

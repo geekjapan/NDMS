@@ -40,3 +40,33 @@ CARGO_BUILD_JOBS=1 cargo build --locked --offline -p ndms-mcp --example sdk_prob
 python3 crates/mcp/tests/sdk_probe.py target/debug/examples/sdk_probe /path/to/pinned-nota --approved-data --playback
 python3 crates/mcp/tests/sdk_probe.py target/debug/examples/host_sdk_probe /path/to/pinned-nota --host-requests
 ```
+
+## Inventory observed editing behavior
+
+Use Python 3.11 or later and the same `catalog_probe` binary as the discovery audit.
+
+```sh
+python3 tools/reference/mcp/behavior.py /path/to/pinned-nota \
+    target/debug/examples/catalog_probe > behavior.json
+```
+
+The inventory runs each case with a new in-memory project and an ephemeral loopback listener. Cases check returned values, read back changed state, and check Undo or Redo where the tool exposes relevant history. The approved fixture only supplies synthetic metadata, including the download catalog entry. The download check reads that entry and verifies that a refresh request is refused. It does not start an installation.
+
+Each pinned name has its own evidence row. `success` means a call succeeded in a passing scenario. `refused` means the only passing scenario evidence was an expected rejection. `failed_case` means the tool was called in a failing scenario without evidence from another passing scenario. `not_run` means this program made no call for that name. `listed_approved` records discovery independently. Existing Rust and SDK tests remain separate from these counts. The narrow scenarios do not establish parity for the rest of the catalog or verify desktop, hardware, or host-service behavior.
+
+To compare with the original, use the compiled `PinnedCatalog` above, the original library from a pinned capture, and the capture's JSON manifest. Use a private scratch directory for the runtime home, .NET state, and temporary files. The reference command checks the original library's digest against the capture before loading it. It invokes the pinned tool classes in process, without starting their HTTP server. Tempo reads process a short silent offline block. The comparison covers selected result fields, track order, and Undo and Redo observations. Track identifiers in the reorder scenario use fixture labels.
+
+```sh
+scratch=$(mktemp -d)
+mkdir "$scratch/home" "$scratch/dotnet" "$scratch/tmp" "$scratch/data"
+HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+    DOTNET_CLI_HOME="$scratch/dotnet" DOTNET_GENERATE_ASPNET_CERTIFICATE=false \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet /path/to/PinnedCatalog.dll editing \
+    /path/to/original/libnota_engine.dylib /path/to/capture.json "$scratch/data" \
+    > "$scratch/pinned-editing.json"
+python3 tools/reference/mcp/behavior.py /path/to/pinned-nota \
+    target/debug/examples/catalog_probe --pinned-editing "$scratch/pinned-editing.json" \
+    > "$scratch/behavior.json"
+```
+
+A failed case or a differential mismatch gives exit code 1. The report retains both sides of every mismatch, including differences from NDMS's shared Undo behavior. If the transcript is omitted, the differential is recorded as `not_run`.
