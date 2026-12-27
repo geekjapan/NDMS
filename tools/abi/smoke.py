@@ -20,10 +20,10 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def checked_process(command, log, env):
+def checked_process(command, log, env, *, timeout=None):
     with log.open("wb") as stream:
         subprocess.run(
-            command, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True
+            command, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=timeout
         )
 
 
@@ -40,7 +40,7 @@ def dotnet_host(env):
     raise ValueError("Could not locate the native .NET 10 host for dyld tracing.")
 
 
-def compile_c(source, binary, out, library, env):
+def compile_c(source, binary, out, library, env, *, timeout=None):
     checked_process(
         [
             "clang",
@@ -52,12 +52,14 @@ def compile_c(source, binary, out, library, env):
             out / "include",
             source,
             library,
+            *(("-lm", "-ldl") if sys.platform == "linux" else ()),
             f"-Wl,-rpath,{library.parent}",
             "-o",
             binary,
         ],
         out / f"{binary.name}-build.log",
         env,
+        timeout=timeout,
     )
 
 
@@ -89,9 +91,6 @@ def run(source, library, managed, out):
     header.write_bytes(
         subprocess.check_output(["git", "-C", source, "show", f"{COMMIT}:{HEADER}"])
     )
-    wav = out / "日本語の波形.wav"
-    shutil.copyfile(REPO / "tests/reference/impulse.wav", wav)
-    reference = (REPO / "tests/reference/offline128.f32le").read_bytes()
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("DYLD_")
     }
@@ -136,11 +135,25 @@ def run(source, library, managed, out):
     alias = managed_bin / library.name
     alias.symlink_to(library)
 
+    record = run_clients(
+        library, library_sha, sha256(managed), out,
+        [dotnet_host(env), managed_bin / "Client.dll"], env, verify_loader,
+    )
+    (out / "tested.json").write_text(json.dumps(record, indent=2) + "\n")
+    print(
+        f"PASS C and unchanged Nota.Engine.dll, {len(record['symbols'])} real symbols and exact PCM: {out / 'tested.json'}"
+    )
+
+
+def run_clients(library, library_sha, managed_sha, out, managed_command, env, loader, *, timeout=None):
+    wav = out / "日本語の波形.wav"
+    shutil.copyfile(REPO / "tests/reference/impulse.wav", wav)
+    reference = (REPO / "tests/reference/offline128.f32le").read_bytes()
     client = out / "c-smoke"
     audition = out / "c-audition"
-    compile_c(HERE / "smoke.c", client, out, library, env)
-    compile_c(HERE / "audition.c", audition, out, library, env)
-    env["DYLD_PRINT_LIBRARIES"] = "1"
+    compile_c(HERE / "smoke.c", client, out, library, env, timeout=timeout)
+    compile_c(HERE / "audition.c", audition, out, library, env, timeout=timeout)
+    trace_env = dict(env, **({"LD_DEBUG": "libs"} if sys.platform == "linux" else {"DYLD_PRINT_LIBRARIES": "1"}))
     c_pcm = out / "c.pcm"
     dotnet_pcm = out / "dotnet.pcm"
     checked_process(
@@ -154,19 +167,20 @@ def run(source, library, managed, out):
             out / "c-partial.flac",
         ],
         out / "c.log",
-        env,
+        trace_env,
+        timeout=timeout,
     )
     checked_process(
         [
-            dotnet_host(env),
-            managed_bin / "Client.dll",
+            *managed_command,
             wav,
             dotnet_pcm,
             out / "データ CSharp",
             out,
         ],
         out / "dotnet.log",
-        env,
+        trace_env,
+        timeout=timeout,
     )
     bundle = REPO / "tests/reference/source.nota"
     sample_name = json.loads((bundle / "project.json").read_text())["tracks"][0][
@@ -174,11 +188,11 @@ def run(source, library, managed, out):
     ][0]["sample"]
     audition_wav = out / "プレビュー素材.wav"
     shutil.copyfile(bundle / sample_name, audition_wav)
-    checked_process([audition, audition_wav], out / "audition.log", env)
+    checked_process([audition, audition_wav], out / "audition.log", trace_env, timeout=timeout)
     loaded = {
-        "c": verify_loader(out / "c.log", library),
-        "c_audition": verify_loader(out / "audition.log", library),
-        "dotnet": verify_loader(out / "dotnet.log", library),
+        "c": loader(out / "c.log", library),
+        "c_audition": loader(out / "audition.log", library),
+        "dotnet": loader(out / "dotnet.log", library),
     }
     for pcm in (c_pcm, dotnet_pcm):
         if pcm.read_bytes() != reference:
@@ -239,10 +253,10 @@ def run(source, library, managed, out):
         raise ValueError("Expected C state-query timing in the smoke output.")
     if sha256(library) != library_sha:
         raise ValueError("The Rust library changed during client verification.")
-    tested = {
+    return {
         "target": subprocess.check_output(["clang", "-dumpmachine"], text=True).strip(),
         "library_sha256": library_sha,
-        "original_managed_sha256": sha256(managed),
+        "original_managed_sha256": managed_sha,
         "original_commit": COMMIT,
         "clients": {"c": sorted(c), "dotnet": sorted(dotnet)},
         "symbols": {symbol: "pass" for symbol in sorted(c | dotnet)},
@@ -251,10 +265,6 @@ def run(source, library, managed, out):
         "pcm_sha256": sha256(c_pcm),
         "track_info_10000_ns": int(timings.group(1)),
     }
-    (out / "tested.json").write_text(json.dumps(tested, indent=2) + "\n")
-    print(
-        f"PASS C and unchanged Nota.Engine.dll, {len(c | dotnet)} real symbols and exact PCM: {out / 'tested.json'}"
-    )
 
 
 def main():

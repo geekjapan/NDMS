@@ -86,7 +86,6 @@ int main(int argc, char **argv) {
         assert(nota_engine_render_offline(engine, output, 128) == NOTA_OK);
     assert(nota_engine_audio_thread_cpu_seconds(engine, workers, 3) == 3);
     assert(isnan(workers[0]) && workers[1] >= 0 && workers[2] >= 0 && workers[3] == -2);
-    assert(nota_engine_render_threads_cpu_seconds(engine) > 0);
     assert(nota_engine_stereo_measures(engine, rows, 5) == 4);
     assert(rows[0].track_id == mono && rows[1].track_id == anti && rows[2].track_id == ret);
     assert(rows[3].track_id == nota_engine_master_track_id(engine) && rows[4].track_id == -10);
@@ -94,6 +93,15 @@ int main(int argc, char **argv) {
     assert(fabsf(rows[0].balance) < 0.01f && rows[0].width < 0.01f && rows[0].correlation > 0.99f);
     assert(rows[1].width == 1.0f && rows[1].correlation < -0.99f);
     assert(rows[2].level_db == -200.0f && rows[3].balance < -0.3f);
+#ifdef _WIN32
+    // A short render can finish before Windows reports a tick of worker CPU time.
+    for (int pass = 0; pass < 16 && nota_engine_render_threads_cpu_seconds(engine) == 0.0; ++pass) {
+        assert(nota_transport_seek(engine, 0.0) == NOTA_OK);
+        for (int block = 0; block < 420; ++block)
+            assert(nota_engine_render_offline(engine, output, 128) == NOTA_OK);
+    }
+#endif
+    assert(nota_engine_render_threads_cpu_seconds(engine) > 0);
     puts("call nota_engine_stereo_measures");
     printf("layout NotaStereoMeasure %zu %zu", sizeof(NotaStereoMeasure), _Alignof(NotaStereoMeasure));
     FIELD(track_id);

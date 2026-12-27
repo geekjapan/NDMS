@@ -5,8 +5,7 @@ use super::{InputConfig, InputDevice, InputProblem, InputStatus};
 use crate::{IoError, backend_error, midi_host_time};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    DeviceId, ErrorKind, FromSample, I24, InputCallbackInfo, Sample, SampleFormat, SizedSample,
-    StreamInstant, U24,
+    DeviceId, ErrorKind, FromSample, I24, Sample, SampleFormat, SizedSample, StreamInstant, U24,
 };
 use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -55,7 +54,7 @@ pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
 
 pub(super) fn start(
     device: Device,
-    _config: InputConfig,
+    _input: InputConfig,
     capture: Capture,
 ) -> Result<Stream, IoError> {
     let state = Arc::clone(&capture.state);
@@ -67,9 +66,18 @@ pub(super) fn start(
         return Err(IoError::InputConfigurationChanged);
     }
     let _ = midi_host_time();
+    let stream_config = config.config();
+    #[cfg(target_os = "linux")]
+    let stream_config = match crate::cpal_audio::pulse_buffer(&_input.device_id) {
+        Some(frames) => cpal::StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(frames),
+            ..stream_config
+        },
+        None => stream_config,
+    };
     macro_rules! build {
         ($sample:ty) => {
-            build::<$sample>(&device, capture)
+            build::<$sample>(&device, stream_config, capture)
         };
     }
     let stream = match config.sample_format() {
@@ -106,16 +114,32 @@ fn input_error(operation: &'static str, error: cpal::Error) -> IoError {
     }
 }
 
-fn build<T: SizedSample>(device: &Device, mut capture: Capture) -> Result<cpal::Stream, cpal::Error>
+fn build<T: SizedSample>(
+    device: &Device,
+    config: cpal::StreamConfig,
+    mut capture: Capture,
+) -> Result<cpal::Stream, cpal::Error>
 where
     f32: FromSample<T>,
 {
     let errors = Arc::clone(&capture.state);
     let channels = usize::from(device.config.channels());
     let sample_rate = f64::from(device.config.sample_rate());
-    let mut clock = CallbackClock::default();
+    let mut clock = CallbackClock {
+        #[cfg(target_os = "linux")]
+        packet_timing: device
+            .native
+            .id()
+            .is_ok_and(|id| id.host() == cpal::HostId::PulseAudio),
+        #[cfg(windows)]
+        packet_timing: device
+            .native
+            .id()
+            .is_ok_and(|id| id.host() == cpal::HostId::Wasapi),
+        ..Default::default()
+    };
     device.native.build_input_stream(
-        device.config.config(),
+        config,
         move |data: &[T], info| {
             let frames = data.len() / channels;
             let timestamp = info.timestamp();
@@ -124,7 +148,7 @@ where
                 .saturating_duration_since(timestamp.capture);
             let latency = (delay.as_secs_f64() * sample_rate).round() as u32;
             capture.state.latency_frames.store(latency, Relaxed);
-            let start = clock.next(info, frames, sample_rate);
+            let start = clock.advance(timestamp.capture, frames, sample_rate);
             let host =
                 midi_host_time().saturating_sub(delay.as_nanos().min(u128::from(u64::MAX)) as u64);
             capture.process_samples(start, Some(host), frames, Ok(data), f32::from_sample);
@@ -150,17 +174,19 @@ where
 
 #[derive(Default)]
 struct CallbackClock {
+    packet_timing: bool,
     previous: Option<(StreamInstant, usize)>,
     next: i64,
 }
 
 impl CallbackClock {
-    fn next(&mut self, info: &InputCallbackInfo, frames: usize, rate: f64) -> Option<i64> {
-        self.advance(info.timestamp().capture, frames, rate)
-    }
-
     fn advance(&mut self, capture: StreamInstant, frames: usize, rate: f64) -> Option<i64> {
-        if let Some((previous, previous_frames)) = self.previous {
+        // PulseAudio's interpolated latency and WASAPI's packet QPC can jump
+        // between adjacent buffers. Count delivered frames on these hosts.
+        // WASAPI reports actual discontinuities separately via ErrorKind::Xrun.
+        if !self.packet_timing
+            && let Some((previous, previous_frames)) = self.previous
+        {
             let elapsed = capture.checked_duration_since(previous)?;
             let elapsed_frames = (elapsed.as_secs_f64() * rate).round() as i64;
             let gap = elapsed_frames.saturating_sub(previous_frames as i64);
@@ -201,6 +227,22 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_timestamp_jitter_does_not_insert_silence_into_contiguous_pcm() {
+        let mut clock = CallbackClock {
+            packet_timing: true,
+            ..Default::default()
+        };
+        let mut frame = 0;
+        for (nanos, length) in [(0, 256), (0, 768), (60_000_000, 512), (55_000_000, 256)] {
+            assert_eq!(
+                clock.advance(StreamInstant::from_nanos(nanos), length, 48_000.0),
+                Some(frame)
+            );
+            frame += length as i64;
+        }
+    }
 
     #[test]
     fn estimated_timestamps_ignore_small_jitter_but_preserve_device_gaps() {

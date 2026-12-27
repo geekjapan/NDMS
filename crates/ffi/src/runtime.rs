@@ -593,6 +593,13 @@ impl Runtime {
     }
 
     #[cfg(all(windows, target_pointer_width = "64"))]
+    pub(crate) fn owns_windows_endpoint(&self) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|output| output.is_wasapi_exclusive() || output.asio().is_some())
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
     pub(crate) fn asio(&self) -> Option<&ndms_io::asio::Active> {
         self.output.as_ref()?.asio()
     }
@@ -616,11 +623,15 @@ impl Runtime {
             .map_or(0, Output::sample_rate)
     }
 
-    pub(crate) fn output_config(&self) -> Option<OutputConfig> {
+    pub(crate) fn running_config(&self) -> Option<&OutputConfig> {
         self.output
             .as_ref()
             .filter(|output| output.is_available())
-            .map(|output| output.config().clone())
+            .map(Output::config)
+    }
+
+    pub(crate) fn output_config(&self) -> Option<OutputConfig> {
+        self.running_config().cloned()
     }
 
     pub(crate) fn transport_beat(&self) -> Option<f64> {
@@ -631,8 +642,14 @@ impl Runtime {
     }
 
     fn position(&self) -> Option<(u64, u32)> {
-        let snapshot = self.output.as_ref()?.snapshot();
-        (!snapshot.closed && !snapshot.faulted).then_some((snapshot.position, snapshot.sample_rate))
+        let output = self.output.as_ref()?;
+        let snapshot = output.snapshot();
+        // The endpoint can close before a device-change restart reads its last playhead.
+        let keep_position = !snapshot.closed;
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        let keep_position = keep_position || output.is_wasapi_exclusive();
+        (keep_position && !snapshot.faulted && snapshot.sample_rate != 0)
+            .then_some((snapshot.position, snapshot.sample_rate))
     }
 
     pub(crate) fn start_count_in(
@@ -1028,13 +1045,25 @@ impl Engine {
 
     pub(crate) fn start_runtime(&mut self, restart: bool) -> Result<(), NotaResult> {
         if self.runtime.running() && !restart {
+            #[cfg(target_os = "linux")]
+            if !self.recording.active()
+                && self
+                    .runtime
+                    .running_config()
+                    .is_some_and(OutputConfig::is_silent)
+                && let Ok(settings) = self.audio.output_settings()
+                && settings.device_id.is_none()
+                && let Ok(native) = Output::negotiate(&settings)
+            {
+                return self.start_negotiated(native);
+            }
             return Ok(());
         }
         let settings = self.audio.output_settings()?;
         #[cfg(all(windows, target_pointer_width = "64"))]
         let started = self.start_windows_output(settings);
         #[cfg(not(all(windows, target_pointer_width = "64")))]
-        let started = Output::negotiate(&settings)
+        let started = Output::negotiate_playback(&settings)
             .map_err(|_| NotaResult::AudioDevice)
             .and_then(|negotiation| self.start_negotiated(negotiation));
         if started.is_err() && self.audio.output_error_empty() {
@@ -1090,8 +1119,16 @@ impl Engine {
             .output_config()
             .ok_or(NotaResult::AudioDevice)?;
         self.set_mode(false, Some(config.sample_rate))?;
+        #[cfg(target_os = "linux")]
+        let (reason, silent) = if config.is_silent() {
+            ("No default audio output device", true)
+        } else {
+            ("", false)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (reason, silent) = ("", false);
         self.audio
-            .set_output_state(Some(config), String::new(), false, false);
+            .set_output_state(Some(config), reason.into(), false, silent);
         Ok(())
     }
 
@@ -1319,4 +1356,27 @@ mod live_midi_tests {
         );
         assert!(Runtime::default().route_live_midi(&[event(0)]).is_none());
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn silent_clock_reports_its_abi_status_without_an_output_device() {
+    let engine = crate::nota_engine_create();
+    assert_eq!(
+        change(engine, |engine| engine
+            .start_negotiated(Output::negotiate_silent())),
+        NotaResult::Ok
+    );
+    assert_eq!(crate::audio::nota_audio_silent_fallback(engine), 1);
+    assert!(crate::audio::nota_audio_negotiated_sample_rate(engine) > 0.0);
+    assert_eq!(
+        unsafe { CStr::from_ptr(crate::audio::nota_audio_fallback_reason(engine)) }.to_bytes(),
+        b"No default audio output device"
+    );
+    assert_eq!(crate::audio::nota_audio_output_latency_frames(engine), 0);
+    assert_eq!(nota_engine_stop(engine), NotaResult::Ok);
+    assert_eq!(crate::audio::nota_audio_silent_fallback(engine), 0);
+    assert_eq!(crate::audio::nota_audio_negotiated_sample_rate(engine), 0.0);
+    assert_eq!(crate::audio::nota_audio_negotiated_buffer_frames(engine), 0);
+    crate::nota_engine_destroy(engine);
 }

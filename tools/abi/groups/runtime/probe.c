@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #define _POSIX_C_SOURCE 200809L
+#include "../../probe_paths.h"
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -25,7 +26,7 @@ static void write32(FILE *file, uint32_t value) {
 
 static void write_silent_wave(const char *path) {
     const uint32_t samples = 48000;
-    FILE *file = fopen(path, "wb");
+    FILE *file = probe_fopen(path, "wb");
     assert(file != NULL);
     assert(fwrite("RIFF", 1, 4, file) == 4);
     write32(file, 36 + samples * 2);

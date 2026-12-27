@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "nota/nota_engine.h"
+#include "../../probe_paths.h"
 #include <assert.h>
 #include <math.h>
 #include <stddef.h>
@@ -25,7 +26,7 @@ static void finish(FILE *file, long mark) {
 static void field(FILE *file, const char *name) { size_t len = strlen(name); assert(len <= 20); bytes(file,name,len); zeros(file,20-len); }
 
 static void make_wave(const char *path) {
-    FILE *file=fopen(path,"wb"); assert(file);
+    FILE *file=probe_fopen(path,"wb"); assert(file);
     long riff=chunk(file,"RIFF"); bytes(file,"WAVE",4);
     long fmt=chunk(file,"fmt "); word(file,1); word(file,2); dword(file,48000); dword(file,192000); word(file,4); word(file,16); finish(file,fmt);
     long data=chunk(file,"data");
@@ -37,7 +38,7 @@ static void make_wave(const char *path) {
 }
 
 static void make_sf2(const char *path) {
-    FILE *file=fopen(path,"wb"); assert(file);
+    FILE *file=probe_fopen(path,"wb"); assert(file);
     long riff=chunk(file,"RIFF"); bytes(file,"sfbk",4);
     long info=chunk(file,"LIST"); bytes(file,"INFO",4);
     long vers=chunk(file,"ifil"); word(file,2); word(file,4); finish(file,vers);
@@ -92,7 +93,8 @@ int main(int argc,char **argv) {
     assert(fabs(nota_audio_import_detect_tempo(job)-120.0) <=0.5); CALL(nota_audio_import_detect_tempo);
     assert(nota_audio_import_analyze(job,&analysis)==NOTA_OK && analysis.channels==2 && analysis.duration_sec==4.0);
     assert(fabs(analysis.bpm-120.0)<=0.5 && fabs(analysis.peak_db+18.0618)<0.002 && analysis.key_tonic==-1);
-    for (int i=0;i<NOTA_TIMBRE_DIMS;i++) assert(isfinite(analysis.timbre[i])); CALL(nota_audio_import_analyze);
+    for (int i=0;i<NOTA_TIMBRE_DIMS;i++) assert(isfinite(analysis.timbre[i]));
+    CALL(nota_audio_import_analyze);
     assert(nota_sample_analyze_file(wav,0.01,&analysis)==NOTA_OK && analysis.duration_sec==4.0 && analysis.bpm==0.0 && analysis.channels==2); CALL(nota_sample_analyze_file);
     double rate=0;
     assert(nota_file_decode_mono(wav,0.01,NULL,0,&rate)==480 && rate==48000);
@@ -104,7 +106,7 @@ int main(int argc,char **argv) {
     int size=nota_sf2_inspect(sf2,NULL,0);
     assert(size>4 && nota_sf2_inspect(sf2,tiny,sizeof(tiny))==size && tiny[4]=='\0' && memcmp(tiny,"stat",4)==0);
     assert(nota_sf2_inspect(sf2,text,sizeof(text))==size && strcmp(text,"status 0\tSynthetic%25\npreset 2\t4\t0\tPulse\n")==0); CALL(nota_sf2_inspect);
-    FILE *font=fopen(sf2,"rb"); assert(font);
+    FILE *font=probe_fopen(sf2,"rb"); assert(font);
     unsigned char font_bytes[2048]; size_t n=fread(font_bytes,1,sizeof(font_bytes),font); assert(n>0 && n<sizeof(font_bytes)); assert(fclose(font)==0);
     assert(nota_sf2_inspect_bytes(font_bytes,(int)n,text,sizeof(text))==size && strstr(text,"preset 2\t4\t0\tPulse"));
     assert(nota_sf2_inspect_bytes(font_bytes,12,text,sizeof(text))>0 && strcmp(text,"status 2\t\n")==0); CALL(nota_sf2_inspect_bytes);

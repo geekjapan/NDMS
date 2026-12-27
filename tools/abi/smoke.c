@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef __APPLE__
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <nota/nota_engine.h>
 #include <assert.h>
 #include <math.h>
@@ -105,6 +108,16 @@ static void history(NotaEngine *engine, int32_t track, const char *name) {
     assert(nota_engine_get_track_info(engine, 0, &info) == 1 && info.volume == 0.7f);
 }
 
+static uint64_t monotonic_ns(void) {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC);
+#else
+    struct timespec value;
+    assert(clock_gettime(CLOCK_MONOTONIC, &value) == 0);
+    return (uint64_t)value.tv_sec * UINT64_C(1000000000) + (uint64_t)value.tv_nsec;
+#endif
+}
+
 int main(int argc, char **argv) {
     assert(argc == 7);
     assert(strstr(nota_engine_version(), "-ndms"));
@@ -190,10 +203,10 @@ int main(int argc, char **argv) {
     assert(nota_transport_stop(engine) == NOTA_OK);
     history(engine, track, name);
 
-    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t start = monotonic_ns();
     int count = 0;
     for (int i = 0; i < 10000; i++) count += nota_engine_get_track_info(engine, 0, &info);
-    printf("track_info_10000_ns=%llu\n", (unsigned long long)(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start));
+    printf("track_info_10000_ns=%llu\n", (unsigned long long)(monotonic_ns() - start));
     assert(count == 10000);
     assert(nota_engine_remove_track(engine, track) == NOTA_OK);
     assert(nota_engine_track_count(engine) == 0);

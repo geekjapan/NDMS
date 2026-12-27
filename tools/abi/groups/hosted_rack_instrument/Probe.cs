@@ -17,7 +17,9 @@ using var engine = new Engine();
 int catalog = PluginHost.FindIndex(id);
 Require(catalog >= 0, "catalog contains the selected exact class");
 var track = engine.Tracks.AddInstrument(InstrumentKind.InstrumentRack);
-IntPtr library = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "libnota_engine.dylib"));
+string libraryName = OperatingSystem.IsWindows() ? "nota_engine.dll" :
+    OperatingSystem.IsLinux() ? "libnota_engine.so" : "libnota_engine.dylib";
+IntPtr library = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, libraryName));
 bool isRust = NativeLibrary.TryGetExport(library, "ndms_pluginhost_stage_rack_instrument", out IntPtr stageSymbol);
 SafeHandle? handle = null;
 if (isRust)

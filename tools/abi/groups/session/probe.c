@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include "nota/nota_engine.h"
+#include "../../probe_paths.h"
 #include <assert.h>
 #include <math.h>
 #include <stddef.h>
@@ -50,7 +51,7 @@ static void put_u32(FILE* file, uint32_t value) {
 }
 
 static void wave(const char* path) {
-    FILE* file = fopen(path, "wb");
+    FILE* file = probe_fopen(path, "wb");
     assert(file);
     assert(fwrite("RIFF", 1, 4, file) == 4); put_u32(file, 36 + 960);
     assert(fwrite("WAVEfmt ", 1, 8, file) == 8); put_u32(file, 16);

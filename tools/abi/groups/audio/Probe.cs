@@ -4,13 +4,16 @@ using Nota.Engine;
 
 using var engine = new Engine();
 var audio = engine.Audio;
-Require(!AudioIo.IsAsioAvailable);
+bool supportsAsio = OperatingSystem.IsWindows() && Environment.Is64BitProcess;
+Require(AudioIo.IsAsioAvailable == supportsAsio);
 Require(audio.Backend == AudioBackend.Wasapi && audio.ActiveBackend == AudioBackend.Wasapi);
 audio.SetBackend(AudioBackend.Asio);
-Require(audio.Backend == AudioBackend.Wasapi && audio.ActiveBackend == AudioBackend.Wasapi);
+Require(audio.Backend == (supportsAsio ? AudioBackend.Asio : AudioBackend.Wasapi) &&
+    audio.ActiveBackend == AudioBackend.Wasapi);
 Calls("nota_audio_asio_available", "nota_audio_set_system", "nota_audio_system", "nota_audio_active_system");
-audio.SetAsioDriver("fake:unavailable");
-Require(audio.AsioDriver == "");
+const string missingDriver = "fake:unavailable";
+audio.SetAsioDriver(missingDriver);
+Require(audio.AsioDriver == (supportsAsio ? missingDriver : ""));
 audio.SetAsioDriver(null);
 Require(audio.AsioDriver == "");
 Calls("nota_audio_set_asio_driver", "nota_audio_asio_driver");
@@ -18,7 +21,7 @@ foreach (bool input in new[] { false, true })
 {
     Require(audio.GetAsioChannels(input).Count == 0);
     audio.SetAsioPair(input, 4);
-    Require(audio.GetAsioPair(input) == 0);
+    Require(audio.GetAsioPair(input) == (supportsAsio ? 4 : 0));
 }
 Calls("nota_audio_asio_channel_count", "nota_audio_set_asio_pair", "nota_audio_asio_pair");
 Require(!audio.TryOpenAsioControlPanel() && !audio.IsAsioControlPanelOpen);

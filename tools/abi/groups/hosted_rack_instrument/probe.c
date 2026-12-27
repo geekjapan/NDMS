@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include "nota/nota_engine.h"
+#include "../../probe_paths.h"
 #include <assert.h>
+#ifdef _WIN32
+#include <ndms/rack_instrument.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,10 +16,14 @@
 
 #define CALL(function) puts("call " #function)
 
+#ifdef _WIN32
+typedef NdmsRackInstrumentSelection Selection;
+#else
 typedef struct {
     uint64_t token;
     uint8_t digest[32];
 } Selection;
+#endif
 
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -22,7 +31,7 @@ int main(int argc, char **argv) {
     const char *fixture = getenv("NDMS_TEST_VST3_INSTRUMENT");
     const char *worker = getenv("NDMS_TEST_HOSTED_WORKER");
     const char *id = "vst3:4e444d53544553544e4f544556335431";
-    assert(fixture && fixture[0] == '/' && worker && worker[0] == '/');
+    assert(probe_path_is_absolute(fixture) && probe_path_is_absolute(worker));
     char path[4096];
     int n = snprintf(path, sizeof(path), "%s/plugins.xml", root);
     assert(n > 0 && (size_t)n < sizeof(path));
@@ -38,13 +47,20 @@ int main(int argc, char **argv) {
     int track = nota_engine_add_instrument_rack_track(engine);
     assert(track > 0);
 
-    typedef NotaResult (*Stage)(NotaEngine *, const char *, const char *, const char *, Selection *);
-    typedef NotaResult (*Approve)(NotaEngine *, const char *, const Selection *);
-    typedef NotaResult (*End)(NotaEngine *);
+    typedef int32_t (*Stage)(NotaEngine *, const char *, const char *, const char *, Selection *);
+    typedef int32_t (*Approve)(NotaEngine *, const char *, const Selection *);
+    typedef int32_t (*End)(NotaEngine *);
+#ifdef _WIN32
+    Stage stage = ndms_pluginhost_stage_rack_instrument;
+    Approve approve = ndms_pluginhost_approve_rack_instrument;
+    End cancel = ndms_pluginhost_cancel_rack_instrument_selection;
+    End revoke = ndms_pluginhost_revoke_rack_instrument;
+#else
     Stage stage = (Stage)dlsym(RTLD_DEFAULT, "ndms_pluginhost_stage_rack_instrument");
     Approve approve = (Approve)dlsym(RTLD_DEFAULT, "ndms_pluginhost_approve_rack_instrument");
     End cancel = (End)dlsym(RTLD_DEFAULT, "ndms_pluginhost_cancel_rack_instrument_selection");
     End revoke = (End)dlsym(RTLD_DEFAULT, "ndms_pluginhost_revoke_rack_instrument");
+#endif
     if (stage) {
         assert(approve && cancel && revoke);
         Selection first, second;

@@ -65,7 +65,7 @@ impl Playback {
         self.asio_recovery = None;
         self.release_output();
         let settings = selection.settings();
-        self.settings = settings.clone();
+        self.route = settings.clone().into();
         self.open_asio(ctx, session, &selection, settings, None)?;
         if self.asio_fallback.is_none() {
             self.asio_recovery = Some(selection);
@@ -99,7 +99,7 @@ impl Playback {
             return Err("The selected ASIO output pair is unavailable.".into());
         }
         let plan = self.hosted_plan(session)?;
-        self.prepare_open(ctx, session, plan, negotiation, settings, start_at)
+        self.prepare_open(ctx, session, plan, negotiation, settings.into(), start_at)
     }
 
     pub(super) fn handle_asio_failure(
@@ -138,7 +138,7 @@ impl Playback {
         };
         self.release_output();
         if failure.rate_changed {
-            self.settings.sample_rate = None;
+            self.route.settings.sample_rate = None;
         }
         if let Some(pending) = pending_open {
             self.pending = Some(pending);
@@ -161,7 +161,13 @@ impl Playback {
                     && (failure.rate_changed
                         || matches!(problem, Some(OutputProblem::DeviceChanged))) =>
             {
-                self.open_asio(ctx, session, &selection, self.settings.clone(), start_at)
+                self.open_asio(
+                    ctx,
+                    session,
+                    &selection,
+                    self.route.settings.clone(),
+                    start_at,
+                )
             }
             _ => Err(
                 "ASIO output stopped. Reconnect the ASIO driver in Audio and MIDI devices.".into(),
@@ -191,7 +197,7 @@ impl Playback {
             Err(error) => return self.fallback_to_silent(ctx, session, error, start_at),
         };
         let plan = self.hosted_plan(session)?;
-        self.prepare_open(ctx, session, plan, negotiation, settings, start_at)
+        self.prepare_open(ctx, session, plan, negotiation, settings.into(), start_at)
     }
 
     pub(super) fn fallback_to_silent(
@@ -215,7 +221,7 @@ impl Playback {
             session,
             plan,
             Output::negotiate_silent(),
-            OutputSettings::default(),
+            OutputRoute::default(),
             start_at,
         )
     }
@@ -413,7 +419,7 @@ fn edits_keep_the_pending_explicit_asio_negotiation_until_project_replacement() 
             &session,
             playback.hosted_plan(&session).unwrap(),
             negotiation,
-            settings.clone(),
+            settings.clone().into(),
             Some(2.0),
         )
         .unwrap();
@@ -431,8 +437,8 @@ fn edits_keep_the_pending_explicit_asio_negotiation_until_project_replacement() 
         .as_ref()
         .expect("edited graph is still opening");
     assert!(matches!(&job.destination, GraphDestination::Open {
-        settings: retained, negotiation, start_at: Some(2.0),
-    } if retained == &settings && negotiation.config().device_id == "ndms:silent"));
+        route, negotiation, start_at: Some(2.0),
+    } if route.settings == settings && negotiation.config().device_id == "ndms:silent"));
     let (prepared, result) = job.result.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(result.is_ok());
     assert_eq!(prepared, stamp(&session));
@@ -457,7 +463,7 @@ fn driver_rate_change_during_a_take_leaves_explicit_reconnect() {
         ..Default::default()
     };
     let mut playback = Playback {
-        settings,
+        route: settings.into(),
         asio_recovery: Some(Selection {
             driver: DriverInfo {
                 id: "synthetic".into(),
@@ -481,10 +487,10 @@ fn driver_rate_change_during_a_take_leaves_explicit_reconnect() {
         true,
     );
     assert_eq!(
-        playback.settings().device_id.as_deref(),
+        playback.route.settings.device_id.as_deref(),
         Some("asio:synthetic")
     );
-    assert_eq!(playback.settings().sample_rate, None);
+    assert_eq!(playback.route.settings.sample_rate, None);
     assert!(!playback.playing);
     assert!(!playback.connecting_output());
     assert!(playback.asio_fallback.is_none());

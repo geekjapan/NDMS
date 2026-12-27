@@ -44,7 +44,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 x11rb = "0.13.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 ndms-storage = { path = "../storage" }

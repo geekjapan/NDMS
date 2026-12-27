@@ -10,13 +10,18 @@
 #define CALL(name) puts("call " #name)
 
 static void asio_capability(NotaEngine* engine) {
-    assert(nota_audio_asio_available() == 0);
+#ifdef _WIN64
+    const int supports_asio = 1;
+#else
+    const int supports_asio = 0;
+#endif
+    assert(nota_audio_asio_available() == supports_asio);
     CALL(nota_audio_asio_available);
     assert(nota_audio_system(engine) == 0 && nota_audio_active_system(engine) == 0);
     assert(nota_audio_system(NULL) == 0 && nota_audio_active_system(NULL) == 0);
     assert(nota_audio_set_system(NULL, 1) == NOTA_ERR_INVALID_ARG);
     assert(nota_audio_set_system(engine, 1) == NOTA_OK);
-    assert(nota_audio_system(engine) == 0 && nota_audio_active_system(engine) == 0);
+    assert(nota_audio_system(engine) == supports_asio && nota_audio_active_system(engine) == 0);
     assert(nota_audio_set_system(engine, -1) == NOTA_OK && nota_audio_system(engine) == 0);
     CALL(nota_audio_set_system);
     CALL(nota_audio_system);
@@ -29,9 +34,11 @@ static void asio_capability(NotaEngine* engine) {
     CALL(nota_audio_asio_driver_id);
     CALL(nota_audio_asio_driver_name);
     assert(nota_audio_set_asio_driver(NULL, "") == NOTA_ERR_INVALID_ARG);
-    assert(nota_audio_set_asio_driver(engine, "fake:unavailable") == NOTA_OK);
-    assert(strcmp(nota_audio_asio_driver(engine), "") == 0);
+    const char missing_driver[] = "fake:unavailable";
+    assert(nota_audio_set_asio_driver(engine, missing_driver) == NOTA_OK);
+    assert(strcmp(nota_audio_asio_driver(engine), supports_asio ? missing_driver : "") == 0);
     assert(nota_audio_set_asio_driver(engine, NULL) == NOTA_OK);
+    assert(strcmp(nota_audio_asio_driver(engine), "") == 0);
     assert(strcmp(nota_audio_asio_driver(NULL), "") == 0);
     CALL(nota_audio_set_asio_driver);
     CALL(nota_audio_asio_driver);
@@ -44,7 +51,8 @@ static void asio_capability(NotaEngine* engine) {
         assert(nota_audio_asio_channel_name(engine, input, -1) == NULL);
         assert(nota_audio_set_asio_pair(engine, input, -1) == NOTA_ERR_INVALID_ARG);
         assert(nota_audio_set_asio_pair(engine, input, 4) == NOTA_OK);
-        assert(nota_audio_asio_pair(engine, input) == 0 && nota_audio_asio_pair(NULL, input) == 0);
+        assert(nota_audio_asio_pair(engine, input) == (supports_asio ? 4 : 0));
+        assert(nota_audio_asio_pair(NULL, input) == 0);
     }
     CALL(nota_audio_asio_channel_count);
     CALL(nota_audio_asio_channel_name);

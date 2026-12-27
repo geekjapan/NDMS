@@ -172,6 +172,8 @@ fn ime_search_filters_unicode_and_keeps_shortcuts_with_their_focus_owner() {
             true,
         );
     }
+    let (_, actions) = frame(&ctx, &mut app, vec![key(Key::F11, Modifiers::NONE)], true);
+    assert!(actions.is_empty(), "F11 respects text focus");
     let (output, _) = frame(&ctx, &mut app, preedit("がらす"), true);
     assert!(shown(&output, "がらす").is_some());
     assert!(shown(&output, "Glass.wav").is_none());
@@ -192,6 +194,7 @@ fn ime_search_filters_unicode_and_keeps_shortcuts_with_their_focus_owner() {
         vec![
             Event::Ime(ImeEvent::Commit("Ｇｌａｓｓ".into())),
             Event::Ime(ImeEvent::Disabled),
+            key(Key::F11, Modifiers::NONE),
             key(Key::Enter, Modifiers::NONE),
         ],
         true,

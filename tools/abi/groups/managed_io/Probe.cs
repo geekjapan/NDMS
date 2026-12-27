@@ -30,7 +30,7 @@ CheckInventory(imports, "AudioRefreshDevices", "nota_audio_refresh_devices",
 CheckInventory(imports, "MidiRefreshDevices", "nota_midi_refresh_devices",
     ("MidiInputDevice", "nota_midi_input_device"));
 
-Require(!AudioIo.IsAsioAvailable);
+Require(AudioIo.IsAsioAvailable == (OperatingSystem.IsWindows() && Environment.Is64BitProcess));
 Require((int)imports.Call("AudioAsioDriverCount", "nota_audio_asio_driver_count")! == 0);
 Require((IntPtr)imports.Call("AudioAsioDriverId", "nota_audio_asio_driver_id", 0)! == IntPtr.Zero);
 Require((IntPtr)imports.Call("AudioAsioDriverName", "nota_audio_asio_driver_name", 0)! == IntPtr.Zero);

@@ -15,6 +15,16 @@ use std::{
     time::Duration,
 };
 
+// PulseAudio can buffer several seconds by default. A 1024-frame fragment
+// is about 21 ms at 48 kHz and fits comfortably inside the capture ring.
+#[cfg(target_os = "linux")]
+pub(crate) fn pulse_buffer(device_id: &str) -> Option<u32> {
+    device_id
+        .parse::<DeviceId>()
+        .is_ok_and(|id| id.host() == cpal::HostId::PulseAudio)
+        .then_some(1024)
+}
+
 pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
     let default = cpal::default_host();
     let default_input = default.default_input_device().and_then(|dev| dev.id().ok());
@@ -95,9 +105,13 @@ impl Device {
             .map_err(|error| backend_error("get device name", error))?
             .name()
             .to_owned();
-        let preferred = native
-            .default_output_config()
-            .map_err(|error| backend_error("get default configuration", error))?;
+        let preferred = native.default_output_config().map_err(|error| {
+            #[cfg(target_os = "linux")]
+            if settings.device_id.is_none() && error.kind() == ErrorKind::DeviceNotAvailable {
+                return IoError::NoDefaultOutput;
+            }
+            backend_error("get default configuration", error)
+        })?;
         let sample_rate = settings.sample_rate.unwrap_or(preferred.sample_rate());
         let supports = |channels: u16, format: SampleFormat, range: &SupportedBufferSize| {
             settings.validate_channels(channels).is_ok()
@@ -147,7 +161,10 @@ impl Device {
         };
         let sample_format = config.sample_format();
         let mut stream_config = config.config();
-        if let Some(frames) = settings.buffer_frames {
+        let requested = settings.buffer_frames;
+        #[cfg(target_os = "linux")]
+        let requested = requested.or_else(|| pulse_buffer(&device_id));
+        if let Some(frames) = requested {
             stream_config.buffer_size = BufferSize::Fixed(frames);
         }
         Ok((
@@ -200,10 +217,11 @@ impl Device {
         }
         .map_err(|error| backend_error("open output", error))?;
 
-        config.buffer_frames = stream.buffer_size().ok().filter(|frames| *frames != 0);
-        if let BufferSize::Fixed(requested) = self.stream_config.buffer_size {
-            verify_setting("buffer frames", Some(requested), config.buffer_frames)?;
+        let actual = stream.buffer_size().ok().filter(|frames| *frames != 0);
+        if let Some(requested) = config.buffer_frames {
+            verify_setting("buffer frames", Some(requested), actual)?;
         }
+        config.buffer_frames = actual;
         stream
             .play()
             .map_err(|error| backend_error("start output", error))?;
@@ -286,6 +304,14 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_buffer_is_bounded_only_for_pulse() {
+        assert_eq!(pulse_buffer("pulseaudio:ndms"), Some(1024));
+        assert_eq!(pulse_buffer("alsa:pulse"), None);
+        assert_eq!(pulse_buffer("alsa:default"), None);
+    }
 
     #[test]
     fn pcm_signed_unsigned_and_float_scales() {

@@ -2,11 +2,10 @@
 // Windows ASIO transport for the Nota port. See AUTHORS.
 
 mod driver;
-mod silent;
 
 use super::*;
 pub(crate) use crate::cpal_audio::enumerate;
-use crate::input::asio as capture;
+use crate::{input::asio as capture, wasapi};
 use driver::Driver;
 pub use driver::{DriverConfig, DriverInfo};
 
@@ -16,12 +15,14 @@ pub fn drivers() -> Result<Vec<DriverInfo>, IoError> {
 
 pub(crate) enum Device {
     System(cpal_audio::Device),
+    WasapiExclusive(wasapi::Device),
     Silent,
     Asio(Box<Driver>),
 }
 
 pub(crate) enum Stream {
     System(cpal_audio::Stream),
+    WasapiExclusive(wasapi::Stream),
     Silent(silent::Clock),
     Asio(Box<Active>),
 }
@@ -66,6 +67,7 @@ impl Stream {
     pub(crate) fn problem(&self) -> Option<OutputProblem> {
         match self {
             Self::System(system) => system.problem(),
+            Self::WasapiExclusive(stream) => stream.problem(),
             Self::Silent(clock) => clock.problem(),
             Self::Asio(active) => active.driver.problem(),
         }
@@ -138,10 +140,14 @@ impl Output {
         })
     }
 
+    pub fn is_wasapi_exclusive(&self) -> bool {
+        matches!(self.stream, Some(Stream::WasapiExclusive(_)))
+    }
+
     pub fn asio(&self) -> Option<&Active> {
         match self.stream.as_ref()? {
             Stream::Asio(active) => Some(active),
-            Stream::System(_) | Stream::Silent(_) => None,
+            Stream::System(_) | Stream::WasapiExclusive(_) | Stream::Silent(_) => None,
         }
     }
 }
@@ -163,6 +169,10 @@ impl Device {
             Self::System(device) => {
                 let (stream, config) = device.start(config, endpoint, counters, monitor)?;
                 return Ok((Stream::System(stream), config));
+            }
+            Self::WasapiExclusive(device) => {
+                let (stream, config) = device.start(config, endpoint, counters, monitor)?;
+                return Ok((Stream::WasapiExclusive(stream), config));
             }
             Self::Silent => {
                 let clock = silent::Clock::start(config.clone(), endpoint, counters, monitor)?;

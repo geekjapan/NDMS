@@ -220,8 +220,9 @@ impl crate::state::Engine {
         if self.recording.active() || self.runtime.asio().is_some_and(asio::Active::panel_open) {
             return Err(NotaResult::AudioDevice);
         }
-        // ASIO drivers can be singletons, so release the old session before negotiating again.
-        if self.runtime.asio().is_some() {
+        let exclusive = self.audio.exclusive && !self.audio.asio.selected;
+        // An exclusive open cannot succeed while our previous session holds the endpoint.
+        if self.runtime.owns_windows_endpoint() || (exclusive && self.runtime.has_output()) {
             self.stop_runtime();
         }
         let mut reason = String::new();
@@ -262,6 +263,28 @@ impl crate::state::Engine {
         }
         if selected {
             settings = OutputSettings::default();
+        } else if exclusive {
+            match Output::negotiate_wasapi_exclusive(&settings) {
+                Ok(negotiated) => match self.start_negotiated(negotiated) {
+                    Ok(()) => {
+                        if let Some(actual) = self.runtime.running_config()
+                            && let Some(requested) = settings.sample_rate
+                            && requested != actual.sample_rate
+                        {
+                            self.audio.output_error = format!(
+                                "WASAPI exclusive mode refused {requested} Hz. Using {} Hz.",
+                                actual.sample_rate
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(NotaResult::AudioDevice) => {
+                        reason = "WASAPI exclusive streaming could not start".into();
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error) => reason = error.to_string(),
+            }
         }
         let mut silent = false;
         loop {
@@ -271,6 +294,15 @@ impl crate::state::Engine {
                     Err(NotaResult::AudioDevice) => (),
                     Err(error) => return Err(error),
                 },
+                Err(error @ ndms_io::IoError::WasapiCleanupPending) => {
+                    self.audio.set_output_state(
+                        self.runtime.output_config(),
+                        error.to_string(),
+                        false,
+                        false,
+                    );
+                    return Err(NotaResult::AudioDevice);
+                }
                 Err(error) => {
                     if reason.is_empty() {
                         reason = error.to_string();
@@ -284,12 +316,8 @@ impl crate::state::Engine {
             }
             settings = OutputSettings::default();
         }
-        self.audio.set_output_state(
-            self.runtime.output_config(),
-            reason,
-            self.audio.exclusive && !selected,
-            silent,
-        );
+        self.audio
+            .set_output_state(self.runtime.output_config(), reason, exclusive, silent);
         Ok(())
     }
 }

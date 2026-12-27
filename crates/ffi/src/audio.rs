@@ -451,15 +451,27 @@ audio_getter!(nota_audio_buffer_frames, i32, 0, |audio| audio
 audio_getter!(nota_audio_wasapi_exclusive, i32, 0, |audio| i32::from(
     audio.exclusive
 ));
-audio_getter!(nota_audio_negotiated_sample_rate, f64, 0.0, |audio| audio
-    .output
-    .as_ref()
-    .map_or(0.0, |output| f64::from(output.sample_rate)));
-audio_getter!(nota_audio_negotiated_buffer_frames, i32, 0, |audio| audio
-    .output
-    .as_ref()
-    .and_then(|output| i32::try_from(output.buffer_frames?).ok())
-    .unwrap_or(0));
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_negotiated_sample_rate(handle: *const NotaEngine) -> f64 {
+    access(handle, 0.0, 0.0, |engine| {
+        engine
+            .runtime
+            .running_config()
+            .map_or(0.0, |config| f64::from(config.sample_rate))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_negotiated_buffer_frames(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| {
+        engine
+            .runtime
+            .running_config()
+            .and_then(|config| i32::try_from(config.buffer_frames?).ok())
+            .unwrap_or(0)
+    })
+}
+
 audio_getter!(nota_audio_exclusive_fallback, i32, 0, |audio| i32::from(
     audio.exclusive_fallback
 ));

@@ -170,6 +170,7 @@ enum Modal {
 
 enum Action {
     Transition(Transition),
+    ToggleFullscreen,
     OpenPicker,
     Save,
     SaveAs {
@@ -227,7 +228,7 @@ enum Action {
     DeviceWindow,
     Recovery,
     History,
-    Connect(ndms_io::OutputSettings),
+    Connect(playback::OutputRoute),
     #[cfg(all(windows, target_pointer_width = "64"))]
     ConnectAsio(playback::AsioSelection),
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -351,6 +352,7 @@ struct Desktop {
     exit_approved: bool,
     #[cfg(target_os = "macos")]
     mac_quit: Option<mac_quit::QuitMenu>,
+    maximized_before_fullscreen: Option<bool>,
     ime_active: bool,
     ime_input: bool,
     title: String,
@@ -407,6 +409,8 @@ impl Desktop {
         if let Some(path) = path {
             app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
         }
+        #[cfg(target_os = "linux")]
+        app.playback.probe_startup_output(ctx);
         if let Some(root) = state_root {
             let store = RecoveryStore::new(&root.join("recovery"));
             let initialized = store
@@ -473,6 +477,7 @@ impl Desktop {
             exit_approved: false,
             #[cfg(target_os = "macos")]
             mac_quit: None,
+            maximized_before_fullscreen: None,
             ime_active: false,
             ime_input: false,
             title: "NDMS".into(),
@@ -1204,6 +1209,7 @@ impl Desktop {
         }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
+            Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::OpenPicker => {
                 if let Some(path) =
                     files::pick_bundle(self.parent(), self.settings.preview().language)
@@ -1510,13 +1516,17 @@ impl Desktop {
                     self.error("Could not open the ASIO control panel", error);
                 }
             }
-            Action::Connect(settings) => {
+            Action::Connect(route) => {
                 if self.recording.capturing() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
-                    match self.playback.connect(ctx, &workspace.session, settings) {
+                    match self.playback.connect(ctx, &workspace.session, route) {
                         Ok(()) if self.playback.preparing => self.notice = None,
-                        Ok(()) => self.status("Audio output connected"),
+                        Ok(()) => self.status(
+                            self.playback
+                                .silent_output_message()
+                                .unwrap_or("Audio output connected"),
+                        ),
                         Err(error) => self.error("Could not connect audio output", error),
                     }
                 }
@@ -1778,6 +1788,35 @@ impl Desktop {
         }
     }
 
+    fn can_toggle_fullscreen(&self, ctx: &Context) -> bool {
+        ctx.viewport_id() == egui::ViewportId::ROOT
+            && self.modal.is_none()
+            && !self.settings.is_open()
+            && !self.ime_active
+            && !self.ime_input
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
+            && ctx.input(|input| input.focused && input.viewport().minimized != Some(true))
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &Context) {
+        if !self.can_toggle_fullscreen(ctx) {
+            return;
+        }
+        let (fullscreen, maximized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.fullscreen == Some(true), viewport.maximized)
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+        if fullscreen {
+            if let Some(maximized) = self.maximized_before_fullscreen.take() {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(maximized));
+            }
+        } else if !cfg!(target_os = "macos") {
+            // AppKit restores zoom itself, and egui does not report live zoom on macOS.
+            self.maximized_before_fullscreen = maximized;
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         if self.modal.is_some() || self.ime_active || self.ime_input {
             return;
@@ -1790,6 +1829,7 @@ impl Desktop {
         let text_active = focused_text(ctx);
         let prior_actions = actions.len();
         let shortcuts = &self.settings.current;
+        let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -1805,6 +1845,9 @@ impl Desktop {
             }
             if text_active.is_some() {
                 return;
+            }
+            if can_toggle_fullscreen && shortcuts.consume(input, Fullscreen) {
+                actions.push(Action::ToggleFullscreen);
             }
             for (id, action) in [
                 (Redo, Action::Redo),
@@ -2033,6 +2076,7 @@ impl eframe::App for Desktop {
 mod tests {
     use super::*;
 
+    mod fullscreen;
     mod recovery;
 
     fn project_at(root: &Path) -> std::io::Result<PathBuf> {

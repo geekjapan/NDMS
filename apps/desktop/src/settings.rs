@@ -14,6 +14,8 @@ pub enum Shortcut {
     SaveAs,
     Export,
     Quit,
+    #[serde(rename = "view.fullscreen")]
+    Fullscreen,
     Undo,
     Redo,
     Rename,
@@ -42,6 +44,14 @@ pub enum Shortcut {
 
 use Shortcut::*;
 
+impl Shortcut {
+    fn is_fixed(self) -> bool {
+        matches!(self, Quit | Fullscreen)
+    }
+}
+
+const FULLSCREEN_BINDING: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F11);
+
 const PIANO: [(Shortcut, &str, Key); 17] = [
     (PianoC, "Note C4", Key::A),
     (PianoCs, "Note C♯4", Key::W),
@@ -68,7 +78,7 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 13] = [
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 14] = [
     (
         New,
         "New project",
@@ -99,6 +109,7 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 13] = [
         "Quit NDMS",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::Q),
     ),
+    (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
         Undo,
         "Undo",
@@ -151,6 +162,8 @@ impl Language {
         match english {
             "File" => "ファイル",
             "Edit" => "編集",
+            "View" => "表示",
+            "Toggle full screen" => "全画面表示を切り替え",
             "Tools" => "ツール",
             "Settings…" => "設定…",
             "Settings" => "設定",
@@ -402,16 +415,28 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
-        // Older profiles used Cmd+S for Save As and could assign either new default.
-        for id in [Save, SaveAs] {
+        prefs.shortcuts.remove(&Fullscreen);
+        let displaced = prefs
+            .shortcuts
+            .iter()
+            .find_map(|(&id, &binding)| (binding == FULLSCREEN_BINDING).then_some(id));
+        if let Some(id) = displaced {
+            prefs.shortcuts.remove(&id);
+        }
+        // Older profiles could assign the new save defaults or use F11 for another command.
+        for id in [Save, SaveAs].into_iter().chain(displaced) {
             if !prefs.shortcuts.contains_key(&id)
                 && prefs
                     .shortcuts
                     .values()
                     .any(|&key| key == prefs.binding(id))
             {
-                let alternate = prefs.binding(id).modifiers.plus(Modifiers::ALT);
-                let fallback = std::iter::once(KeyboardShortcut::new(alternate, Key::S))
+                let default = prefs.binding(id);
+                let alternate = KeyboardShortcut::new(
+                    default.modifiers.plus(Modifiers::ALT),
+                    default.logical_key,
+                );
+                let fallback = std::iter::once(alternate)
                     .chain(
                         Key::ALL
                             .iter()
@@ -454,7 +479,8 @@ impl Preferences {
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
                 if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers));
-            found |= matches;
+            found |= matches
+                && !(command == Fullscreen && matches!(event, Event::Key { repeat: true, .. }));
             !matches
         });
         found
@@ -463,7 +489,7 @@ impl Preferences {
     fn conflict(&self) -> Option<&'static str> {
         for (index, (id, _, default)) in commands().enumerate() {
             let binding = self.binding(id);
-            if binding != default && (id == Quit || !valid_replacement(id, binding)) {
+            if binding != default && (id.is_fixed() || !valid_replacement(id, binding)) {
                 return Some("Reserved shortcut");
             }
             if let Some((_, label, _)) = commands()
@@ -677,7 +703,7 @@ impl Settings {
                                     draft.label(ctx, id)
                                 };
                                 if ui
-                                    .add_enabled(id != Quit, egui::Button::new(caption))
+                                    .add_enabled(!id.is_fixed(), egui::Button::new(caption))
                                     .labelled_by(label.id)
                                     .clicked()
                                 {
@@ -727,21 +753,21 @@ impl Settings {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct Store(String);
+
+    impl eframe::Storage for Store {
+        fn get_string(&self, _: &str) -> Option<String> {
+            Some(self.0.clone())
+        }
+        fn set_string(&mut self, _: &str, value: String) {
+            self.0 = value;
+        }
+        fn flush(&mut self) {}
+    }
+
     #[test]
     fn new_save_shortcuts_preserve_existing_assignments() {
-        #[derive(Default)]
-        struct Store(String);
-
-        impl eframe::Storage for Store {
-            fn get_string(&self, _: &str) -> Option<String> {
-                Some(self.0.clone())
-            }
-            fn set_string(&mut self, _: &str, value: String) {
-                self.0 = value;
-            }
-            fn flush(&mut self) {}
-        }
-
         let mut store = Store::default();
         let defaults = Preferences::default();
         for (action, key) in [(Export, SaveAs), (SaveAs, Save)] {
@@ -869,6 +895,49 @@ mod tests {
         assert_eq!(decoded.binding(Open).logical_key, Key::K);
         assert_eq!(decoded.conflict(), None);
         assert_eq!(Language::Japanese.text("fallback"), "fallback");
+    }
+
+    #[test]
+    fn fullscreen_keeps_f11_and_migrates_only_the_conflicting_assignment() {
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut old = Preferences::default();
+        old.shortcuts.insert(Rename, FULLSCREEN_BINDING);
+        old.shortcuts
+            .insert(Export, KeyboardShortcut::new(Modifiers::NONE, Key::F2));
+        let mut store = Store::default();
+        eframe::set_value(&mut store, "preferences", &old);
+
+        let mut settings = Settings {
+            current: Preferences::load(Some(&store)),
+            ..Default::default()
+        };
+        assert_eq!(settings.current.label(&ctx, Fullscreen), "F11");
+        assert_eq!(settings.current.label(&ctx, Export), "F2");
+        assert_eq!(settings.current.conflict(), None);
+        let migrated_rename = settings.current.binding(Rename);
+
+        settings.open();
+        settings.listening = Some(Rename);
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![Event::Key {
+                    key: Key::F11,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| settings.capture(ctx),
+        );
+        assert_eq!(
+            settings.error.as_deref(),
+            Some("Already assigned to · Toggle full screen")
+        );
+        assert_eq!(settings.preview().binding(Rename), migrated_rename);
+        assert_eq!(settings.preview().label(&ctx, Fullscreen), "F11");
     }
 
     #[test]

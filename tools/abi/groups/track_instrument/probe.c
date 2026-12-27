@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include <nota/nota_engine.h>
+#include "../../probe_paths.h"
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -15,7 +16,7 @@ static void impulse(const char *path) {
         'f','m','t',' ',16,0,0,0,1,0,2,0,128,187,0,0,0,238,2,0,4,0,16,0,
         'd','a','t','a',8,0,0,0,0,64,0,32,0,0,0,0
     };
-    FILE *file = fopen(path, "wb");
+    FILE *file = probe_fopen(path, "wb");
     assert(file && fwrite(wave, 1, sizeof wave, file) == sizeof wave);
     assert(fclose(file) == 0);
 }
@@ -152,7 +153,7 @@ static void sample_playheads(const char *path) {
     unsigned char sample[8192] = {0};
     for (size_t index = 1; index < sizeof sample; index += 2)
         sample[index] = 64;
-    FILE *file = fopen(path, "wb");
+    FILE *file = probe_fopen(path, "wb");
     assert(file && fwrite(header, 1, sizeof header, file) == sizeof header);
     assert(fwrite(sample, 1, sizeof sample, file) == sizeof sample && fclose(file) == 0);
 

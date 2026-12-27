@@ -79,6 +79,31 @@ python3 tools/abi/contract.py \
 
 拡張の証跡はライブラリの SHA-256、コンパイラのターゲット、固定版 Nota のコミット、C プローブの SHA-256 に結び付く。監査は各関数の公開宣言、コードとしてのエクスポート、認可と拒否の結果、選択構造体のサイズ・整列・フィールド位置を照合する。9 件すべてが通過した場合に限り、その 9 件を拡張として報告する。他の公開名は引き続きエラーになる。元版の件数や C／.NET の判定基準は同じで、完全一致の結果は `pinned_nota_exact_complete` に残る。
 
+## Linux で固定版クライアントを実行する
+
+Clang、`nm`、Python 3.11 以降、glibc の Linux aarch64 または x86-64 と .NET 10 ランタイムを使う。準備に使用する .NET 10 SDK は別の OS にあってもよい。固定版の `Nota.Engine.dll` を指定し、NuGet の取得元を空にした状態で実行ファイルを準備する。
+
+```sh
+prepared=$(mktemp -d)
+python3 tools/abi/portable_groups.py prepare \
+  --dotnet "$sdk/dotnet" --managed "$nota_managed_dll" --output "$prepared"
+```
+
+準備したディレクトリを Linux の隔離環境に移す。ネットワーク、既存の画面、ユーザーデータ、物理オーディオ・MIDI 機器は渡さない。同じ NDMS ソースからビルドした Linux 用の Rust ライブラリ、プラグインホスト、[Gain と Note の合成 VST3](portable_editor_probe.md#linux) を使う。`original` は固定版のコミットを Git で参照できるローカル Nota チェックアウトを指す。
+
+```sh
+out=$(mktemp -d)
+python3 tools/abi/portable_groups.py run \
+  --source "$original" --library "$linux_library" \
+  --prepared "$prepared" --dotnet "$runtime/dotnet" --worker "$worker" \
+  --effect-fixture "$fixtures/NDMS ゲイン.vst3" \
+  --instrument-fixture "$fixtures/NDMS Note.vst3" --output "$out"
+```
+
+C と固定版 .NET を別プロセスで実行する。コア試験も実行し、固定 PCM とエンコーダー出力を照合する。各クライアントのログと実際にロードしたライブラリのパスを保存する。失敗したグループの後も次の試験を続ける。各クライアントが終了値 0 で完了し、ロード先と呼出し記録を検証できた場合にその分を `tested.json` の成功件数に含める。選択した試験で失敗がある場合や、全試験でヘッドレス対象の1,258関数に欠落がある場合は終了値 1。入力の準備や検証に失敗した場合は 2。調査時は `--group` を繰り返して範囲を選べる。`--group core` はコア試験を指定する。
+
+Apple AULowpass と AppKit 専用の試験は Linux の対象外。ラックでは認可した VST3 Gain のパラメータ、状態と PCM を確認し、Note で音源を検査する。実際の窓の証拠は [編集窓プローブ](portable_editor_probe.md) で同じ SHA-256 のライブラリを別途検査して記録する。
+
 ## Linux と Windows の公開 ABI を静的に監査する
 
 Linux の aarch64／x86-64 ELF と Windows x64／arm64 の PE を、Clang と LLVM のツールで調べる。各ターゲット向けの C 宣言 1,264 件と構造体 53 件の型・サイズ・整列・フィールド位置を、固定版 Nota ヘッダーの macOS arm64 向けコンパイル結果と照合する。元の C# のインポート名も固定版から読み取る。Linux と Windows で公開する NDMS 拡張は、スキャン 3 件、ラックエフェクト 4 件、ラックインストゥルメント 4 件、トラックエフェクト 4 件と、選択構造体 3 件を照合する。トラックエフェクトの選択型はラック音源の構造体に別名を付けている。

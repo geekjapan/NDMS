@@ -11,12 +11,12 @@ pub(crate) struct Clock {
 }
 
 impl Output {
-    /// A paced, inaudible Windows fallback when neither ASIO nor WASAPI can start.
+    /// A paced software output clock that does not send audio to a device.
     pub fn negotiate_silent() -> OutputNegotiation {
         OutputNegotiation {
-            device: Device::Silent,
+            device: audio::Device::Silent,
             config: OutputConfig {
-                device_id: "ndms:silent".into(),
+                device_id: SILENT_OUTPUT_ID.into(),
                 device_name: "Silent output".into(),
                 sample_rate: 48_000,
                 channels: 2,
@@ -103,6 +103,9 @@ fn silent_fallback_advances_transport_and_stops() {
             },
         )
         .unwrap();
+    assert!(output.config().is_silent());
+    assert!(output.config().latency_frames.is_none());
+    #[cfg(all(windows, target_pointer_width = "64"))]
     assert!(output.asio().is_none());
     let advance = |output: &Output| {
         let target = output.status().callback_count + 3;
@@ -116,7 +119,13 @@ fn silent_fallback_advances_transport_and_stops() {
     advance(&output);
     assert_eq!(output.snapshot().position, 0);
     output.control().play();
+    let started = Instant::now();
     advance(&output);
+    let config = output.config();
+    let period = Duration::from_secs_f64(
+        f64::from(config.buffer_frames.unwrap()) / f64::from(config.sample_rate),
+    );
+    assert!(started.elapsed() >= period);
     assert!(output.snapshot().playing && output.snapshot().position > 0);
     output.control().stop();
     advance(&output);

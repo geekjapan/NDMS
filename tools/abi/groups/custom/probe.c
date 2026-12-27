@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "nota/nota_engine.h"
 #include "fixtures.h"
+#include "../../probe_paths.h"
 #include <assert.h>
 #include <math.h>
 #include <stddef.h>
@@ -23,7 +24,7 @@ static void riff32(FILE* file, unsigned value) {
 static void write_test_wave(const char* root, char path[4096]) {
     int size = snprintf(path, 4096, "%s/合成.wav", root);
     assert(size > 0 && size < 4096);
-    FILE* file = fopen(path, "wb");
+    FILE* file = probe_fopen(path, "wb");
     assert(file != NULL);
     assert(fwrite("RIFF", 1, 4, file) == 4);
     riff32(file, 36 + 4096 * 4);
@@ -124,7 +125,7 @@ int main(int argc, char** argv) {
     char bytecode_path[4096];
     const int path_size = snprintf(bytecode_path, sizeof bytecode_path, "%s/scope_gain.ncdp", argv[1]);
     assert(path_size > 0 && (size_t) path_size < sizeof bytecode_path);
-    FILE* fixture = fopen(bytecode_path, "wb");
+    FILE* fixture = probe_fopen(bytecode_path, "wb");
     assert(fixture != NULL && fwrite(scope_gain, 1, sizeof scope_gain, fixture) == sizeof scope_gain);
     assert(fclose(fixture) == 0);
     assert(nota_engine_custom_fault(engine, track, 0, slot, NULL, NULL, NULL) == 3);

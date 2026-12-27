@@ -263,6 +263,9 @@ Require(mosaic == 2 && transfer.GetChainMosaicProgram(mosaic) == "" &&
     !transfer.SetChainMosaicProgram(-1, "mosaic 1\n"), "address Mosaic chain");
 var mosaicPath = Path.Combine(args[0], "mosaic.wav");
 WriteImpulse(mosaicPath, 12288);
+// The isolated Windows fixture lives on a local drive. Mosaic stores its verbatim path.
+if (OperatingSystem.IsWindows())
+    mosaicPath = @"\\?\" + Path.GetFullPath(mosaicPath);
 var mosaicProgram = $"mosaic 1\nfile {mosaicPath}\ngroup\nzone f=0 root=63\n";
 Require(transfer.SetChainMosaicProgram(mosaic, mosaicProgram) &&
     transfer.GetChainMosaicProgram(mosaic) == mosaicProgram, "load nested Mosaic program");

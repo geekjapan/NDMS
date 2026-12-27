@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#include "../../probe_paths.h"
 #include <assert.h>
 #include <math.h>
 #include <stddef.h>
@@ -67,7 +68,7 @@ static void clicks(NotaEngine *engine, const char *directory) {
         'f','m','t',' ',16,0,0,0,1,0,1,0,0x80,0xbb,0,0,0,0x77,1,0,2,0,16,0,
         'd','a','t','a',8,0,0,0,0,0x40,0,0,0,0,0,0
     };
-    FILE *file = fopen(path, "wb");
+    FILE *file = probe_fopen(path, "wb");
     assert(file != NULL && fwrite(wav, 1, sizeof(wav), file) == sizeof(wav));
     assert(fclose(file) == 0);
     assert(nota_click_sound_prepare(NULL) == NULL);
@@ -176,7 +177,7 @@ static void tempo_mapping(NotaEngine *engine, const char *directory) {
         'f','m','t',' ',16,0,0,0,1,0,1,0,0x80,0xbb,0,0,0,0x77,1,0,2,0,16,0,
         'd','a','t','a',0,8,0,0, [44 + 512 * 2 + 1] = 0x40,
     };
-    FILE *file = fopen(path, "wb");
+    FILE *file = probe_fopen(path, "wb");
     assert(file != NULL && fwrite(wav, 1, sizeof(wav), file) == sizeof(wav));
     assert(fclose(file) == 0);
     int32_t track = nota_engine_add_audio_track(engine);

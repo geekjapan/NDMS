@@ -333,7 +333,9 @@ fn default_paths(format: &str) -> Vec<String> {
         }
         paths
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let paths = windows_defaults(suffix);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let paths: Vec<PathBuf> = {
         let _ = suffix;
         Vec::new()
@@ -342,6 +344,66 @@ fn default_paths(format: &str) -> Vec<String> {
         .into_iter()
         .filter_map(|path| path.into_os_string().into_string().ok())
         .collect()
+}
+
+#[cfg(windows)]
+fn windows_defaults(suffix: &str) -> Vec<PathBuf> {
+    let folder = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+    };
+    let mut paths = Vec::new();
+    if suffix == "VST3" {
+        if let Some(local) = folder("LOCALAPPDATA") {
+            paths.push(local.join(r"Programs\Common\VST3"));
+        }
+        if let Some(common) = folder("CommonProgramFiles") {
+            paths.push(common.join("VST3"));
+        }
+    } else {
+        let mut add = |path| {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        };
+        if let Some(location) = vst2_registry_path() {
+            add(location);
+        }
+        if let Some(programs) = folder("ProgramFiles") {
+            add(programs.join(r"Steinberg\VstPlugins"));
+            add(programs.join("VstPlugins"));
+        }
+        if let Some(common) = folder("CommonProgramFiles") {
+            add(common.join("VST2"));
+        }
+    }
+    paths
+}
+
+#[cfg(windows)]
+fn vst2_registry_path() -> Option<PathBuf> {
+    use std::{os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::{Win32::System::Registry::*, core::w};
+    let mut value = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&value) as u32;
+    // SAFETY: only a string is accepted and the writable byte count matches value.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\VST"),
+            w!("VSTPluginsPath"),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = value.iter().position(|&c| c == 0)?;
+    (len > 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&value[..len])))
 }
 
 fn catalog<T>(op: impl FnOnce(&mut Catalog) -> T) -> Option<T> {

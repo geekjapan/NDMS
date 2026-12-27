@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define CALL(function) puts("call " #function)
 #define CLOSE(a, b) (fabsf((a) - (b)) < 1e-6f)
@@ -316,9 +319,25 @@ static void check_mosaic(NotaEngine *engine, const char *scratch) {
     assert(!nota_rackdev_chain_mosaic_set_program(engine, t, -1, -1, "mosaic 1\n", 1));
     assert(nota_rackdev_chain_mosaic_program(engine, t, -1, chain, NULL, 0) == 0);
 
+    char path[4096];
+    int length = snprintf(path, sizeof(path), "%s/impulse.wav", scratch);
+    assert(length > 0 && (size_t)length < sizeof(path));
+#ifdef _WIN32
+    // Mosaic stores the canonical Windows path, including the device prefix.
+    wchar_t wide_path[4096], canonical[4096];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide_path, 4096) > 0);
+    HANDLE file = CreateFileW(wide_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(file != INVALID_HANDLE_VALUE);
+    DWORD final_length = GetFinalPathNameByHandleW(file, canonical, 4096, FILE_NAME_NORMALIZED);
+    assert(CloseHandle(file));
+    assert(final_length > 0 && final_length < 4096);
+    assert(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, canonical, -1, path,
+                               sizeof(path), NULL, NULL) > 0);
+#endif
     char program[4096];
     const int bytes = snprintf(program, sizeof(program),
-        "mosaic 1\nfile %s/impulse.wav\ngroup\nzone f=0 root=63\n", scratch);
+        "mosaic 1\nfile %s\ngroup\nzone f=0 root=63\n", path);
     assert(bytes > 4 && (size_t)bytes < sizeof(program));
     assert(nota_rackdev_chain_mosaic_set_program(engine, t, -1, chain, program, 1));
     assert(nota_rackdev_chain_mosaic_program(engine, t, -1, chain, NULL, 0) == bytes);

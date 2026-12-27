@@ -230,6 +230,16 @@ impl Desktop {
                     ui.separator();
                     ui.add_space(3.0);
                     ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
+                    ui.menu_button(tr("View"), |ui| {
+                        menu(
+                            ui,
+                            tr("Toggle full screen"),
+                            &self.settings.current.label(ctx, Shortcut::Fullscreen),
+                            self.can_toggle_fullscreen(ctx),
+                            Action::ToggleFullscreen,
+                            actions,
+                        );
+                    });
                     ui.menu_button(tr("Tools"), |ui| {
                         if ui.button(tr("Settings…")).clicked() {
                             open_settings = true;
@@ -2068,6 +2078,35 @@ mod tests {
                 (node.label().or(node.value()).map(str::trim_end) == Some(label)).then_some(*id)
             })
             .unwrap_or_else(|| panic!("Missing visible control {label}"))
+    }
+
+    #[test]
+    fn view_menu_exposes_fullscreen_to_accessibility_actions() {
+        for (language, menu, item) in [
+            (Language::English, "View", "Toggle full screen"),
+            (Language::Japanese, "表示", "全画面表示を切り替え"),
+        ] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            install_offscreen(&ctx, false);
+            let mut app = Desktop::empty(None, vec![]);
+            app.settings.current.language = language;
+            let mut actions = Vec::new();
+            let mut draw = |ctx: &Context| app.top(ctx, &mut actions);
+            let click = |target| {
+                egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target,
+                    data: None,
+                })
+            };
+            let bar = frame(&ctx, vec![], &mut draw);
+            frame(&ctx, vec![click(control(&bar, menu))], &mut draw);
+            let opened = frame(&ctx, vec![], &mut draw);
+            let entry = control(&opened, &format!("{item} F11"));
+            frame(&ctx, vec![click(entry)], &mut draw);
+            assert!(matches!(actions.as_slice(), [Action::ToggleFullscreen]));
+        }
     }
 
     #[test]

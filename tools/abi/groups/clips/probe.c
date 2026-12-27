@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include <nota/nota_engine.h>
+#include "../../probe_paths.h"
 #include <assert.h>
 #include <math.h>
 #include <stddef.h>
@@ -21,7 +22,7 @@ static void two(FILE *file, uint16_t word) {
 
 static void fixture(const char *path) {
     const unsigned frames = 4800;
-    FILE *file = fopen(path, "wb");
+    FILE *file = probe_fopen(path, "wb");
     assert(file);
     assert(fwrite("RIFF", 1, 4, file) == 4);
     four(file, 36 + frames * 4);

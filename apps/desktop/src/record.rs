@@ -1310,10 +1310,13 @@ fn connecting_an_output_during_capture_authorization_is_blocked() {
     app.recording.phase = Phase::Authorizing(receiver, workspace.session.stamp(), Intent::Existing);
     app.workspace = Some(workspace);
     app.dispatch(
-        Action::Connect(ndms_io::OutputSettings {
-            sample_rate: Some(0),
-            ..Default::default()
-        }),
+        Action::Connect(
+            ndms_io::OutputSettings {
+                sample_rate: Some(0),
+                ..Default::default()
+            }
+            .into(),
+        ),
         &ctx,
     );
     let notice = app.notice.expect("an audio output warning");

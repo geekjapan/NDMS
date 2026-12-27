@@ -3,7 +3,9 @@
 #include "nota/nota_engine.h"
 
 #include <assert.h>
+#ifdef __APPLE__
 #include <dlfcn.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

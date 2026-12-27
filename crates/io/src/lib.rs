@@ -9,8 +9,16 @@ mod core_audio;
 #[cfg(not(target_os = "macos"))]
 mod cpal_audio;
 mod input;
+#[cfg(target_os = "linux")]
+mod linux_audio;
 mod midi;
 mod monitor;
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
+mod silent;
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod wasapi;
+#[cfg(any(test, all(windows, target_pointer_width = "64")))]
+mod wasapi_format;
 pub use input::{
     Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
     InputProblem, InputRoute, InputStatus,
@@ -22,8 +30,14 @@ use monitor::{MonitorControl, MonitorEndpoint};
 use asio as audio;
 #[cfg(target_os = "macos")]
 use core_audio as audio;
-#[cfg(not(any(target_os = "macos", all(windows, target_pointer_width = "64"))))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+)))]
 use cpal_audio as audio;
+#[cfg(target_os = "linux")]
+use linux_audio as audio;
 pub use midi::*;
 
 use ndms_engine::{RenderError, Renderer};
@@ -42,6 +56,11 @@ pub type OutputMix = Box<dyn FnMut(&mut [[f32; 2]]) + Send>;
 
 #[derive(Debug, Error)]
 pub enum IoError {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[error(
+        "WASAPI exclusive output timed out and is still releasing the device. Retry after it stops."
+    )]
+    WasapiCleanupPending,
     #[error("native audio input is unavailable on this platform")]
     InputUnsupported,
     #[error("macOS microphone capture requires a packaged app with NSMicrophoneUsageDescription")]
@@ -243,6 +262,15 @@ pub struct OutputConfig {
     pub sample_format: String,
 }
 
+const SILENT_OUTPUT_ID: &str = "ndms:silent";
+
+impl OutputConfig {
+    /// Whether the graph is driven by the software clock instead of a native output.
+    pub fn is_silent(&self) -> bool {
+        self.device_id == SILENT_OUTPUT_ID
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
@@ -341,7 +369,8 @@ pub struct Output {
     counters: Arc<Counters>,
 }
 
-/// A selected native output configuration. No stream is opened until it is consumed.
+/// A selected output configuration. Exclusive drivers can reserve the device here.
+/// Playback begins only when the negotiation is consumed.
 pub struct OutputNegotiation {
     device: audio::Device,
     config: OutputConfig,
@@ -404,8 +433,20 @@ impl Output {
     /// Inspect the chosen output's settings without opening a stream or changing the device.
     pub fn negotiate(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
         settings.validate()?;
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        wasapi::check_released(settings.device_id.as_deref())?;
         let (device, config) = audio::Device::prepare(settings)?;
         Ok(OutputNegotiation { device, config })
+    }
+
+    /// Negotiate project playback, allowing a software clock if Linux has no default output.
+    /// Explicit device selections still require the selected native output.
+    pub fn negotiate_playback(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+        let negotiated = Self::negotiate(settings);
+        #[cfg(target_os = "linux")]
+        return linux_audio::fallback(settings, negotiated);
+        #[cfg(not(target_os = "linux"))]
+        negotiated
     }
 
     pub fn open_default(doc: &ProjectDocument, stamp: GraphStamp) -> Result<Self, IoError> {
@@ -512,6 +553,12 @@ impl Output {
 
     /// A started stream whose backend has not reported invalidation.
     pub fn is_available(&self) -> bool {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(audio::Stream::WasapiExclusive(stream)) = &self.stream
+            && let Some(problem) = stream.problem()
+        {
+            self.counters.invalidate(problem);
+        }
         self.stream.is_some() && self.counters.problem().is_none()
     }
 

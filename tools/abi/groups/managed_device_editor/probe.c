@@ -3,12 +3,15 @@
 #include "nota/nota_engine.h"
 
 #include <assert.h>
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 
 #define CALL(symbol) puts("call " #symbol)
 
+#ifndef _WIN32
 static const char stock_id[] = "au:aufx:lpas:appl";
 
 static void test_editor(NotaEngine *engine, const char *worker) {
@@ -30,9 +33,11 @@ static void test_editor(NotaEngine *engine, const char *worker) {
     assert(nota_plugin_editor_is_open(engine, track, slot) == 0);
     assert(nota_device_plugin_load_state(engine, track, slot) == 0);
 }
+#endif
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+#ifndef _WIN32
     const char *worker = getenv("NDMS_TEST_MANAGED_STOCK_EDITOR");
     if (worker) {
         FILE *catalog = fopen("plugins.xml", "wx");
@@ -41,6 +46,7 @@ int main(int argc, char **argv) {
             "manufacturer=\"Apple\" notaId=\"au:aufx:lpas:appl\"/></KNOWNPLUGINS>", catalog) >= 0);
         assert(fclose(catalog) == 0);
     }
+#endif
     assert(nota_set_data_dir(argv[1]) == NOTA_OK);
     NotaEngine *engine = nota_engine_create();
     assert(engine);
@@ -55,8 +61,10 @@ int main(int argc, char **argv) {
 
     assert(nota_plugin_open_editor(NULL, -1, -1) == NOTA_ERR_INVALID_ARG);
     assert(nota_plugin_close_editor(NULL, -1, -1) == NOTA_ERR_INVALID_ARG);
+#ifndef _WIN32
     if (worker)
         test_editor(engine, worker);
+#endif
     CALL(nota_plugin_open_editor);
     CALL(nota_plugin_close_editor);
     nota_engine_destroy(engine);
