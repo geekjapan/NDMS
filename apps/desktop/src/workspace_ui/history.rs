@@ -22,6 +22,7 @@ pub(crate) struct HistoryBrowser {
     starred_only: bool,
     scroll_to: Option<usize>,
     draft: Option<Draft>,
+    confirm_switch: bool,
     error: Option<String>,
 }
 
@@ -32,6 +33,8 @@ struct Draft {
 
 enum Choice {
     Copy(String),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Switch(String),
     Annotate(String, VersionAnnotation),
     Close,
 }
@@ -45,6 +48,7 @@ impl HistoryBrowser {
             starred_only: false,
             scroll_to: None,
             draft: None,
+            confirm_switch: false,
             error: None,
         }
     }
@@ -61,7 +65,7 @@ impl HistoryBrowser {
             )
     }
 
-    fn show(&mut self, ui: &mut Ui, language: Language) -> Option<Choice> {
+    fn show(&mut self, ui: &mut Ui, language: Language, can_switch: bool) -> Option<Choice> {
         let tr = |s: &'static str| language.text(s);
         ui.set_width(460.0);
         ui.label(strong(tr("Version history"), 21.0));
@@ -70,7 +74,8 @@ impl HistoryBrowser {
                 "No saved versions. Use File → Save version as… to record one.",
             )));
         } else {
-            let browsing = self.draft.is_none();
+            self.confirm_switch &= can_switch;
+            let browsing = self.draft.is_none() && !self.confirm_switch;
             if ui
                 .add_enabled(
                     browsing,
@@ -87,17 +92,11 @@ impl HistoryBrowser {
             ui.add_enabled_ui(browsing, |ui| self.rows(ui, language));
         }
 
-        if let Some(choice) = self.details(ui, language) {
+        if let Some(choice) = self.details(ui, language, can_switch) {
             return Some(choice);
         }
         if let Some(error) = &self.error {
-            ui.label(
-                RichText::new(format!(
-                    "{} — {error}",
-                    tr("Could not update version annotations"),
-                ))
-                .color(DANGER),
-            );
+            ui.label(RichText::new(error).color(DANGER));
         }
         ui.add(quiet_button(tr("Close")))
             .clicked()
@@ -207,7 +206,7 @@ impl HistoryBrowser {
         }
     }
 
-    fn details(&mut self, ui: &mut Ui, language: Language) -> Option<Choice> {
+    fn details(&mut self, ui: &mut Ui, language: Language, can_switch: bool) -> Option<Choice> {
         let row = self.selected?;
         let item = &self.graph.rows[row];
         let version = &self.index.versions[item.version];
@@ -256,6 +255,20 @@ impl HistoryBrowser {
             return choice;
         }
 
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.confirm_switch {
+            ui.label(tr("Switch this working copy to the selected version? The previous copy will be kept beside it."));
+            return ui
+                .horizontal(|ui| {
+                    if ui.add(quiet_button(tr("Cancel"))).clicked() {
+                        self.confirm_switch = false;
+                    }
+                    ui.add(quiet_button(tr("Switch version")))
+                        .clicked()
+                        .then(|| Choice::Switch(version.id.clone()))
+                })
+                .inner;
+        }
         if let Some(note) = &version.note {
             egui::ScrollArea::vertical()
                 .id_salt("saved-note")
@@ -273,9 +286,18 @@ impl HistoryBrowser {
                 return None;
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add(quiet_button(tr("Open copy…"))).clicked() {
                 return Some(Choice::Copy(version.id.clone()));
+            }
+            if can_switch
+                && self.index.head.as_ref() != Some(&version.id)
+                && ui
+                    .add(quiet_button(tr("Switch to this version…")))
+                    .clicked()
+            {
+                self.confirm_switch = true;
+                self.error = None;
             }
             ui.add_enabled_ui(cfg!(any(target_os = "macos", target_os = "linux")), |ui| {
                 if ui.add(quiet_button(tr("Edit annotations…"))).clicked() {
@@ -306,6 +328,7 @@ impl HistoryBrowser {
 
     fn select(&mut self, row: Option<usize>) {
         self.selected = row;
+        self.confirm_switch = false;
         self.draft = None;
         self.error = None;
     }
@@ -319,8 +342,23 @@ impl Desktop {
         mut browser: Box<HistoryBrowser>,
     ) {
         let language = self.settings.preview().language;
-        let result =
-            egui::Modal::new("version-history".into()).show(ctx, |ui| browser.show(ui, language));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let target = self
+            .workspace
+            .as_ref()
+            .filter(|w| {
+                !w.session.is_dirty()
+                    && !self.recording.busy()
+                    && self.export.is_none()
+                    && self.after_export.is_none()
+            })
+            .and_then(|w| w.working_copy.as_ref());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let can_switch = target.is_some();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let can_switch = false;
+        let result = egui::Modal::new("version-history".into())
+            .show(ctx, |ui| browser.show(ui, language, can_switch));
         match result.inner {
             Some(Choice::Copy(id)) => {
                 if let Some(destination) = files::choose_destination(
@@ -331,6 +369,31 @@ impl Desktop {
                 ) {
                     actions.push(Action::Transition(Transition::Checkout { id, destination }));
                     return;
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Some(Choice::Switch(id)) => {
+                browser.confirm_switch = false;
+                if let Some(copy) = target {
+                    match copy.switch_version(&browser.index, &id) {
+                        Ok((document, backup)) => {
+                            self.replace(document, ctx);
+                            self.restore_custom_approvals();
+                            self.status(format!(
+                                "{} {}",
+                                language.text("Previous copy saved at"),
+                                backup.display()
+                            ));
+                            self.update_save_location(false);
+                            return;
+                        }
+                        Err(error) => {
+                            browser.error = Some(format!(
+                                "{} — {error}",
+                                language.text("Could not switch versions")
+                            ))
+                        }
+                    }
                 }
             }
             Some(Choice::Annotate(id, annotation)) => {
@@ -359,7 +422,12 @@ impl Desktop {
                         });
                         browser.select(selected);
                     }
-                    Err(error) => browser.error = Some(error.to_string()),
+                    Err(error) => {
+                        browser.error = Some(format!(
+                            "{} — {error}",
+                            language.text("Could not update version annotations")
+                        ))
+                    }
                 }
             }
             Some(Choice::Close) => return,

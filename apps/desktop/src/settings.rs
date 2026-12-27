@@ -367,6 +367,13 @@ impl Language {
             "Saved version" => "保存済みの版",
             "Version" => "版",
             "Current version" => "現在の版",
+            "Switch to this version…" => "この版に切り替える…",
+            "Switch this working copy to the selected version? The previous copy will be kept beside it." => {
+                "作業コピーを選んだ版に切り替えますか？ 切り替え前のコピーも同じ場所に残ります。"
+            }
+            "Switch version" => "切り替える",
+            "Previous copy saved at" => "切り替え前のコピーの保存先",
+            "Could not switch versions" => "版を切り替えられませんでした",
             "Starred only" => "スター付きのみ",
             "No starred versions." => "スター付きの版がありません。",
             "Parent version" => "親の版",

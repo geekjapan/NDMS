@@ -118,7 +118,7 @@ fn branch_graph_marks_current_and_browses_each_parent_and_copy_target() {
         let mut choice = None;
         let output = frame(&ctx, events, |ctx| {
             choice = egui::Modal::new("version-history".into())
-                .show(ctx, |ui| browser.show(ui, Language::English))
+                .show(ctx, |ui| browser.show(ui, Language::English, false))
                 .inner;
         });
         (output, choice)
@@ -248,4 +248,73 @@ fn desktop_annotation_and_star_filter_preserve_history_and_unchanged_save() {
     let saved = read_history(app.path().unwrap()).unwrap();
     assert_eq!(saved, after);
     assert_eq!(fs::read(root.join("project.json")).unwrap(), manifest);
+}
+
+#[test]
+fn switching_a_saved_copy_requires_confirmation_and_branches_from_that_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let document = branch(temp.path());
+    let root = document.root().to_path_buf();
+    let before = read_history(&root).unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(document, &ctx);
+    app.dispatch(Action::History, &ctx);
+    let draw = |app: &mut Desktop, events| {
+        frame(&ctx, events, |ctx| {
+            let mut actions = vec![];
+            app.dialog(ctx, &mut actions);
+            assert!(actions.is_empty());
+        })
+    };
+    let _ = draw(&mut app, vec![]);
+    let output = draw(&mut app, vec![]);
+    let output = draw(&mut app, vec![click(&output, "B")]);
+    assert!(has(&output, "Open copy…"));
+    assert!(!has(&output, "Switch to this version…"));
+    app.update_save_location(false);
+    let output = draw(&mut app, vec![]);
+    let _ = draw(&mut app, vec![click(&output, "Switch to this version…")]);
+    let output = draw(&mut app, vec![]);
+    let _ = draw(&mut app, vec![click(&output, "Cancel")]);
+    assert_eq!(read_history(&root).unwrap(), before);
+
+    let output = draw(&mut app, vec![]);
+    let _ = draw(&mut app, vec![click(&output, "Switch to this version…")]);
+    let output = draw(&mut app, vec![]);
+    let _ = draw(&mut app, vec![click(&output, "Switch version")]);
+    assert!(app.modal.is_none());
+    assert!(!app.dirty());
+    assert_eq!(app.path(), Some(root.as_path()));
+    let backup = app
+        .notice
+        .as_ref()
+        .unwrap()
+        .message
+        .strip_prefix("Previous copy saved at ")
+        .unwrap();
+    assert_eq!(read_history(Path::new(backup)).unwrap(), before);
+    let switched = read_history(&root).unwrap();
+    assert_eq!(switched.head.as_ref(), Some(&before.versions[1].id));
+    assert_eq!(switched.versions, before.versions);
+
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 110.0);
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetTempo { bpm: 130.0 }],
+        )
+        .unwrap();
+    app.dispatch(Action::History, &ctx);
+    let _ = draw(&mut app, vec![]);
+    let output = draw(&mut app, vec![]);
+    let output = draw(&mut app, vec![click(&output, "A")]);
+    assert!(has(&output, "Open copy…"));
+    assert!(!has(&output, "Switch to this version…"));
+    let _ = draw(&mut app, vec![click(&output, "Close")]);
+    assert!(app.save_current(&ctx));
+    let saved = read_history(&root).unwrap();
+    assert_eq!(saved.versions.len(), 4);
+    assert_eq!(saved.versions[3].parent, switched.head);
 }

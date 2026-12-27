@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+use egui::{
+    Event, FullOutput, Modifiers, RawInput, Shape, ViewportEvent, ViewportInfo,
+    accesskit::{Action as AccessAction, ActionData, ActionRequest, Node, NodeId, Toggled},
+};
+
+use super::*;
+
+const ROOT: ViewportId = ViewportId::ROOT;
+
+fn mixer_id() -> ViewportId {
+    ViewportId::from_hash_of("detached-mixer")
+}
+
+fn clip_id() -> ViewportId {
+    ViewportId::from_hash_of("detached-clip-editor")
+}
+
+#[derive(Default)]
+struct Children {
+    input: Option<RawInput>,
+    output: BTreeMap<ViewportId, FullOutput>,
+}
+
+struct DesktopWindows {
+    ctx: Context,
+    app: Desktop,
+    children: Rc<RefCell<Children>>,
+    root: FullOutput,
+}
+
+impl DesktopWindows {
+    fn new() -> Self {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_offscreen(&ctx, false);
+        ctx.set_embed_viewports(false);
+
+        let children = Rc::new(RefCell::new(Children::default()));
+        Context::set_immediate_viewport_renderer({
+            let children = Rc::downgrade(&children);
+            move |ctx, viewport| {
+                let children = children.upgrade().unwrap();
+                let id = viewport.ids.this;
+                let mut input = {
+                    let mut state = children.borrow_mut();
+                    if state
+                        .input
+                        .as_ref()
+                        .is_some_and(|input| input.viewport_id == id)
+                    {
+                        state.input.take().unwrap()
+                    } else {
+                        raw(id, false, vec![])
+                    }
+                };
+                input.screen_rect = Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    viewport.builder.inner_size.unwrap(),
+                ));
+                input.viewports.entry(id).or_default().parent = Some(viewport.ids.parent);
+                let output = ctx.run(input, viewport.viewport_ui_cb);
+                children.borrow_mut().output.insert(id, output);
+            }
+        });
+
+        let mut app = Desktop::empty(None, vec![]);
+        let doc = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "bpm": 120.0,
+                "tracks": [{
+                    "type": 1,
+                    "name": "Keys",
+                    "instrument": {"kind": 0},
+                    "devices": [{"builtinKind": 0}],
+                    "midiClips": [{"startBeat": 0, "lengthBeats": 8, "notes": []}]
+                }]
+            }))
+            .unwrap();
+        app.replace(doc, &ctx);
+        Self {
+            ctx,
+            app,
+            children,
+            root: FullOutput::default(),
+        }
+    }
+
+    fn frame(&mut self, input: RawInput) {
+        let target = input.viewport_id;
+        let focused = input.focused;
+        let root_input = if target == ROOT {
+            input
+        } else {
+            self.children.borrow_mut().input = Some(input);
+            raw(ROOT, !focused, vec![])
+        };
+        self.children.borrow_mut().output.clear();
+        self.root = self.ctx.run(root_input, |ctx| {
+            self.app.tick(ctx);
+            let mut shortcuts = Vec::new();
+            let mut actions = Vec::new();
+            self.app.shortcuts(ctx, &mut shortcuts);
+            self.app.draw(ctx, &mut actions);
+            self.app.typing_input(ctx);
+            actions.extend(shortcuts);
+            for action in actions {
+                self.app.dispatch(action, ctx);
+            }
+        });
+        assert!(self.children.borrow().input.is_none());
+    }
+
+    fn idle(&mut self, id: ViewportId) {
+        self.frame(raw(id, true, vec![]));
+    }
+
+    fn control(
+        &mut self,
+        id: ViewportId,
+        label: &str,
+        action: AccessAction,
+        data: Option<ActionData>,
+    ) {
+        let target = self.inspect(id, |output| control(output, label).0);
+        self.frame(raw(
+            id,
+            true,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target,
+                data,
+            })],
+        ));
+    }
+
+    fn click(&mut self, id: ViewportId, label: &str) {
+        self.control(id, label, AccessAction::Click, None);
+        self.idle(id);
+    }
+
+    fn shortcut(&mut self, id: ViewportId, button: Key, modifiers: Modifiers) {
+        self.frame(raw(id, true, vec![key(button, modifiers)]));
+        self.idle(id);
+    }
+
+    fn inspect<T>(&self, id: ViewportId, f: impl FnOnce(&FullOutput) -> T) -> T {
+        if id == ROOT {
+            f(&self.root)
+        } else {
+            f(&self.children.borrow().output[&id])
+        }
+    }
+
+    fn open_clip_and_mixer(&mut self) {
+        self.idle(ROOT);
+        self.click(ROOT, "Pop out");
+        self.click(ROOT, "MIDI clip");
+        self.click(ROOT, "Open clip editor");
+        self.click(ROOT, "Float");
+        assert!(self.root.viewport_output.contains_key(&mixer_id()));
+        assert!(self.root.viewport_output.contains_key(&clip_id()));
+    }
+}
+
+fn raw(id: ViewportId, focused: bool, events: Vec<Event>) -> RawInput {
+    let mut input = RawInput {
+        viewport_id: id,
+        focused,
+        events,
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 1000.0))),
+        ..Default::default()
+    };
+    input.viewports.insert(
+        id,
+        ViewportInfo {
+            focused: Some(focused),
+            ..Default::default()
+        },
+    );
+    input
+}
+
+fn control<'a>(output: &'a FullOutput, label: &str) -> (NodeId, &'a Node) {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.label().or(node.value()).map(str::trim_end) == Some(label)).then_some((*id, node))
+        })
+        .unwrap_or_else(|| panic!("missing {label:?}"))
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn text_is_painted(output: &FullOutput, label: &str) -> bool {
+    output
+        .shapes
+        .iter()
+        .any(|shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == label))
+}
+
+fn piano_cursor(output: &FullOutput) -> f32 {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::LineSegment { points, stroke }
+                if stroke.color == AMBER && points[0].x == points[1].x =>
+            {
+                Some(points[0].x)
+            }
+            _ => None,
+        })
+        .expect("Piano roll playhead")
+}
+
+#[test]
+fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let muted =
+        |ui: &DesktopWindows| ui.inspect(mixer_id(), |out| control(out, "Mute Keys").1.toggled());
+    let notes = |ui: &DesktopWindows, count: usize| {
+        let expected = count.to_string();
+        let property = control(&ui.root, "MIDI notes").1.bounds().unwrap();
+        assert!(
+            ui.root
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some(expected.as_str())
+                    && node.bounds().is_some_and(
+                        |value| value.x0 > property.x1 && (value.y0 - property.y0).abs() < 2.0
+                    )),
+            "Inspector must display {expected} MIDI notes"
+        );
+    };
+    let history = |ui: &DesktopWindows, undo: bool, redo: bool| {
+        assert_eq!(control(&ui.root, "Undo").1.is_disabled(), !undo);
+        assert_eq!(control(&ui.root, "Redo").1.is_disabled(), !redo);
+    };
+
+    history(&ui, false, false);
+    ui.click(ROOT, "M");
+    assert_eq!(muted(&ui), Some(Toggled::True));
+    ui.click(mixer_id(), "Mute Keys");
+    assert_eq!(muted(&ui), Some(Toggled::False));
+    ui.click(clip_id(), "Add note");
+    notes(&ui, 1);
+    history(&ui, true, false);
+
+    ui.shortcut(mixer_id(), Key::Z, Modifiers::COMMAND);
+    notes(&ui, 0);
+    history(&ui, true, true);
+    ui.shortcut(clip_id(), Key::Z, Modifiers::COMMAND);
+    assert_eq!(
+        muted(&ui),
+        Some(Toggled::True),
+        "Clip Undo reverses the Mixer edit"
+    );
+    ui.click(ROOT, "Undo");
+    assert_eq!(muted(&ui), Some(Toggled::False));
+    history(&ui, false, true);
+
+    ui.click(ROOT, "Redo");
+    assert_eq!(muted(&ui), Some(Toggled::True));
+    ui.shortcut(clip_id(), Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(muted(&ui), Some(Toggled::False));
+    ui.shortcut(mixer_id(), Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    notes(&ui, 1);
+    history(&ui, true, false);
+
+    ui.frame(raw(
+        clip_id(),
+        false,
+        vec![Event::WindowFocused(false), key(Key::Z, Modifiers::COMMAND)],
+    ));
+    notes(&ui, 1);
+    for (id, control) in [(clip_id(), "Add note"), (mixer_id(), "Mute Keys")] {
+        let target = ui.inspect(id, |out| self::control(out, control).0);
+        let mut close = raw(
+            id,
+            true,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                action: AccessAction::Click,
+                target,
+                data: None,
+            })],
+        );
+        close
+            .viewports
+            .get_mut(&id)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        ui.frame(close);
+        ui.idle(ROOT);
+        assert!(!ui.root.viewport_output.contains_key(&id));
+    }
+    notes(&ui, 1);
+    assert!(text_is_painted(&ui.root, "Close dock"));
+    history(&ui, true, false);
+    ui.click(ROOT, "Undo");
+    notes(&ui, 0);
+}
+
+#[test]
+fn detached_device_editor_uses_the_root_history() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    let bypass =
+        |ui: &DesktopWindows| ui.inspect(device, |out| control(out, "Bypass Synth").1.toggled());
+    assert_eq!(bypass(&ui), Some(Toggled::False));
+    ui.click(device, "Bypass Synth");
+    assert_eq!(bypass(&ui), Some(Toggled::True));
+    ui.click(ROOT, "Undo");
+    assert_eq!(bypass(&ui), Some(Toggled::False));
+    ui.shortcut(device, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(bypass(&ui), Some(Toggled::True));
+    ui.shortcut(device, Key::Z, Modifiers::COMMAND);
+    assert_eq!(bypass(&ui), Some(Toggled::False));
+    let dock = ui.inspect(device, |out| control(out, "Dock device editor").0);
+    ui.frame(raw(
+        device,
+        true,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Click,
+            target: dock,
+            data: None,
+        })],
+    ));
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&device));
+    let origin = control(&ui.root, "Synth: Open this device in a separate window").0;
+    assert_eq!(
+        ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        origin
+    );
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn detached_mixer_and_piano_roll_show_the_shared_transport_while_playing() {
+    use std::time::{Duration, Instant};
+
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let cursor = |ui: &DesktopWindows| ui.inspect(clip_id(), piano_cursor);
+    let mixer_beat = |ui: &DesktopWindows, label: &str| {
+        ui.inspect(mixer_id(), |out| text_is_painted(out, label))
+    };
+    let origin = cursor(&ui);
+    assert!(mixer_beat(&ui, "1.00 beat"));
+    ui.control(
+        ROOT,
+        "Playhead beat",
+        AccessAction::SetValue,
+        Some(ActionData::NumericValue(3.0)),
+    );
+    ui.idle(ROOT);
+    assert_eq!(
+        control(&ui.root, "Playhead beat").1.numeric_value(),
+        Some(3.0)
+    );
+    assert!(mixer_beat(&ui, "3.00 beat"));
+    let pixels_per_beat = (cursor(&ui) - origin) / 2.0;
+    assert!(pixels_per_beat > 0.0);
+
+    ui.shortcut(clip_id(), Key::Home, Modifiers::NONE);
+    assert_eq!(
+        control(&ui.root, "Playhead beat").1.numeric_value(),
+        Some(1.0)
+    );
+    assert!(mixer_beat(&ui, "1.00 beat"));
+    assert_eq!(cursor(&ui), origin);
+
+    ui.app
+        .playback
+        .prepare_test_output(
+            &ui.ctx,
+            &ui.app.workspace.as_ref().unwrap().session,
+            Some(0.0),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        ui.idle(mixer_id());
+        assert_eq!(ui.app.playback.error, None);
+        let beat = control(&ui.root, "Playhead beat")
+            .1
+            .numeric_value()
+            .unwrap();
+        if beat > 1.2 {
+            assert!(text_is_painted(&ui.root, "Pause"));
+            assert!(mixer_beat(&ui, &format!("{beat:.2} beat")));
+            let expected_x = origin + (beat - 1.0) as f32 * pixels_per_beat;
+            assert!((cursor(&ui) - expected_x).abs() <= 1.0);
+            break;
+        }
+        assert!(Instant::now() < deadline, "software clock did not advance");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    ui.click(ROOT, "Stop");
+    assert_eq!(
+        control(&ui.root, "Playhead beat").1.numeric_value(),
+        Some(1.0)
+    );
+    assert!(mixer_beat(&ui, "1.00 beat"));
+    assert_eq!(cursor(&ui), origin);
+}

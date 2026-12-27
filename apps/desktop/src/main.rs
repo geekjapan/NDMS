@@ -2144,12 +2144,10 @@ impl Desktop {
             if self.show_welcome {
                 return;
             }
-            for (id, action) in [
-                (Redo, Action::Redo),
-                (Undo, Action::Undo),
-                (Rename, Action::Rename),
-                (Home, Action::Seek(0.0)),
-            ] {
+            for (id, action) in WINDOW_SHORTCUTS
+                .into_iter()
+                .chain([(Rename, Action::Rename)])
+            {
                 if shortcuts.consume(input, id) {
                     actions.push(action);
                 }
@@ -2178,6 +2176,12 @@ impl Desktop {
         }
     }
 }
+
+const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
+    (settings::Shortcut::Redo, Action::Redo),
+    (settings::Shortcut::Undo, Action::Undo),
+    (settings::Shortcut::Home, Action::Seek(0.0)),
+];
 
 fn focused_text(ctx: &Context) -> Option<egui::Id> {
     ctx.memory(|memory| memory.focused())

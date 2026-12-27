@@ -23,6 +23,8 @@ mod instruments;
 mod live_midi;
 mod midi_rack;
 mod mixer;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod offline_transition_tests;
 mod plugin_editor;
 mod plugin_host;
 mod rack;
@@ -606,7 +608,6 @@ unsafe fn render(
     cue: *mut f32,
     frames: i32,
     rate: Option<u32>,
-    must_be_stopped: bool,
     device_block: bool,
 ) -> NotaResult {
     if out.is_null()
@@ -618,8 +619,13 @@ unsafe fn render(
         return NotaResult::InvalidArg;
     }
     change(handle, |engine| {
-        if must_be_stopped && engine.runtime.running() {
-            return Err(NotaResult::AlreadyRunning);
+        if engine.runtime.running() {
+            if device_block {
+                return Err(NotaResult::AlreadyRunning);
+            }
+            // A live device owns the graph and clock, so a bounce can only return silence.
+            unsafe { out.write_bytes(0, 2 * frames as usize) };
+            return Ok(());
         }
         if device_block {
             engine.prepare_simulated_hybrid()?;
@@ -701,7 +707,7 @@ pub unsafe extern "C" fn nota_engine_render_offline(
     out: *mut f32,
     frames: i32,
 ) -> NotaResult {
-    unsafe { render(handle, out, ptr::null_mut(), frames, None, false, false) }
+    unsafe { render(handle, out, ptr::null_mut(), frames, None, false) }
 }
 
 /// # Safety
@@ -714,17 +720,7 @@ pub unsafe extern "C" fn nota_engine_render_offline_at(
     rate: f64,
 ) -> NotaResult {
     match sample_rate(rate) {
-        Ok(rate) => unsafe {
-            render(
-                handle,
-                out,
-                ptr::null_mut(),
-                frames,
-                Some(rate),
-                true,
-                false,
-            )
-        },
+        Ok(rate) => unsafe { render(handle, out, ptr::null_mut(), frames, Some(rate), false) },
         Err(error) => error,
     }
 }
@@ -737,7 +733,7 @@ pub unsafe extern "C" fn nota_engine_render_device_block(
     out: *mut f32,
     frames: i32,
 ) -> NotaResult {
-    unsafe { render(handle, out, ptr::null_mut(), frames, None, true, true) }
+    unsafe { render(handle, out, ptr::null_mut(), frames, None, true) }
 }
 
 /// # Safety
@@ -749,5 +745,5 @@ pub unsafe extern "C" fn nota_engine_render_device_block_cue(
     cue: *mut f32,
     frames: i32,
 ) -> NotaResult {
-    unsafe { render(handle, main, cue, frames, None, true, true) }
+    unsafe { render(handle, main, cue, frames, None, true) }
 }

@@ -826,3 +826,78 @@ fn autosave_keeps_changes_to_an_exact_external_audio_grant() {
     assert!(sample.starts_with(&destination));
     assert_eq!(Audio::read(&sample).unwrap().frames, vec![[0.5, -0.5]; 3]);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn switch_preserves_the_original_copy_both_branches_and_history_only_assets() {
+    use ndms_history::WorkingCopy;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("original.nota");
+    let original = fixture(&source, 39);
+    let source_manifest = fs::read(source.join("project.json")).unwrap();
+    let source_sidecar = fs::read(source.join("window-layout.json")).unwrap();
+    let work = temp.path().join("Working copy.nota");
+
+    let a = save_version(&original, &work, None).unwrap();
+    let a_id = read_history(&work).unwrap().head.unwrap();
+    let b = WorkingCopy::from_saved(&a)
+        .unwrap()
+        .save(&changed(&a, "B", SAMPLE_B))
+        .unwrap()
+        .0;
+    let both = read_history(&work).unwrap();
+    let b_id = both.head.clone().unwrap();
+
+    let target = WorkingCopy::from_saved(&b).unwrap();
+    let (switched, previous) = target.switch_version(&both, &a_id).unwrap();
+    assert_eq!(switched.root(), work.canonicalize().unwrap());
+    assert_eq!(switched.manifest()["tracks"][0]["name"], "A");
+    assert_eq!(read_history(&previous).unwrap(), both);
+    assert_eq!(
+        ProjectDocument::open(&previous).unwrap().manifest(),
+        b.manifest()
+    );
+    let mut selected = both;
+    selected.head = Some(a_id.clone());
+    assert_eq!(read_history(&work).unwrap(), selected);
+
+    let target = WorkingCopy::from_saved(&switched).unwrap();
+    let (unchanged, _) = target.save(&switched).unwrap();
+    assert_eq!(read_history(&work).unwrap(), selected);
+    let target = WorkingCopy::from_saved(&unchanged).unwrap();
+    let (c, _) = target.save(&changed(&unchanged, "C", SAMPLE_A)).unwrap();
+    let branches = read_history(&work).unwrap();
+    assert_eq!(branches.versions.len(), 3);
+    for version in &branches.versions[1..] {
+        assert_eq!(version.parent.as_deref(), Some(a_id.as_str()));
+    }
+
+    let (reopened_b, _) = WorkingCopy::from_saved(&c)
+        .unwrap()
+        .switch_version(&branches, &b_id)
+        .unwrap();
+    assert_eq!(reopened_b.manifest()["tracks"][0]["name"], "B");
+    for (sample, frame) in [(SAMPLE_A, [0.25, -0.25]), (SAMPLE_B, [0.5, -0.5])] {
+        let wav = Audio::read(&reopened_b.resolve_sample(sample).unwrap()).unwrap();
+        assert_eq!(wav.frames[0], frame);
+    }
+    assert_eq!(
+        fs::read(work.join("opaque/state.bin")).unwrap(),
+        [0x00, 0xff]
+    );
+    assert_eq!(
+        fs::read(work.join(STATE)).unwrap(),
+        [0x4e, 0x44, 0x4d, 0x53]
+    );
+    assert_eq!(fs::read_to_string(work.join(SCRIPT)).unwrap(), SCRIPT_TEXT);
+    assert_eq!(
+        fs::read(source.join("project.json")).unwrap(),
+        source_manifest
+    );
+    assert_eq!(
+        fs::read(source.join("window-layout.json")).unwrap(),
+        source_sidecar
+    );
+    assert!(!source.join(".history").exists());
+}

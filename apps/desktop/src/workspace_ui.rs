@@ -921,6 +921,8 @@ impl Desktop {
             return;
         }
         self.read_clip_presses(ctx);
+        let shortcuts = (!self.device_editing_blocked()).then_some(&self.settings.current);
+        let mut window_actions = Vec::new();
         let workspace = self
             .workspace
             .as_mut()
@@ -932,10 +934,12 @@ impl Desktop {
             &workspace.assets,
             workspace.arrangement.selection,
             self.playback.beat,
+            |ctx| detached_shortcuts(ctx, shortcuts, &mut window_actions),
         );
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
+        actions.extend(window_actions);
     }
 
     fn scripts_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1031,6 +1035,7 @@ impl Desktop {
             .selection
             .map(|selection| selection.track);
         let mut dock = false;
+        let shortcuts = (!self.device_editing_blocked()).then_some(&self.settings.current);
         let mut content = |ui: &mut Ui| {
             ui.horizontal(|ui| {
                 ui.add_sized(
@@ -1070,7 +1075,8 @@ impl Desktop {
             );
         };
         let id = ViewportId::from_hash_of("detached-mixer");
-        ctx.show_viewport_immediate(
+        let mut window_actions = Vec::new();
+        let (close_requested, minimized) = ctx.show_viewport_immediate(
             id,
             ViewportBuilder::default()
                 .with_title(tr("Mixer · NDMS"))
@@ -1081,7 +1087,15 @@ impl Desktop {
                     egui::Window::new(tr("Mixer"))
                         .id(egui::Id::new("Mixer"))
                         .show(ctx, &mut content);
-                } else {
+                    return (false, false);
+                }
+                let (close_requested, minimized) = ctx.input(|input| {
+                    (
+                        input.viewport().close_requested(),
+                        input.viewport().minimized == Some(true),
+                    )
+                });
+                if !close_requested {
                     egui::CentralPanel::default()
                         .frame(panel(
                             surface(BASE, self.settings.preview().classic),
@@ -1089,18 +1103,17 @@ impl Desktop {
                             10,
                         ))
                         .show(ctx, &mut content);
+                    detached_shortcuts(ctx, shortcuts, &mut window_actions);
                 }
+                (close_requested, minimized)
             },
         );
-        let (close_requested, minimized) = ctx.input_for(id, |input| {
-            (
-                input.viewport().close_requested(),
-                input.viewport().minimized == Some(true),
-            )
-        });
         if dock || close_requested {
             mixer::cancel_map_gesture(ctx);
             self.detached = false;
+            ctx.request_repaint();
+        } else {
+            actions.extend(window_actions);
         }
         let visible = self.detached && !minimized;
         if visible
@@ -1130,17 +1143,21 @@ impl Desktop {
             return;
         };
         let blocked = self.device_editing_blocked();
+        let shortcuts = (!blocked).then_some(&self.settings.current);
         let mut commands = Vec::new();
+        let mut window_actions = Vec::new();
         self.device_editor.show_window(
             ctx,
             &workspace.session,
             self.settings.preview().language,
             blocked,
             &mut commands,
+            |ctx| detached_shortcuts(ctx, shortcuts, &mut window_actions),
         );
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
+        actions.extend(window_actions);
     }
 
     fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1837,6 +1854,30 @@ impl Desktop {
     }
 }
 
+fn detached_shortcuts(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
+    let Some(prefs) = prefs else {
+        return;
+    };
+    if crate::focused_text(ctx).is_some() || egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    ctx.input_mut(|input| {
+        if !input.focused
+            || input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(_)))
+        {
+            return;
+        }
+        for (id, action) in crate::WINDOW_SHORTCUTS {
+            if prefs.consume(input, id) {
+                actions.push(action);
+            }
+        }
+    });
+}
+
 fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mut Vec<Action>) {
     if let Some(track) = input.selection {
         actions.push(Action::SelectTrack(track));
@@ -2456,3 +2497,6 @@ mod project_keyboard_tests;
 
 #[cfg(test)]
 mod piano_typing_tests;
+
+#[cfg(test)]
+mod detached_window_tests;

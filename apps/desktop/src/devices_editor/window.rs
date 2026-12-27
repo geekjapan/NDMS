@@ -122,6 +122,7 @@ impl DeviceEditor {
         language: Language,
         blocked: bool,
         commands: &mut Vec<Command>,
+        mut shortcuts: impl FnMut(&Context),
     ) {
         let (target, focus_dock) = match self.location {
             EditorLocation::Docked => return,
@@ -218,6 +219,9 @@ impl DeviceEditor {
                 if open && !dock && !blocked {
                     self.racks
                         .show_confirmation(ctx, session, target.track, commands);
+                    if class != ViewportClass::Embedded {
+                        shortcuts(ctx);
+                    }
                 }
                 restore |= class == ViewportClass::Embedded || dock;
             },

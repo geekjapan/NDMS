@@ -318,9 +318,21 @@ pub fn checkout_version(
     version_id: &str,
     destination: &Path,
 ) -> Result<ProjectDocument, HistoryError> {
+    checkout_version_pinned(bundle, version_id, destination, None)
+}
+
+pub(super) fn checkout_version_pinned(
+    bundle: &Path,
+    version_id: &str,
+    destination: &Path,
+    reviewed: Option<&HistoryIndex>,
+) -> Result<ProjectDocument, HistoryError> {
     let root = io::real_dir(bundle)?;
     let expected = read_index_bytes(&root)?;
     let mut index = parse_index(expected.as_deref())?;
+    if reviewed.is_some_and(|reviewed| reviewed != &index) {
+        return Err(HistoryError::Changed(root.join(INDEX)));
+    }
     let version = index
         .versions
         .iter()

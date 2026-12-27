@@ -186,6 +186,10 @@ impl Editor {
         commands
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The floating viewport receives editor inputs and keyboard routing"
+    )]
     pub(crate) fn detached(
         &mut self,
         ctx: &Context,
@@ -194,6 +198,7 @@ impl Editor {
         assets: &Assets,
         selection: Option<Selection>,
         position: f64,
+        mut shortcuts: impl FnMut(&Context),
     ) -> Vec<Command> {
         if !self.floating {
             return Vec::new();
@@ -226,6 +231,7 @@ impl Editor {
                 } else {
                     egui::CentralPanel::default().show(ctx, content);
                     if !dock {
+                        shortcuts(ctx);
                         self.typing_input = TypingInput::read(ctx);
                     }
                 }
@@ -233,6 +239,7 @@ impl Editor {
         );
         if !open || dock {
             self.floating = false;
+            self.typing_input = None;
             self.cancel_gestures();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return Vec::new();
@@ -262,6 +269,7 @@ impl Editor {
             self.target = None;
             self.tools.reset_target();
             self.clear_notes();
+            self.pattern.cancel();
             self.cancel_gestures();
             self.note_copy = None;
             ui.label(secondary("Select a clip in the arrangement."));
@@ -363,6 +371,9 @@ impl Editor {
                 self.note_press = None;
                 self.drag = None;
             }
+            if self.page != Page::Pattern {
+                self.pattern.cancel();
+            }
             if self.page != Page::Automation {
                 self.lanes.cancel_range_gesture();
             }
@@ -376,6 +387,7 @@ impl Editor {
                     self.pattern.show(
                         ui,
                         target,
+                        position,
                         self.anchor,
                         pads.as_deref().map(Vec::as_slice),
                         &mut commands,
@@ -754,13 +766,7 @@ impl Editor {
             }
         }
         draw_time_grid(ui, area, grid, target, length);
-        let cursor = if let Some(region) = midi_loop(target.data) {
-            region.begin
-                + (position - target.clip.start + region.offset)
-                    .rem_euclid(region.end - region.begin)
-        } else {
-            position - target.clip.start
-        };
+        let cursor = source_cursor(target, position);
         if position >= target.clip.start && position <= target.clip.end {
             body.vline(grid.x(cursor), canvas.y_range(), Stroke::new(1.0, AMBER));
         }
@@ -1816,6 +1822,13 @@ fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
     }
 }
 
+fn source_cursor(target: SelectedClip<'_>, position: f64) -> f64 {
+    let local = position - target.clip.start;
+    midi_loop(target.data).map_or(local, |region| {
+        region.begin + (local + region.offset).rem_euclid(region.end - region.begin)
+    })
+}
+
 fn source_length(target: SelectedClip<'_>) -> f64 {
     midi_loop(target.data)
         .map_or(target.clip.end - target.clip.start, |region| region.end)
@@ -2726,7 +2739,7 @@ mod tests {
         )
         .1;
         assert!(
-            matches!(commands.as_slice(), [Command::CreateNote { start, length, .. }] if *start == 0.0 && *length == 0.25)
+            matches!(commands.as_slice(), [Command::CreateNote { pitch: 36, start, length, .. }] if *start == 0.0 && *length == 0.25)
         );
         let render = |session: &ProjectSession| {
             ndms_engine::Renderer::prepare(session.document(), 48_000)
@@ -2744,6 +2757,7 @@ mod tests {
         session.apply(session.stamp(), &commands).unwrap();
         let updated = Song::read(&session, &assets);
         editor.page = Page::Clip;
+        editor.high = 40;
         let visible = edit_frame(
             &ctx,
             4,
@@ -3458,7 +3472,15 @@ mod tests {
                 |ctx| {
                     assert!(
                         editor
-                            .detached(ctx, &session, &changed, &assets, arrangement.selection, 0.0)
+                            .detached(
+                                ctx,
+                                &session,
+                                &changed,
+                                &assets,
+                                arrangement.selection,
+                                0.0,
+                                |_| {}
+                            )
                             .is_empty()
                     );
                 },

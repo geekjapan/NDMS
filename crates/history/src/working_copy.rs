@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -8,12 +9,12 @@ use ndms_project::ProjectDocument;
 use rustix::fs::{RenameFlags, renameat_with};
 
 use crate::recovery::{FileStamp, stamp_directory};
-use crate::versions::annotate_locked;
+use crate::versions::{annotate_locked, checkout_version_pinned};
 use crate::{HistoryError, HistoryIndex, VersionAnnotation, fs as io, read_history, save_version};
 
 #[derive(PartialEq, Eq)]
 struct Generation {
-    directory: (u64, u64),
+    directory: (u64, u64, u32),
     contents: BTreeMap<PathBuf, FileStamp>,
 }
 
@@ -26,7 +27,7 @@ impl Generation {
         let mut files = BTreeMap::new();
         stamp_directory(root, &mut files, 0)?;
         Ok(Self {
-            directory: (dir.dev(), dir.ino()),
+            directory: (dir.dev(), dir.ino(), dir.mode()),
             contents: files
                 .into_iter()
                 .map(|(path, stamp)| {
@@ -127,10 +128,43 @@ impl WorkingCopy {
         &self,
         document: &ProjectDocument,
     ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
-        let root = &self.root;
-        if document.root() != root || document.manifest()["uid"].as_str() != Some(&self.uid) {
-            return Err(HistoryError::ChangedProject(root.clone()));
+        if document.root() != self.root || document.manifest()["uid"].as_str() != Some(&self.uid) {
+            return Err(HistoryError::ChangedProject(self.root.clone()));
         }
+        self.replace_with(|destination, _| save_version(document, destination, None))
+    }
+
+    /// Restore a reviewed version in this private working copy and retain the previous tree.
+    /// Renew the working-copy handle from the returned document before further writes.
+    pub fn switch_version(
+        &self,
+        expected: &HistoryIndex,
+        version_id: &str,
+    ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
+        self.replace_with(|destination, original| {
+            use std::io::{Error, ErrorKind};
+
+            let root = &self.root;
+            ndms_storage::private::verify(original).map_err(|error| io::io_at(root, error))?;
+            let metadata = original
+                .metadata()
+                .map_err(|error| io::io_at(root, error))?;
+            if metadata.permissions().readonly() {
+                return Err(io::io_at(root, Error::from(ErrorKind::PermissionDenied)));
+            }
+            let restored = checkout_version_pinned(root, version_id, destination, Some(expected))?;
+            if restored.manifest()["uid"].as_str() != Some(self.uid.as_str()) {
+                return Err(HistoryError::ChangedProject(root.clone()));
+            }
+            Ok(restored)
+        })
+    }
+
+    fn replace_with(
+        &self,
+        prepare: impl FnOnce(&Path, &File) -> Result<ProjectDocument, HistoryError>,
+    ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
+        let root = &self.root;
         let parent = root.parent().expect("bundle has a parent");
         let base = io::open_directory(parent)?;
         let original = io::lock_directory(root)?;
@@ -141,10 +175,11 @@ impl WorkingCopy {
         )
         .map_err(|e| io::io_at(parent, e))?;
         let previous = stage.path().join("project.nota");
-        let prepared = save_version(document, &previous, None)?;
+        let prepared = prepare(&previous, &original)?;
         let folder = io::open_directory(stage.path())?;
         let replacement_lock = io::lock_directory(&previous)?;
         let replacement = Generation::read(&previous)?;
+        io::sync_dir(parent)?;
         #[cfg(test)]
         tests::pause("before", root);
         self.verify()?;

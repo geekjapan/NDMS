@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod switch;
+
 use super::*;
 use serde_json::json;
 use std::fs::{self, File};

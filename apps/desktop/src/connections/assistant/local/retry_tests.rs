@@ -64,7 +64,7 @@ fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_re
     ]);
     assert_no_request(&listener);
     frame(vec![activate(&typed, "Send to local model", Action::Click)]);
-    drop(read_model_request(&listener));
+    drop(read_ask_request(&listener));
 
     let failed = wait_for(&mut frame, FAILURE);
     assert!(control(&failed, "Your request").unwrap().1.value() == Some(QUESTION));
@@ -94,7 +94,7 @@ fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_re
         "Send to local model",
         Action::Click,
     )]);
-    let mut stream = read_model_request(&listener);
+    let mut stream = read_ask_request(&listener);
     let body = json!({"choices": [{"message": {"content": REPLY}}]}).to_string();
     write!(
         stream,
@@ -108,6 +108,168 @@ fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_re
     assert_no_request(&listener);
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
+    use std::{fs, path::Path};
+
+    struct Storage<'a>(&'a Path);
+    impl eframe::Storage for Storage<'_> {
+        fn get_string(&self, key: &str) -> Option<String> {
+            fs::read_to_string(self.0.join(key)).ok()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            fs::write(self.0.join(key), value).unwrap();
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    const PROMPT: &str = "ndms_p27_prompt_74291";
+    const PRIVATE_PATH: &str = "ndms_p27_private_52179";
+    const BEARER: &str = "ndms_p27_dummy_92175";
+    const INVALID_EDIT: &str =
+        "The local model did not return a valid edit. Retry or prepare an edit manually.";
+
+    let scratch = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.assistant.local.address = listener.local_addr().unwrap().to_string();
+    app.assistant.local.name = "fixture".into();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "tracks": [{"type": 0, "name": "Calibrator", "volume": 0.5}],
+            }))
+            .unwrap(),
+    );
+    let stamp = session.stamp();
+    app.assistant.draft.track = session.track_id(0);
+
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut frame = |app: &mut crate::Desktop, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(action) = app.assistant.show(ui, Some(&session), false) {
+                        app.assistant.dispatch(action, Some(&mut session), false);
+                    }
+                });
+            },
+        )
+    };
+    let save = |app: &mut crate::Desktop, name: &str| {
+        let path = scratch.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let mut storage = Storage(&path);
+        // Native eframe saves widget memory before calling App::save.
+        ctx.memory(|mem| eframe::set_value(&mut storage, "egui", mem));
+        eframe::App::save(app, &mut storage);
+        assert!(path.join("preferences").is_file() && path.join("egui").is_file());
+        for entry in fs::read_dir(path).unwrap() {
+            let value = fs::read_to_string(entry.unwrap().path()).unwrap();
+            for (index, marker) in [PROMPT, PRIVATE_PATH, BEARER].into_iter().enumerate() {
+                assert!(
+                    !value.contains(marker),
+                    "privacy marker {index} in settings"
+                );
+            }
+        }
+    };
+
+    let initial = frame(&mut app, vec![]);
+    let open = frame(
+        &mut app,
+        vec![activate(&initial, "Local model", Action::Click)],
+    );
+    frame(
+        &mut app,
+        vec![activate(&open, "Enable local model", Action::Click)],
+    );
+    let enabled = frame(&mut app, vec![]);
+    let mut view = frame(
+        &mut app,
+        vec![
+            activate(&enabled, "Your request", Action::Focus),
+            egui::Event::Text(PROMPT.into()),
+        ],
+    );
+    let diagnostic = format!("/synthetic/{PRIVATE_PATH} Bearer {BEARER}");
+    let answer = format!("Model reply: {diagnostic}");
+    for (name, status, reply, expected) in [
+        (
+            "ask-denied",
+            "401 Unauthorized",
+            diagnostic.as_str(),
+            FAILURE,
+        ),
+        ("ask-ok", "200 OK", &answer, &answer),
+        ("act-rejected", "200 OK", &diagnostic, INVALID_EDIT),
+        ("act-preview", "200 OK", REPLY, "Review proposed changes"),
+    ] {
+        if name == "act-rejected" {
+            frame(
+                &mut app,
+                vec![activate(&view, "Act · Project edits", Action::Click)],
+            );
+        }
+        view = frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            vec![activate(&view, "Send to local model", Action::Click)],
+        );
+        let (mut stream, body) = read_model_request(&listener);
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            prompt.contains(PROMPT),
+            "fixture prompt did not reach the server"
+        );
+        assert!(!prompt.contains(BEARER) && !prompt.contains(PRIVATE_PATH));
+        let body = json!({"choices": [{"message": {"content": reply}}]}).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+        drop(stream);
+        view = wait_for(&mut |events| frame(&mut app, events), expected);
+        if matches!(name, "ask-denied" | "act-rejected") {
+            assert!(nodes(&view).iter().all(|(_, node)| {
+                [node.label(), node.value()]
+                    .into_iter()
+                    .flatten()
+                    .all(|text| !text.contains(PRIVATE_PATH) && !text.contains(BEARER))
+            }));
+        }
+        save(&mut app, name);
+    }
+    frame(
+        &mut app,
+        vec![activate(&view, "Apply as one edit", Action::Click)],
+    );
+    save(&mut app, "act-applied");
+    assert_ne!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 170.0);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);
     assert!(!session.can_undo());
 }
 
@@ -157,7 +319,22 @@ fn assert_no_request(listener: &TcpListener) {
     );
 }
 
-fn read_model_request(listener: &TcpListener) -> TcpStream {
+fn read_ask_request(listener: &TcpListener) -> TcpStream {
+    let (stream, body) = read_model_request(listener);
+    assert!(
+        body == json!({
+            "model": "fixture",
+            "messages": [{"role": "user", "content": QUESTION}],
+            "max_tokens": 48,
+            "temperature": 0,
+            "stream": false,
+        }),
+        "the request included unexpected data"
+    );
+    stream
+}
+
+fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
     let deadline = Instant::now() + DEADLINE;
     let mut stream = loop {
         match listener.accept() {
@@ -191,16 +368,5 @@ fn read_model_request(listener: &TcpListener) -> TcpStream {
     }
     let mut body = vec![0; length.unwrap()];
     reader.read_exact(&mut body).unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(
-        body == json!({
-            "model": "fixture",
-            "messages": [{"role": "user", "content": QUESTION}],
-            "max_tokens": 48,
-            "temperature": 0,
-            "stream": false,
-        }),
-        "the request included unexpected data"
-    );
-    stream
+    (stream, serde_json::from_slice(&body).unwrap())
 }

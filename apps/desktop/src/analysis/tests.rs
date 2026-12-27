@@ -272,11 +272,27 @@ fn mcp_sample_grant_shares_only_opaque_candidate_metadata_and_expires() {
     use serde_json::json;
     use std::time::{Duration, Instant};
 
+    struct Storage<'a>(&'a Path);
+    impl eframe::Storage for Storage<'_> {
+        fn get_string(&self, key: &str) -> Option<String> {
+            fs::read_to_string(self.0.join(key)).ok()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            fs::write(self.0.join(key), value).unwrap();
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    const PRIVATE_DIR: &str = "ndms_p27_candidates_82179";
     let scratch = tempfile::tempdir().unwrap();
-    let source = scratch.path().join("local_source.wav");
-    let nearby = scratch.path().join("local_nearby.wav");
-    let version = scratch.path().join("local_version.wav");
-    let distant = scratch.path().join("local_distant.wav");
+    let private = scratch.path().join(PRIVATE_DIR);
+    fs::create_dir(&private).unwrap();
+    let source = private.join("local_source.wav");
+    let nearby = private.join("local_nearby.wav");
+    let version = private.join("local_version.wav");
+    let distant = private.join("local_distant.wav");
     tone(&source, 440.0, 1.0);
     tone(&nearby, 442.0, 1.1);
     tone(&version, 447.0, 1.2);
@@ -354,10 +370,24 @@ fn mcp_sample_grant_shares_only_opaque_candidate_metadata_and_expires() {
         json!({"name":"get_sample_info", "arguments":{"path":id}}),
     );
     assert_eq!(old_receipt["result"]["isError"], true);
-    analysis.invalidate_sample_sharing();
-    analysis.sync_mcp(&mut server).unwrap();
-    assert!(!has_tool(&server, "search_samples"));
-    assert!(analysis.share_samples(&mut server).is_err());
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.analysis = analysis;
+    app.mcp.server = Some(server);
+    let settings = scratch.path().join("settings");
+    fs::create_dir(&settings).unwrap();
+    eframe::App::save(&mut app, &mut Storage(&settings));
+    assert!(settings.join("preferences").is_file());
+    for entry in fs::read_dir(&settings).unwrap() {
+        let value = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!value.contains(PRIVATE_DIR) && !value.contains("local_"));
+        assert!(!value.contains("ndms-sample:") && !value.contains("Sample 1"));
+    }
+
+    app.analysis.invalidate_sample_sharing();
+    let server = app.mcp.server.as_mut().unwrap();
+    app.analysis.sync_mcp(server).unwrap();
+    assert!(!has_tool(server, "search_samples"));
+    assert!(app.analysis.share_samples(server).is_err());
 }
 
 fn has_tool(server: &ndms_mcp::McpServer, name: &str) -> bool {

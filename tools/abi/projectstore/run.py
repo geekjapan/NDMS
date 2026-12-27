@@ -32,6 +32,44 @@ def files_digest(root):
     }
 
 
+def build_probe(output, managed, assemblies_digest, env, dotnet="dotnet"):
+    build = output / "managed"
+    build.mkdir()
+    for name in ("Program.cs", "Probe.csproj"):
+        shutil.copyfile(HERE / name, build / name)
+    restore = build / "NuGet.Config"
+    restore.write_text(
+        "<configuration><packageSources><clear /></packageSources></configuration>\n"
+    )
+    project = build / "Probe.csproj"
+    smoke.checked_process(
+        [dotnet, "restore", project, "--configfile", restore, "-p:NuGetAudit=false"],
+        output / "restore.log",
+        env,
+    )
+    smoke.checked_process(
+        [
+            dotnet,
+            "build",
+            project,
+            "--no-restore",
+            "-p:UseSharedCompilation=false",
+            "-c",
+            "Release",
+            f"-p:NotaManagedDirectory={managed}",
+        ],
+        output / "build.log",
+        env,
+    )
+    binaries = build / "bin/Release/net10.0"
+    for name, digest in assemblies_digest.items():
+        if sha256(binaries / name) != digest:
+            raise ValueError(
+                f"The managed build did not copy the supplied assembly: {name}"
+            )
+    return binaries
+
+
 def run(library, managed, output):
     if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
         raise ValueError("This ProjectStore probe requires macOS arm64.")
@@ -62,39 +100,7 @@ def run(library, managed, output):
         NUGET_PACKAGES=str(output / "packages"),
         NOTA_DATA_DIR=str(output / "settings"),
     )
-    build = output / "managed"
-    build.mkdir()
-    for name in ("Program.cs", "Probe.csproj"):
-        shutil.copyfile(HERE / name, build / name)
-    restore = build / "NuGet.Config"
-    restore.write_text(
-        "<configuration><packageSources><clear /></packageSources></configuration>\n"
-    )
-    project = build / "Probe.csproj"
-    smoke.checked_process(
-        ["dotnet", "restore", project, "--configfile", restore],
-        output / "restore.log",
-        env,
-    )
-    smoke.checked_process(
-        [
-            "dotnet",
-            "build",
-            project,
-            "--no-restore",
-            "-c",
-            "Release",
-            f"-p:NotaManagedDirectory={managed}",
-        ],
-        output / "build.log",
-        env,
-    )
-    binaries = build / "bin/Release/net10.0"
-    for name, digest in assemblies_digest.items():
-        if sha256(binaries / name) != digest:
-            raise ValueError(
-                f"The managed build did not copy the supplied assembly: {name}"
-            )
+    binaries = build_probe(output, managed, assemblies_digest, env)
     (binaries / library.name).symlink_to(library)
 
     stdout_log = output / "projectstore.out"

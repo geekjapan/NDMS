@@ -2,23 +2,24 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Step-grid and resolution rules follow Nota's Pattern tab at ea4778c2.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{
-    self, Button, ComboBox, Layout, ScrollArea, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    self, Button, ComboBox, Layout, PointerButton, Pos2, Rect, ScrollArea, Sense, Ui, WidgetInfo,
+    WidgetType, pos2, vec2,
 };
 use ndms_project::MidiNoteGeometry;
-use ndms_session::{Command, NoteId};
+use ndms_session::{Command, NoteId, Stamp};
 
-use super::{SelectedClip, array, note_name, number, numeric_edit, source_length};
-use crate::theme::{AMBER, MUTED, digits, secondary};
+use super::{SelectedClip, array, note_name, number, numeric_edit, source_cursor, source_length};
+use crate::theme::{AMBER, MUTED, SUBTLE, digits, secondary};
 
 const EPS: f64 = 1e-9;
 const TOLERANCE: f64 = 1.0 / 64.0;
-const DEFAULT_VELOCITY: f64 = 0.8;
+const DEFAULT_VELOCITY: f64 = 0.78;
 const MIN_VELOCITY: f64 = 1.0 / 127.0;
 const ROW_HEIGHT: f32 = 26.0;
-const ROW_HEADER: f32 = 146.0;
+const ROW_HEADER: f32 = 224.0;
 const MIN_STEP_WIDTH: f32 = 21.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,27 +85,116 @@ pub(super) struct Pattern {
     rows: BTreeMap<u8, Resolution>,
     pitch: Option<u8>,
     page_beat: Option<usize>,
+    stroke: Option<Stroke>,
+    solo_restore: BTreeSet<NoteId>,
 }
 
 struct Hit {
     id: NoteId,
     beat: f64,
     velocity: f64,
+    muted: bool,
 }
 
 #[derive(Default)]
 struct Cell {
     notes: Vec<NoteId>,
     on_grid: bool,
-    off_grid: bool,
+    off_grid: Vec<f32>,
     loudest: f64,
+    audible: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Gesture {
+    Paint(bool),
+    ShiftPending,
+    Accent,
+    Velocity,
+    Brush,
+}
+
+struct Stroke {
+    stamp: Stamp,
+    row: (u8, Resolution, usize),
+    viewport: egui::ViewportId,
+    mode: Gesture,
+    origin: Pos2,
+    last: Pos2,
+    values: BTreeMap<usize, f64>,
+}
+
+impl Stroke {
+    fn advance(&mut self, point: Pos2, rects: &[Rect]) {
+        let index = |x| {
+            rects
+                .partition_point(|rect| rect.right() <= x)
+                .min(rects.len() - 1)
+        };
+        let start = index(self.origin.x);
+        let first = index(self.last.x);
+        let last = index(point.x);
+        if matches!(self.mode, Gesture::ShiftPending) {
+            if last != start && rects[start].y_range().contains(point.y) {
+                self.mode = Gesture::Brush;
+            } else if (point.y - self.origin.y).abs() > 3.0 {
+                self.mode = Gesture::Velocity;
+            }
+        }
+        match self.mode {
+            Gesture::ShiftPending | Gesture::Velocity => {
+                self.values.insert(start, velocity_at(rects[start], point));
+            }
+            Gesture::Brush => {
+                for (step, &rect) in rects
+                    .iter()
+                    .enumerate()
+                    .take(first.max(last) + 1)
+                    .skip(first.min(last))
+                {
+                    self.values.insert(step, velocity_at(rect, point));
+                }
+            }
+            Gesture::Paint(_) => {
+                for (step, &rect) in rects
+                    .iter()
+                    .enumerate()
+                    .take(first.max(last) + 1)
+                    .skip(first.min(last))
+                {
+                    let x = point.x.clamp(rect.left(), rect.right());
+                    let delta = point.x - self.last.x;
+                    let y = if delta == 0.0 {
+                        point.y
+                    } else {
+                        let fraction = ((x - self.last.x) / delta).clamp(0.0, 1.0);
+                        egui::lerp(self.last.y..=point.y, fraction)
+                    };
+                    self.values
+                        .entry(step)
+                        .or_insert_with(|| velocity_at(rect, pos2(x, y)));
+                }
+            }
+            Gesture::Accent => unreachable!("accents are committed on release"),
+        }
+        self.last = point;
+    }
+}
+
+fn velocity_at(rect: Rect, point: Pos2) -> f64 {
+    f64::from((rect.bottom() - point.y) / rect.height()).clamp(MIN_VELOCITY, 1.0)
 }
 
 impl Pattern {
+    pub(super) fn cancel(&mut self) {
+        self.stroke = None;
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         target: SelectedClip<'_>,
+        position: f64,
         anchor: f64,
         pads: Option<&[(u8, String)]>,
         out: &mut Vec<Command>,
@@ -115,39 +205,78 @@ impl Pattern {
         for (note, &id) in array(&target.data["notes"]).iter().zip(ids) {
             if let Some(pitch) = note["pitch"].as_u64().filter(|&pitch| pitch < 128)
                 && let (Some(beat), _) = MidiNoteGeometry::start_and_length(note)
-                && (-TOLERANCE..length).contains(&beat)
             {
                 hits.entry(pitch as u8).or_default().push(Hit {
                     id,
                     beat,
                     velocity: number(&note["velocity"], DEFAULT_VELOCITY).clamp(0.0, 1.0),
+                    muted: note["muted"].as_bool().unwrap_or(false),
                 });
             }
         }
-        if self.rows.is_empty() && pads.is_none_or(<[_]>::is_empty) {
+        if self.rows.is_empty() && pads.is_none() {
             let low = hits
                 .first_key_value()
-                .map_or(60, |(&pitch, _)| pitch / 12 * 12);
+                .map_or(36, |(&pitch, _)| pitch / 12 * 12);
             let high = hits
                 .last_key_value()
-                .map_or(71, |(&pitch, _)| (pitch / 12 * 12 + 11).min(127));
+                .map_or(47, |(&pitch, _)| (pitch / 12 * 12 + 11).min(127));
             self.rows.extend(
-                (low..=high).map(|pitch| (pitch, detect(hits.get(&pitch).map(Vec::as_slice)))),
+                (low..=high)
+                    .map(|pitch| (pitch, detect(hits.get(&pitch).map(Vec::as_slice), length))),
             );
         }
         if let Some(pads) = pads {
+            self.rows
+                .retain(|pitch, _| pads.iter().any(|(pad, _)| pad == pitch));
             for (pitch, _) in pads {
                 self.rows
                     .entry(*pitch)
-                    .or_insert_with(|| detect(hits.get(pitch).map(Vec::as_slice)));
+                    .or_insert_with(|| detect(hits.get(pitch).map(Vec::as_slice), length));
+            }
+        } else {
+            for (&pitch, notes) in &hits {
+                self.rows
+                    .entry(pitch)
+                    .or_insert_with(|| detect(Some(notes), length));
             }
         }
-        for (&pitch, notes) in &hits {
-            self.rows
-                .entry(pitch)
-                .or_insert_with(|| detect(Some(notes)));
+        if self.rows.is_empty() {
+            ui.label(secondary("Load a Drum Rack pad to add Pattern steps."));
+            self.cancel();
+            return;
         }
 
+        let primary = PointerButton::Primary;
+        let (press, point, down, released, shift, cancelled) = ui.input(|input| {
+            (
+                input
+                    .pointer
+                    .press_origin()
+                    .filter(|_| input.pointer.button_pressed(primary)),
+                input.pointer.interact_pos(),
+                input.pointer.button_down(primary),
+                input.pointer.button_released(primary),
+                input.modifiers.shift,
+                !input.focused
+                    || input.key_pressed(egui::Key::Escape)
+                    || input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::PointerGone)),
+            )
+        });
+        let stamp = target.session.stamp();
+        let viewport = ui.ctx().viewport_id();
+        if self.stroke.as_ref().is_some_and(|stroke| {
+            stroke.stamp != stamp
+                || (stroke.viewport == viewport && (cancelled || (!down && !released)))
+        }) {
+            self.cancel();
+        }
+        let cursor = (target.clip.start..target.clip.end)
+            .contains(&position)
+            .then(|| source_cursor(target, position));
         let mut scroll_to_pitch = None;
         let width = (ui.available_width() - ROW_HEADER - 18.0).max(MIN_STEP_WIDTH);
         let mut page_beats = 1;
@@ -157,7 +286,9 @@ impl Pattern {
             let pitch = self
                 .pitch
                 .unwrap_or_else(|| *self.rows.first_key_value().unwrap().0);
-            if let Some(value) = numeric_edit(ui, "Pitch", f64::from(pitch), 0.0..=127.0, 1.0) {
+            if pads.is_none()
+                && let Some(value) = numeric_edit(ui, "Pitch", f64::from(pitch), 0.0..=127.0, 1.0)
+            {
                 let pitch = value.round() as u8;
                 self.pitch = Some(pitch);
                 self.rows.entry(pitch).or_insert(DEFAULT_RESOLUTION);
@@ -211,7 +342,6 @@ impl Pattern {
         if let Some(index) = scroll_to_pitch.and_then(|pitch| rows.binary_search(&pitch).ok()) {
             scroll = scroll.vertical_scroll_offset(index as f32 * (ROW_HEIGHT + row_spacing));
         }
-        let stamp = target.session.stamp();
         scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, visible| {
             for &pitch in &rows[visible] {
                 ui.push_id(pitch, |ui| {
@@ -231,6 +361,7 @@ impl Pattern {
                                     egui::Label::new(secondary(&name)).truncate(),
                                 )
                                 .on_hover_text(format!("{name} · MIDI {pitch}"));
+                                row_buttons(ui, pitch, &hits, &mut self.solo_restore, out);
                                 if let Some(res) = resolution_picker(
                                     ui,
                                     "row-resolution",
@@ -250,6 +381,9 @@ impl Pattern {
                         let mut cells: Vec<Cell> =
                             (first_step..end_step).map(|_| Cell::default()).collect();
                         for hit in hits.get(&pitch).into_iter().flatten() {
+                            if !(-TOLERANCE..length).contains(&hit.beat) {
+                                continue;
+                            }
                             let (step, on_grid) = resolution.step(hit.beat);
                             let step = step.min(step_count - 1);
                             if let Some(cell) =
@@ -257,7 +391,12 @@ impl Pattern {
                             {
                                 cell.notes.push(hit.id);
                                 cell.on_grid |= on_grid;
-                                cell.off_grid |= !on_grid;
+                                if !on_grid {
+                                    let offset =
+                                        (hit.beat / step_beats - step as f64).clamp(0.0, 1.0);
+                                    cell.off_grid.push(offset as f32);
+                                }
+                                cell.audible |= !hit.muted;
                                 cell.loudest = cell.loudest.max(hit.velocity);
                             }
                         }
@@ -267,37 +406,133 @@ impl Pattern {
                                     * beat_width,
                             );
                         }
+                        let row = (pitch, *resolution, first);
+                        let mut rects = Vec::with_capacity(cells.len());
                         ui.push_id((first, resolution.ticks, stamp.generation), |ui| {
                             for (index, cell) in cells.iter().enumerate() {
                                 let step = first_step + index;
                                 let start = step as f64 * step_beats;
-                                cell.show(
+                                let duration = (length - start).min(step_beats);
+                                let width = ((first + page_beats) as f64 - start).min(step_beats)
+                                    as f32
+                                    * beat_width;
+                                let create = |velocity| Command::CreateNote {
+                                    clip: target.id,
+                                    pitch,
+                                    start,
+                                    length: duration,
+                                    velocity,
+                                };
+                                let preview = self.stroke.as_ref().and_then(|stroke| {
+                                    (stroke.row == row && stroke.viewport == viewport)
+                                        .then_some(stroke)
+                                        .and_then(|stroke| {
+                                            stroke.values.get(&index).map(|v| (stroke.mode, *v))
+                                        })
+                                });
+                                let response = cell.show(
                                     ui,
-                                    target,
                                     pitch,
                                     index,
                                     start,
-                                    (length - start).min(step_beats),
-                                    ((first + page_beats) as f64 - start).min(step_beats) as f32
-                                        * beat_width,
+                                    width,
+                                    cursor.is_some_and(|beat| {
+                                        (start..start + duration).contains(&beat)
+                                    }),
+                                    preview,
+                                );
+                                rects.push(response.rect);
+                                if !cancelled
+                                    && self.stroke.is_none()
+                                    && let Some(origin) =
+                                        press.filter(|p| response.rect.contains(*p))
+                                    && (response.is_pointer_button_down_on()
+                                        || response.clicked_by(primary))
+                                {
+                                    response.request_focus();
+                                    self.stroke = Some(Stroke {
+                                        stamp,
+                                        row,
+                                        viewport,
+                                        origin,
+                                        last: origin,
+                                        mode: if shift {
+                                            Gesture::ShiftPending
+                                        } else {
+                                            Gesture::Paint(!cell.on_grid)
+                                        },
+                                        values: BTreeMap::new(),
+                                    });
+                                }
+                                cell.controls(
+                                    ui,
+                                    &response,
+                                    create,
+                                    cancelled || self.stroke.is_some(),
                                     out,
                                 );
                             }
                         });
+                        if let Some(stroke) = self.stroke.as_mut().filter(|stroke| {
+                            stroke.row == row && stroke.viewport == viewport && !rects.is_empty()
+                        }) {
+                            if let Some(point) = point {
+                                stroke.advance(point, &rects);
+                                ui.ctx().request_repaint();
+                            }
+                            if released {
+                                let stroke = self.stroke.take().unwrap();
+                                for (index, velocity) in stroke.values {
+                                    let start = (first_step + index) as f64 * step_beats;
+                                    let mode = if matches!(stroke.mode, Gesture::ShiftPending) {
+                                        Gesture::Accent
+                                    } else {
+                                        stroke.mode
+                                    };
+                                    cells[index].write(
+                                        mode,
+                                        velocity,
+                                        |velocity| Command::CreateNote {
+                                            clip: target.id,
+                                            pitch,
+                                            start,
+                                            length: (length - start).min(step_beats),
+                                            velocity,
+                                        },
+                                        out,
+                                    );
+                                }
+                            }
+                        }
                     });
                 });
             }
         });
+        if released
+            && self
+                .stroke
+                .as_ref()
+                .is_some_and(|stroke| stroke.viewport == viewport)
+        {
+            self.cancel();
+        }
     }
 }
 
-fn detect(notes: Option<&[Hit]>) -> Resolution {
+fn detect(notes: Option<&[Hit]>, length: f64) -> Resolution {
     notes
-        .filter(|notes| !notes.is_empty())
+        .filter(|notes| {
+            notes
+                .iter()
+                .any(|note| (-TOLERANCE..length).contains(&note.beat))
+        })
         .and_then(|notes| {
-            RESOLUTIONS
-                .into_iter()
-                .find(|resolution| notes.iter().all(|note| resolution.step(note.beat).1))
+            RESOLUTIONS.into_iter().find(|resolution| {
+                notes
+                    .iter()
+                    .filter(|note| (-TOLERANCE..length).contains(&note.beat))
+                    .all(|note| resolution.step(note.beat).1)
+            })
         })
         .unwrap_or(DEFAULT_RESOLUTION)
 }
@@ -334,106 +569,252 @@ fn resolution_picker(
     response.inner.flatten()
 }
 
+fn row_buttons(
+    ui: &mut Ui,
+    pitch: u8,
+    hits: &BTreeMap<u8, Vec<Hit>>,
+    solo_restore: &mut BTreeSet<NoteId>,
+    out: &mut Vec<Command>,
+) {
+    let row = hits.get(&pitch).map_or(&[][..], Vec::as_slice);
+    let muted = !row.is_empty() && row.iter().all(|hit| hit.muted);
+    let playing = |row: &[Hit]| row.iter().any(|hit| !hit.muted);
+    let any_other = hits.keys().any(|&p| p != pitch);
+    let other_playing = hits.iter().any(|(&p, row)| p != pitch && playing(row));
+    let solo = any_other && !row.is_empty() && row.iter().all(|hit| !hit.muted) && !other_playing;
+    let set_mute = |hit: &Hit, mute| {
+        (hit.muted != mute).then_some(Command::SetNoteMute {
+            note: hit.id,
+            muted: mute,
+        })
+    };
+    let label = |text| Button::new(text).min_size(vec2(24.0, ROW_HEIGHT - 2.0));
+    if ui
+        .add_enabled(!row.is_empty(), label("M").selected(muted))
+        .on_hover_text(format!("Mute {}", note_name(pitch)))
+        .clicked()
+    {
+        solo_restore.clear();
+        out.extend(row.iter().filter_map(|hit| set_mute(hit, !muted)));
+    }
+    if ui
+        .add_enabled(any_other && !row.is_empty(), label("S").selected(solo))
+        .on_hover_text(format!("Solo {}", note_name(pitch)))
+        .clicked()
+    {
+        if solo {
+            out.extend(
+                hits.values()
+                    .flatten()
+                    .filter_map(|hit| set_mute(hit, solo_restore.contains(&hit.id))),
+            );
+            solo_restore.clear();
+        } else {
+            let prior_solo = hits.values().filter(|row| playing(row)).count() == 1;
+            if !prior_solo || solo_restore.is_empty() {
+                *solo_restore = hits
+                    .values()
+                    .flatten()
+                    .filter(|hit| hit.muted)
+                    .map(|hit| hit.id)
+                    .collect();
+            }
+            for (&p, notes) in hits {
+                out.extend(notes.iter().filter_map(|hit| set_mute(hit, p != pitch)));
+            }
+        }
+    }
+    if ui
+        .add_enabled(!row.is_empty(), label("×"))
+        .on_hover_text(format!("Clear {}", note_name(pitch)))
+        .clicked()
+    {
+        out.extend(row.iter().map(|hit| Command::DeleteNote { note: hit.id }));
+    }
+}
+
 impl Cell {
     #[expect(
         clippy::too_many_arguments,
-        reason = "Step widgets use the same display and edit coordinates"
+        reason = "Step painting uses row and cell geometry"
     )]
     fn show(
         &self,
         ui: &mut Ui,
-        target: SelectedClip<'_>,
         pitch: u8,
         index: usize,
         start: f64,
-        length: f64,
         width: f32,
-        out: &mut Vec<Command>,
-    ) {
-        let mut label = digits(format!("{:02}", index + 1), 10.0);
-        if self.off_grid {
-            label = label.color(AMBER);
-        }
+        active: bool,
+        preview: Option<(Gesture, f64)>,
+    ) -> egui::Response {
+        let has_off_grid = !self.off_grid.is_empty();
         let description = format!(
             "{} · Source beat {:.3}{}",
             note_name(pitch),
             start + 1.0,
-            if self.off_grid {
+            if has_off_grid {
                 " · Off-grid notes"
             } else {
                 ""
             }
         );
+        let mut on_grid = self.on_grid;
+        let mut fill = if self.notes.is_empty() {
+            None
+        } else {
+            Some(self.loudest)
+        };
+        let mut color = if self.audible { MUTED } else { SUBTLE };
+        match preview {
+            Some((Gesture::Paint(true), velocity)) if !on_grid => {
+                on_grid = true;
+                fill = Some(velocity);
+                color = AMBER;
+            }
+            Some((Gesture::Paint(false), _)) => {
+                on_grid = false;
+                fill = None;
+            }
+            Some((Gesture::Brush, velocity)) if on_grid => fill = Some(velocity),
+            Some((Gesture::Velocity, velocity)) => {
+                on_grid |= self.notes.is_empty();
+                fill = Some(velocity);
+            }
+            _ => {}
+        }
         let response = ui
             .add_sized(
                 vec2(width, ROW_HEIGHT),
-                Button::new(label).selected(self.on_grid).truncate(),
+                Button::new(digits(format!("{:02}", index + 1), 10.0))
+                    .sense(Sense::click_and_drag())
+                    .selected(on_grid)
+                    .truncate(),
             )
             .on_hover_text(&description);
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::Button,
                 response.enabled(),
-                self.on_grid,
+                on_grid,
                 &description,
             )
         });
-        let create = |velocity| Command::CreateNote {
-            clip: target.id,
-            pitch,
-            start,
-            length,
-            velocity,
-        };
-        let set_velocity = |velocity| {
-            self.notes
-                .iter()
-                .copied()
-                .map(move |note| Command::SetNoteVelocity { note, velocity })
-        };
-        if !self.notes.is_empty() {
-            let rect = response.rect.shrink(3.0);
-            let bottom = pos2(rect.left(), rect.bottom());
-            ui.painter().line_segment(
-                [
-                    bottom,
-                    bottom - vec2(0.0, rect.height() * self.loudest as f32),
-                ],
-                egui::Stroke::new(2.0, MUTED),
+        let rect = response.rect.shrink(3.0);
+        if let Some(velocity) = fill {
+            let top = rect.bottom() - rect.height() * velocity as f32;
+            let fill = Rect::from_min_max(pos2(rect.left(), top), rect.right_bottom());
+            ui.painter()
+                .rect_filled(fill, 1.0, color.gamma_multiply(0.28));
+        }
+        if fill.is_some() && has_off_grid {
+            for &offset in &self.off_grid {
+                let x = egui::lerp(rect.x_range(), offset);
+                ui.painter()
+                    .circle_filled(pos2(x, rect.bottom()), 2.0, AMBER);
+            }
+        }
+        if active {
+            ui.painter().rect_stroke(
+                response.rect.shrink(1.0),
+                2.0,
+                egui::Stroke::new(1.5, AMBER),
+                egui::StrokeKind::Inside,
             );
+        }
+        response
+    }
+
+    fn controls(
+        &self,
+        ui: &mut Ui,
+        response: &egui::Response,
+        create: impl Fn(f64) -> Command,
+        stroke_active: bool,
+        out: &mut Vec<Command>,
+    ) {
+        if !self.notes.is_empty() {
             response.context_menu(|ui| {
                 if let Some(velocity) =
                     numeric_edit(ui, "Velocity", self.loudest, MIN_VELOCITY..=1.0, 0.01)
                 {
-                    out.extend(set_velocity(velocity));
+                    self.write(Gesture::Velocity, velocity, &create, out);
                     ui.close();
                 }
             });
         }
+        if stroke_active {
+            return;
+        }
+        if response.hovered() && self.on_grid {
+            let delta = ui.input(|input| {
+                if input.modifiers.command || input.modifiers.ctrl {
+                    input.raw_scroll_delta.y
+                } else {
+                    0.0
+                }
+            });
+            if delta != 0.0 {
+                ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+                self.write(
+                    Gesture::Velocity,
+                    self.loudest + delta.signum() as f64 * 4.0 / 127.0,
+                    &create,
+                    out,
+                );
+            }
+        }
         if response.clicked() {
             response.request_focus();
-            if ui.input(|input| input.modifiers.shift) {
-                if self.notes.is_empty() {
-                    out.push(create(1.0));
-                } else {
-                    let velocity = if self.loudest >= 0.95 {
+            let velocity = response
+                .interact_pointer_pos()
+                .map_or(DEFAULT_VELOCITY, |point| velocity_at(response.rect, point));
+            let mode = if ui.input(|input| input.modifiers.shift) {
+                Gesture::Accent
+            } else {
+                Gesture::Paint(!self.on_grid)
+            };
+            self.write(mode, velocity, create, out);
+        }
+    }
+
+    fn write(
+        &self,
+        mode: Gesture,
+        velocity: f64,
+        create: impl Fn(f64) -> Command,
+        out: &mut Vec<Command>,
+    ) {
+        let velocity = velocity.clamp(MIN_VELOCITY, 1.0);
+        let set_velocity = |out: &mut Vec<_>, velocity| {
+            out.extend(
+                self.notes
+                    .iter()
+                    .copied()
+                    .map(|note| Command::SetNoteVelocity { note, velocity }),
+            );
+        };
+        match mode {
+            Gesture::Paint(true) if !self.on_grid => out.push(create(velocity)),
+            Gesture::Paint(false) => {
+                out.extend(self.notes.iter().map(|&note| Command::DeleteNote { note }))
+            }
+            Gesture::Accent if self.on_grid => {
+                set_velocity(
+                    out,
+                    if self.loudest >= 0.95 {
                         DEFAULT_VELOCITY
                     } else {
                         1.0
-                    };
-                    out.extend(set_velocity(velocity));
-                }
-            } else if self.on_grid {
-                out.extend(self.notes.iter().map(|&note| Command::DeleteNote { note }));
-            } else {
-                let velocity = response
-                    .interact_pointer_pos()
-                    .map_or(DEFAULT_VELOCITY, |point| {
-                        f64::from((response.rect.bottom() - point.y) / response.rect.height())
-                            .clamp(MIN_VELOCITY, 1.0)
-                    });
-                out.push(create(velocity));
+                    },
+                );
             }
+            Gesture::Accent | Gesture::Velocity if self.notes.is_empty() => {
+                out.push(create(velocity))
+            }
+            Gesture::Accent | Gesture::Velocity => set_velocity(out, velocity),
+            Gesture::Brush if self.on_grid => set_velocity(out, velocity),
+            _ => {}
         }
     }
 }
