@@ -7,7 +7,7 @@ use ndms_effects::ParameterInfo;
 use ndms_session::{AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind};
 use serde_json::Value;
 
-use super::{Card, array, builtin_kind, kind, midi_kind};
+use super::{Card, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
 pub(super) struct Parameter {
@@ -247,17 +247,60 @@ pub(super) fn parameters(
     })
 }
 
+/// The lane picker uses the same values and names as the device card.
+pub(crate) fn automation_parameters(
+    stage: DeviceKind,
+    node: &Value,
+) -> impl Iterator<Item = (usize, String, f64, u16)> {
+    let support = match stage {
+        DeviceKind::Audio => audio_automation_support(node).unwrap_or_default(),
+        DeviceKind::Midi => builtin_kind(stage, node)
+            .and_then(midi_kind)
+            .map(|kind| {
+                (0..kind.param_count())
+                    .filter(|&index| kind.automation_parameter_supported(index))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        // Instrument playback requires named lanes. The arrangement editor writes indexed lanes.
+        DeviceKind::Instrument => Vec::new(),
+    };
+    let params = if support.is_empty() {
+        Vec::new()
+    } else {
+        parameters(stage, node, None).unwrap_or_default()
+    };
+    params.into_iter().filter_map(move |p| {
+        if !support.contains(&p.index) || p.high <= p.low || !p.snapshot || !p.value.is_finite() {
+            return None;
+        }
+        let levels = match p.control {
+            Control::Toggle => 2,
+            Control::Choice(labels) => u16::try_from(labels.len()).ok()?,
+            Control::Number { integral: true } => (p.high - p.low + 1.) as u16,
+            _ => 0,
+        };
+        Some((p.index, p.name.into_owned(), p.value, levels))
+    })
+}
+
 pub(super) fn automation_support(card: Card<'_>) -> Result<Vec<usize>, String> {
-    let Some(kind) = kind(card).and_then(|kind| u32::try_from(kind).ok()) else {
+    audio_automation_support(card.value)
+}
+
+fn audio_automation_support(node: &Value) -> Result<Vec<usize>, String> {
+    let Some(kind) =
+        builtin_kind(DeviceKind::Audio, node).and_then(|kind| u32::try_from(kind).ok())
+    else {
         return Ok(Vec::new());
     };
     if !ndms_effects::builtin_is_supported(kind) {
         return Ok(Vec::new());
     }
-    if !card.value["state"].is_null() {
+    if !node["state"].is_null() {
         return Err("Automation editing is unavailable for this saved effect state.".into());
     }
-    let mut device = card.value.clone();
+    let mut device = node.clone();
     device["bypassed"] = false.into();
     let prepared =
         ndms_effects::Effect::prepare(&device, 48_000, 128).map_err(|error| error.to_string())?;

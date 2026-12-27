@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Context, Event, Pos2, Rect, accesskit, vec2};
+use ndms_project::ProjectDocument;
+use ndms_session::ProjectSession;
+use serde_json::json;
+
+use super::super::{BrowserState, BrowserTarget, Tab};
+use crate::theme;
+
+struct BrowserTest {
+    context: Context,
+    browser: BrowserState,
+    session: ProjectSession,
+    width: f32,
+}
+
+impl BrowserTest {
+    fn new(root: &std::path::Path, width: f32) -> Self {
+        let context = Context::default();
+        theme::install_offscreen(&context, false);
+        context.enable_accesskit();
+        let mut browser = BrowserState::default();
+        browser.configure(Some(root.to_owned()));
+        browser.tab = Tab::MidiEffects;
+        Self {
+            context,
+            browser,
+            session: ProjectSession::new(ProjectDocument::new()),
+            width,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 750.0))),
+            events,
+            ..Default::default()
+        };
+        self.context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let commands = self.browser.show_with_target(
+                    ui,
+                    BrowserTarget {
+                        session: &self.session,
+                        selected_track: None,
+                        plugins: &[],
+                        master_selected: false,
+                        blocked: false,
+                    },
+                    0.0,
+                );
+                assert!(commands.is_empty());
+            });
+        })
+    }
+
+    fn press(&mut self, label: &str) -> egui::FullOutput {
+        let frame = self.frame(Vec::new());
+        let clickable = |node: &accesskit::Node| {
+            node.label() == Some(label) && node.supports_action(accesskit::Action::Click)
+        };
+        let id = nodes(&frame)
+            .iter()
+            .find(|(_, node)| clickable(node))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("Missing {label:?}"));
+        self.frame(vec![Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: id,
+                data: None,
+            },
+        )]);
+        self.frame(Vec::new())
+    }
+
+    fn point_at(&mut self, pos: Pos2, button: egui::PointerButton) {
+        for pressed in [true, false] {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+
+    fn press_lower(&mut self, label: &str) {
+        let output = self.frame(Vec::new());
+        let bounds = nodes(&output)
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label))
+            .filter_map(|(_, node)| node.bounds())
+            .max_by(|a, b| a.y0.total_cmp(&b.y0))
+            .unwrap_or_else(|| panic!("Missing {label:?}"));
+        self.point_at(
+            egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            ),
+            egui::PointerButton::Primary,
+        );
+    }
+
+    fn open_row_tags(&mut self, row: &str) {
+        let output = self.frame(Vec::new());
+        let pos = text_position(&output, row).expect("device name");
+        self.point_at(pos, egui::PointerButton::Secondary);
+        let output = self.frame(Vec::new());
+        let tag = text_position(&output, "Tags").expect("device Tags menu");
+        self.point_at(tag, egui::PointerButton::Primary);
+    }
+
+    fn edit_title(&mut self, title: &str) {
+        let output = self.frame(Vec::new());
+        let position = text_position(&output, "Name").expect("tag name field");
+        self.point_at(position + vec2(15.0, 19.0), egui::PointerButton::Primary);
+        self.frame(vec![
+            Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    command: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    mac_cmd: cfg!(target_os = "macos"),
+                    ..Default::default()
+                },
+            },
+            Event::Text(title.into()),
+        ]);
+    }
+
+    fn persist(&mut self) {
+        self.browser
+            .pump_with_audition(&self.context, &mut self.session, None, 0.0, |_, _| {
+                panic!("tag operations must not start preview")
+            })
+            .unwrap();
+    }
+}
+
+fn nodes(output: &egui::FullOutput) -> &[(accesskit::NodeId, accesskit::Node)] {
+    &output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+}
+
+fn text_position(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+    fn position(shape: &egui::Shape, needle: &str, clip: Rect) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle && !text.galley.elided => {
+                let pos = text.visual_bounding_rect().center();
+                clip.contains(pos).then_some(pos)
+            }
+            egui::Shape::Vec(group) => group.iter().find_map(|shape| position(shape, needle, clip)),
+            _ => None,
+        }
+    }
+
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| position(&shape.shape, needle, shape.clip_rect))
+}
+
+fn shows_color(output: &egui::FullOutput, color: egui::Color32) -> bool {
+    fn has_color(shape: &egui::Shape, color: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Rect(rect) => rect.stroke.color == color,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_color(shape, color)),
+            _ => false,
+        }
+    }
+
+    output
+        .shapes
+        .iter()
+        .any(|shape| has_color(&shape.shape, color))
+}
+
+#[test]
+fn tag_editor_renames_recolors_and_rejects_duplicate_without_losing_assignments() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 900.0);
+    // The previous on-disk format stored title strings on device rows without definitions.
+    let path = app.browser.settings_path().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        json!({"devices":{"tags":{"midi:arpeggiator":["legacy"], "midi:scale":["other"]}}})
+            .to_string(),
+    )
+    .unwrap();
+    app.browser.configure(Some(temp.path().to_owned()));
+
+    let output = app.press("legacy");
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+
+    app.press("Device view options");
+    app.press("Edit Tags");
+    app.press_lower("legacy");
+    app.edit_title("ＯＴＨＥＲ");
+    let output = app.press("Save tag");
+    assert!(text_position(&output, "A tag with that name already exists.").is_some());
+    app.edit_title("Rhythm");
+    app.press("Blue");
+    app.press("Save tag");
+    let output = app.press("Close");
+    assert!(text_position(&output, "legacy").is_none());
+    assert!(text_position(&output, "Rhythm").is_some());
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+    assert!(shows_color(
+        &output,
+        egui::Color32::from_rgb(0x5A, 0x7D, 0xE0)
+    ));
+
+    app.persist();
+    let mut restarted = BrowserTest::new(temp.path(), 900.0);
+    let output = restarted.press("Rhythm");
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+    assert!(shows_color(
+        &output,
+        egui::Color32::from_rgb(0x5A, 0x7D, 0xE0)
+    ));
+    let output = restarted.press("other");
+    assert!(text_position(&output, "Arp").is_none());
+    assert!(text_position(&output, "Scale").is_some());
+}
+
+#[test]
+fn tag_overflow_keeps_one_header_row_and_filters_from_the_popup() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 270.0);
+    let path = app.browser.settings_path().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        json!({
+            "devices": {
+                "tags": {
+                    "midi:arpeggiator": ["Alpha category tag", "Bravo category tag", "Charlie category tag"],
+                    "midi:scale": ["Delta category tag", "Echo category tag", "Zulu category tag"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.browser.configure(Some(temp.path().to_owned()));
+
+    let output = app.frame(Vec::new());
+    let more = nodes(&output)
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .find(|label| label.starts_with('+') && label[1..].parse::<usize>().is_ok())
+        .expect("overflow control")
+        .to_owned();
+    let favorites = text_position(&output, "Favorites").unwrap();
+    let overflow = text_position(&output, &more).unwrap();
+    assert!((favorites.y - overflow.y).abs() < 2.0);
+    assert!(text_position(&output, "Zulu category tag").is_none());
+    let output = app.press(&more);
+    assert!(text_position(&output, "Zulu category tag").is_some());
+    let output = app.press("Zulu category tag");
+    assert!(text_position(&output, "Scale").is_some());
+    assert!(text_position(&output, "Arp").is_none());
+    assert!(text_position(&output, "Zulu category tag").is_none());
+
+    let output = app.press(&more);
+    assert!(text_position(&output, "Zulu category tag").is_some());
+    let output = app.press("Zulu category tag");
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_some());
+}
+
+#[test]
+fn tagging_from_device_context_menu_creates_assigns_clears_and_deletes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 900.0);
+    app.open_row_tags("Arp");
+    app.press("New tag…");
+    app.edit_title("Groove");
+    app.press("Save tag");
+    app.press("Close");
+
+    let output = app.press("Groove");
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+
+    app.open_row_tags("Arp");
+    app.press_lower("Groove");
+    let output = app.frame(Vec::new());
+    assert!(text_position(&output, "No matching devices.").is_some());
+    assert!(text_position(&output, "Groove").is_some());
+
+    app.press("Groove");
+    app.open_row_tags("Scale");
+    app.press_lower("Groove");
+    let output = app.press("Groove");
+    assert!(text_position(&output, "Scale").is_some());
+    assert!(text_position(&output, "Arp").is_none());
+
+    app.press("Device view options");
+    app.press("Edit Tags");
+    app.press_lower("Groove");
+    let output = app.press("Delete tag…");
+    assert!(text_position(&output, "Delete this tag and clear its assignments?").is_some());
+    app.press("Delete tag");
+    let output = app.press("Close");
+    assert!(text_position(&output, "Groove").is_none());
+    assert!(text_position(&output, "Scale").is_some());
+    assert!(text_position(&output, "Arp").is_some());
+}

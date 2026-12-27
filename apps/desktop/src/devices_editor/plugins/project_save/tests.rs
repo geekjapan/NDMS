@@ -54,7 +54,7 @@ impl Fixture {
             capture: None,
             snapshot: None,
             mcp: None,
-            parameters: Vec::new(),
+            parameters: ParameterCard::default(),
             claims: Vec::new(),
             claim_version: 0,
             keys: Vec::new(),

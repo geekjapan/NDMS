@@ -5,6 +5,7 @@
 use std::ffi::{CStr, c_char};
 
 use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use super::{Owner, Target, aligned_or_null, list, list_mut};
@@ -66,6 +67,7 @@ pub(crate) struct WriteState {
     active: Vec<Write>,
     overrides: Vec<Lane>,
     held_tempo: Option<f64>,
+    tempo_write: Option<TempoWrite>,
     touches: Vec<(TouchTarget, i32)>,
 }
 
@@ -84,6 +86,17 @@ impl WriteState {
         self.overrides
             .retain(|lane| lane.target.kind != tempo::TARGET);
         self.held_tempo = None;
+        self.tempo_write = None;
+    }
+
+    pub(crate) fn tempo_touched(&self) -> bool {
+        self.tempo_write.is_some()
+    }
+
+    pub(crate) fn tempo_written(&self) -> bool {
+        self.tempo_write
+            .as_ref()
+            .is_some_and(|write| !write.points.is_empty())
     }
 
     fn has_tempo_gesture(&self) -> bool {
@@ -98,7 +111,7 @@ impl WriteState {
         document: &ProjectDocument,
         track_ids: &[i32],
     ) -> Result<Option<ProjectDocument>, NotaResult> {
-        if self.active.is_empty() && self.overrides.is_empty() {
+        if self.active.is_empty() && self.overrides.is_empty() && !self.tempo_written() {
             return Ok(None);
         }
         let mut manifest = document.manifest().clone();
@@ -131,6 +144,12 @@ impl WriteState {
                 changed = true;
             }
         }
+        if let Some(write) = &self.tempo_write
+            && !write.points.is_empty()
+        {
+            write.apply(&mut manifest, None)?;
+            changed = true;
+        }
         changed
             .then(|| {
                 document
@@ -139,6 +158,217 @@ impl WriteState {
             })
             .transpose()
     }
+}
+
+#[derive(Clone, Debug)]
+struct TempoWrite {
+    lane: Lane,
+    latch: bool,
+    before: TempoMap,
+    original: Vec<Value>,
+    points: Vec<Value>,
+}
+
+impl TempoWrite {
+    fn apply(&self, manifest: &mut Value, end: Option<f64>) -> Result<TempoMap, NotaResult> {
+        let mut points = self.points.clone();
+        if let Some(end) = end {
+            let last = points.last().ok_or(NotaResult::InvalidArg)?;
+            if end < beat_of(last) {
+                return Err(NotaResult::InvalidArg);
+            }
+            if end - beat_of(last) >= 1e-6 && self.original.iter().any(|point| beat_of(point) > end)
+            {
+                points.push(json!({"beat":end, "value":last["value"], "curve":0.0}));
+            }
+            points.extend(
+                self.original
+                    .iter()
+                    .filter(|point| beat_of(point) > end)
+                    .cloned(),
+            );
+        }
+        let lanes = list_mut(&mut manifest["master"]["automation"])?;
+        if let Some(lane) = lanes.iter_mut().find(|lane| self.lane.matches(lane)) {
+            lane["points"] = Value::Array(points);
+        } else {
+            let mut lane = self.lane.manifest_row();
+            lane["points"] = Value::Array(points);
+            lanes.push(lane);
+        }
+        let map = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
+        tempo::reproject_clip_starts(manifest, &self.before, &map)?;
+        Ok(map)
+    }
+}
+
+pub(crate) fn move_tempo(engine: &mut Engine, bpm: f64) -> Option<Result<(), NotaResult>> {
+    engine.automation_write.tempo_write.as_ref()?;
+    Some(update_tempo(engine, bpm))
+}
+
+fn update_tempo(engine: &mut Engine, bpm: f64) -> Result<(), NotaResult> {
+    if !bpm.is_finite() {
+        return Err(NotaResult::InvalidArg);
+    }
+    // The device worker can pass the published sample while the replacement graph is prepared.
+    // Arrangement takes and scenes likewise retain a separate capture clock.
+    if !engine.playing()
+        || engine.runtime.has_output()
+        || engine.recording.active()
+        || engine.freeze.has_frozen()
+        || engine.freeze.capture_track().is_some()
+        || engine.automation_write.held_tempo.is_some()
+        || engine.document().manifest()["transport"]["loopOn"] == true
+        || crate::transport::count_in_frames(engine) != 0
+        || engine.cached_session_renderer().is_some_and(|renderer| {
+            renderer.active_scene().is_some()
+                || renderer.pending_scene().is_some()
+                || (0..renderer.session_track_count()).any(|track| {
+                    renderer.active_slot(track).is_some() || renderer.pending_slot(track).is_some()
+                })
+        })
+    {
+        return Err(NotaResult::AlreadyRunning);
+    }
+    let beat = engine.position();
+    let rate = engine.sample_rate();
+    let sample = engine.song_sample();
+    if !(0.0..=1e8).contains(&beat) || sample >= (1_u64 << 53) as f64 {
+        return Err(NotaResult::InvalidArg);
+    }
+    let bpm = bpm.clamp(20.0, 300.0);
+    if bpm == engine.tempo_at(beat) {
+        return Ok(());
+    }
+    let mut write = engine
+        .automation_write
+        .tempo_write
+        .clone()
+        .expect("tempo touch");
+    let last = write.points.last().map(beat_of);
+    if let Some(last) = last {
+        if beat < last || beat != last && beat - last < 1e-6 {
+            return Err(NotaResult::InvalidArg);
+        }
+        if beat == last {
+            write.points.pop();
+        } else {
+            write
+                .points
+                .push(json!({"beat":beat, "value":engine.tempo_at(beat), "curve":0.0}));
+        }
+    } else if beat > 0.0 {
+        let original = &write.original;
+        let next = original.partition_point(|point| beat_of(point) < beat);
+        write.points.extend_from_slice(&original[..next]);
+        if let Some(left) = write.points.last_mut() {
+            let earlier = beat_of(left);
+            if beat - earlier < 1e-6 {
+                return Err(NotaResult::InvalidArg);
+            }
+            if let Some(right) = original.get(next) {
+                let fraction = (beat - earlier) / (beat_of(right) - earlier);
+                left["curve"] =
+                    json!(left["curve"].as_f64().unwrap_or_default().clamp(-1.0, 1.0) * fraction);
+            }
+        } else {
+            if beat < 1e-6 || !(20.0..=300.0).contains(&write.before.bpm_at(0.0)) {
+                return Err(NotaResult::InvalidArg);
+            }
+            write
+                .points
+                .push(json!({"beat":0.0, "value":write.before.bpm_at(0.0), "curve":0.0}));
+        }
+        write
+            .points
+            .push(json!({"beat":beat, "value":write.before.bpm_before(beat), "curve":0.0}));
+    }
+    write
+        .points
+        .push(json!({"beat":beat, "value":bpm, "curve":0.0}));
+    let mut trial = engine.document().manifest().clone();
+    let map = write.apply(&mut trial, None)?;
+    // Reject maps whose normalized endpoints cannot represent this sample without a seek.
+    if map.bpm_at(beat) != bpm || (map.sample_at(beat, rate) - sample).abs() > 1e-5 {
+        return Err(NotaResult::InvalidArg);
+    }
+    // Reserve room for the held endpoint as well as the untouched original suffix.
+    let mut completed = engine.document().manifest().clone();
+    let finished = write.apply(&mut completed, Some(beat))?;
+    let raw = tempo::tempo_points(&completed)
+        .and_then(Value::as_array)
+        .ok_or(NotaResult::InvalidArg)?;
+    if raw.len() > write.points.len()
+        && (raw.len() >= 2 * TempoMap::MAX_POINTS
+            || finished.change_beats().count() >= TempoMap::MAX_POINTS)
+    {
+        return Err(NotaResult::InvalidArg);
+    }
+    change_view(engine, |state| state.tempo_write = Some(write))
+}
+
+fn finish_tempo(engine: &mut Engine) -> Result<(), NotaResult> {
+    let Some(write) = engine.automation_write.tempo_write.take() else {
+        return Ok(());
+    };
+    if write.points.is_empty() {
+        return Ok(());
+    }
+    let end = engine.position();
+    let sample = engine.song_sample();
+    let rate = engine.sample_rate();
+    if let Err(err) = engine.commit_tempo_write(|manifest| {
+        let map = write.apply(manifest, Some(end))?;
+        if (map.sample_at(end, rate) - sample).abs() > 1e-5 {
+            return Err(NotaResult::InvalidArg);
+        }
+        Ok(())
+    }) {
+        engine.automation_write.tempo_write = Some(write);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn cancel_tempo(engine: &mut Engine) -> Result<(), NotaResult> {
+    if !engine.automation_write.tempo_written() {
+        engine.automation_write.tempo_write = None;
+        return Ok(());
+    }
+    change_view(engine, |state| state.tempo_write = None)
+}
+
+pub(crate) fn tempo_timeline_changed(before: &Value, after: &Value) -> bool {
+    tempo::tempo_points(before) != tempo::tempo_points(after)
+        || before["sections"] != after["sections"]
+        || before["scenes"] != after["scenes"]
+        || [
+            "bpm",
+            "loopOn",
+            "loopStart",
+            "loopEnd",
+            "meterMarkers",
+            "timeSigNumerator",
+            "timeSigDenominator",
+        ]
+        .into_iter()
+        .any(|field| before["transport"][field] != after["transport"][field])
+        || list(&before["tracks"]).len() != list(&after["tracks"]).len()
+        || list(&before["tracks"])
+            .iter()
+            .zip(list(&after["tracks"]))
+            .any(|(before, after)| {
+                [
+                    "audioClips",
+                    "midiClips",
+                    "takes",
+                    "sessionSlots",
+                    "frozenState",
+                ]
+                .into_iter()
+                .any(|field| before[field] != after[field])
+            })
 }
 
 pub(crate) struct TakeAutomation {
@@ -357,12 +587,16 @@ fn change_view(engine: &mut Engine, edit: impl FnOnce(&mut WriteState)) -> Resul
     if !engine.automation_write.has_tempo_gesture() {
         engine.automation_write.held_tempo = None;
     }
-    let keep_sound = previous
-        .active
-        .iter()
-        .chain(&engine.automation_write.active)
-        .any(|write| write.controller_value.is_some());
-    if let Err(err) = engine.refresh_automation_view(keep_sound) {
+    let keep_sample = previous.tempo_written()
+        || engine.automation_write.tempo_written()
+        || previous.held_tempo.is_some() && engine.automation_write.tempo_touched();
+    let keep_sound = keep_sample
+        || previous
+            .active
+            .iter()
+            .chain(&engine.automation_write.active)
+            .any(|write| write.controller_value.is_some());
+    if let Err(err) = engine.refresh_automation_view_at_clock(keep_sound, keep_sample) {
         engine.automation_write = previous;
         return Err(err);
     }
@@ -384,7 +618,42 @@ fn begin(
         return Ok(());
     }
     let tempo = lane.target.kind == tempo::TARGET;
-    let stopped_tempo = tempo && !engine.published_playing();
+    // The software clock accepts transport commands immediately. Its public readback
+    // intentionally trails those commands until the next callback.
+    let stopped_tempo = tempo
+        && if engine.runtime.has_output() {
+            !engine.published_playing()
+        } else {
+            !engine.playing()
+        };
+    if tempo && engine.automation_write.recording && !stopped_tempo && !engine.runtime.has_output()
+    {
+        if engine.automation_write.tempo_touched() {
+            return Ok(());
+        }
+        let manifest = engine.document().manifest();
+        let before = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
+        let mut original = tempo::tempo_points(manifest)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        sort(&mut original);
+        let touch = TempoWrite {
+            lane,
+            latch,
+            before,
+            original,
+            points: Vec::new(),
+        };
+        if engine.automation_write.overrides.contains(&lane) {
+            return change_view(engine, |state| {
+                state.overrides.retain(|&other| other != lane);
+                state.tempo_write = Some(touch);
+            });
+        }
+        engine.automation_write.tempo_write = Some(touch);
+        return Ok(());
+    }
     let bpm = tempo.then(|| engine.bpm());
     if !engine.automation_write.recording || stopped_tempo {
         let Some((owner, index)) = lane.resolve(engine) else {
@@ -480,6 +749,18 @@ fn render_value(points: &mut [Value], beat: f64, before: f32) -> (f32, f64) {
 }
 
 fn end(engine: &mut Engine, lane: Lane) -> Result<(), NotaResult> {
+    if lane.target.kind == tempo::TARGET && engine.automation_write.tempo_touched() {
+        return if engine
+            .automation_write
+            .tempo_write
+            .as_ref()
+            .is_some_and(|write| !write.latch)
+        {
+            finish_tempo(engine)
+        } else {
+            Ok(())
+        };
+    }
     let Some(index) = engine
         .automation_write
         .active
@@ -514,6 +795,7 @@ fn end(engine: &mut Engine, lane: Lane) -> Result<(), NotaResult> {
 }
 
 pub(crate) fn finish(engine: &mut Engine) -> Result<(), NotaResult> {
+    finish_tempo(engine)?;
     if engine.automation_write.active.is_empty() {
         return Ok(());
     }

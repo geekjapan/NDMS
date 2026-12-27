@@ -58,19 +58,26 @@ impl<'a> Request<'a> {
         session: &'a ProjectSession,
         preview: &'a AutomationPreview,
     ) -> Option<Self> {
-        let automated_track = |track, target| {
-            let index = session.track_index(track)?;
-            let lanes = &session.document().manifest()["tracks"][index]["automation"];
+        let automated = |track, target| {
+            let doc = session.document().manifest();
+            let (node, strip) = if let Some(track) = track {
+                let index = session.track_index(track)?;
+                (NodeId::Track(index), &doc["tracks"][index])
+            } else {
+                (NodeId::Master, &doc["master"])
+            };
             (!session
-                .overridden_automation(Some(track))
-                .any(|lane| lanes[lane]["target"].as_i64().unwrap_or(0) == target))
-            .then_some(NodeId::Track(index))
+                .overridden_automation(track)
+                .any(|lane| strip["automation"][lane]["target"].as_i64().unwrap_or(0) == target))
+            .then_some(node)
         };
         let mixer = match preview.target {
             AutomationTarget::Volume { track } => {
-                Some(MixTarget::Volume(automated_track(track, 0)?))
+                Some(MixTarget::Volume(automated(Some(track), 0)?))
             }
-            AutomationTarget::Pan { track } => Some(MixTarget::Pan(automated_track(track, 1)?)),
+            AutomationTarget::Pan { track } => Some(MixTarget::Pan(automated(Some(track), 1)?)),
+            AutomationTarget::MasterVolume => Some(MixTarget::Volume(NodeId::Master)),
+            AutomationTarget::MasterPan => Some(MixTarget::Pan(automated(None, 1)?)),
             AutomationTarget::MidiController { .. } => None,
             _ => return None,
         };

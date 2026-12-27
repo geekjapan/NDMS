@@ -1061,6 +1061,9 @@ impl Engine {
     }
 
     pub(crate) fn start_runtime(&mut self, restart: bool) -> Result<(), NotaResult> {
+        if self.automation_write.tempo_written() {
+            return Err(NotaResult::AlreadyRunning);
+        }
         if self.runtime.running() && !restart {
             #[cfg(target_os = "linux")]
             if !self.recording.active()
@@ -1098,6 +1101,9 @@ impl Engine {
         &mut self,
         negotiation: OutputNegotiation,
     ) -> Result<(), NotaResult> {
+        if self.automation_write.tempo_written() {
+            return Err(NotaResult::AlreadyRunning);
+        }
         self.check_capture_format(false, Some(f64::from(negotiation.config().sample_rate)))?;
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;

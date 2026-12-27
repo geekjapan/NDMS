@@ -26,6 +26,7 @@ pub(crate) enum DetailPlacement {
 #[serde(default)]
 pub(crate) struct Placement {
     pub(crate) browser: BrowserSide,
+    pub(crate) clip_panel: crate::editor::ClipPanelSide,
     pub(crate) detail: DetailPlacement,
 }
 
@@ -145,6 +146,16 @@ impl Placement {
                 (DetailPlacement::Center, "Center"),
             ] {
                 ui.selectable_value(&mut self.detail, placement, tr(name))
+                    .labelled_by(label.id);
+            }
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label(tr("Clip editor panel"));
+            for (side, name) in [
+                (crate::editor::ClipPanelSide::Left, "Left"),
+                (crate::editor::ClipPanelSide::Right, "Right"),
+            ] {
+                ui.selectable_value(&mut self.clip_panel, side, tr(name))
                     .labelled_by(label.id);
             }
         });

@@ -23,6 +23,7 @@ mod silent;
 mod wasapi;
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
 mod wasapi_format;
+pub use audition::SamplePreview;
 pub use input::{
     Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
     InputProblem, InputRoute, InputStatus, RecordingClock,
@@ -558,7 +559,23 @@ impl Output {
             && self.audition.play(samples, sample_rate)
     }
 
-    /// Stop this output's sample preview without changing its transport or input monitor.
+    /// Start a sample player on this already-open output without changing the song transport.
+    pub fn start_sample_preview(
+        &mut self,
+        samples: audition::Frames,
+        rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Option<SamplePreview> {
+        if self.status().needs_reconnect || !self.is_available() || self.config.is_silent() {
+            return None;
+        }
+        self.audition
+            .start_player(samples, rate, start, repeat, gain)
+    }
+
+    /// Stop a preview started by play_sample_preview without changing the transport or monitor.
     pub fn stop_sample_preview(&mut self) {
         self.audition.stop();
     }
@@ -618,6 +635,7 @@ impl Output {
     }
 
     pub fn control(&mut self) -> &mut Control {
+        self.audition.reclaim();
         &mut self.control
     }
 

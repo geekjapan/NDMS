@@ -65,8 +65,32 @@ pub fn decode_with_metadata(path: &Path) -> Result<DecodedAudio, ImportError> {
 }
 
 fn decode_file_with_metadata(file: File) -> Result<DecodedAudio, ImportError> {
+    decode_bounded(file, usize::MAX, || false)
+}
+
+/// Decode a complete preview with an explicit in-memory frame budget.
+/// The owner can cancel a stale selection between decoded blocks.
+pub fn decode_preview(
+    path: &Path,
+    max_frames: usize,
+    cancelled: impl Fn() -> bool,
+) -> Result<DecodedAudio, ImportError> {
+    decode_bounded(open_file(path)?, max_frames, cancelled)
+}
+
+fn decode_bounded(
+    file: File,
+    max_frames: usize,
+    cancelled: impl Fn() -> bool,
+) -> Result<DecodedAudio, ImportError> {
     let blocks = AudioBlocks::open(file)?;
     let mut metadata = blocks.metadata();
+    if metadata
+        .frames
+        .is_some_and(|count| count > max_frames as u64)
+    {
+        return Err(ImportError::TooLarge);
+    }
     let mut frames = Vec::new();
     if metadata.format == InputFormat::Wav {
         frames
@@ -74,6 +98,12 @@ fn decode_file_with_metadata(file: File) -> Result<DecodedAudio, ImportError> {
             .map_err(|_| ImportError::TooLarge)?;
     }
     metadata.frames = Some(blocks.read(|block| {
+        if cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        if block.frames.len() > max_frames - frames.len() {
+            return Err(ImportError::TooLarge);
+        }
         frames
             .try_reserve(block.frames.len())
             .map_err(|_| ImportError::TooLarge)?;

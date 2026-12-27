@@ -14,11 +14,16 @@ use super::{AUDIO_EXTENSIONS, is_midi, presets::Preset};
 #[serde(default)]
 pub(super) struct Preferences {
     pub(super) roots: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) folder_labels: BTreeMap<PathBuf, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) default_folder: Option<PathBuf>,
     pub(super) favorites: Vec<PathBuf>,
     pub(super) tags: BTreeMap<PathBuf, Vec<String>>,
     pub(super) recent: Vec<PathBuf>,
     pub(super) favorites_only: bool,
     pub(super) show_waveform: Option<bool>,
+    pub(super) sample_player: super::sample_player::Preferences,
     pub(super) warp_loops: Option<bool>,
     pub(super) match_key: bool,
     pub(super) presets: Vec<Preset>,

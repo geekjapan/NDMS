@@ -72,7 +72,7 @@ pub(super) struct Sizing {
     header: f32,
     heights: BTreeMap<TrackId, f32>,
     gesture: Option<Resize>,
-    changed: bool,
+    pub(super) changed: bool,
     managed: bool,
 }
 

@@ -580,6 +580,17 @@ impl PluginBackend for Vst2Unit {
         Ok(())
     }
 
+    fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
+        self.validate_parameter(id, 0.0)?;
+        let display = self.plugin.string(OpCode::GetParameterDisplay, id as i32);
+        let unit = self.plugin.string(OpCode::GetParameterLabel, id as i32);
+        if display.is_empty() || unit.is_empty() {
+            Ok(display)
+        } else {
+            Ok(format!("{display} {unit}"))
+        }
+    }
+
     fn state(&mut self) -> Result<PluginState, PluginError> {
         let mut bytes = STATE_TAG.to_vec();
         bytes.push(u8::from(self.chunks));

@@ -31,6 +31,7 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
         {"pitch":61,"start":1.25,"length":0.5,"velocity":0.8},
         {"pitch":62,"start":2.25,"length":0.5,"velocity":0.8,"articulation":9}
     ]);
+    ctx.enable_accesskit();
     let mut session = ProjectSession::new(source.document().with_manifest(manifest).unwrap());
     let track = session.track_id(0).unwrap();
     let selection = Selection {
@@ -77,13 +78,31 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
             .unwrap_or_else(|| panic!("missing {expected:?}"))
     };
     let initial = frame(&session, vec![]).0;
-    let display = label(&initial, "Display");
-    for pressed in [true, false] {
+    let display = initial
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| {
+            node.label() == Some("Display") && node.supports_action(egui::accesskit::Action::Click)
+        })
+        .unwrap()
+        .0;
+    assert!(
         frame(
             &session,
-            button(display, PointerButton::Primary, pressed, Modifiers::NONE),
-        );
-    }
+            vec![Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    target: display,
+                    action: egui::accesskit::Action::Click,
+                    data: None,
+                }
+            )]
+        )
+        .1
+        .is_empty()
+    );
     let opened = frame(&session, vec![]).0;
     let colours = label(&opened, "Colour by articulation");
     for pressed in [true, false] {
@@ -92,17 +111,6 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
             button(colours, PointerButton::Primary, pressed, Modifiers::NONE),
         );
     }
-    // The display popup remains open after a checkbox change.
-    frame(
-        &session,
-        vec![Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }],
-    );
     let colour_frame = frame(&session, vec![]).0;
     assert!(
         colour_frame

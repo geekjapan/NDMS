@@ -17,12 +17,12 @@ use serde::{Deserialize, Serialize};
 use super::{Entry, theme};
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
-struct Signature {
+pub(super) struct Signature {
     length: u64,
     modified: SystemTime,
 }
 
-fn signature(path: &Path) -> Option<Signature> {
+pub(super) fn signature(path: &Path) -> Option<Signature> {
     if fs::canonicalize(path).ok()? != path {
         return None;
     }

@@ -692,3 +692,341 @@ fn alternate_typing_key_holds_the_same_note_until_both_keys_release() {
         assert_eq!(ui.app.playback.keyboard_pitches(), remaining);
     }
 }
+
+#[test]
+fn f0157_automation_shortcut_toggles_once_in_the_focused_viewport() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let mode = |ui: &DesktopWindows| control(&ui.root, "Automation").1.toggled();
+    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+
+    assert_eq!(mode(&ui), Some(Toggled::False));
+    let arrangement = &mut ui.app.workspace.as_mut().unwrap().arrangement;
+    arrangement.focus_track_headers(&ui.ctx);
+    assert!(arrangement.headers_focused(&ui.ctx));
+    ui.shortcut(ROOT, Key::A, chord);
+    assert_eq!(mode(&ui), Some(Toggled::True));
+    ui.shortcut(clip_id(), Key::A, chord);
+    assert_eq!(mode(&ui), Some(Toggled::False));
+    ui.control(mixer_id(), "Dock mixer", AccessAction::Focus, None);
+    let dock = ui.inspect(mixer_id(), |out| control(out, "Dock mixer").0);
+    ui.frame(raw(mixer_id(), true, vec![key(Key::A, chord)]));
+    assert!(
+        ui.root.viewport_output[&ROOT]
+            .commands
+            .iter()
+            .all(|command| !matches!(command, egui::ViewportCommand::Focus))
+    );
+    ui.idle(mixer_id());
+    assert_eq!(mode(&ui), Some(Toggled::True));
+    ui.inspect(mixer_id(), |out| {
+        assert_eq!(
+            out.platform_output.accesskit_update.as_ref().unwrap().focus,
+            dock
+        );
+    });
+
+    ui.click(ROOT, "Automation");
+    assert_eq!(mode(&ui), Some(Toggled::False));
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = ui
+        .children
+        .borrow()
+        .output
+        .keys()
+        .copied()
+        .find(|id| *id != mixer_id() && *id != clip_id())
+        .unwrap();
+    ui.shortcut(device, Key::A, chord);
+    assert_eq!(mode(&ui), Some(Toggled::True));
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f0157_automation_rebinds_yield_to_editing_and_unfocused_windows() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts": {
+            "view.automation": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F4),
+        },
+        "alternate_shortcuts": {
+            "view.automation": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6),
+        },
+    }))
+    .unwrap();
+    let mode = |ui: &DesktopWindows| control(&ui.root, "Automation").1.toggled();
+    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+
+    for viewport in [ROOT, mixer_id(), clip_id()] {
+        ui.shortcut(viewport, Key::A, chord);
+        assert_eq!(mode(&ui), Some(Toggled::False));
+        ui.shortcut(viewport, Key::F4, Modifiers::NONE);
+        assert_eq!(mode(&ui), Some(Toggled::True));
+        ui.shortcut(viewport, Key::F4, Modifiers::NONE);
+        assert_eq!(mode(&ui), Some(Toggled::True));
+        ui.shortcut(viewport, Key::F6, Modifiers::NONE);
+        assert_eq!(mode(&ui), Some(Toggled::False));
+    }
+
+    let release = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(raw(
+        mixer_id(),
+        false,
+        vec![Event::WindowFocused(false), key(Key::F4, Modifiers::NONE)],
+    ));
+    ui.idle(ROOT);
+    assert_eq!(mode(&ui), Some(Toggled::False));
+
+    for (viewport, control_name) in [
+        (ROOT, "Playhead beat"),
+        (mixer_id(), "Keys gain, linear multiplier value"),
+    ] {
+        ui.click(viewport, control_name);
+        ui.frame(raw(
+            viewport,
+            true,
+            vec![
+                Event::Text("1.25".into()),
+                release(Key::F4),
+                key(Key::F4, Modifiers::NONE),
+            ],
+        ));
+        ui.shortcut(viewport, Key::Enter, Modifiers::NONE);
+        assert_eq!(mode(&ui), Some(Toggled::False));
+        ui.inspect(viewport, |out| {
+            assert_eq!(control(out, control_name).1.numeric_value(), Some(1.25));
+        });
+    }
+
+    ui.frame(raw(
+        clip_id(),
+        true,
+        vec![
+            Event::Ime(egui::ImeEvent::Preedit("あ".into())),
+            release(Key::F6),
+            key(Key::F6, Modifiers::NONE),
+        ],
+    ));
+    ui.idle(clip_id());
+    assert_eq!(mode(&ui), Some(Toggled::False));
+
+    ui.app.settings.open();
+    for viewport in [ROOT, mixer_id()] {
+        ui.frame(raw(
+            viewport,
+            true,
+            vec![release(Key::F6), key(Key::F6, Modifiers::NONE)],
+        ));
+        ui.idle(viewport);
+        assert_eq!(mode(&ui), Some(Toggled::False));
+    }
+}
+
+#[test]
+fn f0157_palette_executes_automation_and_returns_focus() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.idle(ROOT);
+    ui.control(ROOT, "Automation", AccessAction::Focus, None);
+    let prior = control(&ui.root, "Automation").0;
+    let focus = |ui: &DesktopWindows| {
+        ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus
+    };
+    assert_eq!(focus(&ui), prior);
+    ui.shortcut(ROOT, Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_ne!(focus(&ui), prior);
+    ui.frame(raw(ROOT, true, vec![Event::Text("envelopes".into())]));
+    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+    let label = format!(
+        "Toggle automation mode   ·   View {}",
+        ui.ctx
+            .format_shortcut(&egui::KeyboardShortcut::new(chord, Key::A))
+    );
+    assert!(!control(&ui.root, &label).1.is_disabled());
+    for viewport in [ROOT, mixer_id()] {
+        ui.shortcut(viewport, Key::A, chord);
+        assert_eq!(
+            control(&ui.root, "Automation").1.toggled(),
+            Some(Toggled::False)
+        );
+    }
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    assert_eq!(
+        control(&ui.root, "Automation").1.toggled(),
+        Some(Toggled::True)
+    );
+    assert_eq!(focus(&ui), prior);
+}
+
+#[test]
+fn f0661_layout_moves_the_panel_live_in_the_detached_editor_and_persists_after_docking() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "MIDI clip");
+    ui.click(ROOT, "Open clip editor");
+    let notes_x = |out: &FullOutput| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Notes") && node.supports_action(AccessAction::Click))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .expect("Notes rail control")
+            .x0
+    };
+    let left_in_dock = notes_x(&ui.root);
+    ui.click(ROOT, "Float");
+    let left_in_window = ui.inspect(clip_id(), notes_x);
+
+    ui.app.settings.open();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Layout");
+    let text_position = |label: &str, y: Option<f32>| {
+        ui.root
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text)
+                    if text.galley.text() == label
+                        && y.is_none_or(|expected| {
+                            (text.visual_bounding_rect().center().y - expected).abs() < 6.0
+                        }) =>
+                {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label} in Layout"))
+    };
+    let y = text_position("Clip editor panel", None).y;
+    let right = text_position("Right", Some(y));
+    for pressed in [true, false] {
+        ui.frame(raw(
+            ROOT,
+            true,
+            vec![
+                Event::PointerMoved(right),
+                Event::PointerButton {
+                    pos: right,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    ui.idle(ROOT);
+    assert!(ui.inspect(clip_id(), notes_x) > left_in_window + 400.0);
+    ui.click(ROOT, "Apply");
+    ui.control(clip_id(), "Dock clip editor", AccessAction::Click, None);
+    ui.idle(ROOT);
+    assert!(notes_x(&ui.root) > left_in_dock + 400.0);
+
+    ui.click(ROOT, "Side panel");
+    let mut storage = std::collections::BTreeMap::new();
+    struct PreferencesStorage<'a>(&'a mut BTreeMap<String, String>);
+    impl eframe::Storage for PreferencesStorage<'_> {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn flush(&mut self) {}
+    }
+    let mut storage = PreferencesStorage(&mut storage);
+    eframe::App::save(&mut ui.app, &mut storage);
+    ui.app.settings.current = crate::settings::Preferences::load(Some(&storage));
+    ui.idle(ROOT);
+    assert!(
+        !ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Notes"))
+    );
+    ui.click(ROOT, "Side panel");
+    assert!(notes_x(&ui.root) > left_in_dock + 400.0);
+}
+
+#[test]
+fn f0661_detached_audio_uses_the_same_side_and_reversal_undo_as_the_dock() {
+    const SAMPLE: &str = "samples/synthetic-panel.wav";
+    let mut ui = DesktopWindows::new();
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "bpm": 120.0,
+            "tracks": [{
+                "type": 0, "name": "Sample",
+                "audioClips": [{"sample": SAMPLE, "startBeat": 0, "lengthFrames": 48000}]
+            }]
+        }))
+        .unwrap();
+    ui.app.replace(document, &ui.ctx);
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    workspace.assets = crate::song::Assets::empty(false);
+    workspace.assets.waveforms.insert(
+        SAMPLE.into(),
+        Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.1, 0.2]; 48_000],
+            },
+        ))),
+    );
+    workspace.song = crate::song::Song::read(&workspace.session, &workspace.assets);
+    workspace.arrangement.selection = Some(crate::arrangement::Selection {
+        track: workspace.session.track_id(0).unwrap(),
+        clip: Some(0),
+    });
+    ui.app.editor_visible = true;
+    ui.app.settings.current.dock_placement.clip_panel = crate::editor::ClipPanelSide::Right;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Float");
+    ui.inspect(clip_id(), |out| {
+        let playback = control(out, "Playback").1.bounds().unwrap();
+        let waveform = control(out, "Audio waveform split position")
+            .1
+            .bounds()
+            .unwrap();
+        assert!(playback.x0 > waveform.x1);
+    });
+    ui.click(clip_id(), "Playback");
+    ui.click(clip_id(), "Reverse");
+    let reversed = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["audioClips"][0]["reversed"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    assert!(reversed(&ui));
+    ui.shortcut(clip_id(), Key::Z, Modifiers::COMMAND);
+    assert!(!reversed(&ui));
+}

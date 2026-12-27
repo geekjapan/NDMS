@@ -465,8 +465,20 @@ impl IEditControllerTrait for Gain {
         info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
         kResultOk
     }
-    unsafe fn getParamStringByValue(&self, _: ParamID, _: f64, _: *mut String128) -> tresult {
-        kNotImplemented
+    unsafe fn getParamStringByValue(
+        &self,
+        id: ParamID,
+        value: f64,
+        text: *mut String128,
+    ) -> tresult {
+        if id != 0 {
+            return kNotImplemented;
+        }
+        let Some(text) = (unsafe { text.as_mut() }) else {
+            return kInvalidArgument;
+        };
+        utf16(text, &format!("{:.0} %", 100.0 * value));
+        kResultOk
     }
     unsafe fn getParamValueByString(&self, _: ParamID, _: *mut TChar, _: *mut f64) -> tresult {
         kNotImplemented

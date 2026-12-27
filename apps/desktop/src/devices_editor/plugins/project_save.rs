@@ -83,7 +83,7 @@ impl crate::devices_editor::DeviceEditor {
         }
         if matches!(
             editor.phase,
-            Phase::Opening | Phase::Saving | Phase::Closing
+            Phase::Opening | Phase::Saving | Phase::Closing | Phase::ClosingWindow
         ) || editor.capture.is_some()
             || editor.mcp.is_some()
         {

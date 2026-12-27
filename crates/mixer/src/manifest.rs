@@ -434,12 +434,13 @@ pub(crate) fn track_automation(doc: &Value, target: MixTarget) -> Result<Automat
         MixTarget::Volume(id) => (id, 0),
         MixTarget::Pan(id) => (id, 1),
     };
-    let NodeId::Track(index) = id else {
-        return invalid("track automation target");
+    let track = match id {
+        NodeId::Master if target == 0 => return read_curve(doc, "masterVolumeAutomation"),
+        NodeId::Master => &doc["master"],
+        NodeId::Track(index) => list(doc, "tracks")?
+            .get(index)
+            .ok_or_else(|| MixerError::InvalidSetting("track automation target".into()))?,
     };
-    let track = list(doc, "tracks")?
-        .get(index)
-        .ok_or_else(|| MixerError::InvalidSetting("track automation target".into()))?;
     let mut curve = Automation::default();
     for lane in list(track, "automation")? {
         if setting::<i64>(lane, "target", 0)? == target {

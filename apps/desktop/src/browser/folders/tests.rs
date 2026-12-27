@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::super::{BrowserTarget, Mode};
+use super::*;
+use eframe::egui::{Event, FullOutput, RawInput, Rect, accesskit, pos2, vec2};
+use ndms_project::ProjectDocument;
+use ndms_session::ProjectSession;
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+struct Browser {
+    ctx: Context,
+    state: BrowserState,
+    session: ProjectSession,
+}
+
+impl Browser {
+    fn open(path: &Path, tab: Tab) -> Self {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut state = BrowserState::default();
+        state.configure(Some(path.to_owned()));
+        state.tab = tab;
+        Self {
+            ctx,
+            state,
+            session: ProjectSession::new(ProjectDocument::new()),
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.draw(RawInput {
+            events,
+            ..RawInput::default()
+        })
+    }
+
+    fn draw(&mut self, mut input: RawInput) -> FullOutput {
+        input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0)));
+        let frame = self.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                self.state.show_with_target(
+                    ui,
+                    BrowserTarget {
+                        session: &self.session,
+                        selected_track: None,
+                        plugins: &[],
+                        master_selected: false,
+                        blocked: false,
+                    },
+                    0.0,
+                );
+            });
+        });
+        self.state
+            .pump(&self.ctx, &mut self.session, None, 0.0)
+            .unwrap();
+        frame
+    }
+
+    fn click(&mut self, frame: &FullOutput, label: &str, occurrence: usize) -> FullOutput {
+        let mut actions = frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.label() == Some(label)
+                    && !node.is_disabled()
+                    && node.supports_action(accesskit::Action::Click)
+            })
+            .collect::<Vec<_>>();
+        actions.sort_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0));
+        let target = actions
+            .get(occurrence)
+            .unwrap_or_else(|| panic!("Missing action {label}"))
+            .0;
+        self.frame(vec![Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target,
+                data: None,
+            },
+        )])
+    }
+
+    fn wait_for_scans(&mut self) {
+        self.frame(Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.state.scans.is_empty() {
+            assert!(Instant::now() < deadline, "sample folder scan timed out");
+            std::thread::sleep(Duration::from_millis(2));
+            self.frame(Vec::new());
+        }
+    }
+
+    fn drop_folders(&mut self, paths: &[&Path]) {
+        self.draw(RawInput {
+            events: vec![Event::PointerMoved(pos2(200.0, 90.0))],
+            dropped_files: paths
+                .iter()
+                .map(|path| egui::DroppedFile {
+                    path: Some(path.to_path_buf()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+}
+
+fn has_label(output: &FullOutput, label: &str) -> bool {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label().or(node.value()) == Some(label))
+}
+
+fn folder(path: &Path, name: &str) -> PathBuf {
+    let path = path.join(name);
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+#[test]
+fn f1775_folder_labels_defaults_and_removal_persist_through_browser_controls() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let a = folder(&root, "Drums");
+    let b = folder(&root, "Loops");
+    let sample = b.join("Retained.mid");
+    fs::write(&sample, []).unwrap();
+    let state = root.join("state");
+    let mut browser = Browser::open(&state, Tab::Files);
+    browser.frame(Vec::new());
+    browser.drop_folders(&[&a, &b]);
+    browser.wait_for_scans();
+    assert_eq!(browser.state.preferences.roots, [a.clone(), b.clone()]);
+
+    let frame = browser.frame(Vec::new());
+    browser.click(&frame, "Settings", 0);
+    let frame = browser.frame(Vec::new());
+    assert!(has_label(&frame, "Drums"));
+    browser.click(&frame, "Rename", 1);
+    let frame = browser.frame(Vec::new());
+    assert!(has_label(&frame, "Folder display name"));
+    let frame = browser.frame(vec![Event::Text("  素材 Loops  ".into())]);
+    browser.click(&frame, "Save name", 0);
+    let frame = browser.frame(Vec::new());
+    assert!(has_label(&frame, "素材 Loops"));
+    browser.click(&frame, "Set as default", 0);
+
+    let mut reopened = Browser::open(&state, Tab::Files);
+    reopened.wait_for_scans();
+    let frame = reopened.frame(Vec::new());
+    assert!(has_label(&frame, "素材 Loops"));
+    reopened.state.query = "素材".into();
+    assert!(has_label(&reopened.frame(Vec::new()), "素材 Loops"));
+    reopened.state.query = "Loops".into();
+    assert!(has_label(&reopened.frame(Vec::new()), "素材 Loops"));
+    reopened.state.query.clear();
+    let frame = reopened.frame(Vec::new());
+    reopened.click(&frame, "Browse", 0);
+    assert!(matches!(reopened.state.files.mode, Mode::Browse));
+    assert_eq!(reopened.state.files.location.as_ref(), Some(&b));
+    let frame = reopened.frame(Vec::new());
+    reopened.click(&frame, "Approved folders", 0);
+    assert!(reopened.state.files.location.is_none());
+    let frame = reopened.frame(Vec::new());
+    reopened.click(&frame, "Home", 0);
+    assert_eq!(reopened.state.files.location.as_ref(), Some(&b));
+
+    let frame = reopened.frame(Vec::new());
+    reopened.click(&frame, "Settings", 0);
+    let frame = reopened.frame(Vec::new());
+    reopened.click(&frame, "Remove from browser", 1);
+    let reread = Browser::open(&state, Tab::Settings);
+    assert_eq!(reread.state.preferences.roots, [a]);
+    assert!(!reread.state.in_approved_folder(&sample));
+    assert!(sample.is_file());
+}
+
+#[test]
+fn f1775_new_folders_reject_canonical_duplicates_and_overlap_in_both_directions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let drums = folder(&root, "Drums");
+    let subset = folder(&drums, "Live");
+    let sibling = folder(&root, "Drums2");
+    let mut browser = Browser::open(&root.join("state"), Tab::Settings);
+    let add = |browser: &mut Browser, path: &Path| browser.state.approve_folder(&browser.ctx, path);
+    #[cfg(unix)]
+    {
+        let directory_alias = root.join("Alias");
+        std::os::unix::fs::symlink(&drums, &directory_alias).unwrap();
+        add(&mut browser, &directory_alias).unwrap();
+        assert!(
+            add(&mut browser, &directory_alias)
+                .unwrap_err()
+                .contains("already registered")
+        );
+    }
+    #[cfg(not(unix))]
+    add(&mut browser, &drums).unwrap();
+    assert!(
+        add(&mut browser, &drums)
+            .unwrap_err()
+            .contains("already registered")
+    );
+    assert!(add(&mut browser, &subset).unwrap_err().contains("inside"));
+    assert!(add(&mut browser, &root).unwrap_err().contains("contains"));
+    assert!(add(&mut browser, &drums.join("missing")).is_err());
+    add(&mut browser, &sibling).unwrap();
+    browser.wait_for_scans();
+    assert_eq!(browser.state.preferences.roots, [drums, sibling]);
+    assert!(!browser.state.in_approved_folder(&root));
+}
+
+#[test]
+fn f1775_legacy_roots_are_kept_and_overlap_and_unavailability_are_visible() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let a = folder(&root, "Drums");
+    let b = folder(&a, "Nested");
+    let missing = root.join("Disconnected");
+    let sample = b.join("Retained.mid");
+    fs::write(&sample, []).unwrap();
+    let state = root.join("state");
+    let settings = state.join("browser/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = serde_json::to_vec_pretty(&json!({
+        "roots": [&a, &a, &b, &missing],
+        "favorites": [&sample],
+    }))
+    .unwrap();
+    fs::write(&settings, &original).unwrap();
+
+    let mut browser = Browser::open(&state, Tab::Settings);
+    browser.wait_for_scans();
+    let frame = browser.frame(Vec::new());
+    assert!(has_label(
+        &frame,
+        "Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk."
+    ));
+    assert!(has_label(&frame, "Disconnected (Unavailable)"));
+    assert_eq!(browser.state.default_folder(), Some(&a));
+    assert_eq!(fs::read(&settings).unwrap(), original);
+    assert_eq!(
+        browser.state.preferences.roots,
+        [a.clone(), a.clone(), b.clone(), missing.clone()]
+    );
+
+    browser.click(&frame, "Remove from browser", 0);
+    let frame = browser.frame(Vec::new());
+    browser.click(&frame, "Remove from browser", 1);
+    let frame = browser.frame(Vec::new());
+    assert!(!has_label(
+        &frame,
+        "Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk."
+    ));
+    let restored = Preferences::load(&settings).unwrap();
+    assert_eq!(restored.roots, [a, missing.clone()]);
+    assert_eq!(restored.favorites, std::slice::from_ref(&sample));
+    assert!(sample.is_file());
+
+    fs::create_dir(&missing).unwrap();
+    browser.click(&frame, "Rescan", 0);
+    browser.wait_for_scans();
+    assert!(has_label(&browser.frame(Vec::new()), "Disconnected"));
+}
+
+#[test]
+fn f1775_reveal_requires_an_existing_canonical_directory_and_passes_literal_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = folder(&root, "Drums & loops");
+    let command = reveal_command(&path).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("-R"), path.as_os_str()]
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(command.get_program(), "xdg-open");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [path.as_os_str()]);
+    }
+    #[cfg(windows)]
+    {
+        assert!(Path::new(command.get_program()).ends_with("explorer.exe"));
+        assert_eq!(command.get_args().count(), 1);
+    }
+    let file = path.join("file");
+    fs::write(&file, []).unwrap();
+    assert!(reveal_command(&file).is_err());
+    assert!(reveal_command(&path.join("missing")).is_err());
+    #[cfg(unix)]
+    {
+        let alias = root.join("Alias");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(reveal_command(&alias).is_err());
+    }
+}

@@ -20,6 +20,8 @@ struct SavedLayout {
     version: u32,
     header_width: f32,
     track_heights: Vec<SavedHeight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automation_shown: Option<Vec<i64>>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -34,6 +36,7 @@ struct SavedHeight {
 impl Arrangement {
     pub(crate) fn load_layout(&mut self, root: &Path, song: &Song) {
         self.sizing = Sizing::default();
+        self.restore_lanes(song, None);
         match read(root, SIDECAR) {
             Ok(Some(bytes)) => {
                 if let Ok(layout) = parse(&bytes) {
@@ -48,17 +51,16 @@ impl Arrangement {
                                 .insert(track.id, row.height.clamp(MIN_ROW, MAX_ROW));
                         }
                     }
+                    let shown = layout
+                        .automation_shown
+                        .or_else(|| legacy_layout(root).as_ref().and_then(legacy_shown));
+                    self.restore_lanes(song, shown.as_deref());
                     self.sizing.managed = true;
                 }
             }
             Ok(None) => {
-                if let Ok(Some(bytes)) = read(root, LEGACY)
-                    && let Ok(legacy) = serde_json::from_slice::<Value>(&bytes)
-                    && legacy.is_object()
-                    && legacy
-                        .get("version")
-                        .is_none_or(|value| value.as_u64() == Some(1))
-                {
+                if let Some(legacy) = legacy_layout(root) {
+                    self.restore_lanes(song, legacy_shown(&legacy).as_deref());
                     if let Some(width) = legacy["headerWidth"].as_f64() {
                         self.sizing.header =
                             width.round().clamp(MIN_HEADER.into(), MAX_HEADER.into()) as f32;
@@ -92,6 +94,7 @@ impl Arrangement {
         let layout = SavedLayout {
             version: 1,
             header_width: self.sizing.header,
+            automation_shown: self.saved_lanes(song),
             track_heights: song
                 .tracks
                 .iter()
@@ -133,6 +136,24 @@ impl Arrangement {
         self.sizing.managed = true;
         Ok(())
     }
+}
+
+fn legacy_layout(root: &Path) -> Option<Value> {
+    let bytes = read(root, LEGACY).ok()??;
+    let legacy: Value = serde_json::from_slice(&bytes).ok()?;
+    (legacy.is_object()
+        && legacy
+            .get("version")
+            .is_none_or(|value| value.as_u64() == Some(1)))
+    .then_some(legacy)
+}
+
+fn legacy_shown(legacy: &Value) -> Option<Vec<i64>> {
+    legacy["automationShown"]
+        .as_array()?
+        .iter()
+        .map(Value::as_i64)
+        .collect()
 }
 
 fn read(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {

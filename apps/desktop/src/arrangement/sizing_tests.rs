@@ -294,3 +294,38 @@ fn f0170_scrolls_past_mixed_heights_and_selects_the_visible_track() {
     let top = ui.frame(vec![]);
     assert_eq!(lane(&top, "Channel 1"), lane(&grown, "Channel 1"));
 }
+
+#[test]
+fn f1006_v1_layout_keeps_sizing_and_imports_only_missing_lane_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().canonicalize().unwrap().join("Legacy.nota");
+    let mut ui = bare();
+    let saved = ui.workspace();
+    let track = &saved.song.tracks[0];
+    ndms_storage::save_as(saved.session.document(), &bundle).unwrap();
+    std::fs::write(
+        bundle.join("track-view.json"),
+        br#"{"automationShown":[-1],"headerWidth":220,"trackHeights":[{"index":0,"height":54}]}"#,
+    )
+    .unwrap();
+    let mut layout = json!({
+        "version": 1,
+        "headerWidth": 280,
+        "trackHeights": [{"index": 0, "title": track.title, "kind": track.kind, "height": 110}]
+    });
+    let sidecar = bundle.join("ndms-arrangement-layout.json");
+    for shown in [vec![-1], vec![]] {
+        std::fs::write(&sidecar, serde_json::to_vec(&layout).unwrap()).unwrap();
+        let doc = ProjectDocument::open(&bundle).unwrap();
+        ui.app.workspace = Some(Workspace::new(doc, &ui.ctx, false));
+        let frame = ui.frame(vec![]);
+        assert_eq!(lane(&frame, "Lead").left(), 280.);
+        assert_eq!(lane(&frame, "Lead").height(), 110.);
+        let reopened = ui.workspace();
+        assert_eq!(
+            reopened.arrangement.saved_lanes(&reopened.song),
+            Some(shown)
+        );
+        layout["automationShown"] = json!([]);
+    }
+}

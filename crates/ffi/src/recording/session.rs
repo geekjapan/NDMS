@@ -140,6 +140,9 @@ fn start_request(
     retry: bool,
 ) -> Result<bool, NotaResult> {
     let index = session::locate(engine, track, scene)?;
+    if engine.automation_write.tempo_written() {
+        return Err(NotaResult::AlreadyRunning);
+    }
     let track_kind = engine.document().manifest()["tracks"][index]["type"]
         .as_u64()
         .unwrap_or(0);

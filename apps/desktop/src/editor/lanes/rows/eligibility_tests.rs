@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_engine::Renderer;
+use ndms_project::ProjectDocument;
+use ndms_session::AutomationPoint;
+use serde_json::json;
+
+use super::*;
+use crate::song::{Assets, Song};
+
+const PATTERN_TARGET: Address = Address(2, 0, 16);
+const PATTERN_RETRIG: Address = Address(2, 0, 24);
+const PATTERN_OUT: Address = Address(2, 0, 27);
+
+fn session(track: Value) -> ProjectSession {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([track]);
+    ProjectSession::new(doc.with_manifest(manifest).unwrap())
+}
+
+fn shutter(retrig: bool, automation: Value) -> ProjectSession {
+    let mut params = DeviceKind::Audio.builtin_parameter_defaults(19).unwrap();
+    params[24] = if retrig { 1. } else { 0. };
+    session(json!({
+        "type":0, "devices":[{"builtinKind":19,"params":params}], "automation":automation,
+    }))
+}
+
+fn song(session: &ProjectSession) -> Song {
+    Song::read(session, &Assets::empty(false))
+}
+
+fn add_point(session: &mut ProjectSession, target: AutomationTarget, value: f64) {
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetAutomationPoint {
+                target,
+                beat: 1.,
+                point: Some(AutomationPoint { value, curve: 0. }),
+            }],
+        )
+        .unwrap();
+}
+
+#[test]
+fn shutter_picker_offers_renderable_edits_with_retrig_disabled() {
+    let mut session = shutter(false, json!([]));
+    let song = song(&session);
+    let owner = Owner::new(&session, song.tracks.first());
+    let controls: Vec<_> = owner.controls(DeviceKind::Audio, 0).collect();
+    let (_, target) = controls
+        .iter()
+        .find(|(key, _)| *key == PATTERN_TARGET)
+        .unwrap();
+    assert_eq!(target.name, "Pattern Target");
+    assert!(
+        !controls
+            .iter()
+            .any(|(key, _)| [PATTERN_RETRIG, PATTERN_OUT].contains(key))
+    );
+
+    let target = target.lane.target;
+    add_point(&mut session, target, 0.5);
+    Renderer::prepare(session.document(), 48_000).unwrap();
+}
+
+#[test]
+fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
+    let mut session = shutter(
+        false,
+        json!([{
+            "target":2, "deviceIndex":0, "paramIndex":16,
+            "points":[{"beat":1.,"value":0.5,"curve":0.}],
+        }]),
+    );
+    let song = song(&session);
+    let track = song.tracks.first();
+    let device = session
+        .device_id(track.unwrap().id, DeviceKind::Audio, 0)
+        .unwrap();
+    let mut lanes = ArrangementLanes::default();
+    lanes.begin(&session);
+    let owner = Owner::new(&session, track);
+    let row = lanes.rows.entry(owner.id()).or_default();
+    assert_eq!(row.parameter(&owner), PATTERN_TARGET);
+    assert!(row.resolve(&owner, PATTERN_TARGET).is_some());
+
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 24,
+                value: 1.,
+            }],
+        )
+        .unwrap();
+    let error = Renderer::prepare(session.document(), 48_000).err().unwrap();
+    assert!(error.to_string().contains("effect parameter 16 automation"));
+    lanes.begin(&session);
+    let owner = Owner::new(&session, track);
+    let row = lanes.rows.get_mut(&owner.id()).unwrap();
+    assert!(row.resolve(&owner, PATTERN_TARGET).is_none());
+    assert!(
+        !owner
+            .controls(DeviceKind::Audio, 0)
+            .any(|(key, _)| key == PATTERN_TARGET)
+    );
+    assert_eq!(owner.points(PATTERN_TARGET).unwrap().len(), 1);
+
+    session.undo(session.stamp()).unwrap();
+    lanes.begin(&session);
+    let owner = Owner::new(&session, track);
+    assert!(
+        lanes
+            .rows
+            .get_mut(&owner.id())
+            .unwrap()
+            .resolve(&owner, PATTERN_TARGET)
+            .is_some()
+    );
+    Renderer::prepare(session.document(), 48_000).unwrap();
+
+    session.replace(shutter(true, json!([])).document().clone());
+    lanes.begin(&session);
+    let replaced = self::song(&session);
+    let owner = Owner::new(&session, replaced.tracks.first());
+    assert!(
+        lanes
+            .rows
+            .entry(owner.id())
+            .or_default()
+            .resolve(&owner, PATTERN_TARGET)
+            .is_none()
+    );
+}
+
+#[test]
+fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
+    let mut session = session(json!({
+        "type":1, "instrument":{"kind":0}, "midiEffects":[{"kind":1}],
+    }));
+    let song = song(&session);
+    let track = song.tracks.first();
+    let owner = Owner::new(&session, track);
+    let device = session
+        .device_id(track.unwrap().id, DeviceKind::Midi, 0)
+        .unwrap();
+    let mut unsupported = ProjectSession::new(session.document().clone());
+    let unsupported_device = unsupported
+        .device_id(unsupported.track_id(0).unwrap(), DeviceKind::Midi, 0)
+        .unwrap();
+    add_point(
+        &mut unsupported,
+        AutomationTarget::Device {
+            device: unsupported_device,
+            param: 6,
+        },
+        0.5,
+    );
+    let error = Renderer::prepare(unsupported.document(), 48_000)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("MIDI effect automation parameter")
+    );
+
+    let controls: Vec<_> = owner.controls(DeviceKind::Midi, 0).collect();
+    assert!(!controls.iter().any(|(_, control)| control.name == "Strum"));
+    let (_, voice) = controls
+        .iter()
+        .find(|(_, control)| control.name == "Voice 1")
+        .unwrap();
+    assert_eq!(
+        voice.lane.target,
+        AutomationTarget::Device { device, param: 0 }
+    );
+    let target = voice.lane.target;
+    add_point(&mut session, target, 0.5);
+    Renderer::prepare(session.document(), 48_000).unwrap();
+}
+
+#[test]
+fn twin_picker_omits_numeric_instrument_lanes_the_renderer_rejects() {
+    let session = session(json!({"type":1, "instrument":{"kind":18}}));
+    Renderer::prepare(session.document(), 48_000).unwrap();
+    let song = song(&session);
+    let owner = Owner::new(&session, song.tracks.first());
+    let mut unsupported = ProjectSession::new(session.document().clone());
+    let device = unsupported
+        .device_id(unsupported.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let pad_x = ndms_instruments::twin_authoring::twin_parameter_index("padx").unwrap();
+    add_point(
+        &mut unsupported,
+        AutomationTarget::Device {
+            device,
+            param: pad_x,
+        },
+        0.8,
+    );
+    let error = Renderer::prepare(unsupported.document(), 48_000)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("instrument automation"));
+
+    assert!(owner.controls(DeviceKind::Instrument, 0).next().is_none());
+}

@@ -348,7 +348,20 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
         })
         .max_by(|a, b| a.x.total_cmp(&b.x))
         .expect("clip editor's release handle");
-    let destination = release - vec2(76.0, 0.0);
+    let waveform = opened
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.label() == Some("Audio waveform split position"))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .unwrap();
+    let destination = release - vec2((waveform.width() as f32 - 10.0) * 0.1, 0.0);
     assert!(
         draw_editor(vec![Event::PointerMoved(release), button(release, true)])
             .1

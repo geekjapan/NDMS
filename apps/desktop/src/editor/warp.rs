@@ -46,7 +46,7 @@ pub(super) fn controls(
         enabled,
     );
     let mode = ClipWarpMode::from_clip(target.data).ok();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut warp = enabled;
         if ui
             .add_enabled(
@@ -453,6 +453,29 @@ mod tests {
                 .unwrap()
                 .frames
         };
+        let (screen, _) = frame(&session, vec![]);
+        let warp = screen
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| {
+                node.label() == Some("Warp") && node.supports_action(egui::accesskit::Action::Click)
+            })
+            .expect("Warp section")
+            .0;
+        let (_, edits) = frame(
+            &session,
+            vec![Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target: warp,
+                    data: None,
+                },
+            )],
+        );
+        assert!(edits.is_empty());
         for (code, mode) in ClipWarpMode::ALL.into_iter().enumerate() {
             let name = MODE_LABELS[code];
             if code != 0 {

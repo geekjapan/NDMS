@@ -177,14 +177,12 @@ impl Generate {
         self.cancel();
     }
 
-    pub(in crate::editor) fn toggle(&mut self, ui: &mut Ui) {
-        if ui.selectable_label(self.open, "Generate").clicked() {
-            if self.open {
-                self.close();
-            } else {
-                self.open = true;
-            }
-        }
+    pub(in crate::editor) fn open(&mut self) {
+        self.open = true;
+    }
+
+    pub(in crate::editor) fn is_open(&self) -> bool {
+        self.open
     }
 
     pub(in crate::editor) fn active(&self) -> bool {
@@ -267,58 +265,82 @@ impl Generate {
                 self.tool = None;
                 self.cancel();
             }
-            egui::ComboBox::from_id_salt("generate-tool")
-                .selected_text(
-                    self.tool
-                        .map_or("Choose tool", |index| catalog::TOOLS[index].name),
-                )
-                .show_ui(ui, |ui| {
-                    for (index, tool) in catalog::TOOLS.iter().enumerate() {
-                        if tool.generator == self.generator
-                            && ui
-                                .selectable_value(&mut self.tool, Some(index), tool.name)
-                                .on_hover_text(tool.tooltip)
-                                .clicked()
-                        {
-                            changed = true;
-                            ui.close();
-                        }
+        });
+        egui::ComboBox::from_id_salt("generate-tool")
+            .selected_text(
+                self.tool
+                    .map_or("Choose tool", |index| catalog::TOOLS[index].name),
+            )
+            .show_ui(ui, |ui| {
+                for (index, tool) in catalog::TOOLS.iter().enumerate() {
+                    if tool.generator == self.generator
+                        && ui
+                            .selectable_value(&mut self.tool, Some(index), tool.name)
+                            .on_hover_text(tool.tooltip)
+                            .clicked()
+                    {
+                        changed = true;
+                        ui.close();
+                    }
+                }
+            });
+
+        let rows = self.tool.map_or(4.0, |index| {
+            4.0 + catalog::TOOLS[index].parameters.len() as f32
+        });
+        super::super::side_panel::more(ui, rows + 3.0, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let max_seed = if self
+                    .tool
+                    .is_some_and(|index| catalog::TOOLS[index].name == "Randomize")
+                {
+                    999
+                } else {
+                    9998
+                };
+                if self.seed > max_seed {
+                    self.seed = 1;
+                }
+                let response = ui.add(
+                    DragValue::new(&mut self.seed)
+                        .range(0..=max_seed)
+                        .prefix("Seed "),
+                );
+                changed |= response
+                    .on_hover_text("Repeat a tool result with the same seed")
+                    .changed();
+                if ui.button("New seed").clicked() {
+                    self.seed = self.seed % max_seed + 1;
+                    changed = true;
+                }
+                if ui.button("Reset").clicked()
+                    && let Some(tool) = self.tool
+                {
+                    self.values.remove(&tool);
+                    self.seed = 1;
+                    changed = true;
+                }
+                changed |= ui
+                    .selectable_value(&mut self.add, false, "Replace")
+                    .changed();
+                changed |= ui.selectable_value(&mut self.add, true, "Add").changed();
+            });
+            if let Some(index) = self.tool {
+                let tool = &catalog::TOOLS[index];
+                let values = self.values.entry(index).or_insert_with(|| {
+                    tool.parameters
+                        .iter()
+                        .map(|parameter| parameter.initial)
+                        .collect()
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (parameter, value) in tool.parameters.iter().zip(values.iter_mut()) {
+                        ui.horizontal(|ui| {
+                            changed |= parameter.show(ui, value);
+                        });
                     }
                 });
-            let max_seed = if self
-                .tool
-                .is_some_and(|index| catalog::TOOLS[index].name == "Randomize")
-            {
-                999
-            } else {
-                9998
-            };
-            if self.seed > max_seed {
-                self.seed = 1;
             }
-            let response = ui.add(
-                DragValue::new(&mut self.seed)
-                    .range(0..=max_seed)
-                    .prefix("Seed "),
-            );
-            changed |= response
-                .on_hover_text("Repeat a tool result with the same seed")
-                .changed();
-            if ui.button("New seed").clicked() {
-                self.seed = self.seed % max_seed + 1;
-                changed = true;
-            }
-            if ui.button("Reset").clicked()
-                && let Some(tool) = self.tool
-            {
-                self.values.remove(&tool);
-                self.seed = 1;
-                changed = true;
-            }
-            changed |= ui
-                .selectable_value(&mut self.add, false, "Replace")
-                .changed();
-            changed |= ui.selectable_value(&mut self.add, true, "Add").changed();
         });
 
         if let Some(index) = self.tool {
@@ -329,18 +351,6 @@ impl Generate {
                     .map(|parameter| parameter.initial)
                     .collect()
             });
-            egui::ScrollArea::vertical()
-                .id_salt("generate-parameters")
-                .max_height(66.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (parameter, value) in tool.parameters.iter().zip(values.iter_mut()) {
-                            ui.horizontal(|ui| {
-                                changed |= parameter.show(ui, value);
-                            });
-                        }
-                    });
-                });
             if changed {
                 self.preview_edit = self.preview_edit.wrapping_add(1);
                 self.preview = Some(build_preview(
@@ -361,7 +371,7 @@ impl Generate {
         }
 
         let mut apply = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let command = matches!(&self.preview, Some(Ok(preview)) if preview.command.is_some());
             apply = ui
                 .add_enabled(command, egui::Button::new("Apply"))
@@ -620,6 +630,8 @@ impl Editor {
         {
             self.cancel_gestures();
             self.page = crate::editor::Page::Clip;
+            self.clip_panel.midi.shown = true;
+            self.clip_panel.midi.picked = crate::editor::side_panel::Section::Generate;
             let generate = &mut self.tools.generate;
             generate.open = true;
             generate.generator = false;

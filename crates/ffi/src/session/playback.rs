@@ -32,6 +32,9 @@ fn launch(engine: &mut Engine, track: i32, scene: i32, velocity: f32) -> Result 
     if !velocity.is_finite() {
         return Err(INVALID);
     }
+    if engine.automation_write.tempo_written() {
+        return Err(NotaResult::AlreadyRunning);
+    }
     let arrangement = arrangement_active(engine);
     engine
         .session_renderer()?
@@ -65,6 +68,9 @@ pub extern "C" fn nota_session_launch_scene(engine: *mut NotaEngine, scene: i32)
     change(engine, |engine| {
         if !in_scene(engine.document().manifest(), scene) {
             return Err(INVALID);
+        }
+        if engine.automation_write.tempo_written() {
+            return Err(NotaResult::AlreadyRunning);
         }
         let arrangement = arrangement_active(engine);
         engine

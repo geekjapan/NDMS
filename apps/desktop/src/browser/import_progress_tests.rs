@@ -26,13 +26,7 @@ fn audio_insert_shows_background_progress_until_worker_is_committed() {
         .destination(&workspace.session, Some(track), 0.0)
         .unwrap();
     app.browser
-        .prepare(
-            &ctx,
-            &workspace.session,
-            path,
-            false,
-            Intent::Insert(destination),
-        )
+        .prepare(&workspace.session, path, false, Intent::Insert(destination))
         .unwrap();
 
     let draw = |app: &mut Desktop| {

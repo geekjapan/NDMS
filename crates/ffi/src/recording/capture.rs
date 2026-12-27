@@ -685,6 +685,61 @@ mod tests {
     }
 
     #[test]
+    fn tempo_record_move_cannot_change_a_calibrated_take_clock() {
+        use crate::automation::write::{
+            nota_engine_set_automation_record, nota_track_begin_automation_write,
+            nota_track_end_automation_write,
+        };
+
+        let handle = crate::nota_engine_create();
+        let signal = Arc::new(Mutex::new(Signal {
+            samples: [0.25, 0.5, 0.75].into(),
+            ..Signal::default()
+        }));
+        assert_eq!(
+            crate::change(handle, |engine| {
+                engine.set_mode(true, Some(8_000.0))?;
+                engine.seek(1.0)?;
+                armed(engine, 1, 1);
+                start_take_using(engine, Some("synthetic"), 2, |_| {
+                    Ok(Synthetic {
+                        rate: 8_000,
+                        channels: 1,
+                        signal: Arc::clone(&signal),
+                    })
+                })?;
+                engine.render(&mut [[0.0; 2]; 3], None, None)?;
+                Ok(())
+            }),
+            NotaResult::Ok
+        );
+        const MASTER: i32 = crate::state::MASTER_TRACK_ID;
+        const TEMPO: i32 = crate::transport::tempo::TARGET;
+        nota_engine_set_automation_record(handle, 1);
+        unsafe {
+            nota_track_begin_automation_write(handle, MASTER, TEMPO, -1, -1, std::ptr::null(), 0);
+        }
+        assert_eq!(
+            crate::nota_transport_set_bpm(handle, 155.0),
+            NotaResult::AlreadyRunning
+        );
+        unsafe {
+            nota_track_end_automation_write(handle, MASTER, TEMPO, -1, -1, std::ptr::null());
+        }
+        assert_eq!(crate::nota_transport_stop(handle), NotaResult::Ok);
+        crate::access(handle, (), (), |engine| {
+            let manifest = engine.document().manifest();
+            assert!(crate::transport::tempo::tempo_points(manifest).is_none());
+            let clip = &manifest["tracks"][0]["audioClips"][0];
+            assert_eq!(clip["lengthFrames"], 3);
+            let beat = clip["startBeat"].as_f64().unwrap();
+            let frame = (engine.seconds_at_beat(beat) * 8_000.0).round();
+            assert_eq!(frame, 3_998.0);
+        });
+        crate::nota_engine_destroy(handle);
+    }
+
+    #[test]
     fn native_record_compensates_linear_latency_and_trims_at_song_start() {
         for (start, expected, offset) in [(1.0, 0.9995, 0), (0.0, 0.0, 2)] {
             let mut engine = engine();

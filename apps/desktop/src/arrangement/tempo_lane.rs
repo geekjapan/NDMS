@@ -11,27 +11,14 @@ const EPSILON: f64 = 1e-6;
 
 #[derive(Default)]
 pub(super) struct TempoLane {
-    target: Option<Target>,
+    target: Option<LaneKind>,
     range: Option<[f64; 2]>,
     drag: Option<(Stamp, Gesture)>,
     selection: Option<[f64; 2]>,
     clipboard: Option<(f64, Vec<Point>)>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Target {
-    Volume,
-    Tempo,
-}
-
-impl Target {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Volume => "Volume",
-            Self::Tempo => "Tempo",
-        }
-    }
-}
+use crate::editor::LaneKind;
 
 #[derive(Clone, Copy)]
 enum Gesture {
@@ -167,7 +154,7 @@ fn segment_value(a: Point, b: Point, t: f64) -> f64 {
     egui::lerp(a.value..=b.value, shaped)
 }
 
-fn bend(a: f64, b: f64, bpm: f64) -> f64 {
+pub(crate) fn bend(a: f64, b: f64, bpm: f64) -> f64 {
     let fraction = ((bpm - a) / (b - a)).clamp(0.01, 0.99);
     (-0.25 * (1.0 / fraction - 1.0).ln()).clamp(-1.0, 1.0)
 }
@@ -244,9 +231,9 @@ impl Arrangement {
         let index = lane_index(manifest);
         let points = read_points(manifest, index);
         let mut target = self.tempo_lane.target.unwrap_or(if index.is_some() {
-            Target::Tempo
+            LaneKind::Tempo
         } else {
-            Target::Volume
+            LaneKind::Parameter
         });
         let header = Rect::from_min_max(row.min, pos2(scale.left, row.bottom()));
         let canvas = Rect::from_min_max(pos2(scale.left, row.top()), row.max);
@@ -255,7 +242,7 @@ impl Arrangement {
         ui.painter()
             .rect_filled(header.shrink2(vec2(0.0, 1.0)), 0.0, PANEL);
 
-        let ranges = if target == Target::Tempo {
+        let ranges = if target == LaneKind::Tempo {
             Some(
                 *self
                     .tempo_lane
@@ -274,20 +261,19 @@ impl Arrangement {
                             let selected = ui
                                 .selectable_label(self.master_selected, "Master")
                                 .clicked();
-                            egui::ComboBox::from_id_salt("master-automation-target")
-                                .selected_text(target.label())
-                                .show_ui(ui, |ui| {
-                                    for choice in [Target::Volume, Target::Tempo] {
-                                        if ui
-                                            .selectable_value(&mut target, choice, choice.label())
-                                            .clicked()
-                                        {
-                                            self.tempo_lane.target = Some(choice);
-                                            self.tempo_lane.drag = None;
-                                            self.tempo_lane.selection = None;
-                                        }
-                                    }
-                                });
+                            let (_, toggle) = ui.allocate_space(vec2(21., 20.));
+                            self.lane_switch(ui, None, toggle, session, "Master");
+                            if let Some(choice) = self.lanes.picker(ui, session, None, 80., target)
+                            {
+                                if !self.automation.shows(self.automation_mode, None) {
+                                    self.automation.toggle(None);
+                                    self.sizing.changed = true;
+                                }
+                                self.tempo_lane.target = Some(choice);
+                                self.tempo_lane.drag = None;
+                                self.tempo_lane.selection = None;
+                                target = choice;
+                            }
                             selected
                         })
                         .inner;
@@ -321,7 +307,11 @@ impl Arrangement {
             self.select_master();
             output.selection_detail = Some(SelectionDetail::Follow);
         }
-        if target == Target::Tempo {
+        if !self.master_lane_visible(session) && !mapping.active() {
+            self.tempo_lane.drag = None;
+            return;
+        }
+        if target == LaneKind::Tempo {
             let range = *self
                 .tempo_lane
                 .range
@@ -362,6 +352,9 @@ impl Arrangement {
                     session.tempo_overridden(),
                 );
             }
+        } else {
+            self.lanes
+                .show(ui, session, None, canvas, scale, &mut output.commands);
         }
         if let Some(error) = &mapping.error {
             ui.scope_builder(egui::UiBuilder::new().max_rect(canvas.shrink(8.0)), |ui| {
@@ -544,7 +537,7 @@ impl TempoLane {
     pub(super) fn showing_tempo(&self, session: &ProjectSession) -> bool {
         self.target.map_or_else(
             || lane_index(session.document().manifest()).is_some(),
-            |target| target == Target::Tempo,
+            |target| target == LaneKind::Tempo,
         )
     }
 

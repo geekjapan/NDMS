@@ -1312,6 +1312,31 @@ impl Playback {
         self.peak = [0.0; 2];
     }
 
+    pub(crate) fn browser_preview_output_available(&self) -> bool {
+        !self.connecting_output()
+            && self
+                .output
+                .as_ref()
+                .is_some_and(|output| output.is_available() && !output.config().is_silent())
+    }
+
+    pub(crate) fn start_browser_preview(
+        &mut self,
+        samples: Arc<Vec<[f32; 2]>>,
+        rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Result<ndms_io::SamplePreview, String> {
+        if !self.browser_preview_output_available() {
+            return Err("Connect an audio output to hear sample previews.".into());
+        }
+        self.output
+            .as_mut()
+            .and_then(|output| output.start_sample_preview(samples, rate, start, repeat, gain))
+            .ok_or_else(|| "The audio output could not start the sample preview.".into())
+    }
+
     pub(crate) fn connecting_output(&self) -> bool {
         self.pending
             .as_ref()

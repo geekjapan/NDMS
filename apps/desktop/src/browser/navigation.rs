@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use super::{Entry, normalize};
+use super::Entry;
 
 const HISTORY_CAP: usize = 100;
 type Location = Option<PathBuf>;
@@ -132,7 +132,7 @@ impl Files {
             || self.files.contains_key(path)
     }
 
-    pub(super) fn change_mode(&mut self, mode: Mode) {
+    pub(super) fn change_mode(&mut self, mode: Mode, default: Location) {
         if self.mode == mode {
             return;
         }
@@ -147,7 +147,7 @@ impl Files {
                 .cloned();
             if !self.started {
                 self.started = true;
-                self.set_location(folder.or_else(|| self.roots.first().cloned()));
+                self.set_location(folder.or(default));
             } else if let Some(folder) = folder {
                 self.go(Some(folder));
             }
@@ -258,6 +258,7 @@ impl Files {
         library: &'a [Entry],
         matches: &[&'a Entry],
         query: &str,
+        folder_matches: impl Fn(&Path) -> bool,
     ) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
         let searching = !query.is_empty();
@@ -266,7 +267,7 @@ impl Files {
             for path in matches.iter().map(|entry| entry.path.as_path()).chain(
                 self.directories
                     .keys()
-                    .filter(|folder| folder_matches(folder, query))
+                    .filter(|folder| folder_matches(folder))
                     .map(PathBuf::as_path),
             ) {
                 for ancestor in path.ancestors() {
@@ -308,7 +309,7 @@ impl Files {
     pub(super) fn browse_rows<'a>(
         &'a self,
         library: &'a [Entry],
-        query: &str,
+        folder_matches: impl Fn(&Path) -> bool,
         sample_matches: impl Fn(&Entry) -> bool,
     ) -> Vec<Row<'a>> {
         let directories = match self.location.as_ref() {
@@ -317,7 +318,7 @@ impl Files {
         };
         let mut rows: Vec<_> = directories
             .iter()
-            .filter(|path| folder_matches(path, query))
+            .filter(|path| folder_matches(path))
             .map(|path| Row::folder(path, 0))
             .collect();
         if let Some(files) = self
@@ -335,14 +336,6 @@ impl Files {
         }
         rows
     }
-}
-
-fn folder_matches(path: &Path, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let name = normalize(name(path));
-    query.split_whitespace().all(|term| name.contains(term))
 }
 
 fn push(history: &mut VecDeque<Location>, location: Location) {

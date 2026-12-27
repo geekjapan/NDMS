@@ -307,18 +307,23 @@ impl Desktop {
             .workspace
             .as_ref()
             .filter(|w| available && self.playback.studio_ready(&w.session));
-        let piano_preview = ready
-            .filter(|w| self.editor_visible || w.editor.is_floating())
-            .filter(|_| self.export.is_none())
-            .and_then(|w| {
-                if let Some(preview) = w.editor.automation_preview(w.session.stamp()) {
-                    return super::piano_preview::Request::automation(&w.session, preview);
-                }
-                let (edit, command) = w.editor.piano_preview()?;
-                Some(super::piano_preview::Request::piano(
-                    &w.session, edit, command,
-                ))
-            });
+        let piano_preview = ready.filter(|_| self.export.is_none()).and_then(|w| {
+            if self.arrangement_visible()
+                && let Some(preview) = w.arrangement.automation_preview(w.session.stamp())
+            {
+                return super::piano_preview::Request::automation(&w.session, preview);
+            }
+            if !self.editor_visible && !w.editor.is_floating() {
+                return None;
+            }
+            if let Some(preview) = w.editor.automation_preview(w.session.stamp()) {
+                return super::piano_preview::Request::automation(&w.session, preview);
+            }
+            let (edit, command) = w.editor.piano_preview()?;
+            Some(super::piano_preview::Request::piano(
+                &w.session, edit, command,
+            ))
+        });
         let typing = &mut self.playback.typing;
         let mut control = self.playback.output.as_mut().map(|output| output.control());
         if let Err(error) =

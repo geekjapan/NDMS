@@ -10,7 +10,8 @@ mod waveform;
 use std::{fmt, io};
 
 pub use codec::{
-    AudioMetadata, DecodedAudio, InputFormat, Preview, decode, decode_file, decode_with_metadata,
+    AudioMetadata, DecodedAudio, InputFormat, Preview, decode, decode_file, decode_preview,
+    decode_with_metadata,
 };
 pub use facts::{SampleFactSource, SampleFacts, SampleKey, SampleKeyMode, SampleKind};
 pub use measure::{

@@ -407,6 +407,19 @@ impl PluginBackend for Vst3Unit {
         Ok(())
     }
 
+    fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
+        let id = u64::from(id);
+        let value = self
+            .plugin
+            .parameter_value(id)
+            .map_err(native_error)?
+            .filter(|value| (0.0..=1.0).contains(value))
+            .ok_or_else(|| PluginError::Rejected("VST3 parameter is unavailable".into()))?;
+        self.plugin
+            .parameter_text(id, value)
+            .map_err(|error| PluginError::Rejected(error.to_string()))
+    }
+
     fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {
         self.sleep_status.automatic = automatic;
         self.wake_processing();

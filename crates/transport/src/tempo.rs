@@ -146,8 +146,8 @@ impl TempoMap {
                         .map(|point| {
                             Ok(TempoPoint {
                                 beat: json_number(&point["beat"], 0.0)?,
-                                bpm: f64::from(json_number(&point["value"], 0.0)? as f32),
-                                curve: f64::from(json_number(&point["curve"], 0.0)? as f32),
+                                bpm: json_number(&point["value"], 0.0)?,
+                                curve: json_number(&point["curve"], 0.0)?,
                             })
                         })
                         .collect::<Result<Vec<_>, _>>()?;

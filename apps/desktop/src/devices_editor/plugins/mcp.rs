@@ -94,12 +94,19 @@ impl PluginInspector {
                 return;
             }
             let command = match (&editor.phase, action.open) {
-                (Phase::Opening | Phase::Closing | Phase::Saving | Phase::CaptureFailed, _)
-                | (Phase::Parameters(NativeWindow::Unavailable), true) => {
+                (
+                    Phase::Opening
+                    | Phase::Closing
+                    | Phase::ClosingWindow
+                    | Phase::Saving
+                    | Phase::CaptureFailed,
+                    _,
+                )
+                | (Phase::EditorUnavailable, true) => {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
                     return;
                 }
-                (Phase::EditorOpen | Phase::Parameters(NativeWindow::Open), true) => {
+                (Phase::EditorOpen, true) => {
                     request.finish(Ok(HostOutcome::PluginEditorDone), stamp);
                     return;
                 }
@@ -161,15 +168,9 @@ fn editor_receipt(event: &HostEvent, open: bool) -> Option<Result<HostOutcome, H
             Some(Ok(HostOutcome::PluginEditorDone))
         }
         (HostEvent::Failed(_), _) => Some(Err(HostRequestError::Failed)),
-        (
-            HostEvent::EditorUnavailable(_)
-            | HostEvent::Parameters {
-                native_error: Some(_),
-                ..
-            }
-            | HostEvent::Closed,
-            true,
-        ) => Some(Err(HostRequestError::Unavailable)),
+        (HostEvent::EditorUnavailable(_) | HostEvent::Closed, true) => {
+            Some(Err(HostRequestError::Unavailable))
+        }
         _ => None,
     }
 }
@@ -180,10 +181,7 @@ mod tests {
 
     #[test]
     fn mcp_plugin_editor_receipts_require_native_worker_acknowledgement() {
-        let parameters = HostEvent::Parameters {
-            values: Vec::new(),
-            native_error: None,
-        };
+        let parameters = HostEvent::Parameters(Vec::new());
         assert_eq!(editor_receipt(&parameters, true), None);
         assert_eq!(
             editor_receipt(&HostEvent::Window { open: false }, false),

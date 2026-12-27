@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
-use ndms_import::Preview;
 use ndms_io::Output;
+#[cfg(test)]
 use ndms_media::Audio;
-use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_project::ProjectDocument;
 use ndms_realtime::GraphStamp;
 use ndms_session::preset::{PresetPatch, PresetTarget};
 use ndms_session::{ClipKind, Command, DeviceKind, ProjectSession, TrackKind};
-
-const PREVIEW_SECONDS: u32 = 6;
 
 struct Excerpt {
     document: ProjectDocument,
@@ -35,10 +32,6 @@ enum State {
 }
 
 impl Audition {
-    pub(super) fn start(ctx: &Context, source: PathBuf) -> Result<Self, String> {
-        Self::spawn(ctx, move || excerpt(source))
-    }
-
     pub(super) fn preset(ctx: &Context, patch: PresetPatch) -> Result<Self, String> {
         Self::spawn(ctx, move || preset_excerpt(patch))
     }
@@ -146,35 +139,6 @@ fn poll_prepared(receiver: &Receiver<Result<Excerpt, String>>) -> Result<Option<
         Err(TryRecvError::Empty) => Ok(None),
         Err(TryRecvError::Disconnected) => Err("Audition worker stopped.".into()),
     }
-}
-
-fn excerpt(source: PathBuf) -> Result<Excerpt, String> {
-    let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
-        let mut preview = Preview::open(&source)?;
-        let meta = preview.metadata();
-        let max_frames = usize::try_from(meta.sample_rate.saturating_mul(PREVIEW_SECONDS))?;
-        let samples = preview.read_frames(0, max_frames)?;
-        let duration = Duration::from_secs_f64(samples.len() as f64 / f64::from(meta.sample_rate));
-        let asset = PreparedAudio::stage(
-            Audio {
-                sample_rate: meta.sample_rate,
-                frames: samples,
-            }
-            .into(),
-            meta.channels,
-        )?;
-        let mut session = ProjectSession::new(ProjectDocument::new());
-        session.apply(
-            session.stamp(),
-            &[Command::CreateTrack {
-                kind: TrackKind::Audio,
-                name: "Sample audition".into(),
-            }],
-        )?;
-        let (document, _) = session.document().with_prepared_audio_clip(0, asset, 0.0)?;
-        Ok(Excerpt { document, duration })
-    };
-    result().map_err(|error| error.to_string())
 }
 
 fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
@@ -303,69 +267,5 @@ mod tests {
         let mut muted = params.clone();
         muted[6] = 1.0;
         assert!(peak(&muted) < 1e-6);
-    }
-
-    #[test]
-    #[ignore = "measure selection to the first computed block in release mode, excluding the output device"]
-    fn audition_first_block_latency() {
-        let ctx = Context::default();
-        let source = tempfile::tempdir().unwrap();
-        let path = source.path().join("試聴.wav");
-        Audio {
-            sample_rate: 48_000,
-            frames: vec![[0.25, -0.25]; 48_000 * PREVIEW_SECONDS as usize],
-        }
-        .write_wav(&path)
-        .unwrap();
-        let mut trials = Vec::new();
-        for _ in 0..20 {
-            let start = Instant::now();
-            let State::Preparing(worker) = Audition::start(&ctx, path.clone()).unwrap().state
-            else {
-                panic!("audition should start on the worker");
-            };
-            let excerpt = worker
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
-            let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
-            let block = renderer.render(128, 128).unwrap();
-            trials.push(start.elapsed());
-            assert!(block.frames.iter().any(|[l, r]| *l > 0.001 && *r < -0.001));
-        }
-        trials.sort_unstable();
-        eprintln!(
-            "audition selection to PCM p95 {:?}, max {:?}",
-            trials[18], trials[19]
-        );
-        assert!(trials[19] < Duration::from_millis(300));
-    }
-
-    #[test]
-    fn audition_prepares_a_bounded_separate_document() {
-        let source = tempfile::tempdir().unwrap();
-        let path = source.path().join("impulse.wav");
-        let sample_rate = 8_000;
-        let mut frames = vec![[0.0; 2]; (sample_rate * (PREVIEW_SECONDS + 1)) as usize];
-        frames[10] = [0.5; 2];
-        Audio {
-            sample_rate,
-            frames,
-        }
-        .write_wav(&path)
-        .unwrap();
-        let excerpt = excerpt(path).unwrap();
-        assert_eq!(
-            excerpt.duration,
-            Duration::from_secs(u64::from(PREVIEW_SECONDS))
-        );
-        let clip = &excerpt.document.manifest()["tracks"][0]["audioClips"][0];
-        let wav = excerpt
-            .document
-            .resolve_sample(clip["sample"].as_str().unwrap())
-            .unwrap();
-        let audio = excerpt.document.prepared_audio(&wav).unwrap().audio();
-        assert_eq!(audio.frames.len(), (sample_rate * PREVIEW_SECONDS) as usize);
-        assert_eq!(audio.frames[10], [0.5; 2]);
     }
 }

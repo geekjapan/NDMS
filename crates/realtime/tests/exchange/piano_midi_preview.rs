@@ -179,3 +179,33 @@ fn automation_preview_restores_original_lane_across_replacements_without_allocat
     assert!(frames.iter().flatten().all(|&sample| sample == 0.0));
     assert_eq!(control.snapshot().stamp, FIRST);
 }
+
+#[test]
+fn master_volume_and_pan_previews_use_their_own_curves_and_cancel_in_place() {
+    use ndms_engine::{MixTarget, NodeId};
+    let base = document(Some(60), false);
+    let mut manifest = base.manifest().clone();
+    manifest["masterVolumeAutomation"] = json!([{"beat":0,"value":0.0}]);
+    manifest["master"] = json!({"automation":[{"target":1,"points":[{"beat":0,"value":-1.0}]}]});
+    let candidate = base.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
+    control.play();
+    let mut frames = [[0.0; 2]; 128];
+    for target in [
+        MixTarget::Volume(NodeId::Master),
+        MixTarget::Pan(NodeId::Master),
+    ] {
+        let curve = MidiPreview::prepare_track_automation(&candidate, RATE.into(), target).unwrap();
+        control.preview_midi(FIRST, curve).unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        assert!(frames.iter().all(|f| f[1] == 0.0));
+        assert_eq!(
+            frames.iter().any(|f| f[0].abs() > 1e-3),
+            matches!(target, MixTarget::Pan(_))
+        );
+    }
+    control.cancel_midi_preview();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert!(frames.iter().any(|f| f[1].abs() > 1e-3));
+    assert_eq!(control.snapshot().stamp, FIRST);
+}

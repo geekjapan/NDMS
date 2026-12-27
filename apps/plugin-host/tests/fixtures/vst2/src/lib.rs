@@ -126,6 +126,11 @@ extern "C" fn dispatch(
         Ok(OpCode::GetProductName) => text(data, b"NDMS Gain\0"),
         Ok(OpCode::GetVendorName) => text(data, b"NDMS\0"),
         Ok(OpCode::GetParameterName) if index == 0 => text(data, b"Gain\0"),
+        Ok(OpCode::GetParameterDisplay) if index == 0 => {
+            let value = f32::from_le_bytes(gain.bytes);
+            text(data, format!("{:.0}\0", 100.0 * value).as_bytes())
+        }
+        Ok(OpCode::GetParameterLabel) if index == 0 => text(data, b"%\0"),
         #[cfg(all(feature = "editor", target_os = "macos"))]
         Ok(OpCode::GetParameterName) if index == 1 => text(data, b"Probe\0"),
         #[cfg(all(

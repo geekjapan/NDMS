@@ -7,22 +7,22 @@ use std::time::Duration;
 use eframe::egui::{self, Context, Ui};
 use ndms_mcp::{HostRequest, HostRequestError};
 use ndms_plugins::PluginDescriptor;
-use ndms_plugins::{
-    ApprovedBinary, ParameterInfo, PluginError, PluginHost, PluginId, StagedBinary,
-};
+use ndms_plugins::{ApprovedBinary, PluginError, PluginHost, PluginId, PluginInfo, StagedBinary};
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
 
 use super::{BinarySelection, Card, DeviceEditorEdit, HostedApproval, read_hosted_state};
-use crate::{mixer, playback::installed_worker as worker, theme};
+use crate::{playback::installed_worker as worker, theme};
 
 mod binaries;
+mod card;
 mod mcp;
 mod project_save;
 
 use project_save::{Capture, Snapshot};
 
 use binaries::BinaryInspector;
+use card::{ParameterCard, ParameterReading, ViewState};
 
 const APPROVED: PluginId = PluginId::AppleLowPass;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,7 +52,7 @@ struct ActiveEditor {
     capture: Option<Capture>,
     snapshot: Option<Snapshot>,
     mcp: Option<HostRequest>,
-    parameters: Vec<(ParameterInfo, f32)>,
+    parameters: ParameterCard,
     claims: Vec<i32>,
     claim_version: u64,
     keys: Vec<ndms_plugins::EditorKeyEvent>,
@@ -73,22 +73,18 @@ enum Phase {
     Opening,
     EditorOpen,
     EditorClosed,
-    Parameters(NativeWindow),
+    EditorUnavailable,
     Saving,
     Closing,
+    ClosingWindow,
     CaptureFailed,
-}
-
-#[derive(PartialEq, Eq)]
-enum NativeWindow {
-    Closed,
-    Open,
-    Unavailable,
 }
 
 enum HostCommand {
     Claims(u64, Vec<i32>),
     Reopen,
+    CloseWindow,
+    ReadParameters(Vec<u32>),
     SetParameter { id: u32, value: f32 },
     Save(Option<Vec<(u32, f32)>>),
     Snapshot(Option<Snapshot>, SyncSender<project_save::SnapshotReply>),
@@ -100,14 +96,11 @@ enum HostEvent {
     Window {
         open: bool,
     },
-    Parameters {
-        values: Vec<(ParameterInfo, f32)>,
-        native_error: Option<String>,
+    Info {
+        info: PluginInfo,
+        parameter_only: bool,
     },
-    Parameter {
-        id: u32,
-        value: f32,
-    },
+    Parameters(Vec<(u32, Option<ParameterReading>)>),
     EditorUnavailable(String),
     Saved {
         bytes: Vec<u8>,
@@ -125,10 +118,7 @@ impl super::DeviceEditor {
         layout: Option<&[Option<i32>]>,
     ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
         let editor = self.plugins.editor.as_mut()?;
-        let visible = matches!(
-            editor.phase,
-            Phase::EditorOpen | Phase::Parameters(NativeWindow::Open)
-        );
+        let visible = editor.phase == Phase::EditorOpen;
         let active = layout.filter(|_| visible);
         let requested: Vec<_> = active.into_iter().flatten().flatten().copied().collect();
         if visible {
@@ -288,54 +278,43 @@ impl PluginInspector {
                 if !open {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                if !matches!(editor.phase, Phase::Saving | Phase::Closing)
-                    && (open || editor.phase != Phase::Opening)
-                {
-                    editor.phase = if !editor.parameters.is_empty() {
-                        Phase::Parameters(if open {
-                            NativeWindow::Open
-                        } else {
-                            NativeWindow::Closed
-                        })
-                    } else if open {
+                if !matches!(editor.phase, Phase::Saving | Phase::Closing) {
+                    editor.phase = if open {
                         Phase::EditorOpen
                     } else {
                         Phase::EditorClosed
                     };
                 }
-                ctx.request_repaint_after(POLL);
+                ctx.request_repaint();
                 None
             }
-            Ok(HostEvent::Parameters {
-                values,
-                native_error,
+            Ok(HostEvent::Info {
+                info,
+                parameter_only,
             }) => {
-                editor.parameters = values;
-                editor.phase = if let Some(error) = native_error {
-                    self.notice = Some((device, error));
-                    Phase::Parameters(NativeWindow::Unavailable)
-                } else if cfg!(target_os = "linux") {
-                    // Parameter-only workers never receive access to the X display.
-                    Phase::Parameters(NativeWindow::Unavailable)
-                } else {
-                    Phase::Parameters(NativeWindow::Closed)
-                };
-                ctx.request_repaint_after(POLL);
+                editor.parameters.info = Some(info);
+                if parameter_only && editor.phase == Phase::Opening {
+                    editor.phase = if cfg!(target_os = "linux") {
+                        // Parameter-only workers never receive access to the X display.
+                        Phase::EditorUnavailable
+                    } else {
+                        Phase::EditorClosed
+                    };
+                }
+                ctx.request_repaint();
                 None
             }
-            Ok(HostEvent::Parameter { id, value }) => {
-                if let Some((_, current)) =
-                    editor.parameters.iter_mut().find(|(info, _)| info.id == id)
-                {
-                    *current = value;
-                }
-                ctx.request_repaint_after(POLL);
+            Ok(HostEvent::Parameters(values)) => {
+                editor.parameters.values.extend(values);
+                ctx.request_repaint();
                 None
             }
             Ok(HostEvent::EditorUnavailable(error)) => {
                 self.notice = Some((device, error));
-                editor.phase = Phase::Parameters(NativeWindow::Unavailable);
-                ctx.request_repaint_after(POLL);
+                if editor.phase != Phase::Closing {
+                    editor.phase = Phase::EditorUnavailable;
+                }
+                ctx.request_repaint();
                 None
             }
             Ok(HostEvent::Saved {
@@ -469,6 +448,24 @@ impl PluginInspector {
             return;
         };
         let binary = self.binaries.approved(plugin).cloned();
+        let current = self
+            .editor
+            .as_ref()
+            .filter(|editor| editor.target.device == card.id);
+        let info = current.and_then(|editor| editor.parameters.info.as_ref());
+        let descriptor = info.map(|info| &info.descriptor).or_else(|| {
+            self.binaries
+                .browser_catalog(session.stamp().generation)
+                .find(|item| item.id == plugin)
+        });
+        #[cfg(target_os = "macos")]
+        let descriptor = descriptor.or_else(|| {
+            self.catalog
+                .as_ref()
+                .and_then(|catalog| catalog.as_ref().ok())
+                .and_then(|catalog| catalog.iter().find(|item| item.id == plugin))
+        });
+        card::info(ui, plugin, descriptor, info);
         if plugin.binary_format().is_some() && binary.is_none() {
             ui.label(theme::secondary(
                 "Plug-in unavailable. Saved state is retained.",
@@ -515,6 +512,18 @@ impl PluginInspector {
         {
             ui.label(egui::RichText::new(message).color(theme::WARNING));
         }
+        let mut view = ViewState::load(ui);
+        if ui
+            .button(if view.full {
+                "Compact card"
+            } else {
+                "Full card"
+            })
+            .clicked()
+        {
+            view.full = !view.full;
+            view.store(ui);
+        }
         if let Some(editor) = self.editor.as_mut() {
             if editor.target.device != card.id {
                 ui.label(theme::secondary("Another plug-in editor is open."));
@@ -546,7 +555,7 @@ impl PluginInspector {
                         editor.phase = Phase::Closing;
                     }
                 }
-                Phase::Saving | Phase::Closing => {
+                Phase::Saving | Phase::Closing | Phase::ClosingWindow => {
                     ui.spinner();
                     ui.label(theme::secondary(if editor.phase == Phase::Saving {
                         "Reading native preset…"
@@ -554,46 +563,25 @@ impl PluginInspector {
                         "Closing editor…"
                     }));
                 }
-                Phase::EditorOpen | Phase::EditorClosed | Phase::Parameters(_) => {
+                Phase::EditorOpen | Phase::EditorClosed | Phase::EditorUnavailable => {
                     ui.label(theme::secondary("Project Save includes these settings."));
-                    let can_open_window = supports_native_editor(plugin)
-                        && matches!(
-                            editor.phase,
-                            Phase::EditorClosed | Phase::Parameters(NativeWindow::Closed)
-                        );
-                    if can_open_window
-                        && ui.button("Open native window").clicked()
-                        && editor.request.try_send(HostCommand::Reopen).is_ok()
+                    let window_command = match editor.phase {
+                        Phase::EditorOpen => Some((
+                            "Close editor",
+                            HostCommand::CloseWindow,
+                            Phase::ClosingWindow,
+                        )),
+                        Phase::EditorClosed if supports_native_editor(plugin) => {
+                            Some(("Open editor", HostCommand::Reopen, Phase::Opening))
+                        }
+                        _ => None,
+                    };
+                    if let Some((label, command, pending)) = window_command
+                        && ui.button(label).clicked()
+                        && editor.request.try_send(command).is_ok()
                     {
-                        editor.phase = Phase::Opening;
-                    }
-
-                    if matches!(editor.phase, Phase::Parameters(_)) {
-                        ui.collapsing("Plug-in parameters", |ui| {
-                            for (parameter, value) in &editor.parameters {
-                                ui.push_id(parameter.id, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let change = mixer::number(
-                                            ui,
-                                            f64::from(*value),
-                                            f64::from(parameter.min)..=f64::from(parameter.max),
-                                            f64::from(parameter.max - parameter.min) / 250.0,
-                                            3,
-                                            &parameter.name,
-                                        );
-                                        ui.label(theme::secondary(&parameter.name));
-                                        if let Some(value) = change {
-                                            let _ = editor.request.try_send(
-                                                HostCommand::SetParameter {
-                                                    id: parameter.id,
-                                                    value: value as f32,
-                                                },
-                                            );
-                                        }
-                                    });
-                                });
-                            }
-                        });
+                        editor.phase = pending;
+                        return;
                     }
                     if ui.button("Save plug-in settings").clicked()
                         && editor
@@ -607,29 +595,30 @@ impl PluginInspector {
                             .is_ok()
                     {
                         editor.phase = Phase::Saving;
+                        return;
                     }
                     if ui.button("Close without saving").clicked()
                         && editor.request.try_send(HostCommand::Close).is_ok()
                     {
                         editor.phase = Phase::Closing;
+                        return;
+                    }
+                    if view.full {
+                        editor.parameters.show(ui, &mut view, &editor.request);
+                        view.store(ui);
                     }
                 }
             }
         } else {
-            let parameters = ui
-                .button(if plugin == APPROVED {
-                    "Open Apple Lowpass editor"
-                } else {
-                    "Edit plug-in parameters"
-                })
-                .clicked();
-            let native = cfg!(target_os = "linux")
-                && supports_native_editor(plugin)
+            let parameters = view.full && ui.button("Load plug-in parameters").clicked();
+            let native = supports_native_editor(plugin)
                 && ui
-                    .button("Open native window")
-                    .on_hover_text(
-                        "Allow this plug-in to access your X11 display for this editor session.",
-                    )
+                    .button("Open editor")
+                    .on_hover_text(if cfg!(target_os = "linux") {
+                        "Allow this plug-in to access your X11 display for this editor session."
+                    } else {
+                        "Open the plug-in's own editor."
+                    })
                     .clicked();
             if !parameters && !native {
                 return;
@@ -757,7 +746,7 @@ fn start_editor(
         capture: None,
         snapshot: None,
         mcp: None,
-        parameters: Vec::new(),
+        parameters: ParameterCard::default(),
         claims: Vec::new(),
         claim_version: 0,
         keys: Vec::new(),
@@ -852,26 +841,27 @@ fn run_editor(
         values: before.clone(),
     });
     let mut open = false;
-    let initial_event = if binary.is_some() && !native_first {
-        HostEvent::Parameters {
-            values: read_parameters(&mut host)?,
-            native_error: None,
-        }
-    } else {
-        match host.open_editor() {
+    if event
+        .send(HostEvent::Info {
+            info: host.info().clone(),
+            parameter_only: !native_first,
+        })
+        .is_err()
+    {
+        return host.close().map_err(|error| error.to_string());
+    }
+    if native_first {
+        let initial_event = match host.open_editor() {
             Ok(_) => {
                 open = true;
                 HostEvent::Window { open }
             }
-            Err(PluginError::Rejected(error)) => HostEvent::Parameters {
-                values: read_parameters(&mut host)?,
-                native_error: Some(error),
-            },
+            Err(PluginError::Rejected(error)) => HostEvent::EditorUnavailable(error),
             Err(error) => return Err(error.to_string()),
+        };
+        if event.send(initial_event).is_err() {
+            return host.close().map_err(|error| error.to_string());
         }
-    };
-    if event.send(initial_event).is_err() {
-        return host.close().map_err(|error| error.to_string());
     }
     let (mut claimed, mut version) = (Vec::new(), 0);
     loop {
@@ -891,20 +881,29 @@ fn run_editor(
                         open = true;
                         HostEvent::Window { open }
                     }
-                    Err(PluginError::Rejected(error)) if binary.is_some() => {
-                        HostEvent::EditorUnavailable(error)
-                    }
+                    Err(PluginError::Rejected(error)) => HostEvent::EditorUnavailable(error),
                     Err(error) => return Err(error.to_string()),
                 };
                 if event.send(status).is_err() {
                     break;
                 }
             }
+            Ok(HostCommand::CloseWindow) => {
+                host.close_editor().map_err(|error| error.to_string())?;
+                open = false;
+                if event.send(HostEvent::Window { open }).is_err() {
+                    break;
+                }
+            }
+            Ok(HostCommand::ReadParameters(ids)) => {
+                if !send_parameters(&mut host, ids, event)? {
+                    break;
+                }
+            }
             Ok(HostCommand::SetParameter { id, value }) => {
                 host.set_parameter(id, value)
                     .map_err(|error| error.to_string())?;
-                let value = host.parameter(id).map_err(|error| error.to_string())?;
-                if event.send(HostEvent::Parameter { id, value }).is_err() {
+                if !send_parameters(&mut host, [id], event)? {
                     break;
                 }
             }
@@ -975,18 +974,29 @@ fn run_editor(
     Ok(())
 }
 
-fn read_parameters(host: &mut PluginHost) -> Result<Vec<(ParameterInfo, f32)>, String> {
-    host.info()
-        .parameters
-        .clone()
-        .into_iter()
-        .filter(|info| info.min < info.max)
-        .map(|info| {
-            host.parameter(info.id)
-                .map(|value| (info, value))
-                .map_err(|error| error.to_string())
-        })
-        .collect()
+fn send_parameters(
+    host: &mut PluginHost,
+    ids: impl IntoIterator<Item = u32>,
+    event: &SyncSender<HostEvent>,
+) -> Result<bool, String> {
+    let mut values = Vec::new();
+    for id in ids {
+        let value = match host.parameter(id) {
+            Ok(value) => value,
+            Err(PluginError::Rejected(_)) => {
+                values.push((id, None));
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let text = match host.parameter_text(id) {
+            Ok(text) if !text.trim().is_empty() => Some(text),
+            Ok(_) | Err(PluginError::Rejected(_)) => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        values.push((id, Some(ParameterReading { value, text })));
+    }
+    Ok(event.send(HostEvent::Parameters(values)).is_ok())
 }
 
 fn open_cancelled(commands: &Receiver<HostCommand>) -> bool {

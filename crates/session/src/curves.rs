@@ -248,7 +248,7 @@ pub(crate) fn replace_instrument_automation_span(
     let rows = list(lane, "points")?;
     let end = start + length;
     let beats = |point: &Value| point["beat"].as_f64().unwrap();
-    locate(rows.iter().map(|point| &point["beat"]), start)?;
+    locate(rows.iter().map(|point| &point["beat"]), start, false)?;
     let first = rows.partition_point(|point| beats(point) < start);
     let after = rows.partition_point(|point| beats(point) <= end);
     let mut replacement = Vec::with_capacity(points.len());
@@ -343,7 +343,20 @@ fn update_points(
         return Ok(());
     }
     let points = list(lane, key)?;
-    let (index, present) = locate(points.iter().map(|point| &point["beat"]), beat)?;
+    for point in points.iter() {
+        if !point["value"]
+            .as_f64()
+            .is_some_and(|n| (n as f32).is_finite())
+        {
+            return Err(SessionError::MalformedField("automation point value"));
+        }
+        if let Some(curve) = point.get("curve")
+            && !curve.as_f64().is_some_and(|n| (-1.0..=1.0).contains(&n))
+        {
+            return Err(SessionError::MalformedField("automation point curve"));
+        }
+    }
+    let (index, present) = locate(points.iter().map(|point| &point["beat"]), beat, true)?;
     match (present, point) {
         (true, Some(point)) => {
             set_number(&mut points[index], "value", point.value, 0.)?;
@@ -364,6 +377,7 @@ fn update_points(
 fn locate<'a>(
     beats: impl Iterator<Item = &'a Value>,
     requested: f64,
+    allow_jumps: bool,
 ) -> Result<(usize, bool), SessionError> {
     let mut position = (0, false);
     let mut previous = None;
@@ -372,16 +386,22 @@ fn locate<'a>(
             .as_f64()
             .filter(|beat| beat.is_finite())
             .ok_or(SessionError::MalformedField("point beat"))?;
-        if previous.is_some_and(|previous| previous >= beat) {
-            return Err(SessionError::InvalidEdit(
-                "point beats must strictly increase",
-            ));
+        if previous.is_some_and(|previous| previous > beat || (!allow_jumps && previous == beat)) {
+            return Err(SessionError::InvalidEdit(if allow_jumps {
+                "point beats must be in order"
+            } else {
+                "point beats must strictly increase"
+            }));
         }
         previous = Some(beat);
         if beat < requested {
             position.0 += 1;
         }
-        position.1 |= beat == requested;
+        if beat == requested && std::mem::replace(&mut position.1, true) {
+            return Err(SessionError::InvalidEdit(
+                "more than one automation point at this beat",
+            ));
+        }
     }
     Ok(position)
 }
@@ -515,7 +535,7 @@ pub(crate) fn controller(
             "controller arrays have different lengths",
         ));
     }
-    let (index, present) = locate(beats.iter(), beat)?;
+    let (index, present) = locate(beats.iter(), beat, false)?;
     let has_shapes = shapes.is_some();
     if let Some(value) = value {
         if present {

@@ -7,6 +7,7 @@ mod fold;
 mod lanes;
 mod pattern;
 mod pitch_expression;
+mod side_panel;
 mod tools;
 pub(crate) mod warp;
 
@@ -14,6 +15,9 @@ use std::collections::BTreeSet;
 
 use fold::{FoldPads, PitchRows, black_key};
 pub(crate) use lanes::controller::Preferences as ControllerLanePreferences;
+pub(crate) use lanes::rows::{ArrangementLanes, LaneKind};
+use side_panel::Section;
+pub(crate) use side_panel::{Preferences as ClipPanelPreferences, Side as ClipPanelSide};
 
 use eframe::egui::{
     self, Align2, Context, DragValue, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -78,6 +82,8 @@ pub(crate) struct Editor {
     page: Page,
     lanes: lanes::Lanes,
     pub(crate) controller_lanes: ControllerLanePreferences,
+    pub(crate) clip_panel_side: ClipPanelSide,
+    pub(crate) clip_panel: ClipPanelPreferences,
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
     adsr_drag: Option<audio_view::AdsrDrag>,
@@ -409,6 +415,7 @@ impl Editor {
         let mut commands = Vec::new();
         ui.push_id(id, |ui| {
             let previous_page = self.page;
+            let compact_header = ui.available_width() < 700.0;
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(format!("{} / {}", track.title, clip.title)));
                 ui.separator();
@@ -431,10 +438,44 @@ impl Editor {
                 {
                     self.lanes.cancel_gestures();
                 }
-                if midi && self.page == Page::Clip {
-                    ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
-                        self.tools.generate.toggle(ui);
+                if self.page == Page::Clip {
+                    let panel = if midi {
+                        &mut self.clip_panel.midi
+                    } else {
+                        &mut self.clip_panel.audio
+                    };
+                    let response = ui
+                        .toggle_value(
+                            &mut panel.shown,
+                            if compact_header { "◫" } else { "Side panel" },
+                        )
+                        .on_hover_text("Show or hide the clip editor side panel");
+                    response.widget_info(|| {
+                        WidgetInfo::selected(
+                            WidgetType::SelectableLabel,
+                            true,
+                            panel.shown,
+                            "Side panel",
+                        )
                     });
+                }
+                if midi && self.page == Page::Clip && !compact_header {
+                    let panel = &mut self.clip_panel.midi;
+                    let showing = panel.shown && panel.picked == Section::Generate;
+                    if ui
+                        .add_enabled(
+                            self.drag.is_none() && !self.tools.active(),
+                            egui::Button::selectable(showing, "Generate"),
+                        )
+                        .clicked()
+                    {
+                        panel.shown = true;
+                        panel.picked = if showing {
+                            Section::Notes
+                        } else {
+                            Section::Generate
+                        };
+                    }
                 }
                 if !self.floating
                     && ui
@@ -462,7 +503,15 @@ impl Editor {
             }
             match self.page {
                 Page::Clip if midi => {
-                    self.piano_roll(ui, target, position, selection_changed, &mut commands);
+                    let (bounds, preview_started) = self.midi_side_panel(ui, target, &mut commands);
+                    self.piano_roll(
+                        &mut side_panel::canvas(ui, bounds),
+                        target,
+                        position,
+                        selection_changed,
+                        preview_started,
+                        &mut commands,
+                    );
                 }
                 Page::Clip => self.audio(ui, target, assets, position, &mut commands),
                 Page::Pattern => {
@@ -581,6 +630,7 @@ impl Editor {
         target: SelectedClip<'_>,
         position: f64,
         selection_changed: bool,
+        fresh_preview: bool,
         out: &mut Vec<Command>,
     ) {
         let ClipContent::Midi(notes) = &target.clip.content else {
@@ -671,20 +721,25 @@ impl Editor {
                 )
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
-            if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
-                ui.menu_button("Display", |ui| {
-                    ui.checkbox(&mut editor.articulation_colours, "Colour by articulation");
-                });
+            if !editor.clip_panel.midi.shown {
+                if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
+                    ui.menu_button("Display", |ui| {
+                        ui.checkbox(&mut editor.articulation_colours, "Colour by articulation");
+                    });
+                }
+                ui.menu_button("Clip", |ui| editor.midi_properties(ui, target, out, false));
             }
-            ui.menu_button("Clip", |ui| editor.midi_properties(ui, target, out));
+        };
+        let palette = |ui: &mut Ui, editor: &mut Self| {
             ui.add_enabled_ui(editor.drag.is_none() && !editor.tools.active(), |ui| {
-                editor.tools.palette(ui, using_secondary);
+                ui.horizontal_wrapped(|ui| editor.tools.palette(ui, using_secondary));
             });
         };
         if compact_tools {
             ui.horizontal(|ui| {
                 ui.menu_button("Piano roll tools", |ui| {
                     ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
+                    palette(ui, self);
                 });
                 if self.note.is_some() {
                     ui.menu_button("Note properties", |ui| {
@@ -694,6 +749,7 @@ impl Editor {
             });
         } else {
             ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
+            palette(ui, self);
         }
         let fold_shortcut = self.drag.is_none()
             && !self.tools.active()
@@ -709,7 +765,6 @@ impl Editor {
             });
             return;
         }
-        let fresh_preview = self.show_generate(ui, target, out);
         let previewing = self.tools.generate.active();
         let preview_rows;
         let row_notes = if folded && previewing {
@@ -743,9 +798,10 @@ impl Editor {
         if add_note {
             out.push(self.create_note(target, self.anchor, insertion));
         }
-        if !compact_tools && !previewing && self.note.is_some() {
+        let show_note_row = !compact_tools && !previewing && !self.clip_panel.midi.shown;
+        if show_note_row && self.note.is_some() {
             self.note_properties(ui, target, out);
-        } else if !compact_tools && !previewing {
+        } else if show_note_row {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(if self.single_click_adds_note {
@@ -1691,7 +1747,93 @@ impl Editor {
         }
     }
 
-    fn midi_properties(&self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+    fn midi_side_panel(
+        &mut self,
+        ui: &mut Ui,
+        target: SelectedClip<'_>,
+        out: &mut Vec<Command>,
+    ) -> (Rect, bool) {
+        let mut panel = self.clip_panel.midi;
+        let mut generate_shown = false;
+        let mut preview_started = false;
+        let sections = [
+            (
+                Section::Clip,
+                if midi_loop(target.data).is_some() {
+                    13.0
+                } else {
+                    7.0
+                },
+            ),
+            (Section::Notes, if self.note.is_some() { 7.0 } else { 3.0 }),
+            (Section::Scale, 3.0),
+            (Section::Display, 4.0),
+            (Section::Generate, f32::INFINITY),
+        ];
+        let bounds = side_panel::show(
+            ui,
+            self.clip_panel_side,
+            &mut panel,
+            &sections,
+            Section::Notes,
+            |ui, section, _| match section {
+                Section::Clip => self.midi_properties(ui, target, out, true),
+                Section::Notes => {
+                    if self.note.is_some() {
+                        side_panel::more(ui, 6.0, |ui| self.note_properties(ui, target, out));
+                    } else {
+                        ui.label(secondary("Select a note to edit its properties."));
+                    }
+                }
+                Section::Scale => {
+                    ui.toggle_value(&mut self.scale_highlight, "C major")
+                        .on_hover_text("Highlight the notes of C major");
+                    let folded = target.track_data["pianoFold"].as_bool().unwrap_or(false);
+                    let mut requested = folded;
+                    if ui
+                        .add_enabled(
+                            self.drag.is_none() && !self.tools.active(),
+                            egui::Checkbox::new(&mut requested, "Fold"),
+                        )
+                        .changed()
+                    {
+                        out.push(Command::SetPianoFold {
+                            track: target.track.id,
+                            on: requested,
+                        });
+                    }
+                }
+                Section::Display => {
+                    ui.checkbox(&mut self.label_all_notes, "Label all notes");
+                    if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
+                        ui.checkbox(&mut self.articulation_colours, "Colour by articulation");
+                    }
+                }
+                Section::Generate => {
+                    generate_shown = true;
+                    self.tools.generate.open();
+                    preview_started = self.show_generate(ui, target, out);
+                }
+                _ => unreachable!(),
+            },
+        );
+        if !generate_shown {
+            self.tools.generate.close();
+        } else if !self.tools.generate.is_open() {
+            panel.picked = Section::Notes;
+            ui.ctx().request_repaint();
+        }
+        self.clip_panel.midi = panel;
+        (bounds, preview_started)
+    }
+
+    fn midi_properties(
+        &self,
+        ui: &mut Ui,
+        target: SelectedClip<'_>,
+        out: &mut Vec<Command>,
+        in_panel: bool,
+    ) {
         let clip = target.id;
         let length = (target.clip.end - target.clip.start).max(MIN_LENGTH);
         let region = midi_loop(target.data);
@@ -1708,62 +1850,74 @@ impl Editor {
                 loop_region: region,
             });
         }
-        if let Some(mut region) = region {
-            let begin = numeric_edit(
+        let mut details = |ui: &mut Ui| {
+            if let Some(mut region) = region {
+                let begin = numeric_edit(
+                    ui,
+                    "Loop in",
+                    region.begin,
+                    0.0..=(region.end - MIN_LENGTH).max(0.0),
+                    0.125,
+                );
+                let end = numeric_edit(
+                    ui,
+                    "Loop out",
+                    region.end,
+                    (region.begin + MIN_LENGTH)..=1e6,
+                    0.125,
+                );
+                let offset = numeric_edit(ui, "Loop offset", region.offset, 0.0..=1e6, 0.125);
+                if begin.is_some() || end.is_some() || offset.is_some() {
+                    region.begin = begin.unwrap_or(region.begin);
+                    region.end = end.unwrap_or(region.end);
+                    region.offset = offset
+                        .unwrap_or(region.offset)
+                        .rem_euclid(region.end - region.begin);
+                    out.push(Command::SetClipLoop {
+                        clip,
+                        loop_region: Some(region),
+                    });
+                }
+            }
+            if let Some(beat) = numeric_edit(
                 ui,
-                "Loop in",
-                region.begin,
-                0.0..=(region.end - MIN_LENGTH).max(0.0),
+                "Trim start (beat)",
+                target.clip.start + 1.0,
+                1.0..=(target.clip.end + 1.0 - MIN_LENGTH).max(1.0),
                 0.125,
-            );
-            let end = numeric_edit(
-                ui,
-                "Loop out",
-                region.end,
-                (region.begin + MIN_LENGTH)..=1e6,
-                0.125,
-            );
-            let offset = numeric_edit(ui, "Loop offset", region.offset, 0.0..=1e6, 0.125);
-            if begin.is_some() || end.is_some() || offset.is_some() {
-                region.begin = begin.unwrap_or(region.begin);
-                region.end = end.unwrap_or(region.end);
-                region.offset = offset
-                    .unwrap_or(region.offset)
-                    .rem_euclid(region.end - region.begin);
-                out.push(Command::SetClipLoop {
+            ) {
+                out.push(Command::TrimMidiClipStart {
                     clip,
-                    loop_region: Some(region),
+                    start_beat: beat - 1.0,
                 });
             }
-        }
-        if let Some(beat) = numeric_edit(
-            ui,
-            "Trim start (beat)",
-            target.clip.start + 1.0,
-            1.0..=(target.clip.end + 1.0 - MIN_LENGTH).max(1.0),
-            0.125,
-        ) {
-            out.push(Command::TrimMidiClipStart {
-                clip,
-                start_beat: beat - 1.0,
-            });
-        }
-        if let Some(length_beats) = numeric_edit(ui, "Clip length", length, MIN_LENGTH..=1e6, 0.125)
-        {
-            out.push(Command::ResizeMidiClip { clip, length_beats });
-        }
-        if ui.button("Duplicate linked").clicked() {
-            out.push(Command::DuplicateClip {
-                clip,
-                track: target.track.id,
-                start_beat: target.clip.end,
-                linked: true,
-            });
-            ui.close();
-        }
-        if target.data["clipSourceId"].is_number() && ui.button("Make unique").clicked() {
-            out.push(Command::MakeClipUnique { clip });
-            ui.close();
+            if let Some(length_beats) =
+                numeric_edit(ui, "Clip length", length, MIN_LENGTH..=1e6, 0.125)
+            {
+                out.push(Command::ResizeMidiClip { clip, length_beats });
+            }
+            let duplicate = ui.button("Duplicate linked").clicked();
+            if duplicate {
+                out.push(Command::DuplicateClip {
+                    clip,
+                    track: target.track.id,
+                    start_beat: target.clip.end,
+                    linked: true,
+                });
+            }
+            let make_unique =
+                target.data["clipSourceId"].is_number() && ui.button("Make unique").clicked();
+            if make_unique {
+                out.push(Command::MakeClipUnique { clip });
+            }
+            if (duplicate || make_unique) && egui::containers::menu::is_in_menu(ui) {
+                ui.close();
+            }
+        };
+        if in_panel {
+            side_panel::more(ui, if region.is_some() { 11.0 } else { 5.0 }, details);
+        } else {
+            details(ui);
         }
     }
 
@@ -1785,48 +1939,134 @@ impl Editor {
             return;
         };
         let clip = target.id;
-        ui.horizontal_wrapped(|ui| {
-            if let Some(gain) = numeric_edit(ui, "Gain", *gain, 0.0..=8.0, 0.01) {
-                out.push(Command::SetClipGain { clip, gain });
-            }
-            let mut reverse = *reverse;
-            if ui.checkbox(&mut reverse, "Reverse").changed() {
-                out.push(Command::SetClipReversed {
-                    clip,
-                    reversed: reverse,
-                });
-            }
+        let wave_result = assets.waveforms.get(reference);
+        let wave = wave_result.and_then(|result| result.as_ref().ok());
+        let offset = number(&target.data["sourceOffsetFrames"], 0.0);
+        let length = wave.map_or(0, |wave| {
+            let playback_frames = wave.frames.saturating_sub(offset as usize) as u64;
+            target.data["lengthFrames"]
+                .as_u64()
+                .filter(|length| *length > 0)
+                .map_or(playback_frames, |length| length.min(playback_frames))
+        });
+        let source = wave
+            .filter(|_| length > 0)
+            .map(|wave| offset..(offset + length as f64).min(wave.frames as f64));
+        let warped = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
+        let mut mapping = source.clone().filter(|_| warped).and_then(|source| {
+            warp::read_mapping(
+                target.data,
+                source,
+                target.clip.end - target.clip.start,
+                true,
+            )
+        });
+        let tempo = &target.song.tempo;
+        let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
+        let begin = tempo.seconds_at(target.clip.start);
+        let split_frame = if self.anchor > 0.0 {
+            self.anchor as u64
+        } else {
+            wave.map_or(0, |wave| {
+                ((tempo.seconds_at(position) - begin) * f64::from(wave.sample_rate) * ratio).round()
+                    as u64
+            })
+        };
+        let can_split = audio_split_supported(target.data) && (1..length).contains(&split_frame);
+        let playback = |ui: &mut Ui, out: &mut Vec<Command>| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(gain) = numeric_edit(ui, "Gain", *gain, 0.0..=8.0, 0.01) {
+                    out.push(Command::SetClipGain { clip, gain });
+                }
+                let mut reversed = *reverse;
+                if ui.checkbox(&mut reversed, "Reverse").changed() {
+                    out.push(Command::SetClipReversed { clip, reversed });
+                }
+            });
+        };
+        let mut clip_controls = |ui: &mut Ui, out: &mut Vec<Command>, in_panel| {
             let mut active = target.clip.active;
             if ui.checkbox(&mut active, "Active").changed() {
                 out.push(Command::SetClipActive { clip, active });
             }
             take_control(ui, target, out);
-        });
-        let adsr_handles = adsr_control(ui, target, out);
-        let wave = match assets.waveforms.get(reference) {
-            Some(Ok(wave)) => wave,
-            Some(Err(_)) => {
-                ui.colored_label(DANGER, "Source audio is missing or unreadable.");
-                return;
-            }
-            None => {
-                ui.label(secondary("Reading source audio…"));
-                return;
+            if let Some(wave) = wave.filter(|_| length > 0 && !warped) {
+                let trim = |ui: &mut Ui, out: &mut Vec<Command>| {
+                    audio_trim(ui, target, wave, offset, length, out);
+                };
+                if ui
+                    .add_enabled(can_split, egui::Button::new("Split"))
+                    .on_hover_text("Split at the marked waveform position or playhead")
+                    .clicked()
+                {
+                    out.push(Command::SplitAudioClip { clip, split_frame });
+                    self.anchor = 0.0;
+                }
+                if in_panel {
+                    side_panel::more(ui, 4.0, |ui| trim(ui, out));
+                } else {
+                    trim(ui, out);
+                }
             }
         };
-        let offset = number(&target.data["sourceOffsetFrames"], 0.0);
-        let available = (wave.frames as f64 - offset).floor().max(0.0) as u64;
-        let playback_frames = wave.frames.saturating_sub(offset as usize) as u64;
-        let length = target.data["lengthFrames"]
-            .as_u64()
-            .filter(|length| *length > 0)
-            .map_or(playback_frames, |length| length.min(playback_frames));
+        let mut panel = self.clip_panel.audio;
+        let mut adsr_handles = false;
+        let bounds = if panel.shown {
+            side_panel::show(
+                ui,
+                self.clip_panel_side,
+                &mut panel,
+                &[
+                    (Section::Clip, 8.0),
+                    (Section::Playback, 4.0),
+                    (Section::Warp, 4.0),
+                    (Section::Adsr, 9.0),
+                ],
+                Section::Clip,
+                |ui, section, picked| match section {
+                    Section::Clip => clip_controls(ui, out, true),
+                    Section::Playback => playback(ui, out),
+                    Section::Warp => {
+                        if let Some(source) = source.clone() {
+                            warp::controls(ui, target, source, out);
+                        } else {
+                            ui.label(secondary("Source audio required for warp."));
+                        }
+                    }
+                    Section::Adsr => {
+                        adsr_handles = picked;
+                        adsr_control(ui, target, out, true);
+                    }
+                    _ => unreachable!(),
+                },
+            )
+        } else {
+            playback(ui, out);
+            clip_controls(ui, out, false);
+            adsr_handles = adsr_control(ui, target, out, false);
+            if let Some(source) = source {
+                mapping = warp::controls(ui, target, source, out);
+            }
+            ui.available_rect_before_wrap()
+        };
+        self.clip_panel.audio = panel;
+        let ui = &mut side_panel::canvas(ui, bounds);
+        if !adsr_handles {
+            self.adsr_drag = None;
+        }
+        let Some(wave) = wave else {
+            if wave_result.is_some() {
+                ui.colored_label(DANGER, "Source audio is missing or unreadable.");
+            } else {
+                ui.label(secondary("Reading source audio…"));
+            }
+            return;
+        };
         if length == 0 {
             ui.colored_label(DANGER, "No audio frames in the selected source range.");
             return;
         }
-        let source = offset..(offset + length as f64).min(wave.frames as f64);
-        if let Some(mapping) = warp::controls(ui, target, source, out) {
+        if let Some(mapping) = mapping {
             warp::waveform(
                 ui,
                 target,
@@ -1842,65 +2082,6 @@ impl Editor {
             return;
         }
 
-        let can_trim = audio_trim_supported(target.data);
-        let supports_split = audio_split_supported(target.data);
-        let tempo = &target.song.tempo;
-        let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
-        let begin = tempo.seconds_at(target.clip.start);
-        let local_frame = |beat: f64| {
-            ((tempo.seconds_at(beat) - begin) * f64::from(wave.sample_rate) * ratio).round() as u64
-        };
-        let play_frame = local_frame(position);
-        let split_frame = if self.anchor > 0.0 {
-            self.anchor as u64
-        } else {
-            play_frame
-        };
-        let can_split = supports_split && (1..length).contains(&split_frame);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(can_trim, |ui| {
-                let new_offset = numeric_edit(
-                    ui,
-                    "Source in",
-                    offset,
-                    0.0..=(wave.frames as f64 - 1.0).max(0.0),
-                    1.0,
-                );
-                let new_length = numeric_edit(
-                    ui,
-                    "Source frames",
-                    length as f64,
-                    1.0..=(available.max(1) as f64),
-                    1.0,
-                );
-                if new_offset.is_some() || new_length.is_some() {
-                    let source_offset_frames = new_offset.map_or(offset, f64::round);
-                    let remaining =
-                        (wave.frames as f64 - source_offset_frames).floor().max(1.0) as u64;
-                    out.push(Command::SetAudioClipTrim {
-                        clip,
-                        source_offset_frames,
-                        length_frames: (new_length.unwrap_or(length as f64).round() as u64)
-                            .clamp(1, remaining),
-                    });
-                }
-            });
-            if ui
-                .add_enabled(can_split, egui::Button::new("Split"))
-                .on_hover_text("Split at the marked waveform position or playhead")
-                .clicked()
-            {
-                out.push(Command::SplitAudioClip { clip, split_frame });
-                self.anchor = 0.0;
-            }
-        });
-        if !supports_split {
-            ui.label(secondary(
-                "Source trim and split require a plain, unwarped clip.",
-            ));
-        } else if !can_trim {
-            ui.label(secondary("Source trim requires a clip without ADSR."));
-        }
         let (rect, response) = ui.allocate_exact_size(
             vec2(
                 ui.available_width(),
@@ -2064,7 +2245,52 @@ fn edit_waveform_adsr(
     edit
 }
 
-fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) -> bool {
+fn audio_trim(
+    ui: &mut Ui,
+    target: SelectedClip<'_>,
+    wave: &crate::song::Waveform,
+    offset: f64,
+    length: u64,
+    out: &mut Vec<Command>,
+) {
+    if !audio_split_supported(target.data) {
+        ui.label(secondary(
+            "Source trim and split require a plain, unwarped clip.",
+        ));
+    } else if !audio_trim_supported(target.data) {
+        ui.label(secondary("Source trim requires a clip without ADSR."));
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            let frames = wave.frames as f64;
+            let new_offset =
+                numeric_edit(ui, "Source in", offset, 0.0..=(frames - 1.0).max(0.0), 1.0);
+            let new_length = numeric_edit(
+                ui,
+                "Source frames",
+                length as f64,
+                1.0..=(frames - offset).floor().max(1.0),
+                1.0,
+            );
+            if new_offset.is_some() || new_length.is_some() {
+                let source_offset_frames = new_offset.map_or(offset, f64::round);
+                let remaining = (frames - source_offset_frames).floor().max(1.0) as u64;
+                out.push(Command::SetAudioClipTrim {
+                    clip: target.id,
+                    source_offset_frames,
+                    length_frames: (new_length.unwrap_or(length as f64).round() as u64)
+                        .clamp(1, remaining),
+                });
+            }
+        });
+    }
+}
+
+fn adsr_control(
+    ui: &mut Ui,
+    target: SelectedClip<'_>,
+    out: &mut Vec<Command>,
+    in_panel: bool,
+) -> bool {
     let current = audio_view::read_adsr(target.data);
     let displayed_length = target.clip.end - target.clip.start;
     let length = target.data["loop"]["duration"]
@@ -2075,7 +2301,7 @@ fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) -
     } else {
         f64::MAX
     };
-    let header = egui::CollapsingHeader::new("ADSR").show(ui, |ui| {
+    let body = |ui: &mut Ui| {
         let stamp = target.session.stamp();
         let mut adsr = current;
         ui.push_id((stamp.generation, stamp.revision), |ui| {
@@ -2126,8 +2352,16 @@ fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) -
                 adsr,
             });
         }
-    });
-    header.body_returned.is_some()
+    };
+    if in_panel {
+        side_panel::more(ui, 8.0, body);
+        true
+    } else {
+        egui::CollapsingHeader::new("ADSR")
+            .show(ui, body)
+            .body_returned
+            .is_some()
+    }
 }
 
 fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
@@ -2554,6 +2788,7 @@ mod tests {
     mod multiselect;
     mod pattern;
     mod pressed;
+    mod side_panel;
     mod tools;
 
     fn fixture() -> (ProjectSession, Context) {
@@ -2600,7 +2835,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        Editor::default().midi_properties(ui, target, &mut edits);
+                        Editor::default().midi_properties(ui, target, &mut edits, false);
                     });
                 },
             );
@@ -3415,7 +3650,7 @@ mod tests {
                 .find(|(_, node)| {
                     node.role() == egui::accesskit::Role::Label && node.value() == Some(name)
                 })
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing ADSR control {name}"))
                 .0;
             let target = tree
                 .nodes
@@ -3637,8 +3872,10 @@ mod tests {
             let target = tree
                 .nodes
                 .iter()
-                .find(|(_, node)| node.label() == Some(label))
-                .unwrap()
+                .find(|(_, node)| {
+                    node.label() == Some(label) && node.supports_action(Action::Click)
+                })
+                .unwrap_or_else(|| panic!("missing audio control {label}"))
                 .0;
             vec![Event::AccessKitActionRequest(ActionRequest {
                 target,
@@ -3671,6 +3908,8 @@ mod tests {
         );
         session.apply(session.stamp(), &trim).unwrap();
         let (tree, _) = edit_frame(&session, vec![]);
+        let (tree, edits) = edit_frame(&session, activate(&tree, "Playback"));
+        assert!(edits.is_empty());
         let (_, reverse) = edit_frame(&session, activate(&tree, "Reverse"));
         assert_eq!(
             reverse,
@@ -3690,6 +3929,8 @@ mod tests {
         let before_split = render(session.document());
         assert_eq!(before_split[24_999], [0.3125, 0.0]);
         let (tree, _) = edit_frame(&session, vec![]);
+        let (tree, edits) = edit_frame(&session, activate(&tree, "Clip"));
+        assert!(edits.is_empty());
         let (_, split) = edit_frame(&session, activate(&tree, "Split"));
         assert_eq!(
             split,

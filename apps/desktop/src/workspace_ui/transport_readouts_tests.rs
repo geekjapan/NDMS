@@ -357,7 +357,8 @@ fn f0120_audio_ruler_tracks_the_played_origin_in_source_and_reversed_warp_views(
             .find_map(|entry| match &entry.shape {
                 Shape::Rect(shape)
                     if shape.fill == WELL
-                        && shape.rect.width() > 650.0
+                        && shape.rect.width() > 500.0
+                        && shape.rect.width() < 560.0
                         && shape.rect.height() > 100.0 =>
                 {
                     Some(shape.rect)

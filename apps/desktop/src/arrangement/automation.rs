@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Follows Nota AutomationLaneVisibility and ArrangementView at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use super::*;
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub(super) struct Visibility {
+    flipped: BTreeSet<Option<TrackId>>,
+    explicit: bool,
+}
+
+impl Visibility {
+    pub(super) fn shows(&self, all: bool, id: Option<TrackId>) -> bool {
+        all ^ self.flipped.contains(&id)
+    }
+
+    pub(super) fn toggle(&mut self, id: Option<TrackId>) {
+        self.explicit = true;
+        if !self.flipped.remove(&id) {
+            self.flipped.insert(id);
+        }
+    }
+}
+
+impl Arrangement {
+    pub(crate) fn set_automation_mode(&mut self, on: bool) {
+        self.automation_mode = on;
+        self.automation.flipped.clear();
+        self.automation.explicit = true;
+        self.sizing.changed = true;
+        self.drag = None;
+        self.adsr_drag = None;
+        self.range_drag = None;
+        self.lanes.cancel();
+    }
+
+    pub(super) fn master_lane_visible(&self, session: &ProjectSession) -> bool {
+        self.automation.shows(self.automation_mode, None)
+            || (!self.automation.explicit && self.tempo_lane.showing_tempo(session))
+    }
+
+    pub(super) fn toggle_automation_lane(&mut self, id: Option<TrackId>, session: &ProjectSession) {
+        // Materialize the default Tempo lane before the first explicit toggle.
+        if self.automation.shows(self.automation_mode, None) != self.master_lane_visible(session) {
+            self.automation.toggle(None);
+        }
+        self.automation.toggle(id);
+        self.sizing.changed = true;
+        self.lanes.cancel();
+    }
+
+    pub(super) fn lane_switch(
+        &mut self,
+        ui: &mut Ui,
+        id: Option<TrackId>,
+        rect: Rect,
+        session: &ProjectSession,
+        name: &str,
+    ) {
+        let shown = if id.is_none() {
+            self.master_lane_visible(session)
+        } else {
+            self.automation.shows(self.automation_mode, id)
+        };
+        let response = ui
+            .interact(rect, ui.id().with(("lane-visible", id)), Sense::click())
+            .on_hover_text("Show or hide this automation lane");
+        let (fill, ink) = if shown {
+            (themed(AMBER), themed(WELL))
+        } else if response.hovered() {
+            (themed(SELECTED), themed(INK))
+        } else {
+            (themed(WELL), themed(MUTED))
+        };
+        ui.painter().rect_filled(rect, 3., fill);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "A",
+            readable(11.),
+            ink,
+        );
+        response.widget_info(|| {
+            WidgetInfo::selected(
+                WidgetType::SelectableLabel,
+                true,
+                shown,
+                format!("{name} automation lane"),
+            )
+        });
+        if response.clicked() {
+            self.toggle_automation_lane(id, session);
+        }
+    }
+
+    pub(super) fn restore_lanes(&mut self, song: &Song, indices: Option<&[i64]>) {
+        self.automation = Visibility::default();
+        self.lanes = Default::default();
+        let Some(indices) = indices else { return };
+        let shown: BTreeSet<_> = indices.iter().copied().collect();
+        self.automation.explicit = true;
+        for (index, id) in lane_indices(song) {
+            if shown.contains(&index) != self.automation_mode {
+                self.automation.flipped.insert(id);
+            }
+        }
+    }
+
+    pub(super) fn saved_lanes(&self, song: &Song) -> Option<Vec<i64>> {
+        self.automation.explicit.then(|| {
+            lane_indices(song)
+                .filter_map(|(index, id)| {
+                    self.automation
+                        .shows(self.automation_mode, id)
+                        .then_some(index)
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn automation_preview(
+        &self,
+        stamp: Stamp,
+    ) -> Option<&crate::editor::AutomationPreview> {
+        self.lanes.preview(stamp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_automation_track(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: &Track,
+        rect: Rect,
+        scale: Scale<'_>,
+        canonical: Scale<'_>,
+        output: &mut ArrangementInput,
+    ) {
+        let painter = ui.painter().with_clip_rect(rect);
+        for clip in &track.clips {
+            let mapping = if matches!(clip.content, ClipContent::Audio { .. }) {
+                canonical
+            } else {
+                scale
+            };
+            let left = mapping.x(clip.start);
+            let right = mapping.x(clip.end);
+            if left >= rect.right() || right <= rect.left() {
+                continue;
+            }
+            let area =
+                Rect::from_min_max(pos2(left, rect.top() + 2.), pos2(right, rect.bottom() - 2.));
+            let color =
+                track_color(track.color).gamma_multiply(if clip.active { 0.20 } else { 0.07 });
+            painter.rect_filled(area, 2.0, color);
+            if area.width() > 20. {
+                painter.with_clip_rect(area).text(
+                    area.left_bottom() + vec2(4., -2.),
+                    Align2::LEFT_BOTTOM,
+                    &clip.title,
+                    readable(10.),
+                    themed(MUTED),
+                );
+            }
+        }
+        self.lanes
+            .show(ui, session, Some(track), rect, scale, &mut output.commands);
+    }
+}
+
+fn lane_indices(song: &Song) -> impl Iterator<Item = (i64, Option<TrackId>)> + '_ {
+    std::iter::once((-1, None)).chain(
+        song.tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (index as i64, Some(track.id))),
+    )
+}

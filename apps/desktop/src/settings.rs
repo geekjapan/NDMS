@@ -20,6 +20,10 @@ pub enum Shortcut {
     Quit,
     #[serde(rename = "view.fullscreen")]
     Fullscreen,
+    #[serde(rename = "view.automation")]
+    AutomationMode,
+    #[serde(rename = "view.maximizeDetail")]
+    MaximizeClip,
     Undo,
     Redo,
     Consolidate,
@@ -96,12 +100,12 @@ const PIANO: [(Shortcut, &str, Key); 17] = [
 ];
 
 fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
-    COMMANDS.into_iter().chain(
+    COMMANDS.iter().copied().chain(
         PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 27] = [
+const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
     (
         New,
         "New project",
@@ -133,6 +137,16 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 27] = [
         KeyboardShortcut::new(Modifiers::COMMAND, Key::Q),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
+    (
+        AutomationMode,
+        "Toggle automation mode",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::A),
+    ),
+    (
+        MaximizeClip,
+        "Clip editor fills the window",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F),
+    ),
     (
         Undo,
         "Undo",
@@ -252,6 +266,8 @@ impl Language {
             "Edit" => "編集",
             "View" => "表示",
             "Toggle full screen" => "全画面表示を切り替え",
+            "Clip editor fills the window" => "クリップエディターをウィンドウいっぱいに表示",
+            "Restore split view" => "分割表示に戻す",
             "Project key" => "プロジェクトキー",
             "No key" => "キーなし",
             "Major" => "メジャー",
@@ -270,6 +286,24 @@ impl Language {
             "Add a time signature at the playhead" => "再生ヘッドの位置に拍子を追加",
             "Edit time signature at bar" => "拍子を編集する小節",
             "Tools" => "ツール",
+            "Help" => "ヘルプ",
+            "About NDMS" => "NDMS について",
+            "What's New" => "新着情報",
+            "Contributors" => "貢献者",
+            "Third-party notices" => "第三者ソフトウェアの告知",
+            "Desktop version" => "デスクトップ版",
+            "NDMS Rust engine" => "NDMS Rust エンジン",
+            "Rust port of Nota." => "Nota の Rust 移植版です。",
+            "Founder and main author" => "創設者・主な作者",
+            "Contributors, in alphabetical order" => "貢献者（アルファベット順）",
+            "Cargo dependency notices in the NDMS source tree" => {
+                "NDMS ソースツリー内の Cargo 依存関係の告知"
+            }
+            "Unreleased" => "未リリース",
+            "New" => "新着",
+            "Original Nota © 2026 Nota DAW Team and contributors." => {
+                "原作 Nota © 2026 Nota DAW Team and contributors"
+            }
             "Settings…" => "設定…",
             "Settings" => "設定",
             "Editing" => "編集",
@@ -304,6 +338,7 @@ impl Language {
             "Layout" => "レイアウト",
             "Browser" => "ブラウザー",
             "Detail panel" => "詳細パネル",
+            "Clip editor panel" => "クリップエディターパネル",
             "Left" => "左",
             "Right" => "右",
             "Center" => "中央",
@@ -582,6 +617,8 @@ impl Language {
             "Tap tempo" => "タップテンポ",
             "Discard and retry take" => "テイクを破棄して録り直す",
             "Tap the beat to set the tempo" => "拍に合わせてタップしてテンポを設定",
+            "Automation" => "オートメーション",
+            "Toggle automation mode" => "オートメーションの表示を切り替え",
             "Re-enable automation" => "オートメーションを再有効化",
             "Beat" => "拍",
             "Add track" => "トラックを追加",
@@ -905,6 +942,7 @@ impl SessionGridOrientation {
 #[serde(default)]
 pub struct Preferences {
     pub language: Language,
+    pub(crate) last_seen_version: Option<String>,
     pub classic: bool,
     pub(crate) appearance: theme::Appearance,
     pub stream_wav: bool,
@@ -920,6 +958,7 @@ pub struct Preferences {
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
+    pub(crate) clip_panel: crate::editor::ClipPanelPreferences,
     pub(crate) dock_sizes: crate::workspace_ui::dock::Sizes,
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
@@ -942,6 +981,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            last_seen_version: None,
             classic: false,
             appearance: Default::default(),
             stream_wav: false,
@@ -957,6 +997,7 @@ impl Default for Preferences {
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
             dock_placement: Default::default(),
+            clip_panel: Default::default(),
             dock_sizes: Default::default(),
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
@@ -1117,6 +1158,8 @@ impl Preferences {
                 && !(matches!(
                     command,
                     Fullscreen
+                        | AutomationMode
+                        | MaximizeClip
                         | Consolidate
                         | GroupTracks
                         | UngroupTracks
@@ -1545,6 +1588,7 @@ impl Settings {
         if apply {
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
+                clip_panel: self.current.clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()

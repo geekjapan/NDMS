@@ -15,6 +15,7 @@ mod custom;
 mod envelope;
 mod filter_graph;
 mod parameters;
+pub(crate) use parameters::automation_parameters;
 #[cfg(any(
     target_os = "macos",
     all(

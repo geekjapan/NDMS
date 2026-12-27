@@ -805,7 +805,7 @@ impl crate::backend::PluginBackend for Unit {
         self.quiet_frames = 0;
         Ok(())
     }
-    fn parameter_text(&self, id: u32) -> Result<String, PluginError> {
+    fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
         self.display_parameter(id)
     }
     fn take_last_touched(&self) -> Option<u32> {

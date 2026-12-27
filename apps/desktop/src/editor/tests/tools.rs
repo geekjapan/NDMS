@@ -732,6 +732,7 @@ fn euclidean_add_preserves_existing_notes_and_cancel_discards_a_new_seed() {
     let original = roll.notes(0).to_vec();
     let ids = roll.ids(0);
     roll.generate("Euclidean", false);
+    assert!(roll.control("More…").1.is_empty());
     assert!(roll.control("New seed").1.is_empty());
     assert!(roll.control("Cancel").1.is_empty());
     assert_eq!(roll.notes(0), original);
@@ -740,6 +741,7 @@ fn euclidean_add_preserves_existing_notes_and_cancel_discards_a_new_seed() {
     assert!(roll.control("Generate").1.is_empty());
     assert!(roll.control("Choose tool").1.is_empty());
     assert!(roll.control("Euclidean").1.is_empty());
+    assert!(roll.control("More…").1.is_empty());
     assert!(roll.control("Add").1.is_empty());
     let (_, commands) = roll.control("Apply");
     assert!(matches!(

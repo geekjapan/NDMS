@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Browser player behavior follows Nota PreviewPlayer.cs.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+};
+use std::time::Duration;
+
+use eframe::egui::{self, Context, Rect, Sense, Stroke, Ui, pos2, vec2};
+use ndms_import::{DecodedAudio, Waveform};
+use ndms_io::SamplePreview;
+use serde::{Deserialize, Serialize};
+
+use super::sample_index::{Signature, signature};
+use crate::{playback::Playback, theme};
+
+const MAX_PREVIEW_FRAMES: usize = 16 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    pub(super) auto: bool,
+    repeat: bool,
+    volume: f32,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            repeat: false,
+            volume: 0.7,
+        }
+    }
+}
+
+impl Preferences {
+    fn volume(&self) -> f32 {
+        self.volume.clamp(0.0, 1.0)
+    }
+
+    fn gain(&self) -> f32 {
+        self.volume().powi(2)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Player {
+    source: Option<PathBuf>,
+    load: Option<Load>,
+    sample: Option<Sample>,
+    play_from: Option<f64>,
+    voice: Option<SamplePreview>,
+    error: Option<String>,
+}
+
+struct Load {
+    result: Receiver<Result<Sample, String>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Sample {
+    signature: Signature,
+    samples: Arc<Vec<[f32; 2]>>,
+    rate: u32,
+    channels: u16,
+    waveform: Waveform,
+}
+
+impl Sample {
+    fn decode(source: PathBuf, cancelled: &AtomicBool) -> Result<Self, String> {
+        let before = signature(&source).ok_or("The selected sample's location changed.")?;
+        let DecodedAudio { audio, metadata } =
+            ndms_import::decode_preview(&source, MAX_PREVIEW_FRAMES, || {
+                cancelled.load(Ordering::Relaxed)
+            })
+            .map_err(|error| error.to_string())?;
+        let waveform = Waveform::analyze(&audio).map_err(|error| error.to_string())?;
+        if signature(&source) != Some(before) {
+            return Err("The selected sample changed while loading.".into());
+        }
+        Ok(Self {
+            signature: before,
+            samples: Arc::new(audio.frames),
+            rate: audio.sample_rate,
+            channels: metadata.channels,
+            waveform,
+        })
+    }
+
+    fn duration(&self) -> f64 {
+        self.waveform.frame_count as f64 / f64::from(self.rate)
+    }
+}
+
+impl Player {
+    pub(super) fn select(&mut self, source: Option<PathBuf>, auto: bool) {
+        *self = Self {
+            play_from: (source.is_some() && auto).then_some(0.0),
+            source,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.voice = None;
+        self.play_from = None;
+    }
+
+    fn position(&self) -> Option<f64> {
+        self.voice
+            .as_ref()
+            .and_then(SamplePreview::position_seconds)
+    }
+
+    fn playing(&self) -> bool {
+        self.play_from.is_some() || self.position().is_some()
+    }
+
+    pub(super) fn toggle(&mut self) {
+        if self.playing() {
+            self.stop();
+        } else {
+            self.play_at(0.0);
+        }
+    }
+
+    fn play_at(&mut self, fraction: f64) {
+        self.error = None;
+        if let (Some(sample), Some(source)) = (&self.sample, &self.source)
+            && signature(source) != Some(sample.signature)
+        {
+            self.sample = None;
+            self.voice = None;
+        }
+        if let (Some(sample), Some(voice)) = (&self.sample, &self.voice)
+            && voice.seek((sample.waveform.frame_count as f64 * fraction) as u64)
+        {
+            return;
+        }
+        self.play_from = Some(fraction);
+    }
+
+    pub(super) fn pump(
+        &mut self,
+        ctx: &Context,
+        preferences: &Preferences,
+        playback: &mut Playback,
+    ) {
+        if let Err(error) = self.update(ctx, preferences, playback) {
+            self.stop();
+            self.error = Some(error);
+            ctx.request_repaint();
+        }
+    }
+
+    fn update(
+        &mut self,
+        ctx: &Context,
+        preferences: &Preferences,
+        playback: &mut Playback,
+    ) -> Result<(), String> {
+        let Some(source) = &self.source else {
+            return Ok(());
+        };
+        if self.sample.is_none() && self.load.is_none() && self.error.is_none() {
+            let (sender, result) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_cancelled = cancelled.clone();
+            let source = source.clone();
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("ndms-sample-preview".into())
+                .spawn(move || {
+                    if sender
+                        .send(Sample::decode(source, &worker_cancelled))
+                        .is_ok()
+                    {
+                        ctx.request_repaint();
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            self.load = Some(Load { result, cancelled });
+        }
+        if let Some(load) = &self.load {
+            match load.result.try_recv() {
+                Ok(sample) => {
+                    self.load = None;
+                    self.sample = Some(sample?);
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    self.load = None;
+                    return Err("Sample preview worker stopped.".into());
+                }
+            }
+        }
+        if let Some(sample) = &self.sample
+            && let Some(fraction) = self.play_from.take()
+        {
+            self.voice = Some(playback.start_browser_preview(
+                sample.samples.clone(),
+                sample.rate,
+                (sample.waveform.frame_count as f64 * fraction) as u64,
+                preferences.repeat,
+                preferences.gain(),
+            )?);
+        }
+        if self.position().is_some() {
+            if !playback.browser_preview_output_available() {
+                return Err("The audio output disconnected.".into());
+            }
+            ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            self.voice = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        preferences: &mut Preferences,
+        show_waveform: bool,
+    ) -> bool {
+        if show_waveform && let Some(sample) = &self.sample {
+            let position = self.position().unwrap_or(0.0);
+            if let Some(fraction) = waveform(ui, sample, position) {
+                self.play_at(fraction);
+            }
+        }
+        let mut dirty = false;
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.playing() { "Stop" } else { "Play" };
+            if ui.add(theme::quiet_button(label)).clicked() {
+                self.toggle();
+            }
+            let duration = self.sample.as_ref().map(Sample::duration);
+            ui.label(theme::secondary(match duration {
+                Some(duration) => format!(
+                    "{} / {}",
+                    clock(self.position().unwrap_or(0.0)),
+                    clock(duration)
+                ),
+                None if self.error.is_none() => "Loading audio…".into(),
+                None => "—".into(),
+            }));
+            if ui
+                .selectable_label(preferences.repeat, "Loop")
+                .on_hover_text("Repeat the selected sample")
+                .clicked()
+            {
+                preferences.repeat = !preferences.repeat;
+                if let Some(voice) = &self.voice {
+                    voice.set_repeat(preferences.repeat);
+                }
+                dirty = true;
+            }
+            if ui
+                .selectable_label(preferences.auto, "Auto")
+                .on_hover_text("Play when selecting a sample")
+                .clicked()
+            {
+                preferences.auto = !preferences.auto;
+                dirty = true;
+            }
+            let mut volume = preferences.volume();
+            ui.spacing_mut().slider_width = 64.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut volume, 0.0..=1.0)
+                        .text("Volume")
+                        .show_value(false),
+                )
+                .on_hover_text("Preview volume")
+                .changed()
+            {
+                preferences.volume = volume;
+                if let Some(voice) = &self.voice {
+                    voice.set_gain(preferences.gain());
+                }
+                dirty = true;
+            }
+        });
+        if let Some(sample) = &self.sample {
+            ui.label(theme::secondary(format!(
+                "{} Hz · {} ch",
+                sample.rate, sample.channels
+            )));
+        }
+        if let Some(error) = &self.error {
+            ui.label(theme::secondary(error).color(theme::WARNING));
+        }
+        dirty
+    }
+}
+
+fn clock(seconds: f64) -> String {
+    let centiseconds = (seconds * 100.0).round() as u64;
+    format!(
+        "{}:{:02}.{:02}",
+        centiseconds / 6000,
+        centiseconds / 100 % 60,
+        centiseconds % 100
+    )
+}
+
+fn waveform(ui: &mut Ui, sample: &Sample, position: f64) -> Option<f64> {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, theme::WELL);
+    let plot = rect.shrink2(vec2(4.0, 3.0));
+    if !plot.is_positive() {
+        return None;
+    }
+    let solid = theme::waveform_style() == theme::WaveformStyle::Solid;
+    let pitch = if solid { 1.0 } else { 3.0 };
+    let limit = (plot.width() / pitch).max(1.0) as usize;
+    let level = sample
+        .waveform
+        .levels
+        .iter()
+        .find(|level| level.peaks.len() <= limit)?;
+    let channel_height = plot.height() / f32::from(sample.channels);
+    for channel in 0..usize::from(sample.channels) {
+        let middle = plot.top() + channel_height * (channel as f32 + 0.5);
+        let ink = if channel == 0 {
+            theme::AMBER
+        } else {
+            theme::SOLO
+        };
+        painter.hline(plot.x_range(), middle, Stroke::new(0.5, theme::LINE));
+        for (index, peak) in level.peaks.iter().enumerate() {
+            let start = level.frames_per_peak * index as u64;
+            let end = (start + level.frames_per_peak).min(sample.waveform.frame_count);
+            let x = |frame| {
+                plot.left() + plot.width() * frame as f32 / sample.waveform.frame_count as f32
+            };
+            let top = middle - peak.max[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
+            let bottom = middle - peak.min[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
+            if solid {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x(start), top), pos2(x(end), bottom.max(top + 0.5))),
+                    0.0,
+                    ink,
+                );
+            } else {
+                let center = (x(start) + x(end)) * 0.5;
+                painter.line_segment(
+                    [pos2(center, top), pos2(center, bottom.max(top + 0.5))],
+                    Stroke::new(1.0, ink),
+                );
+            }
+        }
+    }
+    painter.vline(
+        plot.left() + plot.width() * (position / sample.duration()).clamp(0.0, 1.0) as f32,
+        plot.y_range(),
+        Stroke::new(1.0, ui.visuals().strong_text_color()),
+    );
+    let fraction = |x: f32| f64::from(((x - plot.left()) / plot.width()).clamp(0.0, 1.0));
+    if let Some(point) = response.hover_pos() {
+        response
+            .clone()
+            .on_hover_text(clock(sample.duration() * fraction(point.x)));
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sample waveform")
+    });
+    response
+        .clicked()
+        .then(|| fraction(response.interact_pointer_pos().map_or(plot.left(), |p| p.x)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{CentralPanel, Event, Modifiers, PointerButton, RawInput, Shape};
+    use ndms_media::Audio;
+    use std::time::Instant;
+
+    const PREVIOUS_PREVIEW_SECONDS: u32 = 6;
+
+    fn write_sample(sample_rate: u32, seconds: u32) -> (tempfile::TempDir, PathBuf) {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().canonicalize().unwrap().join("試聴.wav");
+        let mut frames = vec![[0.0; 2]; (sample_rate * seconds) as usize];
+        frames[10] = [0.5, -0.5];
+        *frames.last_mut().unwrap() = [-0.75, 0.75];
+        Audio {
+            sample_rate,
+            frames,
+        }
+        .write_wav(&path)
+        .unwrap();
+        (scratch, path)
+    }
+
+    #[test]
+    fn audition_loads_the_complete_file_and_enforces_the_memory_budget() {
+        let seconds = PREVIOUS_PREVIEW_SECONDS + 1;
+        let (_scratch, path) = write_sample(8_000, seconds);
+        let sample = Sample::decode(path.clone(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(sample.duration(), f64::from(seconds));
+        assert_eq!(sample.samples.len(), 56_000);
+        assert_eq!(sample.samples[10], [0.5, -0.5]);
+        assert_eq!(sample.samples[55_999], [-0.75, 0.75]);
+        let tail = sample.waveform.levels[0].peaks.last().unwrap();
+        assert_eq!(tail.min[0], -0.75);
+        assert_eq!(tail.max[1], 0.75);
+        assert!(matches!(
+            ndms_import::decode_preview(&path, 55_999, || false),
+            Err(ndms_import::ImportError::TooLarge)
+        ));
+        assert!(
+            matches!(ndms_import::decode_preview(&path, 56_000, || true),
+            Err(ndms_import::ImportError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+    }
+
+    #[test]
+    #[ignore = "measure selection to the first computed PCM block in release mode, excluding the output device"]
+    fn audition_first_block_latency() {
+        let (_scratch, path) = write_sample(48_000, PREVIOUS_PREVIEW_SECONDS);
+        let mut trials = Vec::new();
+        for _ in 0..20 {
+            let start = Instant::now();
+            let ctx = Context::default();
+            let mut player = Player::default();
+            let mut playback = Playback::default();
+            let preferences = Preferences::default();
+            player.select(Some(path.clone()), false);
+            while player.sample.is_none() {
+                player.pump(&ctx, &preferences, &mut playback);
+                assert!(player.error.is_none());
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            let block = &player.sample.as_ref().unwrap().samples[..128];
+            trials.push(start.elapsed());
+            assert!(block.iter().any(|[l, r]| *l > 0.001 && *r < -0.001));
+        }
+        trials.sort_unstable();
+        eprintln!(
+            "audition selection to PCM p95 {:?}, max {:?}",
+            trials[18], trials[19]
+        );
+        assert!(trials[19] < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn waveform_draws_the_cursor_at_its_time_and_seeks_on_click() {
+        let (_scratch, path) = write_sample(8_000, 2);
+        let sample = Sample::decode(path, &AtomicBool::new(false)).unwrap();
+        let ctx = Context::default();
+        let mut hit = None;
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 100.0))),
+                    events,
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        if let Some(fraction) = waveform(ui, &sample, 0.5) {
+                            hit = Some(fraction);
+                        }
+                    });
+                },
+            )
+        };
+        let output = frame(vec![]);
+        let well = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == theme::WELL => Some(rect.rect),
+                _ => None,
+            })
+            .expect("sample well");
+        let plot = well.shrink2(vec2(4.0, 3.0));
+        let cursor_x = plot.left() + plot.width() * 0.25;
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            Shape::LineSegment { points, stroke }
+            if *points == [pos2(cursor_x, plot.top()), pos2(cursor_x, plot.bottom())]
+                && stroke.color == ctx.style().visuals.strong_text_color())));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            Shape::LineSegment { points, stroke }
+            if points[0].y < points[1].y && stroke.color == theme::AMBER)));
+        let point = pos2(plot.left() + plot.width() * 0.75, plot.center().y);
+        let click = |pressed| Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(point), click(true)]);
+        frame(vec![click(false)]);
+        assert_eq!(hit, Some(0.75));
+    }
+
+    #[test]
+    fn selection_respects_auto_and_stopping_cancels_queued_playback() {
+        let (_scratch, path) = write_sample(8_000, 1);
+        let ctx = Context::default();
+        let mut playback = Playback::default();
+        let preferences = Preferences::default();
+        let mut player = Player::default();
+        player.select(Some(path.clone()), preferences.auto);
+        assert!(player.playing());
+        player.stop();
+        assert!(!player.playing());
+        player.select(Some(path.clone()), false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while player.sample.is_none() {
+            player.pump(&ctx, &preferences, &mut playback);
+            assert!(!player.playing());
+            assert!(player.error.is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        player.toggle();
+        player.pump(&ctx, &preferences, &mut playback);
+        assert!(!player.playing());
+        assert_eq!(
+            player.error.as_deref(),
+            Some("Connect an audio output to hear sample previews.")
+        );
+        player.select(Some(path), true);
+        player.pump(&ctx, &preferences, &mut playback);
+        player.select(None, true);
+        assert!(!player.playing());
+        assert!(player.sample.is_none());
+    }
+
+    #[test]
+    fn leaving_files_for_rename_stops_auto_play_and_refresh_drops_old_pcm() {
+        use super::super::{BrowserState, Request, Tab, folders};
+        let (_scratch, path) = write_sample(8000, 1);
+        let root = path.parent().unwrap().to_owned();
+        let ctx = Context::default();
+        let mut browser = BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.select_sample(Some(path.clone()));
+        assert!(browser.sample_player.playing());
+        browser
+            .folder_action(&ctx, folders::Action::Rename(root))
+            .unwrap();
+        assert_eq!(browser.tab, Tab::Settings);
+        assert!(!browser.sample_player.playing());
+
+        browser.tab = Tab::Files;
+        browser.sample_player.sample =
+            Some(Sample::decode(path.clone(), &AtomicBool::new(false)).unwrap());
+        browser.sample_player.toggle();
+        browser.requests.push(Request::Refresh);
+        let mut session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
+        browser.pump(&ctx, &mut session, None, 0.).unwrap();
+        assert!(!browser.sample_player.playing());
+        assert!(browser.sample_player.sample.is_none());
+        assert_eq!(browser.sample_player.source.as_ref(), Some(&path));
+
+        std::fs::remove_file(&path).unwrap();
+        browser.requests.push(Request::Refresh);
+        browser.pump(&ctx, &mut session, None, 0.).unwrap();
+        assert!(browser.selected.is_none());
+        assert!(browser.sample_player.source.is_none());
+    }
+
+    #[test]
+    fn replay_reloads_a_selected_sample_replaced_in_place() {
+        let (_scratch, path) = write_sample(8000, 1);
+        let mut player = Player::default();
+        player.select(Some(path.clone()), false);
+        player.sample = Some(Sample::decode(path.clone(), &AtomicBool::new(false)).unwrap());
+        player.toggle();
+        assert!(player.sample.is_some());
+        player.stop();
+        std::fs::remove_file(&path).unwrap();
+        Audio {
+            sample_rate: 8000,
+            frames: vec![[0.25; 2]; 16000],
+        }
+        .write_wav(&path)
+        .unwrap();
+        player.toggle();
+        assert!(player.sample.is_none());
+        assert!(player.playing());
+        player.stop();
+        assert!(player.play_from.is_none());
+    }
+
+    #[test]
+    fn preview_preferences_keep_original_defaults_and_round_trip() {
+        let original: super::super::library::Preferences = serde_json::from_str("{}").unwrap();
+        assert!(original.sample_player.auto);
+        assert!(!original.sample_player.repeat);
+        assert_eq!(original.sample_player.volume(), 0.7);
+        let mut prefs = original;
+        prefs.sample_player.auto = false;
+        prefs.sample_player.repeat = true;
+        prefs.sample_player.volume = 0.25;
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("browser.json");
+        prefs.save(&path).unwrap();
+        let prefs = super::super::library::Preferences::load(&path)
+            .unwrap()
+            .sample_player;
+        assert!(!prefs.auto);
+        assert!(prefs.repeat);
+        assert_eq!(prefs.gain(), 0.0625);
+    }
+}

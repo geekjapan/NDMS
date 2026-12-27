@@ -13,7 +13,6 @@ use crate::settings::Shortcut;
 use crate::{Action, Desktop, Workspace, theme};
 
 pub(crate) struct Palette {
-    return_focus: Option<Id>,
     generation: u64,
     target: Option<(Stamp, ClipId)>,
     query: String,
@@ -23,15 +22,17 @@ pub(crate) struct Palette {
 }
 
 #[derive(Clone, Copy)]
-enum TransportCommand {
+enum PaletteCommand {
     TapTempo,
     RetryTake,
+    ToggleAutomationMode,
 }
 
 enum ResultItem<'a> {
-    Transport {
-        command: TransportCommand,
+    Command {
+        command: PaletteCommand,
         name: &'static str,
+        category: &'static str,
         aliases: &'static str,
         enabled: bool,
         shortcut: String,
@@ -47,7 +48,12 @@ enum ResultItem<'a> {
 impl ResultItem<'_> {
     fn text(&self) -> (&str, &str, &'static str) {
         match self {
-            Self::Transport { name, aliases, .. } => (name, aliases, "Transport"),
+            Self::Command {
+                name,
+                aliases,
+                category,
+                ..
+            } => (name, aliases, category),
             Self::Transform {
                 name, description, ..
             } => (name, description, "Piano roll · Transform"),
@@ -68,7 +74,7 @@ impl ResultItem<'_> {
     fn enabled(&self) -> bool {
         !matches!(
             self,
-            Self::Transform { target: None, .. } | Self::Transport { enabled: false, .. }
+            Self::Transform { target: None, .. } | Self::Command { enabled: false, .. }
         )
     }
 }
@@ -112,18 +118,30 @@ impl Desktop {
     }
 
     pub(crate) fn toggle_palette(&mut self, ctx: &Context) {
-        if let Some(palette) = self.palette.take() {
-            palette.restore_focus(ctx);
+        if self.palette.take().is_some() {
+            if let Some(id) = self.palette_return_focus {
+                ctx.memory_mut(|memory| memory.request_focus(id));
+            }
         } else if self.palette_available()
             && let Some(workspace) = &self.workspace
         {
-            self.palette = Some(Palette::new(ctx, workspace));
+            self.palette_return_focus = ctx.memory(|memory| memory.focused());
+            self.palette = Some(Palette::new(workspace));
         }
         ctx.request_repaint();
     }
 
     pub(crate) fn show_palette(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         if self.palette.is_none() {
+            // The previous modal layer can still reject widget focus during this frame's layout.
+            if let Some(id) = self.palette_return_focus.take()
+                && self.palette_available()
+                && ctx
+                    .read_response(id)
+                    .is_some_and(|response| response.enabled())
+            {
+                ctx.memory_mut(|memory| memory.request_focus(id));
+            }
             return;
         }
         if !self.palette_available() {
@@ -132,20 +150,30 @@ impl Desktop {
         }
         let can_edit = !self.recording.busy();
         let language = self.settings.preview().language;
-        let transport = [
-            ResultItem::Transport {
-                command: TransportCommand::TapTempo,
+        let commands = [
+            ResultItem::Command {
+                command: PaletteCommand::TapTempo,
+                category: "Transport",
                 name: language.text("Tap tempo"),
                 aliases: "Tap tempo bpm beat tap",
                 enabled: self.can_tap_tempo(),
                 shortcut: String::new(),
             },
-            ResultItem::Transport {
-                command: TransportCommand::RetryTake,
+            ResultItem::Command {
+                command: PaletteCommand::RetryTake,
+                category: "Transport",
                 name: language.text("Discard and retry take"),
                 aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
                 enabled: self.recording.can_retry_take() && !self.ime_active && !self.ime_input,
                 shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
+            },
+            ResultItem::Command {
+                command: PaletteCommand::ToggleAutomationMode,
+                name: language.text("Toggle automation mode"),
+                category: "View",
+                aliases: "Toggle automation mode envelopes lanes",
+                enabled: true,
+                shortcut: self.settings.current.label(ctx, Shortcut::AutomationMode),
             },
         ];
         let palette = self.palette.as_mut().expect("checked open palette");
@@ -174,7 +202,7 @@ impl Desktop {
                 }
                 None
             } else {
-                palette.search(ui, tool.as_ref(), can_edit.then_some(workspace), transport)
+                palette.search(ui, tool.as_ref(), can_edit.then_some(workspace), commands)
             }
         });
         if let Some(action) = modal.inner {
@@ -221,9 +249,8 @@ fn palette_target(workspace: &Workspace) -> Option<(Stamp, ClipId)> {
 }
 
 impl Palette {
-    fn new(ctx: &Context, workspace: &Workspace) -> Self {
+    fn new(workspace: &Workspace) -> Self {
         Self {
-            return_focus: ctx.memory(|memory| memory.focused()),
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
             query: String::new(),
@@ -233,18 +260,12 @@ impl Palette {
         }
     }
 
-    fn restore_focus(&self, ctx: &Context) {
-        if let Some(id) = self.return_focus {
-            ctx.memory_mut(|memory| memory.request_focus(id));
-        }
-    }
-
     fn search(
         &mut self,
         ui: &mut Ui,
         tool: Option<&PaletteTool>,
         workspace: Option<&Workspace>,
-        transport: [ResultItem<'_>; 2],
+        commands: [ResultItem<'_>; 3],
     ) -> Option<Action> {
         let (up, down, enter, enter_press) = ui.input_mut(|input| {
             let enter_press = input.events.iter().any(|event| {
@@ -288,7 +309,7 @@ impl Palette {
                     }),
             )
             .chain(
-                transport
+                commands
                     .into_iter()
                     .filter(|item| workspace.is_some() || item.enabled()),
             )
@@ -305,7 +326,7 @@ impl Palette {
             .saturating_add(usize::from(down))
             .min(results.len() - 1);
         let mut picked = (enter
-            && (enter_press || !matches!(results[self.index], ResultItem::Transport { .. })))
+            && (enter_press || !matches!(results[self.index], ResultItem::Command { .. })))
         .then_some(self.index);
         egui::ScrollArea::vertical()
             .max_height(260.0)
@@ -316,7 +337,7 @@ impl Palette {
                         index == self.index,
                         format!("{name}   ·   {category}"),
                     );
-                    if let ResultItem::Transport { shortcut, .. } = item
+                    if let ResultItem::Command { shortcut, .. } = item
                         && !shortcut.is_empty()
                     {
                         button = button.shortcut_text(shortcut.as_str());
@@ -340,15 +361,16 @@ impl Palette {
             return None;
         }
         match item {
-            ResultItem::Transport { command, .. }
+            ResultItem::Command { command, .. }
                 if ui.input(|input| input.focused) && !egui::Popup::is_any_open(ui.ctx()) =>
             {
                 Some(match command {
-                    TransportCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
-                    TransportCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
+                    PaletteCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
+                    PaletteCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
+                    PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
                 })
             }
-            ResultItem::Transport { .. } => None,
+            ResultItem::Command { .. } => None,
             ResultItem::Transform {
                 name,
                 target: Some((stamp, clip)),

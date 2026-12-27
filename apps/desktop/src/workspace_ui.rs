@@ -13,10 +13,13 @@ use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, files, mixer};
 
+#[cfg(test)]
+mod clip_maximized_tests;
 mod detached_keys;
 pub(crate) mod dock;
 mod export;
 pub(crate) use export::ExportForm;
+pub(crate) mod help;
 pub(crate) mod history;
 #[cfg(test)]
 mod mcp_config_tests;
@@ -57,13 +60,75 @@ enum QuitChoice {
     Cancel,
 }
 
+const CLIP_DOCK_ID: &str = "clip-editor-dock";
+
 impl Desktop {
+    pub(super) fn arrangement_visible(&self) -> bool {
+        self.view == View::Arrangement && !self.clip_maximized && !self.show_welcome
+    }
+
+    fn cancel_hidden_automation(&mut self) {
+        if !self.arrangement_visible()
+            && let Some(workspace) = &mut self.workspace
+        {
+            workspace.arrangement.cancel_automation_gestures();
+        }
+    }
+
+    fn can_maximize_clip(&self) -> bool {
+        self.view == View::Arrangement
+            && self.editor_visible
+            && !self.show_welcome
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                !workspace.editor.is_floating()
+                    && workspace.arrangement.selection.is_some_and(|selection| {
+                        workspace.song.track(selection.track).is_some_and(|track| {
+                            selection.clip.is_some_and(|index| {
+                                crate::arrangement::clip_id(&workspace.session, track, index)
+                                    .is_some()
+                            })
+                        })
+                    })
+            })
+    }
+
+    pub(super) fn can_toggle_clip_maximized(&self, ctx: &Context) -> bool {
+        ctx.viewport_id() == ViewportId::ROOT
+            && ctx.input(|input| input.focused)
+            && self.can_maximize_clip()
+            && !self.exit_approved
+            && self.modal.is_none()
+            && !self.operation_modal_active()
+            && self.pending_project_save.is_none()
+            && !self.settings.is_open()
+            && self.palette.is_none()
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
+    }
+
+    pub(super) fn toggle_clip_maximized(&mut self, ctx: &Context) {
+        if self.can_toggle_clip_maximized(ctx) {
+            self.clip_maximized = !self.clip_maximized;
+            self.cancel_hidden_automation();
+            let focus = ctx
+                .memory(|memory| memory.focused())
+                .and_then(|id| ctx.read_response(id));
+            let dock = egui::panel::PanelState::load(ctx, egui::Id::new(CLIP_DOCK_ID));
+            self.focus_clip_toggle = !focus.zip(dock).is_some_and(|(focus, dock)| {
+                focus.layer_id == egui::LayerId::background()
+                    && dock.rect.contains_rect(focus.interact_rect)
+            });
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn grid_target(&self, ctx: &Context) -> Option<GridTarget> {
         let workspace = self.workspace.as_ref()?;
         let clip_ready = self.editor_visible
             && !workspace.editor.is_floating()
             && workspace.editor.grid_available;
-        if clip_ready && GridTarget::last(ctx) == GridTarget::Clip {
+        if self.clip_maximized {
+            clip_ready.then_some(GridTarget::Clip)
+        } else if clip_ready && GridTarget::last(ctx) == GridTarget::Clip {
             Some(GridTarget::Clip)
         } else if self.view == View::Arrangement {
             Some(GridTarget::Arrangement)
@@ -75,6 +140,10 @@ impl Desktop {
     }
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if self.clip_maximized && !self.can_maximize_clip() {
+            self.clip_maximized = false;
+            self.focus_clip_toggle = false;
+        }
         self.top(ctx, actions);
         self.footer(ctx, actions);
         let mut mixer_visible = false;
@@ -91,10 +160,14 @@ impl Desktop {
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
             let clip_docked = self.editor_visible && !workspace.editor.is_floating();
             self.transport(ctx, actions);
+            self.cancel_hidden_automation();
             let full_width_docks =
                 self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
-            let mixer_docked = self.show_mixer && !self.detached;
-            if full_width_docks {
+            let maximized = self.clip_maximized;
+            let mixer_docked = self.show_mixer && !self.detached && !maximized;
+            if maximized {
+                self.clip_dock(ctx, actions);
+            } else if full_width_docks {
                 if clip_docked {
                     self.clip_dock(ctx, actions);
                 }
@@ -103,7 +176,7 @@ impl Desktop {
                     mixer_visible = true;
                 }
             }
-            if self.browser_visible {
+            if self.browser_visible && !maximized {
                 let interactive = self.can_open_browser_project(ctx);
                 self.browser.set_known_projects(
                     self.recent.iter().map(|entry| entry.path.as_path()),
@@ -114,7 +187,7 @@ impl Desktop {
                     actions.push(Action::OpenBrowserProject(path));
                 }
             }
-            if !full_width_docks {
+            if !full_width_docks && !maximized {
                 if clip_docked {
                     self.clip_dock(ctx, actions);
                 } else if mixer_docked {
@@ -122,10 +195,12 @@ impl Desktop {
                     mixer_visible = true;
                 }
             }
-            if self.show_inspector {
-                self.inspect(ctx, actions);
+            if !maximized {
+                if self.show_inspector {
+                    self.inspect(ctx, actions);
+                }
+                self.timeline(ctx, actions);
             }
-            self.timeline(ctx, actions);
             if self.view != View::Session
                 && let Some(workspace) = &self.workspace
                 && let Some(action) = self.studio.release_hidden_session(&workspace.session)
@@ -386,6 +461,18 @@ impl Desktop {
                             Action::ToggleFullscreen,
                             actions,
                         );
+                        let mut maximized = self.clip_maximized;
+                        if ui
+                            .add_enabled(
+                                self.can_toggle_clip_maximized(ctx),
+                                egui::Checkbox::new(&mut maximized, tr("Clip editor fills the window")),
+                            )
+                            .on_hover_text(self.settings.current.label(ctx, Shortcut::MaximizeClip))
+                            .changed()
+                        {
+                            actions.push(Action::ToggleClipMaximized);
+                            ui.close();
+                        }
                         ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
                             if ui.checkbox(
                                 &mut self.settings.current.arrangement_show_meter_track,
@@ -417,7 +504,13 @@ impl Desktop {
                         }
                         ui.separator();
                         ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
-                            ui.checkbox(&mut self.browser_visible, tr("Sample browser"))
+                            let mut visible = self.browser_visible && !self.clip_maximized;
+                            let response = ui.checkbox(&mut visible, tr("Sample browser"));
+                            if response.changed() {
+                                self.browser_visible = visible;
+                                self.clip_maximized = false;
+                            }
+                            response
                         });
                         if ui.button(tr("Audio analysis…")).clicked() {
                             self.analysis_visible = true;
@@ -470,6 +563,7 @@ impl Desktop {
                             actions,
                         );
                     });
+                    help::menu(ui, language, actions);
                     if self.view == View::Arrangement && self.workspace.is_some() && !self.show_welcome {
                         ui.toggle_value(
                             &mut self.settings.current.arrangement_show_meter_track,
@@ -526,7 +620,7 @@ impl Desktop {
                                 Action::Redo,
                                 actions,
                             );
-                            if self.view == View::Arrangement {
+                            if self.view == View::Arrangement && !self.clip_maximized {
                                 ui.separator();
                                 for (label, action) in [
                                     ("Cut clip", Cut),
@@ -677,7 +771,7 @@ impl Desktop {
         )
         .is_empty();
         let overrides = workspace.session.has_automation_overrides();
-        let stacked = ctx.available_rect().width() < if overrides { 1720.0 } else { 1520.0 };
+        let stacked = ctx.available_rect().width() < if overrides { 1840.0 } else { 1640.0 };
         egui::TopBottomPanel::top("transport")
             .exact_height(if stacked { 86.0 } else { 68.0 })
             .frame(panel(
@@ -839,15 +933,47 @@ impl Desktop {
                                 );
                                 self.playback.dsp_meter(ui, language);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mut inspector_visible =
+                                        self.show_inspector && !self.clip_maximized;
                                     if ui
-                                        .toggle_value(&mut self.show_inspector, tr("Inspector"))
+                                        .toggle_value(&mut inspector_visible, tr("Inspector"))
                                         .changed()
                                     {
+                                        self.show_inspector = inspector_visible;
+                                        self.clip_maximized = false;
                                         ctx.request_repaint();
                                     }
-                                    if ui.toggle_value(&mut self.show_mixer, tr("Mixer")).changed()
-                                    {
+                                    let mut mixer_visible =
+                                        self.show_mixer && (self.detached || !self.clip_maximized);
+                                    if ui.toggle_value(&mut mixer_visible, tr("Mixer")).changed() {
+                                        self.show_mixer = mixer_visible;
+                                        if !self.detached && mixer_visible {
+                                            self.clip_maximized = false;
+                                        }
                                         ctx.request_repaint();
+                                    }
+                                    let automation = ui
+                                        .selectable_label(
+                                            workspace.arrangement.automation_mode,
+                                            tr("Automation"),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}  ·  {}",
+                                            tr("Toggle automation mode"),
+                                            self.settings
+                                                .current
+                                                .label(ctx, Shortcut::AutomationMode)
+                                        ));
+                                    automation.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::Checkbox,
+                                            true,
+                                            workspace.arrangement.automation_mode,
+                                            tr("Automation"),
+                                        )
+                                    });
+                                    if automation.clicked() {
+                                        actions.push(Action::ToggleAutomationMode);
                                     }
                                     if ui
                                         .add_enabled(
@@ -1231,6 +1357,10 @@ impl Desktop {
         self.read_clip_presses(ctx);
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
+        let can_toggle = self.can_toggle_clip_maximized(ctx);
+        let show_toggle = self.can_maximize_clip();
+        let maximized = self.clip_maximized;
+        let toggle_shortcut = self.settings.current.label(ctx, Shortcut::MaximizeClip);
         let workspace = self
             .workspace
             .as_mut()
@@ -1246,12 +1376,16 @@ impl Desktop {
         } else {
             0.0
         };
-        let height = edge.size(
-            ctx,
-            &mut self.settings.current.dock_sizes.clip,
-            area.height() - dock::MAIN_HEIGHT - mixer_space,
-        );
-        egui::TopBottomPanel::bottom("clip-editor-dock")
+        let height = if maximized {
+            area.height().max(0.0)
+        } else {
+            edge.size(
+                ctx,
+                &mut self.settings.current.dock_sizes.clip,
+                area.height() - dock::MAIN_HEIGHT - mixer_space,
+            )
+        };
+        egui::TopBottomPanel::bottom(CLIP_DOCK_ID)
             .resizable(false)
             .exact_height(height)
             .frame(panel(
@@ -1266,7 +1400,35 @@ impl Desktop {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button(tr("Close dock")).clicked() {
                             self.editor_visible = false;
+                            self.clip_maximized = false;
                             workspace.editor.cancel_gestures();
+                            ctx.request_repaint();
+                        }
+                        if show_toggle {
+                            let label = tr(if maximized {
+                                "Restore split view"
+                            } else {
+                                "Clip editor fills the window"
+                            });
+                            let toggle = ui
+                                .add_enabled(
+                                    can_toggle,
+                                    Button::new(if maximized { "↙" } else { "↗" }).small(),
+                                )
+                                .on_hover_text(format!("{label}  ·  {toggle_shortcut}"));
+                            toggle.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    toggle.enabled(),
+                                    label,
+                                )
+                            });
+                            if std::mem::take(&mut self.focus_clip_toggle) && can_toggle {
+                                toggle.request_focus();
+                            }
+                            if toggle.clicked() {
+                                actions.push(Action::ToggleClipMaximized);
+                            }
                         }
                     });
                 });
@@ -1276,6 +1438,9 @@ impl Desktop {
                     .editor
                     .controller_lanes
                     .clone_from(&self.settings.current.controller_lanes);
+                workspace.editor.clip_panel_side =
+                    self.settings.preview().dock_placement.clip_panel;
+                workspace.editor.clip_panel = self.settings.current.clip_panel;
                 let commands = workspace.editor.show(
                     ui,
                     &workspace.session,
@@ -1285,6 +1450,8 @@ impl Desktop {
                     self.playback.beat,
                 );
                 self.settings.current.clip_grid = workspace.editor.grid_settings;
+                self.settings.current.clip_panel = workspace.editor.clip_panel;
+                self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
                 self.settings
                     .current
                     .controller_lanes
@@ -1292,7 +1459,13 @@ impl Desktop {
                 if !commands.is_empty() {
                     actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
                 }
-                edge.show(panel, area, height, tr("Reset clip editor height"));
+                if maximized && workspace.editor.is_floating() {
+                    self.clip_maximized = false;
+                    ctx.request_repaint();
+                }
+                if !maximized {
+                    edge.show(panel, area, height, tr("Reset clip editor height"));
+                }
             });
     }
 
@@ -1306,6 +1479,7 @@ impl Desktop {
             return;
         }
         self.read_clip_presses(ctx);
+        let clip_panel_side = self.settings.preview().dock_placement.clip_panel;
         let shortcuts = self
             .detached_keys_available()
             .then_some(&self.settings.current);
@@ -1321,6 +1495,9 @@ impl Desktop {
             .editor
             .controller_lanes
             .clone_from(&self.settings.current.controller_lanes);
+        workspace.editor.clip_panel_side = clip_panel_side;
+        workspace.editor.clip_panel = self.settings.current.clip_panel;
+        workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
         let commands = workspace.editor.detached(
             ctx,
             &workspace.session,
@@ -1340,6 +1517,8 @@ impl Desktop {
             },
         );
         self.settings.current.clip_grid = workspace.editor.grid_settings;
+        self.settings.current.clip_panel = workspace.editor.clip_panel;
+        self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
         self.settings
             .current
             .controller_lanes
@@ -1563,7 +1742,8 @@ impl Desktop {
     }
 
     fn detached_keys_available(&self) -> bool {
-        self.modal.is_none()
+        self.palette.is_none()
+            && self.modal.is_none()
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
@@ -1752,6 +1932,12 @@ impl Desktop {
             ))
             .show(ctx, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    help::version_button(
+                        ui,
+                        language,
+                        self.settings.current.last_seen_version.as_deref(),
+                        actions,
+                    );
                     if let Some(action) =
                         self.playback
                             .audio_status()
@@ -2316,6 +2502,11 @@ impl Desktop {
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         match modal {
+            Modal::Help(mut dialog) => {
+                if !dialog.show(ctx, language, self.ime_active || self.ime_input) {
+                    self.modal = Some(Modal::Help(dialog));
+                }
+            }
             Modal::Export(mut form) => {
                 let result =
                     egui::Modal::new("export-audio".into()).show(ctx, |ui| form.show(ui, language));

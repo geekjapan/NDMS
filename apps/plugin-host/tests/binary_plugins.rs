@@ -490,3 +490,36 @@ fn vst3_native_cocoa_editor_resizes_keeps_typing_local_and_closes() {
         matches!(event(&mut control), PluginEvent::EditorKeys { window: None, events } if events.is_empty())
     );
 }
+
+#[test]
+#[ignore = "requires both explicitly selected self-built NDMS VST fixtures"]
+fn vst_parameter_text_tracks_worker_values_without_a_native_window() {
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    for (format, variable, id) in [
+        (
+            BinaryFormat::Vst2,
+            "NDMS_TEST_VST2_FIXTURE",
+            "vst2:4e444732",
+        ),
+        (
+            BinaryFormat::Vst3,
+            "NDMS_TEST_VST3_FIXTURE",
+            "vst3:4e444d53544553544741494e56335431",
+        ),
+    ] {
+        let path = std::env::var_os(variable).expect("path to the self-built fixture");
+        let approval = StagedBinary::stage(format, Path::new(&path))
+            .unwrap()
+            .approve();
+        let mut host =
+            PluginHost::open_binary(worker, id.parse().unwrap(), &approval, RATE, TIMEOUT).unwrap();
+        assert!(host.editor_status().unwrap().is_none());
+        for (value, text) in [(0.25, "25 %"), (0.75, "75 %")] {
+            host.set_parameter(0, value).unwrap();
+            assert_eq!(host.parameter(0).unwrap(), value);
+            assert_eq!(host.parameter_text(0).unwrap(), text);
+        }
+        assert!(host.editor_status().unwrap().is_none());
+        host.close().unwrap();
+    }
+}

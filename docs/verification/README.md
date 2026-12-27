@@ -40,7 +40,7 @@
 | [P26](https://github.com/geekjapan/NDMS/issues/27) | [60bc0d9](https://github.com/geekjapan/NDMS/commit/60bc0d90d9130f2351d658e3eb6672993c8eec64) | 固定版と NDMS のブラウザーを実際に接続。2 台の切断、権限取消、Undo、発音と消音を検査。 | 実スマートフォン、Safari、無線・USB とスピーカーを通した遅延。 |
 | [P27](https://github.com/geekjapan/NDMS/issues/28) | [835089a](https://github.com/geekjapan/NDMS/commit/835089ac1541e0cf1700f2b26dec69de65e2ff52) | [ローカル検索](../analysis.md)で 1,910 節を索引化。固定版の参照値、4 言語の順位と、待機後の再読込を検査。 | 初回索引作成には約 56 秒。実画面での全操作と実曲での品質評価。 |
 | [P28](https://github.com/geekjapan/NDMS/issues/29) | [f84b227](https://github.com/geekjapan/NDMS/commit/f84b22738a631e441521f60627e86ebae6e5406e) | [Linux](linux.md) arm64 と [Windows](windows.md) x64 用のバイナリで VST2・VST3 の編集、保存、再承認、出力と子プロセス終了を確認。 | Windows 版は Wine 上で実行。Windows 実機、MSVC、各 OS の物理入出力と抜き差しは未確認。 |
-| [P29](https://github.com/geekjapan/NDMS/issues/30) | [48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) | Mac arm64 で 1,264 宣言と 53 構造体を照合。C と .NET で 1,258 関数、C# で 280 メソッドの 4,618 項目を両版で確認。 | 編集窓 6 関数が未実行。独自拡張 9 関数、別 OS と CPU の動作、相対性能。 |
+| [P29](https://github.com/geekjapan/NDMS/issues/30) | [a2028ab](https://github.com/geekjapan/NDMS/commit/a2028ab7c5e456634eb1bec76f7331352d0f8e5e) | 6 環境の公開名と C 構造体が一致。Mac arm64 で C と .NET から 1,258 関数を実行。元の C# 試験 4,618 項目が両版で合格。 | 編集窓 6 件は未実行。初回処理の相対性能が未達。 |
 | [P30](https://github.com/geekjapan/NDMS/issues/31) | [8e5b224](https://github.com/geekjapan/NDMS/commit/8e5b224dd0ba1263d6a17ba61cfff81eaffc1631)・[c0c06c3](https://github.com/geekjapan/NDMS/commit/c0c06c3d7225fdf2fc5d135fbde5ca1224d48820) | macOS arm64 の異なる 2 ビルドを使って、試験用の配布物の更新と切り戻しを確認。Linux 2 構成で起動、終了、自作 VST の状態復元を確認。 | 6 構成の実機、署名・公証、実際の配布経路での更新。 |
 
 ## 編集、保存、復元
@@ -195,9 +195,22 @@ P09、P11、P12 は各 90 万ブロックの PCM が一致した。両版で別�
 
 ## 元版クライアントの検証
 
-[48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) の macOS arm64 用ライブラリを検査した。固定版の C 宣言 1,264 件と元の `Nota.Engine.dll` のインポート 1,264 件に欠落はなく、53 構造体のサイズ、整列、オフセットが一致した。C と .NET の両方から 1,258 件の呼出しを確認した。編集窓を開く 6 件はこの Mac で実行していない。
+[a2028ab](https://github.com/geekjapan/NDMS/commit/a2028ab7c5e456634eb1bec76f7331352d0f8e5e) のライブラリを[固定版の C ヘッダーと照合](https://github.com/geekjapan/NDMS/blob/a2028ab7c5e456634eb1bec76f7331352d0f8e5e/tools/abi/README.md#L134)した。各対象で全 1,264 関数を公開し、53 構造体のサイズと整列、306 フィールドの位置が一致した。同じ条件を C11 の静的アサーションでも確認した。
 
-バイナリが公開する 1,273 関数のうち、NDMS の認可拡張 9 件は[専用の検査](../../tools/abi/README.md)を通過した。固定版と公開名が完全に一致するかの判定は失敗となる。拡張を分離しても実行を確認できなかった 6 件があるため、総合判定は `complete: false`、終了コードは 1 である。
+| 対象 | ライブラリの SHA-256 先頭 12 桁 | 必須関数 | NDMS 拡張 | 合計 |
+|---|---|---:|---:|---:|
+| arm64-apple-darwin | `cb96da7e0c4f` | 1,264 | 9 | 1,273 |
+| x86_64-apple-darwin | `7b9658ccc318` | 1,264 | 9 | 1,273 |
+| x86_64-w64-windows-gnu | `f2fe9fb70148` | 1,264 | 15 | 1,279 |
+| aarch64-w64-windows-gnu | `39f3af8e655c` | 1,264 | 15 | 1,279 |
+| aarch64-unknown-linux-gnu | `4fa2b59e4ce1` | 1,264 | 15 | 1,279 |
+| x86_64-unknown-linux-gnu | `edc9e8b5cfde` | 1,264 | 15 | 1,279 |
+
+各環境で同じ 8,192 フレームの PCM を 64、128、512 フレーム単位で描画し、バイト単位の一致を確認した。Intel Mac 向けは Rosetta、Linux 向けはコンテナ、Windows 向けは Wine を使った。実機での全関数の呼び出しはこの検査に含まれない。
+
+macOS arm64 では元の `Nota.Engine.dll` が取り込む 1,264 関数を確認し、C と .NET の両方から 1,258 関数を実行した。編集窓を開く 6 件は未実行。NDMS の拡張 9 件は専用の試験で確認した。公開名の完全一致と全関数実行を要する総合判定は `complete: false`、終了コードは 1 である。初回描画は固定版に対する性能差 15% 以内という基準を満たしていない。
+
+[ae6665a](https://github.com/geekjapan/NDMS/commit/ae6665ac421d3ee3e7bbf0c9d642b80447254d07) の[レートと再生位置の検査](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/tools/abi/offline_transition/README.md#L28)では、固定版の Null ドライバーによる 51 ケースのうち両版が扱う 31 ケースで戻り値、書き込み、再生位置と再生状態が一致した。連続操作 15 段階も一致した。バックエンド停止を前提とする `render_offline_at` を稼働中に呼ぶと、固定版はレートを変更し、Rust は実機のレートを維持する。どちらも無音を返す。
 
 [元版 C# テストの手順](../../tools/abi/upstream_managed/README.md)に従い、1 メソッド 1 プロセスで起動し、指定したライブラリの読込を確認した。次の表は同じ Rust ライブラリで比較した結果。
 

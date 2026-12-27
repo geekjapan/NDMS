@@ -186,6 +186,7 @@ struct PendingProjectSave {
 }
 
 enum Modal {
+    Help(workspace_ui::help::Dialog),
     Changes(Transition),
     Export(workspace_ui::ExportForm),
     ExportFailed {
@@ -206,6 +207,8 @@ enum Action {
     Transition(Transition),
     DismissWelcome,
     ToggleFullscreen,
+    ToggleClipMaximized,
+    OpenHelp(workspace_ui::help::Dialog),
     OpenPicker,
     OpenBrowserProject(PathBuf),
     Save,
@@ -268,6 +271,7 @@ enum Action {
     Seek(f64),
     TapTempo(f64),
     ToggleMetronome,
+    ToggleAutomationMode,
     MetronomePreset {
         stamp: ndms_session::Stamp,
         bar: u32,
@@ -414,6 +418,8 @@ struct Desktop {
     downloads: downloads::Downloads,
     downloads_visible: bool,
     editor_visible: bool,
+    clip_maximized: bool,
+    focus_clip_toggle: bool,
     view: View,
     studio: studio::StudioState,
     recording: record::RecordingState,
@@ -431,6 +437,7 @@ struct Desktop {
     script_scene_capture: Option<scripting::SceneCapture>,
     scripts_visible: bool,
     palette: Option<palette::Palette>,
+    palette_return_focus: Option<egui::Id>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -577,6 +584,8 @@ impl Desktop {
             analysis: analysis::AnalysisPanel::default(),
             analysis_visible: false,
             editor_visible: false,
+            clip_maximized: false,
+            focus_clip_toggle: false,
             view: View::Arrangement,
             studio: studio::StudioState::default(),
             recording: record::RecordingState::with_recovery_root(state_root),
@@ -594,6 +603,7 @@ impl Desktop {
             script_scene_capture: None,
             scripts_visible: false,
             palette: None,
+            palette_return_focus: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -690,6 +700,8 @@ impl Desktop {
         self.articulation.reset_project();
         self.reset_connections();
         self.editor_visible = false;
+        self.clip_maximized = false;
+        self.focus_clip_toggle = false;
         self.view = View::Arrangement;
         self.studio = studio::StudioState::default();
         self.scripts.reset();
@@ -1825,6 +1837,20 @@ impl Desktop {
                 ctx.request_repaint();
             }
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
+            Action::ToggleClipMaximized => self.toggle_clip_maximized(ctx),
+            Action::OpenHelp(dialog) => {
+                if self.modal.is_none()
+                    && !self.settings.is_open()
+                    && !self.operation_modal_active()
+                {
+                    if dialog.shows_whats_new() {
+                        self.settings.current.last_seen_version =
+                            Some(workspace_ui::help::VERSION.to_owned());
+                    }
+                    self.modal = Some(Modal::Help(dialog));
+                    ctx.request_repaint();
+                }
+            }
             Action::ForgetCustomApprovals => {
                 let session = self.workspace.as_ref().map(|workspace| &workspace.session);
                 if self.playback.forget_custom_approvals(session) {
@@ -1907,6 +1933,7 @@ impl Desktop {
                 self.status("Local MCP server stopped");
             }
             Action::ImportAudio => {
+                self.clip_maximized = false;
                 self.browser_visible = true;
                 self.browser.request_import();
             }
@@ -2237,6 +2264,14 @@ impl Desktop {
                     self.device_editor.finish_edit(edit);
                 }
             }
+            Action::ToggleAutomationMode => {
+                if let Some(workspace) = &mut self.workspace {
+                    workspace
+                        .arrangement
+                        .set_automation_mode(!workspace.arrangement.automation_mode);
+                    ctx.request_repaint();
+                }
+            }
             Action::ReenableAutomation => {
                 self.edit(ctx, |session| {
                     session.reenable_all_automation(session.stamp())
@@ -2277,6 +2312,7 @@ impl Desktop {
                 if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
+                    self.browser.stop_sample_player();
                     match self.playback.change_output_buffer(
                         ctx,
                         &workspace.session,
@@ -2314,6 +2350,7 @@ impl Desktop {
                 if self.recording.capturing() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
+                    self.browser.stop_sample_player();
                     let result = self
                         .playback
                         .connect_asio(ctx, &workspace.session, selection);
@@ -2336,6 +2373,7 @@ impl Desktop {
                 if self.recording.capturing() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
+                    self.browser.stop_sample_player();
                     match self.playback.connect(ctx, &workspace.session, route) {
                         Ok(()) if self.playback.preparing => self.notice = None,
                         Ok(()) => self.status(
@@ -2375,6 +2413,9 @@ impl Desktop {
         let import = self
             .browser
             .pump(ctx, &mut workspace.session, track, self.playback.beat);
+        if self.browser_visible && !self.recording.busy() {
+            self.browser.pump_sample_player(ctx, &mut self.playback);
+        }
         self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
@@ -2783,6 +2824,7 @@ impl Desktop {
         let grid_target = self.grid_target(ctx);
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
+        let can_toggle_clip = self.can_toggle_clip_maximized(ctx);
         let project_control_focused = workspace_ui::project_control_focused(ctx);
         let activation_focused = ctx
             .memory(|memory| memory.focused())
@@ -2790,10 +2832,11 @@ impl Desktop {
             .is_some_and(|response| response.enabled() && response.sense.senses_click());
         let popup_open = egui::Popup::is_any_open(ctx);
         let can_dismiss_welcome = self.show_welcome && !popup_open;
-        if !self.show_welcome && self.browser_visible && self.workspace.is_some() && !popup_open {
+        let browser_visible = self.browser_visible && !self.clip_maximized;
+        if !self.show_welcome && browser_visible && self.workspace.is_some() && !popup_open {
             self.browser.handle_shortcuts(ctx, shortcuts);
         }
-        let browser_focused = self.browser_visible && self.browser.files_have_focus(ctx);
+        let browser_focused = browser_visible && self.browser.files_have_focus(ctx);
         let track_headers_focused = self.view == View::Arrangement
             && self
                 .workspace
@@ -2826,6 +2869,9 @@ impl Desktop {
             if self.show_welcome {
                 return;
             }
+            if can_toggle_clip && !popup_open && shortcuts.consume(input, MaximizeClip) {
+                actions.push(Action::ToggleClipMaximized);
+            }
             for (id, action) in WINDOW_SHORTCUTS
                 .into_iter()
                 .chain([(Rename, Action::Rename)])
@@ -2835,6 +2881,13 @@ impl Desktop {
                 }
             }
             if let Some(workspace) = &mut self.workspace {
+                if !popup_open
+                    && input.focused
+                    && !input.events.contains(&Event::WindowFocused(false))
+                    && shortcuts.consume(input, AutomationMode)
+                {
+                    actions.push(Action::ToggleAutomationMode);
+                }
                 if !popup_open && shortcuts.consume(input, Loop) {
                     actions.push(Action::PanelCommands(
                         workspace.session.stamp(),
@@ -2858,10 +2911,14 @@ impl Desktop {
                         replace: !self.recording.loop_record_replace(),
                     }));
                 }
-                if self.view == View::Arrangement && shortcuts.consume(input, Consolidate) {
+                if self.view == View::Arrangement
+                    && !self.clip_maximized
+                    && shortcuts.consume(input, Consolidate)
+                {
                     actions.push(Action::ConsolidateClips);
                 }
                 if self.view == View::Arrangement
+                    && !self.clip_maximized
                     && !popup_open
                     && !browser_focused
                     && input.focused
@@ -3096,7 +3153,7 @@ impl eframe::App for Desktop {
         if !controls.is_empty() {
             self.dispatch(Action::Commands(controls), ctx);
         }
-        if !self.browser_visible || self.recording.busy() {
+        if !self.browser_visible || self.clip_maximized || self.recording.busy() {
             self.browser.stop_audition();
         }
         self.sync_mcp_appearance_view();

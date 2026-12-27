@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 262 件、FAIL 2 件、BLOCKED 21 件、NOT RUN 15 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 265 件、FAIL 1 件、BLOCKED 21 件、NOT RUN 13 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -38,7 +38,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P26　スマートフォンからの操作を再現する](#p26) | 7 | 0 | 3 | 0 |
 | [P27　支援機能と音声解析モデルを個別に検証する](#p27) | 9 | 0 | 0 | 1 |
 | [P28　Windows と Linux で機器と画面の互換性を確認する](#p28) | 2 | 0 | 8 | 0 |
-| [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 5 | 2 | 0 | 3 |
+| [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 8 | 1 | 0 | 1 |
 | [P30　6 配布対象で復元と切り戻しを確認する](#p30) | 2 | 0 | 4 | 4 |
 
 <a name="p01"></a>
@@ -582,12 +582,12 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | 番号 | 操作 | 結果 | 確認したこと・残る条件 | 根拠 |
 |---|---|---|---|---|
 | P29.01 | 元のNota.EngineからRustで基準曲を再生する | PASS | 未改変の Nota.Engine.dll と C から Rust ライブラリを呼び、左右 8,192 フレームの PCM が基準データとバイト単位で一致した。読込先に旧エンジンはなかった。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/Client.cs) |
-| P29.02 | 各OSのライブラリで公開シンボルを列挙する | NOT RUN | Mac arm64 で必須 1,264 名を確認した。許可を管理する NDMS 独自の 9 関数を含めると公開数は 1,273。全 6 対象での再集計は未完了。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/contract.py) |
-| P29.03 | Cから各ABIのサイズと整列とオフセットを照合する | NOT RUN | macOS arm64 の 53 構造体はサイズ、整列、メンバー位置が一致した。6 ターゲットそれぞれの検査は未完了。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/contract.py) |
+| P29.02 | 各OSのライブラリで公開シンボルを列挙する | PASS | macOS、Linux、Windows の arm64 と x86_64 で各 1,264 関数を確認した。NDMS 拡張は macOS が 9 件、ほかの OS は 15 件。 | [照合](https://github.com/geekjapan/NDMS/blob/a2028ab7c5e456634eb1bec76f7331352d0f8e5e/tools/abi/portable_contract.py) |
+| P29.03 | Cから各ABIのサイズと整列とオフセットを照合する | PASS | 6 環境とも 53 構造体のサイズと整列、306 フィールドの位置が一致した。各対象向けに C11 の静的検査もコンパイルした。 | [手順](https://github.com/geekjapan/NDMS/blob/a2028ab7c5e456634eb1bec76f7331352d0f8e5e/tools/abi/README.md#L134)・[照合](https://github.com/geekjapan/NDMS/blob/a2028ab7c5e456634eb1bec76f7331352d0f8e5e/tools/abi/portable_contract.py) |
 | P29.04 | 日本語のパスと名前をUTF-8で往復する | PASS | 日本語名の WAV とデータディレクトリを使い、C と既存の .NET クライアントで「さくらのトラック」を設定して名称を読み戻した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/smoke.py) |
 | P29.05 | 拒否対象の引数で既定の結果コードと状態を確認する | PASS | ヘッダーと固定版の挙動が一致する 13 API で拒否 26 件を比較した。結果コード、編集回数、読戻しと Undo・Redo の履歴が一致した。全関数の引数全域は対象外。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/groups/rejected_edits/probe.c)・[試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/audition.rs#L1716) |
 | P29.06 | 曲を切り替えてC ABIの古い対象を拒否する | PASS | C から曲を初期化して同じ番号のトラック、変調元、Master EQ を作り直した。古い識別子での変更を拒否し、現在の識別子での操作だけが反映された。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/groups/project_generation/probe.c)・[試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/state.rs#L3967) |
-| P29.07 | 稼働中のオフライン切替とレート契約を照合する | FAIL | 稼働中の切替とデバイス描画を拒否し、オフライン描画は無音を返した。次の描画までの拍表示は一致。共通 25 例中、小数レートと非数の 5 例で受け付ける値が異なる。稼働中に明示したレートを停止後に使うかにも差がある。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/offline_transition/probe.py)・[試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/offline_transition_tests.rs#L8)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/offline_transition_tests.rs#L126)・[試験3](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/offline_transition_tests.rs#L159) |
+| P29.07 | 稼働中のオフライン切替とレート契約を照合する | PASS | 稼働中の切替を拒否。小数レートを含む共通 31 ケースと再生位置の連続 15 段階が一致した。停止を要求する API を稼働中に呼んだ場合のレート変更は契約外の差として残る。 | [条件](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/tools/abi/offline_transition/README.md#L28)・[試験1](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L9)・[試験2](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L224)・[試験3](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L347) |
 | P29.08 | C#から保存と履歴とテンポと録音を試す | PASS | 固定版の C# テストを両ライブラリで実行し、保存、履歴、テンポ、録音を含む計 280 メソッド・4,618 項目が両側で合格した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/upstream_managed/run.py) |
 | P29.09 | 同じ入力と処理モードで既存性能試験を通す | FAIL | 固定版と同じ条件の相対性能で 15% を超える差が残る。音声処理の期限と固定版に対する速度差は別に判定した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/perf/compare.py) |
 | P29.10 | 全C ABI関数の呼出し証拠を集計する | NOT RUN | macOS arm64 は 1,264 関数のうち 1,258 件で C と .NET の実行を照合した。編集窓の 6 件はこの環境で未実行。NDMS 独自の 9 件は別に合格した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/contract.py) |

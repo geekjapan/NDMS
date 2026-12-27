@@ -5,6 +5,7 @@ mod audition;
 mod device_tests;
 mod devices;
 mod factory_presets;
+mod folders;
 #[cfg(test)]
 mod import_progress_tests;
 mod library;
@@ -12,6 +13,8 @@ mod navigation;
 mod presets;
 mod projects;
 mod sample_index;
+mod sample_player;
+mod tags;
 mod track;
 
 use std::collections::BTreeMap;
@@ -20,8 +23,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use eframe::egui::{self, Context, Rect, Sense, Stroke, Ui, pos2, vec2};
-use ndms_import::{ImportJob, StagedImport};
+use eframe::egui::{self, Context, Sense, Stroke, Ui, vec2};
+#[cfg(test)]
+use eframe::egui::{Rect, pos2};
+use ndms_import::ImportJob;
 use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use crate::midi_drop::{BrowserMidi, is_midi};
@@ -52,7 +57,6 @@ struct Destination {
 
 enum Intent {
     Insert(Destination),
-    Waveform,
     Audition,
 }
 
@@ -63,7 +67,7 @@ enum Request {
     ChooseProjectsFolder,
     Refresh,
     StopAudition,
-    RemoveFolder(PathBuf),
+    Folder(folders::Action),
     Prepare {
         source: PathBuf,
         from_library: bool,
@@ -75,7 +79,7 @@ struct Pending {
     job: ImportJob,
     source: PathBuf,
     root: PathBuf,
-    destination: Option<Destination>,
+    destination: Destination,
 }
 
 type ScanResult = Result<Scan, String>;
@@ -100,9 +104,11 @@ pub(crate) struct BrowserState {
     pub(crate) side: crate::workspace_ui::dock::BrowserSide,
     tab: Tab,
     audition: Option<Audition>,
+    sample_player: sample_player::Player,
     state_root: Option<PathBuf>,
     ephemeral: Option<tempfile::TempDir>,
     preferences: Preferences,
+    folders: folders::Folders,
     pack_roots: Vec<PathBuf>,
     settings_error: Option<String>,
     dirty: bool,
@@ -118,7 +124,6 @@ pub(crate) struct BrowserState {
     midi_open: Option<PathBuf>,
     pending: Option<Pending>,
     relink: Option<RelinkJob>,
-    preview: Option<(PathBuf, StagedImport)>,
     notice: Option<Result<String, String>>,
     presets: PresetState,
     devices: devices::State,
@@ -148,6 +153,7 @@ impl BrowserState {
             match Preferences::load(&path) {
                 Ok(settings) => {
                     self.preferences = settings;
+                    self.rebuild_files();
                     if !self.preferences.roots.is_empty() {
                         self.requests.push(Request::Refresh);
                     }
@@ -260,9 +266,7 @@ impl BrowserState {
         self.library.retain(|entry| approved(&entry.path));
         self.rebuild_files();
         if self.selected.as_deref().is_some_and(|path| !approved(path)) {
-            self.selected = None;
-            self.preview = None;
-            self.stop_audition();
+            self.select_sample(None);
         }
     }
 
@@ -350,9 +354,7 @@ impl BrowserState {
     }
 
     pub(crate) fn importing_audio(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|job| job.destination.is_some())
+        self.pending.is_some()
     }
 
     pub(crate) fn cancel_or_reset(&mut self) {
@@ -369,15 +371,21 @@ impl BrowserState {
         self.midi_open = None;
         self.relink = None;
         self.audition = None;
-        self.preview = None;
+        self.reload_sample(false);
         self.notice = None;
         self.presets.reset();
         self.devices.clear_notice();
     }
 
-    pub(crate) fn stop_audition(&mut self) {
-        self.audition = None;
-        self.presets.audition = None;
+    fn select_tab(&mut self, tab: Tab) {
+        if self.tab == Tab::Files && tab != Tab::Files {
+            self.stop_sample_player();
+        }
+        self.tab = tab;
+    }
+
+    pub(crate) fn stop_sample_player(&mut self) {
+        self.sample_player.stop();
         self.requests.retain(|request| {
             !matches!(
                 request,
@@ -387,6 +395,12 @@ impl BrowserState {
                 }
             )
         });
+    }
+
+    pub(crate) fn stop_audition(&mut self) {
+        self.stop_sample_player();
+        self.audition = None;
+        self.presets.audition = None;
     }
 
     pub(crate) fn show(
@@ -489,7 +503,7 @@ impl BrowserState {
                 });
             });
         });
-        if self.tab == Tab::Files
+        if matches!(self.tab, Tab::Files | Tab::Settings)
             && ui.input(|input| {
                 input
                     .pointer
@@ -497,27 +511,36 @@ impl BrowserState {
                     .is_some_and(|p| scope.response.rect.intersect(ui.clip_rect()).contains(p))
             })
         {
-            let paths = ui.input(|input| {
+            let (folders, mut files): (Vec<_>, Vec<_>) = ui.input(|input| {
                 input
                     .raw
                     .dropped_files
                     .iter()
                     .filter_map(|file| file.path.as_ref())
-                    .filter(|path| !is_midi(path))
                     .cloned()
-                    .collect::<Vec<_>>()
+                    .partition(|path| path.is_dir())
             });
-            if paths.len() == 1 {
-                let destination = self.destination(session, selected_track, start_beat);
-                if let Some(destination) = destination {
-                    self.requests.push(Request::Prepare {
-                        source: paths[0].clone(),
-                        from_library: false,
-                        intent: Intent::Insert(destination),
-                    });
+            if !folders.is_empty() {
+                self.requests
+                    .push(Request::Folder(folders::Action::Add(folders)));
+            }
+            if self.tab == Tab::Files {
+                files.retain(|path| !is_midi(path));
+                match files.len() {
+                    1 => {
+                        if let Some(destination) =
+                            self.destination(session, selected_track, start_beat)
+                        {
+                            self.requests.push(Request::Prepare {
+                                source: files.pop().expect("one dropped file"),
+                                from_library: false,
+                                intent: Intent::Insert(destination),
+                            });
+                        }
+                    }
+                    0 => {}
+                    _ => self.notice = Some(Err("Drop one audio file at a time.".into())),
                 }
-            } else if !paths.is_empty() {
-                self.notice = Some(Err("Drop one audio file at a time.".into()));
             }
         }
         commands
@@ -579,7 +602,7 @@ impl BrowserState {
                             }
                             if response.clicked() {
                                 self.devices.clear_notice();
-                                self.tab = tab;
+                                self.select_tab(tab);
                                 if tab == Tab::Files {
                                     self.files.focus_list = true;
                                 }
@@ -635,9 +658,11 @@ impl BrowserState {
         let query = query.trim();
         let terms: Vec<_> = query.split_whitespace().collect();
         let entries = if self.files.mode == Mode::Browse && self.index.similar().is_none() {
-            self.files.browse_rows(&self.library, query, |entry| {
-                self.sample_matches(entry, &terms)
-            })
+            self.files.browse_rows(
+                &self.library,
+                |path| folders::matches(&self.preferences, path, query),
+                |entry| self.sample_matches(entry, &terms),
+            )
         } else if self.preferences.favorites_only
             || self.files.roots.is_empty()
             || self.index.filtered()
@@ -652,7 +677,10 @@ impl BrowserState {
             } else {
                 self.matching_samples()
             };
-            self.files.tree_rows(&self.library, &matches, query)
+            self.files
+                .tree_rows(&self.library, &matches, query, |path| {
+                    folders::matches(&self.preferences, path, query)
+                })
         };
         let count = if self.files.mode == Mode::Tree
             && !self.index.filtered()
@@ -755,6 +783,8 @@ impl BrowserState {
                 offset.clamp((top + row_spacing - height).max(0.0).min(top), top),
             );
         }
+        let default_folder = self.default_folder();
+        let mut folder_action = None;
         let output = list.show_rows(ui, row_height, entries.len(), |ui, rows| {
             for index in rows {
                 let row = &entries[index];
@@ -789,17 +819,22 @@ impl BrowserState {
                             }
                         }
                         let name = row.file.map_or_else(
-                            || navigation::name(row.path),
+                            || folders::label(&self.preferences, row.path),
                             |entry| entry.name.as_str(),
                         );
+                        let mut name = if row.file.is_none() && !tree {
+                            egui::RichText::new(format!("▸ {name}"))
+                        } else {
+                            egui::RichText::new(name)
+                        };
+                        if self.folders.unavailable.contains(row.path) {
+                            name = name.color(theme::MUTED);
+                        }
                         let button = if row.file.is_some() {
                             egui::Button::new(name)
                                 .sense(Sense::click_and_drag() - Sense::focusable_noninteractive())
-                        } else if tree {
-                            egui::Button::new(name)
-                                .sense(Sense::click() - Sense::focusable_noninteractive())
                         } else {
-                            egui::Button::new(format!("▸ {name}"))
+                            egui::Button::new(name)
                                 .sense(Sense::click() - Sense::focusable_noninteractive())
                         };
                         let facts = self.index.facts(row.path);
@@ -825,6 +860,17 @@ impl BrowserState {
                             }
                         }
                         response.context_menu(|ui| {
+                            if self.preferences.roots.iter().any(|root| root == row.path)
+                                && let Some(action) = folders::folder_buttons(
+                                    ui,
+                                    row.path,
+                                    default_folder.map(PathBuf::as_path) == Some(row.path),
+                                    !self.folders.unavailable.contains(row.path),
+                                )
+                            {
+                                folder_action = Some(action);
+                                ui.close();
+                            }
                             if facts.is_some()
                                 && row.path.to_str().is_some()
                                 && ui.button("Show similar sounds").clicked()
@@ -890,6 +936,9 @@ impl BrowserState {
             );
         }
 
+        if let Some(action) = folder_action {
+            self.requests.push(Request::Folder(action));
+        }
         self.files.scroll_offset = output.state.offset.y;
         self.files.scroll_to_cursor = false;
         self.files.scroll_to_top = false;
@@ -913,15 +962,11 @@ impl BrowserState {
             self.browse_to(Some(folder));
         }
         if let Some(path) = audition {
-            if self.audition.is_some() {
-                self.requests.push(Request::StopAudition);
-            } else {
-                self.requests.push(Request::Prepare {
-                    source: path,
-                    from_library: true,
-                    intent: Intent::Audition,
-                });
-            }
+            self.requests.push(Request::Prepare {
+                source: path,
+                from_library: true,
+                intent: Intent::Audition,
+            });
         }
         if let Some(path) = insert {
             if is_midi(&path) {
@@ -946,11 +991,21 @@ impl BrowserState {
         }
     }
 
+    fn reload_sample(&mut self, auto: bool) {
+        let selection = self
+            .selected
+            .as_ref()
+            .filter(|path| supported(path) && self.in_approved_folder(path))
+            .cloned();
+        self.sample_player.select(selection, auto);
+    }
+
     fn select_sample(&mut self, selected: Option<PathBuf>) {
         if self.selected != selected {
-            self.selected = selected;
             self.tag_input.clear();
             self.stop_audition();
+            self.selected = selected;
+            self.reload_sample(self.preferences.sample_player.auto);
         }
     }
 
@@ -979,7 +1034,8 @@ impl BrowserState {
             }
         });
         if mode != self.files.mode {
-            self.files.change_mode(mode);
+            let default = self.default_folder().cloned();
+            self.files.change_mode(mode, default);
             if self.files.cursor.is_none() {
                 self.select_sample(None);
             }
@@ -994,6 +1050,7 @@ impl BrowserState {
                 KeyAction::Back | KeyAction::Forward | KeyAction::Up | KeyAction::EditPath
             )
         });
+        let default = self.default_folder().cloned();
         let mut jump = None;
         ui.horizontal_wrapped(|ui| {
             for (enabled, label, tooltip, key) in [
@@ -1016,13 +1073,12 @@ impl BrowserState {
             }
             if ui
                 .add_enabled(
-                    !self.files.roots.is_empty()
-                        && self.files.location.as_ref() != self.files.roots.first(),
+                    default.is_some() && self.files.location != default,
                     egui::Button::new("Home").small(),
                 )
                 .clicked()
             {
-                jump = Some(self.files.roots.first().cloned());
+                jump = Some(default);
             }
             if ui
                 .small_button("Path…")
@@ -1113,7 +1169,7 @@ impl BrowserState {
                         for path in self.files.breadcrumbs() {
                             ui.label("/");
                             if ui
-                                .link(navigation::name(path))
+                                .link(folders::label(&self.preferences, path))
                                 .on_hover_text(path.display().to_string())
                                 .clicked()
                             {
@@ -1192,6 +1248,13 @@ impl BrowserState {
             .truncate(),
         )
         .on_hover_text(path.display().to_string());
+        if !is_midi(&path) {
+            self.dirty |= self.sample_player.show(
+                ui,
+                &mut self.preferences.sample_player,
+                self.preferences.show_waveform != Some(false),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             if is_midi(&path) {
                 if ui.add(theme::primary_button("Add MIDI track")).clicked() {
@@ -1207,30 +1270,6 @@ impl BrowserState {
                         destination.track,
                         destination.beat,
                     );
-                }
-                if ui
-                    .add_enabled(
-                        self.preferences.show_waveform != Some(false),
-                        theme::quiet_button("Waveform"),
-                    )
-                    .clicked()
-                {
-                    self.requests.push(Request::Prepare {
-                        source: path.clone(),
-                        from_library: true,
-                        intent: Intent::Waveform,
-                    });
-                }
-                if ui
-                    .add(theme::quiet_button("Audition"))
-                    .on_hover_text("Play up to six seconds through the system default output")
-                    .clicked()
-                {
-                    self.requests.push(Request::Prepare {
-                        source: path.clone(),
-                        from_library: true,
-                        intent: Intent::Audition,
-                    });
                 }
             }
             let position = self
@@ -1295,57 +1334,16 @@ impl BrowserState {
                 }
             });
         }
-        if self.preferences.show_waveform != Some(false)
-            && let Some((source, preview)) =
-                self.preview.as_ref().filter(|(source, _)| source == &path)
-        {
-            show_waveform(ui, preview);
-            let facts = sample_label(preview.facts);
-            ui.label(theme::secondary(format!(
-                "{:.2} s   ·   {} Hz   ·   {} ch{facts}",
-                preview.waveform.frame_count as f64 / f64::from(preview.source.sample_rate),
-                preview.source.sample_rate,
-                preview.source.channels,
-            )))
-            .on_hover_text(source.display().to_string());
+        if let Some(facts) = self.index.facts(&path) {
+            let facts = sample_label(facts);
+            if !facts.is_empty() {
+                ui.label(theme::secondary(facts.trim_start_matches(" · ")));
+            }
         }
     }
 
     fn show_settings(&mut self, ui: &mut Ui) {
-        ui.label(theme::strong("Sample folders", 15.0));
-        ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::quiet_button("Add folder…")).clicked() {
-                self.requests.push(Request::ChooseFolder);
-            }
-            if ui
-                .add_enabled(self.roots().next().is_some(), theme::quiet_button("Rescan"))
-                .clicked()
-            {
-                self.requests.push(Request::Refresh);
-            }
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("sample-browser-folders")
-            .max_height(180.0)
-            .show(ui, |ui| {
-                for root in &self.preferences.roots {
-                    ui.push_id(root, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Remove").clicked() {
-                                self.requests.push(Request::RemoveFolder(root.clone()));
-                            }
-                            ui.add(egui::Label::new(root.display().to_string()).truncate())
-                                .on_hover_text(root.display().to_string());
-                        });
-                    });
-                }
-                for root in &self.pack_roots {
-                    ui.label(theme::secondary(format!(
-                        "Installed pack · {}",
-                        root.file_name().unwrap_or_default().to_string_lossy()
-                    )));
-                }
-            });
+        self.show_folder_settings(ui);
         ui.separator();
         let mut waveform = self.preferences.show_waveform != Some(false);
         if ui
@@ -1427,6 +1425,17 @@ impl BrowserState {
         }
     }
 
+    pub(crate) fn pump_sample_player(
+        &mut self,
+        ctx: &Context,
+        playback: &mut crate::playback::Playback,
+    ) {
+        if self.tab == Tab::Files {
+            self.sample_player
+                .pump(ctx, &self.preferences.sample_player, playback);
+        }
+    }
+
     pub(crate) fn pump(
         &mut self,
         ctx: &Context,
@@ -1462,7 +1471,7 @@ impl BrowserState {
                             .add_filter("WAV, AIFF, FLAC and MP3", AUDIO_EXTENSIONS)
                             .pick_file();
                         picked.map_or(Ok(()), |source| {
-                            self.prepare(ctx, session, source, false, Intent::Insert(destination))
+                            self.prepare(session, source, false, Intent::Insert(destination))
                         })
                     } else {
                         Err("Select an audio track to import a sample.".to_owned())
@@ -1496,22 +1505,28 @@ impl BrowserState {
                     Ok(())
                 }
                 Request::Refresh => {
+                    self.notice = None;
+                    self.check_existing_folders();
+                    if self.selected.as_deref().is_some_and(|path| {
+                        supported(path)
+                            && (!self.in_approved_folder(path)
+                                || sample_index::signature(path).is_none())
+                    }) {
+                        self.select_sample(None);
+                    } else {
+                        self.reload_sample(false);
+                    }
                     for root in self.roots().cloned().collect::<Vec<_>>() {
                         self.scan_folder(ctx, root);
                     }
                     Ok(())
                 }
-                Request::RemoveFolder(root) => {
-                    self.preferences.roots.retain(|path| path != &root);
-                    self.prune_folders();
-                    self.dirty = true;
-                    Ok(())
-                }
+                Request::Folder(action) => self.folder_action(ctx, action),
                 Request::Prepare {
                     source,
                     from_library,
                     intent,
-                } => self.prepare(ctx, session, source, from_library, intent),
+                } => self.prepare(session, source, from_library, intent),
             };
             if let Err(error) = result {
                 self.notice = Some(Err(error.clone()));
@@ -1528,6 +1543,7 @@ impl BrowserState {
                     directories,
                     unreadable,
                 })) => {
+                    self.folders.unavailable.remove(&root);
                     index_changed = true;
                     self.scanned_directories.insert(root.clone(), directories);
                     self.library.retain(|entry| !entry.path.starts_with(&root));
@@ -1541,7 +1557,12 @@ impl BrowserState {
                         )));
                     }
                 }
-                Ok(Err(error)) => self.notice = Some(Err(error)),
+                Ok(Err(error)) => {
+                    if self.preferences.roots.contains(&root) {
+                        self.folders.unavailable.insert(root);
+                    }
+                    self.notice = Some(Err(error));
+                }
                 Err(mpsc::TryRecvError::Empty) => scans.push((root, receiver)),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.notice = Some(Err("Sample folder scan stopped.".into()))
@@ -1568,49 +1589,44 @@ impl BrowserState {
                 .join()
                 .map_err(|error| format!("Audio import failed: {error}"))
                 .and_then(|staged| {
-                    let status = if let Some(target) = pending.destination {
-                        let name = pending
-                            .source
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy();
-                        let project_key = session
-                            .document()
-                            .project_key()
-                            .filter(|_| self.preferences.match_key)
-                            .map(|key| (key.tonic(), key.is_minor()));
-                        let (tempo, transpose) = staged
-                            .facts
-                            .adjustments(self.preferences.warp_loops != Some(false), project_key);
-                        session
-                            .import_selected_audio(
-                                target.stamp,
-                                target.track,
-                                target.beat,
-                                &pending.root,
-                                &staged.wav_path,
-                                ndms_session::AudioImportOptions {
-                                    name: Some(&name),
-                                    warp_bpm: (tempo > 0.).then_some(tempo),
-                                    transpose,
-                                },
-                            )
-                            .map_err(|error| format!("Could not insert audio: {error}"))?;
-                        changed = true;
-                        if pending.source.to_str().is_some() {
-                            self.preferences
-                                .recent
-                                .retain(|path| *path != pending.source);
-                            self.preferences.recent.insert(0, pending.source.clone());
-                            self.preferences.recent.truncate(20);
-                            self.dirty = true;
-                        }
-                        format!("Added {name}")
-                    } else {
-                        "Waveform ready.".to_owned()
-                    };
-                    self.notice = Some(Ok(status));
-                    self.preview = Some((pending.source, staged));
+                    let target = pending.destination;
+                    let name = pending
+                        .source
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    let project_key = session
+                        .document()
+                        .project_key()
+                        .filter(|_| self.preferences.match_key)
+                        .map(|key| (key.tonic(), key.is_minor()));
+                    let (tempo, transpose) = staged
+                        .facts
+                        .adjustments(self.preferences.warp_loops != Some(false), project_key);
+                    session
+                        .import_selected_audio(
+                            target.stamp,
+                            target.track,
+                            target.beat,
+                            &pending.root,
+                            &staged.wav_path,
+                            ndms_session::AudioImportOptions {
+                                name: Some(&name),
+                                warp_bpm: (tempo > 0.).then_some(tempo),
+                                transpose,
+                            },
+                        )
+                        .map_err(|error| format!("Could not insert audio: {error}"))?;
+                    changed = true;
+                    if pending.source.to_str().is_some() {
+                        self.preferences
+                            .recent
+                            .retain(|path| *path != pending.source);
+                        self.preferences.recent.insert(0, pending.source.clone());
+                        self.preferences.recent.truncate(20);
+                        self.dirty = true;
+                    }
+                    self.notice = Some(Ok(format!("Added {name}")));
                     Ok(())
                 });
             if let Err(error) = result {
@@ -1686,21 +1702,6 @@ impl BrowserState {
         Ok(())
     }
 
-    fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
-        let root =
-            fs::canonicalize(root).map_err(|error| format!("Could not open folder: {error}"))?;
-        if !root.is_dir() || root.to_str().is_none() {
-            return Err("Choose an audio directory with a Unicode path.".into());
-        }
-        if !self.preferences.roots.contains(&root) {
-            self.preferences.roots.push(root.clone());
-            self.dirty = true;
-            self.rebuild_files();
-        }
-        self.scan_folder(ctx, root);
-        Ok(())
-    }
-
     fn scan_folder(&mut self, ctx: &Context, root: PathBuf) {
         self.scans.retain(|(pending, _)| pending != &root);
         let (send, receive) = mpsc::channel();
@@ -1718,7 +1719,6 @@ impl BrowserState {
 
     fn prepare(
         &mut self,
-        ctx: &Context,
         session: &ProjectSession,
         source: PathBuf,
         from_library: bool,
@@ -1727,20 +1727,6 @@ impl BrowserState {
         if !supported(&source) {
             return Err("Choose a WAV, AIFF, FLAC or MP3 file.".into());
         }
-        let destination = if let Intent::Insert(target) = intent {
-            if target.stamp != session.stamp() {
-                return Err(
-                    "The project changed before import. Choose the destination again.".into(),
-                );
-            }
-            if !audio_track(session, target.track) || !target.beat.is_finite() || target.beat < 0.0
-            {
-                return Err("Choose an audio track and a valid position.".into());
-            }
-            Some(target)
-        } else {
-            None
-        };
         if from_library {
             let canonical = fs::canonicalize(&source)
                 .map_err(|error| format!("Could not read the selected sample: {error}"))?;
@@ -1748,13 +1734,20 @@ impl BrowserState {
                 return Err("The sample is outside its approved folder.".into());
             }
         }
-        if matches!(intent, Intent::Audition) {
-            self.audition = Some(
-                Audition::start(ctx, source)
-                    .map_err(|error| format!("Could not prepare sample audition: {error}"))?,
-            );
-            self.notice = Some(Ok("Sample audition · up to 6 seconds".into()));
+        let Intent::Insert(destination) = intent else {
+            if self.tab == Tab::Files && self.selected.as_ref() == Some(&source) {
+                self.sample_player.toggle();
+            }
             return Ok(());
+        };
+        if destination.stamp != session.stamp() {
+            return Err("The project changed before import. Choose the destination again.".into());
+        }
+        if !audio_track(session, destination.track)
+            || !destination.beat.is_finite()
+            || destination.beat < 0.0
+        {
+            return Err("Choose an audio track and a valid position.".into());
         }
         if self.pending.is_some() {
             return Err("An audio file is already being prepared.".into());
@@ -1838,54 +1831,6 @@ fn sample_label(facts: ndms_import::SampleFacts) -> String {
         let _ = write!(text, " · {key}");
     }
     text
-}
-
-fn show_waveform(ui: &mut Ui, preview: &StagedImport) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, theme::WELL);
-    let plot = rect.shrink2(vec2(4.0, 3.0));
-    let limit = plot.width().max(1.0) as usize;
-    if let Some(level) = preview
-        .waveform
-        .levels
-        .iter()
-        .find(|level| level.peaks.len() <= limit)
-    {
-        for channel in 0..usize::from(preview.source.channels.min(2)) {
-            let channel_rect = if preview.source.channels == 1 {
-                plot
-            } else {
-                let height = plot.height() / 2.0;
-                Rect::from_min_size(
-                    pos2(plot.left(), plot.top() + channel as f32 * height),
-                    vec2(plot.width(), height),
-                )
-            };
-            let middle = channel_rect.center().y;
-            let amplitude = channel_rect.height() / 2.0;
-            let color = if channel == 0 {
-                theme::AMBER
-            } else {
-                theme::SOLO
-            };
-            painter.hline(
-                channel_rect.x_range(),
-                middle,
-                Stroke::new(0.5, theme::LINE),
-            );
-            for (index, peak) in level.peaks.iter().enumerate() {
-                let x = channel_rect.left()
-                    + channel_rect.width() * (index as f32 + 0.5) / level.peaks.len() as f32;
-                let top = middle - peak.max[channel].clamp(-1.0, 1.0) * amplitude;
-                let bottom = middle - peak.min[channel].clamp(-1.0, 1.0) * amplitude;
-                painter.line_segment(
-                    [pos2(x, top), pos2(x, bottom.max(top + 0.5))],
-                    Stroke::new(1.0, color),
-                );
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2038,7 +1983,7 @@ mod tests {
         assert!(browser.selected.is_none());
         assert!(
             browser
-                .prepare(&ctx, &session, source, true, Intent::Waveform)
+                .prepare(&session, source, true, Intent::Audition)
                 .is_err()
         );
         browser.approve_folder(&ctx, &root).unwrap();

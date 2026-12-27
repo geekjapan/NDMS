@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::mpsc;
+
+use eframe::egui::{
+    CentralPanel, Context, Event, RawInput,
+    accesskit::{Action, ActionData, ActionRequest, NodeId, TreeUpdate},
+};
+use ndms_plugins::ParameterTiming;
+use ndms_session::{Command, DeviceKind, ProjectSession};
+
+use super::super::{APPROVED, ActiveEditor, Card, HostEvent, Phase, PluginInspector, Target};
+use super::*;
+
+fn action(tree: &TreeUpdate, label: &str, action: Action, data: Option<ActionData>) -> Event {
+    let target = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label().or(node.value()) == Some(label) && node.supports_action(action)
+        })
+        .map(|(id, _)| *id)
+        .unwrap_or_else(|| panic!("No {action:?} action for {label}"));
+    event(target, action, data)
+}
+
+fn event(target: NodeId, action: Action, data: Option<ActionData>) -> Event {
+    Event::AccessKitActionRequest(ActionRequest {
+        action,
+        target,
+        data,
+    })
+}
+
+fn visible(tree: &TreeUpdate, text: &str) -> bool {
+    tree.nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+}
+
+#[test]
+fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut session = ProjectSession::new(crate::project_template::new());
+    let track = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertHostedPlugin {
+                track,
+                index: 0,
+                plugin_id: APPROVED,
+            }],
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let (_, node) = session.hosted_device(track, device, APPROVED).unwrap();
+    let card = Card {
+        id: device,
+        stage: DeviceKind::Audio,
+        slot: 0,
+        value: node,
+    };
+    let (request, commands) = mpsc::sync_channel(1);
+    let (events, receiver) = mpsc::sync_channel(16);
+    let mut inspector = PluginInspector::default();
+    let mut width = 275.0;
+    let draw = |inspector: &mut PluginInspector, width, events| {
+        assert!(inspector.poll(&ctx, Some(&session)).is_none());
+        ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| inspector.show(ui, &session, track, card));
+            },
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    };
+
+    let compact = draw(&mut inspector, width, vec![]);
+    assert!(visible(&compact, "Unknown vendor · AU"));
+    assert!(visible(&compact, "Open editor"));
+    let full = draw(
+        &mut inspector,
+        width,
+        vec![action(&compact, "Full card", Action::Click, None)],
+    );
+    assert!(visible(&full, "Load plug-in parameters"));
+    assert!(inspector.pending_open.is_none());
+    assert!(inspector.take_approval().is_none());
+
+    inspector.editor = Some(ActiveEditor {
+        target: Target::from_card(&session, track, card, APPROVED, None).unwrap(),
+        request,
+        events: receiver,
+        phase: Phase::Opening,
+        capture: None,
+        snapshot: None,
+        mcp: None,
+        parameters: ParameterCard::default(),
+        claims: Vec::new(),
+        claim_version: 0,
+        keys: Vec::new(),
+    });
+    events
+        .send(HostEvent::Info {
+            info: PluginInfo {
+                descriptor: PluginDescriptor {
+                    instrument: false,
+                    id: APPROVED,
+                    name: "Fixture".into(),
+                    vendor: Some("Test vendor".into()),
+                    category: None,
+                    version: 1,
+                },
+                sample_rate: 48_000.0,
+                latency_frames: 96,
+                parameter_timing: ParameterTiming::BlockStart,
+                supports_offline_info: false,
+                instrument: false,
+                parameters: (0..13)
+                    .map(|id| ParameterInfo {
+                        id,
+                        name: if id == 12 {
+                            "Shape match".into()
+                        } else {
+                            format!("Band {id}")
+                        },
+                        min: 0.0,
+                        max: 1.0,
+                        default: 0.5,
+                    })
+                    .collect(),
+            },
+            parameter_only: true,
+        })
+        .unwrap();
+    let first = draw(&mut inspector, width, vec![]);
+    assert!(visible(&first, "Test vendor · AU"));
+    assert!(visible(&first, "13 parameters · 2.0 ms latency"));
+    assert!(visible(&first, "1/3"));
+    assert!(visible(&first, "Band 5"));
+    assert!(!visible(&first, "Band 6"));
+    assert!(
+        matches!(commands.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [0, 1, 2, 3, 4, 5])
+    );
+    let second = draw(
+        &mut inspector,
+        width,
+        vec![action(&first, "Next page", Action::Click, None)],
+    );
+    assert!(visible(&second, "2/3"));
+    assert!(visible(&second, "Band 6"));
+    assert!(
+        matches!(commands.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [6, 7, 8, 9, 10, 11])
+    );
+
+    width = 500.0;
+    let resized = draw(&mut inspector, width, vec![]);
+    assert!(visible(&resized, "2/2"));
+    assert!(visible(&resized, "Shape match"));
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [12]));
+    let search = resized
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::TextInput)
+        .unwrap()
+        .0;
+    let filtered = draw(
+        &mut inspector,
+        width,
+        vec![
+            event(search, Action::Focus, None),
+            Event::Text("bAnD 3 ".into()),
+        ],
+    );
+    assert!(visible(&filtered, "1/13 parameters"));
+    assert!(visible(&filtered, "1/1"));
+    assert!(visible(&filtered, "Band 3"));
+    assert!(!visible(&filtered, "Shape match"));
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [3]));
+
+    events
+        .send(HostEvent::Parameters(vec![(
+            3,
+            Some(ParameterReading {
+                value: 0.25,
+                text: Some("Quiet preset".into()),
+            }),
+        )]))
+        .unwrap();
+    let value = draw(&mut inspector, width, vec![]);
+    assert!(visible(&value, "Quiet preset"));
+    let edit = action(
+        &value,
+        "Band 3",
+        Action::SetValue,
+        Some(ActionData::NumericValue(0.75)),
+    );
+    let _ = commands.try_recv();
+    draw(&mut inspector, width, vec![edit]);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(HostCommand::SetParameter { id: 3, value: 0.75 })
+    ));
+    events
+        .send(HostEvent::Parameters(vec![(
+            3,
+            Some(ParameterReading {
+                value: 0.75,
+                text: Some("Loud preset".into()),
+            }),
+        )]))
+        .unwrap();
+    let changed = draw(&mut inspector, width, vec![]);
+    assert!(visible(&changed, "Loud preset"));
+    assert!(!visible(&changed, "Quiet preset"));
+    assert!(visible(&changed, "Open editor"));
+    assert!(!visible(&changed, "Close editor"));
+    let knob = changed
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.label() == Some("Reset Band 3 to default"))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .unwrap();
+    let pos = egui::pos2(
+        ((knob.x0 + knob.x1) * 0.5) as f32,
+        ((knob.y0 + knob.y1) * 0.5) as f32,
+    );
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    let _ = commands.try_recv();
+    draw(
+        &mut inspector,
+        width,
+        vec![Event::PointerMoved(pos), button(true), button(false)],
+    );
+    assert!(
+        commands
+            .try_iter()
+            .all(|command| matches!(command, HostCommand::ReadParameters(_)))
+    );
+    draw(&mut inspector, width, vec![button(true), button(false)]);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(HostCommand::SetParameter { id: 3, value: 0.5 })
+    ));
+    events
+        .send(HostEvent::Parameters(vec![(
+            3,
+            Some(ParameterReading {
+                value: 0.5,
+                text: Some("Default preset".into()),
+            }),
+        )]))
+        .unwrap();
+    let reset = draw(&mut inspector, width, vec![]);
+    assert!(visible(&reset, "Default preset"));
+
+    events.send(HostEvent::Window { open: true }).unwrap();
+    let open = draw(&mut inspector, width, vec![]);
+    assert!(visible(&open, "Close editor"));
+    assert!(visible(&open, "Default preset"));
+    let _ = commands.try_recv();
+    draw(
+        &mut inspector,
+        width,
+        vec![action(&open, "Close editor", Action::Click, None)],
+    );
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::CloseWindow)));
+    events.send(HostEvent::Window { open: false }).unwrap();
+    let closed = draw(&mut inspector, width, vec![]);
+    assert!(visible(&closed, "Open editor"));
+    assert!(visible(&closed, "Default preset"));
+    assert!(inspector.take_approval().is_none());
+}

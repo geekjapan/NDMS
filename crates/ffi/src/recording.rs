@@ -422,6 +422,9 @@ fn start_take_using<D: Device>(
     if engine.recording.take.is_some() {
         return Ok(());
     }
+    if engine.automation_write.tempo_written() {
+        return Err(NotaResult::AlreadyRunning);
+    }
     let start = engine.position();
     let channels = track_io::test_input_channels(engine);
     let mut take = setup_take(engine, start)?;

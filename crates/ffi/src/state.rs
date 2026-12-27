@@ -246,6 +246,7 @@ enum SoundEdit {
 
 enum PendingEdit<'a> {
     ModulatorAdded,
+    SoftwareTempoWrite,
     FrozenTiming(FreezeTimings),
     Sample(&'a SampleAsset),
     InstrumentParameter(InstrumentParameterEdit),
@@ -1242,6 +1243,14 @@ impl Engine {
     }
 
     pub(crate) fn refresh_automation_view(&mut self, keep_sound: bool) -> Result<(), NotaResult> {
+        self.refresh_automation_view_at_clock(keep_sound, false)
+    }
+
+    pub(crate) fn refresh_automation_view_at_clock(
+        &mut self,
+        keep_sound: bool,
+        keep_sample: bool,
+    ) -> Result<(), NotaResult> {
         if keep_sound && self.gate_renderer.is_some() {
             self.ensure_renderer()?;
         }
@@ -1263,6 +1272,13 @@ impl Engine {
                 GraphClock::Frame
             },
         )?;
+        let tempo_change = tempo_change.map(|(map, position)| {
+            if keep_sample {
+                (map, self.position)
+            } else {
+                (map, position)
+            }
+        });
         self.apply_playback_tempo(tempo_change);
         let previous = if keep_sound {
             self.renderer.take()
@@ -1379,6 +1395,23 @@ impl Engine {
         timing: Option<FreezeTimings>,
         edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
+        self.update_manifest_with_pending(checkpoint, timing.map(PendingEdit::FrozenTiming), edit)
+    }
+
+    pub(crate) fn commit_tempo_write(
+        &mut self,
+        edit: impl FnOnce(&mut Value) -> Result<(), NotaResult>,
+    ) -> Result<(), NotaResult> {
+        let pending = (!self.runtime.has_output()).then_some(PendingEdit::SoftwareTempoWrite);
+        self.update_manifest_with_pending(true, pending, edit)
+    }
+
+    fn update_manifest_with_pending<T>(
+        &mut self,
+        checkpoint: bool,
+        pending: Option<PendingEdit<'_>>,
+        edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
+    ) -> Result<T, NotaResult> {
         let mut manifest = self.document().manifest().clone();
         let value = edit(&mut manifest)?;
         if manifest != *self.document().manifest() {
@@ -1391,7 +1424,7 @@ impl Engine {
                 document,
                 &self.ordered_track_ids(),
                 Arc::clone(&self.cv_identities),
-                timing.map(PendingEdit::FrozenTiming),
+                pending,
                 None,
             )?;
         }
@@ -2258,6 +2291,13 @@ impl Engine {
     }
 
     fn history_step(&mut self, undo: bool) -> Result<(), NotaResult> {
+        if self.automation_write.tempo_touched() {
+            return if undo {
+                crate::automation::write::cancel_tempo(self)
+            } else {
+                Err(NotaResult::AlreadyRunning)
+            };
+        }
         loop {
             let target = if undo {
                 self.history.undo_target()
@@ -2353,15 +2393,29 @@ impl Engine {
         previous_grains: Arc<crate::rack::grain::Bindings>,
         pending: Option<PendingEdit<'_>>,
     ) -> Result<(), NotaResult> {
-        if matches!(
-            &self.gate_renderer,
-            Some(RendererHandoff::Sound(..) | RendererHandoff::ExternalRoutes(_))
-        ) {
+        let committing_software_tempo = matches!(pending, Some(PendingEdit::SoftwareTempoWrite));
+        // A staged tempo change may already carry the sound state needed by this commit.
+        let reuse_sound_handoff = committing_software_tempo
+            && matches!(
+                &self.gate_renderer,
+                Some(RendererHandoff::Sound(_, SoundEdit::Clips))
+            );
+        if !reuse_sound_handoff
+            && matches!(
+                &self.gate_renderer,
+                Some(RendererHandoff::Sound(..) | RendererHandoff::ExternalRoutes(_))
+            )
+        {
             self.ensure_renderer()?;
         }
         let revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
         let old = self.document.manifest();
         let new = document.manifest();
+        if self.automation_write.tempo_touched()
+            && crate::automation::write::tempo_timeline_changed(old, new)
+        {
+            return Err(NotaResult::AlreadyRunning);
+        }
         let (cv, next_cv) = previous_cv.reconcile(new, ids, self.next_cv_id)?;
         let routing = previous_routing.reconcile(&document, ids);
         let grains = previous_grains.reconcile(&routing, ids, self.rate)?;
@@ -2393,6 +2447,7 @@ impl Engine {
                 same_tracks.then(|| sound_edit(old, new)).flatten(),
                 Some(sample),
             ),
+            Some(PendingEdit::SoftwareTempoWrite) => (Some(SoundEdit::Clips), None),
             Some(PendingEdit::ModulatorAdded | PendingEdit::FrozenTiming(_)) | None => (
                 same_instruments.then(|| sound_edit(old, new)).flatten(),
                 None,
@@ -2442,12 +2497,13 @@ impl Engine {
         let playback = &playback;
         // A rolling BPM drag follows the same samples. A stopped seek remains
         // at its selected beat while the authoring graph is replaced.
-        let keep_sample_time = self.playing
-            && old["transport"]["bpm"] != new["transport"]["bpm"]
-            && crate::transport::tempo::tempo_points(old)
-                == crate::transport::tempo::tempo_points(new)
-            && self.automation_write.held_tempo().is_none()
-            && !self.tempo.has_tempo_lane();
+        let keep_sample_time = committing_software_tempo
+            || (self.playing
+                && old["transport"]["bpm"] != new["transport"]["bpm"]
+                && crate::transport::tempo::tempo_points(old)
+                    == crate::transport::tempo::tempo_points(new)
+                && self.automation_write.held_tempo().is_none()
+                && !self.tempo.has_tempo_lane());
         let tempo_change = if tempo_changed {
             self.playback_tempo_change(playback)?
                 .map(|(tempo, position)| {
@@ -2683,15 +2739,18 @@ impl Engine {
     }
 
     pub(crate) fn flat_layout_bpm(&self) -> Option<f64> {
-        (!self.tempo_automated() && self.automation_write.held_tempo().is_none())
+        (!self.tempo.has_tempo_lane() && self.automation_write.held_tempo().is_none())
             .then(|| flat_bpm(self.document.manifest()))
     }
 
     pub(crate) fn tempo_automated(&self) -> bool {
-        self.tempo.has_tempo_lane()
+        self.tempo.has_tempo_lane() && !self.automation_write.tempo_touched()
     }
 
     pub(crate) fn set_bpm(&mut self, bpm: f64) -> Result<(), NotaResult> {
+        if let Some(result) = crate::automation::write::move_tempo(self, bpm) {
+            return result;
+        }
         if self.tempo_automated() || !(1.0..=999.0).contains(&bpm) {
             return Err(NotaResult::InvalidArg);
         }
@@ -2804,6 +2863,9 @@ impl Engine {
         if !beat.is_finite() {
             return Err(NotaResult::InvalidArg);
         }
+        if self.automation_write.tempo_written() {
+            return Err(NotaResult::AlreadyRunning);
+        }
         let beat = beat.max(0.0);
         let position = ClockPosition::at_beat(&self.tempo, beat, self.rate)?;
         crate::recording::seek_audio(self, beat)?;
@@ -2902,6 +2964,9 @@ impl Engine {
 
     fn change_rate(&mut self, rate: f64) -> Result<(), NotaResult> {
         if rate != self.rate {
+            if self.automation_write.tempo_written() {
+                return Err(NotaResult::AlreadyRunning);
+            }
             // The native callback sets its rate before draining seeks. Settled clocks keep samples.
             if self.pending_seek {
                 self.position = ClockPosition::at_beat(&self.tempo, self.transport_anchor(), rate)?;
@@ -4166,3 +4231,7 @@ fn offline_gate_edits_keep_session_slot_phase() {
         assert!((phase - expected as f64 / 24_000.0).abs() < 1e-9);
     }
 }
+
+#[cfg(test)]
+#[path = "automation/tempo_write_tail_test.rs"]
+mod tempo_write_tail_test;

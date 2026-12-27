@@ -18,10 +18,12 @@ use crate::theme::{color as themed, *};
 use serde_json::Value;
 
 pub(crate) mod add_track;
+mod automation;
 mod loop_brace;
 mod meter_track;
 mod sizing;
 mod tempo_lane;
+pub(crate) use tempo_lane::bend;
 mod tempo_mapping;
 mod track_order;
 
@@ -59,6 +61,9 @@ pub struct Arrangement {
     pub selection: Option<Selection>,
     pub(crate) followed_arm_selection: Option<TrackId>,
     pub(crate) master_selected: bool,
+    pub(crate) automation_mode: bool,
+    automation: automation::Visibility,
+    lanes: crate::editor::ArrangementLanes,
     removed_track_selection: Option<TrackId>,
     reveal_track: Option<TrackId>,
     initial_view: bool,
@@ -97,6 +102,9 @@ impl Default for Arrangement {
             selection: None,
             followed_arm_selection: None,
             master_selected: false,
+            automation_mode: false,
+            automation: automation::Visibility::default(),
+            lanes: Default::default(),
             removed_track_selection: None,
             reveal_track: None,
             initial_view: true,
@@ -188,6 +196,10 @@ pub(crate) struct ConsolidationSelection {
 }
 
 impl Arrangement {
+    pub(crate) fn cancel_automation_gestures(&mut self) {
+        self.lanes.cancel();
+    }
+
     pub fn select(&mut self, track: TrackId) {
         self.select_track_or_master(Some(track));
     }
@@ -784,7 +796,8 @@ impl Arrangement {
             pos2(bounds.left(), (bounds.bottom() - ROW).max(bounds.top())),
             bounds.right_bottom(),
         );
-        let tempo_response = self.tempo_lane.showing_tempo(session).then(|| {
+        self.lanes.begin(session);
+        let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
             let canvas = Rect::from_min_max(pos2(origin, footer.top()), footer.max);
             let response = ui.interact(canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
                 .on_hover_text("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.");
@@ -962,6 +975,18 @@ impl Arrangement {
                             0.0,
                             Color32::from_white_alpha(3),
                         );
+                    }
+                    if self.automation.shows(self.automation_mode, Some(track.id)) {
+                        self.show_automation_track(
+                            ui,
+                            session,
+                            track,
+                            lane,
+                            scale,
+                            canonical_scale,
+                            &mut result,
+                        );
+                        continue;
                     }
                     let empty = ui.interact(
                         lane,
@@ -1218,6 +1243,7 @@ impl Arrangement {
         );
         tempo_mapping.finish_frame();
         self.tempo_mapping = tempo_mapping;
+        self.lanes.end();
         ui.painter().vline(
             origin,
             egui::Rangef::new(overview.top(), body.bottom()),
@@ -1506,6 +1532,17 @@ impl Arrangement {
                     ui.close();
                 }
             }
+            let id = Some(track.id);
+            if ui
+                .selectable_label(
+                    self.automation.shows(self.automation_mode, id),
+                    "Automation lane",
+                )
+                .clicked()
+            {
+                self.toggle_automation_lane(id, session);
+                ui.close();
+            }
             if compact && track.kind == "MIDI" {
                 midi_source_picker(ui, track, route, session, song, &mut result.commands);
             }
@@ -1537,6 +1574,14 @@ impl Arrangement {
             rect.bottom() - 0.5,
             Stroke::new(1.0, themed(LINE)),
         );
+        let key = Some(track.id);
+        let show_key = self.automation_mode
+            || self.automation.shows(false, key)
+            || !crate::song::array(&tracks[track.number - 1]["automation"]).is_empty();
+        if show_key && !compact {
+            let rect = Rect::from_min_size(rect.left_top() + vec2(7.0, 36.0), vec2(23.0, 20.0));
+            self.lane_switch(ui, key, rect, session, &track.title);
+        }
         let title_y = if compact {
             if frozen {
                 6.0
@@ -1580,7 +1625,31 @@ impl Arrangement {
         } else {
             track.kind.into()
         };
-        if !compact {
+        if !compact
+            && !frozen
+            && group_link.is_none()
+            && self.automation.shows(self.automation_mode, key)
+        {
+            let picker = Rect::from_min_max(
+                rect.min + vec2(33., 35.),
+                pos2(target.right() - 3., content_bottom),
+            );
+            if picker.width() >= 44. {
+                let mut picker_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("lane-parameter", track.id))
+                        .max_rect(picker)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                self.lanes.picker(
+                    &mut picker_ui,
+                    session,
+                    Some(track),
+                    picker.width(),
+                    crate::editor::LaneKind::Parameter,
+                );
+            }
+        } else if !compact {
             title(
                 painter.with_clip_rect(target),
                 rect.left_top() + vec2(title_x, 43.0),
@@ -2728,7 +2797,7 @@ pub fn state_button(label: &'static str, active: bool, tone: Color32) -> Button<
 }
 
 #[derive(Clone, Copy)]
-struct Scale<'a> {
+pub(crate) struct Scale<'a> {
     left: f32,
     first: f64,
     pixels_per_beat: f64,
@@ -2763,7 +2832,7 @@ impl<'a> Scale<'a> {
         }
     }
 
-    fn x(self, beat: f64) -> f32 {
+    pub(crate) fn x(self, beat: f64) -> f32 {
         let offset = if let Some(axis) = self.time {
             (axis.clock.seconds_at(beat) - axis.first_seconds) * axis.pixels_per_second
         } else {
@@ -2772,7 +2841,7 @@ impl<'a> Scale<'a> {
         self.left + offset.clamp(-1e7, 1e7) as f32
     }
 
-    fn beat(self, x: f32) -> f64 {
+    pub(crate) fn beat(self, x: f32) -> f64 {
         let offset = f64::from(x - self.left);
         if let Some(axis) = self.time {
             axis.clock
@@ -3361,3 +3430,6 @@ mod consolidation_tests;
 
 #[cfg(test)]
 mod timeline_input_tests;
+
+#[cfg(test)]
+mod automation_jump_tests;

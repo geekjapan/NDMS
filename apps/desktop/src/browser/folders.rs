@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Sample folder behavior adapted from Nota, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use eframe::egui::{self, Context, Ui};
+
+use super::{BrowserState, Preferences, Request, Tab, navigation, normalize, theme};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct Folders {
+    rename: Option<Rename>,
+    legacy_overlap: bool,
+    pub(super) unavailable: BTreeSet<PathBuf>,
+}
+
+struct Rename {
+    root: PathBuf,
+    draft: String,
+    focus: bool,
+}
+
+pub(super) enum Action {
+    Add(Vec<PathBuf>),
+    Rename(PathBuf),
+    SetDefault(PathBuf),
+    Reveal(PathBuf),
+    Remove(PathBuf),
+}
+
+fn conflict(path: &Path, registered: &Path) -> Option<&'static str> {
+    if path == registered {
+        Some("This sample folder is already registered")
+    } else if path.starts_with(registered) {
+        Some("This folder is inside a registered sample folder")
+    } else if registered.starts_with(path) {
+        Some("This folder contains a registered sample folder")
+    } else {
+        None
+    }
+}
+
+pub(super) fn label<'a>(preferences: &'a Preferences, path: &'a Path) -> &'a str {
+    preferences
+        .folder_labels
+        .get(path)
+        .map(String::as_str)
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or_else(|| navigation::name(path))
+}
+
+pub(super) fn matches(preferences: &Preferences, path: &Path, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let label = normalize(label(preferences, path));
+    let original = normalize(navigation::name(path));
+    query
+        .split_whitespace()
+        .all(|term| label.contains(term) || original.contains(term))
+}
+
+impl BrowserState {
+    pub(super) fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
+        let root =
+            fs::canonicalize(root).map_err(|error| format!("Could not open folder: {error}"))?;
+        if !root.is_dir() || root.to_str().is_none() {
+            return Err("Choose an audio directory with a Unicode path.".into());
+        }
+        for registered in &self.preferences.roots {
+            if let Some(reason) = conflict(&root, registered).or_else(|| {
+                let canonical = registered.canonicalize().ok()?;
+                conflict(&root, &canonical)
+            }) {
+                return Err(format!("{reason} ({}).", registered.display()));
+            }
+        }
+        self.preferences.roots.push(root.clone());
+        self.dirty = true;
+        self.rebuild_files();
+        self.scan_folder(ctx, root);
+        Ok(())
+    }
+
+    pub(super) fn check_existing_folders(&mut self) {
+        // Resolve aliases for diagnostics only. Rewriting an old path could grant a new location.
+        let paths: Vec<_> = self
+            .preferences
+            .roots
+            .iter()
+            .map(|path| (path, path.canonicalize().unwrap_or_else(|_| path.clone())))
+            .collect();
+        self.folders.legacy_overlap = paths.iter().enumerate().any(|(index, (path, canonical))| {
+            paths[..index].iter().any(|(other, other_canonical)| {
+                conflict(path, other).is_some() || conflict(canonical, other_canonical).is_some()
+            })
+        });
+    }
+
+    pub(super) fn default_folder(&self) -> Option<&PathBuf> {
+        self.preferences
+            .default_folder
+            .as_ref()
+            .filter(|path| self.preferences.roots.contains(path))
+            .or_else(|| self.preferences.roots.first())
+            .or_else(|| self.pack_roots.first())
+    }
+
+    pub(super) fn folder_action(&mut self, ctx: &Context, action: Action) -> Result<(), String> {
+        match action {
+            Action::Add(paths) => {
+                let mut errors = Vec::new();
+                for path in paths {
+                    if let Err(error) = self.approve_folder(ctx, &path) {
+                        errors.push(error);
+                    }
+                }
+                if !errors.is_empty() {
+                    // Report after the pump saves any folders accepted from the same drop.
+                    self.notice = Some(Err(errors.join("\n")));
+                }
+            }
+            Action::Rename(root) if self.preferences.roots.contains(&root) => {
+                let draft = label(&self.preferences, &root).to_owned();
+                self.folders.rename = Some(Rename {
+                    root,
+                    draft,
+                    focus: true,
+                });
+                self.select_tab(Tab::Settings);
+            }
+            Action::SetDefault(root) if self.preferences.roots.contains(&root) => {
+                self.preferences.default_folder = Some(root);
+                self.dirty = true;
+            }
+            Action::Reveal(root) if self.preferences.roots.contains(&root) => {
+                let mut child = reveal_command(&root)?
+                    .spawn()
+                    .map_err(|error| format!("Could not show the sample folder: {error}"))?;
+                std::thread::spawn(move || child.wait());
+            }
+            Action::Remove(root) => {
+                if let Some(index) = self.preferences.roots.iter().position(|path| path == &root) {
+                    self.preferences.roots.remove(index);
+                    if !self.preferences.roots.contains(&root) {
+                        self.preferences.folder_labels.remove(&root);
+                        if self.preferences.default_folder.as_ref() == Some(&root) {
+                            self.preferences.default_folder = None;
+                        }
+                        self.folders.unavailable.remove(&root);
+                        self.prune_folders();
+                    }
+                    self.check_existing_folders();
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_folder_settings(&mut self, ui: &mut Ui) {
+        ui.label(theme::strong("Sample folders", 15.0));
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(theme::quiet_button("Add folder…")).clicked() {
+                self.requests.push(Request::ChooseFolder);
+            }
+            if ui
+                .add_enabled(self.roots().next().is_some(), theme::quiet_button("Rescan"))
+                .clicked()
+            {
+                self.requests.push(Request::Refresh);
+            }
+        });
+        if self.folders.legacy_overlap {
+            ui.label(theme::secondary("Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk."));
+        }
+        if let Some(mut rename) = self.folders.rename.take() {
+            let title = ui.label("Folder display name");
+            let edit = theme::text_edit(
+                ui,
+                egui::TextEdit::singleline(&mut rename.draft)
+                    .hint_text("Use the folder name")
+                    .id_salt("sample-folder-label"),
+            )
+            .labelled_by(title.id);
+            if std::mem::take(&mut rename.focus) {
+                edit.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(rename.draft.chars().count()),
+                        )));
+                    state.store(ui.ctx(), edit.id);
+                }
+            }
+            let mut cancel = false;
+            let mut save =
+                edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                save |= ui.small_button("Save name").clicked();
+                cancel = ui.small_button("Cancel").clicked();
+            });
+            if save {
+                if self.preferences.roots.contains(&rename.root) {
+                    let name = rename.draft.trim();
+                    if name.is_empty() {
+                        self.preferences.folder_labels.remove(&rename.root);
+                    } else {
+                        self.preferences
+                            .folder_labels
+                            .insert(rename.root, name.to_owned());
+                    }
+                    self.dirty = true;
+                }
+            } else if !cancel {
+                self.folders.rename = Some(rename);
+            }
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("sample-browser-folders")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for (index, root) in self.preferences.roots.iter().enumerate() {
+                    let default = self.default_folder() == Some(root);
+                    ui.push_id(index, |ui| {
+                        let caption = label(&self.preferences, root);
+                        let mut title = egui::RichText::new(caption);
+                        if self.folders.unavailable.contains(root) {
+                            title = theme::secondary(format!("{caption} (Unavailable)"));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Label::new(title).truncate())
+                                .on_hover_text(root.display().to_string());
+                            if default {
+                                ui.label(theme::secondary("Default"));
+                            }
+                        });
+                        if let Some(action) = folder_buttons(
+                            ui,
+                            root,
+                            default,
+                            !self.folders.unavailable.contains(root),
+                        ) {
+                            self.requests.push(Request::Folder(action));
+                        }
+                    });
+                }
+                for root in &self.pack_roots {
+                    ui.label(theme::secondary(format!(
+                        "Installed pack · {}",
+                        root.file_name().unwrap_or_default().to_string_lossy()
+                    )));
+                }
+            });
+    }
+}
+
+pub(super) fn folder_buttons(
+    ui: &mut Ui,
+    root: &Path,
+    default: bool,
+    available: bool,
+) -> Option<Action> {
+    ui.horizontal_wrapped(|ui| {
+        let rename = ui.small_button("Rename").clicked();
+        let make_default = ui
+            .add_enabled(!default, egui::Button::new("Set as default").small())
+            .clicked();
+        let reveal = ui
+            .add_enabled(available, egui::Button::new("Show in file manager").small())
+            .clicked();
+        let remove = ui
+            .small_button("Remove from browser")
+            .on_hover_text("Files stay on disk.")
+            .clicked();
+        if rename {
+            Some(Action::Rename(root.to_owned()))
+        } else if make_default {
+            Some(Action::SetDefault(root.to_owned()))
+        } else if reveal {
+            Some(Action::Reveal(root.to_owned()))
+        } else if remove {
+            Some(Action::Remove(root.to_owned()))
+        } else {
+            None
+        }
+    })
+    .inner
+}
+
+fn reveal_command(path: &Path) -> Result<Command, String> {
+    if !path.is_dir() || !path.canonicalize().is_ok_and(|canonical| canonical == path) {
+        return Err("The registered sample folder is unavailable or its location changed.".into());
+    }
+    #[cfg(target_os = "macos")]
+    return Ok({
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-R").arg(path);
+        open
+    });
+    #[cfg(target_os = "linux")]
+    return Ok({
+        let mut open = Command::new("xdg-open");
+        open.arg(path);
+        open
+    });
+    #[cfg(windows)]
+    return Ok({
+        let path = path.to_str().ok_or("The folder path must be Unicode.")?;
+        let path = if let Some(network) = path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{network}")
+        } else {
+            path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+        };
+        let windows = std::env::var_os("SystemRoot").ok_or("Windows directory unavailable.")?;
+        let mut open = Command::new(PathBuf::from(windows).join("explorer.exe"));
+        open.arg(path);
+        open
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    Err("Showing the folder in a file manager is unavailable on this OS.".into())
+}

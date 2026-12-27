@@ -119,11 +119,15 @@ fn rect(output: &FullOutput, label: &str) -> Rect {
     let bounds = update
         .nodes
         .iter()
-        .find_map(|(_, node)| {
-            ((node.label() == Some(label) || node.value() == Some(label))
-                && node.bounds().is_some())
-            .then(|| node.bounds().unwrap())
+        .filter(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+        .filter_map(|(_, node)| Some((node.role(), node.bounds()?)))
+        .max_by_key(|(role, _)| {
+            matches!(
+                role,
+                egui::accesskit::Role::Button | egui::accesskit::Role::ComboBox
+            )
         })
+        .map(|(_, bounds)| bounds)
         .unwrap_or_else(|| panic!("missing {label}"));
     Rect::from_min_max(
         pos2(bounds.x0 as f32, bounds.y0 as f32),
@@ -444,3 +448,5 @@ fn looped_audio_refuses_control_drag_without_moving_the_grid() {
     assert_eq!(ui.session().stamp(), stamp);
     assert!(!ui.session().can_undo());
 }
+
+mod automation;

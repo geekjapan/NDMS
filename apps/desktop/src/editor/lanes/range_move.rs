@@ -196,14 +196,20 @@ impl Lanes {
                 } else {
                     let shifted = drag.line.shifted(shift);
                     if released {
-                        append_changes(lane.target, points, &shifted, out);
+                        if !append_changes(lane.target, points, &shifted, out) {
+                            self.range_gesture = None;
+                            return Interaction::Handled;
+                        }
                     } else if drag
                         .preview
                         .as_ref()
                         .is_none_or(|preview| preview.shift != shift)
                     {
                         let mut commands = Vec::new();
-                        append_changes(lane.target, points, &shifted, &mut commands);
+                        if !append_changes(lane.target, points, &shifted, &mut commands) {
+                            drag.preview = None;
+                            return Interaction::Handled;
+                        }
                         drag.preview = Some(AutomationPreview {
                             gesture: (gesture.widget, gesture.started),
                             shift,

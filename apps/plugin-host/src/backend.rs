@@ -25,7 +25,7 @@ pub trait PluginBackend {
     }
     fn parameter(&mut self, id: u32) -> Result<f32, PluginError>;
     fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError>;
-    fn parameter_text(&self, _id: u32) -> Result<String, PluginError> {
+    fn parameter_text(&mut self, _id: u32) -> Result<String, PluginError> {
         Err(PluginError::Rejected(
             "backend has no parameter formatter".into(),
         ))

@@ -263,6 +263,7 @@ fn check_renderer_clock(handle: *mut NotaEngine) -> bool {
 fn handover(handle: *mut NotaEngine, lane: i32) -> Result<(), i32> {
     let initial = lane_state(handle).ok_or(23)?;
     let clip = clip_start(handle);
+    let clip_seconds = nota_tempo_beat_to_seconds(handle, clip);
     let publish = || {
         access(handle, false, false, |engine| {
             engine
@@ -350,11 +351,277 @@ fn handover(handle: *mut NotaEngine, lane: i32) -> Result<(), i32> {
             && recorded.as_array().ok_or(33)?.len() <= initial.as_array().ok_or(33)?.len() + 3,
         33,
     )?;
-    verify(clip_start(handle) == clip, 34)?;
+    verify(
+        (nota_tempo_beat_to_seconds(handle, clip_start(handle)) - clip_seconds).abs() < 1e-9,
+        34,
+    )?;
     verify(
         nota_transport_stop(handle) == NotaResult::Ok
             && nota_engine_undo(handle) == NotaResult::Ok
             && lane_state(handle).as_ref() == Some(&initial),
         35,
     )
+}
+
+#[cfg(test)]
+mod live_write {
+    use super::*;
+    use crate::transport::nota_transport_set_loop;
+
+    fn begin(handle: *mut NotaEngine) {
+        nota_engine_set_automation_record(handle, 1);
+        unsafe {
+            nota_track_begin_automation_write(handle, MASTER, TARGET, -1, -1, ptr::null(), 0)
+        };
+    }
+
+    fn end(handle: *mut NotaEngine) {
+        unsafe { nota_track_end_automation_write(handle, MASTER, TARGET, -1, -1, ptr::null()) };
+    }
+
+    fn render(handle: *mut NotaEngine, rate: u32, frames: usize) {
+        access(handle, (), (), |engine| {
+            engine
+                .render(&mut vec![[0.0; 2]; frames], None, Some(f64::from(rate)))
+                .unwrap();
+        });
+    }
+
+    fn song_sample(handle: *mut NotaEngine) -> f64 {
+        access(handle, f64::NAN, f64::NAN, |engine| engine.song_sample())
+    }
+
+    #[test]
+    fn software_writes_follow_play_and_stop_before_the_next_published_callback() {
+        let probe = Probe(nota_engine_create());
+        let handle = probe.0;
+        assert_eq!(nota_transport_play(handle), NotaResult::Ok);
+        begin(handle);
+        assert_eq!(nota_transport_set_bpm(handle, 98.0), NotaResult::Ok);
+        render(handle, 44_100, 64);
+        end(handle);
+        assert!(lane_state(handle).is_some());
+        assert_eq!(nota_engine_undo(handle), NotaResult::Ok);
+        assert!(lane_state(handle).is_none());
+
+        render(handle, RATE, 64);
+        assert_eq!(nota_transport_stop(handle), NotaResult::Ok);
+        begin(handle);
+        assert_eq!(nota_transport_set_bpm(handle, 143.0), NotaResult::Ok);
+        end(handle);
+        assert!(lane_state(handle).is_none());
+        assert_eq!(nota_transport_bpm(handle), 143.0);
+    }
+
+    #[test]
+    fn starting_a_session_take_during_a_tempo_write_leaves_the_slot_empty() {
+        use crate::recording::session;
+        let probe = Probe(nota_engine_create());
+        let handle = probe.0;
+        let track = access(handle, -1, -1, |engine| {
+            engine
+                .add_track_row(serde_json::json!({"type":1,"armed":true,"instrument":{"kind":0}}))
+                .unwrap()
+        });
+        assert!(track >= 0);
+        assert_eq!(nota_transport_play(handle), NotaResult::Ok);
+        render(handle, RATE, 128);
+        begin(handle);
+        assert_eq!(nota_transport_set_bpm(handle, 96.), NotaResult::Ok);
+        access(handle, (), (), |engine| {
+            assert_eq!(
+                session::start(engine, track, 0),
+                Err(NotaResult::AlreadyRunning)
+            );
+            assert!(!engine.recording.active());
+            assert!(session::slot_recording(engine, track).is_none());
+            assert!(crate::session::slot(engine, track, 0).is_none());
+        });
+        render(handle, RATE, 128);
+        end(handle);
+        assert!(lane_state(handle).is_some());
+        access(handle, (), (), |engine| {
+            assert!(session::start(engine, track, 0).unwrap());
+        });
+    }
+
+    #[test]
+    fn recorded_tempo_touch_takes_over_a_manual_override_without_seeking() {
+        let probe = Probe(nota_engine_create());
+        let handle = probe.0;
+        let lane = nota_track_add_automation_lane(handle, MASTER, TARGET, -1, -1);
+        assert!(points(
+            handle,
+            lane,
+            &[(0., 100., 0.), (6., 120., 0.)],
+            false
+        ));
+        assert_eq!(nota_transport_play(handle), NotaResult::Ok);
+        render(handle, RATE, 128);
+        nota_engine_set_automation_record(handle, 0);
+        unsafe {
+            nota_track_begin_automation_write(handle, MASTER, TARGET, -1, -1, ptr::null(), 0)
+        };
+        assert_eq!(nota_transport_set_bpm(handle, 89.), NotaResult::Ok);
+        end(handle);
+        render(handle, RATE, 128);
+        assert_eq!(nota_engine_automation_overridden(handle), 1);
+        let sample = song_sample(handle);
+        begin(handle);
+        assert_eq!(nota_transport_set_bpm(handle, 149.), NotaResult::Ok);
+        assert_eq!(nota_engine_automation_overridden(handle), 0);
+        assert!((song_sample(handle) - sample).abs() < 1e-5);
+        render(handle, RATE, 128);
+        end(handle);
+        assert!(
+            lane_state(handle)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|point| point["value"] == 149.)
+        );
+        assert!((song_sample(handle) - sample - 128.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_dense_raw_suffix_must_leave_room_for_the_release_endpoint() {
+        let probe = Probe(nota_engine_create());
+        let handle = probe.0;
+        let lane = nota_track_add_automation_lane(handle, MASTER, TARGET, -1, -1);
+        let mut full = vec![(4., 120., 0.); 2 * ndms_transport::TempoMap::MAX_POINTS];
+        full[0].0 = 0.;
+        assert!(points(handle, lane, &full, false));
+        let initial = lane_state(handle);
+        assert_eq!(nota_transport_play(handle), NotaResult::Ok);
+        render(handle, RATE, 1);
+        assert_eq!(nota_transport_seek(handle, 0.), NotaResult::Ok);
+        begin(handle);
+        assert_eq!(nota_transport_set_bpm(handle, 109.), NotaResult::InvalidArg);
+        render(handle, RATE, 128);
+        end(handle);
+        access(handle, (), (), |engine| {
+            assert!(!engine.automation_write.tempo_touched())
+        });
+        assert_eq!(lane_state(handle), initial);
+    }
+
+    #[test]
+    fn recorded_steps_keep_callback_samples_and_undo_the_whole_touch() {
+        for (rate, chunk) in [(44_100, 64), (48_000, 512), (96_000, 128)] {
+            let probe = Probe(nota_engine_create());
+            let handle = probe.0;
+            let track = nota_engine_add_audio_track(handle);
+            let lane = nota_track_add_automation_lane(handle, MASTER, TARGET, -1, -1);
+            assert!(points(
+                handle,
+                lane,
+                &[(0.0, 96.0, 0.7), (8.0, 137.0, -0.4), (16.0, 165.0, 0.0)],
+                false,
+            ));
+            let _asset = sample_clip(handle, track, 12.0).unwrap();
+            let initial = lane_state(handle);
+            let clip_beat = clip_start(handle);
+            let seconds = |beat| nota_tempo_beat_to_seconds(handle, beat);
+            let clip_seconds = seconds(clip_beat);
+            let original_curve_seconds = seconds(1.25);
+            let start = 2.125;
+            assert_eq!(nota_transport_seek(handle, start), NotaResult::Ok);
+            assert_eq!(nota_transport_play(handle), NotaResult::Ok);
+            render(handle, rate, 1);
+            let first = nota_transport_position_beats(handle);
+            let sample = song_sample(handle);
+            begin(handle);
+            assert_eq!(nota_transport_set_bpm(handle, 151.25), NotaResult::Ok);
+            assert_eq!(nota_transport_set_bpm(handle, 155.875), NotaResult::Ok);
+            assert_eq!(song_sample(handle), sample);
+            assert_eq!(lane_state(handle), initial);
+            for _ in 0..(1024 / chunk) {
+                render(handle, rate, chunk);
+            }
+            let second = nota_transport_position_beats(handle);
+            let second_sample = song_sample(handle);
+            let expected = first + (1024.0 * 155.875) / (60.0 * f64::from(rate));
+            assert!((second - expected).abs() < 1e-12);
+            assert_eq!(nota_transport_set_bpm(handle, 89.625), NotaResult::Ok);
+            assert_eq!(song_sample(handle), second_sample);
+            render(handle, rate, chunk);
+            let last = nota_transport_position_beats(handle);
+            let end_sample = song_sample(handle).round();
+            end(handle);
+
+            assert_eq!(song_sample(handle).round(), end_sample);
+            assert_eq!(nota_engine_tempo_automated(handle), 1);
+            assert_eq!(nota_tempo_bpm_at(handle, first + 1e-9), 155.875);
+            assert_eq!(nota_tempo_bpm_at(handle, second + 1e-9), 89.625);
+            assert_eq!(nota_tempo_bpm_at(handle, 8.0), 137.0);
+            assert_eq!(nota_tempo_bpm_at(handle, 16.0), 165.0);
+            assert!((seconds(1.25) - original_curve_seconds).abs() < 1e-12);
+            assert!((seconds(first) * f64::from(rate) - sample).abs() < 1e-8);
+            assert!((seconds(second) * f64::from(rate) - second_sample).abs() < 1e-8);
+            assert!(
+                (last - second - (chunk as f64 * 89.625) / (60.0 * f64::from(rate))).abs() < 1e-12
+            );
+            assert!((seconds(clip_start(handle)) - clip_seconds).abs() < 1e-10);
+            assert_ne!(clip_start(handle), clip_beat);
+            let recorded = lane_state(handle);
+            assert_ne!(initial, recorded);
+            assert_eq!(nota_engine_undo(handle), NotaResult::Ok);
+            assert_eq!(lane_state(handle), initial);
+            assert_eq!(clip_start(handle), clip_beat);
+            assert_eq!(nota_engine_redo(handle), NotaResult::Ok);
+            assert_eq!(lane_state(handle), recorded);
+            assert!((seconds(clip_start(handle)) - clip_seconds).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_touch_discards_only_its_staged_points() {
+        let probe = Probe(nota_engine_create());
+        let handle = probe.0;
+        assert_eq!(nota_transport_play(handle), NotaResult::Ok);
+        render(handle, RATE, 256);
+        begin(handle);
+        assert_eq!(nota_transport_set_bpm(handle, 97.0), NotaResult::Ok);
+        assert_eq!(
+            nota_transport_set_bpm(handle, f64::NAN),
+            NotaResult::InvalidArg
+        );
+        assert_eq!(nota_transport_bpm(handle), 97.0);
+        assert_eq!(nota_transport_seek(handle, 1.0), NotaResult::AlreadyRunning);
+        assert_eq!(
+            nota_transport_set_loop(handle, 1, 0.0, 4.0),
+            NotaResult::AlreadyRunning
+        );
+        assert_eq!(
+            crate::recording::nota_engine_set_recording(handle, 1),
+            NotaResult::AlreadyRunning
+        );
+        assert_eq!(nota_engine_add_audio_track(handle), 0);
+        render(handle, RATE, 256);
+        let sample = song_sample(handle);
+        assert_eq!(nota_engine_undo(handle), NotaResult::Ok);
+        assert_eq!(song_sample(handle), sample);
+        assert!(lane_state(handle).is_none());
+        assert_eq!(nota_transport_bpm(handle), 120.0);
+        end(handle);
+        assert_eq!(nota_engine_undo(handle), NotaResult::Unknown);
+
+        assert_eq!(nota_transport_set_loop(handle, 1, 0.0, 4.0), NotaResult::Ok);
+        begin(handle);
+        assert_eq!(
+            nota_transport_set_bpm(handle, 100.0),
+            NotaResult::AlreadyRunning
+        );
+        end(handle);
+        assert!(lane_state(handle).is_none());
+        assert_eq!(nota_transport_set_loop(handle, 0, 0.0, 4.0), NotaResult::Ok);
+        begin(handle);
+        assert_eq!(nota_transport_set_bpm(handle, 111.0), NotaResult::Ok);
+        assert_eq!(nota_transport_stop(handle), NotaResult::Ok);
+        assert!(lane_state(handle).is_some());
+        assert_eq!(nota_engine_undo(handle), NotaResult::Ok);
+        assert!(lane_state(handle).is_none());
+        assert_eq!(nota_engine_undo(handle), NotaResult::Unknown);
+    }
 }

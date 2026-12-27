@@ -14,6 +14,7 @@ use crate::theme::*;
 
 pub(super) mod controller;
 mod range_move;
+pub(super) mod rows;
 use range_move::{AutomationLane, Interaction, RangeGesture};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -306,10 +307,9 @@ impl Lanes {
             .add_enabled(moving, eframe::egui::Button::new("Move automation range"))
             .clicked()
         {
-            let shifted = shift_automation(&points, range, self.shift);
-            self.collision = shifted.is_none();
-            if let Some(shifted) = shifted {
-                append_changes(target_id, &points, &shifted, out);
+            self.collision = !shift_automation(&points, range, self.shift)
+                .is_some_and(|shifted| append_changes(target_id, &points, &shifted, out));
+            if !self.collision {
                 self.automation_range = Some([range[0] + self.shift, range[1] + self.shift]);
                 self.shift = 0.0;
             }
@@ -317,7 +317,11 @@ impl Lanes {
         if self.collision {
             ui.colored_label(
                 DANGER,
-                "The destination collides with an existing breakpoint or starts before zero.",
+                if jump_beats(&points).next().is_some() {
+                    "Range moves are unavailable when points share a beat."
+                } else {
+                    "The destination collides with an existing breakpoint or starts before zero."
+                },
             );
         }
         let time = [start.min(range[0]), end.max(range[1])];
@@ -485,64 +489,7 @@ impl Lanes {
                 return;
             }
 
-            if let Some(current) = current {
-                let at = |time, value| {
-                    screen(Point {
-                        time,
-                        value,
-                        curve: 0.0,
-                    })
-                };
-                for [time, edge, value] in [
-                    [
-                        plot.time[0],
-                        points.first().map_or(plot.time[1], |p| p.time),
-                        points.first().map_or(current, |p| p.value),
-                    ],
-                    [
-                        points.last().map_or(plot.time[1], |p| p.time),
-                        plot.time[1],
-                        points.last().map_or(current, |p| p.value),
-                    ],
-                ] {
-                    if time < edge {
-                        painter.line_segment(
-                            [at(time, value), at(edge, value)],
-                            Stroke::new(1.5, color),
-                        );
-                    }
-                }
-            }
-            for pair in points.windows(2) {
-                let a = screen(pair[0]);
-                let b = screen(pair[1]);
-                if held {
-                    painter.add(eframe::egui::Shape::line(
-                        vec![a, pos2(b.x, a.y), b],
-                        Stroke::new(1.5, color),
-                    ));
-                    continue;
-                }
-                let steps = if pair[0].curve.abs() < 1e-9 {
-                    1
-                } else {
-                    ((b.x - a.x).abs() / 8.0).ceil().clamp(2.0, 64.0) as u32
-                };
-                let path = (0..=steps)
-                    .map(|index| {
-                        let t = f64::from(index) / f64::from(steps);
-                        screen(Point {
-                            time: pair[0].time + (pair[1].time - pair[0].time) * t,
-                            value: interpolate(pair[0], pair[1], t),
-                            curve: 0.0,
-                        })
-                    })
-                    .collect();
-                painter.add(eframe::egui::Shape::line(path, Stroke::new(1.5, color)));
-            }
-            for point in points {
-                painter.circle_filled(screen(*point), 3.0, color);
-            }
+            draw_curve(painter, points, screen, plot.time, current, held, color);
         };
         if let Interaction::Preview {
             points: shifted,
@@ -647,16 +594,115 @@ impl Lanes {
     }
 }
 
+fn draw_curve(
+    painter: &eframe::egui::Painter,
+    points: &[Point],
+    screen: impl Fn(Point) -> Pos2,
+    time_range: [f64; 2],
+    current: Option<f64>,
+    held: bool,
+    color: Color32,
+) {
+    if let Some(current) = current {
+        let at = |time, value| {
+            screen(Point {
+                time,
+                value,
+                curve: 0.0,
+            })
+        };
+        for [time, edge, value] in [
+            [
+                time_range[0],
+                points.first().map_or(time_range[1], |p| p.time),
+                points.first().map_or(current, |p| p.value),
+            ],
+            [
+                points.last().map_or(time_range[1], |p| p.time),
+                time_range[1],
+                points.last().map_or(current, |p| p.value),
+            ],
+        ] {
+            if time < edge {
+                painter.line_segment([at(time, value), at(edge, value)], Stroke::new(1.5, color));
+            }
+        }
+    }
+    for pair in points.windows(2) {
+        let a = screen(pair[0]);
+        let b = screen(pair[1]);
+        if b.x < painter.clip_rect().left() || a.x > painter.clip_rect().right() {
+            continue;
+        }
+        if pair[0].time == pair[1].time {
+            painter.line_segment([a, b], Stroke::new(1.5, color));
+            continue;
+        }
+        if held {
+            painter.add(eframe::egui::Shape::line(
+                vec![a, pos2(b.x, a.y), b],
+                Stroke::new(1.5, color),
+            ));
+            continue;
+        }
+        let steps = if pair[0].curve.abs() < 1e-9 {
+            1
+        } else {
+            ((b.x - a.x).abs() / 8.0).ceil().clamp(2.0, 64.0) as u32
+        };
+        let path = (0..=steps)
+            .map(|index| {
+                let t = f64::from(index) / f64::from(steps);
+                screen(Point {
+                    time: pair[0].time + (pair[1].time - pair[0].time) * t,
+                    value: interpolate(pair[0], pair[1], t),
+                    curve: 0.0,
+                })
+            })
+            .collect();
+        painter.add(eframe::egui::Shape::line(path, Stroke::new(1.5, color)));
+    }
+    let marker_clip = painter.clip_rect().expand(3.0);
+    for pos in points
+        .iter()
+        .copied()
+        .map(screen)
+        .filter(|pos| marker_clip.contains(*pos))
+    {
+        painter.circle_filled(pos, 3.0, color);
+    }
+}
+
+fn beat_groups(points: &[Point]) -> impl Iterator<Item = &[Point]> {
+    points.chunk_by(|a, b| a.time == b.time)
+}
+
+fn jump_beats(points: &[Point]) -> impl Iterator<Item = f64> {
+    beat_groups(points)
+        .filter(|group| group.len() > 1)
+        .map(|group| group[0].time)
+}
+
 fn append_changes(
     target: AutomationTarget,
     before: &[Point],
     after: &[Point],
     out: &mut Vec<Command>,
-) {
-    for point in before {
+) -> bool {
+    // The beat-addressed command cannot change individual points at a shared beat.
+    if !beat_groups(before)
+        .filter(|group| group.len() > 1)
+        .eq(beat_groups(after).filter(|group| group.len() > 1))
+    {
+        return false;
+    }
+    for point in beat_groups(before)
+        .filter(|group| group.len() == 1)
+        .flatten()
+    {
         if after
-            .binary_search_by(|p| p.time.total_cmp(&point.time))
-            .is_err()
+            .get(after.partition_point(|p| p.time < point.time))
+            .is_none_or(|p| p.time != point.time)
         {
             out.push(Command::SetAutomationPoint {
                 target,
@@ -665,11 +711,11 @@ fn append_changes(
             });
         }
     }
-    for point in after {
-        let same = before
-            .binary_search_by(|p| p.time.total_cmp(&point.time))
-            .ok()
-            .is_some_and(|index| before[index] == *point);
+    for point in beat_groups(after)
+        .filter(|group| group.len() == 1)
+        .flatten()
+    {
+        let same = before.get(before.partition_point(|p| p.time < point.time)) == Some(point);
         if !same {
             out.push(Command::SetAutomationPoint {
                 target,
@@ -681,6 +727,7 @@ fn append_changes(
             });
         }
     }
+    true
 }
 
 fn interpolate(left: Point, right: Point, t: f64) -> f64 {
@@ -716,6 +763,7 @@ fn shift_automation(points: &[Point], source: [f64; 2], offset: f64) -> Option<V
     let [from, to] = source;
     let [start, end] = [from + offset, to + offset];
     if points.is_empty()
+        || jump_beats(points).next().is_some()
         || offset == 0.0
         || from >= to
         || start < 0.0

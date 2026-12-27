@@ -12,7 +12,7 @@ use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{BrowserTarget, factory_presets, library::normalize};
+use super::{BrowserTarget, factory_presets, library::normalize, tags};
 use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
 use crate::theme;
 use crate::workspace_ui::project_focus;
@@ -94,15 +94,14 @@ fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
 pub(super) struct State {
     pages: [Page; 3],
     notice: Option<String>,
+    tag_editor: tags::Editor,
 }
 
 #[derive(Default)]
 struct Page {
     query: String,
     category: Option<&'static str>,
-    favorites_only: bool,
-    tag: Option<String>,
-    tag_entry: String,
+    filter: tags::Filter,
     plugins: PluginView,
 }
 
@@ -218,7 +217,8 @@ pub(super) struct Preferences {
     group_by_source: bool,
     favorites_first: bool,
     favorites: BTreeSet<String>,
-    tags: BTreeMap<String, BTreeSet<String>>,
+    #[serde(flatten)]
+    tags: tags::Library,
 }
 
 impl Default for Preferences {
@@ -227,9 +227,9 @@ impl Default for Preferences {
             type_tags: true,
             category_chips: true,
             group_by_source: true,
-            favorites_first: false,
+            favorites_first: true,
             favorites: BTreeSet::new(),
-            tags: BTreeMap::new(),
+            tags: tags::Library::default(),
         }
     }
 }
@@ -290,7 +290,6 @@ impl Row {
     }
 
     fn matches_query(&self, options: &Preferences, query: &[&str]) -> bool {
-        let tags = options.tags.get(&self.key);
         let query_text = normalize(&format!(
             "{} {} {} {} {}",
             self.name,
@@ -301,7 +300,10 @@ impl Row {
         ));
         query.iter().all(|part| {
             query_text.contains(part)
-                || tags.is_some_and(|tags| tags.iter().any(|tag| normalize(tag).contains(part)))
+                || options
+                    .tags
+                    .assigned_tags(&self.key)
+                    .any(|(title, _)| normalize(title).contains(part))
         })
     }
 
@@ -312,7 +314,6 @@ impl Row {
         options: &Preferences,
         query: &[&str],
     ) -> bool {
-        let tags = options.tags.get(&self.key);
         let plugin_filters = !self.plugin()
             || (page
                 .plugins
@@ -326,11 +327,11 @@ impl Row {
             && page
                 .category
                 .is_none_or(|category| category == self.category)
-            && (!page.favorites_only || options.favorites.contains(&self.key))
-            && page
-                .tag
-                .as_ref()
-                .is_none_or(|tag| tags.is_some_and(|tags| tags.contains(tag)))
+            && page.filter.matches(
+                &options.tags,
+                &self.key,
+                options.favorites.contains(&self.key),
+            )
             && (self.matches_query(options, query)
                 || self
                     .factory(stage)
@@ -596,6 +597,11 @@ impl State {
                         changed |= ui
                             .checkbox(&mut options.favorites_first, "Favorites first")
                             .changed();
+                        ui.separator();
+                        if ui.button("Edit Tags").clicked() {
+                            self.tag_editor.open = true;
+                            ui.close();
+                        }
                     })
                     .response;
                 let response = project_focus(ui, response);
@@ -629,23 +635,7 @@ impl State {
             page.category = None;
         }
 
-        let mut tags = BTreeSet::new();
-        for row in &rows {
-            tags.extend(options.tags.get(&row.key).into_iter().flatten().cloned());
-        }
-        if page.tag.as_ref().is_some_and(|tag| !tags.contains(tag)) {
-            page.tag = None;
-        }
-        ui.horizontal_wrapped(|ui| {
-            let favorite_chip = ui.toggle_value(&mut page.favorites_only, "Favorites");
-            project_focus(ui, favorite_chip);
-            for tag in tags {
-                let chip = ui.selectable_label(page.tag.as_ref() == Some(&tag), &tag);
-                if project_focus(ui, chip).clicked() {
-                    page.tag = (page.tag.as_ref() != Some(&tag)).then_some(tag);
-                }
-            }
-        });
+        page.filter.show(ui, &options.tags);
 
         let query = normalize(&page.query);
         let terms: Vec<_> = query.split_whitespace().collect();
@@ -672,8 +662,7 @@ impl State {
         if rows.is_empty() {
             let filtered = !terms.is_empty()
                 || page.category.is_some()
-                || page.favorites_only
-                || page.tag.is_some()
+                || page.filter != tags::Filter::All
                 || page.plugins.format.is_some()
                 || page.plugins.vendor.is_some();
             let (label, hint) = match (filtered, stage) {
@@ -730,7 +719,7 @@ impl State {
                                 }
                             }
                             response.context_menu(|ui| {
-                                changed |= row_menu(ui, row, options, &mut page.tag_entry);
+                                changed |= row_menu(ui, row, options, &mut self.tag_editor);
                             });
                         };
                         if let Some(presets) = row.factory(stage) {
@@ -816,6 +805,12 @@ impl State {
                 page.category = None;
             }
         }
+        if self.tag_editor.show(ui.ctx(), &mut options.tags) {
+            for page in &mut self.pages {
+                page.filter.retain_known(&options.tags);
+            }
+            changed = true;
+        }
         (changed, commands)
     }
 
@@ -873,20 +868,51 @@ fn device_row(ui: &mut Ui, row: &Row, options: &Preferences) -> egui::Response {
     );
     let width = ui.available_width();
     let mut button = Button::new(RichText::new(&name).size(13.0)).truncate();
+    let assigned = options.tags.assigned_tags(&row.key);
+    let font = theme::readable(11.0);
+    let name_width = ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(name.clone(), theme::readable(13.0), theme::INK)
+            .size()
+            .x
+    });
+    let available =
+        width - name_width - 2.0 * (ui.spacing().button_padding.x + ui.spacing().item_spacing.x);
+    let mut marks = egui::text::LayoutJob::default();
+    for (_, color) in assigned.take(3) {
+        marks.append("●", 3.0, egui::TextFormat::simple(font.clone(), color));
+    }
+    let marks_width = if marks.text.is_empty() {
+        0.0
+    } else {
+        ui.fonts_mut(|fonts| fonts.layout_job(marks.clone()).size().x)
+    };
+    if marks_width > available {
+        marks = Default::default();
+    }
     if options.type_tags {
         let tag = ui.fonts_mut(|fonts| {
-            let name = fonts.layout_no_wrap(name, theme::readable(13.0), theme::INK);
             [&detail[..], row.detail].into_iter().find(|tag| {
-                let tag = fonts.layout_no_wrap((*tag).into(), theme::readable(11.0), theme::MUTED);
-                width
-                    >= name.size().x
-                        + tag.size().x
-                        + 2.0 * (ui.spacing().button_padding.x + ui.spacing().item_spacing.x)
+                let label = fonts.layout_no_wrap((*tag).into(), font.clone(), theme::MUTED);
+                available
+                    >= label.size().x
+                        + if marks.text.is_empty() {
+                            0.0
+                        } else {
+                            marks_width + 4.0
+                        }
             })
         });
         if let Some(tag) = tag {
-            button = button.right_text(theme::secondary(tag).size(11.0));
+            if marks.text.is_empty() {
+                button = button.right_text(theme::secondary(tag).size(11.0));
+            } else {
+                marks.append(tag, 4.0, egui::TextFormat::simple(font, theme::MUTED));
+            }
         }
+    }
+    if !marks.text.is_empty() {
+        button = button.right_text(marks);
     }
     let response = ui
         .add_sized([width, 20.0], button)
@@ -894,7 +920,7 @@ fn device_row(ui: &mut Ui, row: &Row, options: &Preferences) -> egui::Response {
     project_focus(ui, response)
 }
 
-fn row_menu(ui: &mut Ui, row: &Row, options: &mut Preferences, tag_entry: &mut String) -> bool {
+fn row_menu(ui: &mut Ui, row: &Row, options: &mut Preferences, editor: &mut tags::Editor) -> bool {
     let favorite = options.favorites.contains(&row.key);
     let mut changed = false;
     if ui
@@ -914,34 +940,7 @@ fn row_menu(ui: &mut Ui, row: &Row, options: &mut Preferences, tag_entry: &mut S
         ui.close();
     }
     ui.separator();
-    let tags = options.tags.entry(row.key.clone()).or_default();
-    let mut remove = None;
-    for tag in &*tags {
-        if ui.button(format!("Remove tag: {tag}")).clicked() {
-            remove = Some(tag.clone());
-        }
-    }
-    if let Some(tag) = remove {
-        changed |= tags.remove(&tag);
-    }
-    ui.add(
-        egui::TextEdit::singleline(tag_entry)
-            .hint_text("New tag")
-            .char_limit(24)
-            .desired_width(115.0),
-    );
-    let tag = normalize(tag_entry.trim());
-    if ui
-        .add_enabled(!tag.is_empty() && tags.len() < 16, Button::new("Add tag"))
-        .clicked()
-    {
-        changed |= tags.insert(tag);
-        tag_entry.clear();
-    }
-    if tags.is_empty() {
-        options.tags.remove(&row.key);
-    }
-    changed
+    changed | options.tags.assignment_menu(ui, &row.key, editor)
 }
 
 #[cfg(test)]
