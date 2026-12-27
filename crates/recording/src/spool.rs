@@ -28,6 +28,12 @@ pub(crate) enum Event {
         frame: u64,
         replace: bool,
     },
+    Tempo {
+        frame: u64,
+        beat: f64,
+        bpm: f64,
+        initial: bool,
+    },
     Midi {
         frame: u64,
         event: MidiEvent,
@@ -49,21 +55,33 @@ pub(crate) fn valid_slot_capture(scene: Option<usize>, capture: Option<SlotCaptu
     })
 }
 
+pub(crate) fn valid_session_tempo(beat: f64, bpm: f64) -> bool {
+    (0.0..=1e8).contains(&beat) && (1.0..=999.0).contains(&bpm)
+}
+
 impl Event {
     pub(crate) fn frame(self) -> u64 {
         match self {
-            Self::Midi { frame, .. } | Self::Slot { frame, .. } | Self::LoopMode { frame, .. } => {
-                frame
-            }
+            Self::Midi { frame, .. }
+            | Self::Slot { frame, .. }
+            | Self::LoopMode { frame, .. }
+            | Self::Tempo { frame, .. } => frame,
         }
     }
 }
 
 #[derive(Deserialize, Serialize)]
 enum WireEvent {
+    EventLoss(CaptureStats),
     LoopMode {
         frame: u64,
         replace: bool,
+    },
+    Tempo {
+        frame: u64,
+        beat: f64,
+        bpm: f64,
+        initial: bool,
     },
     Midi {
         frame: u64,
@@ -107,6 +125,17 @@ impl TryFrom<Event> for WireEvent {
     fn try_from(value: Event) -> Result<Self, Self::Error> {
         Ok(match value {
             Event::LoopMode { frame, replace } => Self::LoopMode { frame, replace },
+            Event::Tempo {
+                frame,
+                beat,
+                bpm,
+                initial,
+            } => Self::Tempo {
+                frame,
+                beat,
+                bpm,
+                initial,
+            },
             Event::Midi { frame, event } => {
                 use MidiEventKind::*;
                 let kind = match event.kind {
@@ -179,7 +208,24 @@ impl TryFrom<WireEvent> for Event {
 
     fn try_from(value: WireEvent) -> Result<Self, Self::Error> {
         match value {
+            WireEvent::EventLoss(stats) => Err(RecordingError::EventLoss(stats)),
             WireEvent::LoopMode { frame, replace } => Ok(Self::LoopMode { frame, replace }),
+            WireEvent::Tempo {
+                frame,
+                beat,
+                bpm,
+                initial,
+            } => {
+                if !valid_session_tempo(beat, bpm) {
+                    return Err(RecordingError::Data("Session tempo event"));
+                }
+                Ok(Self::Tempo {
+                    frame,
+                    beat,
+                    bpm,
+                    initial,
+                })
+            }
             WireEvent::Midi {
                 frame,
                 track,
@@ -416,6 +462,23 @@ impl Spool {
         &self.directory
     }
 
+    fn write_event(&mut self, path: &Path, event: WireEvent) -> Result<(), RecordingError> {
+        serde_json::to_writer(&mut self.events, &event).map_err(|source| {
+            RecordingError::Journal {
+                path: path.to_owned(),
+                source,
+            }
+        })?;
+        at(path, self.events.write_all(b"\n"))
+    }
+
+    pub fn mark_incomplete(&mut self, stats: CaptureStats) -> Result<(), RecordingError> {
+        let path = self.directory.join("events.jsonl");
+        self.write_event(&path, WireEvent::EventLoss(stats))?;
+        at(&path, self.events.flush())?;
+        at(&path, self.events.get_ref().sync_all())
+    }
+
     pub fn drain(
         &mut self,
         audio: &mut [Consumer<AudioFrame>],
@@ -438,13 +501,7 @@ impl Spool {
         for queue in event_queues {
             for _ in 0..queue.slots() {
                 let event = queue.pop().map_err(|_| RecordingError::Worker)?;
-                serde_json::to_writer(&mut self.events, &WireEvent::try_from(event)?).map_err(
-                    |source| RecordingError::Journal {
-                        path: path.clone(),
-                        source,
-                    },
-                )?;
-                at(&path, self.events.write_all(b"\n"))?;
+                self.write_event(&path, WireEvent::try_from(event)?)?;
                 events_written = true;
             }
         }
@@ -492,7 +549,7 @@ pub fn recover(directory: &Path) -> Result<Recording, RecordingError> {
 
 fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, RecordingError> {
     let JournalConfig {
-        capture: config,
+        capture: mut config,
         manual_bpm,
     } = read_json(&directory.join("config.json"))?;
     config.validate()?;
@@ -503,6 +560,26 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     }
     let partial = stop.is_none();
     let mut events = read_events(&directory.join("events.jsonl"), partial)?;
+    // A Session-only pass starts when the callback acknowledges it, after journal creation.
+    if config.session_slots
+        && config.audio.is_empty()
+        && config.midi.is_empty()
+        && config.punch_in.is_none()
+        && config.punch_out.is_none()
+        && config.loop_frames.is_none()
+        && let Some(Event::Tempo {
+            frame,
+            initial: true,
+            ..
+        }) = events.first()
+    {
+        if *frame < config.start_frame {
+            return Err(RecordingError::Data(
+                "Session pass starts before its journal",
+            ));
+        }
+        config.start_frame = *frame;
+    }
     let begin = config.begin();
     let audio_dir = stream::audio_dir(directory);
     let streaming = match fs::symlink_metadata(&audio_dir) {
@@ -541,6 +618,9 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         || config.audio.is_empty()
             && !events.iter().any(|event| match event {
                 Event::Midi { frame, .. } => *frame >= begin,
+                Event::Tempo { frame, initial, .. } => {
+                    manual_bpm.is_none() && !initial && *frame >= begin
+                }
                 Event::Slot { scene, .. } => scene.is_some(),
                 Event::LoopMode { .. } => false,
             })

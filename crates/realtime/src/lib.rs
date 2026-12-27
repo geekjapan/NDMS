@@ -24,8 +24,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
 pub use session::{
-    SessionEvent, SessionEventKind, SessionOutcome, SessionReceipt, SessionRequestId,
-    SessionSubmitError,
+    SESSION_EVENT_CAPACITY, SessionEvent, SessionEventKind, SessionOutcome, SessionPass,
+    SessionReceipt, SessionRequestId, SessionSubmitError, SessionTempo,
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
@@ -872,7 +872,16 @@ impl Control {
         self.submit_session(stamp, SessionCommand::StopAllSession)
     }
 
-    /// Emit immutable start snapshots for all currently playing Session slots.
+    /// The callback publishes one pass boundary before its active slots and any later changes.
+    pub fn start_session_pass(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<SessionPass, SessionSubmitError> {
+        let id = self.submit_session(stamp, SessionCommand::StartPass)?;
+        Ok(self.session.pass(id))
+    }
+
+    /// Report currently active slots and a trailing completion marker.
     pub fn capture_active_slots(
         &mut self,
         stamp: GraphStamp,
@@ -1433,7 +1442,7 @@ impl AudioEndpoint {
                 let position = renderer.position();
                 let faulted = renderer.faulted();
                 if playing {
-                    let emit = |change| session.transition(stamp, change);
+                    let emit = session.performance(stamp);
                     if let Some(writer) = bus.writer(stamp) {
                         if !writer.render(renderer, frames, cue.as_deref_mut(), emit) {
                             frames.fill([0.0; 2]);
@@ -1443,19 +1452,14 @@ impl AudioEndpoint {
                         }
                     } else if let Some(cue) = cue.as_deref_mut() {
                         if renderer
-                            .process_with_meters_and_session_changes(
-                                frames,
-                                cue,
-                                |_, _, _| {},
-                                emit,
-                            )
+                            .process_device_observed(frames, Some(cue), |_, _, _| {}, emit)
                             .is_err()
                         {
                             frames.fill([0.0; 2]);
                             cue.fill([0.0; 2]);
                         }
                     } else {
-                        renderer.process_with_session_changes(frames, emit);
+                        renderer.process_with_session_observer(frames, emit);
                     }
                 } else {
                     renderer.process_live_preview(frames, cue.as_deref_mut());

@@ -120,7 +120,8 @@ use streaming::StreamConfig;
 use thiserror::Error;
 
 pub use session_playback::{
-    SceneClockChange, SceneError, SessionClock, SessionMeter, SessionTransition, SlotCapture,
+    SceneClockChange, SceneError, SessionClock, SessionMeter, SessionObserver, SessionTransition,
+    SlotCapture,
 };
 
 #[derive(Debug, Error)]
@@ -649,6 +650,15 @@ impl Renderer {
         output: &mut [[f32; 2]],
         emit: impl FnMut(SessionTransition),
     ) {
+        self.process_with_session_observer(output, emit);
+    }
+
+    /// Report applied Scene tempo and slot changes while retaining Main's dry bypass.
+    pub fn process_with_session_observer(
+        &mut self,
+        output: &mut [Frame],
+        emit: impl SessionObserver,
+    ) {
         self.process_outputs(output, None, (|_, _, _| {}, |_, _, _| {}), emit);
     }
 
@@ -660,7 +670,7 @@ impl Renderer {
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
         ),
-        emit: impl FnMut(SessionTransition),
+        emit: impl SessionObserver,
     ) {
         self.process_segments(output, cue, observers, emit, false, (None, false));
     }
@@ -686,7 +696,7 @@ impl Renderer {
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
         ),
-        mut emit: impl FnMut(SessionTransition),
+        mut emit: impl SessionObserver,
         preview: bool,
         (mut monitor, offline_streaming): (Option<&mut MonitorSource<'_>>, bool),
     ) {

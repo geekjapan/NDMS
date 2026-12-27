@@ -8,7 +8,7 @@ use std::sync::{
     },
 };
 
-use ndms_engine::{NodeId, Renderer, SessionTransition};
+use ndms_engine::{NodeId, Renderer, SessionObserver};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{GraphStamp, Shared};
@@ -272,7 +272,7 @@ impl Writer {
         renderer: &mut Renderer,
         frames: &mut [Frame],
         cue: Option<&mut [Frame]>,
-        emit: impl FnMut(SessionTransition),
+        emit: impl SessionObserver,
     ) -> bool {
         let source = self.node;
         let mut received = 0;

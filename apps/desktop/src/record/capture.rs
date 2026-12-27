@@ -247,6 +247,7 @@ struct Session {
     initial_loss: u64,
     last_sequence: Option<u64>,
     waiting_for_snapshot: bool,
+    pass: Option<ndms_realtime::SessionPass>,
 }
 
 impl Capture {
@@ -564,14 +565,16 @@ impl Capture {
                 initial_loss,
                 last_sequence: None,
                 waiting_for_snapshot: false,
+                pass: None,
             }),
             monitoring: false,
         })
     }
 
-    pub(super) fn expect_session_snapshot(&mut self) {
+    pub(super) fn expect_session_snapshot(&mut self, pass: ndms_realtime::SessionPass) {
         if let Some(session) = &mut self.session {
             session.waiting_for_snapshot = true;
+            session.pass = Some(pass);
         }
     }
 
@@ -582,6 +585,7 @@ impl Capture {
     pub(super) fn session_position(&mut self, clock: Option<(u32, u64)>, loss: Option<u64>) {
         let Some(session) = &self.session else { return };
         if loss.is_some_and(|loss| loss != session.initial_loss) {
+            session.sink.invalidate();
             self.report.problem = Some(
                 "Session transitions were lost. The captured arrangement is incomplete.".into(),
             );
@@ -603,11 +607,25 @@ impl Capture {
         if event.stamp != session.stamp {
             return;
         }
+        // Events queued while opening the journal precede the acknowledged capture boundary.
+        if session.waiting_for_snapshot
+            && !matches!(event.kind, SessionEventKind::PassStarted { request, .. }
+                if session.pass.as_ref().is_some_and(|pass| pass.id() == request))
+            && !matches!(
+                event.kind,
+                SessionEventKind::Closed { .. }
+                    | SessionEventKind::GraphReplaced { .. }
+                    | SessionEventKind::RenderFault { .. }
+            )
+        {
+            return;
+        }
         if session
             .last_sequence
             .replace(event.sequence)
             .is_some_and(|last| last.checked_add(1) != Some(event.sequence))
         {
+            session.sink.invalidate();
             self.report.problem = Some(
                 "Session transitions were lost. The captured arrangement is incomplete.".into(),
             );
@@ -627,10 +645,38 @@ impl Capture {
                     self.report.problem = Some("Session transition queue overflowed.".into());
                 }
             }
-            SessionEventKind::SceneClip { .. } => {}
-            SessionEventKind::ActiveSlotSnapshot { frame } => {
-                if frame >= self.span.start {
-                    session.waiting_for_snapshot = false;
+            SessionEventKind::Tempo(tempo) => {
+                if tempo.frame >= self.span.start
+                    && self.stop.is_none_or(|(frame, _)| tempo.frame < frame)
+                    && !session.sink.tempo(
+                        session.stamp.generation,
+                        tempo.frame,
+                        tempo.beat(),
+                        tempo.bpm(),
+                        false,
+                    )
+                {
+                    self.report.problem = Some("Session tempo could not be recorded.".into());
+                }
+            }
+            SessionEventKind::SceneClip { .. } | SessionEventKind::ActiveSlotSnapshot { .. } => {}
+            SessionEventKind::PassStarted { clock, .. } => {
+                let frame = clock.frame;
+                if !session.waiting_for_snapshot || frame < self.span.start {
+                    self.report.problem = Some("Unexpected Session recording boundary.".into());
+                    return;
+                }
+                self.span.start = frame;
+                session.waiting_for_snapshot = false;
+                if !session.sink.tempo(
+                    session.stamp.generation,
+                    frame,
+                    clock.beat(),
+                    clock.bpm(),
+                    true,
+                ) {
+                    self.report.problem =
+                        Some("Session opening tempo could not be recorded.".into());
                 }
             }
             SessionEventKind::GraphReplaced { frame, .. } | SessionEventKind::Closed { frame } => {
@@ -840,6 +886,11 @@ impl Capture {
                 .problem
                 .get_or_insert_with(|| "The initial Session slot snapshot did not arrive.".into());
         }
+        if let Some(session) = &self.session
+            && self.report.problem.is_some()
+        {
+            session.sink.invalidate();
+        }
         Finalize {
             origin: self.origin,
             recorder: self.recorder,
@@ -1025,9 +1076,11 @@ mod tests {
             };
             let destination = root.path().join("take.nota");
             let snapshot = ProjectSession::new(review.origin.document.clone());
-            let document = review
-                .recording
-                .commit(&snapshot, snapshot.stamp(), &destination);
+            let document = review.recording.commit_with_opening_tempo(
+                &snapshot,
+                snapshot.stamp(),
+                &destination,
+            );
             assert!(document.is_ok(), "{:?}", document.err());
             app.finish_recording_save(&ctx, Saved { review, document });
             assert_eq!(
@@ -1141,6 +1194,11 @@ mod tests {
 
     #[test]
     fn queued_scene_recording_saves_playable_and_selectable_arrangement_clips() {
+        record_queued_scene(None);
+        record_queued_scene(Some(60.0));
+    }
+
+    fn record_queued_scene(tempo: Option<f64>) {
         use crate::arrangement::Selection;
         use eframe::egui::{self, accesskit};
         use ndms_engine::Renderer;
@@ -1153,7 +1211,7 @@ mod tests {
                 "formatVersion": 39,
                 "transport": {"bpm": 120},
                 "sceneCount": 1,
-                "session": {"launchQuant": 0.25},
+                "session": {"launchQuant": 0.25, "scenes": [{"index": 0, "tempo": tempo}]},
                 "tracks": [
                     {"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
                         {"scene": 0, "name": "Recorded bass", "lengthBeats": 1,
@@ -1192,8 +1250,7 @@ mod tests {
             control.session_event_loss(),
         )
         .unwrap();
-        control.capture_active_slots(stamp).unwrap();
-        capture.expect_session_snapshot();
+        capture.expect_session_snapshot(control.start_session_pass(stamp).unwrap());
         control.queue_scene(stamp, 0).unwrap();
         audio.process(&mut []);
         assert_eq!(control.snapshot().pending_scene_frame, Some(6_000));
@@ -1218,6 +1275,10 @@ mod tests {
             .unwrap()
             .commit(&workspace.session, finished.origin.stamp, &destination)
             .unwrap();
+        let recorded_map = ndms_transport::TempoMap::from_manifest(bundle.manifest()).unwrap();
+        assert_eq!(recorded_map.has_tempo_lane(), tempo.is_some());
+        assert_eq!(recorded_map.bpm_at(0.2), 120.0);
+        assert_eq!(recorded_map.bpm_at(0.25), tempo.unwrap_or(120.0));
         workspace
             .session
             .commit_recorded_bundle(finished.origin.stamp, bundle)
@@ -1279,7 +1340,7 @@ mod tests {
             let clip = &workspace.song.tracks[index].clips[0];
             assert_eq!(clip.title, title);
             assert_eq!(clip.start, 0.25);
-            assert_eq!(clip.end - clip.start, 0.25);
+            assert_eq!(clip.end - clip.start, tempo.unwrap_or(120.0) / 480.0);
         }
         let tree = draw(&mut workspace, vec![]);
         let target = tree
@@ -1304,6 +1365,203 @@ mod tests {
                 clip: Some(0)
             })
         );
+        workspace.session.undo(workspace.session.stamp()).unwrap();
+        let restored = workspace.session.document().manifest();
+        assert!(
+            !ndms_transport::TempoMap::from_manifest(restored)
+                .unwrap()
+                .has_tempo_lane()
+        );
+        assert!(restored["tracks"][0]["midiClips"].is_null());
+    }
+
+    #[test]
+    fn delayed_pass_start_captures_the_callback_boundary_and_all_64_scene_replacements() {
+        for omit_step in [false, true] {
+            let scratch = tempfile::tempdir().unwrap();
+            let track = json!({"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                {"scene": 0, "lengthBeats": 4, "notes": [{"pitch": 60, "start": 0., "length": 2.}]},
+                {"scene": 1, "lengthBeats": 4, "notes": [{"pitch": 64, "start": 0., "length": 2.}]}
+            ]});
+            let document = ndms_project::ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39, "transport": {"bpm": 120}, "sceneCount": 2,
+                    "session": {"launchQuant": 0.5, "scenes": [
+                        {"index": 0, "tempo": 90}, {"index": 1, "tempo": 100}
+                    ]},
+                    "tracks": vec![track; if omit_step {1} else {64}]
+                }))
+                .unwrap();
+            let mut draft = ProjectSession::new(document);
+            let origin = Origin::from_session(&draft);
+            let stamp = GraphStamp {
+                generation: origin.stamp.generation,
+                revision: origin.stamp.revision,
+            };
+            let (mut control, mut audio) = ndms_realtime::connect(
+                ndms_engine::Renderer::prepare(draft.document(), 48_000).unwrap(),
+                stamp,
+            );
+            control.play();
+            let previous = control.start_session_pass(stamp).unwrap();
+            audio.process(&mut vec![[0.; 2]; 12_000]);
+            drop(previous);
+            while control.poll_session_event().is_some() {}
+            let mut capture = Capture::start_session(
+                &scratch.path().join("recordings"),
+                origin,
+                48_000,
+                control.snapshot().position,
+                control.session_event_loss(),
+            )
+            .unwrap();
+            // The pending launch lands before the journal is armed at the next callback.
+            control.queue_scene(stamp, 0).unwrap();
+            audio.process(&mut vec![[0.; 2]; 4_000]);
+            assert_eq!(control.snapshot().session_bpm, 90.);
+            capture.expect_session_snapshot(control.start_session_pass(stamp).unwrap());
+            audio.process(&mut []);
+            while let Some(event) = control.poll_session_event() {
+                assert!(!matches!(event.kind, SessionEventKind::Tempo(_)));
+                capture.session_event(event);
+            }
+            assert_eq!(capture.span.start, 16_000);
+            control.queue_scene(stamp, 1).unwrap();
+            audio.process(&mut vec![[0.; 2]; 24_000]);
+            assert_eq!(control.snapshot().session_bpm, 100.);
+            assert_eq!(control.session_event_loss(), 0);
+            let mut events = 0;
+            while let Some(event) = control.poll_session_event() {
+                events += 1;
+                if !omit_step || !matches!(event.kind, SessionEventKind::Tempo(_)) {
+                    capture.session_event(event);
+                }
+            }
+            assert_eq!(events, if omit_step { 3 } else { 129 });
+            capture.session_position(Some((48_000, control.snapshot().position)), Some(0));
+            capture.request_stop();
+            assert!(capture.tick());
+            let directory = capture.directory().to_owned();
+            let finished = capture.stop_streams().finish();
+            let recovered = ndms_recording::recover(&directory);
+            if omit_step {
+                assert!(finished.report.problem.is_some());
+                assert!(matches!(
+                    finished.recording,
+                    Err(RecordingError::EventLoss(_))
+                ));
+                assert!(matches!(recovered, Err(RecordingError::EventLoss(_))));
+                continue;
+            }
+            assert!(finished.report.problem.is_none());
+            let recording = finished.recording.unwrap();
+            let recovered = recovered.unwrap();
+            for pass in [&recording, &recovered] {
+                let [take] = pass.takes() else {
+                    panic!("one complete pass")
+                };
+                assert_eq!((take.start_frame, take.frame_count), (16_000, 24_000));
+            }
+            let (saved, opening) = recovered
+                .commit_with_opening_tempo(
+                    &draft,
+                    draft.stamp(),
+                    &scratch.path().join("recorded.nota"),
+                )
+                .unwrap();
+            assert_eq!(opening, Some(90.));
+            draft
+                .commit_recorded_pass(draft.stamp(), saved, opening)
+                .unwrap();
+            let tracks = draft.document().manifest()["tracks"].as_array().unwrap();
+            assert_eq!(tracks.len(), 64);
+            for track in tracks {
+                let clips = track["midiClips"].as_array().unwrap();
+                assert_eq!(clips.len(), 2);
+                assert_eq!(clips[0]["startBeat"], 0.625);
+                assert_eq!(clips[1]["startBeat"], 1.);
+                assert_eq!(clips[1]["notes"][0]["pitch"], 64);
+            }
+        }
+    }
+
+    #[test]
+    fn live_session_clock_is_the_save_and_undo_baseline_for_a_clipless_pass() {
+        use ndms_engine::Renderer;
+        use ndms_project::ProjectDocument;
+        use ndms_transport::TempoMap;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new().with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120},
+            "sceneCount": 3,
+            "session": {"launchQuant": 0.5, "scenes": [
+                {"index": 0, "tempo": 90}, {"index": 1, "tempo": 100}
+            ]},
+            "tracks": [{"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                {"scene": 2, "lengthBeats": 1, "notes": [{"pitch": 60, "start": 0., "length": 0.2}]}
+            ]}]
+        })).unwrap();
+        let mut draft = ProjectSession::new(document);
+        let origin = Origin::from_session(&draft);
+        let stamp = GraphStamp {
+            generation: origin.stamp.generation,
+            revision: origin.stamp.revision,
+        };
+        let (mut control, mut audio) =
+            ndms_realtime::connect(Renderer::prepare(draft.document(), 48_000).unwrap(), stamp);
+        control.play();
+        control.queue_scene(stamp, 0).unwrap();
+        audio.process(&mut vec![[0.; 2]; 16_000]);
+        assert_eq!(control.snapshot().session_bpm, 90.);
+        while control.poll_session_event().is_some() {}
+        let mut capture = Capture::start_session(
+            &scratch.path().join("recordings"),
+            origin,
+            48_000,
+            control.snapshot().position,
+            control.session_event_loss(),
+        )
+        .unwrap();
+        capture.expect_session_snapshot(control.start_session_pass(stamp).unwrap());
+        audio.process(&mut vec![[0.; 2]; 8_000]);
+        control.queue_scene(stamp, 1).unwrap();
+        audio.process(&mut vec![[0.; 2]; 32_000]);
+        assert_eq!(control.snapshot().session_bpm, 100.);
+        while let Some(event) = control.poll_session_event() {
+            capture.session_event(event);
+        }
+        capture.session_position(
+            Some((48_000, control.snapshot().position)),
+            Some(control.session_event_loss()),
+        );
+        capture.request_stop();
+        assert!(capture.tick());
+        let finished = capture.stop_streams().finish();
+        assert!(finished.report.problem.is_none());
+        let destination = scratch.path().join("scenes.nota");
+        let (bundle, opening) = finished
+            .recording
+            .unwrap()
+            .commit_with_opening_tempo(&draft, finished.origin.stamp, &destination)
+            .unwrap();
+        assert_eq!(opening, Some(90.));
+        let committed = draft
+            .commit_recorded_pass(finished.origin.stamp, bundle, opening)
+            .unwrap();
+        let reopened = ProjectDocument::open(&destination).unwrap();
+        assert!(reopened.manifest()["tracks"][0]["midiClips"].is_null());
+        let map = TempoMap::from_manifest(reopened.manifest()).unwrap();
+        assert_eq!(map.bpm_at(0.), 90.);
+        assert_eq!(map.bpm_at(1.), 100.);
+        assert_eq!(map.beat_to_frame(1., 48_000), 32_000);
+        let undone = draft.undo(committed).unwrap();
+        let restored = TempoMap::from_manifest(draft.document().manifest()).unwrap();
+        assert!(!restored.has_tempo_lane());
+        assert_eq!(restored.bpm_at(1.), 90.);
+        draft.redo(undone).unwrap();
+        assert_eq!(draft.document().manifest(), reopened.manifest());
     }
 
     #[test]
@@ -1365,8 +1623,7 @@ mod tests {
             control.session_event_loss(),
         )
         .unwrap();
-        control.capture_active_slots(stamp).unwrap();
-        capture.expect_session_snapshot();
+        capture.expect_session_snapshot(control.start_session_pass(stamp).unwrap());
         let mut heard = vec![[0.0; 2]; 6_000];
         audio.process(&mut heard);
         while let Some(event) = control.poll_session_event() {

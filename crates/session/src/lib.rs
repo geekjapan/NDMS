@@ -582,10 +582,36 @@ impl ProjectSession {
         expected: Stamp,
         document: ProjectDocument,
     ) -> Result<Stamp, SessionError> {
+        self.commit_recorded_pass(expected, document, None)
+    }
+
+    /// Use the recorder's initial live clock for the pre-pass snapshot, never the saved file's.
+    pub fn commit_recorded_pass(
+        &mut self,
+        expected: Stamp,
+        document: ProjectDocument,
+        opening_bpm: Option<f64>,
+    ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
-        let (baseline, ids) = recording::inspect(self.document(), &document, &self.current.ids)?;
-        let rebase = assets::Rebase::from_baseline(self.document(), document, baseline)?;
+        let mut before = self.current.clone();
+        if let Some(bpm) = opening_bpm {
+            let mut manifest = before.document.manifest().clone();
+            let map = ndms_transport::TempoMap::from_manifest(&manifest)
+                .map_err(|_| SessionError::SavedDocumentMismatch)?;
+            if map.has_tempo_lane() || !(1.0..=999.0).contains(&bpm) {
+                return Err(SessionError::SavedDocumentMismatch);
+            }
+            if map.bpm_at(0.0) != bpm {
+                if !manifest["transport"].is_null() && !manifest["transport"].is_object() {
+                    return Err(SessionError::SavedDocumentMismatch);
+                }
+                manifest["transport"]["bpm"] = serde_json::json!(bpm);
+                before.document = Arc::new(before.document.with_manifest(manifest)?);
+            }
+        }
+        let (baseline, ids) = recording::inspect(&before.document, &document, &before.ids)?;
+        let rebase = assets::Rebase::from_baseline(&before.document, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::Snapshot(Snapshot {
                 document: Arc::new(rebase.apply(&snapshot.document, None)?),
@@ -594,7 +620,7 @@ impl ProjectSession {
         };
         let mut undo: VecDeque<_> =
             History::map_snapshots(&self.current, self.undo.iter(), map)?.into();
-        undo.push_back(map(&self.current)?);
+        undo.push_back(map(&before)?);
         if undo.len() > UNDO_LIMIT {
             undo.pop_front();
         }

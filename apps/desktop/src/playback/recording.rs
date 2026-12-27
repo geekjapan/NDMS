@@ -3,7 +3,9 @@
 use super::Playback;
 
 impl Playback {
-    pub(crate) fn capture_active_session_slots(&mut self) -> Result<(), String> {
+    pub(crate) fn capture_active_session_slots(
+        &mut self,
+    ) -> Result<ndms_realtime::SessionPass, String> {
         let stamp = self
             .graph_target
             .ok_or("The playback recording clock is unavailable.")?;
@@ -13,9 +15,8 @@ impl Playback {
             .ok_or("The playback recording clock is unavailable.")?;
         output
             .control()
-            .capture_active_slots(stamp)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+            .start_session_pass(stamp)
+            .map_err(|error| error.to_string())
     }
 }
 

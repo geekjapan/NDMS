@@ -29,6 +29,20 @@ pub struct SessionTransition {
     pub capture: Option<SlotCapture>,
 }
 
+/// Observe the changes applied by the Session clock, including automatic scene follows.
+pub trait SessionObserver {
+    fn transition(&mut self, change: SessionTransition);
+    fn tempo(&mut self, frame: u64, beat: f64, bpm: f64);
+}
+
+impl<F: FnMut(SessionTransition)> SessionObserver for F {
+    fn transition(&mut self, change: SessionTransition) {
+        self(change);
+    }
+
+    fn tempo(&mut self, _frame: u64, _beat: f64, _bpm: f64) {}
+}
+
 impl Renderer {
     pub fn arrangement_active(&self) -> bool {
         self.arrangement_running

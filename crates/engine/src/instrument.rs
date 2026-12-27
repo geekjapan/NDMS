@@ -797,7 +797,7 @@ impl MidiRender {
         &mut self,
         start: u64,
         frames: u32,
-        mut emit: impl FnMut(SessionTransition),
+        emit: &mut impl crate::SessionObserver,
     ) -> bool {
         if !self.uses_player() {
             return true;
@@ -831,6 +831,7 @@ impl MidiRender {
         }
         let mut transition_overflow = false;
         let mut audio_overflow = false;
+        let mut bpm = player.bpm();
         let result = player.process_session_with_capture(
             timeline,
             frames,
@@ -878,7 +879,23 @@ impl MidiRender {
                         .map(|point| (start.saturating_add(point.offset as u64), *point)),
                 );
             }
-            transitions.iter().copied().for_each(&mut emit);
+            let mut slots = transitions.iter().copied().peekable();
+            if player.scene_bpm_override().is_some() {
+                for point in clocks.iter() {
+                    if point.bpm == bpm {
+                        continue;
+                    }
+                    let frame = start.saturating_add(point.offset as u64);
+                    while let Some(change) = slots.next_if(|change| change.frame < frame) {
+                        emit.transition(change);
+                    }
+                    emit.tempo(frame, point.beat, point.bpm);
+                    bpm = point.bpm;
+                }
+            }
+            for change in slots {
+                emit.transition(change);
+            }
         } else {
             player.return_to_arrangement();
             *dispatched_stops = true;

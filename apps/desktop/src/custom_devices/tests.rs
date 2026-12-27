@@ -159,6 +159,13 @@ fn all_three_custom_categories_use_approved_source_and_samples_and_revoke_live()
     let mut live = Renderer::prepare_with_custom(&document, RATE, plan.programs()).unwrap();
     let mut offline =
         Renderer::prepare_with_custom(&document, RATE, &plan.programs().for_offline()).unwrap();
+    let (mut control, mut endpoint) = ndms_realtime::connect(
+        Renderer::prepare_with_custom(&document, RATE, plan.programs()).unwrap(),
+        ndms_realtime::GraphStamp {
+            generation: session.stamp().generation,
+            revision: session.stamp().revision,
+        },
+    );
     let mut cue = [[0.0; 2]; 128];
     live.process_with_cue(&mut output, &mut cue).unwrap();
     let expected = (67.0 / 127.0) * std::f32::consts::FRAC_1_SQRT_2 * 0.5;
@@ -185,6 +192,14 @@ fn all_three_custom_categories_use_approved_source_and_samples_and_revoke_live()
         Err(RenderError::CustomFault)
     ));
     assert!(Renderer::prepare_with_custom(&document, RATE, plan.programs()).is_err());
+    // Main-only transport keeps the dry signal when a custom insert is revoked.
+    control.play();
+    endpoint.process(&mut output);
+    assert!(
+        (output[32][0] - 2.0 * expected).abs() < 1e-6,
+        "{:?}",
+        output[32]
+    );
 }
 
 #[test]

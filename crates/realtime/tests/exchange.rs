@@ -887,7 +887,8 @@ fn session_receipts_expose_engine_errors_backpressure_and_close() {
 #[test]
 fn lost_session_markers_are_counted_and_leave_a_sequence_gap() {
     let (mut control, mut audio) = connect(silent(), FIRST);
-    for number in 1..=130 {
+    let capacity = ndms_realtime::SESSION_EVENT_CAPACITY as u64;
+    for number in 1..=capacity + 2 {
         control.publish(revision(number), silent()).unwrap();
         assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
         assert_eq!(control.reclaim(), 1);
@@ -898,11 +899,11 @@ fn lost_session_markers_are_counted_and_leave_a_sequence_gap() {
     while let Some(event) = control.poll_session_event() {
         last = event.sequence;
     }
-    assert_eq!(last, 128);
+    assert_eq!(last, capacity);
     drop(audio);
     let closed = control.poll_session_event().unwrap();
-    assert_eq!(closed.sequence, 131);
-    assert_eq!(closed.stamp, revision(130));
+    assert_eq!(closed.sequence, capacity + 3);
+    assert_eq!(closed.stamp, revision(capacity + 2));
     assert_eq!(closed.kind, SessionEventKind::Closed { frame: 0 });
 }
 
@@ -1954,7 +1955,7 @@ fn scene_snapshot_tags_only_active_slots_at_one_boundary_without_allocating() {
     assert!(control.poll_session_event().is_none());
 
     let mut full = None;
-    for _ in 0..128 {
+    for _ in 0..=ndms_realtime::SESSION_EVENT_CAPACITY / 2 {
         let queued = control.snapshot_active_scene(FIRST).unwrap();
         audio.process(&mut [[0.0; 2]; 1]);
         let receipt = control.poll_session_receipt().unwrap();
@@ -2304,4 +2305,85 @@ fn external_route_edits_keep_accepted_note_and_pedal_releases_from_continued_gra
     assert_eq!(readback.sounding_notes(1), Some([0; 2]));
     assert_eq!(control.delivered_controller(1, 64), Some(0.0));
     assert_eq!(control.live_midi_stats().stale_batches, 1);
+}
+
+#[test]
+fn session_clock_capture_reports_applied_tempos_and_initial_snapshot_without_allocating() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    audio.process(&mut [[0.; 2]; 1]);
+    let first = control.start_session_pass(FIRST).unwrap();
+    control.queue_scene(FIRST, 1).unwrap();
+    control.cancel_scene(FIRST).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.; 2]; 255])),
+        (0, 0)
+    );
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::PassStarted { request, clock }
+            if request == first.id() && clock.frame == 1 && clock.bpm() == 120.
+    ));
+    assert!(control.poll_session_event().is_none());
+    assert_eq!(control.snapshot().session_bpm, 120.0);
+
+    control.queue_scene(FIRST, 1).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.; 2]; 704])),
+        (0, 0)
+    );
+    let change = control.poll_session_event().unwrap();
+    let SessionEventKind::Tempo(tempo) = change.kind else {
+        panic!("missing tempo step")
+    };
+    assert_eq!(change.stamp, FIRST);
+    assert_eq!(tempo.frame, 480);
+    assert!((tempo.beat() - 0.02).abs() < 1e-9);
+    assert_eq!(tempo.bpm(), 90.);
+    assert!(matches!(control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(t) if t.frame == 480 && t.started && t.scene == 1));
+    assert!(control.poll_session_event().is_none());
+    let pass = control.start_session_pass(FIRST).unwrap();
+    drop(first);
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::PassStarted { request, clock }
+            if request == pass.id() && clock.frame == 960 && clock.bpm() == 90.
+                && (clock.beat() - 0.035).abs() < 1e-9
+    ));
+    assert!(matches!(control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(t) if t.frame == 960 && t.started && t.scene == 1));
+    assert!(control.poll_session_event().is_none());
+    assert_eq!(control.session_event_loss(), 0);
+}
+
+#[test]
+fn first_callback_captures_synchronous_scene_tempo_only_for_a_live_pass() {
+    for live in [true, false] {
+        let (mut control, mut audio) = connect(session_renderer(), FIRST);
+        control.play();
+        let mut pass = Some(control.start_session_pass(FIRST).unwrap());
+        if !live {
+            drop(pass.take());
+        }
+        control.queue_scene(FIRST, 1).unwrap();
+        assert_eq!(
+            memory_operations(|| audio.process(&mut [[0.; 2]; 16])),
+            (0, 0)
+        );
+        assert_eq!(control.snapshot().session_bpm, 90.);
+        if live {
+            assert!(matches!(
+                control.poll_session_event().unwrap().kind,
+                SessionEventKind::PassStarted { clock, .. } if clock.frame == 0 && clock.bpm() == 120.
+            ));
+            assert!(matches!(control.poll_session_event().unwrap().kind,
+                SessionEventKind::Tempo(change) if change.frame == 0 && change.beat() == 0. && change.bpm() == 90.));
+        }
+        assert!(matches!(control.poll_session_event().unwrap().kind,
+            SessionEventKind::Transition(t) if t.started && t.scene == 1));
+        assert!(control.poll_session_event().is_none());
+        assert_eq!(control.session_event_loss(), 0);
+    }
 }

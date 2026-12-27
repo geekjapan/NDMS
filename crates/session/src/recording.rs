@@ -70,12 +70,93 @@ pub(crate) fn inspect(
             _ => {}
         }
     }
+    changed |= restore_recorded_tempo(current.manifest(), &mut baseline)?;
     if !changed {
         return Err(SessionError::InvalidEdit(
             "saved bundle contains no recorded additions",
         ));
     }
     Ok((baseline, ids))
+}
+
+fn restore_recorded_tempo(old: &Value, saved: &mut Value) -> Result<bool, SessionError> {
+    use SessionError::SavedDocumentMismatch as Mismatch;
+    use ndms_transport::TempoMap;
+
+    let before = items(&old["master"]["automation"]);
+    let after = items(&saved["master"]["automation"]);
+    let tempo = |lane: &&Value| lane["target"].as_i64() == Some(6);
+    let Some(lane) = after.iter().find(tempo) else {
+        return Ok(false);
+    };
+    let existing = before.iter().find(tempo);
+    if existing == Some(lane) {
+        return Ok(false);
+    }
+    if existing.is_some_and(|original| {
+        !original["points"].is_null()
+            && original["points"]
+                .as_array()
+                .is_none_or(|points| !points.is_empty())
+    }) {
+        return Err(Mismatch);
+    }
+    let clock = TempoMap::from_manifest(saved).map_err(|_| Mismatch)?;
+    let points = lane["points"].as_array().ok_or(Mismatch)?;
+    let Some((first, steps)) = points.split_first() else {
+        return Err(Mismatch);
+    };
+    // Only the recorder's initial value and pairs of instantaneous steps are allowed.
+    let point = |p: &Value| -> Result<(f64, f64), SessionError> {
+        let beat = p["beat"].as_f64().ok_or(Mismatch)?;
+        let bpm = p["value"].as_f64().ok_or(Mismatch)?;
+        if p.as_object().is_none_or(|o| o.len() != 3)
+            || p["curve"].as_f64() != Some(0.0)
+            || !(20.0..=300.0).contains(&bpm)
+        {
+            return Err(Mismatch);
+        }
+        Ok((beat, bpm))
+    };
+    let (mut last, mut previous) = point(first)?;
+    if last != 0.0 || !steps.len().is_multiple_of(2) || !clock.has_tempo_lane() {
+        return Err(Mismatch);
+    }
+    for pair in steps.chunks_exact(2) {
+        let (beat, bpm) = point(&pair[1])?;
+        if beat <= last
+            || point(&pair[0])? != (beat, previous)
+            || clock.bpm_at(beat) != f64::from(bpm as f32)
+        {
+            return Err(Mismatch);
+        }
+        last = beat;
+        previous = bpm;
+    }
+
+    if let Some(original) = existing {
+        let lanes = saved["master"]["automation"]
+            .as_array_mut()
+            .ok_or(Mismatch)?;
+        let lane = lanes
+            .iter_mut()
+            .find(|row| row["target"].as_i64() == Some(6))
+            .ok_or(Mismatch)?;
+        restore(original, lane, "points")?;
+    } else {
+        if after.len() != before.len() + 1
+            || after.last() != Some(lane)
+            || lane.as_object().is_none_or(|o| o.len() != 2)
+        {
+            return Err(Mismatch);
+        }
+        let master = &mut saved["master"];
+        truncate(&old["master"], master, "automation", before.len())?;
+        if old["master"].is_null() && master.as_object().is_some_and(|o| o.is_empty()) {
+            restore(old, saved, "master")?;
+        }
+    }
+    Ok(true)
 }
 
 fn truncate(

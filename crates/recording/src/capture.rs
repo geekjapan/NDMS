@@ -215,6 +215,11 @@ pub struct SessionInput {
 }
 
 impl SessionInput {
+    /// Upstream losses must survive finalization and recovery even if this queue never filled.
+    pub fn invalidate(&self) {
+        self.shared.session_loss.fetch_max(1, Ordering::Relaxed);
+    }
+
     /// An initial slot may be supplied before punch-in so it lands at the punch boundary.
     pub fn change(
         &mut self,
@@ -244,17 +249,53 @@ impl SessionInput {
         if !self.enabled || frame >= self.shared.end {
             return false;
         }
-        if self
-            .producer
-            .push(Event::Slot {
+        Self::push(
+            &mut self.producer,
+            &self.shared,
+            Event::Slot {
                 frame,
                 track,
                 scene,
                 capture,
-            })
-            .is_err()
-        {
+            },
+        )
+    }
+
+    /// Queue the observed Session BPM at its absolute transport frame and live beat.
+    /// An initial snapshot anchors the take without adding a tempo step.
+    pub fn tempo(
+        &mut self,
+        generation: u64,
+        frame: u64,
+        beat: f64,
+        bpm: f64,
+        initial: bool,
+    ) -> bool {
+        let Some(_callback) = self.shared.enter(generation) else {
+            return false;
+        };
+        if !self.enabled || frame >= self.shared.end {
+            return false;
+        }
+        if !crate::spool::valid_session_tempo(beat, bpm) {
             self.shared.session_loss.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        Self::push(
+            &mut self.producer,
+            &self.shared,
+            Event::Tempo {
+                frame,
+                beat,
+                bpm,
+                initial,
+            },
+        )
+    }
+
+    fn push(producer: &mut Producer<Event>, shared: &Shared, event: Event) -> bool {
+        if producer.push(event).is_err() {
+            shared.session_loss.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true
@@ -405,8 +446,17 @@ pub fn open_with_manual_tempo(
         .name("ndms-recording".into())
         .spawn(move || {
             let result = (|| {
+                let mut incomplete = false;
                 loop {
                     let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
+                    // Keep detected loss in the journal even if no stop marker is written.
+                    if !incomplete {
+                        let stats = writer_state.stats();
+                        if stats.dropped_midi_events > 0 || stats.dropped_session_events > 0 {
+                            spool.mark_incomplete(stats)?;
+                            incomplete = true;
+                        }
+                    }
                     let wrote = spool.drain(
                         &mut consumers,
                         [&mut midi_consumer, &mut slot_consumer, &mut mode_consumer],
@@ -489,5 +539,49 @@ impl MonitorOutput {
             }
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_tempo_uses_the_bounded_event_queue_and_reports_loss() {
+        let shared = Arc::new(Shared::new(&RecordingConfig {
+            generation: 7,
+            sample_rate: 48_000,
+            start_frame: 0,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+            audio: Vec::new(),
+            midi: Vec::new(),
+            session_slots: true,
+            audio_queue_frames: 0,
+            event_queue_capacity: 1,
+        }));
+        let (producer, mut receiver) = RingBuffer::new(1);
+        let mut input = SessionInput {
+            shared,
+            producer,
+            enabled: true,
+        };
+        assert!(!input.tempo(6, 0, 0., 90., false));
+        assert!(input.tempo(7, 24_000, 1., 90., true));
+        assert!(!input.tempo(7, 56_000, 2., 100., false));
+        assert!(matches!(
+            receiver.pop(),
+            Ok(Event::Tempo {
+                frame: 24_000,
+                beat: 1.,
+                bpm: 90.,
+                initial: true
+            })
+        ));
+        let stats = input.shared.stats();
+        assert_eq!(stats.stale_callbacks, 1);
+        assert_eq!(stats.dropped_session_events, 1);
     }
 }

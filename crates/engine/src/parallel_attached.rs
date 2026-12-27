@@ -337,7 +337,7 @@ impl Renderer {
         output: &mut [Frame],
         cue: Option<&mut [Frame]>,
         emit_meter: impl FnMut(crate::NodeId, u64, &[Frame]),
-        emit_session: impl FnMut(crate::SessionTransition),
+        emit_session: impl crate::SessionObserver,
     ) -> Result<(), RenderError> {
         if cue.as_ref().is_some_and(|cue| cue.len() != output.len()) {
             return Err(RenderError::InvalidSetting(
@@ -390,7 +390,7 @@ impl Renderer {
         };
         let midi = self.midi.as_mut().expect("instrument MIDI renderer");
         assert!(
-            midi.schedule(frame, output.len() as u32, |_| {}),
+            midi.schedule(frame, output.len() as u32, &mut |_| {}),
             "prepared instrument worker schedule"
         );
         let events = midi.process(

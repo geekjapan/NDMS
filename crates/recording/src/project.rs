@@ -39,10 +39,7 @@ impl Recording {
         {
             return Err(RecordingError::Data("Session take timing"));
         }
-        let timeline = Timeline {
-            map: self.take_tempo(session.document())?,
-            rate: plan.rate,
-        };
+        let timeline = Timeline::new(self.take_tempo(session.document())?, plan.rate);
         let stop = selected.start_frame.saturating_add(selected.frame_count);
         let length = plan
             .clip_length(&timeline.map, stop)
@@ -112,14 +109,34 @@ impl Recording {
         expected: Stamp,
         destination: &Path,
     ) -> Result<ProjectDocument, RecordingError> {
+        self.commit_with_opening_tempo(session, expected, destination)
+            .map(|(document, _)| document)
+    }
+
+    /// Return the live opening tempo separately so adoption can validate and undo the pass.
+    pub fn commit_with_opening_tempo(
+        &self,
+        session: &ProjectSession,
+        expected: Stamp,
+        destination: &Path,
+    ) -> Result<(ProjectDocument, Option<f64>), RecordingError> {
         let snapshot = session.preview(expected, &[])?;
         let document = snapshot.document();
         let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
-        let timeline = Timeline {
-            map: self.take_tempo(document)?,
-            rate: self.config.sample_rate,
-        };
+        let mut timeline = Timeline::new(self.take_tempo(document)?, self.config.sample_rate);
         let mut manifest = document.manifest().clone();
+        let mut opening_bpm = None;
+        if self.config.session_slots && !timeline.map.has_tempo_lane() {
+            let events = self.event_range(0, selected.capture_start + selected.frame_count);
+            if let Some(bpm) = self.manual_bpm {
+                // A held lane stays intact. The live clock still determines the recorded spans.
+                let mut clock = json!({"transport":{"bpm": bpm}});
+                timeline.capture_tempo(events, selected.capture_start, &mut clock)?;
+            } else {
+                opening_bpm =
+                    timeline.capture_tempo(events, selected.capture_start, &mut manifest)?;
+            }
+        }
         let tracks = array(&mut manifest["tracks"])?;
         self.place_audio(tracks, selected, &timeline)?;
         self.place_midi(tracks, selected, &timeline)?;
@@ -134,7 +151,7 @@ impl Recording {
             .chain([self.assets.clone()])
             .collect::<Vec<_>>();
         let candidate = document.with_asset_roots(&roots)?.with_manifest(manifest)?;
-        Ok(ndms_storage::save_as(&candidate, destination)?)
+        Ok((ndms_storage::save_as(&candidate, destination)?, opening_bpm))
     }
 
     fn place_audio(
@@ -436,9 +453,16 @@ impl Recording {
                 })
                 .cloned()
                 .ok_or(RecordingError::Data("Session slot"))?;
+            let placed_beat = |frame| {
+                if timeline.anchors.is_empty() {
+                    timeline.beat(take.start_frame + (frame - take.capture_start))
+                } else {
+                    timeline.beat(frame)
+                }
+            };
             let span = SessionSpan {
-                start_beat: timeline.beat(take.start_frame + (start - take.capture_start)),
-                end_beat: timeline.beat(take.start_frame + (stop - take.capture_start)),
+                start_beat: placed_beat(start),
+                end_beat: placed_beat(stop),
                 phase: capture.map_or(0.0, |capture| capture.phase()) + timeline.beat(start)
                     - timeline.beat(launch),
                 gain: capture.map_or(1.0, |capture| capture.gain()),
@@ -464,8 +488,8 @@ impl Recording {
                             (at + length).min(span.end_beat),
                         )
                     });
-                let pieces =
-                    ndms_session::slice_session_audio(document, &timeline.map, &clip, placements)?;
+                let tempo = timeline.session_tempo.as_ref().unwrap_or(&timeline.map);
+                let pieces = ndms_session::slice_session_audio(document, tempo, &clip, placements)?;
                 if !pieces.is_empty() {
                     array(&mut track["audioClips"])?.extend(pieces);
                 }
@@ -516,14 +540,156 @@ fn shift_midi_clip_content(clip: &mut Value, delta: f64) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TempoAnchor {
+    frame: u64,
+    beat: f64,
+    bpm: f64,
+}
+
+impl TempoAnchor {
+    fn beat_at(self, frame: u64, rate: u32) -> f64 {
+        self.beat + (frame - self.frame) as f64 * (self.bpm / (60.0 * f64::from(rate)))
+    }
+}
+
 struct Timeline {
     map: TempoMap,
     rate: u32,
+    anchors: Vec<TempoAnchor>,
+    session_tempo: Option<TempoMap>,
 }
 
 impl Timeline {
+    fn new(map: TempoMap, rate: u32) -> Self {
+        Self {
+            map,
+            rate,
+            anchors: Vec::new(),
+            session_tempo: None,
+        }
+    }
+
     fn beat(&self, frame: u64) -> f64 {
-        self.map.frame_to_beat(frame, self.rate)
+        let index = self.anchors.partition_point(|anchor| anchor.frame <= frame);
+        match self.anchors[..index].last() {
+            Some(anchor) => anchor.beat_at(frame, self.rate),
+            None => self.map.frame_to_beat(frame, self.rate),
+        }
+    }
+
+    fn capture_tempo(
+        &mut self,
+        events: &[Event],
+        start: u64,
+        manifest: &mut Value,
+    ) -> Result<Option<f64>, RecordingError> {
+        let mut opening = None;
+        for event in events {
+            let Event::Tempo {
+                frame,
+                beat,
+                bpm,
+                initial,
+            } = *event
+            else {
+                continue;
+            };
+            let anchor = TempoAnchor { frame, beat, bpm };
+            if initial && !self.anchors.is_empty() {
+                return Err(RecordingError::Data("unexpected Session clock snapshot"));
+            }
+            if !initial
+                && self.anchors.is_empty()
+                && self.map.beat_to_frame(beat, self.rate).abs_diff(frame) > 1
+            {
+                return Err(RecordingError::Data(
+                    "inconsistent first Session tempo anchor",
+                ));
+            }
+            if initial || frame < start {
+                opening = Some(bpm);
+            }
+            if let Some(previous) = self.anchors.last_mut() {
+                if frame == previous.frame && beat == previous.beat {
+                    *previous = anchor;
+                    continue;
+                }
+                if frame <= previous.frame
+                    || beat <= previous.beat
+                    || (previous.beat_at(frame, self.rate) - beat).abs()
+                        > previous.bpm / (60.0 * f64::from(self.rate)) + 1e-9
+                {
+                    return Err(RecordingError::Data("inconsistent Session tempo anchors"));
+                }
+                if bpm == previous.bpm {
+                    continue;
+                }
+            }
+            if self.anchors.len() == TempoMap::MAX_POINTS {
+                return Err(RecordingError::TakeSize);
+            }
+            self.anchors.push(anchor);
+        }
+
+        if let Some(bpm) = opening
+            && self.map.bpm_at(0.0) != bpm
+        {
+            self.map = TempoMap::constant(bpm)?;
+            if !manifest["transport"].is_null() && !manifest["transport"].is_object() {
+                return Err(RecordingError::Data("invalid transport"));
+            }
+            manifest["transport"]["bpm"] = json!(bpm);
+        }
+        // The live clock has the transport range. Nota clamps only written automation.
+        let value = |bpm: f64| f64::from(bpm.clamp(20.0, 300.0) as f32);
+        let point = |beat: f64, bpm: f64| json!({"beat": beat, "value": value(bpm), "curve": 0.0});
+        let mut bpm = self.map.bpm_at(0.0);
+        let mut points = vec![point(0.0, bpm)];
+        let mut steps = Vec::new();
+        for anchor in self.anchors.iter().filter(|a| a.frame >= start) {
+            if anchor.bpm == bpm {
+                continue;
+            }
+            if anchor.beat <= 1e-9 {
+                points.clear();
+            } else {
+                points.push(point(anchor.beat, bpm));
+            }
+            points.push(point(anchor.beat, anchor.bpm));
+            steps.push(anchor);
+            bpm = anchor.bpm;
+        }
+        if steps.is_empty() {
+            return Ok(opening);
+        }
+
+        let lanes = array(&mut manifest["master"]["automation"])?;
+        if let Some(lane) = lanes
+            .iter_mut()
+            .find(|lane| lane["target"].as_i64() == Some(6))
+        {
+            lane["points"] = json!(points);
+        } else {
+            lanes.push(json!({"target": 6, "points": points}));
+        }
+        let map = TempoMap::from_manifest(manifest)?;
+        let base_bpm = if steps[0].beat <= 1e-9 {
+            steps[0].bpm
+        } else {
+            self.map.bpm_at(0.0)
+        };
+        if map.bpm_at(0.0) != value(base_bpm)
+            || steps
+                .iter()
+                .any(|anchor| map.bpm_at(anchor.beat) != value(anchor.bpm))
+        {
+            return Err(RecordingError::Data(
+                "Session tempo cannot be represented in the Tempo lane",
+            ));
+        }
+        self.session_tempo = Some(map);
+        Ok(opening)
     }
 }
 

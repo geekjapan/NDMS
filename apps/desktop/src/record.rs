@@ -77,7 +77,7 @@ struct Finished {
 
 struct Saved {
     review: Box<Review>,
-    document: Result<ProjectDocument, RecordingError>,
+    document: Result<(ProjectDocument, Option<f64>), RecordingError>,
 }
 
 #[derive(Clone, Copy)]
@@ -385,7 +385,7 @@ impl Desktop {
             if !self.playback.playing {
                 return Err("Start playback before recording Session launches.".into());
             }
-            // The recorder starts at the current frame. Earlier movements belong to a previous pass.
+            // Make room for the callback's pass boundary and active slots.
             for _ in 0..1024 {
                 if self.playback.recording_session_event().is_none() {
                     break;
@@ -400,8 +400,7 @@ impl Desktop {
                 .recording_session_loss()
                 .ok_or("The playback recording clock is unavailable.")?;
             let mut capture = Capture::start_session(&root, origin, rate, frame, loss)?;
-            self.playback.capture_active_session_slots()?;
-            capture.expect_session_snapshot();
+            capture.expect_session_snapshot(self.playback.capture_active_session_slots()?);
             capture
         } else {
             if self.playback.playing {
@@ -587,9 +586,11 @@ impl Desktop {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let snapshot = ProjectSession::new(review.origin.document.clone());
-            let document = review
-                .recording
-                .commit(&snapshot, snapshot.stamp(), &destination);
+            let document = review.recording.commit_with_opening_tempo(
+                &snapshot,
+                snapshot.stamp(),
+                &destination,
+            );
             let _ = send.send(Saved { review, document });
             ctx.request_repaint();
         });
@@ -598,7 +599,7 @@ impl Desktop {
     }
 
     fn finish_recording_save(&mut self, ctx: &Context, saved: Saved) {
-        let document = match saved.document {
+        let (document, opening_bpm) = match saved.document {
             Ok(document) => document,
             Err(error) => {
                 self.recording.message = Some(format!("Could not save recording. {error}"));
@@ -610,7 +611,7 @@ impl Desktop {
         let adopted = if let Some(workspace) = &mut self.workspace {
             workspace
                 .session
-                .commit_recorded_bundle(saved.review.origin.stamp, document)
+                .commit_recorded_pass(saved.review.origin.stamp, document, opening_bpm)
                 .map(|_| {
                     workspace.assets.refresh(workspace.session.document(), ctx);
                     workspace.refresh();
