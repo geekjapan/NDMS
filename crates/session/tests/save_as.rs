@@ -148,6 +148,75 @@ fn successful_save_as_rebases_samples_and_retains_undo_redo_and_ids() {
 }
 
 #[test]
+fn save_as_reopens_mixed_sample_names_from_a_unicode_destination() {
+    let temp = TempDir::new();
+    let source = temp.0.join("source.nota");
+    let destination = temp.0.join("音の スケッチ.nota");
+    let uid = "88598ad5-0775-492a-9c4b-c4a8bdc91d1a";
+    let content_name = "a52302163decdb2852ed39b2cf796c23.wav";
+    let content = format!("samples/{content_name}");
+    let legacy = "samples/sample-13.wav";
+    let document = bundle(
+        &source,
+        &json!({
+            "formatVersion": 39,
+            "uid": uid,
+            "tracks": [{
+                "type": 0,
+                "name": "Audio",
+                "audioClips": [
+                    {"sample": legacy, "startBeat": 0},
+                    {"sample": content, "startBeat": 2},
+                    {"sample": legacy, "startBeat": 4}
+                ],
+                "extension": {"sample": legacy}
+            }]
+        }),
+        &["sample-13.wav", content_name],
+    );
+    let original_manifest = fs::read(source.join("project.json")).unwrap();
+    let original_wave = fs::read(source.join(legacy)).unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Copy edit".into(),
+            }],
+        )
+        .unwrap();
+    let saved = ndms_storage::save_as(session.document(), &destination).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    assert!(!session.is_dirty());
+    assert_eq!(session.track_id(0), Some(track));
+
+    let reopened = ProjectDocument::open(&destination).unwrap();
+    assert_eq!(reopened.root(), destination.canonicalize().unwrap());
+    assert_eq!(reopened.manifest()["uid"], uid);
+    assert_eq!(reopened.manifest()["tracks"][0]["name"], "Copy edit");
+    assert_eq!(
+        reopened.arrangement_sample_references().collect::<Vec<_>>(),
+        [content.as_str(); 3]
+    );
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["extension"]["sample"],
+        legacy
+    );
+    for reference in [content.as_str(), legacy] {
+        let path = reopened.resolve_sample(reference).unwrap();
+        assert_eq!(path, reopened.root().join(reference));
+        assert_eq!(fs::read(path).unwrap(), original_wave);
+        assert_eq!(fs::read(source.join(reference)).unwrap(), original_wave);
+    }
+    assert_eq!(
+        fs::read(source.join("project.json")).unwrap(),
+        original_manifest
+    );
+}
+
+#[test]
 fn unrelated_saved_document_does_not_alter_session_or_history() {
     let temp = TempDir::new();
     let mut session = ProjectSession::new(ProjectDocument::new());

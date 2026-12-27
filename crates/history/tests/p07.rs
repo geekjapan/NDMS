@@ -274,6 +274,60 @@ fn recovery_restores_migrated_work_and_tracks_save_as_origin() {
 }
 
 #[test]
+fn migrated_recovery_keeps_the_legacy_version_audio_and_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let legacy = temp.path().join("legacy.nota");
+    let document = fixture(&legacy, 33);
+    let old = commit_version(&legacy, None).unwrap().unwrap();
+    assert_eq!(old.project_format, 33);
+    fs::write(legacy.join("window-layout.json"), b"{\"layout\":\"B\"}").unwrap();
+    let current_path = temp.path().join("current.nota");
+    let current = save_version(&changed(&document, "B", SAMPLE_B), &current_path, None).unwrap();
+    let expected_history = read_history(&current_path).unwrap();
+    let recovery = RecoveryStore::new(&temp.path().join("recovery"));
+    let edit = changed(&current, "unsaved", SAMPLE_B);
+    let mut session = recovery.begin_session().unwrap();
+    session.autosave(&edit, Some(&current_path)).unwrap();
+    drop(session);
+
+    let restored = recovery
+        .discover()
+        .unwrap()
+        .unwrap()
+        .restore(&temp.path().join("restored.nota"))
+        .unwrap();
+    assert_eq!(read_history(restored.root()).unwrap(), expected_history);
+    assert_eq!(restored.manifest()["tracks"][0]["name"], "unsaved");
+    let prior = checkout_version(restored.root(), &old.id, &temp.path().join("old.nota")).unwrap();
+    assert_eq!(prior.original_version(), 33);
+
+    for (doc, sample, frame, layout) in [
+        (&prior, SAMPLE_A, [0.25, -0.25], r#"{"layout":"A"}"#),
+        (&restored, SAMPLE_B, [0.5, -0.5], r#"{"layout":"B"}"#),
+    ] {
+        assert_eq!(
+            doc.manifest()["tracks"][0]["audioClips"][0]["sample"],
+            sample
+        );
+        let path = doc.resolve_sample(sample).unwrap();
+        assert!(path.starts_with(doc.root()));
+        assert_eq!(Audio::read(&path).unwrap().frames[0], frame);
+        assert_eq!(
+            fs::read_to_string(doc.root().join("window-layout.json")).unwrap(),
+            layout
+        );
+        assert_eq!(
+            doc.manifest()["fixtureDevice"]["unknown"],
+            9007199254740993_u64
+        );
+        assert_eq!(
+            fs::read(doc.root().join(STATE)).unwrap(),
+            [0x4e, 0x44, 0x4d, 0x53]
+        );
+    }
+}
+
+#[test]
 fn autosave_captures_changed_staged_script_bytes_with_the_same_manifest() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source.nota");

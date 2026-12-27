@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 const STEP: &str = "NDMS_SAVE_TEST_STEP";
 const TEMP: &str = "NDMS_SAVE_TEST_WORKING_DIR";
 const RESUME: &str = "NDMS_SAVE_TEST_RESUME";
+const SCRIPT_ID: &str = "9296d77f-1728-4cca-95e3-f81b2442b416";
+const SCRIPT: &str = "scripting/9296d77f-1728-4cca-95e3-f81b2442b416.js";
 
 pub(crate) fn pause(step: &str, path: &Path) {
     if std::env::var(STEP).as_deref() != Ok(step) {
@@ -36,6 +38,20 @@ fn change(doc: &ProjectDocument, bpm: u32) -> ProjectDocument {
     let mut manifest = doc.manifest().clone();
     manifest["transport"]["bpm"] = json!(bpm);
     doc.with_manifest(manifest).unwrap()
+}
+
+fn with_script(doc: &ProjectDocument, source: &str) -> ProjectDocument {
+    let mut manifest = doc.manifest().clone();
+    manifest["scripting"]["items"] = json!([{
+        "id": SCRIPT_ID,
+        "name": "Save probe",
+        "kind": "script",
+        "file": SCRIPT,
+    }]);
+    doc.with_manifest(manifest)
+        .unwrap()
+        .with_script_sidecar(SCRIPT, source.as_bytes())
+        .unwrap()
 }
 
 fn initial(dir: &Path) -> ProjectDocument {
@@ -113,14 +129,20 @@ fn interrupted_save_keeps_complete_history_and_sidecar() {
         let doc = ProjectDocument::open(&PathBuf::from(dir).join("Work.nota")).unwrap();
         WorkingCopy::from_saved(&doc)
             .unwrap()
-            .save(&change(&doc, 137))
+            .save(&with_script(&change(&doc, 137), "// revised\n"))
             .unwrap();
         panic!("save did not pause");
     }
     for step in ["before-version", "after-version", "before", "after"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let doc = initial(root);
+        let doc = save_version(
+            &with_script(&change(&ProjectDocument::new(), 120), "// original\r\n"),
+            &root.join("Work.nota"),
+            None,
+        )
+        .unwrap();
+        fs::write(doc.root().join("layout.json"), b"{}").unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -174,7 +196,40 @@ fn interrupted_save_keeps_complete_history_and_sidecar() {
             Some(&history.versions.last().unwrap().id)
         );
         assert_eq!(fs::read(doc.root().join("layout.json")).unwrap(), b"{}");
+        assert_eq!(
+            fs::read_to_string(doc.root().join(SCRIPT)).unwrap(),
+            if published {
+                "// revised\n"
+            } else {
+                "// original\r\n"
+            },
+            "{step}"
+        );
     }
+}
+
+#[test]
+fn blocked_script_sidecar_keeps_the_last_working_copy_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc = initial(temp.path());
+    let edit = with_script(&change(&doc, 137), "// new script\n");
+    let blocked = doc.root().join(SCRIPT);
+    fs::create_dir_all(&blocked).unwrap();
+    let companion = blocked.join("retained.bin");
+    fs::write(&companion, b"opaque companion data").unwrap();
+    let history = read_history(doc.root()).unwrap();
+    let target = WorkingCopy::from_saved(&doc).unwrap();
+
+    assert!(matches!(
+        target.save(&edit),
+        Err(HistoryError::Save(ndms_storage::SaveError::UnsafePath(path))) if path.ends_with(SCRIPT)
+    ));
+    assert_eq!(
+        ProjectDocument::open(doc.root()).unwrap().manifest(),
+        doc.manifest()
+    );
+    assert_eq!(read_history(doc.root()).unwrap(), history);
+    assert_eq!(fs::read(&companion).unwrap(), b"opaque companion data");
 }
 
 #[test]

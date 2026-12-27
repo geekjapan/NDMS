@@ -93,7 +93,6 @@ struct Pairing<'a> {
     old: &'a [Value],
     new: &'a [Value],
     exact: Vec<Option<usize>>,
-    old_matched: Vec<bool>,
     new_matched: Vec<bool>,
 }
 
@@ -117,12 +116,10 @@ impl<'a> Pairing<'a> {
                 Some(index)
             })
             .collect();
-        let old_matched = exact.iter().map(Option::is_some).collect();
         Self {
             old,
             new,
             exact,
-            old_matched,
             new_matched,
         }
     }
@@ -171,20 +168,24 @@ impl<'a> Pairing<'a> {
                 keys.iter()
                     .all(|key| original.get(key) == candidate.get(key))
             };
-            if self.old.iter().enumerate().any(|(index, value)| {
-                index != old_index && !self.old_matched[index] && agrees(value)
-            }) {
+            if self
+                .old
+                .iter()
+                .filter(|value| agrees(value))
+                .nth(1)
+                .is_some()
+            {
                 continue;
             }
             let mut candidates = self
                 .new
                 .iter()
                 .enumerate()
-                .filter(|(index, value)| !self.new_matched[*index] && agrees(value));
+                .filter(|(_, value)| agrees(value));
             if let Some((index, _)) = candidates.next()
                 && candidates.next().is_none()
+                && !self.new_matched[index]
             {
-                self.old_matched[old_index] = true;
                 self.new_matched[index] = true;
                 return Some(index);
             }

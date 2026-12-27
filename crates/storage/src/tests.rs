@@ -265,11 +265,13 @@ fn a_destination_that_appears_before_commit_is_never_replaced() {
     });
     assert!(matches!(result, Err(SaveError::DestinationExists(_))));
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
-    let sentinel = b"user content";
+    let sentinel = br#"{"formatVersion":39,"uid":"2ccb2eb5-0561-4051-a9ec-45b007cdb9d9","tracks":[{"name":"Existing song"}]}"#;
     fs::write(destination.join("project.json"), sentinel).unwrap();
+    let other = ProjectDocument::open(&destination).unwrap();
+    assert_eq!(other.manifest()["tracks"][0]["name"], "Existing song");
     assert!(matches!(
         save_as(&source, &destination),
-        Err(SaveError::DestinationExists(_))
+        Err(SaveError::DestinationExists(path)) if path == other.root()
     ));
     assert_eq!(
         fs::read(destination.join("project.json")).unwrap(),
@@ -425,6 +427,36 @@ fn edits_that_lose_or_swap_nested_opaque_metadata_are_rejected() {
         Err(SaveError::Metadata(_))
     ));
     assert!(!destination.exists());
+}
+
+#[test]
+fn ambiguous_edited_device_reorder_with_opaque_metadata_is_rejected() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("source.nota"),
+        json!({
+            "tracks": [{"name":"Effects","devices": [
+                {"builtinKind":-1, "pluginId":"missing.effect", "params":[0.25], "future":{"tag":7}},
+                {"builtinKind":-1, "pluginId":"missing.effect", "params":[0.75], "future":{"tag":8}}
+            ]}]
+        }),
+    );
+    let original = fs::read(source.root().join("project.json")).unwrap();
+    let mut manifest = source.manifest().clone();
+    let devices = manifest["tracks"][0]["devices"].as_array_mut().unwrap();
+    devices.swap(0, 1);
+    devices[1]["params"] = json!([0.75]);
+    let edited = source.with_manifest(manifest).unwrap();
+    let destination = root.path().join("copy.nota");
+    assert!(matches!(
+        save_as(&edited, &destination),
+        Err(SaveError::Metadata(path)) if path == "/tracks/0/devices/0"
+    ));
+    assert!(!destination.exists());
+    assert_eq!(
+        fs::read(source.root().join("project.json")).unwrap(),
+        original
+    );
 }
 
 #[test]

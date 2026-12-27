@@ -2619,8 +2619,15 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let source = project_at(fixture.path())?;
         let destination = fixture.path().join("Saved at quit.nota");
+        let state = fixture.path().join("state");
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        let mut app = Desktop::initialize(
+            &ctx,
+            vec![],
+            Some(source),
+            Some(state.clone()),
+            Default::default(),
+        );
         app.detached = true;
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         app.dispatch(
@@ -2666,6 +2673,14 @@ mod tests {
         };
         let saved = app.save_to(&ctx, &destination, false);
         assert!(saved);
+        let workspace = app.workspace.as_ref().unwrap();
+        assert!(
+            !app.recovery
+                .as_mut()
+                .unwrap()
+                .autosave(workspace.session.document(), workspace.path())?,
+            "Save As must have already captured the current copy"
+        );
         app.finish_save_transition(transition, saved, &ctx);
         assert!(app.exit_approved);
         assert!(!app.dirty());
@@ -2678,6 +2693,13 @@ mod tests {
             frame.viewport_output[&root]
                 .commands
                 .contains(&ViewportCommand::Close)
+        );
+        eframe::App::on_exit(&mut app, None);
+        drop(app);
+        assert!(
+            RecoveryStore::new(&state.join("recovery"))
+                .discover()?
+                .is_none()
         );
         Ok(())
     }
