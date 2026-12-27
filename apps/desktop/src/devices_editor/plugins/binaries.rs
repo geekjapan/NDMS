@@ -73,6 +73,16 @@ impl BinaryInspector {
         }
     }
 
+    pub(super) fn browser_catalog(
+        &self,
+        generation: u64,
+    ) -> impl Iterator<Item = &PluginDescriptor> {
+        self.approved
+            .values()
+            .filter(move |_| self.generation == Some(generation))
+            .map(|(item, _)| item)
+    }
+
     pub(super) fn mcp_catalog(&self, generation: u64) -> Vec<ndms_mcp::ApprovedPlugin> {
         if self.generation != Some(generation) {
             return Vec::new();

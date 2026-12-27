@@ -158,6 +158,7 @@ impl Workspace {
 enum Transition {
     New,
     Open(PathBuf),
+    BrowserOpen { path: PathBuf, known: bool },
     Checkout { id: String, destination: PathBuf },
     Restore(PathBuf),
     Quit,
@@ -198,6 +199,7 @@ enum Action {
     DismissWelcome,
     ToggleFullscreen,
     OpenPicker,
+    OpenBrowserProject(PathBuf),
     Save,
     SaveAs {
         version: bool,
@@ -251,6 +253,7 @@ enum Action {
     Stop,
     Seek(f64),
     TapTempo(f64),
+    ToggleMetronome,
     MetronomePreset {
         stamp: ndms_session::Stamp,
         bar: u32,
@@ -261,6 +264,7 @@ enum Action {
     AddTrack(ndms_session::Stamp, arrangement::add_track::AddTrack),
     Commands(Vec<Command>),
     PanelCommands(ndms_session::Stamp, Vec<Command>),
+    CommitArticulation(editor::articulation::Commit),
     ReenableAutomation,
     DeviceEditorEdit(devices_editor::DeviceEditorEdit),
     SelectTrack(TrackId),
@@ -368,11 +372,13 @@ struct Desktop {
     midi_monitor: midi_monitor::Monitor,
     recovery: Option<RecoverySession>,
     recovery_offer: Option<RecoveryInfo>,
+    dirty_since: Option<Instant>,
     autosave_at: Option<Instant>,
     recent: Vec<workspace_ui::RecentProject>,
     recent_selection: usize,
     modal: Option<Modal>,
     inspector: Inspector,
+    articulation: editor::articulation::Panel,
     notice: Option<Notice>,
     export: Option<files::ExportJob>,
     after_export: Option<Transition>,
@@ -439,12 +445,7 @@ impl Desktop {
             creation.storage,
         );
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
-        if let Some(replace) = creation
-            .storage
-            .and_then(|storage| eframe::get_value(storage, "loop_record_replace"))
-        {
-            let _ = app.recording.set_loop_record_mode(replace);
-        }
+        app.recording.restore_loop_record_mode(creation.storage);
         theme::apply(&creation.egui_ctx, app.settings.current.classic);
         #[cfg(target_os = "macos")]
         let app = Self {
@@ -476,6 +477,7 @@ impl Desktop {
         theme::install(ctx);
         let mut app = Self::empty(state_root.as_deref(), recent);
         app.playback.load_custom_approvals(storage);
+        app.articulation.load(storage);
         if let Some(listener) = &preferences.mcp_listener {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
@@ -523,6 +525,7 @@ impl Desktop {
             midi_monitor: midi_monitor::Monitor::default(),
             recovery: None,
             recovery_offer: None,
+            dirty_since: None,
             autosave_at: None,
             recent: recent
                 .into_iter()
@@ -531,6 +534,7 @@ impl Desktop {
             recent_selection: 0,
             modal: None,
             inspector: Inspector::default(),
+            articulation: Default::default(),
             notice: None,
             export: None,
             after_export: None,
@@ -617,9 +621,13 @@ impl Desktop {
             .insert(0, workspace_ui::RecentProject::new(path));
         self.recent.truncate(10);
         self.recent_selection = 0;
+        self.browser.refresh_projects();
     }
 
     fn replace(&mut self, document: ProjectDocument, ctx: &Context) {
+        if matches!(self.modal, Some(Modal::Changes(_))) {
+            self.modal = None;
+        }
         self.show_welcome = false;
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
@@ -643,6 +651,7 @@ impl Desktop {
         self.browser.cancel_or_reset();
         self.midi_drop = None;
         self.device_editor.reset_project();
+        self.articulation.reset_project();
         self.reset_connections();
         self.editor_visible = false;
         self.view = View::Arrangement;
@@ -654,6 +663,7 @@ impl Desktop {
             self.settings.current.stream_wav,
         ));
         self.inspector = Inspector::Selection;
+        self.dirty_since = None;
         self.autosave_at = None;
         self.clear_snapshot();
     }
@@ -727,11 +737,27 @@ impl Desktop {
         }
     }
 
+    fn can_open_browser_project(&self, ctx: &Context) -> bool {
+        self.modal.is_none()
+            && !self.settings.is_open()
+            && self.pending_project_save.is_none()
+            && !self.exit_approved
+            && self.after_export.is_none()
+            && !egui::Popup::is_any_open(ctx)
+    }
+
     fn perform(&mut self, transition: Transition, ctx: &Context) {
         match transition {
             Transition::New => {
                 self.replace(project_template::new(), ctx);
                 self.status("New project");
+            }
+            Transition::BrowserOpen { path, known } => {
+                if self.browser.can_open_project(&path, known) {
+                    self.perform(Transition::Open(path), ctx);
+                } else {
+                    self.error("Could not open project", "The project location changed.");
+                }
             }
             Transition::Open(path) => match ProjectDocument::open(&path) {
                 Ok(document) => {
@@ -766,7 +792,9 @@ impl Desktop {
                         self.replace(document, ctx);
                         let workspace = self.workspace.as_mut().expect("replaced workspace");
                         workspace.session.mark_recovered();
-                        self.autosave_at = Some(Instant::now() + RECOVERY_INTERVAL);
+                        let now = Instant::now();
+                        self.dirty_since = Some(now);
+                        self.autosave_at = Some(now + RECOVERY_INTERVAL);
                         ctx.request_repaint_after(RECOVERY_INTERVAL);
                         self.status(format!(
                             "Recovered {}. Save to keep your edits.",
@@ -801,15 +829,19 @@ impl Desktop {
     }
 
     fn save_current(&mut self, ctx: &Context) -> bool {
+        self.save_project(ctx, None)
+    }
+
+    fn save_project(&mut self, ctx: &Context, transition: Option<Transition>) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self
             .workspace
             .as_ref()
             .is_some_and(|workspace| workspace.working_copy.is_some())
         {
-            return self.begin_project_save(ctx, SaveDestination::WorkingCopy, None);
+            return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition);
         }
-        self.save_as(ctx, false, None)
+        self.save_as(ctx, false, transition)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -915,6 +947,15 @@ impl Desktop {
         save: PendingProjectSave,
         snapshot: Result<bool, String>,
     ) -> bool {
+        if self.exit_approved
+            || !self.workspace.as_ref().is_some_and(|workspace| {
+                workspace.session.stamp().generation == save.generation
+                    && workspace.session.document().root() == save.source
+            })
+        {
+            self.error("Project save cancelled", "The editing session changed.");
+            return false;
+        }
         let saved = match snapshot {
             Ok(edited) => {
                 if edited {
@@ -1046,6 +1087,7 @@ impl Desktop {
         };
         match adopted {
             Ok(()) => {
+                self.dirty_since = None;
                 self.browser.cancel_or_reset();
                 self.scripts.reset();
                 workspace.assets.refresh(workspace.session.document(), ctx);
@@ -1130,10 +1172,12 @@ impl Desktop {
         }
         self.notice = None;
         if workspace.session.is_dirty() {
-            self.autosave_at
-                .get_or_insert_with(|| Instant::now() + RECOVERY_INTERVAL);
+            let now = Instant::now();
+            self.dirty_since.get_or_insert(now);
+            self.autosave_at.get_or_insert(now + RECOVERY_INTERVAL);
             ctx.request_repaint_after(RECOVERY_INTERVAL);
         } else {
+            self.dirty_since = None;
             self.autosave_at = None;
             self.clear_snapshot();
         }
@@ -1611,6 +1655,7 @@ impl Desktop {
                 action,
                 Action::Commands(_)
                     | Action::PanelCommands(..)
+                    | Action::CommitArticulation(_)
                     | Action::MetronomePreset { .. }
                     | Action::ReenableAutomation
                     | Action::DeviceEditorEdit(_)
@@ -1655,6 +1700,16 @@ impl Desktop {
                 self.device_editor
                     .receive_custom_notice(Ok(Some(custom_devices::Notice::Forgotten)));
                 self.status("Forgot all remembered Custom DSP approvals on this computer.");
+            }
+            Action::OpenBrowserProject(path) => {
+                if self.can_open_browser_project(ctx) && self.path() != Some(path.as_path()) {
+                    let known = self.recent.iter().any(|entry| entry.path == path);
+                    if self.browser.can_open_project(&path, known) {
+                        self.request_transition(Transition::BrowserOpen { path, known }, ctx);
+                    } else {
+                        self.error("Could not open project", "The project location changed.");
+                    }
+                }
             }
             Action::OpenPicker => {
                 if self.pending_project_save.is_none()
@@ -1938,6 +1993,19 @@ impl Desktop {
                     }
                 }
             }
+            Action::ToggleMetronome => {
+                if !self.recording.busy() {
+                    self.edit(ctx, |session| {
+                        let enabled = session.document().manifest()["transport"]["metronomeOn"]
+                            .as_bool()
+                            .unwrap_or(false);
+                        session.apply_manual(
+                            session.stamp(),
+                            &[Command::SetMetronome { enabled: !enabled }],
+                        )
+                    });
+                }
+            }
             Action::MetronomePreset { stamp, bar, preset } => {
                 let mut applied = false;
                 self.edit(ctx, |session| {
@@ -1956,6 +2024,7 @@ impl Desktop {
                     });
                 }
             }
+            Action::CommitArticulation(pending) => self.commit_articulation(ctx, pending),
             Action::PanelCommands(stamp, mut commands) => {
                 if !commands.is_empty() {
                     for command in &mut commands {
@@ -1975,6 +2044,11 @@ impl Desktop {
                     });
                     if !accepted {
                         self.reject_duplicate(&commands);
+                    } else if let [Command::GroupReservedTracks { reservation, .. }] =
+                        commands.as_slice()
+                        && let Some(workspace) = &mut self.workspace
+                    {
+                        workspace.arrangement.select_added_track(reservation.id());
                     } else if let [Command::MoveDeviceToTrack { track, .. }] = commands.as_slice()
                         && let Some(workspace) = &mut self.workspace
                     {
@@ -2435,11 +2509,16 @@ impl Desktop {
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let project_control_focused = workspace_ui::project_control_focused(ctx);
+        let activation_focused = ctx
+            .memory(|memory| memory.focused())
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|response| response.enabled() && response.sense.senses_click());
         let popup_open = egui::Popup::is_any_open(ctx);
         let can_dismiss_welcome = self.show_welcome && !popup_open;
         if !self.show_welcome && self.browser_visible && self.workspace.is_some() && !popup_open {
             self.browser.handle_shortcuts(ctx, shortcuts);
         }
+        let browser_focused = self.browser_visible && self.browser.files_have_focus(ctx);
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -2486,13 +2565,49 @@ impl Desktop {
                         ],
                     ));
                 }
+                if input.focused && !popup_open && shortcuts.consume(input, LoopRecordMode) {
+                    actions.push(Action::Recording(record::RecordingAction::SetLoopMode {
+                        replace: !self.recording.loop_record_replace(),
+                    }));
+                }
                 if self.view == View::Arrangement && shortcuts.consume(input, Consolidate) {
                     actions.push(Action::ConsolidateClips);
+                }
+                if self.view == View::Arrangement
+                    && !popup_open
+                    && !browser_focused
+                    && input.focused
+                {
+                    let ungroup = shortcuts.consume(input, UngroupTracks);
+                    if ungroup || shortcuts.consume(input, GroupTracks) {
+                        let commands = workspace.arrangement.group_selection(
+                            &workspace.session,
+                            &workspace.song,
+                            ungroup,
+                        );
+                        if !commands.is_empty() {
+                            actions
+                                .push(Action::PanelCommands(workspace.session.stamp(), commands));
+                        }
+                    }
                 }
                 if !(project_control_focused && input.key_pressed(egui::Key::Space))
                     && shortcuts.consume(input, Play)
                 {
                     actions.push(Action::PlayStop);
+                }
+                if !popup_open && input.focused {
+                    if !(activation_focused && input.key_pressed(egui::Key::Enter))
+                        && shortcuts.consume(input, Stop)
+                    {
+                        actions.push(Action::Stop);
+                    }
+                    if shortcuts.consume(input, Record) {
+                        actions.push(Action::Recording(record::RecordingAction::Toggle));
+                    }
+                    if shortcuts.consume(input, Metronome) {
+                        actions.push(Action::ToggleMetronome);
+                    }
                 }
                 if shortcuts.consume(input, ZoomOut) {
                     workspace.arrangement.zoom_at(0.8, 0.0);
@@ -2526,6 +2641,48 @@ const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
     (settings::Shortcut::Undo, Action::Undo),
     (settings::Shortcut::Home, Action::Seek(0.0)),
 ];
+
+fn filter_ime_events(events: &mut Vec<Event>, focused: bool, composing: &mut bool) -> bool {
+    let blocked = *composing || events.iter().any(|event| matches!(event, Event::Ime(_)));
+    if !blocked {
+        return false;
+    }
+    for event in std::mem::take(events) {
+        match &event {
+            Event::Key {
+                key: egui::Key::Enter | egui::Key::Escape | egui::Key::Space | egui::Key::Tab,
+                pressed: true,
+                ..
+            } => continue,
+            Event::Key { pressed: true, .. }
+            | Event::Text(_)
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_)
+                if *composing =>
+            {
+                continue;
+            }
+            Event::Ime(ImeEvent::Preedit(text)) => *composing = !text.is_empty(),
+            Event::Ime(ImeEvent::Commit(_)) => *composing = false,
+            Event::Ime(ImeEvent::Disabled) if *composing => {
+                // egui-winit can send Disabled without an empty preedit to clear marked text.
+                events.push(Event::Ime(ImeEvent::Preedit(String::new())));
+                *composing = false;
+            }
+            _ => {}
+        }
+        events.push(event);
+    }
+    if !focused && *composing {
+        events.extend([
+            Event::Ime(ImeEvent::Preedit(String::new())),
+            Event::Ime(ImeEvent::Disabled),
+        ]);
+        *composing = false;
+    }
+    blocked
+}
 
 fn focused_text(ctx: &Context) -> Option<egui::Id> {
     ctx.memory(|memory| memory.focused())
@@ -2659,52 +2816,8 @@ impl eframe::App for Desktop {
         if midi_drop::locate_external_drop(_ctx, input) {
             self.error("Could not import MIDI", "The drop location is unavailable.");
         }
-        self.ime_input = self.ime_active
-            || input
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::Ime(_)));
-        if !self.ime_input {
-            return;
-        }
-
-        // egui handles focus keys before drawing widgets. Keep conversion keys out of that pass.
-        for event in std::mem::take(&mut input.events) {
-            match &event {
-                Event::Key {
-                    key: egui::Key::Enter | egui::Key::Escape | egui::Key::Space | egui::Key::Tab,
-                    pressed: true,
-                    ..
-                } => continue,
-                Event::Key { pressed: true, .. }
-                | Event::Text(_)
-                | Event::Copy
-                | Event::Cut
-                | Event::Paste(_)
-                    if self.ime_active =>
-                {
-                    continue;
-                }
-                Event::Ime(ImeEvent::Preedit(text)) => self.ime_active = !text.is_empty(),
-                Event::Ime(ImeEvent::Commit(_)) => self.ime_active = false,
-                Event::Ime(ImeEvent::Disabled) if self.ime_active => {
-                    // egui-winit can send Disabled without an empty preedit to clear marked text.
-                    input
-                        .events
-                        .push(Event::Ime(ImeEvent::Preedit(String::new())));
-                    self.ime_active = false;
-                }
-                _ => {}
-            }
-            input.events.push(event);
-        }
-        if !input.focused && self.ime_active {
-            input.events.extend([
-                Event::Ime(ImeEvent::Preedit(String::new())),
-                Event::Ime(ImeEvent::Disabled),
-            ]);
-            self.ime_active = false;
-        }
+        // egui handles focus keys before drawing widgets, so filter before that pass.
+        self.ime_input = filter_ime_events(&mut input.events, input.focused, &mut self.ime_active);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2717,6 +2830,7 @@ impl eframe::App for Desktop {
             &self.recording.loop_record_replace(),
         );
         self.midi_monitor.save(storage);
+        self.articulation.save(storage);
         self.playback.save_custom_approvals(storage);
     }
 

@@ -19,10 +19,17 @@ pub enum Shortcut {
     Undo,
     Redo,
     Consolidate,
+    GroupTracks,
+    UngroupTracks,
     Rename,
     Home,
     Play,
+    Stop,
+    Record,
+    Metronome,
     Loop,
+    #[serde(rename = "transport.loopRecordMode")]
+    LoopRecordMode,
     ZoomOut,
     ZoomIn,
     #[serde(rename = "browser.back")]
@@ -88,7 +95,7 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 20] = [
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 26] = [
     (
         New,
         "New project",
@@ -136,6 +143,16 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 20] = [
         KeyboardShortcut::new(Modifiers::COMMAND, Key::J),
     ),
     (
+        GroupTracks,
+        "Group tracks",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::G),
+    ),
+    (
+        UngroupTracks,
+        "Ungroup tracks",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::G),
+    ),
+    (
         Rename,
         "Rename track…",
         KeyboardShortcut::new(Modifiers::NONE, Key::F2),
@@ -151,9 +168,29 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 20] = [
         KeyboardShortcut::new(Modifiers::NONE, Key::Space),
     ),
     (
+        Stop,
+        "Stop",
+        KeyboardShortcut::new(Modifiers::NONE, Key::Enter),
+    ),
+    (
+        Record,
+        "Record",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::R),
+    ),
+    (
+        Metronome,
+        "Metronome",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::M),
+    ),
+    (
         Loop,
         "Loop",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::L),
+    ),
+    (
+        LoopRecordMode,
+        "Switch MIDI loop recording mode",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R),
     ),
     (
         ZoomOut,
@@ -225,6 +262,15 @@ impl Language {
             "Settings…" => "設定…",
             "Settings" => "設定",
             "Editing" => "編集",
+            "Session grid" => "セッショングリッド",
+            "Scenes down" => "シーンを縦に並べる",
+            "Scenes across" => "シーンを横に並べる",
+            "More Session controls" => "その他のセッション操作",
+            "Session Inspector" => "セッションインスペクター",
+            "Select a scene or slot to inspect." => {
+                "確認するシーンまたはスロットを選択してください。"
+            }
+            "Edit selection" => "選択項目を編集",
             "Add a note with" => "ノートを追加する操作",
             "Double click" => "ダブルクリック",
             "Single click" => "シングルクリック",
@@ -326,6 +372,7 @@ impl Language {
             "Pause" => "一時停止",
             "Playing" => "再生中",
             "Stop" => "停止",
+            "Record" => "録音",
             "Zoom out" => "縮小",
             "Zoom in" => "拡大",
             "Octave down" => "オクターブを下げる",
@@ -359,6 +406,11 @@ impl Language {
             "bars" => "小節",
             "time" => "時間",
             "Click" => "クリック",
+            "Transport" => "トランスポート",
+            "MIDI loop recording mode" => "MIDIループ録音モード",
+            "Switch MIDI loop recording mode" => "MIDIループ録音モードを切り替える",
+            "Overdub" => "オーバーダブ",
+            "Replace" => "置き換え",
             "Metronome" => "メトロノーム",
             "Metronome settings" => "メトロノーム設定",
             "Right-click to edit the click pattern" => "右クリックでクリックパターンを編集",
@@ -590,6 +642,29 @@ pub(crate) struct McpListenerPreferences {
     pub(crate) toolsets: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum SessionGridOrientation {
+    #[default]
+    Down,
+    Across,
+}
+
+impl SessionGridOrientation {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Down => "Scenes down",
+            Self::Across => "Scenes across",
+        }
+    }
+
+    pub(crate) fn turned(self) -> Self {
+        match self {
+            Self::Down => Self::Across,
+            Self::Across => Self::Down,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -603,12 +678,15 @@ pub struct Preferences {
     pub open_detail_on_select: bool,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
+    pub(crate) session_grid: SessionGridOrientation,
+    pub(crate) session_inspector: bool,
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
     pub(crate) arrangement_grid: crate::edit_grid::GridSettings,
     #[serde(default = "crate::edit_grid::GridSettings::clip_default")]
     pub(crate) clip_grid: crate::edit_grid::GridSettings,
+    pub(crate) controller_lanes: crate::editor::ControllerLanePreferences,
     pub(crate) phrase_bars: crate::edit_grid::PhraseBars,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
@@ -627,11 +705,14 @@ impl Default for Preferences {
             open_detail_on_select: false,
             arrangement_show_meter_track: false,
             transport_show_time: false,
+            session_grid: SessionGridOrientation::default(),
+            session_inspector: false,
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
             mcp_listener: None,
             arrangement_grid: crate::edit_grid::GridSettings::default(),
             clip_grid: crate::edit_grid::GridSettings::clip_default(),
+            controller_lanes: Default::default(),
             phrase_bars: crate::edit_grid::PhraseBars::Off,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
@@ -654,6 +735,7 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
+        prefs.controller_lanes.normalize();
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.
         let displaced = prefs.shortcuts.iter().find_map(|(&id, &binding)| {
             (id != Fullscreen
@@ -669,7 +751,9 @@ impl Preferences {
             Save,
             SaveAs,
             Consolidate,
+            Record,
             Loop,
+            LoopRecordMode,
             BrowserBack,
             BrowserForward,
             BrowserUp,
@@ -732,8 +816,19 @@ impl Preferences {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
                 if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers));
             found |= matches
-                && !(matches!(command, Fullscreen | Consolidate | Loop)
-                    && matches!(event, Event::Key { repeat: true, .. }));
+                && !(matches!(
+                    command,
+                    Fullscreen
+                        | Consolidate
+                        | GroupTracks
+                        | UngroupTracks
+                        | Loop
+                        | LoopRecordMode
+                        | Play
+                        | Stop
+                        | Record
+                        | Metronome
+                ) && matches!(event, Event::Key { repeat: true, .. }));
             !matches
         });
         found
@@ -994,6 +1089,18 @@ impl Settings {
             ui.separator();
             ui.strong(tr("Editing"));
             ui.horizontal(|ui| {
+                let label = ui.label(tr("Session grid"));
+                egui::ComboBox::from_id_salt("session-grid-orientation")
+                    .selected_text(tr(draft.session_grid.label()))
+                    .show_ui(ui, |ui| {
+                        for orientation in [SessionGridOrientation::Down, SessionGridOrientation::Across] {
+                            ui.selectable_value(&mut draft.session_grid, orientation, tr(orientation.label()));
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
                 ui.label(tr("Add a note with"));
                 ui.selectable_value(
                     &mut draft.piano_roll_single_click_adds_note,
@@ -1174,7 +1281,9 @@ mod tests {
             (Export, SaveAs),
             (SaveAs, Save),
             (Export, Consolidate),
+            (Export, Record),
             (Export, Loop),
+            (Export, LoopRecordMode),
             (Export, BrowserBack),
             (Export, BrowserForward),
             (Export, BrowserUp),

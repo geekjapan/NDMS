@@ -5,7 +5,7 @@ use eframe::egui::{
     ViewportClass, ViewportId, pos2, vec2,
 };
 use ndms_session::Command;
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::GridTarget;
 use crate::settings::{Language, Preferences, Shortcut};
@@ -13,11 +13,14 @@ use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, files, mixer};
 
+mod detached_keys;
 mod export;
 pub(crate) use export::ExportForm;
 pub(crate) mod history;
 pub(crate) mod metronome;
 mod project_key;
+#[cfg(test)]
+mod quit_dialog_tests;
 #[cfg(test)]
 mod tap_tempo_tests;
 pub(crate) mod time_ruler;
@@ -43,6 +46,12 @@ impl RecentProject {
             path,
         }
     }
+}
+
+enum QuitChoice {
+    Save,
+    Discard,
+    Cancel,
 }
 
 impl Desktop {
@@ -75,7 +84,15 @@ impl Desktop {
             let clip_docked = self.editor_visible && !workspace.editor.is_floating();
             self.transport(ctx, actions);
             if self.browser_visible {
+                let interactive = self.can_open_browser_project(ctx);
+                self.browser.set_known_projects(
+                    self.recent.iter().map(|entry| entry.path.as_path()),
+                    interactive,
+                );
                 self.browser_panel(ctx, actions);
+                if let Some(path) = self.browser.take_project_open() {
+                    actions.push(Action::OpenBrowserProject(path));
+                }
             }
             if clip_docked {
                 self.clip_dock(ctx, actions);
@@ -95,6 +112,16 @@ impl Desktop {
             }
             self.floating_clip_editor(ctx, actions);
             self.floating_device_editor(ctx, actions);
+            let blocked = self.device_editing_blocked() || self.pending_project_save.is_some();
+            if let Some(workspace) = &self.workspace {
+                self.articulation.show(
+                    ctx,
+                    &workspace.session,
+                    workspace.selected_track(),
+                    blocked,
+                    actions,
+                );
+            }
             if self.show_mixer && self.detached {
                 mixer_visible |= self.mixer_window(ctx, actions);
             }
@@ -102,6 +129,7 @@ impl Desktop {
             self.device_editor.close_window();
             self.welcome(ctx, actions);
         }
+        self.playback.show_mixer_meters(mixer_visible);
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -323,6 +351,13 @@ impl Desktop {
                                 ui.close();
                             }
                         });
+                        if !self.show_welcome
+                            && let Some(workspace) = &self.workspace
+                            && ui.button(tr("Articulation maps…")).clicked()
+                        {
+                            self.articulation.open(&workspace.session, workspace.selected_track());
+                            ui.close();
+                        }
                     });
                     ui.menu_button(tr("Tools"), |ui| {
                         if ui.button(tr("Settings…")).clicked() {
@@ -393,6 +428,18 @@ impl Desktop {
                     if let Some(workspace) = &self.workspace
                         && !self.show_welcome
                     {
+                        ui.menu_button(tr("Transport"), |ui| {
+                            menu(
+                                ui,
+                                tr("Switch MIDI loop recording mode"),
+                                &self.settings.current.label(ctx, Shortcut::LoopRecordMode),
+                                true,
+                                Action::Recording(crate::record::RecordingAction::SetLoopMode {
+                                    replace: !self.recording.loop_record_replace(),
+                                }),
+                                actions,
+                            );
+                        });
                         ui.menu_button(tr("Edit"), |ui| {
                             use crate::arrangement::ClipClipboardAction::*;
                             menu(
@@ -476,8 +523,13 @@ impl Desktop {
                     if let Some(workspace) = &self.workspace
                         && !self.show_welcome
                     {
-                        self.recording
-                            .show(ui, Some(workspace), &self.playback, actions);
+                        self.recording.show(
+                            ui,
+                            Some(workspace),
+                            &self.playback,
+                            &self.settings.current,
+                            actions,
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -629,7 +681,11 @@ impl Desktop {
                                 }
                                 if ui
                                     .add_sized([52.0, 34.0], quiet_button(tr("Stop")))
-                                    .on_hover_text(tr("Stop and rewind"))
+                                    .on_hover_text(format!(
+                                        "{}  ·  {}",
+                                        tr("Stop and rewind"),
+                                        self.settings.current.label(ctx, Shortcut::Stop)
+                                    ))
                                     .clicked()
                                 {
                                     actions.push(Action::Stop);
@@ -812,8 +868,16 @@ impl Desktop {
                             launch.recording_slot = slot;
                         }
                         runtime.connectable &= session_can_start;
-                        self.studio
-                            .show_session(ui, &workspace.session, &runtime, track_menu)
+                        self.studio.show_session_with_layout(
+                            ui,
+                            &workspace.session,
+                            &runtime,
+                            track_menu,
+                            (
+                                self.settings.current.session_grid,
+                                self.settings.current.session_inspector,
+                            ),
+                        )
                     } else {
                         self.studio.show_modular(
                             ui,
@@ -823,6 +887,17 @@ impl Desktop {
                             language,
                         )
                     };
+                    if let Some(orientation) = input.session_grid {
+                        self.settings.current.session_grid = orientation;
+                        ctx.request_repaint();
+                    }
+                    if let Some(visible) = input.session_inspector {
+                        self.settings.current.session_inspector = visible;
+                        ctx.request_repaint();
+                    }
+                    if input.open_mixer {
+                        self.show_mixer = true;
+                    }
                     if let Some((drop, track, scene)) = input.midi_drop {
                         actions.push(Action::ImportMidi(
                             stamp,
@@ -997,26 +1072,31 @@ impl Desktop {
     }
 
     fn browser_panel(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let workspace = self
-            .workspace
-            .as_ref()
-            .expect("sample browser requires a project");
-        egui::SidePanel::left("sample-browser")
-            .exact_width(232.0)
+        let blocked = self.device_editing_blocked();
+        let workspace = self.workspace.as_ref().expect("browser requires a project");
+        let stamp = workspace.session.stamp();
+        let plugins = self.device_editor.browser_plugin_catalog(stamp.generation);
+        let commands = egui::SidePanel::left("sample-browser")
+            .exact_width(270.0)
             .resizable(false)
-            .frame(panel(
-                surface(PANEL, self.settings.preview().classic),
-                10,
-                7,
-            ))
+            .frame(panel(surface(PANEL, self.settings.preview().classic), 4, 7))
             .show(ctx, |ui| {
-                self.browser.show(
+                self.browser.show_with_target(
                     ui,
-                    &workspace.session,
-                    workspace.selected_track(),
+                    crate::browser::BrowserTarget {
+                        session: &workspace.session,
+                        selected_track: workspace.selected_track(),
+                        plugins: &plugins,
+                        master_selected: workspace.arrangement.master_selected,
+                        blocked,
+                    },
                     self.playback.beat,
-                );
-            });
+                )
+            })
+            .inner;
+        if !commands.is_empty() {
+            actions.push(Action::PanelCommands(stamp, commands));
+        }
         if let Some(path) = self.browser.take_midi_open() {
             actions.push(Action::ImportMidi(
                 workspace.session.stamp(),
@@ -1068,11 +1148,16 @@ impl Desktop {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button(tr("Close dock")).clicked() {
                             self.editor_visible = false;
+                            workspace.editor.cancel_gestures();
                         }
                     });
                 });
                 workspace.editor.show_time = self.settings.current.transport_show_time;
                 workspace.editor.grid_settings = self.settings.current.clip_grid;
+                workspace
+                    .editor
+                    .controller_lanes
+                    .clone_from(&self.settings.current.controller_lanes);
                 let commands = workspace.editor.show(
                     ui,
                     &workspace.session,
@@ -1082,6 +1167,10 @@ impl Desktop {
                     self.playback.beat,
                 );
                 self.settings.current.clip_grid = workspace.editor.grid_settings;
+                self.settings
+                    .current
+                    .controller_lanes
+                    .clone_from(&workspace.editor.controller_lanes);
                 if !commands.is_empty() {
                     actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
                 }
@@ -1098,7 +1187,10 @@ impl Desktop {
             return;
         }
         self.read_clip_presses(ctx);
-        let shortcuts = (!self.device_editing_blocked()).then_some(&self.settings.current);
+        let shortcuts = self
+            .detached_keys_available()
+            .then_some(&self.settings.current);
+        let editing = !self.recording.capturing();
         let mut window_actions = Vec::new();
         let workspace = self
             .workspace
@@ -1106,6 +1198,10 @@ impl Desktop {
             .expect("clip editor requires a project");
         workspace.editor.show_time = self.settings.current.transport_show_time;
         workspace.editor.grid_settings = self.settings.current.clip_grid;
+        workspace
+            .editor
+            .controller_lanes
+            .clone_from(&self.settings.current.controller_lanes);
         let commands = workspace.editor.detached(
             ctx,
             &workspace.session,
@@ -1113,14 +1209,22 @@ impl Desktop {
             &workspace.assets,
             workspace.arrangement.selection,
             self.playback.beat,
-            |ctx, editor| {
-                if detached_shortcuts(ctx, shortcuts, &mut window_actions) && editor.grid_available
+            |ctx, editor, before_contents| {
+                if before_contents {
+                    detached_keys::transport(ctx, shortcuts, &mut window_actions);
+                } else if editing
+                    && detached_keys::edits(ctx, shortcuts, &mut window_actions)
+                    && editor.grid_available
                 {
                     ctx.input_mut(|input| editor.grid_settings.shortcut(input));
                 }
             },
         );
         self.settings.current.clip_grid = workspace.editor.grid_settings;
+        self.settings
+            .current
+            .controller_lanes
+            .clone_from(&workspace.editor.controller_lanes);
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
@@ -1215,8 +1319,11 @@ impl Desktop {
             .as_ref()
             .expect("a mixer requires a workspace");
         let selected = mixer_selection(workspace);
-        let mut dock = false;
-        let shortcuts = (!self.device_editing_blocked()).then_some(&self.settings.current);
+        let dock = std::cell::Cell::new(false);
+        let shortcuts = self
+            .detached_keys_available()
+            .then_some(&self.settings.current);
+        let editing = !self.recording.capturing();
         let mut content = |ui: &mut Ui| {
             ui.horizontal(|ui| {
                 ui.add_sized(
@@ -1238,7 +1345,7 @@ impl Desktop {
                     digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0).color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    dock |= ui.add(quiet_button(tr("Dock mixer"))).clicked();
+                    dock.set(ui.add(quiet_button(tr("Dock mixer"))).clicked());
                 });
             });
             take_mixer(
@@ -1278,6 +1385,7 @@ impl Desktop {
                     )
                 });
                 if !close_requested {
+                    detached_keys::transport(ctx, shortcuts, &mut window_actions);
                     egui::CentralPanel::default()
                         .frame(panel(
                             surface(BASE, self.settings.preview().classic),
@@ -1285,12 +1393,14 @@ impl Desktop {
                             10,
                         ))
                         .show(ctx, &mut content);
-                    detached_shortcuts(ctx, shortcuts, &mut window_actions);
+                    if !dock.get() && editing {
+                        detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    }
                 }
                 (close_requested, minimized)
             },
         );
-        if dock || close_requested {
+        if dock.get() || close_requested {
             mixer::cancel_map_gesture(ctx);
             self.detached = false;
             ctx.request_repaint();
@@ -1306,6 +1416,14 @@ impl Desktop {
             ctx.request_repaint_after_for(std::time::Duration::from_millis(32), id);
         }
         visible
+    }
+
+    fn detached_keys_available(&self) -> bool {
+        self.modal.is_none()
+            && self.pending_project_save.is_none()
+            && !self.settings.is_open()
+            && self.after_export.is_none()
+            && !self.exit_approved
     }
 
     pub(super) fn device_editing_blocked(&self) -> bool {
@@ -1325,7 +1443,9 @@ impl Desktop {
             return;
         };
         let blocked = self.device_editing_blocked();
-        let shortcuts = (!blocked).then_some(&self.settings.current);
+        let shortcuts = self
+            .detached_keys_available()
+            .then_some(&self.settings.current);
         let mut commands = Vec::new();
         let mut window_actions = Vec::new();
         self.device_editor.show_window(
@@ -1334,8 +1454,12 @@ impl Desktop {
             self.settings.preview().language,
             blocked,
             &mut commands,
-            |ctx| {
-                detached_shortcuts(ctx, shortcuts, &mut window_actions);
+            |ctx, before_contents| {
+                if before_contents {
+                    detached_keys::transport(ctx, shortcuts, &mut window_actions);
+                } else {
+                    detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                }
             },
         );
         if !commands.is_empty() {
@@ -1399,13 +1523,28 @@ impl Desktop {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         match self.inspector {
-                            Inspector::Selection => inspect_selection(
-                                ui,
-                                workspace,
-                                actions,
-                                &self.settings.current,
-                                language,
-                            ),
+                            Inspector::Selection => {
+                                inspect_selection(
+                                    ui,
+                                    workspace,
+                                    actions,
+                                    &self.settings.current,
+                                    language,
+                                );
+                                if let Some(track) = workspace.selected_track() {
+                                    ui.add_enabled_ui(
+                                        !blocked && self.pending_project_save.is_none(),
+                                        |ui| {
+                                            self.articulation.inspector(
+                                                ui,
+                                                &workspace.session,
+                                                track,
+                                                actions,
+                                            );
+                                        },
+                                    );
+                                }
+                            }
                             Inspector::Project => {
                                 ui.label(strong(workspace.title(), 20.0));
                                 let document = workspace.session.document();
@@ -1886,7 +2025,168 @@ impl Desktop {
         self.mcp.visible = visible;
     }
 
-    fn dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    fn quit_dialog(&self, ctx: &Context, now: Instant, saving: bool) -> Option<QuitChoice> {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
+        let age = self.dirty_since.map_or(0, |since| {
+            now.saturating_duration_since(since).as_secs() / 60
+        });
+        let (question, detail, discard, saving_label) = match language {
+            Language::English => (
+                "Do you really want to quit without saving your changes?",
+                format!(
+                    "unsaved changes · {}",
+                    match age {
+                        0 => "just now".into(),
+                        1..=59 => format!("{age}\u{2009}min"),
+                        _ => format!("{}\u{2009}h {}\u{2009}min", age / 60, age % 60),
+                    }
+                ),
+                "Don't save",
+                "Saving…",
+            ),
+            Language::Japanese => (
+                "変更を保存せずに終了しますか？",
+                format!(
+                    "未保存の変更 · {}",
+                    match age {
+                        0 => "たった今".into(),
+                        1..=59 => format!("{age}分"),
+                        _ => format!("{}時間{}分", age / 60, age % 60),
+                    }
+                ),
+                "保存しない",
+                "保存中…",
+            ),
+        };
+        let title = self
+            .path()
+            .map_or_else(|| tr("Untitled").to_owned(), files::title);
+        let id = egui::Id::new("quit-unsaved-changes");
+        let layer = egui::Modal::default_area(id).layer();
+        let initial_focus = ctx
+            .memory(|memory| memory.top_modal_layer() != Some(layer) || memory.focused().is_none());
+        // Return always saves, even when focus is on the discard control.
+        let mut enter = false;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    enter |= !repeat && *modifiers == egui::Modifiers::NONE;
+                    false
+                } else {
+                    true
+                }
+            })
+        });
+        let result = egui::Modal::new(id).show(ctx, |ui| {
+            ui.set_width(386.0);
+            let close = ui
+                .horizontal(|ui| {
+                    ui.label(strong(tr("Unsaved changes"), 15.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close = ui.add_enabled(!saving, quiet_button("×"));
+                        close.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                !saving,
+                                tr("Close"),
+                            )
+                        });
+                        project_focus(ui, close).clicked()
+                    })
+                    .inner
+                })
+                .inner;
+            ui.label(strong(question, 17.0));
+            ui.horizontal(|ui| {
+                ui.scope(|ui| {
+                    ui.set_max_width(208.0);
+                    ui.add(egui::Label::new(strong(title, 13.0)).truncate());
+                });
+                ui.label(secondary(detail).monospace());
+            });
+            if self.device_editor.has_plugin_editor() {
+                ui.label(secondary(match language {
+                    Language::English => "The open plug-in editor may have unsaved settings.",
+                    Language::Japanese => {
+                        "開いているプラグインエディターに未保存の設定がある場合があります。"
+                    }
+                }));
+            }
+            ui.add_space(9.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                let discard = ui.add_enabled(!saving, quiet_button(discard));
+                let discard = project_focus(ui, discard).clicked();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save = ui.add_enabled(
+                        !saving,
+                        primary_button(if saving { saving_label } else { tr("Save") }),
+                    );
+                    if !saving && initial_focus {
+                        save.request_focus();
+                    }
+                    let save = project_focus(ui, save).clicked();
+                    let cancel = ui.add_enabled(!saving, quiet_button(tr("Cancel")));
+                    let cancel = project_focus(ui, cancel).clicked();
+                    if close || cancel {
+                        Some(QuitChoice::Cancel)
+                    } else if save {
+                        Some(QuitChoice::Save)
+                    } else if discard {
+                        Some(QuitChoice::Discard)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            })
+            .inner
+        });
+        if saving || !result.is_top_modal {
+            return None;
+        }
+        let choice = if !result.any_popup_open
+            && !self.ime_active
+            && !self.ime_input
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            Some(QuitChoice::Cancel)
+        } else if enter && !result.any_popup_open && !self.ime_active && !self.ime_input {
+            Some(QuitChoice::Save)
+        } else {
+            result.inner
+        };
+        if choice.is_some() {
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
+        choice
+    }
+
+    pub(super) fn dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.dialog_at(ctx, actions, Instant::now());
+    }
+
+    fn dialog_at(&mut self, ctx: &Context, actions: &mut Vec<Action>, now: Instant) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.pending_project_save.as_ref().is_some_and(|save| {
+            matches!(save.transition, Some(Transition::Quit))
+                && matches!(save.destination, crate::SaveDestination::WorkingCopy)
+        }) {
+            self.quit_dialog(ctx, now, true);
+            return;
+        }
         if let Some(save) = &mut self.pending_project_save {
             let language = self.settings.preview().language;
             let result = egui::Modal::new("saving-project".into()).show(ctx, |ui| {
@@ -1960,6 +2260,14 @@ impl Desktop {
                     None => self.modal = Some(Modal::ExportBeforeTransition(transition)),
                 }
             }
+            Modal::Changes(Transition::Quit) => match self.quit_dialog(ctx, now, false) {
+                Some(QuitChoice::Save) => {
+                    self.save_project(ctx, Some(Transition::Quit));
+                }
+                Some(QuitChoice::Discard) => self.perform(Transition::Quit, ctx),
+                Some(QuitChoice::Cancel) => {}
+                None => self.modal = Some(Modal::Changes(Transition::Quit)),
+            },
             Modal::Changes(transition) => {
                 enum Decision {
                     Save,
@@ -2163,35 +2471,6 @@ impl Desktop {
             "Export needs a supported audio arrangement"
         }
     }
-}
-
-fn detached_shortcuts(
-    ctx: &Context,
-    prefs: Option<&Preferences>,
-    actions: &mut Vec<Action>,
-) -> bool {
-    let Some(prefs) = prefs else {
-        return false;
-    };
-    if crate::focused_text(ctx).is_some() || egui::Popup::is_any_open(ctx) {
-        return false;
-    }
-    ctx.input_mut(|input| {
-        if !input.focused
-            || input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Ime(_)))
-        {
-            return false;
-        }
-        for (id, action) in crate::WINDOW_SHORTCUTS {
-            if prefs.consume(input, id) {
-                actions.push(action);
-            }
-        }
-        true
-    })
 }
 
 pub(crate) fn pointer_double_click(response: &egui::Response) -> bool {

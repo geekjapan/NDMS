@@ -75,7 +75,10 @@ impl Desktop {
                 return;
             }
             RecorderAction::SetLoopRecordMode { replace } => {
-                let result = self.recording.set_loop_record_mode(replace);
+                let result = self
+                    .recording
+                    .set_loop_record_mode(replace)
+                    .map_err(|_| HostRequestError::Failed);
                 if result.is_ok()
                     && let Some(server) = self.mcp.server.as_mut()
                 {

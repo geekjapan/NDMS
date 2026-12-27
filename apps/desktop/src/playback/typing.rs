@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{Context, Event, Key, Modifiers};
+use eframe::egui::{Context, Event, Id, Key, Modifiers, ViewportId};
 use ndms_engine::LiveMidiEvent;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
@@ -13,13 +13,28 @@ const LOCAL: usize = 0;
 const EDITOR: usize = 1;
 const DETACHED: usize = 2;
 
-pub(crate) struct TypingInput(Vec<(Key, bool)>);
+#[derive(Clone, Default)]
+pub(crate) struct TypingInput {
+    viewport: ViewportId,
+    keys: Vec<(Key, bool)>,
+}
 
 impl TypingInput {
+    pub(crate) fn collect_detached(ctx: &Context) {
+        if let Some(input) = Self::read(ctx) {
+            ctx.data_mut(|data| data.insert_temp(Id::new("ndms.detached-typing"), input));
+        }
+    }
+
+    fn take_detached(ctx: &Context) -> Option<Self> {
+        ctx.data_mut(|data| data.remove_temp(Id::new("ndms.detached-typing")))
+    }
+
     pub(crate) fn read(ctx: &Context) -> Option<Self> {
         if focused_text(ctx).is_some() || eframe::egui::Popup::is_any_open(ctx) {
             return None;
         }
+        let viewport = ctx.viewport_id();
         ctx.input(|input| {
             if !input.focused
                 || input
@@ -29,8 +44,9 @@ impl TypingInput {
             {
                 return None;
             }
-            Some(Self(
-                input
+            Some(Self {
+                viewport,
+                keys: input
                     .events
                     .iter()
                     .filter_map(|event| {
@@ -47,7 +63,7 @@ impl TypingInput {
                         (!pressed || *modifiers == Modifiers::NONE).then_some((*key, *pressed))
                     })
                     .collect(),
-            ))
+            })
         })
     }
 }
@@ -58,6 +74,7 @@ pub(super) struct Typing {
     audition: Option<(usize, u8)>,
     keys: Option<[Key; 17]>,
     holds: [[Option<u8>; 17]; 3],
+    detached_viewport: Option<ViewportId>,
     octave: i8,
     velocity: u8,
 }
@@ -70,6 +87,7 @@ impl Default for Typing {
             audition: None,
             keys: None,
             holds: [[None; 17]; 3],
+            detached_viewport: None,
             octave: 0,
             velocity: 100,
         }
@@ -265,10 +283,7 @@ impl Desktop {
     pub(crate) fn typing_input(&mut self, ctx: &Context) {
         let previous = self.playback.keyboard_pitches();
         let keys = self.settings.current.piano_keys();
-        let detached = self
-            .workspace
-            .as_mut()
-            .and_then(|w| w.editor.take_typing_input());
+        let detached = TypingInput::take_detached(ctx);
         let audition = self
             .workspace
             .as_mut()
@@ -294,17 +309,18 @@ impl Desktop {
         let editor = self
             .device_editor
             .editor_input(ctx, (!typing.armed.is_empty()).then_some(&keys));
-        let local = if available && !self.ime_active && !self.ime_input {
+        let local = if available && detached.is_none() && !self.ime_active && !self.ime_input {
             TypingInput::read(ctx)
         } else {
             None
         };
         let detached = detached.filter(|_| available);
-        for (hand, active) in [
-            (LOCAL, local.is_some()),
-            (DETACHED, detached.is_some()),
-            (EDITOR, editor.is_some()),
-        ] {
+        let viewport = detached.as_ref().map(|input| input.viewport);
+        if typing.detached_viewport != viewport {
+            typing.release(control.as_deref_mut(), DETACHED);
+            typing.detached_viewport = viewport;
+        }
+        for (hand, active) in [(LOCAL, local.is_some()), (EDITOR, editor.is_some())] {
             if !active {
                 typing.release(control.as_deref_mut(), hand);
             }
@@ -316,7 +332,7 @@ impl Desktop {
         };
         for (hand, input) in [(LOCAL, local), (DETACHED, detached)] {
             if let Some(input) = input {
-                for (key, down) in input.0 {
+                for (key, down) in input.keys {
                     if let Some(step) = keys.iter().position(|&k| k == key) {
                         submit(hand, step, down);
                     }
@@ -453,7 +469,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(input.0, [(keys[0], true)]);
+        assert_eq!(input.keys, [(keys[0], true)]);
         typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
         peak(&mut audio, 1);
         assert_eq!(control.pressed_pitches(stamp(&session), 0), 0);

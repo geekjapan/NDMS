@@ -873,3 +873,61 @@ fn editor_split_fades_fit_short_pieces_and_their_existing_stages() {
     assert_eq!(pieces[2]["lengthFrames"], 60);
     assert_eq!(pieces[2]["adsr"]["release"], 0.001);
 }
+
+#[test]
+fn imported_tempo_and_pitch_use_one_validated_undo_and_reject_bad_adjustments() {
+    use ndms_session::AudioImportOptions;
+    let root = Scratch::new();
+    let path = root.0.join("loop.wav");
+    wav(&path);
+    let mut session = session(json!([{"type":0}]));
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    for (bpm, transpose) in [(f64::NAN, 0), (-10., 0), (120., 6), (120., -7)] {
+        assert!(
+            session
+                .import_selected_audio(
+                    before,
+                    track,
+                    0.,
+                    &root.0,
+                    &path,
+                    AudioImportOptions {
+                        name: None,
+                        warp_bpm: Some(bpm),
+                        transpose
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), before);
+        assert_eq!(session.document().sample_files().count(), 0);
+    }
+    let applied = session
+        .import_selected_audio(
+            before,
+            track,
+            0.,
+            &root.0,
+            &path,
+            AudioImportOptions {
+                name: Some("Shifted"),
+                warp_bpm: Some(119.6),
+                transpose: -6,
+            },
+        )
+        .unwrap();
+    let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["pitchSemitones"], -6);
+    assert_eq!(clip["warpEnabled"], 1);
+    assert_eq!(clip["warpMode"], 3);
+    assert_eq!(clip["warpBeats"], 2.0);
+    assert_eq!(
+        clip["warpMarkers"],
+        json!([{"beat":0.,"src":0.},{"beat":2.,"src":48000.}])
+    );
+    assert_eq!(applied.revision, before.revision + 1);
+    session.undo(applied).unwrap();
+    assert_eq!(session.document().sample_files().count(), 0);
+    assert!(session.clip_id(track, ClipKind::Audio, 0).is_none());
+}

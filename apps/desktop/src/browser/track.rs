@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Button, ComboBox, Ui};
+use ndms_session::{Command, RecordInput, Stamp, TrackId};
+use serde_json::Value;
+
+use super::BrowserTarget;
+use crate::theme;
+
+#[derive(Default)]
+pub(super) struct State {
+    name: Option<(Stamp, TrackId, String)>,
+}
+
+impl State {
+    pub(super) fn show(&mut self, ui: &mut Ui, target: &BrowserTarget<'_>) -> Vec<Command> {
+        let session = target.session;
+        let stamp = session.stamp();
+        let manifest = session.document().manifest();
+        ui.label(theme::strong("Track inspector", 15.0));
+        let mut commands = Vec::new();
+        let Some((track, index)) = target
+            .selected_track
+            .and_then(|track| session.track_index(track).map(|index| (track, index)))
+        else {
+            self.name = None;
+            if target.master_selected {
+                ui.label(track_name(&manifest["master"], "Master"));
+            } else {
+                ui.label(theme::secondary("Select a track to inspect it."));
+            }
+            return commands;
+        };
+
+        let tracks = manifest["tracks"]
+            .as_array()
+            .expect("selected track has a row");
+        let node = &tracks[index];
+        let kind = node["type"].as_u64().unwrap_or(0);
+        if self
+            .name
+            .as_ref()
+            .is_none_or(|(saved, owner, _)| *saved != stamp || *owner != track)
+        {
+            self.name = Some((
+                stamp,
+                track,
+                node["name"].as_str().unwrap_or_default().to_owned(),
+            ));
+        }
+        let (_, _, name) = self.name.as_mut().expect("track name has an owner");
+        ui.label(theme::secondary(match kind {
+            0 => "Audio track",
+            1 => "Instrument track",
+            2 => "Return track",
+            3 => "Group track",
+            _ => "Track",
+        }));
+        egui::ScrollArea::vertical()
+            .id_salt(("browser track", track))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!target.blocked, |ui| {
+                    let label = ui.label("Track name");
+                    theme::text_edit(
+                        ui,
+                        egui::TextEdit::singleline(name)
+                            .id_salt(("browser track name", track))
+                            .hint_text(format!("Track {}", index + 1))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                    let can_rename = !name.trim().is_empty()
+                        && name.trim() != node["name"].as_str().unwrap_or_default();
+                    if ui.add_enabled(can_rename, Button::new("Rename")).clicked() {
+                        commands.push(Command::RenameTrack {
+                            track,
+                            name: name.trim().to_owned(),
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (field, label) in [("mute", "Mute"), ("solo", "Solo"), ("armed", "Arm")]
+                        {
+                            if (field == "solo" && kind == 2) || (field == "armed" && kind > 1) {
+                                continue;
+                            }
+                            let mut value = node[field].as_bool().unwrap_or(false);
+                            if ui.checkbox(&mut value, label).changed() {
+                                commands.push(match field {
+                                    "mute" => Command::SetMute { track, value },
+                                    "solo" => Command::SetSolo { track, value },
+                                    _ => Command::SetArmed { track, value },
+                                });
+                            }
+                        }
+                    });
+
+                    ui.label("Color");
+                    let saved = node["colorIndex"].as_i64().unwrap_or(-1);
+                    let display = if saved < 0 { index } else { saved as usize };
+                    ComboBox::from_id_salt("browser track color")
+                        .selected_text(if saved < 0 {
+                            "Automatic".into()
+                        } else {
+                            format!("Color {}", saved + 1)
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(saved < 0, "Automatic").clicked() {
+                                commands.push(Command::SetTrackColor {
+                                    track,
+                                    color_index: -1,
+                                });
+                            }
+                            for (index, label) in [
+                                "Teal", "Blue", "Violet", "Rose", "Peach", "Olive", "Sky", "Green",
+                                "Coral",
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                if ui
+                                    .selectable_label(
+                                        display == index && saved >= 0,
+                                        egui::RichText::new(label).color(theme::track_color(index)),
+                                    )
+                                    .clicked()
+                                {
+                                    commands.push(Command::SetTrackColor {
+                                        track,
+                                        color_index: index as i32,
+                                    });
+                                }
+                            }
+                        });
+
+                    if kind == 0 {
+                        audio_input(ui, target, track, index, tracks, &mut commands);
+                    }
+                    if kind == 1 {
+                        midi_input(ui, target, track, index, tracks, &mut commands);
+                    }
+                });
+            });
+        commands
+    }
+}
+
+fn track_name<'a>(node: &'a Value, fallback: &'a str) -> &'a str {
+    node["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(fallback)
+}
+
+fn audio_input(
+    ui: &mut Ui,
+    target: &BrowserTarget<'_>,
+    track: TrackId,
+    index: usize,
+    tracks: &[Value],
+    commands: &mut Vec<Command>,
+) {
+    let node = &tracks[index];
+    let source = node["recordInput"]
+        .as_i64()
+        .or_else(|| node["recordInput"].is_null().then_some(0));
+    let source_track = source
+        .filter(|&source| source >= 2)
+        .and_then(|source| usize::try_from(source - 2).ok())
+        .filter(|&source| source != index)
+        .and_then(|source| tracks.get(source));
+    let caption = match source {
+        Some(0) => "Hardware channels",
+        Some(-1) => "Master output",
+        Some(recorded) if recorded >= 2 => source_track.map_or("Unavailable track", |track| {
+            track_name(track, "Track output")
+        }),
+        _ => "Unavailable input",
+    };
+    ui.label("Record input");
+    ComboBox::from_id_salt("browser record input")
+        .selected_text(caption)
+        .truncate()
+        .show_ui(ui, |ui| {
+            for (value, label, input) in [
+                (0, "Hardware channels", RecordInput::SavedHardware),
+                (-1, "Master output", RecordInput::Master),
+            ] {
+                if ui.selectable_label(source == Some(value), label).clicked() {
+                    commands.push(Command::SetTrackRecordInput { track, input });
+                }
+            }
+            for (row, source_track) in tracks.iter().enumerate().filter(|(row, _)| *row != index) {
+                let fallback = format!("Track {}", row + 1);
+                if ui
+                    .selectable_label(
+                        source == Some(row as i64 + 2),
+                        track_name(source_track, &fallback),
+                    )
+                    .clicked()
+                    && let Some(source) = target.session.track_id(row)
+                {
+                    commands.push(Command::SetTrackRecordInput {
+                        track,
+                        input: RecordInput::Track { track: source },
+                    });
+                }
+            }
+        });
+    if source == Some(0) || source_track.is_some() {
+        let mut value = node["monitor"].as_bool().unwrap_or(false);
+        if ui.checkbox(&mut value, "Monitor on record").changed() {
+            commands.push(Command::SetInputMonitor { track, value });
+        }
+    }
+}
+
+fn midi_input(
+    ui: &mut Ui,
+    target: &BrowserTarget<'_>,
+    track: TrackId,
+    index: usize,
+    tracks: &[Value],
+    commands: &mut Vec<Command>,
+) {
+    let node = &tracks[index];
+    let mut sources: Vec<_> = if let Some(rows) = node["midiFromTracks"].as_array() {
+        rows.iter()
+            .filter_map(|row| {
+                row.as_u64()
+                    .and_then(|row| target.session.track_id(row as usize))
+            })
+            .collect()
+    } else {
+        node["midiFrom"]
+            .as_u64()
+            .and_then(|row| target.session.track_id(row as usize))
+            .into_iter()
+            .collect()
+    };
+    ui.label("MIDI from");
+    ComboBox::from_id_salt("browser MIDI input")
+        .selected_text(if sources.is_empty() {
+            "None".into()
+        } else {
+            format!("{} tracks", sources.len())
+        })
+        .show_ui(ui, |ui| {
+            for (row, source) in tracks
+                .iter()
+                .enumerate()
+                .filter(|(row, node)| *row != index && node["type"] == 1)
+            {
+                let Some(id) = target.session.track_id(row) else {
+                    continue;
+                };
+                let mut selected = sources.contains(&id);
+                let fallback = format!("Track {}", row + 1);
+                if ui
+                    .checkbox(&mut selected, track_name(source, &fallback))
+                    .changed()
+                {
+                    if selected {
+                        sources.push(id);
+                    } else {
+                        sources.retain(|&source| source != id);
+                    }
+                    commands.push(Command::SetTrackMidiSources {
+                        track,
+                        sources: sources.clone(),
+                    });
+                }
+            }
+        });
+}

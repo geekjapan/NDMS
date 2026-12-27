@@ -421,7 +421,7 @@ pub(crate) fn controller(
     }
     let index = items(&original["controllers"]).iter().position(|curve| {
         curve["ctl"].as_u64() == Some(u64::from(number))
-            && curve["channel"].as_u64().unwrap_or(1) == 1
+            && matches!(curve["channel"].as_u64(), None | Some(0 | 1))
     });
     let clip = edit.clip_mut(pos)?;
     if index.is_none() && value.is_none() {

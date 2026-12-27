@@ -43,14 +43,20 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.frame_with_modifiers(events, Modifiers::NONE)
+    }
+
+    fn frame_with_modifiers(&mut self, events: Vec<Event>, modifiers: Modifiers) -> FullOutput {
         self.ctx.run(
             RawInput {
                 events,
+                modifiers,
                 screen_rect: Some(SCREEN),
                 ..Default::default()
             },
             |ctx| {
                 let mut actions = Vec::new();
+                self.app.shortcuts(ctx, &mut actions);
                 self.app.draw(ctx, &mut actions);
                 for action in actions {
                     self.app.dispatch(action, ctx);
@@ -385,3 +391,6 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
 
 #[path = "meter_track/tests.rs"]
 mod meter_track;
+
+#[path = "track_order_tests.rs"]
+mod track_order_tests;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod articulation;
 mod assets;
 mod audio_analysis;
 pub use audio_analysis::{AudioAnalysisEdit, AudioAnalysisReceipt, AudioClipAnalysis};
@@ -103,6 +104,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const UNDO_LIMIT: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioImportOptions<'a> {
+    pub name: Option<&'a str>,
+    pub warp_bpm: Option<f64>,
+    pub transpose: i8,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -737,7 +745,14 @@ impl ProjectSession {
         staging_root: &Path,
         wav_path: &Path,
     ) -> Result<Stamp, SessionError> {
-        self.import_selected_audio(expected, track, start_beat, staging_root, wav_path, None)
+        self.import_selected_audio(
+            expected,
+            track,
+            start_beat,
+            staging_root,
+            wav_path,
+            AudioImportOptions::default(),
+        )
     }
 
     pub fn import_audio_named(
@@ -755,21 +770,36 @@ impl ProjectSession {
             start_beat,
             staging_root,
             wav_path,
-            Some(name),
+            AudioImportOptions {
+                name: Some(name),
+                ..Default::default()
+            },
         )
     }
 
-    fn import_selected_audio(
+    pub fn import_selected_audio(
         &mut self,
         expected: Stamp,
         track: TrackId,
         start_beat: f64,
         staging_root: &Path,
         wav_path: &Path,
-        name: Option<&str>,
+        options: AudioImportOptions<'_>,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         edit::validate_position(start_beat)?;
+        let AudioImportOptions {
+            name,
+            warp_bpm,
+            transpose,
+        } = options;
+        if warp_bpm.is_some_and(|bpm| !bpm.is_finite() || bpm <= 0.0)
+            || !(-6..=5).contains(&transpose)
+        {
+            return Err(SessionError::InvalidEdit(
+                "invalid automatic tempo or key adjustment",
+            ));
+        }
         if let Some(name) = name {
             edit::validate_name(name)?;
         }
@@ -790,6 +820,22 @@ impl ProjectSession {
             let mut clip = serde_json::json!({"sample":sample,"startBeat":start_beat,"active":true,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
             if let Some(name) = name {
                 clip["name"] = serde_json::json!(name);
+            }
+            if transpose != 0 {
+                clip["pitchSemitones"] = serde_json::json!(transpose);
+            }
+            if let Some(bpm) = warp_bpm {
+                let frames = reader.len() as f64;
+                let beats = (frames / f64::from(reader.sample_rate()) * bpm / 60.0).round().max(1.0);
+                let warp = ClipWarp {
+                    beats,
+                    markers: vec![
+                        WarpMarker { beat: 0.0, source_frame: 0.0 },
+                        WarpMarker { beat: beats, source_frame: frames },
+                    ],
+                };
+                clip["warpMode"] = serde_json::json!(ClipWarpMode::Complex as u8);
+                clip_edit::set_warp(&mut clip, Some(&warp), Some(reader.len() as u64))?;
             }
             candidate.insert_clip(track, ClipKind::Audio, clip)
         }, false)?;

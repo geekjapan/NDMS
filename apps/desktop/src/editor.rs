@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Piano-roll selection adapted from PianoRollView.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
+pub(crate) mod articulation;
 mod fold;
 mod lanes;
 mod pattern;
@@ -10,6 +11,7 @@ mod warp;
 use std::collections::BTreeSet;
 
 use fold::{FoldPads, PitchRows, black_key};
+pub(crate) use lanes::controller::Preferences as ControllerLanePreferences;
 
 use eframe::egui::{
     self, Align2, Context, DragValue, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -24,7 +26,6 @@ use crate::arrangement::{
     midi_loop,
 };
 use crate::edit_grid::{EditGrid, GridSettings, GridTarget, PhraseBars};
-use crate::playback::TypingInput;
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::*;
 
@@ -63,15 +64,17 @@ pub(crate) struct Editor {
     pub(crate) grid_settings: GridSettings,
     pub(crate) grid_available: bool,
     scale_highlight: bool,
+    articulation_colours: bool,
+    articulation_menu_stamp: Option<Stamp>,
     pattern: pattern::Pattern,
     floating: bool,
-    typing_input: Option<TypingInput>,
     pub(crate) pressed_pitches: u128,
     pub(crate) single_click_adds_note: bool,
     pub(crate) label_all_notes: bool,
     pub(crate) show_time: bool,
     page: Page,
     lanes: lanes::Lanes,
+    pub(crate) controller_lanes: ControllerLanePreferences,
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
     tools: tools::Tools,
@@ -160,22 +163,18 @@ impl Editor {
         self.pattern.audition.take()
     }
 
-    pub(crate) fn take_typing_input(&mut self) -> Option<TypingInput> {
-        self.typing_input.take()
-    }
-
     pub(crate) fn reject_duplicate(&mut self) {
         if self.note_copy.take().is_some() {
             self.duplicate_feedback = Some(DUPLICATE_UNCONFIRMED);
         }
     }
 
-    fn cancel_gestures(&mut self) {
+    pub(crate) fn cancel_gestures(&mut self) {
         self.note_press = None;
         self.drag = None;
         self.warp_drag = None;
         self.tools.cancel();
-        self.lanes.cancel_range_gesture();
+        self.lanes.cancel_gestures();
     }
 
     pub(crate) fn show(
@@ -207,7 +206,7 @@ impl Editor {
         assets: &Assets,
         selection: Option<Selection>,
         position: f64,
-        mut shortcuts: impl FnMut(&Context, &mut Self),
+        mut shortcuts: impl FnMut(&Context, &mut Self, bool),
     ) -> Vec<Command> {
         if !self.floating {
             return Vec::new();
@@ -222,6 +221,11 @@ impl Editor {
                 .with_inner_size([685.0, 280.0])
                 .with_min_inner_size([390.0, 180.0]),
             |ctx, class| {
+                if class != egui::ViewportClass::Embedded
+                    && !ctx.input(|input| input.viewport().close_requested())
+                {
+                    shortcuts(ctx, self, true);
+                }
                 let content = |ui: &mut Ui| {
                     dock = ui.button("Dock clip editor").clicked();
                     if !dock {
@@ -240,15 +244,13 @@ impl Editor {
                 } else {
                     egui::CentralPanel::default().show(ctx, content);
                     if !dock {
-                        shortcuts(ctx, self);
-                        self.typing_input = TypingInput::read(ctx);
+                        shortcuts(ctx, self, false);
                     }
                 }
             },
         );
         if !open || dock {
             self.floating = false;
-            self.typing_input = None;
             self.cancel_gestures();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return Vec::new();
@@ -355,6 +357,7 @@ impl Editor {
         }
         let mut commands = Vec::new();
         ui.push_id(id, |ui| {
+            let previous_page = self.page;
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(format!("{} / {}", track.title, clip.title)));
                 ui.separator();
@@ -368,6 +371,15 @@ impl Editor {
                     ui.selectable_value(&mut self.page, Page::Expression, "MPE & CC");
                 }
                 ui.selectable_value(&mut self.page, Page::Automation, "Automation");
+                if midi
+                    && self.page == Page::Clip
+                    && ui
+                        .toggle_value(&mut self.controller_lanes.roll_open, "Lanes")
+                        .on_hover_text("Show or hide the controller lanes")
+                        .changed()
+                {
+                    self.lanes.cancel_gestures();
+                }
                 if !self.floating
                     && ui
                         .button("Float")
@@ -377,6 +389,9 @@ impl Editor {
                     self.floating = true;
                 }
             });
+            if previous_page != self.page {
+                self.lanes.cancel_gestures();
+            }
             if self.page != Page::Clip || !midi {
                 self.tools.cancel();
                 self.note_press = None;
@@ -409,6 +424,14 @@ impl Editor {
                         .note
                         .map(|id| (id, &target.data["notes"][self.note_index]));
                     self.lanes.expression(ui, target, note, &mut commands);
+                    self.lanes.controllers(
+                        ui,
+                        target,
+                        &mut self.controller_lanes,
+                        None,
+                        position,
+                        &mut commands,
+                    );
                 }
                 Page::Automation => self.lanes.automation(ui, target, &mut commands),
             }
@@ -520,66 +543,84 @@ impl Editor {
         let mut requested_fold = folded;
         let mut add_note = false;
         let mut duplicate = false;
-        ui.horizontal_wrapped(|ui| {
+        let compact_tools = self.controller_lanes.roll_open
+            && ui.available_width() < 700.0
+            && ui.available_height() < 350.0;
+        let mut toolbar = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
             if ui.button("Octave −").clicked() {
-                self.high = self.high.saturating_sub(12);
+                editor.high = editor.high.saturating_sub(12);
             }
             if ui.button("Octave +").clicked() {
-                self.high = self.high.saturating_add(12).min(127);
+                editor.high = editor.high.saturating_add(12).min(127);
             }
-            self.grid_settings.control(
+            editor.grid_settings.control(
                 ui,
-                if self.zoom > 0.0 {
-                    self.zoom
+                if editor.zoom > 0.0 {
+                    editor.zoom
                 } else {
                     f64::from(ui.available_width()) / length
                 },
                 target
                     .song
                     .meter
-                    .at_beat(target.clip.start + self.first)
+                    .at_beat(target.clip.start + editor.first)
                     .marker
                     .beats_per_bar(),
                 true,
             );
-            ui.add_enabled_ui(self.drag.is_none(), |ui| {
-                ui.toggle_value(&mut self.scale_highlight, "C major")
+            ui.add_enabled_ui(editor.drag.is_none(), |ui| {
+                ui.toggle_value(&mut editor.scale_highlight, "C major")
                     .on_hover_text("Highlight the notes of C major");
                 ui.toggle_value(&mut requested_fold, "Fold").on_hover_text(
                     "Show scale pitches or drum pads and keep every pitch used in the clip",
                 );
             });
             if ui.button("Fit").clicked() {
-                self.zoom = 0.0;
-                self.first = 0.0;
+                editor.zoom = 0.0;
+                editor.first = 0.0;
             }
             if ui
                 .button("−")
                 .on_hover_text("Zoom out piano roll")
                 .clicked()
             {
-                self.zoom *= 0.7;
+                editor.zoom *= 0.7;
             }
             if ui.button("+").on_hover_text("Zoom in piano roll").clicked() {
-                self.zoom *= 1.45;
+                editor.zoom *= 1.45;
             }
             add_note = ui.button("Add note").clicked();
             duplicate = ui
                 .add_enabled(
-                    self.note.is_some() && self.drag.is_none(),
-                    egui::Button::new(if self.selected_notes.len() > 1 {
-                        "Duplicate notes"
-                    } else {
-                        "Duplicate note"
-                    }),
+                    editor.note.is_some() && editor.drag.is_none(),
+                    egui::Button::new("Duplicate notes"),
                 )
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
-            ui.menu_button("Clip", |ui| self.midi_properties(ui, target, out));
-            ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
-                self.tools.palette(ui, using_secondary);
+            if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
+                ui.menu_button("Display", |ui| {
+                    ui.checkbox(&mut editor.articulation_colours, "Colour by articulation");
+                });
+            }
+            ui.menu_button("Clip", |ui| editor.midi_properties(ui, target, out));
+            ui.add_enabled_ui(editor.drag.is_none() && !editor.tools.active(), |ui| {
+                editor.tools.palette(ui, using_secondary);
             });
-        });
+        };
+        if compact_tools {
+            ui.horizontal(|ui| {
+                ui.menu_button("Piano roll tools", |ui| {
+                    ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
+                });
+                if self.note.is_some() {
+                    ui.menu_button("Note properties", |ui| {
+                        self.note_properties(ui, target, out)
+                    });
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
+        }
         let fold_shortcut = self.drag.is_none()
             && !self.tools.active()
             && ui.memory(|memory| memory.has_focus(ui.id().with("piano-roll-grid")))
@@ -611,9 +652,9 @@ impl Editor {
         if add_note {
             out.push(self.create_note(target, self.anchor, insertion));
         }
-        if self.note.is_some() {
+        if !compact_tools && self.note.is_some() {
             self.note_properties(ui, target, out);
-        } else {
+        } else if !compact_tools {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(if self.single_click_adds_note {
@@ -626,7 +667,15 @@ impl Editor {
         if let Some(message) = self.duplicate_feedback {
             ui.label(secondary(message));
         }
-        let height = ui.available_height().clamp(82.0, 520.0);
+        let available = ui.available_height();
+        let height = if self.controller_lanes.roll_open {
+            // The lanes scroll independently, leaving enough room for the notes in a short dock.
+            (available * 0.6)
+                .clamp(56.0, 520.0)
+                .min((available - 65.0).max(44.0))
+        } else {
+            available.clamp(82.0, 520.0)
+        };
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let response = ui.interact(area, grid_id, Sense::click_and_drag());
         let controls_available = !egui::Popup::is_any_open(ui.ctx())
@@ -816,6 +865,21 @@ impl Editor {
             body.vline(grid.x(cursor), canvas.y_range(), Stroke::new(1.0, AMBER));
         }
 
+        if self.controller_lanes.roll_open {
+            self.lanes.controllers(
+                ui,
+                target,
+                &mut self.controller_lanes,
+                Some(lanes::controller::TimeView {
+                    first: grid.first,
+                    zoom: grid.zoom,
+                    gutter,
+                }),
+                position,
+                out,
+            );
+        }
+
         let button = egui::PointerButton::Primary;
         let clicked = !cancelled && response.clicked_by(button);
         let drag_started = !cancelled && response.drag_started_by(button);
@@ -837,6 +901,12 @@ impl Editor {
         let mut hit = None;
         let color = track_color(target.track.color).gamma_multiply(0.8);
         let note_mutes = self.tools.note_mutes(target);
+        let map = &target.track_data["articulationMap"];
+        let entries: std::collections::BTreeMap<_, _> = array(&map["articulations"])
+            .iter()
+            .filter_map(|entry| Some((entry["id"].as_u64()?, entry)))
+            .filter(|(_, entry)| articulation::enabled(entry))
+            .collect();
         for (index, note) in notes.iter().enumerate() {
             let pitch = note.pitch as u8;
             if !grid.visible_pitch(pitch)
@@ -857,6 +927,15 @@ impl Editor {
                 marquee_hits.push(id);
             }
             let selected = id.is_some_and(|id| self.selected_notes.contains(id));
+            let art_id = target.data["notes"][index]["articulation"]
+                .as_u64()
+                .unwrap_or(0);
+            let display_id = if art_id == 0 {
+                map["defaultArticulationId"].as_u64().unwrap_or(0)
+            } else {
+                art_id
+            };
+            let articulation = entries.get(&display_id);
             body.rect_filled(
                 rect,
                 2.0,
@@ -864,13 +943,44 @@ impl Editor {
                     AMBER
                 } else if note_mutes.get(index) == Some(&true) {
                     MUTED
+                } else if self.articulation_colours {
+                    articulation.map_or(color, |entry| articulation::swatch(entry))
                 } else {
                     color
                 },
             );
+            if art_id != 0 && articulation.is_none() {
+                body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
+            }
             if selected && self.selected_notes.len() > 1 && index == self.note_index {
                 body.rect_stroke(rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
             }
+        }
+        if !map.is_null() && !self.tools.active() {
+            let open = if response.secondary_clicked() {
+                let note = hit.filter(|_| !cancelled);
+                if let Some((index, _)) = note {
+                    self.pick_note(target, index, false);
+                    self.articulation_menu_stamp = Some(target.session.stamp());
+                }
+                Some(egui::SetOpenCommand::Bool(note.is_some()))
+            } else if clicked || self.articulation_menu_stamp != Some(target.session.stamp()) {
+                Some(egui::SetOpenCommand::Bool(false))
+            } else {
+                None
+            };
+            egui::Popup::context_menu(&response)
+                .open_memory(open)
+                .show(|ui| {
+                    ui.menu_button("Articulation", |ui| {
+                        self.articulation_choices(
+                            ui,
+                            map,
+                            target.data["notes"][self.note_index]["articulation"].as_u64(),
+                            out,
+                        );
+                    });
+                });
         }
         if !cancelled && self.note_tools(ui, &response, &body, target, grid, using_secondary, out) {
             return;
@@ -1394,43 +1504,61 @@ impl Editor {
                         velocity: value,
                     });
                 }
-                let art = data["articulation"].as_u64().unwrap_or(0);
-                let entries = array(&target.track_data["articulationMap"]["articulations"]);
-                if !entries.is_empty() {
-                    let title = entries
-                        .iter()
-                        .find(|entry| entry["id"].as_u64() == Some(art))
-                        .and_then(|entry| entry["name"].as_str())
-                        .unwrap_or("Articulation");
+                let art = data["articulation"].as_u64();
+                let map = &target.track_data["articulationMap"];
+                if !array(&map["articulations"]).is_empty() || art.is_some_and(|id| id != 0) {
+                    let id = art.unwrap_or(0);
+                    let label = if id == 0 {
+                        "Default"
+                    } else {
+                        array(&map["articulations"])
+                            .iter()
+                            .find(|entry| {
+                                entry["id"].as_u64() == Some(id) && articulation::enabled(entry)
+                            })
+                            .and_then(|entry| entry["name"].as_str())
+                            .unwrap_or("Missing articulation")
+                    };
                     egui::ComboBox::from_id_salt("articulation")
-                        .selected_text(title)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(art == 0, "No articulation").clicked() {
-                                out.push(Command::SetNoteArticulation {
-                                    note,
-                                    articulation: None,
-                                });
-                            }
-                            for entry in entries {
-                                if let Some(id) =
-                                    entry["id"].as_u64().and_then(|id| u32::try_from(id).ok())
-                                    && ui
-                                        .selectable_label(
-                                            u64::from(id) == art,
-                                            entry["name"].as_str().unwrap_or("Articulation"),
-                                        )
-                                        .clicked()
-                                {
-                                    out.push(Command::SetNoteArticulation {
-                                        note,
-                                        articulation: Some(id),
-                                    });
-                                }
-                            }
-                        });
+                        .selected_text(label)
+                        .show_ui(ui, |ui| self.articulation_choices(ui, map, art, out));
                 }
             })
         });
+    }
+
+    fn articulation_choices(
+        &self,
+        ui: &mut Ui,
+        map: &Value,
+        current: Option<u64>,
+        out: &mut Vec<Command>,
+    ) {
+        let choices = std::iter::once((None, "Default")).chain(
+            array(&map["articulations"])
+                .iter()
+                .filter(|entry| articulation::enabled(entry))
+                .filter_map(|entry| {
+                    Some((
+                        Some(u32::try_from(entry["id"].as_u64()?).ok()?),
+                        entry["name"].as_str().unwrap_or("Articulation"),
+                    ))
+                }),
+        );
+        for (id, label) in choices {
+            if ui
+                .selectable_label(current.filter(|id| *id != 0) == id.map(u64::from), label)
+                .clicked()
+            {
+                out.extend(self.selected_notes.iter().copied().map(|note| {
+                    Command::SetNoteArticulation {
+                        note,
+                        articulation: id,
+                    }
+                }));
+                ui.close();
+            }
+        }
     }
 
     fn midi_properties(&self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
@@ -2260,6 +2388,7 @@ mod tests {
     use ndms_session::ClipKind;
     use serde_json::json;
 
+    mod articulation;
     mod multiselect;
     mod pattern;
     mod pressed;
@@ -3617,7 +3746,7 @@ mod tests {
                                 &assets,
                                 arrangement.selection,
                                 0.0,
-                                |_, _| {}
+                                |_, _, _| {}
                             )
                             .is_empty()
                     );

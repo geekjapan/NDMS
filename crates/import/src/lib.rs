@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod codec;
+mod facts;
+mod measure;
 mod stage;
 mod tempo;
 mod waveform;
@@ -9,6 +11,10 @@ use std::{fmt, io};
 
 pub use codec::{
     AudioMetadata, DecodedAudio, InputFormat, Preview, decode, decode_file, decode_with_metadata,
+};
+pub use facts::{SampleFactSource, SampleFacts, SampleKey, SampleKeyMode, SampleKind};
+pub use measure::{
+    SampleMeasurements, SampleSummary, inspect_sample, measure_sample, sample_analysis_frames,
 };
 pub use stage::{ImportJob, StagedImport, stage_import};
 pub use tempo::{detect_tempo, detect_warp};

@@ -19,7 +19,12 @@ pub(super) struct Preferences {
     pub(super) recent: Vec<PathBuf>,
     pub(super) favorites_only: bool,
     pub(super) show_waveform: Option<bool>,
+    pub(super) warp_loops: Option<bool>,
+    pub(super) match_key: bool,
     pub(super) presets: Vec<Preset>,
+    pub(super) devices: super::devices::Preferences,
+    pub(super) projects_folder: Option<PathBuf>,
+    pub(super) projects_sort: super::projects::SortOrder,
 }
 
 impl Preferences {

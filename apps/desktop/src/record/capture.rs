@@ -1642,6 +1642,141 @@ mod tests {
     }
 
     #[test]
+    fn f0700_desktop_mode_action_replaces_only_from_the_next_transport_wrap() {
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_midi::{MidiEvent, MidiEventKind};
+        use ndms_project::ProjectDocument;
+
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120, "loopOn": true},
+                "tracks": [{"type": 1, "armed": true, "midiClips": [{
+                    "startBeat": 0.0, "lengthBeats": 4.0,
+                    "notes": [{"pitch": 36, "start": 0.0, "length": 0.25, "velocity": 0.8}]
+                }]}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(Some(root.path()), Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let origin = Origin::from_session(session);
+        let rate = 48_000;
+        let pass = 96_000;
+        let span = range(
+            &session.playback_tempo().unwrap(),
+            rate,
+            0.0,
+            &Settings::default(),
+            &session.document().manifest()["transport"],
+        )
+        .unwrap();
+        let (mut input, recorder) = open(
+            root.path(),
+            RecordingConfig {
+                generation: origin.stamp.generation,
+                sample_rate: rate,
+                start_frame: span.start,
+                punch_in: span.punch_in,
+                punch_out: span.punch_out,
+                loop_frames: span.loop_frames,
+                project_loop: span.project_loop,
+                audio_queue_frames: 0,
+                event_queue_capacity: 32,
+                audio: vec![],
+                midi: vec![MidiRoute {
+                    track: 0,
+                    mode: MidiMode::Overdub,
+                }],
+                session_slots: false,
+            },
+            origin.manual_bpm,
+        )
+        .unwrap();
+        let generation = origin.stamp.generation;
+        app.recording.phase = super::super::Phase::Capturing(Box::new(Capture {
+            origin,
+            recorder,
+            input: None,
+            bus: None,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            midi: None,
+            rate,
+            span,
+            arrangement_beat: Some(0.0),
+            delay: 0,
+            now: pass + 100,
+            stop: None,
+            report: CaptureReport::default(),
+            session: None,
+            monitoring: false,
+        }));
+        app.dispatch(
+            Action::Recording(super::super::RecordingAction::SetLoopMode { replace: true }),
+            &ctx,
+        );
+        assert!(app.recording.loop_record_replace());
+
+        let events = [(10_000, 60), (pass + 10_000, 61), (2 * pass + 10_000, 62)]
+            .into_iter()
+            .flat_map(|(position, pitch)| {
+                let event = |offset, kind| MidiEvent {
+                    frame_offset: (position + offset) as u32,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind,
+                };
+                let note_id = u64::from(pitch);
+                [
+                    event(
+                        0,
+                        MidiEventKind::NoteOn {
+                            note_id,
+                            pitch,
+                            velocity: 0.8,
+                        },
+                    ),
+                    event(
+                        1_000,
+                        MidiEventKind::NoteOff {
+                            note_id,
+                            pitch,
+                            velocity: 0,
+                        },
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(input.midi.push(generation, 0, &events), events.len());
+
+        let super::super::Phase::Capturing(mut capture) = std::mem::take(&mut app.recording.phase)
+        else {
+            panic!("capture should remain active")
+        };
+        capture.now = 4 * pass;
+        capture.request_stop();
+        assert!(capture.tick());
+        let finished = capture.stop_streams().finish();
+        let take = finished.recording.unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let path = root.path().join("desktop-loop.nota");
+        take.commit(session, session.stamp(), &path).unwrap();
+        let document = ProjectDocument::open(&path).unwrap();
+        let notes = document.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        let mut pitches = notes
+            .iter()
+            .map(|note| note["pitch"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        pitches.sort_unstable();
+        assert_eq!(pitches, [36, 62]);
+    }
+
+    #[test]
     fn arrangement_capture_clock_uses_the_project_loop() {
         let tempo = TempoMap::constant(120.0).unwrap();
         let settings = Settings::default();

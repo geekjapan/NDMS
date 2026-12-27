@@ -213,10 +213,33 @@ fn f0366_arrangement_and_session_headers_share_add_after_and_recent() {
     ui.app.dispatch(Action::Redo, &ui.ctx);
     assert_eq!(ui.session().track_index(added), Some(3));
 
-    ui.app.view = View::Session;
-    ui.right_click("Nested child");
-    ui.click("Add track");
-    ui.click("Recent");
+    ui.app.settings.current.recent_instruments = vec![
+        Instrument::Builtin(0),
+        Instrument::Builtin(7),
+        Instrument::Builtin(6),
+    ];
+    for view in [View::Arrangement, View::Session] {
+        ui.app.view = view;
+        ui.right_click("Nested child");
+        ui.click("Add track");
+        let menu = ui.click("Recent");
+        let controls = &menu
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        for name in ["Synth", "Bass"] {
+            assert!(
+                !controls.iter().any(|(_, item)| item.label() == Some(name)),
+                "{name} in recent instruments"
+            );
+        }
+        node(&menu, "Nota Volt");
+        if ui.app.view == View::Arrangement {
+            ui.click_at(pos2(950., 250.), PointerButton::Primary);
+        }
+    }
     ui.click("Nota Volt");
     let recent = ui.selected();
     assert_ne!(recent, added);

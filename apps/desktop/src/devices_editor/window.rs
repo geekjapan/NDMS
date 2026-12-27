@@ -124,7 +124,7 @@ impl DeviceEditor {
         language: Language,
         blocked: bool,
         commands: &mut Vec<Command>,
-        mut shortcuts: impl FnMut(&Context),
+        mut shortcuts: impl FnMut(&Context, bool),
     ) {
         if blocked {
             self.cancel_instrument_transfer();
@@ -184,6 +184,8 @@ impl DeviceEditor {
                 .with_inner_size([480.0, 600.0])
                 .with_min_inner_size([280.0, 240.0]),
             |ctx, class| {
+                let has_dialog =
+                    self.racks.has_confirmation() || self.instrument_transfer.is_some();
                 let mut content = |ui: &mut Ui| {
                     if blocked {
                         ui.label(match language {
@@ -219,14 +221,19 @@ impl DeviceEditor {
                     open = false;
                     restore = ctx.input(|input| input.focused);
                 } else {
+                    if !has_dialog {
+                        shortcuts(ctx, true);
+                    }
                     egui::CentralPanel::default().show(ctx, &mut content);
                 }
                 if open && !dock && !blocked {
+                    let showing_dialog =
+                        self.racks.has_confirmation() || self.instrument_transfer.is_some();
                     self.racks
                         .show_confirmation(ctx, session, target.track, commands);
                     self.show_instrument_transfer(ctx, session, target.track, commands);
-                    if class != ViewportClass::Embedded {
-                        shortcuts(ctx);
+                    if class != ViewportClass::Embedded && !has_dialog && !showing_dialog {
+                        shortcuts(ctx, false);
                     }
                 }
                 restore |= class == ViewportClass::Embedded || dock;

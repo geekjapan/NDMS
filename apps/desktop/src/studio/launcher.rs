@@ -7,7 +7,8 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::add_track::TrackMenu;
-use crate::settings::Language;
+use crate::mixer::group_link::{self, GroupLinks};
+use crate::settings::{Language, SessionGridOrientation};
 use crate::song::array;
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
 
@@ -33,6 +34,7 @@ pub(super) struct SessionGrid {
     audio_scenes: BTreeSet<usize>,
     tracks: Vec<TrackColumn>,
     group_members: BTreeMap<TrackId, Vec<usize>>,
+    group_links: GroupLinks,
 }
 
 struct Scene {
@@ -46,6 +48,7 @@ struct TrackColumn {
     kind: TrackKind,
     ancestors: Vec<TrackId>,
     armed: bool,
+    edit_link: bool,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
 }
@@ -176,6 +179,7 @@ impl SessionGrid {
                     kind,
                     ancestors: ancestors(session, source, track_index),
                     armed: track["armed"] == true,
+                    edit_link: track["editLink"] == true,
                     slots,
                     no_stop: array(&track["sessionNoStop"])
                         .iter()
@@ -205,6 +209,7 @@ impl SessionGrid {
             audio_scenes,
             tracks,
             group_members,
+            group_links: GroupLinks::read(session),
         }
     }
 
@@ -230,113 +235,19 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         runtime: &StudioRuntime,
-        stamp: Stamp,
-        held: &mut Option<HeldSlot>,
+        (stamp, held): (Stamp, &mut Option<HeldSlot>),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
+        ((orientation, inspector), selected): ((SessionGridOrientation, bool), Option<Target>),
     ) -> StudioInput {
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
         let mut input = StudioInput::default();
         let launch = runtime.launch.as_ref().ok();
         theme::panel(PANEL, 10, 7).show(ui, |ui| {
+            let compact = ui.available_width() < 860.0;
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::strong(tr("Session"), 16.0));
-                ui.add_enabled_ui(!runtime.session_recording, |ui| {
-                    track_menu.button(ui, None, &mut input.add_track);
-                });
-                ui.add_space(5.0);
-                ui.label(theme::secondary(if self.launch_quant == 0.0 {
-                    tr("Launch · immediate").to_owned()
-                } else {
-                    match language {
-                        Language::English => format!("Launch · {} beats", self.launch_quant),
-                        Language::Japanese => format!("起動 · {} 拍", self.launch_quant),
-                    }
-                }));
-                ui.label(theme::secondary(if self.follow {
-                    tr("Follow on")
-                } else {
-                    tr("Follow off")
-                }));
-                ui.add_enabled_ui(!runtime.session_recording, |ui| {
-                    egui::ComboBox::from_id_salt("session-take-length")
-                        .selected_text(if self.record_length > 0.0 {
-                            match language {
-                                Language::English => {
-                                    format!("Record · {} beats", self.record_length)
-                                }
-                                Language::Japanese => format!("録音 · {} 拍", self.record_length),
-                            }
-                        } else {
-                            tr("Record · open").into()
-                        })
-                        .show_ui(ui, |ui| {
-                            for beats in [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
-                                let label = if beats == 0.0 {
-                                    match language {
-                                        Language::English => "Open".into(),
-                                        Language::Japanese => "長さ未指定".into(),
-                                    }
-                                } else {
-                                    match language {
-                                        Language::English => format!("{beats} beats"),
-                                        Language::Japanese => format!("{beats} 拍"),
-                                    }
-                                };
-                                if ui
-                                    .selectable_label(beats == self.record_length, label)
-                                    .clicked()
-                                {
-                                    input
-                                        .commands
-                                        .push(Command::SetSessionRecordLength { beats });
-                                }
-                            }
-                        });
-                });
-                if let Some(launch) = launch {
-                    ui.label(theme::digits(
-                        format!("{:.2} beat  ·  {:.1} BPM", launch.beat + 1.0, launch.bpm),
-                        12.0,
-                    ));
-                }
-                if ui
-                    .add_enabled(
-                        launch.is_some(),
-                        theme::quiet_button(tr("Return to Arrangement")),
-                    )
-                    .clicked()
-                {
-                    input.playback = Some(StudioPlayback::ReturnToArrangement);
-                }
-                if ui
-                    .add_enabled(
-                        launch.is_some_and(|runtime| runtime.slots.is_some()),
-                        theme::quiet_button(tr("Stop All")),
-                    )
-                    .on_hover_text(tr("Queue stops for all Session tracks."))
-                    .clicked()
-                {
-                    input.playback = Some(StudioPlayback::StopAll);
-                }
-                if ui
-                    .add_enabled(
-                        self.scene_count < MAX_SCENES && !runtime.session_recording,
-                        theme::quiet_button(tr("New scene")),
-                    )
-                    .clicked()
-                {
-                    input.commands.push(Command::InsertSessionScene {
-                        scene: self.scene_count,
-                    });
-                }
-                if ui
-                    .add(theme::quiet_button(tr("Session settings…")))
-                    .clicked()
-                {
-                    *edit = Some(Target::Settings);
-                }
                 if runtime.connectable
                     && ui
                         .add(theme::primary_button(tr("Start playback")))
@@ -354,7 +265,182 @@ impl SessionGrid {
                 } else if ui.add(theme::quiet_button(tr("Record Session…"))).clicked() {
                     input.open_session_recording = true;
                 }
+                if ui
+                    .add_enabled(
+                        launch.is_some_and(|runtime| runtime.slots.is_some()),
+                        theme::quiet_button(tr("Stop All")),
+                    )
+                    .on_hover_text(tr("Queue stops for all Session tracks."))
+                    .clicked()
+                {
+                    input.playback = Some(StudioPlayback::StopAll);
+                }
+                let turn = ui
+                    .add(theme::quiet_button(tr(orientation.label())))
+                    .on_hover_text(tr(orientation.turned().label()));
+                if turn.clicked() {
+                    input.session_grid = Some(orientation.turned());
+                }
+                if ui
+                    .selectable_label(inspector, tr("Session Inspector"))
+                    .clicked()
+                {
+                    input.session_inspector = Some(!inspector);
+                }
+                let mut secondary = |ui: &mut Ui| {
+                    ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                        if compact {
+                            track_menu.items(ui, None, &mut input.add_track);
+                        } else {
+                            track_menu.button(ui, None, &mut input.add_track);
+                        }
+                    });
+                    ui.add_space(5.0);
+                    ui.label(theme::secondary(if self.launch_quant == 0.0 {
+                        tr("Launch · immediate").to_owned()
+                    } else {
+                        match language {
+                            Language::English => format!("Launch · {} beats", self.launch_quant),
+                            Language::Japanese => format!("起動 · {} 拍", self.launch_quant),
+                        }
+                    }));
+                    ui.label(theme::secondary(if self.follow {
+                        tr("Follow on")
+                    } else {
+                        tr("Follow off")
+                    }));
+                    ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                        egui::ComboBox::from_id_salt("session-take-length")
+                            .selected_text(if self.record_length > 0.0 {
+                                match language {
+                                    Language::English => {
+                                        format!("Record · {} beats", self.record_length)
+                                    }
+                                    Language::Japanese => {
+                                        format!("録音 · {} 拍", self.record_length)
+                                    }
+                                }
+                            } else {
+                                tr("Record · open").into()
+                            })
+                            .show_ui(ui, |ui| {
+                                for beats in [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+                                    let label = if beats == 0.0 {
+                                        match language {
+                                            Language::English => "Open".into(),
+                                            Language::Japanese => "長さ未指定".into(),
+                                        }
+                                    } else {
+                                        match language {
+                                            Language::English => format!("{beats} beats"),
+                                            Language::Japanese => format!("{beats} 拍"),
+                                        }
+                                    };
+                                    if ui
+                                        .selectable_label(beats == self.record_length, label)
+                                        .clicked()
+                                    {
+                                        input
+                                            .commands
+                                            .push(Command::SetSessionRecordLength { beats });
+                                    }
+                                }
+                            });
+                    });
+                    if let Some(launch) = launch {
+                        ui.label(theme::digits(
+                            format!("{:.2} beat  ·  {:.1} BPM", launch.beat + 1.0, launch.bpm),
+                            12.0,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(
+                            launch.is_some(),
+                            theme::quiet_button(tr("Return to Arrangement")),
+                        )
+                        .clicked()
+                    {
+                        input.playback = Some(StudioPlayback::ReturnToArrangement);
+                        if compact {
+                            ui.close();
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.scene_count < MAX_SCENES && !runtime.session_recording,
+                            theme::quiet_button(tr("New scene")),
+                        )
+                        .clicked()
+                    {
+                        input.commands.push(Command::InsertSessionScene {
+                            scene: self.scene_count,
+                        });
+                        if compact {
+                            ui.close();
+                        }
+                    }
+                    if ui
+                        .add(theme::quiet_button(tr("Session settings…")))
+                        .clicked()
+                    {
+                        *edit = Some(Target::Settings);
+                        if compact {
+                            ui.close();
+                        }
+                    }
+                };
+                if compact {
+                    let menu = ui
+                        .menu_button("⋯", secondary)
+                        .response
+                        .on_hover_text(tr("More Session controls"));
+                    menu.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            menu.enabled(),
+                            tr("More Session controls"),
+                        )
+                    });
+                } else {
+                    secondary(ui);
+                }
             });
+            if inspector {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    let title = match selected {
+                        Some(Target::Scene(scene)) => self.scenes.get(&scene).map_or_else(
+                            || format!("Scene {}", scene + 1),
+                            |scene| scene.name.clone(),
+                        ),
+                        Some(Target::Slot { track, scene }) => self
+                            .tracks
+                            .iter()
+                            .find(|item| item.id == track)
+                            .map_or_else(String::new, |track| {
+                                format!("{} · {}", track.name, scene + 1)
+                            }),
+                        _ => tr("Select a scene or slot to inspect.").into(),
+                    };
+                    ui.add(Label::new(theme::secondary(title)).truncate());
+                    if ui
+                        .add_enabled(
+                            selected.is_some_and(|target| match target {
+                                Target::Slot { track, .. } => self
+                                    .tracks
+                                    .iter()
+                                    .any(|item| item.id == track && item.kind.editable()),
+                                Target::Scene(_) => true,
+                                Target::Settings => false,
+                            }),
+                            theme::quiet_button(tr("Edit selection")),
+                        )
+                        .clicked()
+                    {
+                        *edit = selected;
+                    }
+                });
+            }
             if let Err(error) = &runtime.launch {
                 ui.label(theme::secondary(language.text(error)).color(WARNING));
             } else if let Some(error) = launch.and_then(|launch| launch.scene_error.as_deref()) {
@@ -376,6 +462,35 @@ impl SessionGrid {
             .iter()
             .filter(|track| track.ancestors.iter().all(|id| !folded.contains(id)))
             .collect();
+        let navigation = GridNavigation::begin(ui, stamp, orientation, &visible, self.scene_count);
+        if let Some(target) = navigation.request {
+            input.selection = Some(target);
+            if let Target::Slot { track, .. } = target {
+                input.select_track = Some(track);
+            }
+        }
+        let selected = input.selection.or(selected);
+        let mut controls = GridControls {
+            runtime,
+            launch,
+            stamp,
+            held,
+            edit,
+            input: &mut input,
+            track_menu,
+            fold_id,
+            folded: &folded,
+            selected,
+            navigation,
+        };
+        match orientation {
+            SessionGridOrientation::Down => self.show_down(ui, &visible, &mut controls),
+            SessionGridOrientation::Across => self.show_across(ui, &visible, &mut controls),
+        }
+        input
+    }
+
+    fn show_down(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
         egui::ScrollArea::horizontal()
             .id_salt("session-tracks")
             .auto_shrink([false, false])
@@ -383,92 +498,37 @@ impl SessionGrid {
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [SCENE_WIDTH, 28.0],
-                        Label::new(theme::strong(tr("Scene"), 13.0)),
+                        Label::new(theme::strong(
+                            controls.track_menu.language.text("Scene"),
+                            13.0,
+                        )),
                     );
-                    for &track in &visible {
-                        let revision = (track.kind == TrackKind::Group).then_some(stamp.revision);
-                        ui.push_id((track.id, revision), |ui| {
-                            let group_playable =
-                                launch.is_some_and(|runtime| self.can_play_group(track, runtime));
-                            show_track(
-                                ui,
-                                track,
-                                launch,
-                                group_playable,
-                                &mut input,
-                                track_menu,
-                                (fold_id, &folded),
-                            )
+                    for &track in tracks {
+                        ui.push_id(track.id, |ui| {
+                            controls.track_header(self, ui, track, TRACK_WIDTH, true);
                         });
                     }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("session-scenes")
+                    .animated(false)
                     .auto_shrink([false, false])
                     .show_rows(ui, ROW_HEIGHT, self.scene_count, |ui, rows| {
+                        if let Some(scene) = controls
+                            .navigation
+                            .scene()
+                            .filter(|scene| !rows.contains(scene))
+                        {
+                            scroll_to_row(ui, scene, rows.start);
+                        }
                         for scene in rows {
                             ui.push_id(scene, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                                        self.show_scene(
-                                            ui,
-                                            scene,
-                                            stamp.revision,
-                                            launch,
-                                            &mut input,
-                                        );
-                                        if edit_button(ui, format!("Edit scene {}", scene + 1)) {
-                                            *edit = Some(Target::Scene(scene));
-                                        }
-                                    });
-                                    for &track in &visible {
+                                    controls.scene(self, ui, scene);
+                                    for &track in tracks {
                                         ui.push_id(track.id, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                                                if track.kind == TrackKind::Group {
-                                                    self.show_group_slot(
-                                                        ui, track, scene, launch, &mut input, stamp,
-                                                    );
-                                                    return;
-                                                }
-                                                let editable = track.kind.editable();
-                                                let width = if editable {
-                                                    TRACK_WIDTH - EDIT_WIDTH - EDIT_GAP
-                                                } else {
-                                                    TRACK_WIDTH
-                                                };
-                                                let slot = show_slot(
-                                                    ui,
-                                                    track,
-                                                    scene,
-                                                    runtime,
-                                                    &mut input,
-                                                    (stamp, held),
-                                                    width,
-                                                );
-                                                if let Some((drop, _)) =
-                                                    crate::midi_drop::take(ui, slot)
-                                                {
-                                                    input.midi_drop = Some((drop, track.id, scene));
-                                                }
-                                                if editable
-                                                    && edit_button(
-                                                        ui,
-                                                        format!(
-                                                            "Edit slot on {} in scene {}",
-                                                            track.name,
-                                                            scene + 1
-                                                        ),
-                                                    )
-                                                {
-                                                    *edit = Some(Target::Slot {
-                                                        track: track.id,
-                                                        scene,
-                                                    });
-                                                }
-                                            });
+                                            controls.slot(self, ui, track, scene, TRACK_WIDTH);
                                         });
                                     }
                                 });
@@ -476,7 +536,135 @@ impl SessionGrid {
                         }
                     });
             });
-        input
+    }
+
+    fn show_across(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
+        let language = controls.track_menu.language;
+        let track_width = (ui.available_width() * 0.26).clamp(74.0, TRACK_WIDTH);
+        let end_width = 98.0;
+        egui::ScrollArea::vertical()
+            .id_salt("session-lanes")
+            .animated(false)
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW_HEIGHT, tracks.len() + 1, |ui, rows| {
+                if let Some(Target::Slot { track, .. }) = controls.navigation.request
+                    && let Some(row) = tracks
+                        .iter()
+                        .position(|item| item.id == track)
+                        .map(|index| index + 1)
+                    && !rows.contains(&row)
+                {
+                    scroll_to_row(ui, row, rows.start);
+                } else if matches!(controls.navigation.request, Some(Target::Scene(_)))
+                    && rows.start != 0
+                {
+                    scroll_to_row(ui, 0, rows.start);
+                }
+                let spacing = ui.spacing().item_spacing;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        for row in rows.clone() {
+                            lane_cell(ui, track_width, |ui| {
+                                if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
+                                    ui.push_id(track.id, |ui| {
+                                        controls.track_header(self, ui, track, track_width, false);
+                                    });
+                                } else {
+                                    ui.label(theme::strong(language.text("Scene"), 13.0));
+                                }
+                            });
+                        }
+                    });
+                    let grid_width = (ui.available_width() - end_width - spacing.x).max(1.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(grid_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("session-scene-columns")
+                                .animated(false)
+                                .max_width(grid_width)
+                                .auto_shrink([false, true])
+                                .show_viewport(ui, |ui, viewport| {
+                                    let stride = SCENE_WIDTH + spacing.x;
+                                    let first = (viewport.min.x / stride).floor() as usize;
+                                    let end = ((viewport.max.x / stride).ceil() as usize + 1)
+                                        .min(self.scene_count);
+                                    let width = stride * self.scene_count as f32 - spacing.x;
+                                    ui.set_min_width(width);
+                                    if let Some(scene) = controls
+                                        .navigation
+                                        .scene()
+                                        .filter(|scene| !(first..end).contains(scene))
+                                    {
+                                        let point = ui.max_rect().min
+                                            + egui::vec2(scene as f32 * stride, 0.0);
+                                        ui.scroll_to_rect(
+                                            egui::Rect::from_min_size(
+                                                point,
+                                                egui::vec2(SCENE_WIDTH, ROW_HEIGHT),
+                                            ),
+                                            Some(egui::Align::Center),
+                                        );
+                                    }
+                                    for row in rows.clone() {
+                                        let track = row.checked_sub(1).map(|index| tracks[index]);
+                                        ui.push_id(track.map(|track| track.id), |ui| {
+                                            ui.horizontal(|ui| {
+                                                if first > 0 {
+                                                    ui.add_space(first as f32 * stride);
+                                                }
+                                                for scene in first..end {
+                                                    ui.push_id(scene, |ui| {
+                                                        if let Some(track) = track {
+                                                            controls.slot(
+                                                                self,
+                                                                ui,
+                                                                track,
+                                                                scene,
+                                                                SCENE_WIDTH,
+                                                            );
+                                                        } else {
+                                                            controls.scene(self, ui, scene);
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        for row in rows {
+                            lane_cell(ui, end_width, |ui| {
+                                let Some(track) = row.checked_sub(1).map(|index| tracks[index])
+                                else {
+                                    return;
+                                };
+                                ui.push_id((track.id, controls.stamp.revision), |ui| {
+                                    controls.stop_track(self, ui, track);
+                                    let mixer = ui.add_sized(
+                                        [49.0, 28.0],
+                                        Button::new(language.text("Mixer")).truncate(),
+                                    );
+                                    mixer.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            format!("{} · {}", language.text("Mixer"), track.name),
+                                        )
+                                    });
+                                    if mixer.clicked() {
+                                        controls.input.select_track = Some(track.id);
+                                        controls.input.open_mixer = true;
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+            });
     }
 
     fn show_group_slot(
@@ -484,12 +672,11 @@ impl SessionGrid {
         ui: &mut Ui,
         track: &TrackColumn,
         scene: usize,
-        launch: Option<&StudioLaunch>,
-        input: &mut StudioInput,
-        stamp: Stamp,
-    ) {
+        controls: &mut GridControls<'_>,
+        width: f32,
+    ) -> Response {
         let members = self.members(track);
-        let live = launch.and_then(|runtime| runtime.slots.as_ref());
+        let live = controls.launch.and_then(|runtime| runtime.slots.as_ref());
         let mut filled = 0;
         let mut queued = false;
         let mut active = false;
@@ -530,12 +717,14 @@ impl SessionGrid {
             track.name,
             scene + 1
         );
-        let can_play =
-            live.is_some() && launch.is_some_and(|runtime| self.can_play_group(track, runtime));
+        let can_play = live.is_some()
+            && controls
+                .launch
+                .is_some_and(|runtime| self.can_play_group(track, runtime));
         let response = launch_button(
             ui,
-            (stamp.revision, queued),
-            TRACK_WIDTH,
+            (controls.stamp.revision, queued),
+            width,
             format!("{summary}{suffix}"),
             state,
             can_play || queued,
@@ -579,14 +768,15 @@ impl SessionGrid {
                 }
             }
         } else {
-            return;
+            return response;
         };
-        input.select_track = Some(track.id);
-        input.selection = Some(Target::Slot {
+        controls.input.select_track = Some(track.id);
+        controls.input.selection = Some(Target::Slot {
             track: track.id,
             scene,
         });
-        input.playback = Some(action);
+        controls.input.playback = Some(action);
+        response
     }
 
     fn show_scene(
@@ -596,7 +786,7 @@ impl SessionGrid {
         revision: u64,
         launch: Option<&StudioLaunch>,
         input: &mut StudioInput,
-    ) {
+    ) -> Response {
         let detail = self.scenes.get(&scene);
         let title = detail.map_or_else(
             || format!("Scene {}", scene + 1),
@@ -633,7 +823,7 @@ impl SessionGrid {
         } else {
             format!("{action} {title}")
         };
-        if launch_button(
+        let response = launch_button(
             ui,
             (revision, is_cancel),
             SCENE_WIDTH - EDIT_WIDTH - EDIT_GAP,
@@ -641,9 +831,8 @@ impl SessionGrid {
             state,
             can_launch || is_cancel,
             &tooltip,
-        )
-        .clicked()
-        {
+        );
+        if response.clicked() {
             input.selection = Some(Target::Scene(scene));
             input.playback = Some(if is_cancel {
                 StudioPlayback::CancelScene(scene)
@@ -651,7 +840,289 @@ impl SessionGrid {
                 StudioPlayback::LaunchScene(scene)
             });
         }
+        response
     }
+}
+
+struct GridControls<'a> {
+    runtime: &'a StudioRuntime,
+    launch: Option<&'a StudioLaunch>,
+    stamp: Stamp,
+    held: &'a mut Option<HeldSlot>,
+    edit: &'a mut Option<Target>,
+    input: &'a mut StudioInput,
+    track_menu: TrackMenu<'a>,
+    fold_id: egui::Id,
+    folded: &'a BTreeSet<TrackId>,
+    selected: Option<Target>,
+    navigation: GridNavigation,
+}
+
+impl GridControls<'_> {
+    fn scene(&mut self, grid: &SessionGrid, ui: &mut Ui, scene: usize) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = EDIT_GAP;
+            let target = Target::Scene(scene);
+            let launch = grid.show_scene(ui, scene, self.stamp.revision, self.launch, self.input);
+            let edit = edit_button(ui, format!("Edit scene {}", scene + 1));
+            if edit.clicked() {
+                *self.edit = Some(target);
+            }
+            self.cell_focus(ui, target, &launch, Some(&edit));
+        });
+    }
+
+    fn slot(
+        &mut self,
+        grid: &SessionGrid,
+        ui: &mut Ui,
+        track: &TrackColumn,
+        scene: usize,
+        width: f32,
+    ) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = EDIT_GAP;
+            let target = Target::Slot {
+                track: track.id,
+                scene,
+            };
+            if track.kind == TrackKind::Group {
+                let launch = grid.show_group_slot(ui, track, scene, self, width);
+                self.cell_focus(ui, target, &launch, None);
+                return;
+            }
+            let editable = track.kind.editable();
+            let width = if editable {
+                width - EDIT_WIDTH - EDIT_GAP
+            } else {
+                width
+            };
+            let launch = show_slot(
+                ui,
+                track,
+                scene,
+                self.runtime,
+                self.input,
+                (self.stamp, self.held),
+                width,
+            );
+            if let Some((drop, _)) = crate::midi_drop::take(ui, launch.rect) {
+                self.input.midi_drop = Some((drop, track.id, scene));
+            }
+            let edit = editable.then(|| {
+                edit_button(
+                    ui,
+                    format!("Edit slot on {} in scene {}", track.name, scene + 1),
+                )
+            });
+            if edit.as_ref().is_some_and(Response::clicked) {
+                *self.edit = Some(target);
+            }
+            self.cell_focus(ui, target, &launch, edit.as_ref());
+        });
+    }
+
+    fn cell_focus(&mut self, ui: &Ui, target: Target, launch: &Response, edit: Option<&Response>) {
+        let rect = edit.map_or(launch.rect, |edit| launch.rect.union(edit.rect));
+        if self.selected == Some(target) {
+            ui.painter().rect_stroke(
+                rect.expand(1.0),
+                4.0,
+                Stroke::new(1.0, AMBER),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let fallback;
+        let primary = if launch.enabled() && launch.sense.is_focusable() {
+            launch
+        } else if let Some(edit) = edit {
+            edit
+        } else {
+            fallback = ui.interact(
+                rect,
+                launch.id.with("selection"),
+                egui::Sense::focusable_noninteractive(),
+            );
+            &fallback
+        };
+        if self.navigation.request == Some(target) {
+            primary.request_focus();
+            primary.scroll_to_me(None);
+            self.navigation.request = None;
+            ui.data_mut(|data| data.remove::<Target>(self.navigation.id.with("pending")));
+        }
+        if let Some(focus) = [Some(primary), edit]
+            .into_iter()
+            .flatten()
+            .find(|response| response.has_focus())
+        {
+            ui.data_mut(|data| data.insert_temp(self.navigation.id, (focus.id, target)));
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    focus.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+    }
+
+    fn track_header(
+        &mut self,
+        grid: &SessionGrid,
+        ui: &mut Ui,
+        track: &TrackColumn,
+        width: f32,
+        with_stop: bool,
+    ) {
+        let revision = (track.kind == TrackKind::Group).then_some(self.stamp.revision);
+        ui.push_id(revision, |ui| {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = EDIT_GAP;
+                let width = if with_stop { width - 49.0 } else { width };
+                show_track(
+                    ui,
+                    track,
+                    self.input,
+                    self.track_menu,
+                    (self.fold_id, self.folded),
+                    width,
+                    (&grid.group_links, self.stamp),
+                );
+                if with_stop {
+                    self.stop_track(grid, ui, track);
+                }
+            });
+        });
+    }
+
+    fn stop_track(&mut self, grid: &SessionGrid, ui: &mut Ui, track: &TrackColumn) {
+        let enabled = self.launch.is_some_and(|runtime| {
+            runtime.slots.is_some()
+                && (track.kind.playable(runtime) || grid.can_play_group(track, runtime))
+        });
+        show_stop(ui, track, self.track_menu.language, enabled, self.input);
+    }
+}
+
+struct GridNavigation {
+    id: egui::Id,
+    request: Option<Target>,
+}
+
+impl GridNavigation {
+    fn begin(
+        ui: &Ui,
+        stamp: Stamp,
+        orientation: SessionGridOrientation,
+        tracks: &[&TrackColumn],
+        scenes: usize,
+    ) -> Self {
+        let id = ui.make_persistent_id(("session-grid-focus", stamp.revision, orientation.label()));
+        let focus = ui.data(|data| data.get_temp::<(egui::Id, Target)>(id));
+        let target = focus
+            .filter(|(widget, _)| ui.memory(|memory| memory.has_focus(*widget)))
+            .map(|(_, target)| target);
+        let pending = id.with("pending");
+        let mut request = ui.data(|data| data.get_temp::<Target>(pending));
+        if let Some(target) = target.filter(|_| !egui::Popup::is_any_open(ui.ctx())) {
+            let arrow = ui.input_mut(|input| {
+                if !input.focused {
+                    return None;
+                }
+                [
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                ]
+                .into_iter()
+                .find(|key| input.consume_key(egui::Modifiers::NONE, *key))
+            });
+            if let Some(arrow) = arrow {
+                request = Self::step(target, arrow, orientation, tracks, scenes);
+                if let Some(target) = request {
+                    ui.data_mut(|data| data.insert_temp(pending, target));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        Self { id, request }
+    }
+
+    fn scene(&self) -> Option<usize> {
+        match self.request? {
+            Target::Scene(scene) | Target::Slot { scene, .. } => Some(scene),
+            Target::Settings => None,
+        }
+    }
+
+    fn step(
+        target: Target,
+        key: Key,
+        orientation: SessionGridOrientation,
+        tracks: &[&TrackColumn],
+        scenes: usize,
+    ) -> Option<Target> {
+        let (scene, track) = match target {
+            Target::Scene(scene) => (scene, None),
+            Target::Slot { track, scene } => (
+                scene,
+                Some(tracks.iter().position(|item| item.id == track)?),
+            ),
+            Target::Settings => return None,
+        };
+        let step = if matches!(key, Key::ArrowUp | Key::ArrowLeft) {
+            -1
+        } else {
+            1
+        };
+        let horizontal = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+        if horizontal == (orientation == SessionGridOrientation::Across) {
+            let scene = scene
+                .checked_add_signed(step)
+                .filter(|&index| index < scenes)?;
+            Some(track.map_or(Target::Scene(scene), |index| Target::Slot {
+                track: tracks[index].id,
+                scene,
+            }))
+        } else if step < 0 && track == Some(0) {
+            Some(Target::Scene(scene))
+        } else {
+            let index = match track {
+                Some(index) => index.checked_add_signed(step)?,
+                None if step > 0 => 0,
+                None => return None,
+            };
+            Some(Target::Slot {
+                track: tracks.get(index)?.id,
+                scene,
+            })
+        }
+    }
+}
+
+fn scroll_to_row(ui: &Ui, row: usize, first: usize) {
+    let offset = (row as f32 - first as f32) * (ROW_HEIGHT + ui.spacing().item_spacing.y);
+    let point = ui.max_rect().min + egui::vec2(0.0, offset);
+    ui.scroll_to_rect(
+        egui::Rect::from_min_size(point, egui::vec2(1.0, ROW_HEIGHT)),
+        Some(egui::Align::Center),
+    );
+}
+
+fn lane_cell(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, ROW_HEIGHT));
+            contents(ui);
+        },
+    );
 }
 
 fn ancestors(session: &ProjectSession, tracks: &[Value], child: usize) -> Vec<TrackId> {
@@ -691,7 +1162,7 @@ fn show_slot(
     input: &mut StudioInput,
     (stamp, held): (Stamp, &mut Option<HeldSlot>),
     width: f32,
-) -> egui::Rect {
+) -> Response {
     let launch = runtime.launch.as_ref().ok();
     let another_recording = runtime.session_recording;
     let slot = track.slots.get(&scene);
@@ -726,7 +1197,7 @@ fn show_slot(
                 input.record_slot = Some((track.id, scene));
             }
         }
-        return response.rect;
+        return response;
     }
     let live = launch
         .filter(|runtime| track.kind.playable(runtime))
@@ -750,12 +1221,10 @@ fn show_slot(
             ("Stop track", None)
         }
         None => {
-            return ui
-                .add_sized(
-                    [width, ROW_HEIGHT],
-                    Label::new(theme::secondary("Empty").color(MUTED)),
-                )
-                .rect;
+            return ui.add_sized(
+                [width, ROW_HEIGHT],
+                Label::new(theme::secondary("Empty").color(MUTED)),
+            );
         }
     };
     let held_mode = slot.is_some_and(|slot| slot.held);
@@ -829,17 +1298,17 @@ fn show_slot(
             }
         });
     }
-    response.rect
+    response
 }
 
-fn edit_button(ui: &mut Ui, name: String) -> bool {
+fn edit_button(ui: &mut Ui, name: String) -> Response {
     let response = ui
         .add_sized([EDIT_WIDTH, ROW_HEIGHT], Button::new("…"))
         .on_hover_text(&name);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &name)
     });
-    response.clicked()
+    response
 }
 
 fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {
@@ -860,71 +1329,89 @@ fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {
 fn show_track(
     ui: &mut Ui,
     track: &TrackColumn,
-    launch: Option<&StudioLaunch>,
-    group_playable: bool,
     input: &mut StudioInput,
     track_menu: TrackMenu<'_>,
     (fold_id, folded): (egui::Id, &BTreeSet<TrackId>),
+    mut header_width: f32,
+    (links, stamp): (&GroupLinks, Stamp),
 ) {
-    let language = track_menu.language;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let mut header_width = TRACK_WIDTH - 49.0;
-        if track.kind == TrackKind::Group {
-            header_width -= 26.0;
-            let folded_group = folded.contains(&track.id);
-            let action = if folded_group { "Expand" } else { "Collapse" };
-            let label = format!("{action} {}", track.name);
-            let response = ui
-                .add_sized(
-                    [22.0, 28.0],
-                    Button::new(if folded_group { "▸" } else { "▾" }),
-                )
-                .on_hover_text(&label);
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
-            if response.clicked() {
-                ui.data_mut(|data| {
-                    let groups = data.get_temp_mut_or_default::<BTreeSet<TrackId>>(fold_id);
-                    if !groups.remove(&track.id) {
-                        groups.insert(track.id);
-                    }
-                });
-            }
-        }
-        let header = ui
+    if track.kind == TrackKind::Group {
+        header_width -= 26.0;
+        let folded_group = folded.contains(&track.id);
+        let action = if folded_group { "Expand" } else { "Collapse" };
+        let label = format!("{action} {}", track.name);
+        let response = ui
             .add_sized(
-                [header_width, 28.0],
-                Button::new(theme::strong(&track.name, 13.0)).truncate(),
+                [22.0, 28.0],
+                Button::new(if folded_group { "▸" } else { "▾" }),
             )
-            .on_hover_text(format!("Select {}", track.name));
-        if header.clicked() {
-            input.select_track = Some(track.id);
+            .on_hover_text(&label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        if response.clicked() {
+            ui.data_mut(|data| {
+                let groups = data.get_temp_mut_or_default::<BTreeSet<TrackId>>(fold_id);
+                if !groups.remove(&track.id) {
+                    groups.insert(track.id);
+                }
+            });
         }
-        header.context_menu(|ui| track_menu.button(ui, Some(track.id), &mut input.add_track));
-        let stop = ui
-            .add_enabled_ui(
-                launch.is_some_and(|runtime| {
-                    runtime.slots.is_some() && (group_playable || track.kind.playable(runtime))
-                }),
-                |ui| ui.add_sized([45.0, 28.0], Button::new(language.text("Stop"))),
-            )
-            .inner
-            .on_hover_text(format!("Queue a stop on {}", track.name));
-        stop.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                stop.enabled(),
-                match language {
-                    Language::English => format!("Stop {}", track.name),
-                    Language::Japanese => format!("{} を停止", track.name),
-                },
-            )
-        });
-        if stop.clicked() {
-            input.playback = Some(StudioPlayback::StopSlot(track.id));
-        }
+    }
+    if track.kind == TrackKind::Group {
+        header_width -= 26.0;
+        input.commands.extend(group_link::link_button(
+            ui,
+            stamp,
+            track.id,
+            &track.name,
+            track.edit_link,
+            28.0,
+        ));
+    } else if track.kind.editable() {
+        header_width -= 26.0;
+        links.arm_button(ui, stamp, track.id, &track.name, 28.0, &mut input.commands);
+    }
+    if links.linked(track.id) {
+        header_width -= 18.0;
+        group_link::linked_mark(ui, &track.name);
+    }
+    let header = ui
+        .add_sized(
+            [header_width, 28.0],
+            Button::new(theme::strong(&track.name, 13.0)).truncate(),
+        )
+        .on_hover_text(format!("Select {}", track.name));
+    if header.clicked() {
+        input.select_track = Some(track.id);
+    }
+    header.context_menu(|ui| track_menu.button(ui, Some(track.id), &mut input.add_track));
+}
+
+fn show_stop(
+    ui: &mut Ui,
+    track: &TrackColumn,
+    language: Language,
+    enabled: bool,
+    input: &mut StudioInput,
+) {
+    let stop = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized([45.0, 28.0], Button::new(language.text("Stop")))
+        })
+        .inner
+        .on_hover_text(format!("Queue a stop on {}", track.name));
+    stop.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            stop.enabled(),
+            match language {
+                Language::English => format!("Stop {}", track.name),
+                Language::Japanese => format!("{} を停止", track.name),
+            },
+        )
     });
+    if stop.clicked() {
+        input.playback = Some(StudioPlayback::StopSlot(track.id));
+    }
 }
 
 fn slot_at(slots: &[(TrackId, usize)], track: TrackId) -> Option<usize> {

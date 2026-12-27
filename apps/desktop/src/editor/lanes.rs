@@ -8,9 +8,10 @@ use ndms_session::{
 };
 use serde_json::Value;
 
-use super::{SelectedClip, array, numeric_edit, source_length};
+use super::{SelectedClip, array, numeric_edit};
 use crate::theme::*;
 
+pub(super) mod controller;
 mod range_move;
 use range_move::{AutomationLane, Interaction, RangeGesture};
 
@@ -25,7 +26,9 @@ enum AutomationControl {
 #[derive(Default)]
 pub(super) struct Lanes {
     expression: usize,
-    controller: Option<u16>,
+    controller_resize: Option<controller::Resize>,
+    controller_press: Option<(Graph, Stamp)>,
+    controller_selection: Option<(Graph, Stamp, Point)>,
     automation_control: AutomationControl,
     range_gesture: Option<RangeGesture>,
     automation_range: Option<[f64; 2]>,
@@ -36,8 +39,8 @@ pub(super) struct Lanes {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Graph {
-    Expression,
-    Controller,
+    Expression(NoteId, usize),
+    Controller(u16),
     Automation,
 }
 
@@ -54,6 +57,14 @@ enum PointEdit {
 }
 
 impl Lanes {
+    pub(super) fn cancel_gestures(&mut self) {
+        self.graph_drag = None;
+        self.controller_resize = None;
+        self.controller_press = None;
+        self.controller_selection = None;
+        self.cancel_range_gesture();
+    }
+
     pub(super) fn cancel_range_gesture(&mut self) {
         self.range_gesture = None;
     }
@@ -99,11 +110,12 @@ impl Lanes {
                 range,
                 height,
                 tone: SOLO,
+                cursor: None,
             };
             if let Some(edit) = self.graph(
                 ui,
                 target,
-                Graph::Expression,
+                Graph::Expression(note, self.expression),
                 label,
                 geometry,
                 &points,
@@ -133,82 +145,6 @@ impl Lanes {
                     "Select a note in the piano roll to edit per-note expression.",
                 ));
             });
-        }
-
-        let mut controller = self.controller.unwrap_or(74);
-        ui.horizontal_wrapped(|ui| {
-            if let Some(value) = numeric_edit(ui, "CC", f64::from(controller), 64.0..=129.0, 1.0) {
-                controller = value.round() as u16;
-                self.controller = Some(controller);
-                self.graph_drag = None;
-            }
-            ui.label(secondary(match controller {
-                64 => "Sustain",
-                74 => "Timbre",
-                128 => "Pitch bend",
-                129 => "Channel pressure",
-                _ => "Channel 1",
-            }));
-        });
-        let points = array(&target.data["controllers"])
-            .iter()
-            .find(|lane| {
-                lane["ctl"].as_u64() == Some(u64::from(controller))
-                    && lane["channel"].as_u64().unwrap_or(1) <= 1
-            })
-            .map_or_else(Vec::new, |lane| {
-                array(&lane["beats"])
-                    .iter()
-                    .zip(array(&lane["values"]))
-                    .enumerate()
-                    .filter_map(|(i, (beat, value))| {
-                        point(
-                            beat.as_f64()?,
-                            value.as_f64()?,
-                            super::number(&lane["curves"][i], 0.0),
-                        )
-                    })
-                    .collect()
-            });
-        let geometry = Plot {
-            time: [0.0, source_length(target)],
-            range: [if controller == 128 { -1.0 } else { 0.0 }, 1.0],
-            height,
-            tone: GREEN,
-        };
-        if let Some(edit) = self.graph(
-            ui,
-            target,
-            Graph::Controller,
-            "Controller",
-            geometry,
-            &points,
-            None,
-        ) {
-            match edit {
-                PointEdit::Delete(old) => out.push(Command::SetControllerPoint {
-                    clip: target.id,
-                    controller,
-                    beat: old.time,
-                    value: None,
-                }),
-                PointEdit::Set { old, new } => {
-                    if let Some(old) = old.filter(|old| old.time != new.time) {
-                        out.push(Command::SetControllerPoint {
-                            clip: target.id,
-                            controller,
-                            beat: old.time,
-                            value: None,
-                        });
-                    }
-                    out.push(Command::SetControllerPoint {
-                        clip: target.id,
-                        controller,
-                        beat: new.time,
-                        value: Some(new.value),
-                    });
-                }
-            }
         }
     }
 
@@ -353,6 +289,7 @@ impl Lanes {
             range: value_range,
             height: ui.available_height().clamp(48.0, 250.0),
             tone: AMBER,
+            cursor: None,
         };
         if let Some(edit) = self.graph(
             ui,
@@ -406,7 +343,14 @@ impl Lanes {
             "Click to add, drag a breakpoint to move, right-click to delete"
         };
         let response = response.on_hover_text(format!("{label} · {hint}"));
-        let rect = area.shrink2(vec2(6.0, 4.0));
+        let controller = match id {
+            Graph::Controller(controller) => Some(controller),
+            _ => None,
+        };
+        let rect = area.shrink2(vec2(if controller.is_some() { 0.0 } else { 6.0 }, 4.0));
+        if !rect.is_positive() {
+            return None;
+        }
         let painter = ui.painter().with_clip_rect(area);
         painter.rect_filled(area, 3.0, WELL);
         let screen = |point: Point| {
@@ -421,8 +365,12 @@ impl Lanes {
             let x = f64::from((position.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
             let y = f64::from((rect.bottom() - position.y) / rect.height()).clamp(0.0, 1.0);
             let beat = plot.time[0] + x * (plot.time[1] - plot.time[0]);
+            let mut time = ((beat * 1024.0).round() / 1024.0).clamp(plot.time[0], plot.time[1]);
+            if controller.is_some() {
+                time = time.min(super::source_length(target));
+            }
             Point {
-                time: ((beat * 1024.0).round() / 1024.0).clamp(plot.time[0], plot.time[1]),
+                time,
                 value: plot.range[0] + y * (plot.range[1] - plot.range[0]),
                 curve,
             }
@@ -438,11 +386,18 @@ impl Lanes {
         let band = |from, to| {
             Rect::from_min_max(pos2(x_at(from), rect.top()), pos2(x_at(to), rect.bottom()))
         };
+        if let Some(cursor) = plot
+            .cursor
+            .filter(|beat| (plot.time[0]..=plot.time[1]).contains(beat))
+        {
+            painter.vline(x_at(cursor), rect.y_range(), Stroke::new(1.0, AMBER));
+        }
         let selection = self.automation_range;
         let current = automation.as_ref().map(|(lane, _)| lane.current);
         let held = automation
             .as_ref()
-            .is_some_and(|(lane, _)| lane.holds_between_points());
+            .is_some_and(|(lane, _)| lane.holds_between_points())
+            || controller.is_some_and(|cc| (64..=69).contains(&cc));
         let interaction = if let Some((lane, out)) = automation {
             let hot = |pos: Pos2| {
                 selection.is_some_and(|[from, to]| from < to && band(from, to).contains(pos))
@@ -570,7 +525,82 @@ impl Lanes {
                 .find(|point| screen(*point).distance(pointer) <= 7.0)
         };
         let stamp = target.session.stamp();
+        if self
+            .graph_drag
+            .is_some_and(|(_, revision, _)| revision != stamp)
+        {
+            self.graph_drag = None;
+        }
+        if self
+            .controller_selection
+            .is_some_and(|(_, revision, _)| revision != stamp)
+        {
+            self.controller_selection = None;
+        }
+        let focused = ui.input(|input| input.focused);
+        let escape = (response.has_focus() || response.lost_focus())
+            && super::shortcut_pressed(
+                ui,
+                eframe::egui::Modifiers::NONE,
+                eframe::egui::Key::Escape,
+            );
+        if !focused || escape || !ui.memory(|memory| memory.is_above_modal_layer(response.layer_id))
+        {
+            if self.graph_drag.is_some_and(|(active, _, _)| active == id) {
+                self.graph_drag = None;
+            }
+            if self
+                .controller_selection
+                .is_some_and(|(active, _, _)| active == id)
+            {
+                self.controller_selection = None;
+            }
+            if self
+                .controller_press
+                .is_some_and(|(active, _)| active == id)
+            {
+                self.controller_press = None;
+            }
+            return None;
+        }
+        if response.has_focus()
+            && let Some((active, _, point)) = self.controller_selection
+            && active == id
+        {
+            painter.circle_stroke(screen(point), 5.0, Stroke::new(1.0, INK));
+            if crate::arrangement::delete_pressed(ui) {
+                self.controller_selection = None;
+                return Some(PointEdit::Delete(point));
+            }
+        }
         let primary = eframe::egui::PointerButton::Primary;
+        let press = if controller.is_some() {
+            if (response.is_pointer_button_down_on() || response.clicked() || response.secondary_clicked())
+                && ui.input(|input| input.events.iter().any(|event| matches!(event,
+                    eframe::egui::Event::PointerButton { pressed: true, pos, .. } if area.contains(*pos)
+                )))
+            {
+                self.controller_press = Some((id, stamp));
+                response.request_focus();
+            }
+            let valid = self.controller_press == Some((id, stamp));
+            if self
+                .controller_press
+                .is_some_and(|(active, _)| active == id)
+                && ui.input(|input| !input.pointer.any_down() || !input.pointer.has_pointer())
+            {
+                self.controller_press = None;
+            }
+            valid
+        } else {
+            true
+        };
+        if !press {
+            if self.graph_drag.is_some_and(|(active, _, _)| active == id) {
+                self.graph_drag = None;
+            }
+            return None;
+        }
         if response.drag_started_by(primary)
             && let Some(point) = ui.input(|i| i.pointer.press_origin()).and_then(nearby)
         {
@@ -601,11 +631,21 @@ impl Lanes {
         if response.secondary_clicked() {
             return nearby(pointer).map(PointEdit::Delete);
         }
-        if response.clicked() && nearby(pointer).is_none() {
-            return Some(PointEdit::Set {
-                old: None,
-                new: location(pointer, 0.0),
-            });
+        if response.clicked() {
+            if let Some(point) = nearby(pointer) {
+                if controller.is_some() {
+                    if crate::workspace_ui::pointer_double_click(&response) {
+                        self.controller_selection = None;
+                        return Some(PointEdit::Delete(point));
+                    }
+                    self.controller_selection = Some((id, stamp, point));
+                }
+            } else {
+                return Some(PointEdit::Set {
+                    old: None,
+                    new: location(pointer, 0.0),
+                });
+            }
         }
         None
     }
@@ -761,6 +801,7 @@ struct Plot {
     range: [f64; 2],
     height: f32,
     tone: Color32,
+    cursor: Option<f64>,
 }
 
 fn point(time: f64, value: f64, curve: f64) -> Option<Point> {

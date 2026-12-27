@@ -20,6 +20,9 @@ mod loop_brace;
 mod meter_track;
 mod tempo_lane;
 mod tempo_mapping;
+mod track_order;
+
+use track_order::Outline;
 
 use add_track::{AddTrack, TrackMenu};
 
@@ -60,6 +63,7 @@ pub struct Arrangement {
     additional: Vec<(ClipId, bool)>,
     time_range: Option<TimeRange>,
     range_drag: Option<(usize, f64, bool, Stamp)>,
+    headers: track_order::Headers,
     brace_drag: Option<loop_brace::BraceDrag>,
     meter_track: meter_track::MeterTrack,
     pub(crate) grid_settings: GridSettings,
@@ -93,6 +97,7 @@ impl Default for Arrangement {
             additional: Vec::new(),
             time_range: None,
             range_drag: None,
+            headers: track_order::Headers::default(),
             brace_drag: None,
             meter_track: meter_track::MeterTrack::default(),
             grid_settings: GridSettings::default(),
@@ -110,9 +115,9 @@ impl Default for Arrangement {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TimeRange {
-    rows: [usize; 2],
+    rows: Vec<usize>,
     beats: [f64; 2],
     bypass: bool,
     stamp: Stamp,
@@ -179,6 +184,7 @@ impl Arrangement {
     fn select_track_or_master(&mut self, track: Option<TrackId>) {
         self.selection = track.map(|track| Selection { track, clip: None });
         self.master_selected = track.is_none();
+        self.headers.reset_selection();
         self.removed_track_selection = None;
         self.selected_clip = None;
         self.picked_alone = false;
@@ -224,7 +230,7 @@ impl Arrangement {
         session: &ProjectSession,
         song: &Song,
     ) -> Result<ConsolidationSelection, &'static str> {
-        if let Some(range) = self.time_range {
+        if let Some(range) = self.time_range.as_ref() {
             if range.stamp != session.stamp() {
                 return Err("The project changed after the range was selected.");
             }
@@ -333,7 +339,7 @@ impl Arrangement {
     }
 
     fn range_contains(&self, session: &ProjectSession, row: usize, beat: f64) -> bool {
-        self.time_range.is_some_and(|range| {
+        self.time_range.as_ref().is_some_and(|range| {
             (range.beats[0]..=range.beats[1]).contains(&beat)
                 && range.covers(
                     crate::song::array(&session.document().manifest()["tracks"]),
@@ -346,7 +352,7 @@ impl Arrangement {
         &self,
         session: &ProjectSession,
         song: &'a Song,
-        range: TimeRange,
+        range: &TimeRange,
     ) -> Result<Vec<&'a Track>, &'static str> {
         if range.stamp != session.stamp() {
             return Err("The selected range has changed.");
@@ -366,7 +372,7 @@ impl Arrangement {
         range: TimeRange,
         commands: &mut Vec<Command>,
     ) {
-        match self.range_tracks(session, song, range) {
+        match self.range_tracks(session, song, &range) {
             Ok(tracks) => {
                 commands.push(Command::CarveClipRange {
                     tracks: clip_tracks(&tracks),
@@ -416,12 +422,14 @@ impl Arrangement {
         let track = song
             .track(selection.track)
             .ok_or("The selected track is no longer available.")?;
+        let outline = Outline::new(session, song);
         if matches!(action, ClipClipboardAction::Cut | ClipClipboardAction::Copy) {
             let cut = action == ClipClipboardAction::Cut;
-            if let Some(range) = self.time_range {
+            if let Some(range) = self.time_range.as_ref() {
                 let covered = self.range_tracks(session, song, range)?;
                 let anchor = covered
-                    .first()
+                    .iter()
+                    .min_by_key(|track| outline.position(track))
                     .ok_or("Select a track in the arrangement.")?;
                 let tracks = clip_tracks(&covered);
                 let snapshots = session
@@ -440,7 +448,7 @@ impl Arrangement {
                             .ok_or("A clip in the selected range is no longer available.")?;
                         Ok(ClipClipboard {
                             source: None,
-                            row_offset: track.number - anchor.number,
+                            row_offset: outline.position(track) - outline.position(anchor),
                             beat_offset: (snapshot.start_beat() - range.beats[0]).max(0.0),
                             snapshot,
                         })
@@ -472,7 +480,7 @@ impl Arrangement {
             let targets = self.selected_scope(session, song);
             let first_row = targets
                 .iter()
-                .map(|target| target.track.number)
+                .map(|target| outline.position(target.track))
                 .min()
                 .ok_or("Select a clip to copy or cut.")?;
             let first_beat = targets
@@ -488,7 +496,7 @@ impl Arrangement {
                     Ok(ClipClipboard {
                         source: (!cut).then_some(target.id),
                         snapshot,
-                        row_offset: target.track.number - first_row,
+                        row_offset: outline.position(target.track) - first_row,
                         beat_offset: target.clip.start - first_beat,
                     })
                 })
@@ -504,22 +512,24 @@ impl Arrangement {
             return Err("Copy a clip before pasting.");
         }
         let start = self.snap_beat(song, beat);
-        let placements =
-            self.clipboard
-                .iter()
-                .map(|saved| {
-                    let track = song.tracks.get(track.number - 1 + saved.row_offset).ok_or(
-                        "There are not enough arrangement tracks below the paste position.",
-                    )?;
-                    if !matches!(
-                        (saved.snapshot.kind(), track.kind),
-                        (ClipKind::Audio, "Audio") | (ClipKind::Midi, "MIDI")
-                    ) {
-                        return Err("The paste needs matching arrangement track types.");
-                    }
-                    Ok((track.id, start + saved.beat_offset, saved))
-                })
-                .collect::<Result<Vec<_>, &'static str>>()?;
+        let placements = self
+            .clipboard
+            .iter()
+            .map(|saved| {
+                let track = outline
+                    .rows
+                    .get(outline.position(track) + saved.row_offset)
+                    .map(|&index| &song.tracks[index])
+                    .ok_or("There are not enough arrangement tracks below the paste position.")?;
+                if !matches!(
+                    (saved.snapshot.kind(), track.kind),
+                    (ClipKind::Audio, "Audio") | (ClipKind::Midi, "MIDI")
+                ) {
+                    return Err("The paste needs matching arrangement track types.");
+                }
+                Ok((track.id, start + saved.beat_offset, saved))
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
         if action == ClipClipboardAction::PasteLinked {
             if self.range_clipboard {
                 return Err("Linked paste requires copied MIDI clips.");
@@ -591,6 +601,7 @@ impl Arrangement {
     pub fn sync_selection(&mut self, session: &ProjectSession, song: &Song) {
         if self
             .time_range
+            .as_ref()
             .is_some_and(|range| range.stamp != session.stamp())
         {
             self.time_range = None;
@@ -866,25 +877,40 @@ impl Arrangement {
             .skip(1)
             .map(|candidate| candidate.id)
             .collect();
+        let outline = Outline::new(session, song);
         let scroll = egui::ScrollArea::vertical()
             .id_salt("arrangement-tracks")
             .max_height((body.height() - ROW).max(0.0))
             .auto_shrink([false, false])
             .show_rows(ui, ROW, song.tracks.len(), |ui, range| {
-                if let Some(track) = self.reveal_track.take()
-                    && let Some(index) = song.tracks.iter().position(|row| row.id == track)
-                {
+                if let Some(track) = self.reveal_track.take().and_then(|id| song.track(id)) {
+                    let index = outline.position(track);
                     let top = ui.cursor().top() + (index as f32 - range.start as f32) * ROW;
                     let row = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(1.0, ROW));
                     ui.scroll_to_rect(row, None);
                 }
+                let mut top = ui.cursor().top() - range.start as f32 * ROW;
+                let first_visible = range.start;
                 for index in range {
-                    let track = &song.tracks[index];
+                    let manifest_row = outline.rows[index];
+                    let track = &song.tracks[manifest_row];
                     let (row, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                    if index == first_visible {
+                        top = row.top() - index as f32 * ROW;
+                    }
                     let header = Rect::from_min_max(row.min, pos2(origin, row.bottom()));
                     let lane = Rect::from_min_max(pos2(origin, row.top()), row.max);
-                    self.track_header(ui, header, track, session, track_menu, &mut result);
+                    self.track_header(
+                        ui,
+                        header,
+                        track,
+                        session,
+                        song,
+                        &outline,
+                        track_menu,
+                        &mut result,
+                    );
                     let painter = ui.painter().with_clip_rect(lane);
                     painter.hline(lane.x_range(), lane.bottom() - 0.5, Stroke::new(1.0, LINE));
                     if index % 2 == 1 {
@@ -924,7 +950,7 @@ impl Arrangement {
                             .min(song.tracks.len() - 1);
                         let end = self.snap_maybe(song, scale.beat(pointer.x), modifiers.alt);
                         self.time_range = (end != start).then_some(TimeRange {
-                            rows: [start_row.min(row), start_row.max(row)],
+                            rows: outline.rows[start_row.min(row)..=start_row.max(row)].to_vec(),
                             beats: [start.min(end), start.max(end)],
                             bypass,
                             stamp,
@@ -934,10 +960,10 @@ impl Arrangement {
                             self.range_drag = None;
                         }
                     }
-                    if let Some(range) = self.time_range.filter(|range| {
+                    if let Some(range) = self.time_range.as_ref().filter(|range| {
                         range.covers(
                             crate::song::array(&session.document().manifest()["tracks"]),
-                            index,
+                            manifest_row,
                         )
                     }) {
                         painter.rect_filled(
@@ -961,7 +987,8 @@ impl Arrangement {
                         if let Some(pointer) = empty.interact_pointer_pos() {
                             self.paste_cursor = scale.beat(pointer.x).max(0.0);
                         }
-                        let in_range = self.range_contains(session, index, self.paste_cursor);
+                        let in_range =
+                            self.range_contains(session, manifest_row, self.paste_cursor);
                         if !empty.secondary_clicked() || !in_range {
                             self.select(track.id);
                             if empty.clicked() {
@@ -970,13 +997,13 @@ impl Arrangement {
                         }
                     }
                     if empty.has_focus()
-                        && let Some(range) = self.time_range
+                        && let Some(range) = self.time_range.clone()
                         && delete_pressed(ui)
                     {
                         self.delete_range(session, song, range, &mut result.commands);
                     }
                     if empty.has_focus()
-                        && let Some(action) = clipboard_shortcut(ui)
+                        && let Some(action) = ui.input_mut(clipboard_shortcut)
                     {
                         self.apply_clipboard(
                             session,
@@ -988,7 +1015,7 @@ impl Arrangement {
                     }
                     empty.context_menu(|ui| {
                         self.consolidation_menu(ui, &mut result.consolidate);
-                        if let Some(range) = self.time_range
+                        if let Some(range) = self.time_range.clone()
                             && ui.button("Delete selection").clicked()
                         {
                             self.delete_range(session, song, range, &mut result.commands);
@@ -1069,6 +1096,7 @@ impl Arrangement {
                             track,
                             clip,
                             song,
+                            &outline,
                             assets,
                             session,
                             &mut result,
@@ -1077,9 +1105,22 @@ impl Arrangement {
                         );
                     }
                 }
+                top
             });
-        let last_row =
-            scroll.inner_rect.top() + ROW * song.tracks.len() as f32 - scroll.state.offset.y;
+        self.finish_header_drag(
+            ui,
+            song,
+            &outline,
+            session,
+            Rect::from_min_max(
+                scroll.inner_rect.min,
+                pos2(origin, scroll.inner_rect.bottom()),
+            ),
+            ruler.top(),
+            scroll.inner,
+            &mut result.commands,
+        );
+        let last_row = scroll.inner + ROW * song.tracks.len() as f32;
         let below_tracks = Rect::from_min_max(
             pos2(
                 scroll.inner_rect.left(),
@@ -1286,33 +1327,73 @@ impl Arrangement {
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Track header renders with arrangement geometry"
+    )]
     fn track_header(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
         track: &Track,
         session: &ProjectSession,
+        song: &Song,
+        outline: &Outline,
         track_menu: TrackMenu<'_>,
         result: &mut ArrangementInput,
     ) {
         let commands = &mut result.commands;
         let selected = self
             .selection
-            .is_some_and(|selection| selection.track == track.id);
+            .is_some_and(|selection| selection.track == track.id)
+            || self.headers.selected(track.id);
         let target = Rect::from_min_max(rect.min, pos2(rect.right() - 62.0, rect.bottom()));
         let response = ui.interact(
             target,
             ui.id().with(("track-header", track.id)),
-            Sense::click(),
+            if track.kind == "Return" {
+                Sense::click()
+            } else {
+                Sense::click_and_drag()
+            },
         );
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &track.title)
         });
+        if track.kind != "Return" {
+            let title = Rect::from_min_max(target.min, pos2(target.right(), target.top() + 32.0));
+            self.start_header_drag(&response, ui, title, track.id, session.stamp());
+        }
         if response.clicked() {
-            self.select(track.id);
+            self.header_clicked(ui, song, outline, track);
             result.selection_detail = Some(SelectionDetail::from_click(&response));
         }
-        response.context_menu(|ui| track_menu.button(ui, Some(track.id), &mut result.add_track));
+        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
+        let group_link = (track.kind == "Group").then(|| {
+            tracks
+                .get(track.number - 1)
+                .is_some_and(|track| track["editLink"] == true)
+        });
+        let stamp = session.stamp();
+        response.context_menu(|ui| {
+            if let Some(linked) = group_link {
+                let mut on = linked;
+                let changed = ui
+                    .push_id((stamp.generation, stamp.revision), |ui| {
+                        ui.checkbox(&mut on, track_menu.language.text("Link tracks"))
+                            .changed()
+                    })
+                    .inner;
+                if changed {
+                    commands.push(Command::SetGroupLink {
+                        track: track.id,
+                        on,
+                    });
+                    ui.close();
+                }
+            }
+            track_menu.button(ui, Some(track.id), &mut result.add_track);
+        });
         let fill = if selected || response.hovered() {
             SELECTED
         } else {
@@ -1341,15 +1422,15 @@ impl Arrangement {
             numeric(11.0),
             SUBTLE,
         );
+        let indent = outline.depth(track).min(5) as f32 * 9.0;
         title(
             painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
-            pos2(rect.left() + 38.0, rect.top() + 23.0),
+            pos2(rect.left() + 38.0 + indent, rect.top() + 23.0),
             &track.title,
-            target.right() - rect.left() - 43.0,
+            target.right() - rect.left() - 43.0 - indent,
             13.0,
             INK,
         );
-        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let track_kind = if link_root(tracks, track.number - 1).is_some() {
             format!("{} · Linked", track.kind)
         } else {
@@ -1362,20 +1443,27 @@ impl Arrangement {
             readable(11.0),
             MUTED,
         );
-        if track.kind == "Group" {
-            let linked = tracks
-                .get(track.number - 1)
-                .and_then(|value| value["editLink"].as_bool())
-                .unwrap_or(false);
+        if let Some(linked) = group_link {
             let key = Rect::from_min_size(
                 pos2(rect.left() + 84.0, rect.top() + 33.0),
                 vec2(45.0, 20.0),
             );
-            if ui
-                .put(key, state_button("Link", linked, SOLO))
-                .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.")
-                .clicked()
-            {
+            let response = ui
+                .push_id(
+                    ("group-link", track.id, stamp.generation, stamp.revision),
+                    |ui| ui.place(key, state_button("Link", linked, SOLO)),
+                )
+                .inner
+                .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::Checkbox,
+                    response.enabled(),
+                    linked,
+                    format!("Arrangement link tracks in {}", track.title),
+                )
+            });
+            if response.clicked() {
                 commands.push(Command::SetGroupLink {
                     track: track.id,
                     on: !linked,
@@ -1388,7 +1476,7 @@ impl Arrangement {
         );
         let solo = mute.translate(vec2(27.0, 0.0));
         if ui
-            .put(mute, state_button("M", track.mute, WARNING))
+            .place(mute, state_button("M", track.mute, WARNING))
             .on_hover_text("Mute")
             .clicked()
         {
@@ -1398,7 +1486,7 @@ impl Arrangement {
             });
         }
         if ui
-            .put(solo, state_button("S", track.solo, SOLO))
+            .place(solo, state_button("S", track.solo, SOLO))
             .on_hover_text("Solo")
             .clicked()
         {
@@ -1423,6 +1511,7 @@ impl Arrangement {
         track: &Track,
         clip: &Clip,
         song: &Song,
+        outline: &Outline,
         assets: &Assets,
         session: &ProjectSession,
         input: &mut ArrangementInput,
@@ -1520,7 +1609,7 @@ impl Arrangement {
         };
         let response = response.on_hover_text(&clip.title);
         if response.has_focus() {
-            if let Some(action) = clipboard_shortcut(ui) {
+            if let Some(action) = ui.input_mut(clipboard_shortcut) {
                 self.apply_clipboard(session, song, self.playhead, action, commands);
                 if action == ClipClipboardAction::Cut && self.clipboard_error.is_none() {
                     ui.memory_mut(|memory| memory.request_focus(ui.id().with(("lane", track.id))));
@@ -1535,12 +1624,13 @@ impl Arrangement {
                     };
                     let scope = self.selected_scope(session, song);
                     commands.extend(
-                        move_targets(song, &scope, start_beat - clip.start, 0).unwrap_or_default(),
+                        move_targets(song, outline, &scope, start_beat - clip.start, 0)
+                            .unwrap_or_default(),
                     );
                 }
             }
             if delete_pressed(ui) {
-                if let Some(range) = self.time_range {
+                if let Some(range) = self.time_range.clone() {
                     self.delete_range(session, song, range, commands);
                 } else {
                     commands.extend(
@@ -1587,7 +1677,7 @@ impl Arrangement {
                     ui.close();
                 }
             }
-            if let Some(range) = self.time_range {
+            if let Some(range) = self.time_range.clone() {
                 if ui.button("Delete selection").clicked() {
                     self.delete_range(session, song, range, commands);
                     ui.close();
@@ -1703,20 +1793,23 @@ impl Arrangement {
                         previews.clear();
                         break;
                     };
-                    let y = (item.track.number as f32 - track.number as f32) * ROW;
+                    let y = (outline.position(item.track) as f32 - outline.position(track) as f32)
+                        * ROW;
                     previews.push(drag_rect(rect, scale, trim.start, trim.end, y));
                     edits.extend(trim.commands);
                 }
             } else if pointer.x >= lane.left()
                 && ui.clip_rect().contains(pointer)
                 && (row_offset != 0 || (target - clip.start).abs() > 1e-9)
-                && let Some(moved) = move_targets(song, &scope, target - clip.start, row_offset)
+                && let Some(moved) =
+                    move_targets(song, outline, &scope, target - clip.start, row_offset)
             {
                 for item in scope {
                     let start = item.clip.start + target - clip.start;
                     let end = start + item.clip.end - item.clip.start;
-                    let y =
-                        (item.track.number as f32 - track.number as f32 + row_offset as f32) * ROW;
+                    let y = (outline.position(item.track) as f32 - outline.position(track) as f32
+                        + row_offset as f32)
+                        * ROW;
                     previews.push(drag_rect(rect, scale, start, end, y));
                 }
                 edits = moved;
@@ -1933,31 +2026,29 @@ fn clip_tracks(tracks: &[&Track]) -> Vec<TrackId> {
         .collect()
 }
 
-fn clipboard_shortcut(ui: &Ui) -> Option<ClipClipboardAction> {
-    ui.input_mut(|input| {
-        let mut action = None;
-        input.events.retain(|event| {
-            let next = match event {
-                egui::Event::Copy => ClipClipboardAction::Copy,
-                egui::Event::Cut => ClipClipboardAction::Cut,
-                egui::Event::Paste(_) => ClipClipboardAction::Paste,
-                _ => return true,
-            };
-            action = Some(next);
-            false
-        });
-        action.or_else(|| {
-            [
-                (egui::Key::X, ClipClipboardAction::Cut),
-                (egui::Key::C, ClipClipboardAction::Copy),
-                (egui::Key::V, ClipClipboardAction::Paste),
-            ]
-            .into_iter()
-            .find_map(|(key, action)| {
-                input
-                    .consume_key(egui::Modifiers::COMMAND, key)
-                    .then_some(action)
-            })
+pub(crate) fn clipboard_shortcut(input: &mut egui::InputState) -> Option<ClipClipboardAction> {
+    let mut action = None;
+    input.events.retain(|event| {
+        let next = match event {
+            egui::Event::Copy => ClipClipboardAction::Copy,
+            egui::Event::Cut => ClipClipboardAction::Cut,
+            egui::Event::Paste(_) => ClipClipboardAction::Paste,
+            _ => return true,
+        };
+        action = Some(next);
+        false
+    });
+    action.or_else(|| {
+        [
+            (egui::Key::X, ClipClipboardAction::Cut),
+            (egui::Key::C, ClipClipboardAction::Copy),
+            (egui::Key::V, ClipClipboardAction::Paste),
+        ]
+        .into_iter()
+        .find_map(|(key, action)| {
+            input
+                .consume_key(egui::Modifiers::COMMAND, key)
+                .then_some(action)
         })
     })
 }
@@ -1970,18 +2061,20 @@ pub(crate) fn delete_pressed(ui: &Ui) -> bool {
 }
 
 impl TimeRange {
-    fn covers(self, tracks: &[Value], row: usize) -> bool {
-        if (self.rows[0]..=self.rows[1]).contains(&row) {
+    fn covers(&self, tracks: &[Value], row: usize) -> bool {
+        if self.rows.contains(&row) {
             return true;
         }
         !self.bypass
             && link_root(tracks, row).is_some_and(|root| {
-                (self.rows[0]..=self.rows[1]).any(|source| link_root(tracks, source) == Some(root))
+                self.rows
+                    .iter()
+                    .any(|&source| link_root(tracks, source) == Some(root))
             })
     }
 }
 
-fn link_root(tracks: &[Value], index: usize) -> Option<usize> {
+pub(crate) fn link_root(tracks: &[Value], index: usize) -> Option<usize> {
     let track = tracks.get(index)?;
     if !matches!(track["type"].as_u64().unwrap_or(0), 0 | 1) {
         return None;
@@ -2052,6 +2145,7 @@ fn linked_targets<'a>(
 
 fn move_targets(
     song: &Song,
+    outline: &Outline,
     targets: &[ClipTarget<'_>],
     delta: f64,
     rows: isize,
@@ -2062,9 +2156,11 @@ fn move_targets(
     targets
         .iter()
         .map(|item| {
-            let destination = (item.track.number - 1)
+            let destination = outline
+                .position(item.track)
                 .checked_add_signed(rows)
-                .and_then(|index| song.tracks.get(index))
+                .and_then(|row| outline.rows.get(row))
+                .and_then(|&index| song.tracks.get(index))
                 .filter(|track| track.kind == item.track.kind)?;
             Some(Command::MoveClip {
                 clip: item.id,
@@ -2659,9 +2755,10 @@ mod tests {
             vec![track.id, song.tracks[3].id]
         );
         assert_eq!(linked_targets(&session, &song, track, 0, true).len(), 1);
-        assert!(move_targets(&song, &scope, 1.0, -1).is_none());
+        let outline = Outline::new(&session, &song);
+        assert!(move_targets(&song, &outline, &scope, 1.0, -1).is_none());
         let before = session.document().manifest().clone();
-        let commands = move_targets(&song, &scope, 3.0, 0).unwrap();
+        let commands = move_targets(&song, &outline, &scope, 3.0, 0).unwrap();
         session.apply(session.stamp(), &commands).unwrap();
         for row in [2, 3] {
             assert_eq!(array_of_clips(&session, row)[0]["startBeat"], 5.0);
@@ -2697,7 +2794,7 @@ mod tests {
         ));
 
         arrangement.time_range = Some(TimeRange {
-            rows: [4, 4],
+            rows: vec![4],
             beats: [2., 4.],
             bypass: false,
             stamp: session.stamp(),
@@ -2729,7 +2826,7 @@ mod tests {
         let mut arrangement = Arrangement {
             selection: Some(Selection { track, clip: None }),
             time_range: Some(TimeRange {
-                rows: [2, 2],
+                rows: vec![2],
                 beats: [2.25, 4.0],
                 bypass: false,
                 stamp: session.stamp(),

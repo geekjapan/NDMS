@@ -5,7 +5,7 @@ use super::*;
 const READY: &str = "Launch Band in scene 1 (2 of 3)";
 const QUEUED: &str = "Launch Band in scene 2 (2 of 3 · Queued)";
 
-fn project() -> ProjectDocument {
+pub(super) fn project() -> ProjectDocument {
     let slot = |scene, quant| {
         json!({"scene":scene,"quant":quant,"lengthBeats":4,"loop":true,
                "notes":[{"pitch":60,"length":0.5}]})

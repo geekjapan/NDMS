@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+fn project() -> ProjectDocument {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":3,"name":"Outer"},
+        {"type":3,"name":"Inner","groupId":0,"editLink":true},
+        {"type":1,"name":"Lead","groupId":1,"midiClips":[
+            {"name":"Phrase","startBeat":0,"lengthBeats":2,"clipSourceId":41,"notes":[]}
+        ],"automation":[{"target":0,"points":[{"beat":1,"value":0.7}]}]},
+        {"type":1,"name":"Double","groupId":1,"midiClips":[
+            {"name":"Repeat","startBeat":0,"lengthBeats":2,"clipSourceId":41,"notes":[]}
+        ]},
+        {"type":0,"name":"Audio","groupId":0},
+        {"type":1,"name":"Other","armed":true},
+        {"type":2,"name":"Room","returnIndex":0}
+    ]);
+    project.with_manifest(manifest).unwrap()
+}
+
+fn checked(output: &egui::FullOutput, label: &str) -> bool {
+    control(output, label).1.toggled() == Some(accesskit::Toggled::True)
+}
+
+fn has_node(output: &egui::FullOutput, label: &str) -> bool {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+}
+
+fn armed_tracks(dock: &Dock) -> Vec<&str> {
+    array(&dock.session().document().manifest()["tracks"])
+        .iter()
+        .filter(|track| track["armed"] == true)
+        .map(|track| track["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn mixer_and_session_share_nested_group_links_through_undo_and_nota_reopen() {
+    let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
+    let baseline = dock.session().document().manifest().clone();
+    let stamp = dock.session().stamp();
+    let group = dock.session().track_id(0).unwrap();
+    let start = dock.frame(vec![]);
+    assert!(dock.ctx.fonts_mut(|fonts| {
+        fonts.has_glyph(&numeric(11.0), '🔗') && fonts.has_glyph(&readable(12.0), '🔗')
+    }));
+    assert!(!checked(&start, "Link tracks in Outer"));
+    assert!(checked(&start, "Link tracks in Inner"));
+    assert!(has_node(&start, "Linked track Lead"));
+    assert!(!has_node(&start, "Linked track Audio"));
+    assert!(!has_node(&start, "Link tracks in Room"));
+
+    dock.frame(vec![click(&start, "Compact")]);
+    let compact = dock.frame(vec![]);
+    dock.frame(vec![click(&compact, "Link tracks in Outer")]);
+    let mut linked = baseline.clone();
+    linked["tracks"][0]["editLink"] = json!(true);
+    assert_eq!(dock.session().document().manifest(), &linked);
+    assert_eq!(dock.session().stamp().revision, stamp.revision + 1);
+    assert_eq!(dock.session().track_id(0), Some(group));
+
+    dock.app.view = crate::View::Session;
+    dock.app.show_mixer = false;
+    let session = dock.frame(vec![]);
+    assert!(checked(&session, "Link tracks in Outer"));
+    assert!(checked(&session, "Link tracks in Inner"));
+    assert!(has_node(&session, "Linked track Audio"));
+    dock.frame(vec![click(&session, "Link tracks in Outer")]);
+    assert_eq!(dock.session().document().manifest(), &baseline);
+
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(dock.session().document().manifest(), &linked);
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(dock.session().document().manifest(), &baseline);
+    assert!(!dock.session().can_undo());
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    assert_eq!(dock.session().document().manifest(), &linked);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Groups.nota");
+    ndms_storage::save_as(dock.session().document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(reopened.manifest()["tracks"], linked["tracks"]);
+    let mut reopened = Dock::new(reopened, vec2(1700.0, 850.0));
+    let mixer = reopened.frame(vec![]);
+    assert!(checked(&mixer, "Link tracks in Outer"));
+    assert!(has_node(&mixer, "Linked track Audio"));
+}
+
+#[test]
+fn strip_arming_uses_the_outer_link_set_with_alt_bypass_and_one_undo() {
+    let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
+    let mixer = dock.frame(vec![]);
+    dock.frame(vec![click(&mixer, "Link tracks in Outer")]);
+    let linked_stamp = dock.session().stamp();
+    let mixer = dock.frame(vec![]);
+    dock.frame(vec![click(&mixer, "Arm Lead")]);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Audio"]);
+    assert_eq!(dock.session().stamp().revision, linked_stamp.revision + 1);
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+
+    dock.app.view = crate::View::Session;
+    dock.app.show_mixer = false;
+    dock.app.settings.current.session_grid = crate::settings::SessionGridOrientation::Across;
+    let session = dock.frame(vec![]);
+    assert!(!checked(&session, "Arm Lead"));
+    let event = click(&session, "Arm Lead");
+    dock.frame_with_modifiers(
+        vec![event],
+        egui::Modifiers {
+            alt: true,
+            command: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(armed_tracks(&dock), ["Lead", "Other"]);
+    let session = dock.frame(vec![]);
+    assert!(checked(&session, "Arm Lead"));
+    assert!(!checked(&session, "Arm Double"));
+    dock.frame(vec![click(&session, "Arm Lead")]);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Other"]);
+
+    let session = dock.frame(vec![]);
+    dock.frame_with_modifiers(vec![click(&session, "Arm Double")], egui::Modifiers::ALT);
+    assert_eq!(armed_tracks(&dock), ["Double"]);
+}
+
+#[test]
+fn stale_group_link_click_does_not_apply_after_track_order_changes() {
+    let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
+    let start = dock.frame(vec![]);
+    let stale = click(&start, "Link tracks in Outer");
+    let stamp = dock.session().stamp();
+    let group = dock.session().track_id(0).unwrap();
+    let other = dock.session().track_id(5).unwrap();
+    dock.app.dispatch(
+        crate::Action::PanelCommands(
+            stamp,
+            vec![Command::MoveTrack {
+                track: other,
+                index: 0,
+            }],
+        ),
+        &dock.ctx,
+    );
+    assert_eq!(dock.session().track_id(1), Some(group));
+    let reordered = dock.session().document().manifest().clone();
+    let reordered_stamp = dock.session().stamp();
+    dock.frame(vec![stale]);
+    dock.app.dispatch(
+        crate::Action::PanelCommands(
+            stamp,
+            vec![Command::SetGroupLink {
+                track: group,
+                on: true,
+            }],
+        ),
+        &dock.ctx,
+    );
+    assert_eq!(dock.session().stamp(), reordered_stamp);
+    assert_eq!(dock.session().document().manifest(), &reordered);
+    let current = dock.frame(vec![]);
+    dock.frame(vec![click(&current, "Link tracks in Outer")]);
+    let mut linked = reordered;
+    linked["tracks"][1]["editLink"] = json!(true);
+    assert_eq!(dock.session().document().manifest(), &linked);
+}
+
+#[test]
+fn arrangement_group_context_menu_edits_the_shared_link_flag() {
+    let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
+    let start = dock.frame(vec![]);
+    let bounds = control(&start, "Outer").1.bounds().unwrap();
+    let pos = pos2(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    dock.frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+    dock.frame(vec![pointer(false)]);
+    let menu = dock.frame(vec![]);
+    assert!(!checked(&menu, "Link tracks"));
+    dock.frame(vec![click(&menu, "Link tracks")]);
+    let linked = dock.frame(vec![]);
+    assert!(checked(&linked, "Link tracks in Outer"));
+    assert!(checked(&linked, "Arrangement link tracks in Outer"));
+}

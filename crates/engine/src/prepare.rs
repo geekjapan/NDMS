@@ -538,6 +538,7 @@ pub(crate) fn renderer(
         streaming_observer,
         stereo: None,
         track_peaks: None,
+        mixer_meter: None,
         routing_activity: None,
     };
     renderer.prime_streaming()?;

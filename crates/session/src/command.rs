@@ -460,6 +460,14 @@ pub enum Command {
         track: TrackId,
         color_index: i32,
     },
+    SetTrackArticulationMap {
+        track: TrackId,
+        map: Option<serde_json::Value>,
+    },
+    SetTrackMidiOffset {
+        track: TrackId,
+        milliseconds: f64,
+    },
     SetPianoFold {
         track: TrackId,
         on: bool,

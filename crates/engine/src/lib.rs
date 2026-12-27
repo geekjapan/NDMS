@@ -45,6 +45,8 @@ pub use parallel::{
     AnticipativeStats, HybridCounters, HybridObserver, HybridStatistics, ParallelCancellation,
     ParallelOfflineRenderer, ParallelRenderError, ParallelWorkerStats, RenderWorkers,
 };
+mod mixer_meter;
+pub use mixer_meter::{MixerLevel, MixerMeterReader};
 mod prepare;
 mod rack;
 mod rack_observation;
@@ -265,6 +267,7 @@ pub struct Renderer {
     streaming_observer: StreamingObserver,
     stereo: Option<Arc<StereoReadback>>,
     track_peaks: Option<Arc<MixerPeaks>>,
+    mixer_meter: Option<mixer_meter::MixerMeterTap>,
     routing_activity: Option<routing_activity::RoutingRenderActivity>,
 }
 
@@ -891,6 +894,7 @@ impl Renderer {
                 click_sounds,
                 stereo,
                 track_peaks,
+                mixer_meter,
                 tracks,
                 tempo,
                 midi,
@@ -907,6 +911,9 @@ impl Renderer {
             let peaks = track_peaks
                 .as_deref()
                 .filter(|peaks| peaks.begin(output.len(), *sample_rate));
+            if let Some(mixer_meter) = mixer_meter.as_mut() {
+                mixer_meter.begin(output.len(), *sample_rate);
+            }
             let mut insert_fault = false;
             if let Some(pool) = offline_pool.as_mut() {
                 let eligible =
@@ -1063,6 +1070,9 @@ impl Renderer {
                             {
                                 *level = modulation::rms(frames);
                             }
+                        }
+                        if let Some(mixer_meter) = mixer_meter.as_mut() {
+                            mixer_meter.observe(node, frames);
                         }
                         meter(node, start, frames);
                     },

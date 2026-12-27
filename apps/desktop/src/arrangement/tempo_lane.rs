@@ -518,7 +518,7 @@ impl Arrangement {
             }
         }
         if response.has_focus() {
-            let action = clipboard_shortcut(ui);
+            let action = ui.input_mut(clipboard_shortcut);
             commit |= state.edit_selection(&mut preview, action, delete_pressed(ui), paste_beat);
         }
         if commit && preview != points {

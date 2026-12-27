@@ -34,29 +34,30 @@ struct SceneStatus {
     selection: Option<SessionSelection>,
 }
 
-const THEME_COLORS: [(&str, Color32); 22] = [
-    ("BgApp", theme::BASE),
-    ("Panel", theme::PANEL),
-    ("SurfaceHover", theme::SELECTED),
-    ("BgSunken", theme::WELL),
-    ("SurfaceRaised", theme::CONTROL),
-    ("BgWork", theme::CANVAS),
-    ("TextPrimary", theme::INK),
-    ("TextHeading", theme::INK),
-    ("TextStrong", theme::INK),
-    ("TextSecondary", theme::MUTED),
-    ("TextMuted", theme::MUTED),
-    ("TextTertiary", theme::SUBTLE),
-    ("Rule", theme::LINE),
-    ("Accent", theme::AMBER),
-    ("AccentSoft", theme::AMBER_WELL),
-    ("Warning", theme::WARNING),
-    ("Danger", theme::DANGER),
-    ("DangerBright", theme::DANGER),
-    ("Record", theme::DANGER),
-    ("Success", theme::GREEN),
-    ("Solo", theme::SOLO),
-    ("Mute", theme::MUTED),
+// Light variants follow Nota Studio Light and Classic Ember Paper, with readable accent and warning text.
+const THEME_COLORS: [(&str, Color32, [&str; 2]); 22] = [
+    ("BgApp", theme::BASE, ["#C9CBCF", "#DCD6C5"]),
+    ("Panel", theme::PANEL, ["#E4E5E7", "#EAE5D7"]),
+    ("SurfaceHover", theme::SELECTED, ["#F7F8F9", "#E7E1D0"]),
+    ("BgSunken", theme::WELL, ["#D6D8DB", "#E4DFD1"]),
+    ("SurfaceRaised", theme::CONTROL, ["#EEEFF1", "#F8F5EC"]),
+    ("BgWork", theme::CANVAS, ["#C9CBCF", "#E6E1D3"]),
+    ("TextPrimary", theme::INK, ["#16171A", "#241F17"]),
+    ("TextHeading", theme::INK, ["#0E0F11", "#1A150E"]),
+    ("TextStrong", theme::INK, ["#282A2E", "#3E382C"]),
+    ("TextSecondary", theme::MUTED, ["#3A3D42", "#5E5849"]),
+    ("TextMuted", theme::MUTED, ["#4F535A", "#625B50"]),
+    ("TextTertiary", theme::SUBTLE, ["#65696F", "#7E786C"]),
+    ("Rule", theme::LINE, ["#B3B6BB", "#BDB5A0"]),
+    ("Accent", theme::AMBER, ["#784000", "#5C3C04"]),
+    ("AccentSoft", theme::AMBER_WELL, ["#FBE3C4", "#F2E4C4"]),
+    ("Warning", theme::WARNING, ["#704800", "#66520C"]),
+    ("Danger", theme::DANGER, ["#B3262C", "#B13E33"]),
+    ("DangerBright", theme::DANGER, ["#9C1F24", "#A3391B"]),
+    ("Record", theme::DANGER, ["#B3262C", "#B54A32"]),
+    ("Success", theme::GREEN, ["#22692B", "#2C7A3E"]),
+    ("Solo", theme::SOLO, ["#3F78B8", "#3E6288"]),
+    ("Mute", theme::MUTED, ["#E0A030", "#837010"]),
 ];
 
 #[derive(PartialEq, Eq)]
@@ -72,7 +73,7 @@ impl Appearance {
             classic,
             skin: skin_radii.map(|radii| {
                 (
-                    THEME_COLORS.map(|(_, stock)| theme::worn_surface(stock, classic)),
+                    THEME_COLORS.map(|(_, stock, _)| theme::worn_surface(stock, classic)),
                     radii,
                 )
             }),
@@ -171,41 +172,50 @@ fn css(color: Color32) -> String {
 
 fn theme_entry(
     name: &str,
+    dark: bool,
     classic: bool,
-    colors: [Color32; THEME_COLORS.len()],
+    colors: [String; THEME_COLORS.len()],
     radii: [u8; 2],
 ) -> Value {
     let colors: BTreeMap<_, _> = THEME_COLORS
         .iter()
         .zip(colors)
-        .map(|(&(token, _), color)| (token, css(color)))
+        .map(|(&(token, ..), color)| (token, color))
         .collect();
     let [card, field] = radii;
-    json!({"name": name, "dark": true, "c": colors, "r": {
+    json!({"name": name, "dark": dark, "c": colors, "r": {
         "card":card, "group":if classic {card} else {card.min(7)}, "field":field,
         "cell":field, "valueBar":field, "switch":field.min(3), "fine":field.min(2)
     }})
 }
 
 fn theme_packet(appearance: &Appearance) -> Value {
-    let stock = |name, classic| {
+    let stock_dark = |name, classic| {
         let (card, field) = theme::corner_radii(classic);
-        let colors = THEME_COLORS.map(|(_, stock)| theme::surface(stock, classic));
-        theme_entry(name, classic, colors, [card, field])
+        let colors = THEME_COLORS.map(|(_, stock, _)| css(theme::surface(stock, classic)));
+        theme_entry(name, true, classic, colors, [card, field])
     };
     let mut themes = json!({
-        "ndms-studio":stock("NDMS Studio", false),
-        "ndms-classic":stock("NDMS Classic", true)
+        "ndms-studio":stock_dark("NDMS Studio", false),
+        "ndms-classic":stock_dark("NDMS Classic", true)
     });
-    let active = if let Some((colors, radii)) = appearance.skin {
-        themes["ndms-skin"] = theme_entry("NDMS skin", appearance.classic, colors, radii);
-        "ndms-skin"
-    } else if appearance.classic {
-        "ndms-classic"
+    let classic = appearance.classic;
+    let (dark, light, light_name) = if classic {
+        ("ndms-classic", "ndms-classic-light", "NDMS Classic Light")
     } else {
-        "ndms-studio"
+        ("ndms-studio", "ndms-studio-light", "NDMS Studio Light")
     };
-    json!({"t":"theme","on":active,"dark":active,"light":active,
+    let light_colors =
+        THEME_COLORS.map(|(_, _, variants)| variants[usize::from(classic)].to_owned());
+    let (card, field) = theme::corner_radii(classic);
+    themes[light] = theme_entry(light_name, false, classic, light_colors, [card, field]);
+    let active = if let Some((colors, radii)) = appearance.skin {
+        themes["ndms-skin"] = theme_entry("NDMS skin", true, classic, colors.map(css), radii);
+        "ndms-skin"
+    } else {
+        dark
+    };
+    json!({"t":"theme","on":active,"dark":dark,"light":light,
         "ink":["#17181A","#FFFFFF"], "th":themes})
 }
 
@@ -826,6 +836,35 @@ mod tests {
         assert_eq!(classic["ink"], json!(["#17181A", "#FFFFFF"]));
     }
     #[test]
+    fn follow_phone_uses_the_light_and_dark_picks_for_each_desktop_look() {
+        for (classic, dark_id, dark_bg, light_id, light_bg) in [
+            (
+                false,
+                "ndms-studio",
+                "#141619",
+                "ndms-studio-light",
+                "#C9CBCF",
+            ),
+            (
+                true,
+                "ndms-classic",
+                "#0B0A09",
+                "ndms-classic-light",
+                "#DCD6C5",
+            ),
+        ] {
+            let packet = theme_packet(&Appearance::new(classic, None));
+            assert_eq!(packet["on"], dark_id);
+            assert_eq!(packet["dark"], dark_id);
+            assert_eq!(packet["th"][dark_id]["dark"], true);
+            assert_eq!(packet["th"][dark_id]["c"]["BgApp"], dark_bg);
+            assert_eq!(packet["light"], light_id);
+            assert_eq!(packet["th"][light_id]["dark"], false);
+            assert_eq!(packet["th"][light_id]["c"]["BgApp"], light_bg);
+        }
+    }
+
+    #[test]
     fn remote_projects_only_the_worn_skin_palette_and_roundness() {
         let ctx = eframe::egui::Context::default();
         theme::apply(&ctx, false);
@@ -844,6 +883,8 @@ mod tests {
         ];
         let packet = theme_packet(&Appearance::new(false, Some(radii)));
         assert_eq!(packet["on"], "ndms-skin");
+        assert_eq!(packet["dark"], "ndms-studio");
+        assert_eq!(packet["light"], "ndms-studio-light");
         assert_eq!(packet["th"]["ndms-skin"]["c"]["BgApp"], "#191919");
         assert_eq!(packet["th"]["ndms-skin"]["r"]["card"], 13);
         assert_eq!(packet["th"]["ndms-skin"]["r"]["field"], 7);

@@ -294,6 +294,15 @@ impl<'a> Candidate<'a> {
                 length_beats,
                 duplicate,
             } => crate::section_edit::insert_time(self, *at_beat, *length_beats, *duplicate)?,
+            SetTrackArticulationMap { track, map } => {
+                crate::articulation::set_map(self.track_mut(*track)?, map.as_ref())?;
+            }
+            SetTrackMidiOffset {
+                track,
+                milliseconds,
+            } => {
+                crate::articulation::set_offset(self.track_mut(*track)?, *milliseconds)?;
+            }
             RenameTrack { track, name } => {
                 validate_name(name)?;
                 object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));

@@ -1064,6 +1064,8 @@ fn live_faders_override_a_block_and_return_to_the_prepared_mix_without_allocatin
     };
     let mut renderer = prepare();
     let meters = renderer.observe_track_peaks();
+    let mut mixer = renderer.observe_mixer_levels().unwrap();
+    let mut levels = Vec::new();
     let (mut control, mut audio) = connect(renderer, FIRST);
     let mut frames = [[0.0; 2]; 576];
     control.play();
@@ -1075,9 +1077,16 @@ fn live_faders_override_a_block_and_return_to_the_prepared_mix_without_allocatin
     let original = process(&mut control);
     assert!(original[0] > 0.0 && original[1] < 0.0);
     assert_eq!(meters.take(), [[0.0, 0.0]]);
+    mixer.set_visible(true);
+    assert_eq!(mixer.poll(&mut levels), None);
     assert!(control.preview_mix(FIRST, &[(track, 1.0), (master, 0.5)]));
     assert_eq!(process(&mut control), original.map(|v| 2.0 * v));
     assert_eq!(meters.take(), [original.map(|v| 4.0 * v.abs())]);
+    assert_eq!(
+        mixer.poll(&mut levels).unwrap().peak,
+        original.map(|v| 2.0 * v.abs())
+    );
+    assert_eq!(levels[0].unwrap().peak, original.map(|v| 4.0 * v.abs()));
     assert_eq!(meters.take(), [[0.0, 0.0]]);
     assert!(control.preview_mix(FIRST, &[(pan, 1.0)]));
     let right = process(&mut control);

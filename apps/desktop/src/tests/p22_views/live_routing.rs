@@ -139,24 +139,28 @@ impl Harness {
     fn routed_mixer_frame(&mut self, channel: usize) -> egui::FullOutput {
         let frame = self.await_frame("the new return meter", |ui| {
             let (levels, main) = ui.app.playback.mixer_meters(ui.session());
-            levels.len() == 3 && levels[1 + channel][channel] > 0.01 && main[channel] > 0.01
+            levels.len() == 3
+                && levels[1 + channel].is_some_and(|level| level.peak[channel] > 0.01)
+                && main.is_some_and(|level| level.peak[channel] > 0.01)
         });
         let (levels, main) = self.app.playback.mixer_meters(self.session());
-        assert!(levels[1 + channel][channel] > 0.01);
-        assert!(main[1 - channel] < 0.0001);
-        assert_eq!(levels[2 - channel], [0.0; 2]);
+        assert!(levels[1 + channel].unwrap().peak[channel] > 0.01);
+        assert!(main.unwrap().peak[1 - channel] < 0.0001);
+        assert_eq!(levels[2 - channel].unwrap().peak, [0.0; 2]);
         let rails = mixer_rects(&frame, &[theme::WELL]);
         let fills = mixer_rects(&frame, &[theme::GREEN, theme::WARNING, theme::DANGER]);
-        assert_eq!(rails.len(), 3);
-        for (rail, peak) in rails.iter().zip(levels) {
-            let fill = fills.iter().find(|fill| fill.min == rail.min);
-            let fraction = (1.0 + 20.0 * peak[0].max(peak[1]).log10() / 60.0).clamp(0.0, 1.0);
-            if fraction == 0.0 {
-                assert!(fill.is_none(), "a silent strip painted a meter fill");
-            } else {
-                let width = fill.expect("sounding strip meter fill").width();
-                assert!((width - rail.width() * fraction).abs() < 0.01);
-            }
+        assert_eq!(rails.len(), 6);
+        for (rail, peak) in rails
+            .iter()
+            .zip(levels.iter().flat_map(|level| level.unwrap().peak))
+        {
+            let width: f32 = fills
+                .iter()
+                .filter(|fill| rail.contains_rect(**fill))
+                .map(|fill| fill.width())
+                .sum();
+            let fraction = ((60.0 + 20.0 * peak.log10()) / 66.0).clamp(0.0, 1.0);
+            assert!((width - rail.width() * fraction).abs() < 0.01);
         }
         let launch = self
             .app
@@ -209,7 +213,11 @@ fn mixer_rects(frame: &egui::FullOutput, colors: &[egui::Color32]) -> Vec<egui::
             _ => None,
         })
         .collect();
-    rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    rects.sort_by(|a, b| {
+        a.left()
+            .total_cmp(&b.left())
+            .then_with(|| a.top().total_cmp(&b.top()))
+    });
     rects
 }
 

@@ -40,8 +40,8 @@ use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
 };
 use ndms_engine::{
-    HybridCounters, HybridObserver, Renderer, StereoMaster, StereoMeasureGate, StereoReadback,
-    StreamingObserver, StreamingPolicy,
+    HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
+    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy,
 };
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
@@ -246,10 +246,14 @@ pub struct Playback {
     lookahead: Option<HybridCounters>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    remote_levels: Vec<[f32; 2]>,
+    mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
+    mixer_visible: bool,
     stereo_gate: StereoMeasureGate,
     stereo_master: Option<StereoMaster>,
     stereo: Option<(GraphStamp, Arc<StereoReadback>)>,
-    mixer_levels: Vec<[f32; 2]>,
+    mixer_levels: Vec<Option<MixerLevel>>,
+    mixer_master_level: Option<MixerLevel>,
     unpublished_non_routing_edit: bool,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
@@ -848,11 +852,12 @@ impl Playback {
             let mut renderer =
                 Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
             let peaks = renderer.observe_track_peaks();
+            let meters = renderer.observe_mixer_levels()?;
             let stereo = renderer
                 .observe_stereo_with_gate(Some(master.clone()), Some(self.stereo_gate.clone()))?;
-            Ok((negotiation, renderer, peaks, stereo))
+            Ok((negotiation, renderer, peaks, meters, stereo))
         });
-        let connected = prepared.and_then(|(negotiation, renderer, peaks, stereo)| {
+        let connected = prepared.and_then(|(negotiation, renderer, peaks, meters, stereo)| {
             if let Some(output) = &mut self.output {
                 output.reconnect_prepared_with_stereo(
                     negotiation,
@@ -867,9 +872,9 @@ impl Playback {
                     master.clone(),
                 )?);
             }
-            Ok((peaks, stereo))
+            Ok((peaks, meters, stereo))
         });
-        let (peaks, stereo) = match connected {
+        let (peaks, meters, stereo) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -887,6 +892,7 @@ impl Playback {
         };
         self.install_stream_state(target, route, Vec::new());
         self.track_peaks = Some((target, peaks));
+        self.mixer_reader = Some((target, meters));
         self.stereo_master = Some(master);
         self.stereo = Some((target, stereo));
         Ok(())
@@ -1185,10 +1191,13 @@ impl Playback {
         self.disk_observer = None;
         self.hybrid_observer = None;
         self.track_peaks = None;
+        self.remote_levels.clear();
+        self.mixer_reader = None;
         self.stereo = None;
         self.stereo_master = None;
         self.stereo_gate.set_enabled(false);
         self.mixer_levels.clear();
+        self.mixer_master_level = None;
         self.unpublished_non_routing_edit = false;
         self.hosted_workers.clear();
         self.snapshot = None;
@@ -1351,6 +1360,13 @@ impl Playback {
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
         let track_peaks = Some((target, renderer.observe_track_peaks()));
+        let mixer_reader = match renderer.observe_mixer_levels() {
+            Ok(meters) => Some((target, meters)),
+            Err(error) => {
+                self.setup_failed(error.to_string());
+                return;
+            }
+        };
         let stereo_master = if matches!(destination, GraphDestination::Open { .. }) {
             Some(StereoMaster::with_gate(self.stereo_gate.clone()))
         } else {
@@ -1395,6 +1411,7 @@ impl Playback {
                             }
                             self.hybrid_observer = hybrid_observer;
                             self.track_peaks = track_peaks;
+                            self.mixer_reader = mixer_reader;
                             self.stereo = stereo;
                             self.unpublished_non_routing_edit = false;
                             self.error = None;
@@ -1434,6 +1451,7 @@ impl Playback {
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
+                        self.mixer_reader = mixer_reader;
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
                         self.unpublished_non_routing_edit = false;
@@ -1547,11 +1565,26 @@ impl Playback {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
-        self.mixer_levels = self
+        self.remote_levels = self
             .track_peaks
             .as_ref()
             .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
             .map_or_else(Vec::new, |(_, peaks)| peaks.take());
+        self.mixer_master_level = None;
+        if let Some((graph, meters)) = &mut self.mixer_reader {
+            let current = *graph == snapshot.stamp
+                && *graph == stamp(session)
+                && !status.needs_reconnect
+                && !snapshot.faulted
+                && !snapshot.closed
+                && !snapshot.render_faulted;
+            meters.set_visible(self.mixer_visible && current);
+            if current && self.mixer_visible {
+                self.mixer_master_level = meters.poll(&mut self.mixer_levels);
+            } else {
+                self.mixer_levels.clear();
+            }
+        }
         if let Some(action) = &self.device_action {
             action.cancel_if_stale(output.control(), session);
         }
@@ -1636,42 +1669,43 @@ impl Playback {
             self.external_midi.playing(false);
             self.playing = false;
             self.peak = [0.0; 2];
-        } else if self.playing {
-            if playing {
-                let session_active = snapshot.session_slots_active
-                    || snapshot.active_scene.is_some()
-                    || snapshot.pending_scene.is_some()
-                    || self
-                        .slots
-                        .values()
-                        .any(|slot| slot.active.is_some() || slot.pending.is_some())
-                    || !self.studio_requests.is_empty();
-                self.beat = if session_active {
-                    snapshot.session_beat
-                } else {
-                    tempo.frame_to_beat(position, sample_rate)
-                };
-                self.peak = peak;
-                let end_frame = self
-                    .render_extent
-                    .filter(|(stamp, _)| *stamp == snapshot.stamp)
-                    .map_or_else(
-                        || tempo.beat_to_frame(end_beat, sample_rate),
-                        |(_, duration)| duration,
-                    );
-                if !self.arrangement_bus_recording
-                    && !session_active
-                    && end_frame > 0
-                    && position >= end_frame
-                {
-                    self.stop();
-                    self.seek(tempo.frame_to_beat(end_frame, sample_rate), tempo);
-                }
+        } else if self.playing && playing {
+            let session_active = snapshot.session_slots_active
+                || snapshot.active_scene.is_some()
+                || snapshot.pending_scene.is_some()
+                || self
+                    .slots
+                    .values()
+                    .any(|slot| slot.active.is_some() || slot.pending.is_some())
+                || !self.studio_requests.is_empty();
+            self.beat = if session_active {
+                snapshot.session_beat
+            } else {
+                tempo.frame_to_beat(position, sample_rate)
+            };
+            self.peak = peak;
+            let end_frame = self
+                .render_extent
+                .filter(|(stamp, _)| *stamp == snapshot.stamp)
+                .map_or_else(
+                    || tempo.beat_to_frame(end_beat, sample_rate),
+                    |(_, duration)| duration,
+                );
+            if !self.arrangement_bus_recording
+                && !session_active
+                && end_frame > 0
+                && position >= end_frame
+            {
+                self.stop();
+                self.seek(tempo.frame_to_beat(end_frame, sample_rate), tempo);
             }
-            ctx.request_repaint_after(Duration::from_millis(32));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(400));
         }
+        let refresh_ms = if self.playing || self.mixer_visible {
+            32
+        } else {
+            400
+        };
+        ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 
     pub fn studio_runtime(
@@ -1724,13 +1758,27 @@ impl Playback {
         }
     }
 
-    pub(crate) fn mixer_meters(&self, session: &ProjectSession) -> (&[[f32; 2]], [f32; 2]) {
-        if self.studio_ready(session)
-            && let Some(snapshot) = self.snapshot
-        {
-            (&self.mixer_levels, snapshot.peak)
+    pub(crate) fn mixer_meters(
+        &self,
+        session: &ProjectSession,
+    ) -> (&[Option<MixerLevel>], Option<MixerLevel>) {
+        if self.studio_ready(session) {
+            (&self.mixer_levels, self.mixer_master_level)
         } else {
-            (&[], [0.0; 2])
+            (&[], None)
+        }
+    }
+
+    pub(crate) fn show_mixer_meters(&mut self, visible: bool) {
+        let hiding = self.mixer_visible && !visible;
+        self.mixer_visible = visible;
+        if hiding {
+            if let Some((_, meters)) = self.mixer_reader.as_mut() {
+                meters.set_visible(false);
+                meters.poll(&mut self.mixer_levels);
+            }
+            self.mixer_levels.clear();
+            self.mixer_master_level = None;
         }
     }
 

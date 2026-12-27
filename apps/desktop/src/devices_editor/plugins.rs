@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use eframe::egui::{self, Context, Ui};
 use ndms_mcp::{HostRequest, HostRequestError};
-#[cfg(target_os = "macos")]
 use ndms_plugins::PluginDescriptor;
 use ndms_plugins::{
     ApprovedBinary, ParameterInfo, PluginError, PluginHost, PluginId, StagedBinary,
@@ -396,6 +395,21 @@ impl PluginInspector {
         } else {
             self.editor = None;
         }
+    }
+
+    pub(super) fn browser_catalog(&self, generation: u64) -> Vec<PluginDescriptor> {
+        let found = self.binaries.browser_catalog(generation);
+        #[cfg(target_os = "macos")]
+        {
+            let unit = self
+                .catalog
+                .as_ref()
+                .and_then(|scan| scan.as_ref().ok())
+                .and_then(|items| items.iter().find(|plugin| plugin.id == APPROVED));
+            found.chain(unit).cloned().collect()
+        }
+        #[cfg(not(target_os = "macos"))]
+        found.cloned().collect()
     }
 
     pub(super) fn catalog(

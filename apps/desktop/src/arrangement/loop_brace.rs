@@ -237,15 +237,18 @@ impl BraceDrag {
 
 impl Arrangement {
     fn selection_loop(&self, session: &ProjectSession, song: &Song) -> Option<LoopRegion> {
-        let (start, end) =
-            if let Some(range) = self.time_range.filter(|r| r.stamp == session.stamp()) {
-                (range.beats[0], range.beats[1])
-            } else {
-                self.selected_scope(session, song)
-                    .into_iter()
-                    .map(|target| (target.clip.start, target.clip.end))
-                    .reduce(|(a, b), (start, end)| (a.min(start), b.max(end)))?
-            };
+        let (start, end) = if let Some(range) = self
+            .time_range
+            .as_ref()
+            .filter(|r| r.stamp == session.stamp())
+        {
+            (range.beats[0], range.beats[1])
+        } else {
+            self.selected_scope(session, song)
+                .into_iter()
+                .map(|target| (target.clip.start, target.clip.end))
+                .reduce(|(a, b), (start, end)| (a.min(start), b.max(end)))?
+        };
         (end > start).then(|| LoopRegion::from_span(self.edit_grid(song), start, end))
     }
 

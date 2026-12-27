@@ -158,7 +158,7 @@ fn cancel_and_stale_confirmation_leave_both_tracks_intact() {
         Language::English,
         true,
         &mut blocked,
-        |_| {
+        |_, _| {
             panic!("blocked editor must not handle shortcuts");
         },
     );

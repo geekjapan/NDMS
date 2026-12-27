@@ -5,7 +5,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::add_track::{AddTrack, TrackMenu};
-use crate::settings::Language;
+use crate::settings::{Language, SessionGridOrientation};
 use crate::song::array;
 
 mod authoring;
@@ -35,6 +35,9 @@ pub(crate) struct StudioInput {
     pub(crate) open_session_recording: bool,
     pub(crate) stop_session_recording: bool,
     pub(crate) start_playback: bool,
+    pub(crate) session_grid: Option<SessionGridOrientation>,
+    pub(crate) session_inspector: Option<bool>,
+    pub(crate) open_mixer: bool,
     selection: Option<authoring::Target>,
 }
 
@@ -121,12 +124,24 @@ impl StudioState {
         }
     }
 
-    pub(crate) fn show_session(
+    #[cfg(test)]
+    fn show_session(
         &mut self,
         ui: &mut egui::Ui,
         session: &ProjectSession,
         runtime: &StudioRuntime,
         track_menu: TrackMenu<'_>,
+    ) -> StudioInput {
+        self.show_session_with_layout(ui, session, runtime, track_menu, Default::default())
+    }
+
+    pub(crate) fn show_session_with_layout(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &ProjectSession,
+        runtime: &StudioRuntime,
+        track_menu: TrackMenu<'_>,
+        layout: (SessionGridOrientation, bool),
     ) -> StudioInput {
         let language = track_menu.language;
         let stamp = session.stamp();
@@ -145,9 +160,20 @@ impl StudioState {
             .and_then(|held| held.release(stamp));
         self.authoring.discard_on_project_change(stamp);
         let mut edit = None;
+        let selected = self
+            .selection
+            .filter(|(selected, _)| *selected == stamp)
+            .map(|(_, target)| target);
         let mut input = ui
             .push_id(("session", stamp.generation), |ui| {
-                grid.show(ui, runtime, stamp, &mut self.held, &mut edit, track_menu)
+                grid.show(
+                    ui,
+                    runtime,
+                    (stamp, &mut self.held),
+                    &mut edit,
+                    track_menu,
+                    (layout, selected),
+                )
             })
             .inner;
         if let Some(target) = input

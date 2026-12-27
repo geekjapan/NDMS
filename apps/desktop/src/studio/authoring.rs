@@ -21,7 +21,7 @@ const FOLLOW_ACTIONS: &[&str] = &[
     "None", "Stop", "Again", "Previous", "Next", "First", "Last", "Any", "Other", "Jump",
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Target {
     Settings,
     Scene(usize),

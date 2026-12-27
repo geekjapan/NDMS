@@ -5,16 +5,20 @@ use eframe::egui::{Context, Id, Pos2, RawInput, Rect, pos2};
 use super::is_midi_file;
 
 fn position_id() -> Id {
-    Id::new("native-midi-drop-position")
+    Id::new("native-file-drop-position")
 }
 
 pub(super) fn position(ctx: &Context) -> Option<Pos2> {
+    native_drop_position(ctx).flatten()
+}
+
+pub(crate) fn native_drop_position(ctx: &Context) -> Option<Option<Pos2>> {
     ctx.data(|data| data.get_temp(position_id()))
 }
 
 /// Winit's Finder and Explorer drops carry paths without a pointer position.
 pub(crate) fn locate_external_drop(ctx: &Context, input: &mut RawInput) -> bool {
-    if !input.dropped_files.iter().any(is_midi_file) {
+    if !input.dropped_files.iter().any(|file| file.path.is_some()) {
         return false;
     }
     let point = input.viewport().inner_rect.and_then(|client| {
@@ -25,17 +29,12 @@ pub(crate) fn locate_external_drop(ctx: &Context, input: &mut RawInput) -> bool 
 }
 
 pub(super) fn record_position(ctx: &Context, input: &mut RawInput, point: Option<Pos2>) -> bool {
-    ctx.data_mut(|data| {
-        if let Some(point) = point {
-            data.insert_temp(position_id(), point);
-        } else {
-            data.remove::<Pos2>(position_id());
-        }
-    });
-    if point.is_none() {
+    ctx.data_mut(|data| data.insert_temp(position_id(), point));
+    let lost_midi = point.is_none() && input.dropped_files.iter().any(is_midi_file);
+    if lost_midi {
         input.dropped_files.retain(|file| !is_midi_file(file));
     }
-    point.is_none()
+    lost_midi
 }
 
 fn client_point(desktop: Pos2, client: Rect, scale: f32) -> Option<Pos2> {
@@ -100,6 +99,24 @@ mod tests {
         }
         assert_eq!(client_point(pos2(0.0, 0.0), client, 0.0), None);
         assert_eq!(client_point(pos2(f32::NAN, 0.0), client, 1.0), None);
+    }
+
+    #[test]
+    fn native_map_drop_retains_the_file_with_or_without_a_cursor() {
+        let ctx = Context::default();
+        let mut input = RawInput {
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(PathBuf::from("explicit-unknown-extension.file")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let point = pos2(30., 45.);
+        assert!(!record_position(&ctx, &mut input, Some(point)));
+        assert_eq!(native_drop_position(&ctx), Some(Some(point)));
+        assert!(!record_position(&ctx, &mut input, None));
+        assert_eq!(native_drop_position(&ctx), Some(None));
+        assert_eq!(input.dropped_files.len(), 1);
     }
 
     #[test]

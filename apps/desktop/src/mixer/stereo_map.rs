@@ -148,7 +148,7 @@ pub(super) fn show(
     session: &ProjectSession,
     selected: Option<MixerSelection>,
     stereo: Option<&StereoReadback>,
-    peaks: &[[f32; 2]],
+    levels: &[Option<ndms_engine::MixerLevel>],
     playing: bool,
     master_position: [f64; 2],
     input: &mut MixerInput,
@@ -180,7 +180,11 @@ pub(super) fn show(
         .filter(|track| track.kind != "Group")
         .map(|track| {
             let measure = session.track_index(track.id).and_then(|index| {
-                let peak = peaks.get(index).copied().unwrap_or_default();
+                let peak = levels
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map_or([0.0; 2], |level| level.peak);
                 (playing || peak[0].max(peak[1]) > 0.0)
                     .then(|| stereo?.measure(NodeId::Track(index)))
                     .flatten()

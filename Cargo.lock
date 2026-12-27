@@ -3004,6 +3004,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "png",
  "rfd",
+ "roxmltree",
  "rustix 1.1.7",
  "serde",
  "serde_json",

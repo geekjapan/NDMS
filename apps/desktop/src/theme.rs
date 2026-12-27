@@ -28,7 +28,7 @@ pub const DANGER: Color32 = Color32::from_rgb(252, 144, 135);
 pub const GREEN: Color32 = Color32::from_rgb(135, 213, 166);
 pub const SOLO: Color32 = Color32::from_rgb(153, 202, 243);
 
-const TRACKS: [Color32; 9] = [
+pub(crate) const TRACKS: [Color32; 9] = [
     Color32::from_rgb(123, 196, 186),
     Color32::from_rgb(136, 171, 225),
     Color32::from_rgb(190, 159, 223),

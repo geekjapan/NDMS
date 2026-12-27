@@ -122,6 +122,10 @@ impl RackInspector {
         self.confirmation = Some(ConfirmRackEdit::remove(stamp, track, name, command));
     }
 
+    pub(super) fn has_confirmation(&self) -> bool {
+        self.confirmation.is_some()
+    }
+
     pub(super) fn cancel_confirmation(&mut self) {
         self.confirmation = None;
     }

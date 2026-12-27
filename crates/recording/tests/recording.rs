@@ -850,6 +850,60 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
 }
 
 #[test]
+fn replace_waits_for_a_fresh_note_and_keeps_the_held_continuation() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[TrackKind::Instrument]);
+    let mut manifest = base.document().manifest().clone();
+    manifest["tracks"][0]["midiClips"] = json!([{
+        "startBeat": 0.0, "lengthBeats": 1.0,
+        "notes": [{"pitch": 36, "start": 0.0, "length": 0.01, "velocity": 0.8}]
+    }]);
+    let source = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    let tempo = source.playback_tempo().unwrap();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(4_096);
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Replace,
+    });
+
+    for (name, fresh_note) in [("continuation", false), ("replaced", true)] {
+        let (mut stream, recorder) = open(scratch.path(), plan.clone()).unwrap();
+        let mut notes = vec![midi(3_000, 0, on(1, 48)), midi(4_500, 0, off(1, 48))];
+        if fresh_note {
+            notes.extend([midi(5_000, 0, on(2, 52)), midi(5_250, 0, off(2, 52))]);
+        }
+        assert_eq!(stream.midi.push(7, 0, &notes), notes.len());
+        let take = recorder.finish(12_288).unwrap();
+        let path = scratch.path().join(format!("{name}.nota"));
+        take.commit(&source, source.stamp(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let clip = &reopened.manifest()["tracks"][0]["midiClips"][0];
+        let mut notes = clip["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| {
+                let start = clip["startBeat"].as_f64().unwrap() + note["start"].as_f64().unwrap();
+                (
+                    note["pitch"].as_u64().unwrap(),
+                    tempo.beat_to_frame(start, 48_000),
+                    tempo.beat_to_frame(start + note["length"].as_f64().unwrap(), 48_000),
+                )
+            })
+            .collect::<Vec<_>>();
+        notes.sort_unstable();
+        let last = if fresh_note {
+            (52, 904, 1_154)
+        } else {
+            (48, 3_000, 4_096)
+        };
+        assert_eq!(notes, [(36, 0, 240), (48, 0, 404), last]);
+    }
+}
+
+#[test]
 fn loop_record_mode_applies_on_next_pass_and_survives_recovery() {
     let scratch = tempfile::tempdir().unwrap();
     let base = session(&[TrackKind::Instrument, TrackKind::Instrument]);

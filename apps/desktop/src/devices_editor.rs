@@ -84,6 +84,34 @@ pub(crate) struct DeviceEditor {
     plugins: plugins::PluginInspector,
 }
 
+impl DeviceEditor {
+    pub(crate) fn browser_plugin_catalog(
+        &self,
+        generation: u64,
+    ) -> Vec<ndms_plugins::PluginDescriptor> {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        return self.plugins.browser_catalog(generation);
+
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        {
+            let _ = generation;
+            Vec::new()
+        }
+    }
+}
+
 struct InstrumentValues {
     stamp: Stamp,
     track: Option<TrackId>,
@@ -845,7 +873,7 @@ fn stage_label(stage: DeviceKind) -> &'static str {
     }
 }
 
-fn stage_values(track: &Value, stage: DeviceKind) -> &[Value] {
+pub(crate) fn stage_values(track: &Value, stage: DeviceKind) -> &[Value] {
     match stage {
         DeviceKind::Midi => array(&track["midiEffects"]),
         DeviceKind::Audio => array(&track["devices"]),
@@ -926,7 +954,7 @@ fn instrument_menu(
     Some(InstrumentMenu::Replace { current })
 }
 
-fn pristine_instrument(instrument: &Value) -> bool {
+pub(crate) fn pristine_instrument(instrument: &Value) -> bool {
     instrument["kind"].as_i64() == Some(0)
         && instrument.as_object().is_some_and(|value| value.len() == 1)
 }
@@ -1102,7 +1130,7 @@ pub(crate) fn authoring_instruments()
         .filter(|entry| !matches!(entry.kind, 0 | 7))
 }
 
-fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
+pub(crate) fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
     let mut available: Vec<_> = match stage {
         DeviceKind::Audio => (0..)
             .map_while(|id| registered_slug(stage, id).map(|slug| (id, slug)))

@@ -11,7 +11,7 @@ use crate::Desktop;
 #[cfg(any(target_os = "macos", windows))]
 mod native_cursor;
 #[cfg(any(target_os = "macos", windows))]
-pub(crate) use native_cursor::locate_external_drop;
+pub(crate) use native_cursor::{locate_external_drop, native_drop_position};
 
 pub(crate) struct BrowserMidi(pub PathBuf);
 

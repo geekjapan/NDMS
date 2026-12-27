@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Header moves and group ancestry follow Nota ArrangementView.Groups.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use super::*;
+
+pub(super) struct Outline {
+    pub(super) rows: Vec<usize>,
+    positions: Vec<usize>,
+    parents: Vec<Option<usize>>,
+    depths: Vec<usize>,
+    pub(super) regular_count: usize,
+}
+
+impl Outline {
+    pub(super) fn new(session: &ProjectSession, song: &Song) -> Self {
+        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
+        let count = song.tracks.len();
+        let mut parents = vec![None; count];
+        let mut children = vec![Vec::new(); count + 1];
+        let mut returns = Vec::new();
+        for (index, track) in song.tracks.iter().enumerate() {
+            if track.kind == "Return" {
+                returns.push(index);
+                continue;
+            }
+            parents[index] = tracks[track.number - 1]["groupId"]
+                .as_u64()
+                .and_then(|parent| usize::try_from(parent).ok())
+                .filter(|&parent| {
+                    parent != index && song.tracks.get(parent).is_some_and(|t| t.kind == "Group")
+                });
+            children[parents[index].unwrap_or(count)].push(index);
+        }
+
+        let mut rows = Vec::with_capacity(count);
+        let mut positions = vec![usize::MAX; count];
+        let mut depths = vec![0; count];
+        let mut stack = Vec::new();
+        let roots = children[count].iter().copied();
+        // Keep rows accessible even if an imported project has cyclic ancestry.
+        for root in roots.chain(0..count) {
+            if song.tracks[root].kind == "Return" || positions[root] != usize::MAX {
+                continue;
+            }
+            stack.push((root, 0));
+            while let Some((index, depth)) = stack.pop() {
+                if positions[index] != usize::MAX {
+                    continue;
+                }
+                positions[index] = rows.len();
+                depths[index] = depth;
+                rows.push(index);
+                stack.extend(
+                    children[index]
+                        .iter()
+                        .rev()
+                        .map(|&child| (child, depth + 1)),
+                );
+            }
+        }
+        let regular_count = rows.len();
+        for index in returns {
+            positions[index] = rows.len();
+            rows.push(index);
+        }
+        Self {
+            rows,
+            positions,
+            parents,
+            depths,
+            regular_count,
+        }
+    }
+
+    pub(super) fn position(&self, track: &Track) -> usize {
+        self.positions[track.number - 1]
+    }
+
+    pub(super) fn depth(&self, track: &Track) -> usize {
+        self.depths[track.number - 1]
+    }
+
+    fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.parents[index], |&parent| self.parents[parent])
+            .take(self.parents.len())
+    }
+
+    // Group membership is separate from the track's explicit Main output.
+    fn move_to(
+        &self,
+        song: &Song,
+        source: usize,
+        parent: Option<usize>,
+        before: usize,
+    ) -> Vec<Command> {
+        let track = song.tracks[source].id;
+        let mut commands = Vec::new();
+        if self.parents[source] != parent {
+            commands.push(Command::SetTrackGroup {
+                track,
+                group: parent.map(|index| song.tracks[index].id),
+            });
+        }
+        let regular_before = |end| {
+            song.tracks[..end]
+                .iter()
+                .filter(|t| t.kind != "Return")
+                .count()
+        };
+        let destination = regular_before(before) - usize::from(source < before);
+        if destination != regular_before(source) {
+            commands.push(Command::MoveTrack {
+                track,
+                index: destination,
+            });
+        }
+        commands
+    }
+
+    fn drop(&self, song: &Song, source: usize, y: f32) -> Option<(Vec<Command>, usize)> {
+        let row = (y / ROW).floor().max(0.0) as usize;
+        let (parent, before, gap) = if y < ROW / 2.0 {
+            (None, self.rows[0], 0)
+        } else if row >= self.regular_count {
+            (None, song.tracks.len(), self.regular_count)
+        } else {
+            let target = self.rows[row];
+            if target == source || self.ancestors(target).any(|ancestor| ancestor == source) {
+                return None;
+            }
+            if song.tracks[target].kind == "Group" {
+                let first_child = self
+                    .parents
+                    .iter()
+                    .position(|&parent| parent == Some(target));
+                (Some(target), first_child.unwrap_or(target + 1), row + 1)
+            } else {
+                let after = usize::from(y - row as f32 * ROW >= ROW / 2.0);
+                (self.parents[target], target + after, row + after)
+            }
+        };
+        let commands = self.move_to(song, source, parent, before);
+        (!commands.is_empty()).then_some((commands, gap))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HeaderDrag {
+    track: TrackId,
+    stamp: Stamp,
+    press_y: f32,
+}
+
+#[derive(Default)]
+pub(super) struct Headers {
+    selected: Vec<TrackId>,
+    anchor: Option<TrackId>,
+    drag: Option<HeaderDrag>,
+}
+
+impl Headers {
+    pub(super) fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    pub(super) fn selected(&self, track: TrackId) -> bool {
+        self.selected.contains(&track)
+    }
+}
+
+impl Arrangement {
+    pub(super) fn header_clicked(
+        &mut self,
+        ui: &Ui,
+        song: &Song,
+        outline: &Outline,
+        track: &Track,
+    ) {
+        let modifiers = ui.input(|input| input.modifiers);
+        let previous = self
+            .selection
+            .and_then(|selection| song.track(selection.track))
+            .filter(|track| track.kind != "Return");
+        let anchor = self.headers.anchor.or(previous.map(|track| track.id));
+        let mut selected = std::mem::take(&mut self.headers.selected);
+        let mut primary = Some(track.id);
+        if track.kind == "Return" {
+            selected.clear();
+        } else if modifiers.shift
+            && let Some(anchor) = anchor.and_then(|id| song.track(id))
+        {
+            let first = outline.position(anchor);
+            let last = outline.position(track);
+            selected = outline.rows[first.min(last)..=first.max(last)]
+                .iter()
+                .map(|&index| song.tracks[index].id)
+                .collect();
+        } else if modifiers.command || modifiers.ctrl {
+            if selected.is_empty()
+                && let Some(previous) = previous
+            {
+                selected.push(previous.id);
+            }
+            if let Some(position) = selected.iter().position(|&id| id == track.id) {
+                selected.remove(position);
+                primary = selected.last().copied();
+            } else {
+                selected.push(track.id);
+            }
+        } else {
+            selected.clear();
+        }
+        if let Some(primary) = primary {
+            self.select(primary);
+        } else {
+            self.select_track_or_master(None);
+            self.master_selected = false;
+        }
+        self.headers.selected = selected;
+        self.headers.anchor = if track.kind == "Return" {
+            None
+        } else if modifiers.shift {
+            anchor.or(Some(track.id))
+        } else {
+            Some(track.id)
+        };
+    }
+
+    pub(super) fn start_header_drag(
+        &mut self,
+        response: &egui::Response,
+        ui: &Ui,
+        title: Rect,
+        track: TrackId,
+        stamp: Stamp,
+    ) {
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(press) = ui.input(|input| {
+                input
+                    .pointer
+                    .press_origin()
+                    .filter(|_| !input.modifiers.any())
+            })
+            && title.contains(press)
+        {
+            self.headers.drag = Some(HeaderDrag {
+                track,
+                stamp,
+                press_y: press.y,
+            });
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The drop follows the track viewport geometry"
+    )]
+    pub(super) fn finish_header_drag(
+        &mut self,
+        ui: &Ui,
+        song: &Song,
+        outline: &Outline,
+        session: &ProjectSession,
+        header_rows: Rect,
+        above_rows: f32,
+        first_row_top: f32,
+        commands: &mut Vec<Command>,
+    ) {
+        let Some(drag) = self.headers.drag else {
+            return;
+        };
+        let (pointer, down, released, cancelled) = ui.input(|input| {
+            (
+                input.pointer.hover_pos(),
+                input.pointer.primary_down(),
+                input.pointer.button_released(egui::PointerButton::Primary),
+                !input.focused || input.key_pressed(egui::Key::Escape),
+            )
+        });
+        if cancelled || pointer.is_none() || (!down && !released) || drag.stamp != session.stamp() {
+            self.headers.drag = None;
+            return;
+        }
+        if header_rows.height() <= 2.0 {
+            self.headers.drag = None;
+            return;
+        }
+        let point = pointer.unwrap();
+        let target = Rect::from_min_max(pos2(header_rows.left(), above_rows), header_rows.max);
+        let drop = (target.contains(point) && (point.y - drag.press_y).abs() >= 5.0)
+            .then(|| {
+                let source = session.track_index(drag.track)?;
+                outline.drop(song, source, point.y - first_row_top)
+            })
+            .flatten();
+        if released {
+            self.headers.drag = None;
+            if let Some((edits, _)) = drop {
+                commands.extend(edits);
+            }
+        } else if let Some((_, gap)) = drop {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let y = (first_row_top + gap as f32 * ROW)
+                .clamp(header_rows.top() + 1.0, header_rows.bottom() - 1.0);
+            ui.painter()
+                .hline(header_rows.x_range(), y, Stroke::new(2.0, AMBER));
+        }
+    }
+
+    pub(crate) fn group_selection(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        ungroup: bool,
+    ) -> Vec<Command> {
+        let Some(selection) = self.selection else {
+            return Vec::new();
+        };
+        let Some(index) = session.track_index(selection.track) else {
+            return Vec::new();
+        };
+        let track = &song.tracks[index];
+        if track.kind == "Return" {
+            return Vec::new();
+        }
+        let outline = Outline::new(session, song);
+        if ungroup {
+            let parent = outline.parents[index];
+            if track.kind == "Group" {
+                return outline
+                    .parents
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &owner)| owner == Some(index))
+                    .map(|(child, _)| Command::SetTrackGroup {
+                        track: song.tracks[child].id,
+                        group: parent.map(|parent| song.tracks[parent].id),
+                    })
+                    .chain([Command::DeleteTrack { track: track.id }])
+                    .collect();
+            }
+            return parent.map_or_else(Vec::new, |group| {
+                let parent = outline.parents[group];
+                let mut before = group + 1;
+                for sibling in group + 1..song.tracks.len() {
+                    if sibling == index || song.tracks[sibling].kind == "Return" {
+                        continue;
+                    }
+                    if outline.parents[sibling] == parent {
+                        break;
+                    }
+                    if outline.ancestors(sibling).any(|ancestor| ancestor == group) {
+                        before = sibling + 1;
+                    }
+                }
+                outline.move_to(song, index, parent, before)
+            });
+        }
+
+        let is_selected = |i: usize| {
+            i == index || (selection.clip.is_none() && self.headers.selected(song.tracks[i].id))
+        };
+        let tracks = outline.rows[..outline.regular_count]
+            .iter()
+            .copied()
+            .filter(|&i| is_selected(i) && !outline.ancestors(i).any(is_selected))
+            .map(|i| song.tracks[i].id)
+            .collect::<Vec<_>>();
+        if tracks.is_empty() {
+            return Vec::new();
+        }
+        vec![Command::GroupReservedTracks {
+            reservation: session.reserve_track(),
+            tracks,
+        }]
+    }
+}

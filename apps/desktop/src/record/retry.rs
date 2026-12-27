@@ -60,20 +60,29 @@ impl RecordingState {
         }
     }
 
+    pub(crate) fn restore_loop_record_mode(&mut self, storage: Option<&dyn eframe::Storage>) {
+        if let Some(replace) =
+            storage.and_then(|storage| eframe::get_value(storage, "loop_record_replace"))
+        {
+            let _ = self.set_loop_record_mode(replace);
+        }
+    }
+
     pub(crate) fn loop_record_replace(&self) -> bool {
         self.settings.midi_replace
     }
 
-    pub(crate) fn set_loop_record_mode(&mut self, replace: bool) -> Result<(), HostRequestError> {
+    pub(crate) fn set_loop_record_mode(
+        &mut self,
+        replace: bool,
+    ) -> Result<(), ndms_recording::RecordingError> {
         if self.settings.midi_replace == replace {
             return Ok(());
         }
         if let Phase::Capturing(capture) = &mut self.phase
             && !capture.stopping()
         {
-            capture
-                .set_loop_record_mode(replace)
-                .map_err(|_| HostRequestError::Failed)?;
+            capture.set_loop_record_mode(replace)?;
         }
         self.settings.midi_replace = replace;
         Ok(())

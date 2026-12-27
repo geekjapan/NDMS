@@ -462,3 +462,85 @@ fn project_save_respects_deferred_quit_and_holds_shortcuts_while_waiting() {
     assert_eq!(zoom(app), initial);
     assert!(actions.is_empty());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn quit_dialog_waits_for_plugin_state_and_ignores_a_replaced_session() {
+    fn frame(fixture: &mut Fixture, key: Option<egui::Key>) -> egui::FullOutput {
+        fixture.ctx.run(
+            egui::RawInput {
+                events: key
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            |ctx| fixture.app.dialog(ctx, &mut Vec::new()),
+        )
+    }
+
+    for result in ["saved", "failed", "replaced"] {
+        let mut fixture = Fixture::new();
+        fixture.ctx.enable_accesskit();
+        crate::theme::install(&fixture.ctx);
+        fixture
+            .app
+            .request_transition(Transition::Quit, &fixture.ctx);
+        frame(&mut fixture, None);
+        frame(&mut fixture, Some(egui::Key::Enter));
+        let (_, reply) = fixture.reply_channel();
+
+        let output = frame(&mut fixture, Some(egui::Key::Escape));
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.is_disabled() && node.label() == Some("Saving…"))
+        );
+        assert!(!fixture.app.exit_approved);
+        assert_eq!(saved_state(&fixture.source), None);
+
+        match result {
+            "saved" => {
+                fixture.finish_native_capture(reply, Ok(snapshot(9).changed_since(None, &[])));
+                assert_eq!(
+                    saved_state(&fixture.source).as_deref(),
+                    Some(snapshot(9).state.as_bytes())
+                );
+                assert!(fixture.app.exit_approved);
+                assert!(!fixture.session().is_dirty());
+            }
+            "failed" => {
+                fixture.finish_native_capture(reply, Err("fixture could not read state".into()));
+                assert!(!fixture.app.exit_approved);
+                assert_eq!(saved_state(&fixture.source), None);
+                assert!(fixture.app.notice.as_ref().unwrap().error);
+                assert!(matches!(
+                    fixture.app.modal,
+                    Some(Modal::Changes(Transition::Quit))
+                ));
+            }
+            _ => {
+                fixture
+                    .app
+                    .replace(crate::project_template::new(), &fixture.ctx);
+                let replacement = fixture.session().stamp();
+                let _ = reply.send(SnapshotReply {
+                    closed_native: true,
+                    result: Ok(snapshot(9).changed_since(None, &[])),
+                });
+                fixture.app.tick_project_save(&fixture.ctx);
+                assert_eq!(fixture.session().stamp(), replacement);
+                assert!(!fixture.app.exit_approved);
+                assert!(fixture.app.modal.is_none());
+                assert_eq!(saved_state(&fixture.source), None);
+            }
+        }
+    }
+}

@@ -7,7 +7,7 @@ mod versions;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod working_copy;
 
-pub use project_date::project_modified_date;
+pub use project_date::{format_project_modified_date, project_modified_date};
 pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
 pub use versions::{
     HistoryIndex, Version, VersionAnnotation, VersionChanges, VersionSidecar, annotate_version,

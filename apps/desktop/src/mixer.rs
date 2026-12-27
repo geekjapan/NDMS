@@ -8,6 +8,7 @@ use std::ops::RangeInclusive;
 use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
+use ndms_engine::MixerLevel;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
@@ -16,6 +17,8 @@ use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+pub(crate) mod group_link;
+mod levels;
 mod stereo_map;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -84,7 +87,7 @@ pub fn show(
     song: &Song,
     session: &ProjectSession,
     selected: Option<TrackId>,
-    meters: (&[[f32; 2]], [f32; 2]),
+    meters: (&[Option<MixerLevel>], Option<MixerLevel>),
     playing: bool,
 ) -> MixerInput {
     show_with_stereo(
@@ -105,7 +108,7 @@ pub(crate) fn show_with_stereo(
     song: &Song,
     session: &ProjectSession,
     selected: Option<MixerSelection>,
-    meters: (&[[f32; 2]], [f32; 2]),
+    meters: (&[Option<MixerLevel>], Option<MixerLevel>),
     playing: bool,
     stereo: Option<&ndms_engine::StereoReadback>,
     master_controls: Option<[f32; 2]>,
@@ -136,6 +139,8 @@ pub(crate) fn show_with_stereo(
             .and_then(|index| session.track_id(index))
             .and_then(|id| song.track(id))
     });
+    let stamp = session.stamp();
+    let group_links = group_link::GroupLinks::read(session);
     let show_strips = |ui: &mut Ui, input: &mut MixerInput| {
         let master_room = match layout {
             StripLayout::Full => 126.0,
@@ -167,7 +172,10 @@ pub(crate) fn show_with_stereo(
                                             track,
                                             route,
                                             &returns,
-                                            meters.0.get(index).copied().unwrap_or_default(),
+                                            meters.0.get(index).copied().flatten(),
+                                            stamp,
+                                            &group_links,
+                                            playing,
                                             selected == Some(MixerSelection::Track(track.id)),
                                             stereo_pan,
                                             input,
@@ -258,12 +266,37 @@ fn strip(
     track: &Track,
     routing: &Value,
     returns: &[Option<&Track>; 4],
-    peak: [f32; 2],
+    meter: Option<MixerLevel>,
+    stamp: Stamp,
+    group_links: &group_link::GroupLinks,
+    playing: bool,
     selected: bool,
     stereo_pan: bool,
     input: &mut MixerInput,
 ) {
     let compact = layout == StripLayout::Compact;
+    let has_track_control = matches!(track.kind, "Audio" | "MIDI" | "Group");
+    let track_control = |ui: &mut Ui, height, input: &mut MixerInput| {
+        if track.kind == "Group" {
+            input.commands.extend(group_link::link_button(
+                ui,
+                stamp,
+                track.id,
+                &track.title,
+                routing["editLink"] == true,
+                height,
+            ));
+        } else {
+            group_links.arm_button(
+                ui,
+                stamp,
+                track.id,
+                &track.title,
+                height,
+                &mut input.commands,
+            );
+        }
+    };
     let frame = egui::Frame::new()
         .fill(if selected { SELECTED } else { PANEL })
         .stroke(Stroke::new(1.0, if selected { SUBTLE } else { LINE }))
@@ -285,9 +318,14 @@ fn strip(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (dot, _) = ui.allocate_exact_size(vec2(5.0, 16.0), Sense::hover());
                 ui.painter().rect_filled(dot, 1.0, track_color(track.color));
+                let mut title_width = if compact { 53.0 } else { 80.0 };
+                if group_links.linked(track.id) {
+                    group_link::linked_mark(ui, &track.title);
+                    title_width -= 18.0;
+                }
                 let title = ui
                     .add_sized(
-                        if compact { [53.0, 18.0] } else { [80.0, 22.0] },
+                        [title_width, if compact { 18.0 } else { 22.0 }],
                         egui::Button::new(strong(&track.title, 12.0))
                             .frame(false)
                             .truncate(),
@@ -308,14 +346,18 @@ fn strip(
                 }
             });
             if compact {
-                sends(
-                    ui,
-                    track,
-                    routing,
-                    returns,
-                    input,
-                    [layout.content_width(), 18.0],
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let width = if has_track_control {
+                        37.0
+                    } else {
+                        layout.content_width()
+                    };
+                    sends(ui, track, routing, returns, input, [width, 18.0]);
+                    if has_track_control {
+                        track_control(ui, 18.0, input);
+                    }
+                });
             }
             let gain_label = ui.label(if compact {
                 secondary("Gain")
@@ -422,6 +464,9 @@ fn strip(
                     });
                 }
                 if !compact {
+                    if has_track_control {
+                        track_control(ui, 21.0, input);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         gain_db(ui, track.volume);
                     });
@@ -430,7 +475,7 @@ fn strip(
             if compact {
                 gain_db(ui, track.volume);
             }
-            track_meter(ui, &track.title, peak);
+            track_meter(ui, track, stamp.generation, meter, playing);
         });
     });
 }
@@ -467,29 +512,34 @@ fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
     }
 }
 
-fn track_meter(ui: &mut Ui, track: &str, peak: [f32; 2]) {
-    let peak = peak[0].max(peak[1]);
-    let db = 20.0 * peak.log10();
-    let level = (1.0 + db / 60.0).clamp(0.0, 1.0);
-    let color = if peak >= 1.0 {
-        DANGER
-    } else if db >= -6.0 {
-        WARNING
-    } else {
-        GREEN
-    };
-    let (rail, response) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
-    ui.painter().rect_filled(rail, 2.0, WELL);
-    if level > 0.0 {
-        let fill = Rect::from_min_size(rail.min, vec2(rail.width() * level, rail.height()));
-        ui.painter().rect_filled(fill, 2.0, color);
-    }
-    let value = if level > 0.0 {
-        format!("{db:.1} dBFS")
-    } else {
-        "Silent".into()
-    };
-    response.on_hover_text(format!("{track} peak · {value}"));
+fn track_meter(
+    ui: &mut Ui,
+    track: &Track,
+    generation: u64,
+    reading: Option<MixerLevel>,
+    playing: bool,
+) {
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+    let rails = std::array::from_fn(|index| {
+        let y = area.top() + 1.0 + index as f32 * 7.0;
+        ui.painter().text(
+            pos2(area.left(), y + 2.5),
+            Align2::LEFT_CENTER,
+            ["L", "R"][index],
+            numeric(8.0),
+            MUTED,
+        );
+        Rect::from_min_max(pos2(area.left() + 10.0, y), pos2(area.right(), y + 5.0))
+    });
+    levels::meter(
+        ui,
+        area,
+        rails,
+        (generation, Some(track.id)),
+        &track.title,
+        reading,
+        playing,
+    );
 }
 
 fn sends(
@@ -753,7 +803,7 @@ fn master(
     layout: StripLayout,
     stamp: Stamp,
     pan: f64,
-    peak: [f32; 2],
+    reading: Option<MixerLevel>,
     playing: bool,
     input: &mut MixerInput,
 ) {
@@ -768,38 +818,35 @@ fn master(
             input.commands.push(Command::SetMasterPan { pan });
         }
         let (rect, _) = ui.allocate_exact_size(vec2(width - 4.0, 90.0), Sense::hover());
-        let painter = ui.painter();
         let meter = Rect::from_min_size(
             rect.left_top() + vec2(meter_left, 3.0),
             vec2(rail_stride + rail_width + 3.0, rect.height() - 8.0),
         );
-        for (meter_index, sample) in peak.into_iter().enumerate() {
-            let x = meter.left() + meter_index as f32 * rail_stride;
-            let rail = Rect::from_min_size(pos2(x, meter.top()), vec2(rail_width, meter.height()));
-            painter.rect_filled(rail, 2.0, WELL);
-            let db = if sample > 0.0 {
-                20.0 * sample.log10()
-            } else {
-                -60.0
-            };
-            let fraction = (1.0 + db / 60.0).clamp(0.0, 1.0);
-            if fraction > 0.0 {
-                let level = Rect::from_min_max(
-                    pos2(rail.left(), rail.bottom() - rail.height() * fraction),
-                    rail.max,
-                );
-                let tone = if sample >= 1.0 {
-                    DANGER
-                } else if db >= -6.0 {
-                    WARNING
-                } else {
-                    GREEN
-                };
-                painter.rect_filled(level, 2.0, tone);
-            }
+        let rails = std::array::from_fn(|i| {
+            let x = meter.left() + i as f32 * rail_stride;
+            Rect::from_min_size(pos2(x, meter.top()), vec2(rail_width, meter.height()))
+        });
+        levels::meter(
+            ui,
+            meter,
+            rails,
+            (stamp.generation, None),
+            "Master",
+            reading,
+            playing,
+        );
+        let painter = ui.painter();
+        for (rail, letter) in rails.into_iter().zip(["L", "R"]) {
+            painter.text(
+                pos2(rail.center().x, rail.bottom() + 1.0),
+                Align2::CENTER_TOP,
+                letter,
+                numeric(8.0),
+                MUTED,
+            );
         }
-        for ordinate in [0, -12, -24, -48, -60] {
-            let y = meter.top() - (ordinate as f32 / 60.0) * meter.height();
+        for ordinate in [6, 0, -12, -24, -48, -60] {
+            let y = meter.bottom() - levels::db_fraction(ordinate as f32) * meter.height();
             let value = ordinate.to_string().replace('-', "−");
             painter.text(
                 pos2(meter.right() + 3.0, y),
@@ -813,7 +860,11 @@ fn master(
                 Stroke::new(1.0, SUBTLE),
             );
         }
-        let state = if playing { "Peak dBFS" } else { "Stopped" };
+        let state = if playing {
+            "Peak / RMS / TP"
+        } else {
+            "Stopped"
+        };
         ui.label(
             RichText::new(state)
                 .size(10.0)
@@ -830,6 +881,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    mod group_link_tests;
 
     #[test]
     fn send_and_cue_controls_edit_shared_routing_at_both_window_sizes() {
@@ -883,8 +936,7 @@ mod tests {
                         },
                         |ctx| {
                             egui::CentralPanel::default().show(ctx, |ui| {
-                                input =
-                                    show(ui, &song, session, Some(track), (&[], [0.0; 2]), false);
+                                input = show(ui, &song, session, Some(track), (&[], None), false);
                             });
                         },
                     )
@@ -940,6 +992,86 @@ mod tests {
         }
     }
 
+    #[test]
+    fn strip_and_master_meters_report_stereo_levels_and_reset_their_own_holds() {
+        let project = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "name": "Bass"}]
+            }))
+            .unwrap();
+        let session = ProjectSession::new(project);
+        let song = Song::read(&session, &crate::song::Assets::empty(false));
+        let ctx = egui::Context::default();
+        install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let loud = MixerLevel {
+            peak: [0.5, 0.25],
+            rms: [0.25, 0.125],
+            true_peak: [0.625, 0.3],
+        };
+        let quiet = MixerLevel {
+            peak: [0.125, 0.0625],
+            rms: [0.0625, 0.03125],
+            true_peak: [0.125, 0.0625],
+        };
+        let frame = |reading, playing, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let input = show(ui, &song, &session, None, (&[reading], reading), playing);
+                        assert!(input.commands.is_empty());
+                    });
+                },
+            )
+        };
+        let bass = "Reset Bass meter peak hold";
+        let master = "Reset Master meter peak hold";
+        let first = frame(Some(loud), true, vec![]);
+        assert_eq!(
+            control(&first, bass).1.value(),
+            Some(
+                "Peak L -6.0 / R -12.0 dBFS\nRMS L -12.0 / R -18.1 dBFS\nTrue peak L -4.1 / R -10.5 dBTP\nHold L -6.0 / R -12.0 dBFS"
+            )
+        );
+        assert_eq!(
+            control(&first, master).1.value(),
+            control(&first, bass).1.value()
+        );
+        let quieter = frame(Some(quiet), true, vec![]);
+        let (id, node) = control(&quieter, bass);
+        assert!(
+            node.value()
+                .unwrap()
+                .ends_with("Hold L -6.0 / R -12.0 dBFS")
+        );
+        let reset = frame(Some(quiet), true, vec![action(id, Action::Click, None)]);
+        assert!(
+            control(&reset, bass)
+                .1
+                .value()
+                .unwrap()
+                .ends_with("Hold L -18.1 / R -24.1 dBFS")
+        );
+        assert!(
+            control(&reset, master)
+                .1
+                .value()
+                .unwrap()
+                .ends_with("Hold L -6.0 / R -12.0 dBFS")
+        );
+        let stopped = frame(None, false, vec![]);
+        assert_eq!(
+            control(&stopped, master).1.value(),
+            Some("Waiting for audio\nHold L −∞ / R −∞ dBFS")
+        );
+    }
+
     struct Dock {
         ctx: egui::Context,
         app: crate::Desktop,
@@ -965,10 +1097,19 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.frame_with_modifiers(events, egui::Modifiers::NONE)
+        }
+
+        fn frame_with_modifiers(
+            &mut self,
+            events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+        ) -> egui::FullOutput {
             let mut actions = Vec::new();
             let output = self.ctx.run(
                 egui::RawInput {
                     events,
+                    modifiers,
                     screen_rect: Some(self.screen),
                     ..Default::default()
                 },

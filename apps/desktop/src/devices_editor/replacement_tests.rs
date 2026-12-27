@@ -215,6 +215,15 @@ fn custom_insertion_is_available_only_without_replacing_indexed_controls() {
             Some(text_position(&shapes, picker)),
         );
         let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        if instrument["kind"] == -2 {
+            text_position(&shapes, "Volt");
+            for legacy in ["Synth", "Bass"] {
+                assert!(
+                    find_text_position(&shapes, legacy).is_none(),
+                    "{legacy} in empty-slot picker"
+                );
+            }
+        }
         frame_with_events(
             &ctx,
             &mut editor,

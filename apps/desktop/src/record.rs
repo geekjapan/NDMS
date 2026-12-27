@@ -18,8 +18,12 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use self::capture::{AudioSource, Capture, CaptureReport, Settings};
 use crate::playback::{AsioInput, Playback};
+use crate::settings::{Preferences, Shortcut};
 use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
+
+#[cfg(test)]
+mod loop_mode_tests;
 
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 
@@ -94,7 +98,9 @@ pub(crate) enum RecordingAction {
     Refresh,
     Start,
     Stop,
+    Toggle,
     RetryTake,
+    SetLoopMode { replace: bool },
     SelectTake(usize),
     DiscardLatest,
     Save,
@@ -175,6 +181,7 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: Option<&Workspace>,
         playback: &Playback,
+        preferences: &Preferences,
         actions: &mut Vec<Action>,
     ) {
         let live = matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping());
@@ -200,6 +207,40 @@ impl RecordingState {
             }
         }
 
+        let tr = |label: &'static str| preferences.language.text(label);
+        let mode_label = |replace| tr(if replace { "Replace" } else { "Overdub" });
+        let replace = self.loop_record_replace();
+        let mode = ui
+            .menu_button(mode_label(replace), |ui| {
+                for option in [false, true] {
+                    if ui
+                        .selectable_label(option == replace, mode_label(option))
+                        .clicked()
+                    {
+                        actions.push(Action::Recording(RecordingAction::SetLoopMode {
+                            replace: option,
+                        }));
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(format!(
+                "{} · {}",
+                tr("MIDI loop recording mode"),
+                preferences.label(ui.ctx(), Shortcut::LoopRecordMode)
+            ));
+        mode.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!(
+                    "{} · {}",
+                    tr("MIDI loop recording mode"),
+                    mode_label(replace)
+                ),
+            )
+        });
         if !self.open {
             return;
         }
@@ -223,6 +264,17 @@ impl RecordingState {
 
 impl Desktop {
     pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
+        let action = match action {
+            RecordingAction::Toggle => {
+                self.recording.reveal();
+                match self.recording.phase {
+                    Phase::Idle => RecordingAction::Start,
+                    Phase::Authorizing(..) | Phase::Capturing(_) => RecordingAction::Stop,
+                    _ => return,
+                }
+            }
+            action => action,
+        };
         match action {
             RecordingAction::ShowSession => {
                 self.recording.reveal();
@@ -282,6 +334,11 @@ impl Desktop {
                 }
                 if let Phase::Capturing(capture) = &mut self.recording.phase {
                     capture.request_stop();
+                }
+            }
+            RecordingAction::SetLoopMode { replace } => {
+                if let Err(error) = self.recording.set_loop_record_mode(replace) {
+                    self.error("Could not switch MIDI loop recording mode", error);
                 }
             }
             RecordingAction::RetryTake => {

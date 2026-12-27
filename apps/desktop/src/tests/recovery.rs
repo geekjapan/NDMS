@@ -980,11 +980,17 @@ fn p08_cancel_close_keeps_the_unsaved_gain_and_edit_position()
     );
     desktop_frame(&ctx, &mut app, Default::default());
     let dialog = desktop_frame(&ctx, &mut app, Default::default());
-    assert!(paints_text(&dialog, "Save your changes?"));
+    assert!(paints_text(
+        &dialog,
+        "Do you really want to quit without saving your changes?"
+    ));
     desktop_frame(&ctx, &mut app, activate(&dialog, "Cancel", None));
 
     let resumed = desktop_frame(&ctx, &mut app, Default::default());
-    assert!(!paints_text(&resumed, "Save your changes?"));
+    assert!(!paints_text(
+        &resumed,
+        "Do you really want to quit without saving your changes?"
+    ));
     assert!(
         !resumed.viewport_output[&egui::ViewportId::ROOT]
             .commands

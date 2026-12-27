@@ -34,6 +34,7 @@ ndms-storage = { path = "../../crates/storage" }
 ndms-transport = { path = "../../crates/transport" }
 png = "0.18"
 rfd = "0.17.2"
+roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

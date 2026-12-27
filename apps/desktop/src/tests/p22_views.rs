@@ -238,6 +238,15 @@ fn assert_mixer_peaks(ui: &Harness, levels: &[[f32; 2]], main: [f32; 2]) {
     let ctx = Context::default();
     theme::install_offscreen(&ctx, false);
     let workspace = ui.app.workspace.as_ref().unwrap();
+    let mixer_levels: Vec<_> = levels
+        .iter()
+        .map(|&peak| {
+            Some(ndms_engine::MixerLevel {
+                peak,
+                ..Default::default()
+            })
+        })
+        .collect();
     let output = ctx.run(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
@@ -250,7 +259,13 @@ fn assert_mixer_peaks(ui: &Harness, levels: &[[f32; 2]], main: [f32; 2]) {
                     &workspace.song,
                     &workspace.session,
                     workspace.selected_track(),
-                    (levels, main),
+                    (
+                        &mixer_levels,
+                        Some(ndms_engine::MixerLevel {
+                            peak: main,
+                            ..Default::default()
+                        }),
+                    ),
                     true,
                 );
             });
@@ -269,19 +284,27 @@ fn assert_mixer_peaks(ui: &Harness, levels: &[[f32; 2]], main: [f32; 2]) {
         })
         .collect();
     let mut rails: Vec<_> = bars.iter().filter(|bar| bar.fill == theme::WELL).collect();
-    rails.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
-    assert_eq!(rails.len(), levels.len());
-    for (rail, peak) in rails.into_iter().zip(levels) {
-        let fill = bars.iter().find(|bar| {
-            bar.rect.min == rail.rect.min
-                && [theme::GREEN, theme::WARNING, theme::DANGER].contains(&bar.fill)
-        });
-        let db = 20.0 * peak[0].max(peak[1]).log10();
-        let fraction = (1.0 + db / 60.0).clamp(0.0, 1.0);
+    rails.sort_by(|a, b| {
+        a.rect
+            .left()
+            .total_cmp(&b.rect.left())
+            .then_with(|| a.rect.top().total_cmp(&b.rect.top()))
+    });
+    assert_eq!(rails.len(), 2 * levels.len());
+    for (rail, peak) in rails.into_iter().zip(levels.iter().flatten().copied()) {
+        let width: f32 = bars
+            .iter()
+            .filter(|bar| {
+                rail.rect.contains_rect(bar.rect)
+                    && [theme::GREEN, theme::WARNING, theme::DANGER].contains(&bar.fill)
+            })
+            .map(|bar| bar.rect.width())
+            .sum();
+        let db = 20.0 * peak.log10();
+        let fraction = ((db + 60.0) / 66.0).clamp(0.0, 1.0);
         if fraction == 0.0 {
-            assert!(fill.is_none(), "a silent strip painted a meter fill");
+            assert_eq!(width, 0.0, "a silent strip painted a meter fill");
         } else {
-            let width = fill.expect("sounding strip meter fill").rect.width();
             assert!((width - rail.rect.width() * fraction).abs() < 0.01);
         }
     }

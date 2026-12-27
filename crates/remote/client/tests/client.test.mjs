@@ -954,7 +954,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     const freshTab = await context.newPage();
     await freshTab.goto(origin);
     assert.deepEqual(await freshTab.evaluate(() => Object.keys(sessionStorage)), []);
-    assert.equal(await freshTab.locator('meta[name="theme-color"]').getAttribute('content'), '#12190f');
+    assert.equal(await freshTab.locator('meta[name="theme-color"]').getAttribute('content'), '#141619');
     await freshTab.close();
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-keys'))), {
       mode: 'Chords', octave: 3, expressive: true, key: null,
@@ -972,7 +972,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('Access revoked.', { exact: false }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Reconnect' }).count(), 0);
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
-    assert.equal((await readTheme()).background, '#12190f');
+    assert.equal((await readTheme()).background, '#141619');
 
     resumed = null;
     await page.reload();
@@ -984,7 +984,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal((await readTheme()).scheme, 'light');
     await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
-    assert.equal((await readTheme()).background, '#12190f');
+    assert.equal((await readTheme()).background, '#141619');
     await page.evaluate(() => Object.defineProperty(window, 'sessionStorage', {
       get() { throw new DOMException('Disabled', 'SecurityError'); },
     }));

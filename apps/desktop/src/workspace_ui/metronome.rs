@@ -228,12 +228,13 @@ impl Editor {
             .unwrap_or(false);
         let click = ui
             .add_enabled(!blocked, egui::Button::new(tr("Click")).selected(enabled))
-            .on_hover_text(tr("Right-click to edit the click pattern"));
-        if click.clicked() {
-            actions.push(Action::PanelCommands(
-                stamp,
-                vec![Command::SetMetronome { enabled: !enabled }],
+            .on_hover_text(format!(
+                "{}  ·  {}",
+                tr("Right-click to edit the click pattern"),
+                preferences.label(ui.ctx(), crate::settings::Shortcut::Metronome)
             ));
+        if click.clicked() {
+            actions.push(Action::ToggleMetronome);
         }
         let options = ui
             .add_enabled(!blocked, theme::quiet_button("▾"))

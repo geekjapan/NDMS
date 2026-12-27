@@ -91,6 +91,14 @@ impl DesktopWindows {
     }
 
     fn frame(&mut self, input: RawInput) {
+        self.frame_with(input, Desktop::dispatch);
+    }
+
+    fn frame_with(
+        &mut self,
+        input: RawInput,
+        mut dispatch: impl FnMut(&mut Desktop, Action, &Context),
+    ) {
         let target = input.viewport_id;
         let focused = input.focused;
         let root_input = if target == ROOT {
@@ -109,7 +117,7 @@ impl DesktopWindows {
             self.app.typing_input(ctx);
             actions.extend(shortcuts);
             for action in actions {
-                self.app.dispatch(action, ctx);
+                dispatch(&mut self.app, action, ctx);
             }
         });
         assert!(self.children.borrow().input.is_none());
@@ -433,11 +441,197 @@ fn detached_mixer_and_piano_roll_show_the_shared_transport_while_playing() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    ui.click(ROOT, "Stop");
+    ui.control(mixer_id(), "Dock mixer", AccessAction::Focus, None);
+    ui.shortcut(mixer_id(), Key::Space, Modifiers::NONE);
+    assert!(ui.root.viewport_output.contains_key(&mixer_id()));
+    assert!(!ui.app.playback.playing);
+    assert!(ui.app.playback.beat > 0.2);
+
+    ui.shortcut(clip_id(), Key::Enter, Modifiers::NONE);
     assert_eq!(
         control(&ui.root, "Playhead beat").1.numeric_value(),
         Some(1.0)
     );
     assert!(mixer_beat(&ui, "1.00 beat"));
     assert_eq!(cursor(&ui), origin);
+}
+
+#[test]
+fn detached_copy_and_paste_share_timeline_selection_and_undo() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.idle(mixer_id());
+    let clips = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["midiClips"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let click = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["metronomeOn"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    assert_eq!(clips(&ui), 1);
+    ui.frame(raw(
+        mixer_id(),
+        true,
+        vec![Event::Copy, key(Key::C, Modifiers::COMMAND)],
+    ));
+    ui.frame(raw(
+        clip_id(),
+        true,
+        vec![Event::Paste(String::new()), key(Key::V, Modifiers::COMMAND)],
+    ));
+    assert_eq!(clips(&ui), 2);
+    ui.shortcut(mixer_id(), Key::Z, Modifiers::COMMAND);
+    assert_eq!(clips(&ui), 1);
+    assert!(!click(&ui));
+    ui.shortcut(clip_id(), Key::M, Modifiers::COMMAND);
+    assert!(click(&ui));
+    ui.shortcut(mixer_id(), Key::M, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert!(click(&ui));
+}
+
+#[test]
+fn detached_record_and_transport_respect_window_focus_ime_and_settings() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+
+    let keys = || {
+        vec![
+            key(Key::R, Modifiers::COMMAND),
+            key(Key::Space, Modifiers::NONE),
+            key(Key::Enter, Modifiers::NONE),
+        ]
+    };
+    let mut observed = Vec::new();
+    let mut capture = |_: &mut Desktop, action, _: &Context| {
+        observed.push(match action {
+            Action::Recording(crate::record::RecordingAction::Toggle) => "Record",
+            Action::PlayStop => "Play",
+            Action::Stop => "Stop",
+            _ => "Other",
+        });
+    };
+    let mut composition = vec![Event::Ime(egui::ImeEvent::Preedit("あ".into()))];
+    composition.extend(keys());
+    ui.frame_with(raw(clip_id(), true, composition), &mut capture);
+    ui.frame_with(raw(clip_id(), true, keys()), &mut capture);
+    ui.frame_with(raw(clip_id(), false, keys()), &mut capture);
+    ui.app.settings.open();
+    ui.frame_with(raw(mixer_id(), true, keys()), &mut capture);
+    assert!(observed.is_empty());
+
+    // Use a newly focused child so repeats from the prior viewport cannot start a command.
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.frame_with(raw(mixer_id(), true, keys()), |_, action, _| {
+        observed.push(match action {
+            Action::Recording(crate::record::RecordingAction::Toggle) => "Record",
+            Action::PlayStop => "Play",
+            Action::Stop => "Stop",
+            _ => "Other",
+        });
+    });
+    assert_eq!(observed, ["Play", "Stop", "Record"]);
+}
+
+#[test]
+fn detached_computer_keyboard_uses_nota_pitches_and_releases_on_viewport_transfer() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    for (semitone, button) in [
+        Key::A,
+        Key::W,
+        Key::S,
+        Key::E,
+        Key::D,
+        Key::F,
+        Key::T,
+        Key::G,
+        Key::Y,
+        Key::H,
+        Key::U,
+        Key::J,
+        Key::K,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.frame(raw(mixer_id(), true, vec![key(button, Modifiers::NONE)]));
+        assert_eq!(ui.app.playback.keyboard_pitches(), 1 << (60 + semitone));
+        let mut release = key(button, Modifiers::SHIFT);
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        ui.frame(raw(mixer_id(), true, vec![release]));
+        assert_eq!(ui.app.playback.keyboard_pitches(), 0);
+    }
+    ui.frame(raw(mixer_id(), true, vec![key(Key::A, Modifiers::NONE)]));
+    assert_eq!(ui.app.playback.keyboard_pitches(), 1 << 60);
+    ui.frame(raw(clip_id(), true, vec![key(Key::S, Modifiers::NONE)]));
+    assert_eq!(ui.app.playback.keyboard_pitches(), 1 << 62);
+    ui.frame(raw(ROOT, true, vec![]));
+    assert_eq!(ui.app.playback.keyboard_pitches(), 0);
+    ui.frame(raw(
+        mixer_id(),
+        true,
+        vec![key(Key::A, Modifiers::COMMAND | Modifiers::SHIFT)],
+    ));
+    assert_eq!(ui.app.playback.keyboard_pitches(), 0);
+}
+
+#[test]
+fn transport_remaps_apply_once_in_root_and_detached_windows() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let mut document = serde_json::to_value(&ui.app.settings.current).unwrap();
+    for (id, key) in [
+        ("Play", Key::F4),
+        ("Stop", Key::F5),
+        ("Record", Key::F6),
+        ("Metronome", Key::F7),
+    ] {
+        document["shortcuts"][id] =
+            serde_json::to_value(egui::KeyboardShortcut::new(Modifiers::NONE, key)).unwrap();
+    }
+    ui.app.settings.current = serde_json::from_value(document).unwrap();
+
+    for viewport in [ROOT, mixer_id(), clip_id()] {
+        let mut observed = Vec::new();
+        let mut press = |keys: &[Key]| {
+            ui.frame_with(
+                raw(
+                    viewport,
+                    true,
+                    keys.iter().map(|&k| key(k, Modifiers::NONE)).collect(),
+                ),
+                |_, action, _| {
+                    observed.push(match action {
+                        Action::PlayStop => "Play",
+                        Action::Stop => "Stop",
+                        Action::Recording(crate::record::RecordingAction::Toggle) => "Record",
+                        Action::ToggleMetronome => "Click",
+                        _ => "Other",
+                    });
+                },
+            );
+        };
+        press(&[Key::F4, Key::F5, Key::F6, Key::F7]);
+        press(&[Key::F4, Key::F5, Key::F6, Key::F7]);
+        assert_eq!(observed, ["Play", "Stop", "Record", "Click"]);
+    }
 }

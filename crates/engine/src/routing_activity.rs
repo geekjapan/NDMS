@@ -50,7 +50,7 @@ impl RoutingActivityRequest {
         self.pending.store(true, Ordering::Relaxed);
     }
 
-    fn begin(&self, nframes: usize, sample_rate: u32) -> bool {
+    pub(crate) fn begin(&self, nframes: usize, sample_rate: u32) -> bool {
         let previous = self.remaining.load(Ordering::Relaxed);
         let remaining = if self.pending.load(Ordering::Relaxed)
             && self.pending.swap(false, Ordering::Relaxed)

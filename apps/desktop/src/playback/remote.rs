@@ -44,8 +44,13 @@ impl Playback {
     }
 
     pub(crate) fn remote_meters(&self, session: &ProjectSession) -> (Vec<[f32; 2]>, [f32; 2]) {
-        let (tracks, main) = self.mixer_meters(session);
-        (tracks.to_vec(), main)
+        if self.studio_ready(session)
+            && let Some(snapshot) = self.snapshot
+        {
+            (self.remote_levels.clone(), snapshot.peak)
+        } else {
+            (Vec::new(), [0.0; 2])
+        }
     }
 
     pub(crate) fn remote_input(&mut self, session: &ProjectSession, event: &RemoteEvent) {

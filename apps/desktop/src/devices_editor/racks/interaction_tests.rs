@@ -3,7 +3,7 @@
 use super::*;
 use crate::devices_editor::{
     DeviceEditor,
-    tests::{frame, frame_at_height, test_context, text_position},
+    tests::{find_text_position, frame, frame_at_height, test_context, text_position},
 };
 use ndms_engine::Renderer;
 use ndms_session::TrackKind;
@@ -122,6 +122,15 @@ fn creates_all_rack_kinds_and_edits_chains_in_egui() {
             RackKind::Midi => ("Add chain MIDI effect", "Velocity"),
         };
         assert!(click(&ctx, &mut editor, &session, track, insert).is_empty());
+        if matches!(kind, RackKind::Instrument | RackKind::Drum) {
+            let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+            for legacy in ["Synth", "Bass"] {
+                assert!(
+                    find_text_position(&shapes, legacy).is_none(),
+                    "{legacy} in {kind:?} picker"
+                );
+            }
+        }
         let insert = click(&ctx, &mut editor, &session, track, child);
         apply(&mut session, &insert);
         load(&mut editor, &session, track);

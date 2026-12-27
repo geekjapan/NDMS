@@ -131,6 +131,19 @@ fn references(value: &Value, reference: &str) -> bool {
 }
 
 impl ProjectDocument {
+    /// Parses and migrates manifest bytes for read-only metadata without opening bundle files.
+    pub fn inspect_manifest(bytes: &[u8]) -> Result<Value, ProjectError> {
+        let mut manifest = json::parse(bytes).map_err(|source| ProjectError::Json {
+            path: PathBuf::from("project.json"),
+            source,
+        })?;
+        let root = manifest_object(&mut manifest)?;
+        if version(root)? <= 33 {
+            tempo::migrate(root, &mut Vec::new())?;
+        }
+        Ok(manifest)
+    }
+
     pub fn open(path: &Path) -> Result<Self, ProjectError> {
         Self::open_with_roots(path, &[])
     }

@@ -690,7 +690,7 @@ impl ClipWarpMode {
     }
 }
 
-fn set_warp(
+pub(super) fn set_warp(
     clip: &mut Value,
     warp: Option<&ClipWarp>,
     source_frames: Option<u64>,

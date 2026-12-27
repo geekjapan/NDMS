@@ -298,3 +298,38 @@ fn one_minute_stereo_import_latency() {
     assert!(elapsed < Duration::from_secs(1));
     assert!(ready < Duration::from_secs(5));
 }
+
+#[test]
+fn staging_measures_pitch_and_reclassifies_renamed_audio_on_cache_hits() {
+    use ndms_import::{SampleFactSource, SampleKind};
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("plain.wav");
+    let frames = (0..96_000)
+        .map(|i| {
+            let t = i as f64 * std::f64::consts::TAU / 48_000.;
+            let tone = [261.626, 329.628, 391.995]
+                .map(|hz| (t * hz).sin() as f32 * 0.15)
+                .into_iter()
+                .sum();
+            [tone; 2]
+        })
+        .collect();
+    Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav(&source)
+    .unwrap();
+    let plain = stage_import(&source, root.path()).unwrap();
+    assert_eq!(plain.facts.key_source, SampleFactSource::Audio);
+    assert_eq!(plain.facts.key.unwrap().to_string(), "C");
+    let labeled = root.path().join("Loop_120_Am.wav");
+    fs::rename(source, &labeled).unwrap();
+    let cached = stage_import(&labeled, root.path()).unwrap();
+    assert!(cached.waveform_cache_hit);
+    assert_eq!(cached.wav_path, plain.wav_path);
+    assert_eq!(cached.facts.kind, SampleKind::Loop);
+    assert_eq!(cached.facts.key_source, SampleFactSource::Name);
+    assert_eq!(cached.facts.adjustments(true, Some((2, false))), (120., 2));
+    assert_eq!(ndms_import::sample_analysis_frames(48_000), 2_880_000);
+}

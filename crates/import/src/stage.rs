@@ -22,6 +22,8 @@ pub struct StagedImport {
     pub waveform_cache_hit: bool,
     /// Tempo inferred from the decoded source, absent for silence or a weak pulse.
     pub tempo_bpm: Option<f64>,
+    /// Filename and audio evidence for loop warping and key matching.
+    pub facts: crate::SampleFacts,
 }
 
 impl StagedImport {
@@ -57,7 +59,8 @@ impl ImportJob {
 /// Stage audio synchronously. Reuses a verified canonical file for identical decoded content.
 pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, ImportError> {
     let root = staging_directory(staging_root)?;
-    let blocks = AudioBlocks::open(open_file(source)?)?;
+    let path = source;
+    let blocks = AudioBlocks::open(open_file(path)?)?;
     let mut source = blocks.metadata();
     let channels = source.channels;
     if let Some(frames) = source.frames {
@@ -67,7 +70,7 @@ pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, 
     let temp = tempfile::NamedTempFile::new_in(&root)?;
     let mut digest = content_digest(source.sample_rate, channels);
     let mut analysis = WaveformBuilder::default();
-    let mut tempo = crate::tempo::TempoDetector::new(source.sample_rate);
+    let mut probe = crate::measure::SampleProbe::new(source.sample_rate);
     let frames = {
         let mut file = BufWriter::with_capacity(64 * 1024, temp.as_file());
         Audio {
@@ -83,7 +86,7 @@ pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, 
                 digest.update(bytes);
                 file.write_all(bytes)
             })?;
-            tempo.push(&block.frames);
+            probe.push(block)?;
             analysis.push(&block.frames)
         })?;
         // The canonical RIFF header can only be finalized after a lengthless MP3 reaches EOF.
@@ -115,8 +118,11 @@ pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, 
             waveform
         }
     };
-    let bpm = tempo.finish(false).0;
+    let summary = probe.finish(frames)?;
+    let bpm = summary.bpm;
+    let facts = summary.classify(path);
     Ok(StagedImport {
+        facts,
         tempo_bpm: (bpm > 0.0).then_some(bpm),
         wav_path,
         source,

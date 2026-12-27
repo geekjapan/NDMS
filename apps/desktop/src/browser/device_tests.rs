@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Context, Event, Pos2, Rect, accesskit, vec2};
+use ndms_plugins::{PluginDescriptor, PluginId};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, ProjectSession, TrackKind};
+use serde_json::json;
+
+use super::*;
+use crate::{Action, Desktop, Workspace};
+
+fn context() -> Context {
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx
+}
+
+fn input(events: Vec<Event>, width: f32) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 650.0))),
+        events,
+        ..Default::default()
+    }
+}
+
+fn control(
+    output: &egui::FullOutput,
+    label: &str,
+    action: accesskit::Action,
+) -> Option<accesskit::NodeId> {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|update| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) && node.supports_action(action))
+        })
+        .map(|(id, _)| *id)
+}
+
+fn click(output: &egui::FullOutput, label: &str) -> Event {
+    let action = accesskit::Action::Click;
+    Event::AccessKitActionRequest(accesskit::ActionRequest {
+        action,
+        target: control(output, label, action)
+            .unwrap_or_else(|| panic!("Missing control {label:?}")),
+        data: None,
+    })
+}
+
+fn text_position(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    fn position(shape: &egui::Shape, label: &str, clip: Rect) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided => {
+                let center = text.visual_bounding_rect().center();
+                clip.contains(center).then_some(center)
+            }
+            egui::Shape::Vec(group) => group.iter().find_map(|shape| position(shape, label, clip)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| position(&shape.shape, label, shape.clip_rect))
+}
+
+fn pointer(pos: Pos2, button: egui::PointerButton, pressed: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+fn desktop_draw(ctx: &Context, app: &mut Desktop, events: Vec<Event>) -> egui::FullOutput {
+    ctx.run(input(events, 1200.0), |ctx| {
+        let mut actions = Vec::new();
+        app.shortcuts(ctx, &mut actions);
+        app.draw(ctx, &mut actions);
+        for action in actions {
+            app.dispatch(action, ctx);
+        }
+    })
+}
+
+#[test]
+fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search() {
+    let ctx = context();
+    let mut source = ProjectSession::new(ProjectDocument::new());
+    source
+        .apply(
+            source.stamp(),
+            &[
+                Command::CreateTrack {
+                    kind: TrackKind::Instrument,
+                    name: "Bass line".into(),
+                },
+                Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Audio fill".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.show_inspector = false;
+    desktop.workspace = Some(Workspace::new(source.document().clone(), &ctx, false));
+    let track = desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .track_id(0)
+        .unwrap();
+    desktop.dispatch(Action::SelectTrack(track), &ctx);
+    let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Instruments")]);
+    let output = frame(Vec::new());
+    let search = text_position(&output, "Search devices").unwrap();
+    frame(pointer(search, egui::PointerButton::Primary, true));
+    frame(pointer(search, egui::PointerButton::Primary, false));
+    let output = frame(vec![Event::Text("Ｎｏｔａ aurora".into())]);
+    assert!(text_position(&output, "1 match").is_some());
+    assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
+    let aurora = text_position(&output, "Aurora").unwrap();
+    frame(pointer(aurora, egui::PointerButton::Primary, true));
+    frame(pointer(aurora, egui::PointerButton::Primary, false));
+    let output = frame(Vec::new());
+    assert!(
+        text_position(&output, "Select a track with an empty instrument slot.").is_some()
+            || text_position(&output, "Aurora").is_some()
+    );
+    frame(vec![click(&output, "Audio Effects")]);
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Dynamics")]);
+    let output = frame(Vec::new());
+    let compressor = text_position(&output, "Compressor").unwrap();
+    frame(pointer(compressor, egui::PointerButton::Primary, true));
+    frame(pointer(compressor, egui::PointerButton::Primary, false));
+    let output = frame(Vec::new());
+    let prism = text_position(&output, "Prism").unwrap();
+    frame(pointer(prism, egui::PointerButton::Primary, true));
+    frame(pointer(prism, egui::PointerButton::Primary, false));
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "MIDI Effects")]);
+    let output = frame(Vec::new());
+    let arp = text_position(&output, "Arp").unwrap();
+    frame(pointer(arp, egui::PointerButton::Primary, true));
+    frame(pointer(arp, egui::PointerButton::Primary, false));
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Instruments")]);
+    let output = frame(Vec::new());
+    assert!(text_position(&output, "1 match").is_some());
+    assert!(!desktop.browser.files_have_focus(&ctx));
+
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    let rows = &session.document().manifest()["tracks"];
+    assert_eq!(rows[0]["name"], "Bass line");
+    assert_eq!(
+        rows[0]["instrument"]["kind"],
+        ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.slug == "aurora")
+            .unwrap()
+            .kind
+    );
+    assert_eq!(rows[0]["midiEffects"][0]["kind"], 0);
+    assert_eq!(rows[0]["devices"][0]["builtinKind"], 1);
+    assert_eq!(rows[0]["devices"][1]["builtinKind"], 21);
+    assert_eq!(rows[1]["devices"], json!([]));
+
+    let stamp = session.stamp();
+    let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
+    let query = text_position(&output, "Ｎｏｔａ aurora").unwrap();
+    frame(pointer(query, egui::PointerButton::Primary, true));
+    frame(pointer(query, egui::PointerButton::Primary, false));
+    let all = egui::Modifiers {
+        command: true,
+        ctrl: !cfg!(target_os = "macos"),
+        mac_cmd: cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    let output = frame(vec![
+        Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: all,
+        },
+        Event::Text("volt".into()),
+    ]);
+    let volt = text_position(&output, "Volt").unwrap();
+    frame(pointer(volt, egui::PointerButton::Primary, true));
+    frame(pointer(volt, egui::PointerButton::Primary, false));
+    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
+    let ctx = context();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "tracks":[
+            {"type":1,"name":"Empty track","instrument":{"kind":-2}}
+        ]}))
+        .unwrap();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.show_inspector = false;
+    desktop.workspace = Some(Workspace::new(document, &ctx, false));
+    let track = desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .track_id(0)
+        .unwrap();
+    desktop.dispatch(Action::SelectTrack(track), &ctx);
+    let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+    let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
+
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Instruments")]);
+    let output = frame(Vec::new());
+    let search = text_position(&output, "Search devices").unwrap();
+    frame(pointer(search, egui::PointerButton::Primary, true));
+    frame(pointer(search, egui::PointerButton::Primary, false));
+
+    let select_all = Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            command: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    };
+    for (query, excluded) in [("synth", "Synth"), ("bass", "Bass")] {
+        let output = frame(vec![select_all.clone(), Event::Text(query.into())]);
+        assert!(text_position(&output, query).is_some());
+        assert!(control(&output, excluded, accesskit::Action::Click).is_none());
+        assert!(text_position(&output, excluded).is_none());
+    }
+
+    let output = frame(vec![select_all, Event::Text("volt".into())]);
+    assert!(text_position(&output, "1 match").is_some());
+    let volt = text_position(&output, "Volt").unwrap();
+    frame(pointer(volt, egui::PointerButton::Primary, true));
+    frame(pointer(volt, egui::PointerButton::Primary, false));
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp().revision, stamp.revision + 1);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["kind"],
+        6
+    );
+}
+
+#[test]
+fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
+    let ctx = context();
+    let mut browser = BrowserState::default();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Plug-in test".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let plugins = [
+        PluginDescriptor {
+            id: PluginId::Vst3([42; 16]),
+            name: "Synth Fixture".into(),
+            instrument: true,
+            version: 1,
+        },
+        PluginDescriptor {
+            id: PluginId::Vst2(42),
+            name: "Unsupported Synth".into(),
+            instrument: true,
+            version: 1,
+        },
+        PluginDescriptor {
+            id: PluginId::Vst3([43; 16]),
+            name: "Effect Fixture".into(),
+            instrument: false,
+            version: 1,
+        },
+    ];
+    let mut commands = Vec::new();
+    let mut frame = |events| {
+        ctx.run(input(events, 260.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let bounds = ui.available_rect_before_wrap();
+                commands = browser.show_with_target(
+                    ui,
+                    BrowserTarget {
+                        session: &session,
+                        selected_track: Some(track),
+                        plugins: &plugins,
+                        master_selected: false,
+                        blocked: false,
+                    },
+                    0.0,
+                );
+                assert!(
+                    bounds.expand(1.0).contains_rect(ui.min_rect()),
+                    "Browser {:?} exceeds compact layout: {:?} / {bounds:?}",
+                    browser.tab,
+                    ui.min_rect()
+                );
+            });
+        })
+    };
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Instruments")]);
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Other")]);
+    let output = frame(Vec::new());
+    assert!(text_position(&output, "0 built-in · 1 plug-ins").is_some());
+    let plugin = text_position(&output, "Synth Fixture").unwrap();
+    assert!(text_position(&output, "Unsupported Synth").is_none());
+    assert!(text_position(&output, "Effect Fixture").is_none());
+    assert!(text_position(&output, "VST3").is_some());
+    frame(pointer(plugin, egui::PointerButton::Primary, true));
+    frame(pointer(plugin, egui::PointerButton::Primary, false));
+    assert_eq!(commands.len(), 1);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let instrument = &session.document().manifest()["tracks"][0]["instrument"];
+    assert_eq!(instrument["pluginId"], plugins[0].id.to_string());
+    assert_eq!(instrument["bypassed"], true);
+}
+
+#[test]
+fn track_inspector_edits_the_devices_target_and_reads_back_undo() {
+    let ctx = context();
+    let mut source = ProjectSession::new(ProjectDocument::new());
+    source
+        .apply(
+            source.stamp(),
+            &[
+                Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Audio fixture".into(),
+                },
+                Command::CreateTrack {
+                    kind: TrackKind::Return,
+                    name: "Return fixture".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.show_inspector = false;
+    desktop.workspace = Some(Workspace::new(source.document().clone(), &ctx, false));
+    let track = desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .track_id(0)
+        .unwrap();
+    let return_track = desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .track_id(1)
+        .unwrap();
+    desktop.dispatch(Action::SelectTrack(track), &ctx);
+    let output = desktop_draw(&ctx, &mut desktop, Vec::new());
+    desktop_draw(&ctx, &mut desktop, vec![click(&output, "Track inspector")]);
+    let output = desktop_draw(&ctx, &mut desktop, Vec::new());
+    assert!(text_position(&output, "Audio fixture").is_some());
+    assert!(text_position(&output, "Record input").is_some());
+    let mute = text_position(&output, "Mute").unwrap();
+    desktop_draw(
+        &ctx,
+        &mut desktop,
+        pointer(mute, egui::PointerButton::Primary, true),
+    );
+    desktop_draw(
+        &ctx,
+        &mut desktop,
+        pointer(mute, egui::PointerButton::Primary, false),
+    );
+    let muted = &desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"][0]["mute"];
+    assert_eq!(*muted, true);
+    desktop.dispatch(Action::Undo, &ctx);
+    let output = desktop_draw(&ctx, &mut desktop, Vec::new());
+    assert!(text_position(&output, "Audio fixture").is_some());
+    let muted = &desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"][0]["mute"];
+    assert_eq!(*muted, false);
+    desktop.dispatch(Action::SelectTrack(return_track), &ctx);
+    let output = desktop_draw(&ctx, &mut desktop, Vec::new());
+    assert!(text_position(&output, "Return fixture").is_some());
+    assert!(text_position(&output, "Mute").is_some());
+    assert!(text_position(&output, "Solo").is_none());
+    assert!(text_position(&output, "Arm").is_none());
+}
+
+#[test]
+fn device_favorites_and_view_options_survive_browser_restart() {
+    let ctx = context();
+    let settings = tempfile::tempdir().unwrap();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser.configure(Some(settings.path().to_owned()));
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    desktop.browser_visible = true;
+    desktop.show_inspector = false;
+    let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "MIDI Effects")]);
+    let output = frame(Vec::new());
+    let arp = text_position(&output, "Arp").unwrap();
+    frame(pointer(arp, egui::PointerButton::Secondary, true));
+    frame(pointer(arp, egui::PointerButton::Secondary, false));
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Add to Favorites")]);
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Device view options")]);
+    let output = frame(Vec::new());
+    let chips = text_position(&output, "Show categories").unwrap();
+    frame(pointer(chips, egui::PointerButton::Primary, true));
+    frame(pointer(chips, egui::PointerButton::Primary, false));
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    desktop
+        .browser
+        .pump_with_audition(&ctx, &mut session, None, 0.0, |_, _| {
+            panic!("Browser view options must not start audition");
+        })
+        .unwrap();
+    desktop.browser = BrowserState::default();
+    desktop.browser.configure(Some(settings.path().to_owned()));
+
+    let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "MIDI Effects")]);
+    let output = frame(Vec::new());
+    assert!(text_position(&output, "Generate").is_none());
+    assert!(text_position(&output, "★ Arp").is_some());
+    let favorites = text_position(&output, "Favorites").unwrap();
+    frame(pointer(favorites, egui::PointerButton::Primary, true));
+    frame(pointer(favorites, egui::PointerButton::Primary, false));
+    let output = frame(Vec::new());
+    assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
+    assert!(text_position(&output, "★ Arp").is_some());
+    assert!(text_position(&output, "Chord").is_none());
+}
+
+#[test]
+fn files_chips_and_similar_menu_filter_live_analysed_rows_without_audition() {
+    let ctx = context();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["transport"]["key"] = json!("C");
+    app.workspace = Some(Workspace::new(
+        ProjectDocument::new().with_manifest(manifest).unwrap(),
+        &ctx,
+        false,
+    ));
+    app.browser_visible = true;
+    app.show_inspector = false;
+    let files = [
+        ("L_loop_120_Am.wav", 96_000),
+        ("X_loop_120_C.wav", 96_000),
+        ("A_hit.wav", 1_000),
+        ("B_loop_80_C.wav", 144_000),
+    ];
+    for (file, len) in files {
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.05; 2]; len],
+        }
+        .write_wav(&root.join(file))
+        .unwrap();
+    }
+    app.browser.set_pack_roots(&ctx, vec![root.clone()]);
+    let limit = std::time::Instant::now() + Duration::from_secs(15);
+    while files
+        .iter()
+        .any(|(name, _)| app.browser.index.facts(&root.join(name)).is_none())
+    {
+        assert!(std::time::Instant::now() < limit, "index did not complete");
+        app.browser
+            .pump(&ctx, &mut app.workspace.as_mut().unwrap().session, None, 0.)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut frame = |events| desktop_draw(&ctx, &mut app, events);
+    let shown = |out: &egui::FullOutput, i: usize| {
+        control(out, files[i].0, accesskit::Action::Click).is_some()
+    };
+    let output = frame(vec![]);
+    frame(vec![click(&output, "Loops")]);
+    let output = frame(vec![]);
+    assert!(shown(&output, 0) && shown(&output, 1) && !shown(&output, 2) && shown(&output, 3));
+    frame(vec![click(&output, "BPM")]);
+    let output = frame(vec![]);
+    frame(vec![click(&output, "Project tempo ±5%")]);
+    let output = frame(vec![]);
+    assert!(shown(&output, 0) && shown(&output, 1) && !shown(&output, 3));
+    frame(vec![click(&output, "Key")]);
+    let output = frame(vec![]);
+    frame(vec![click(&output, "Project key · C")]);
+    let output = frame(vec![]);
+    assert!(shown(&output, 0) && shown(&output, 1));
+    let id = control(&output, files[0].0, accesskit::Action::Click).unwrap();
+    let pos = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(key, _)| *key == id)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let pos = egui::pos2(
+        (pos.x0 + pos.x1) as f32 * 0.5,
+        (pos.y0 + pos.y1) as f32 * 0.5,
+    );
+    frame(pointer(pos, egui::PointerButton::Secondary, true));
+    frame(pointer(pos, egui::PointerButton::Secondary, false));
+    let output = frame(vec![]);
+    frame(vec![click(&output, "Show similar sounds")]);
+    let output = frame(vec![]);
+    assert!(!shown(&output, 0) && shown(&output, 1) && !shown(&output, 2) && !shown(&output, 3));
+    assert!(app.browser.audition.is_none());
+    assert!(app.browser.pending.is_none());
+    assert!(!app.dirty());
+}

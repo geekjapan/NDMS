@@ -6,9 +6,9 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const fallback = {
-  '--background': '#12190f', '--panel': '#20291b', '--raised': '#20291b',
-  '--sunken': '#12190f', '--ink': '#f1f4e9', '--muted': '#bac6ac',
-  '--border': '#45503c', '--accent': '#d2f27d', '--warning': '#ffb98d',
+  '--background': '#141619', '--panel': '#1f2226', '--raised': '#282c31',
+  '--sunken': '#111316', '--ink': '#edeff1', '--muted': '#a7afb8',
+  '--border': '#34383d', '--accent': '#ffb775', '--warning': '#fdb66c',
 };
 
 class Element {
