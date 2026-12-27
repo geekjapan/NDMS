@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Piano-roll selection adapted from PianoRollView.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod fold;
 mod lanes;
 mod warp;
+
+use std::collections::BTreeSet;
 
 use fold::{FoldPads, PitchRows, black_key};
 
@@ -10,6 +13,7 @@ use eframe::egui::{
     self, Align2, Context, DragValue, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
 };
+use ndms_project::MidiNoteGeometry;
 use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, Stamp};
 use serde_json::Value;
 
@@ -24,6 +28,10 @@ const PIANO_GUTTER: f32 = 44.0;
 const PITCH_ROW: f32 = 13.0;
 const TIME_HEADER: f32 = 18.0;
 const MIN_LENGTH: f64 = 1.0 / 128.0;
+const DUPLICATE_OVERLAP: &str = "The duplicate would overlap a note at the same pitch.";
+const DUPLICATE_OUTSIDE: &str = "The duplicate would extend past the MIDI clip.";
+const DUPLICATE_STALE: &str = "The note selection changed. Select the notes and try again.";
+const DUPLICATE_UNCONFIRMED: &str = "The duplicate could not be confirmed. Try again.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -38,9 +46,11 @@ enum Page {
 pub(crate) struct Editor {
     target: Option<ClipId>,
     note: Option<NoteId>,
+    selected_notes: BTreeSet<NoteId>,
     note_index: usize,
     note_copy: Option<PendingNoteCopy>,
     duplicate_feedback: Option<&'static str>,
+    note_press: Option<(Stamp, bool)>,
     drag: Option<NoteDrag>,
     first: f64,
     anchor: f64,
@@ -69,19 +79,32 @@ struct SelectedClip<'a> {
 
 struct PendingNoteCopy {
     before: Stamp,
-    index: usize,
-    value: Value,
+    original_ids: Vec<NoteId>,
+    values: Vec<Value>,
+    focused: usize,
 }
 
-#[derive(Clone, Copy)]
 struct NoteDrag {
-    note: NoteId,
     stamp: Stamp,
     anchor: Pos2,
-    start: f64,
-    length: f64,
-    pitch: u8,
-    resize: bool,
+    kind: NoteDragKind,
+}
+
+enum NoteDragKind {
+    Edit {
+        note: NoteId,
+        start: f64,
+        length: f64,
+        pitch: u8,
+        resize: bool,
+    },
+    MoveGroup {
+        start: f64,
+        notes: Vec<(NoteId, usize)>,
+    },
+    Marquee {
+        extend: bool,
+    },
 }
 
 impl Editor {
@@ -89,7 +112,14 @@ impl Editor {
         self.floating
     }
 
+    pub(crate) fn reject_duplicate(&mut self) {
+        if self.note_copy.take().is_some() {
+            self.duplicate_feedback = Some(DUPLICATE_UNCONFIRMED);
+        }
+    }
+
     fn cancel_gestures(&mut self) {
+        self.note_press = None;
         self.drag = None;
         self.warp_drag = None;
     }
@@ -171,12 +201,21 @@ impl Editor {
         selection: Option<Selection>,
         position: f64,
     ) -> Vec<Command> {
-        let Some((track, index)) = selection.and_then(|s| Some((song.track(s.track)?, s.clip?)))
-        else {
+        let Some((track, index, clip, id)) = selection.and_then(|selection| {
+            let track = song.track(selection.track)?;
+            let index = selection.clip?;
+            Some((
+                track,
+                index,
+                track.clips.get(index)?,
+                clip_id(session, track, index)?,
+            ))
+        }) else {
+            self.target = None;
+            self.clear_notes();
+            self.cancel_gestures();
+            self.note_copy = None;
             ui.label(secondary("Select a clip in the arrangement."));
-            return Vec::new();
-        };
-        let Some((clip, id)) = track.clips.get(index).zip(clip_id(session, track, index)) else {
             return Vec::new();
         };
         let target = SelectedClip {
@@ -191,11 +230,9 @@ impl Editor {
         let midi = matches!(clip.content, ClipContent::Midi(_));
         if self.target != Some(id) {
             self.target = Some(id);
-            self.note = None;
+            self.clear_notes();
             self.note_copy = None;
-            self.duplicate_feedback = None;
-            self.drag = None;
-            self.warp_drag = None;
+            self.cancel_gestures();
             self.first = 0.0;
             self.anchor = 0.0;
             self.pattern_pitch = None;
@@ -211,21 +248,37 @@ impl Editor {
                 self.page = Page::Clip;
             }
         }
-        if self.drag.is_some_and(|drag| drag.stamp != session.stamp())
-            || ui.input(|input| input.key_pressed(Key::Escape))
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.stamp != session.stamp())
+            || self
+                .note_press
+                .is_some_and(|(stamp, _)| stamp != session.stamp())
         {
+            self.note_press = None;
             self.drag = None;
         }
+        let previous_selection_size = self.selected_notes.len();
+        self.update_note_index(target);
+        let selection_changed = self.selected_notes.len() != previous_selection_size;
         if let Some(copy) = self.note_copy.take() {
-            let after = target.session.stamp();
+            let after = session.stamp();
+            let index = copy.original_ids.len();
+            let ids = session.note_ids(id).unwrap_or_default();
             if after.generation == copy.before.generation
                 && copy.before.revision.checked_add(1) == Some(after.revision)
-                && target.data["notes"][copy.index] == copy.value
+                && let Some((original, appended)) = ids.split_at_checked(index)
+                && original == copy.original_ids
+                && appended.len() == copy.values.len()
+                && array(&target.data["notes"]).get(index..) == Some(copy.values.as_slice())
             {
-                self.select_note(target, copy.index);
+                self.selected_notes = appended.iter().copied().collect();
+                self.focus_note(target, index + copy.focused);
+            } else {
+                self.duplicate_feedback = Some(DUPLICATE_UNCONFIRMED);
             }
         }
-        self.update_note_index(target);
         let mut commands = Vec::new();
         ui.push_id(id, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -250,8 +303,14 @@ impl Editor {
                     self.floating = true;
                 }
             });
+            if self.page != Page::Clip || !midi {
+                self.note_press = None;
+                self.drag = None;
+            }
             match self.page {
-                Page::Clip if midi => self.piano_roll(ui, target, position, &mut commands),
+                Page::Clip if midi => {
+                    self.piano_roll(ui, target, position, selection_changed, &mut commands);
+                }
                 Page::Clip => self.audio(ui, target, assets, position, &mut commands),
                 Page::Pattern => self.pattern(ui, target, &mut commands),
                 Page::Expression => {
@@ -266,24 +325,67 @@ impl Editor {
         commands
     }
 
+    fn clear_notes(&mut self) {
+        self.selected_notes.clear();
+        self.note = None;
+        self.duplicate_feedback = None;
+    }
+
     fn update_note_index(&mut self, target: SelectedClip<'_>) {
-        let Some(id) = self.note else { return };
         let notes = target.session.note_ids(target.id).unwrap_or_default();
-        if notes.get(self.note_index) != Some(&id) {
-            if let Ok(index) = notes.binary_search(&id) {
-                self.note_index = index;
-            } else {
-                self.note = None;
-                self.duplicate_feedback = None;
-            }
+        self.selected_notes
+            .retain(|id| notes.binary_search(id).is_ok());
+        if self
+            .note
+            .is_some_and(|id| notes.binary_search(&id).is_err())
+        {
+            self.note = None;
+        }
+        self.note = self.note.or_else(|| self.selected_notes.first().copied());
+        self.selected_notes.extend(self.note);
+        if let Some(id) = self.note
+            && notes.get(self.note_index) != Some(&id)
+            && let Ok(index) = notes.binary_search(&id)
+        {
+            self.note_index = index;
         }
     }
 
     fn select_note(&mut self, target: SelectedClip<'_>, index: usize) {
+        self.selected_notes.clear();
+        self.focus_note(target, index);
+    }
+
+    fn focus_note(&mut self, target: SelectedClip<'_>, index: usize) {
         self.note = target.session.note_id(target.id, index);
+        self.selected_notes.extend(self.note);
         self.note_index = index;
         self.duplicate_feedback = None;
         self.pattern_pitch = None;
+    }
+
+    fn pick_note(&mut self, target: SelectedClip<'_>, index: usize, toggle: bool) {
+        let Some(note) = target.session.note_id(target.id, index) else {
+            return;
+        };
+        if toggle && self.selected_notes.remove(&note) {
+            if self.note == Some(note) {
+                self.note = None;
+                self.duplicate_feedback = None;
+            }
+            self.update_note_index(target);
+        } else if toggle || self.selected_notes.contains(&note) {
+            self.focus_note(target, index);
+        } else {
+            self.select_note(target, index);
+        }
+    }
+
+    fn selected_note_indices(&self, ids: &[NoteId]) -> Vec<(NoteId, usize)> {
+        self.selected_notes
+            .iter()
+            .filter_map(|&note| ids.binary_search(&note).ok().map(|index| (note, index)))
+            .collect()
     }
 
     fn piano_roll(
@@ -291,11 +393,13 @@ impl Editor {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         position: f64,
+        selection_changed: bool,
         out: &mut Vec<Command>,
     ) {
         let ClipContent::Midi(notes) = &target.clip.content else {
             return;
         };
+        let ids = target.session.note_ids(target.id).unwrap_or_default();
         let length = source_length(target);
         let folded = target.track_data["pianoFold"].as_bool().unwrap_or(false);
         let row_gesture = self.drag.is_some()
@@ -345,9 +449,13 @@ impl Editor {
             duplicate = ui
                 .add_enabled(
                     self.note.is_some() && self.drag.is_none(),
-                    egui::Button::new("Duplicate note"),
+                    egui::Button::new(if self.selected_notes.len() > 1 {
+                        "Duplicate notes"
+                    } else {
+                        "Duplicate note"
+                    }),
                 )
-                .on_hover_text("Duplicate the selected note (Ctrl+D or Cmd+D in the piano roll)")
+                .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
             ui.menu_button("Clip", |ui| self.midi_properties(ui, target, out));
         });
@@ -401,22 +509,55 @@ impl Editor {
             ui.id().with("piano-roll-grid"),
             Sense::click_and_drag(),
         );
+        let controls_available = !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|memory| memory.is_above_modal_layer(response.layer_id));
+        let escape = controls_available
+            && ui.input(|input| input.focused)
+            && (response.has_focus()
+                || response.lost_focus() && ui.memory(|memory| memory.focused().is_none()))
+            && shortcut_pressed(ui, Modifiers::NONE, Key::Escape);
+        let cancelled = escape
+            || !controls_available
+            || !ui.input(|input| input.focused)
+            || response.lost_focus()
+            || ui.input(|input| {
+                !input.pointer.has_pointer()
+                    && !input.pointer.button_released(egui::PointerButton::Primary)
+            });
+        if cancelled {
+            let had_gesture = self.drag.take().is_some() || self.note_press.is_some();
+            self.note_press = None;
+            if escape {
+                if !had_gesture {
+                    self.clear_notes();
+                }
+                response.request_focus();
+            }
+        }
         response.widget_info(|| {
-            let label = self.note.map_or_else(
-                || {
-                    if folded {
-                        "Piano roll, folded".into()
-                    } else {
-                        "Piano roll".into()
-                    }
-                },
-                |_| {
-                    format!(
-                        "Piano roll, selected {}",
-                        note_name(notes[self.note_index].pitch as u8)
-                    )
-                },
-            );
+            let label = if self.selected_notes.len() > 1 {
+                format!(
+                    "Piano roll, {} notes selected, focused {}",
+                    self.selected_notes.len(),
+                    note_name(notes[self.note_index].pitch as u8)
+                )
+            } else {
+                self.note.map_or_else(
+                    || {
+                        if folded {
+                            "Piano roll, folded".into()
+                        } else {
+                            "Piano roll".into()
+                        }
+                    },
+                    |_| {
+                        format!(
+                            "Piano roll, selected {}",
+                            note_name(notes[self.note_index].pitch as u8)
+                        )
+                    },
+                )
+            };
             WidgetInfo::labeled(WidgetType::Other, true, label)
         });
         let gutter = if pad_rows.is_some() {
@@ -526,17 +667,40 @@ impl Editor {
             body.vline(grid.x(cursor), canvas.y_range(), Stroke::new(1.0, AMBER));
         }
 
+        let button = egui::PointerButton::Primary;
+        let clicked = !cancelled && response.clicked_by(button);
+        let drag_started = !cancelled && response.drag_started_by(button);
+        let drag_stopped = !cancelled && response.drag_stopped_by(button);
         let click_pos = response
             .interact_pointer_pos()
             .filter(|p| canvas.contains(*p));
+        if !cancelled
+            && (response.is_pointer_button_down_on() || clicked)
+            && let Some(shift) = ui.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: pressed,
+                        pressed: true,
+                        modifiers,
+                    } if *pressed == button && canvas.contains(*pos) => Some(modifiers.shift),
+                    _ => None,
+                })
+            })
+        {
+            self.note_press = Some((target.session.stamp(), shift));
+        }
         let press = ui
             .input(|i| i.pointer.press_origin())
             .filter(|p| canvas.contains(*p));
-        let hit_pos = if response.drag_started_by(egui::PointerButton::Primary) {
-            press
-        } else {
-            click_pos
-        };
+        let hit_pos = if drag_started { press } else { click_pos };
+        let marquee = self.drag.as_ref().and_then(|drag| match drag.kind {
+            NoteDragKind::Marquee { .. } => response
+                .interact_pointer_pos()
+                .map(|pointer| Rect::from_two_pos(drag.anchor, pointer).intersect(canvas)),
+            _ => None,
+        });
+        let mut marquee_hits = Vec::new();
         let mut hit = None;
         let color = track_color(target.track.color);
         for (index, note) in notes.iter().enumerate() {
@@ -551,7 +715,14 @@ impl Editor {
             if hit_pos.is_some_and(|p| rect.contains(p)) {
                 hit = Some((index, rect));
             }
-            let selected = self.note.is_some() && self.note_index == index;
+            let id = ids.get(index);
+            if drag_stopped
+                && marquee.is_some_and(|marquee| marquee.intersects(rect))
+                && let Some(&id) = id
+            {
+                marquee_hits.push(id);
+            }
+            let selected = id.is_some_and(|id| self.selected_notes.contains(id));
             body.rect_filled(
                 rect,
                 2.0,
@@ -561,108 +732,202 @@ impl Editor {
                     color.gamma_multiply(0.8)
                 },
             );
-        }
-        if let (Some((index, rect)), Some(anchor)) = (hit, press)
-            && response.drag_started_by(egui::PointerButton::Primary)
-        {
-            self.select_note(target, index);
-            if let Some(note) = self.note {
-                let original = &notes[index];
-                self.drag = Some(NoteDrag {
-                    note,
-                    stamp: target.session.stamp(),
-                    anchor,
-                    start: original.start,
-                    length: original.end - original.start,
-                    pitch: original.pitch as u8,
-                    resize: anchor.x >= (rect.right() - 5.0).max(rect.center().x),
-                });
+            if selected && self.selected_notes.len() > 1 && index == self.note_index {
+                body.rect_stroke(rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
             }
         }
-        if let Some(drag) = self.drag
-            && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+        if drag_started
+            && let (Some((stamp, shift)), Some(anchor)) = (self.note_press.take(), press)
+        {
+            let kind = if let Some((index, rect)) = hit {
+                self.pick_note(target, index, shift);
+                if shift {
+                    None
+                } else {
+                    self.note.map(|note| {
+                        let original = &notes[index];
+                        let resize = anchor.x >= (rect.right() - 5.0).max(rect.center().x);
+                        if self.selected_notes.len() > 1 && !resize {
+                            NoteDragKind::MoveGroup {
+                                start: original.start,
+                                notes: self.selected_note_indices(ids),
+                            }
+                        } else {
+                            NoteDragKind::Edit {
+                                note,
+                                start: original.start,
+                                length: original.end - original.start,
+                                pitch: original.pitch as u8,
+                                resize,
+                            }
+                        }
+                    })
+                }
+            } else {
+                Some(NoteDragKind::Marquee { extend: shift })
+            };
+            self.drag = kind.map(|kind| NoteDrag {
+                stamp,
+                anchor,
+                kind,
+            });
+            response.request_focus();
+        }
+        if let Some(drag) = &self.drag
+            && let Some(pointer) = response.interact_pointer_pos()
         {
             let pixel = pointer - drag.anchor;
             let delta = f64::from(pixel.x) / grid.zoom;
-            let mut start = drag.start;
-            let mut length_beats = drag.length;
-            let mut pitch = drag.pitch;
-            if drag.resize {
-                length_beats = (self.snap(target, drag.start + drag.length + delta) - drag.start)
-                    .clamp(MIN_LENGTH, (length - drag.start).max(MIN_LENGTH));
-            } else {
-                start = self
-                    .snap(target, drag.start + delta)
-                    .clamp(0.0, (length - drag.length).max(0.0));
-                pitch = pitches.step(drag.pitch, (pixel.y / PITCH_ROW).round() as isize);
-            }
-            if grid.visible_pitch(pitch) {
-                let rect = grid.note_rect(start, start + length_beats, pitch);
-                body.rect_filled(rect, 2.0, AMBER_WELL);
-                body.rect_stroke(rect, 2.0, Stroke::new(1.0, AMBER), StrokeKind::Inside);
-            }
-            if response.drag_stopped() {
-                self.drag = None;
-                if (start - drag.start).abs() > 1e-9 {
-                    out.push(Command::MoveNote {
-                        note: drag.note,
-                        start,
-                    });
-                }
-                if (length_beats - drag.length).abs() > 1e-9 {
-                    out.push(Command::SetNoteLength {
-                        note: drag.note,
-                        length: length_beats,
-                    });
-                }
-                if pitch != drag.pitch {
-                    out.push(Command::SetNotePitch {
-                        note: drag.note,
-                        pitch,
-                    });
-                }
-            }
-        }
-        if let Some(pointer) = click_pos {
-            if response.double_clicked() && hit.is_none() && grid.contains_row(pointer.y) {
-                out.push(self.create_note(target, grid.beat(pointer.x), grid.pitch(pointer.y)));
-            }
-            if response.clicked() {
-                self.anchor = grid.beat(pointer.x);
-                if let Some((index, _)) = hit {
-                    self.select_note(target, index);
-                } else {
-                    self.note = None;
-                    self.duplicate_feedback = None;
-                }
-                response.request_focus();
-            }
-        }
-        if response.has_focus()
-            && ui.memory(|memory| memory.is_above_modal_layer(response.layer_id))
-            && !egui::Popup::is_any_open(ui.ctx())
-        {
-            duplicate |= duplicate_pressed(ui);
-        }
-        if duplicate {
-            self.duplicate_feedback = match self.note {
-                None => Some("Select a note to duplicate."),
-                Some(_) if self.drag.is_some() || !out.is_empty() => {
-                    Some("Finish the current note edit before duplicating.")
-                }
-                Some(note) => match self.duplicate_note(target, notes, note, out) {
-                    Ok(()) => {
-                        response.request_focus();
-                        None
+            match &drag.kind {
+                NoteDragKind::Edit {
+                    note,
+                    start,
+                    length: note_length,
+                    pitch,
+                    resize,
+                } => {
+                    let (start, note_length, pitch) = (*start, *note_length, *pitch);
+                    let mut next_start = start;
+                    let mut next_length = note_length;
+                    let mut next_pitch = pitch;
+                    if *resize {
+                        next_length = (self.snap(target, start + note_length + delta) - start)
+                            .clamp(MIN_LENGTH, (length - start).max(MIN_LENGTH));
+                    } else {
+                        if delta.abs() > 1e-9 {
+                            next_start += bounded_note_delta(
+                                start,
+                                start + note_length,
+                                length,
+                                self.snap(target, start + delta) - start,
+                            );
+                        }
+                        next_pitch = pitches.step(pitch, (pixel.y / PITCH_ROW).round() as isize);
                     }
-                    Err(message) => Some(message),
-                },
+                    if grid.visible_pitch(next_pitch) {
+                        paint_note_preview(
+                            &body,
+                            grid.note_rect(next_start, next_start + next_length, next_pitch),
+                        );
+                    }
+                    if drag_stopped {
+                        if (next_start - start).abs() > 1e-9 {
+                            out.push(Command::MoveNote {
+                                note: *note,
+                                start: next_start,
+                            });
+                        }
+                        if (next_length - note_length).abs() > 1e-9 {
+                            out.push(Command::SetNoteLength {
+                                note: *note,
+                                length: next_length,
+                            });
+                        }
+                        if next_pitch != pitch {
+                            out.push(Command::SetNotePitch {
+                                note: *note,
+                                pitch: next_pitch,
+                            });
+                        }
+                    }
+                }
+                NoteDragKind::MoveGroup {
+                    start,
+                    notes: members,
+                } => {
+                    let delta = if delta.abs() > 1e-9 {
+                        self.snap(target, *start + delta) - *start
+                    } else {
+                        0.0
+                    };
+                    let delta = group_note_delta(notes, members, length, delta);
+                    let shift = pitch_delta(
+                        &pitches,
+                        notes,
+                        members,
+                        (pixel.y / PITCH_ROW).round() as isize,
+                    );
+                    if drag_stopped && delta.abs() > 1e-9 {
+                        out.push(move_selected_notes(members, notes, delta));
+                    }
+                    for &(id, index) in members {
+                        let note = &notes[index];
+                        let pitch = pitches.step(note.pitch as u8, shift);
+                        if drag_stopped && shift != 0 {
+                            out.push(Command::SetNotePitch { note: id, pitch });
+                        }
+                        if grid.visible_pitch(pitch) {
+                            paint_note_preview(
+                                &body,
+                                grid.note_rect(note.start + delta, note.end + delta, pitch),
+                            );
+                        }
+                    }
+                }
+                NoteDragKind::Marquee { extend } => {
+                    paint_note_preview(
+                        &body,
+                        Rect::from_two_pos(drag.anchor, pointer).intersect(canvas),
+                    );
+                    if drag_stopped {
+                        if !extend {
+                            self.clear_notes();
+                        }
+                        self.selected_notes.extend(marquee_hits);
+                        self.update_note_index(target);
+                    }
+                }
+            }
+        }
+        if drag_stopped {
+            self.drag = None;
+        }
+        if clicked
+            && let Some(pointer) = click_pos
+            && let Some((_, shift)) = self.note_press.take()
+        {
+            self.anchor = grid.beat(pointer.x);
+            if let Some((index, _)) = hit {
+                self.pick_note(target, index, shift);
+            } else if !shift {
+                self.clear_notes();
+                if response.double_clicked_by(button) && grid.contains_row(pointer.y) {
+                    out.push(self.create_note(target, self.anchor, grid.pitch(pointer.y)));
+                }
+            }
+            response.request_focus();
+            ui.ctx().request_repaint();
+        }
+        if ui.input(|input| input.pointer.button_released(button)) {
+            self.note_press = None;
+        }
+        let grid_focused = response.has_focus() && controls_available;
+        let gesture = self.drag.is_some() || self.note_press.is_some() || drag_stopped;
+        if grid_focused && !gesture && !escape {
+            duplicate |= shortcut_pressed(ui, Modifiers::COMMAND, Key::D);
+        }
+        if duplicate && controls_available && !escape {
+            let feedback = if selection_changed {
+                Some(DUPLICATE_STALE)
+            } else if gesture || !out.is_empty() {
+                Some("Finish the current note edit before duplicating.")
+            } else {
+                self.duplicate_notes(target, ids, out).err()
             };
+            self.duplicate_feedback = feedback;
+            response.request_focus();
             ui.ctx().request_repaint();
             return;
         }
-        if response.has_focus() {
+        if grid_focused {
             painter.rect_stroke(area, 3.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
+            if gesture || escape {
+                return;
+            }
+            if shortcut_pressed(ui, Modifiers::COMMAND, Key::A) {
+                self.selected_notes.extend(ids);
+                self.update_note_index(target);
+            }
             for (key, direction) in [(Key::PageUp, -1), (Key::PageDown, 1)] {
                 if consume(ui, key) && !notes.is_empty() {
                     let index = self
@@ -681,12 +946,42 @@ impl Editor {
             if let Some(note) = self.note {
                 let original = &notes[self.note_index];
                 if delete_pressed(ui) {
-                    out.push(Command::DeleteNote { note });
-                    self.note = None;
-                    self.duplicate_feedback = None;
+                    out.extend(
+                        self.selected_notes
+                            .iter()
+                            .rev()
+                            .map(|&note| Command::DeleteNote { note }),
+                    );
+                    self.clear_notes();
+                    return;
                 }
                 for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
-                    if consume(ui, key) {
+                    if roll_arrow(ui, Modifiers::SHIFT, key) {
+                        let step = if self.snap_off {
+                            MIN_LENGTH
+                        } else {
+                            grid_step(
+                                &target.song.meter,
+                                target.clip.start + original.start,
+                                self.zoom,
+                            )
+                        };
+                        for (id, index) in self.selected_note_indices(ids) {
+                            let before = notes[index].end - notes[index].start;
+                            let end = length - notes[index].start;
+                            let after = if direction > 0.0 {
+                                (before + step).min(end.max(before))
+                            } else {
+                                (before - step).max(MIN_LENGTH.min(before))
+                            };
+                            if (after - before).abs() > 1e-9 {
+                                out.push(Command::SetNoteLength {
+                                    note: id,
+                                    length: after,
+                                });
+                            }
+                        }
+                    } else if roll_arrow(ui, Modifiers::NONE, key) {
                         let start = if self.snap_off {
                             original.start + direction * 0.125
                         } else {
@@ -696,21 +991,68 @@ impl Editor {
                                 self.zoom,
                                 direction,
                             ) - target.clip.start
+                        };
+                        if self.selected_notes.len() > 1 {
+                            let members = self.selected_note_indices(ids);
+                            let delta =
+                                group_note_delta(notes, &members, length, start - original.start);
+                            if delta.abs() > 1e-9 {
+                                out.push(move_selected_notes(&members, notes, delta));
+                            }
+                        } else {
+                            let delta = bounded_note_delta(
+                                original.start,
+                                original.end,
+                                length,
+                                start - original.start,
+                            );
+                            if delta.abs() > 1e-9 {
+                                out.push(Command::MoveNote {
+                                    note,
+                                    start: original.start + delta,
+                                });
+                            }
                         }
-                        .clamp(0.0, (length - original.end + original.start).max(0.0));
-                        out.push(Command::MoveNote { note, start });
                     }
                 }
-                for (key, offset) in [(Key::ArrowDown, -1), (Key::ArrowUp, 1)] {
-                    if consume(ui, key) {
-                        let before = original.pitch as u8;
-                        let pitch = pitches.step(before, -offset);
-                        if pitch != before {
-                            out.push(Command::SetNotePitch { note, pitch });
-                            self.high =
-                                pitches.pitch(keep_pitch_visible(&pitches, top, rows, pitch));
+                for (key, down) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
+                    let fine = roll_arrow(ui, Modifiers::ALT | Modifiers::SHIFT, key);
+                    if fine || roll_arrow(ui, Modifiers::ALT, key) {
+                        let change = -(down as f64) * if fine { 1.0 } else { 10.0 };
+                        for (note, index) in self.selected_note_indices(ids) {
+                            let before = number(&target.data["notes"][index]["velocity"], 1.0);
+                            let velocity = ((before * 127.0).round_ties_even() + change)
+                                .clamp(1.0, 127.0)
+                                / 127.0;
+                            if velocity != before {
+                                out.push(Command::SetNoteVelocity { note, velocity });
+                            }
                         }
+                        continue;
                     }
+                    let octave = roll_arrow(ui, Modifiers::SHIFT, key);
+                    if !octave && !roll_arrow(ui, Modifiers::NONE, key) {
+                        continue;
+                    }
+                    let chromatic = octave.then(|| PitchRows::new(false, false, &[], None));
+                    let map = chromatic.as_ref().unwrap_or(&pitches);
+                    let members = self.selected_note_indices(ids);
+                    let shift =
+                        pitch_delta(map, notes, &members, if octave { down * 12 } else { down });
+                    if shift == 0 {
+                        continue;
+                    }
+                    let mut edge = if down > 0 { 127 } else { 0 };
+                    for (note, index) in members {
+                        let pitch = map.step(notes[index].pitch as u8, shift);
+                        out.push(Command::SetNotePitch { note, pitch });
+                        edge = if down > 0 {
+                            edge.min(pitch)
+                        } else {
+                            edge.max(pitch)
+                        };
+                    }
+                    self.high = pitches.pitch(keep_pitch_visible(&pitches, top, rows, edge));
                 }
             } else if consume(ui, Key::Insert) {
                 out.push(self.create_note(target, self.anchor, insertion));
@@ -718,44 +1060,97 @@ impl Editor {
         }
     }
 
-    fn duplicate_note(
+    fn duplicate_notes(
         &mut self,
         target: SelectedClip<'_>,
-        notes: &[Note],
-        note: NoteId,
+        ids: &[NoteId],
         out: &mut Vec<Command>,
     ) -> Result<(), &'static str> {
-        let original = &notes[self.note_index];
-        let mut value = target.data["notes"][self.note_index].clone();
-        let length = value["length"]
-            .as_f64()
-            .filter(|length| length.is_finite() && *length > 0.0)
-            .ok_or("The selected note has no valid length.")?;
-        let step = grid_step(
-            &target.song.meter,
-            target.clip.start + original.start,
-            self.zoom,
-        );
-        let start = original.start + length.max(step);
-        let end = start + length;
-        if start < 0.0 || end > source_length(target) + 1e-9 {
-            return Err("The duplicate would extend past the MIDI clip.");
+        let focus = self.note.ok_or("Select a note to duplicate.")?;
+        let notes = array(&target.data["notes"]);
+        let members = self.selected_note_indices(ids);
+        if members.len() != self.selected_notes.len() || ids.len() != notes.len() {
+            return Err(DUPLICATE_STALE);
         }
-        if notes.iter().enumerate().any(|(index, other)| {
-            index != self.note_index
-                && other.pitch == original.pitch
-                && other.start < end - 1e-9
-                && other.end > start + 1e-9
-        }) {
-            return Err("The duplicate would overlap a note at the same pitch.");
+        let focused = members
+            .iter()
+            .position(|&(id, _)| id == focus)
+            .ok_or(DUPLICATE_STALE)?;
+        let mut first = f64::INFINITY;
+        let mut last = f64::NEG_INFINITY;
+        let mut sources = Vec::with_capacity(members.len());
+        for (id, index) in members {
+            let value = &notes[index];
+            let (start, length) = MidiNoteGeometry::start_and_length(value);
+            let start = start
+                .filter(|start| start.is_finite())
+                .ok_or("A selected note has no valid start.")?;
+            let length = length
+                .filter(|length| *length > 0.0 && (start + *length).is_finite())
+                .ok_or("A selected note has no valid length.")?;
+            let pitch = value["pitch"]
+                .as_f64()
+                .filter(|pitch| (0.0..=127.0).contains(pitch))
+                .ok_or("A selected note has no valid MIDI pitch.")?
+                as usize;
+            first = first.min(start);
+            last = last.max(start + length);
+            sources.push((id, value, start, length, pitch));
         }
-        value["start"] = serde_json::json!(start);
+        let step = grid_step(&target.song.meter, target.clip.start + first, self.zoom);
+        let span = if sources.len() == 1 {
+            sources[0].3
+        } else {
+            last - first
+        };
+        let shift = span.max(step);
+        let mut destinations: [Vec<(f64, f64)>; 128] = std::array::from_fn(|_| Vec::new());
+        let mut commands = Vec::with_capacity(sources.len());
+        let mut values = Vec::with_capacity(sources.len());
+        for (note, original, start, length, pitch) in sources {
+            let next = start + shift;
+            let end = next + length;
+            if next < 0.0 || next <= start || !end.is_finite() || end <= next {
+                return Err(DUPLICATE_OUTSIDE);
+            }
+            let mut value = original.clone();
+            if next != 0.0 || value.get("start").is_some() {
+                value["start"] = Value::from(next);
+            }
+            values.push(value);
+            commands.push(Command::DuplicateNote { note, start: next });
+            destinations[pitch].push((next, end));
+        }
+        for spans in &mut destinations {
+            spans.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+            let mut previous_end = f64::NEG_INFINITY;
+            for (start, end) in spans {
+                if previous_end > *start + 1e-9 {
+                    return Err(DUPLICATE_OVERLAP);
+                }
+                previous_end = previous_end.max(*end);
+                *end = previous_end;
+            }
+        }
+        check_duplicate_destinations(target.data, &destinations)?;
+        if let Some(group) = target.data["clipSourceId"].as_u64().filter(|id| *id != 0) {
+            for track in array(&target.session.document().manifest()["tracks"]) {
+                for clip in array(&track["midiClips"]) {
+                    if clip["clipSourceId"].as_u64() == Some(group)
+                        && !std::ptr::eq(clip, target.data)
+                    {
+                        check_duplicate_destinations(clip, &destinations)?;
+                    }
+                }
+            }
+        }
         self.note_copy = Some(PendingNoteCopy {
             before: target.session.stamp(),
-            index: notes.len(),
-            value,
+            original_ids: ids.to_vec(),
+            values,
+            focused,
         });
-        out.push(Command::DuplicateNote { note, start });
+        out.extend(commands);
         Ok(())
     }
 
@@ -1373,6 +1768,41 @@ fn source_length(target: SelectedClip<'_>) -> f64 {
         .max(MIN_LENGTH)
 }
 
+fn check_duplicate_destinations(
+    clip: &Value,
+    destinations: &[Vec<(f64, f64)>; 128],
+) -> Result<(), &'static str> {
+    let length =
+        midi_loop(clip).map_or_else(|| number(&clip["lengthBeats"], 0.0), |region| region.end);
+    if destinations
+        .iter()
+        .filter_map(|spans| spans.last())
+        .any(|&(_, end)| end > length + 1e-9)
+    {
+        return Err(DUPLICATE_OUTSIDE);
+    }
+    for note in array(&clip["notes"]) {
+        let pitch = number(&note["pitch"], 60.0).clamp(0.0, 127.0) as usize;
+        let spans = &destinations[pitch];
+        if spans.is_empty() {
+            continue;
+        }
+        let (start, length) = MidiNoteGeometry::start_and_length(note);
+        let (Some(start), Some(length)) = (start, length) else {
+            return Err("The destination has a note with invalid timing.");
+        };
+        let end = start + length;
+        if length <= 0.0 || !end.is_finite() {
+            return Err("The destination has a note with invalid timing.");
+        }
+        let index = spans.partition_point(|&(start, _)| start < end - 1e-9);
+        if index > 0 && spans[index - 1].1 > start + 1e-9 {
+            return Err(DUPLICATE_OVERLAP);
+        }
+    }
+    Ok(())
+}
+
 fn keep_pitch_visible(pitches: &PitchRows, top: usize, rows: usize, pitch: u8) -> usize {
     let row = pitches.near(pitch);
     top.min(row).max(row.saturating_sub(rows - 1))
@@ -1482,26 +1912,96 @@ fn consume(ui: &Ui, key: Key) -> bool {
     ui.input_mut(|input| input.consume_key(Modifiers::NONE, key))
 }
 
-fn duplicate_pressed(ui: &Ui) -> bool {
+fn shortcut_pressed(ui: &Ui, pattern: Modifiers, key: Key) -> bool {
+    take_key(ui, pattern, key, false)
+}
+
+fn roll_arrow(ui: &Ui, modifiers: Modifiers, key: Key) -> bool {
+    if !take_key(ui, modifiers, key, true) {
+        return false;
+    }
+    // egui queues directional focus navigation before the grid can consume the key.
+    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    true
+}
+
+fn take_key(ui: &Ui, pattern: Modifiers, key: Key, repeats: bool) -> bool {
     ui.input_mut(|input| {
         let mut pressed = false;
         input.events.retain(|event| {
             if let egui::Event::Key {
-                key: Key::D,
+                key: event_key,
                 pressed: true,
                 modifiers,
                 repeat,
                 ..
             } = event
-                && modifiers.matches_exact(Modifiers::COMMAND)
+                && *event_key == key
+                && modifiers.matches_exact(pattern)
             {
-                pressed |= !repeat;
+                pressed |= repeats || !repeat;
                 return false;
             }
             true
         });
         pressed
     })
+}
+
+fn paint_note_preview(painter: &egui::Painter, rect: Rect) {
+    painter.rect_filled(rect, 2.0, AMBER_WELL);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0, AMBER), StrokeKind::Inside);
+}
+
+fn group_note_delta(
+    notes: &[Note],
+    members: &[(NoteId, usize)],
+    clip_length: f64,
+    delta: f64,
+) -> f64 {
+    let mut earliest = f64::INFINITY;
+    let mut latest: f64 = 0.0;
+    for &(_, index) in members {
+        earliest = earliest.min(notes[index].start);
+        latest = latest.max(notes[index].end);
+    }
+    bounded_note_delta(earliest, latest, clip_length, delta)
+}
+
+fn bounded_note_delta(earliest: f64, latest: f64, length: f64, delta: f64) -> f64 {
+    // A trim can leave notes crossing either edge. Never reverse or enlarge a gesture.
+    let min = -earliest;
+    let max = length - latest;
+    if min > max {
+        return 0.0;
+    }
+    let bounded = delta.clamp(min, max);
+    if (delta.min(0.0)..=delta.max(0.0)).contains(&bounded) {
+        bounded
+    } else {
+        0.0
+    }
+}
+
+fn pitch_delta(
+    pitches: &PitchRows,
+    notes: &[Note],
+    members: &[(NoteId, usize)],
+    down: isize,
+) -> isize {
+    members.iter().fold(down, |delta, &(_, index)| {
+        let row = pitches.near(notes[index].pitch as u8) as isize;
+        delta.clamp(-row, pitches.len() as isize - 1 - row)
+    })
+}
+
+fn move_selected_notes(members: &[(NoteId, usize)], notes: &[Note], delta: f64) -> Command {
+    Command::MoveNotes {
+        moves: members
+            .iter()
+            .map(|&(id, index)| (id, notes[index].start + delta))
+            .collect(),
+    }
 }
 
 fn number(value: &Value, default: f64) -> f64 {
@@ -1554,6 +2054,8 @@ mod tests {
     use ndms_project::ProjectDocument;
     use ndms_session::ClipKind;
     use serde_json::json;
+
+    mod multiselect;
 
     fn fixture() -> (ProjectSession, Context) {
         let document = ProjectDocument::new();

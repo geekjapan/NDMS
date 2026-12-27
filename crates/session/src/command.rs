@@ -598,6 +598,10 @@ pub enum Command {
         note: NoteId,
         start: f64,
     },
+    /// Move notes in the given order within the current transaction.
+    MoveNotes {
+        moves: Vec<(NoteId, f64)>,
+    },
     DuplicateNote {
         note: NoteId,
         start: f64,
@@ -920,4 +924,22 @@ pub enum Command {
         expected_state: Option<String>,
         bytes: Vec<u8>,
     },
+}
+
+impl Command {
+    pub(crate) fn is_note_move(&self) -> bool {
+        matches!(self, Self::MoveNote { .. } | Self::MoveNotes { .. })
+    }
+}
+
+// A non-move command marks a boundary. Empty move batches contribute no steps.
+pub(crate) fn note_moves(commands: &[Command]) -> impl Iterator<Item = Option<(NoteId, f64)>> + '_ {
+    commands.iter().flat_map(|command| {
+        let (single, moves): (_, &[_]) = match command {
+            Command::MoveNote { note, start } => (Some(Some((*note, *start))), &[]),
+            Command::MoveNotes { moves } => (None, moves),
+            _ => (Some(None), &[]),
+        };
+        single.into_iter().chain(moves.iter().copied().map(Some))
+    })
 }

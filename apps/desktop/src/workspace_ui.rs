@@ -735,7 +735,10 @@ impl Desktop {
                     actions.push(Action::Seek(beat));
                 }
                 if !input.commands.is_empty() {
-                    actions.push(Action::Commands(input.commands));
+                    actions.push(Action::PanelCommands(
+                        workspace.session.stamp(),
+                        input.commands,
+                    ));
                 }
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);
@@ -816,7 +819,7 @@ impl Desktop {
                     self.playback.beat,
                 );
                 if !commands.is_empty() {
-                    actions.push(Action::Commands(commands));
+                    actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
                 }
             });
     }
@@ -838,7 +841,7 @@ impl Desktop {
             self.playback.beat,
         );
         if !commands.is_empty() {
-            actions.push(Action::Commands(commands));
+            actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
     }
 
@@ -2124,6 +2127,47 @@ mod tests {
             frame(&ctx, vec![click(entry)], &mut draw);
             assert!(matches!(actions.as_slice(), [Action::ToggleFullscreen]));
         }
+    }
+
+    #[test]
+    fn a_queued_clip_edit_cannot_overwrite_a_later_revision() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_offscreen(&ctx, false);
+        let mut app = Desktop::empty(None, vec![]);
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 1, "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": []}]}],
+            }))
+            .unwrap();
+        let mut workspace = Workspace::new(document, &ctx, false);
+        workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+        let stamp = workspace.session.stamp();
+        app.workspace = Some(workspace);
+        let mut actions = Vec::new();
+        let mut draw = |ctx: &Context| app.clip_dock(ctx, &mut actions);
+        let editor = frame(&ctx, vec![], &mut draw);
+        let click = egui::Event::AccessKitActionRequest(ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target: control(&editor, "Fold"),
+            data: None,
+        });
+        frame(&ctx, vec![click], draw);
+        assert_eq!(actions.len(), 1);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session
+            .apply(stamp, &[Command::SetTempo { bpm: 151.0 }])
+            .unwrap();
+        let changed = session.stamp();
+        app.dispatch(actions.pop().unwrap(), &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), changed);
+        assert!(
+            !session.document().manifest()["tracks"][0]["pianoFold"]
+                .as_bool()
+                .unwrap_or(false)
+        );
     }
 
     #[test]

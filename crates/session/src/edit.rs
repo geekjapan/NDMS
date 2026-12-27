@@ -4,9 +4,11 @@
 use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
+use std::iter::Peekable;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use crate::command::note_moves;
 use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
 use crate::{
     ClipId, ClipKind, Command, DeviceKind, ExpressionDimension, NoteId, SessionError, TrackId,
@@ -75,24 +77,31 @@ impl<'a> Candidate<'a> {
 
     pub fn apply_all(&mut self, mut commands: &[Command]) -> Result<(), SessionError> {
         while let Some((command, remaining)) = commands.split_first() {
-            if let [
-                Command::MoveNote { note, start },
-                Command::MoveNote { .. },
-                ..,
-            ] = commands
-            {
-                let (position, index) = self.note_position(*note)?;
-                let count = if source_id(self.clip(position)).is_ok_and(|group| group.is_none()) {
-                    self.move_note_run(position, index, commands)?
-                } else {
-                    self.move_note_at(position, index, *start)?;
-                    1
-                };
+            if command.is_note_move() && remaining.first().is_some_and(Command::is_note_move) {
+                let count = commands
+                    .iter()
+                    .position(|command| !command.is_note_move())
+                    .unwrap_or(commands.len());
+                self.move_notes(&commands[..count])?;
                 commands = &commands[count..];
-                continue;
+            } else {
+                self.apply(command)?;
+                commands = remaining;
             }
-            self.apply(command)?;
-            commands = remaining;
+        }
+        Ok(())
+    }
+
+    fn move_notes(&mut self, commands: &[Command]) -> Result<(), SessionError> {
+        let mut moves = note_moves(commands).flatten().peekable();
+        while let Some(&(note, start)) = moves.peek() {
+            let (position, index) = self.note_position(note)?;
+            if source_id(self.clip(position)).is_ok_and(|group| group.is_none()) {
+                self.move_note_run(position, index, &mut moves)?;
+            } else {
+                self.move_note_at(position, index, start)?;
+                moves.next();
+            }
         }
         Ok(())
     }
@@ -101,8 +110,8 @@ impl<'a> Candidate<'a> {
         &mut self,
         position: ClipPosition,
         first_index: usize,
-        commands: &[Command],
-    ) -> Result<usize, SessionError> {
+        moves: &mut Peekable<impl Iterator<Item = (NoteId, f64)>>,
+    ) -> Result<(), SessionError> {
         let note_ids = &self.ids.clip(position).notes;
         let track = list(&mut self.manifest, "tracks")?
             .get_mut(position.track)
@@ -111,29 +120,24 @@ impl<'a> Candidate<'a> {
             .get_mut(position.index)
             .ok_or(SessionError::MalformedField("midiClips"))?;
         let notes = list(clip, "notes")?;
-        let mut processed = 0;
         let mut index = first_index;
-        for command in commands {
-            let Command::MoveNote { note, start } = command else {
-                break;
-            };
-            if processed != 0 {
-                if note_ids.get(index + 1) == Some(note) {
-                    index += 1;
-                } else if let Ok(found) = note_ids.binary_search(note) {
-                    index = found;
-                } else {
+        while let Some(&(note, start)) = moves.peek() {
+            if note_ids.get(index + 1) == Some(&note) {
+                index += 1;
+            } else if note_ids.get(index) != Some(&note) {
+                let Ok(found) = note_ids.binary_search(&note) else {
                     break;
-                }
+                };
+                index = found;
             }
             let target = notes
                 .get_mut(index)
                 .ok_or(SessionError::MalformedField("notes"))?;
-            validate_note_move(target, *start)?;
-            set_number(target, "start", *start, 0.)?;
-            processed += 1;
+            validate_note_move(target, start)?;
+            set_number(target, "start", start, 0.)?;
+            moves.next();
         }
-        Ok(processed)
+        Ok(())
     }
 
     fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
@@ -431,6 +435,7 @@ impl<'a> Candidate<'a> {
                 let (position, index) = self.note_position(*note)?;
                 self.move_note_at(position, index, *start)?;
             }
+            MoveNotes { .. } => self.move_notes(std::slice::from_ref(command))?,
             DuplicateNote { note, start } => {
                 let (position, index) = self.note_position(*note)?;
                 validate_span(*start, note_length(&self.clip(position)["notes"][index])?)?;
@@ -1222,10 +1227,14 @@ pub(crate) fn unchanged_note_moves(
     ids: &Identities,
     commands: &[Command],
 ) -> bool {
-    let Some(Command::MoveNote { note, .. }) = commands.first() else {
+    let mut moves = note_moves(commands).peekable();
+    let Some(first) = moves.peek() else {
+        return true;
+    };
+    let Some((note, _)) = *first else {
         return false;
     };
-    let Some((position, mut index)) = ids.note_position(*note) else {
+    let Some((position, mut index)) = ids.note_position(note) else {
         return false;
     };
     let clip = &manifest["tracks"][position.track]["midiClips"][position.index];
@@ -1235,15 +1244,15 @@ pub(crate) fn unchanged_note_moves(
     let notes = items(&clip["notes"]);
     let note_ids = &ids.clip(position).notes;
 
-    for (ordinal, command) in commands.iter().enumerate() {
-        let Command::MoveNote { note, start } = command else {
+    for (ordinal, command) in moves.enumerate() {
+        let Some((note, start)) = command else {
             return false;
         };
         if ordinal != 0 {
-            if note_ids.get(index + 1) == Some(note) {
+            if note_ids.get(index + 1) == Some(&note) {
                 index += 1;
-            } else if note_ids.get(index) != Some(note) {
-                let Ok(found) = note_ids.binary_search(note) else {
+            } else if note_ids.get(index) != Some(&note) {
+                let Ok(found) = note_ids.binary_search(&note) else {
                     return false;
                 };
                 index = found;
@@ -1253,8 +1262,8 @@ pub(crate) fn unchanged_note_moves(
             return false;
         };
         // An absent start defaults to zero. An explicit null is replaced by the edit.
-        if note.get("start").map_or(Some(0.), Value::as_f64) != Some(*start)
-            || validate_note_move(note, *start).is_err()
+        if note.get("start").map_or(Some(0.), Value::as_f64) != Some(start)
+            || validate_note_move(note, start).is_err()
         {
             return false;
         }

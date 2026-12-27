@@ -90,15 +90,21 @@ fn main() -> Result<()> {
                 let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
                 let t = Instant::now();
                 #[cfg(not(feature = "raw-note-view"))]
-                let ids = session.note_ids(clip).unwrap();
+                let commands = {
+                    let ids = session.note_ids(clip).unwrap();
+                    let moves = read_notes(&session)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (_, start, _, _))| (ids[index], start + 1.0))
+                        .collect();
+                    [Command::MoveNotes { moves }]
+                };
+                #[cfg(feature = "raw-note-view")]
                 let commands: Vec<_> = read_notes(&session)
                     .into_iter()
                     .enumerate()
                     .map(|(index, (_, start, _, _))| Command::MoveNote {
-                        #[cfg(feature = "raw-note-view")]
                         note: session.note_id(clip, index).unwrap(),
-                        #[cfg(not(feature = "raw-note-view"))]
-                        note: ids[index],
                         start: start + 1.0,
                     })
                     .collect();

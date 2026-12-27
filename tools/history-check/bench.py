@@ -146,6 +146,7 @@ def build(args):
         "original_probe_sha256": digest(original_dll),
         "rust": frozen,
         "rust_probe_sha256": digest(rust_binary),
+        "rust_move_command": "MoveNote" if args.raw_note_view else "MoveNotes",
         "rust_note_preparation": "manifest" if args.raw_note_view else "arrangement_midi_note_values",
         "rust_note_readback": "manifest" if args.raw_note_view or args.raw_after_edit else "arrangement_midi_note_values",
         "rust_probe_cargo_lock_sha256": digest(rust / "Cargo.lock"),

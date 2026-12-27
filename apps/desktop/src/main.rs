@@ -1292,6 +1292,14 @@ impl Desktop {
         }
     }
 
+    fn reject_duplicate(&mut self, commands: &[Command]) {
+        if matches!(commands.first(), Some(Command::DuplicateNote { .. }))
+            && let Some(workspace) = &mut self.workspace
+        {
+            workspace.editor.reject_duplicate();
+        }
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
         if self.recording.slot_indicator().is_some()
             && matches!(action, Action::Stop | Action::PlayStop)
@@ -1324,6 +1332,9 @@ impl Desktop {
                     | Action::StartMcp
             )
         {
+            if let Action::PanelCommands(_, commands) = &action {
+                self.reject_duplicate(commands);
+            }
             self.status("Finish recording before changing the project or transport.");
             return;
         }
@@ -1570,7 +1581,15 @@ impl Desktop {
             }
             Action::PanelCommands(stamp, commands) => {
                 if !commands.is_empty() {
-                    self.edit(ctx, |session| session.apply_manual(stamp, &commands));
+                    let mut accepted = false;
+                    self.edit(ctx, |session| {
+                        let result = session.apply_manual(stamp, &commands);
+                        accepted = result.is_ok();
+                        result
+                    });
+                    if !accepted {
+                        self.reject_duplicate(&commands);
+                    }
                 }
             }
             Action::DeviceEditorEdit(edit) => {
