@@ -7,6 +7,8 @@ use ndms_media::Audio;
 
 use super::jobs::{self, Operation, Output};
 
+mod workflow;
+
 pub(super) fn tone(path: &Path, frequency: f64, length: f64) -> Audio {
     let sample_rate = 44_100;
     let frames = (0..(length * f64::from(sample_rate)) as usize)

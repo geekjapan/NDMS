@@ -62,26 +62,23 @@ impl Frozen {
         })
     }
 
-    pub(super) fn retain_audio_timing(&mut self, bpm: f64, source: Option<&Mapping>) {
-        if self
-            .mapping
-            .as_ref()
-            .is_some_and(|timing| timing.playback.is_some())
+    pub(super) fn retained_mapping(&self, bpm: f64, source: Option<&Mapping>) -> Arc<Mapping> {
+        if let Some(mapping) = &self.mapping
+            && mapping.playback.is_some()
         {
-            return;
+            return Arc::clone(mapping);
         }
-        let timing = self.mapping.get_or_insert_with(|| {
-            Arc::new(Mapping {
-                rate: f64::from(self.audio.sample_rate),
-                start: 0.0,
-                capture: Vec::new(),
-                playback: None,
-            })
+        let mut timing = self.mapping.as_deref().cloned().unwrap_or(Mapping {
+            rate: f64::from(self.audio.sample_rate),
+            start: 0.0,
+            capture: Vec::new(),
+            playback: None,
         });
-        Arc::make_mut(timing).playback = Some(Playback {
+        timing.playback = Some(Playback {
             bpm,
             points: source.map_or_else(Vec::new, |source| source.capture.clone()),
         });
+        Arc::new(timing)
     }
 
     pub(super) fn size(&self) -> Option<i32> {

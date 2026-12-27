@@ -144,7 +144,7 @@ impl ScriptPanel {
         if let Some(watch) = &mut self.watch {
             watch.observe(ctx, transport.playing, transport.position_beats);
         }
-        self.poll(session, ctx);
+        self.poll_run(session, ctx, transport);
         if self.pending.is_none()
             && let Some(watch) = &mut self.watch
             && let Some(event) = watch.next.take()

@@ -251,11 +251,11 @@ impl Edit {
                 engine.sample_rate(),
                 self.flat_bpm,
             )?;
-            Some((tracks, playback))
+            Some(engine.freeze.retained_timing(&tracks, playback))
         } else {
             None
         };
-        engine.edit_manifest(move |manifest| {
+        engine.update_manifest_with_timing(true, frozen, move |manifest| {
             if manifest["master"].is_null() {
                 manifest["master"] = json!({});
             }
@@ -283,11 +283,7 @@ impl Edit {
                 }
             }
             Ok(())
-        })?;
-        if let Some((tracks, playback)) = frozen {
-            engine.freeze.retain_mapped_audio_timing(&tracks, playback);
-        }
-        Ok(())
+        })
     }
 }
 
@@ -604,4 +600,45 @@ pub unsafe extern "C" fn nota_tempo_mapping_points(
         }
         count as i32
     })
+}
+
+#[test]
+fn undo_and_redo_restore_the_frozen_clock_with_the_tempo_lane() {
+    use crate::freeze::{nota_track_freeze_get_state, nota_track_freeze_set_state};
+    use crate::history::{nota_engine_redo, nota_engine_undo};
+
+    let handle = crate::nota_engine_create();
+    let track = crate::nota_engine_add_audio_track(handle);
+    assert!(track > 0);
+    let mut blob = Vec::from(24_000f64.to_ne_bytes());
+    blob.extend(1_i64.to_ne_bytes());
+    blob.extend(0.5_f32.to_ne_bytes());
+    blob.extend(0.25_f32.to_ne_bytes());
+    unsafe { nota_track_freeze_set_state(handle, track, blob.as_ptr(), blob.len() as i32) };
+    let state = || {
+        let mut bytes = [0; 256];
+        let size = unsafe {
+            nota_track_freeze_get_state(handle, track, bytes.as_mut_ptr(), bytes.len() as i32)
+        };
+        bytes[..size as usize].to_vec()
+    };
+    assert_eq!(state(), blob);
+    let mapping = nota_tempo_mapping_begin(handle, 1.0);
+    assert_ne!(mapping, 0);
+    let mut preview = std::mem::MaybeUninit::uninit();
+    assert_eq!(
+        unsafe { nota_tempo_mapping_preview(handle, mapping, 0.75, preview.as_mut_ptr()) },
+        NotaResult::Ok
+    );
+    assert_eq!(
+        nota_tempo_mapping_finish(handle, mapping, 1),
+        NotaResult::Ok
+    );
+    let mapped = state();
+    assert_eq!(&mapped[16..20], b"FTM3");
+    assert_eq!(nota_engine_undo(handle), NotaResult::Ok);
+    assert_eq!(state(), blob);
+    assert_eq!(nota_engine_redo(handle), NotaResult::Ok);
+    assert_eq!(state(), mapped);
+    crate::nota_engine_destroy(handle);
 }

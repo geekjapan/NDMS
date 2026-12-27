@@ -246,3 +246,7 @@ fn sample_desktop(classic: bool, surface: ThemePreviewSurface) -> Desktop {
     }
     desktop
 }
+
+#[cfg(test)]
+#[path = "offscreen/appearance_tests.rs"]
+mod appearance_tests;

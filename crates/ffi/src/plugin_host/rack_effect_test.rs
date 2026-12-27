@@ -310,14 +310,11 @@ fn approved_rack_effect_executes_root_and_nested_and_restores_project_state() {
 #[test]
 #[ignore = "requires the explicitly selected synthetic NDMS gain and note VST3 fixtures and worker"]
 fn approved_rack_plugins_render_and_release_through_the_live_callback() {
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use ndms_io::OutputConfig;
     use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
     use ndms_realtime::GraphStamp;
-
-    use crate::runtime::{GraphSources, HostedSources};
 
     const NOTE_ID: &CStr = c"vst3:4e444d53544553544e4f544556335431";
     let fixture =
@@ -422,18 +419,9 @@ fn approved_rack_plugins_render_and_release_through_the_live_callback() {
                 latency_frames: None,
                 sample_format: "f32".into(),
             };
-            let mut sources = GraphSources {
-                document: &document,
-                overrides: &BTreeMap::new(),
-                warp_build: &engine.warp_build,
-                track_ids: &engine.ordered_track_ids(),
-                hosted: Some(HostedSources {
-                    runtime: &mut engine.hosted,
-                    routing: &engine.routing_identities,
-                    custom: &engine.custom.programs,
-                    incompatible: false,
-                }),
-            };
+            let track_ids = engine.ordered_track_ids();
+            let overrides = Default::default();
+            let (_, mut sources) = engine.graph_sources(&document, &overrides, &track_ids);
             graph = Some(sources.prepare(&config).map(|(renderer, _)| renderer));
         });
         graph.unwrap()

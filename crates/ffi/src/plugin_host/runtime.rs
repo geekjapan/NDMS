@@ -28,6 +28,7 @@ use ndms_project::ProjectDocument;
 use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress, links::LinkOwner};
 use serde_json::{Value, json};
 
+use crate::freeze::FreezeState;
 use crate::plugin_editor::{self, EditorLease};
 use crate::state::{Engine, MASTER_TRACK_ID};
 use crate::tracks::identity::RoutingIdentities;
@@ -443,6 +444,10 @@ fn instrument_rack_keys<'a>(
         })
 }
 
+fn needs_host(node: NodeId, tracks: &[i32], freeze: &FreezeState) -> bool {
+    !matches!(node, NodeId::Track(i) if freeze.contains(tracks[i]))
+}
+
 fn keys(
     doc: &ProjectDocument,
     routing: &RoutingIdentities,
@@ -542,20 +547,22 @@ impl Runtime {
         document: &ProjectDocument,
         routing: &RoutingIdentities,
         tracks: &[i32],
+        freeze: Option<&FreezeState>,
     ) -> bool {
+        let playing = |node| freeze.is_none_or(|state| needs_host(node, tracks, state));
         keys(document, routing, tracks).any(|(id, node, index)| {
-            self.nodes.get(&id).is_some_and(|instance| {
-                instance
-                    .source
-                    .matches(slot(document.manifest(), node, index))
-            })
+            playing(node)
+                && self.nodes.get(&id).is_some_and(|instance| {
+                    instance
+                        .source
+                        .matches(slot(document.manifest(), node, index))
+                })
         }) || self
             .rack_effect_ids()
-            .any(|id| rack_keys(routing, tracks, &id.to_string()).next().is_some())
+            .any(|id| rack_keys(routing, tracks, &id.to_string()).any(|(node, ..)| playing(node)))
             || self.rack_instrument.id().is_some_and(|id| {
                 instrument_rack_keys(routing, tracks, &id.to_string())
-                    .next()
-                    .is_some()
+                    .any(|(i, ..)| playing(NodeId::Track(i)))
             })
     }
 
@@ -611,6 +618,7 @@ impl Runtime {
         document: &ProjectDocument,
         routing: &RoutingIdentities,
         tracks: &[i32],
+        freeze: &FreezeState,
         mut prepare: impl FnMut(
             usize,
             HostedInstrumentAddress,
@@ -624,8 +632,9 @@ impl Runtime {
         let plugin_id = id.to_string();
         let mut output = Vec::new();
         for (track, host, chain) in instrument_rack_keys(routing, tracks, &plugin_id) {
-            if document.manifest()["tracks"][track]["instrument"]["bypassed"].as_bool()
-                == Some(true)
+            if freeze.contains(tracks[track])
+                || document.manifest()["tracks"][track]["instrument"]["bypassed"].as_bool()
+                    == Some(true)
             {
                 continue;
             }
@@ -848,7 +857,7 @@ impl Runtime {
         Ok(effects)
     }
 
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.offline = None;
     }
 
@@ -1059,28 +1068,26 @@ impl Runtime {
         clippy::too_many_arguments,
         reason = "offline render boundary carries the current project, clock and routing snapshot"
     )]
-    pub(crate) fn render(
+    pub(crate) fn offline_renderer(
         &mut self,
         document: &ProjectDocument,
         rate: u32,
-        frame: u64,
         revision: u64,
         custom: &CustomPrograms,
         routing: &RoutingIdentities,
         tracks: &[i32],
-        out: &mut [[f32; 2]],
-    ) -> Result<Option<u64>, NotaResult> {
-        let current = keys(document, routing, tracks).collect::<Vec<_>>();
-        let managed = current
-            .iter()
+        freeze: &FreezeState,
+    ) -> Result<Option<&mut HostedOfflineRenderer>, NotaResult> {
+        let playing = |node| needs_host(node, tracks, freeze);
+        let managed = keys(document, routing, tracks)
             .filter(|(id, node, index)| {
-                self.nodes.get(id).is_some_and(|instance| {
-                    instance
-                        .source
-                        .matches(slot(document.manifest(), *node, *index))
-                })
+                playing(*node)
+                    && self.nodes.get(id).is_some_and(|instance| {
+                        instance
+                            .source
+                            .matches(slot(document.manifest(), *node, *index))
+                    })
             })
-            .copied()
             .collect::<Vec<_>>();
         let effect_ids = self
             .rack_effect_ids()
@@ -1089,12 +1096,12 @@ impl Runtime {
         let mut effect_keys = effect_ids
             .iter()
             .flat_map(|id| rack_keys(routing, tracks, id))
+            .filter(|(node, ..)| playing(*node))
             .peekable();
         let has_rack = effect_keys.peek().is_some();
         let has_instruments = self.rack_instrument.id().is_some_and(|id| {
             instrument_rack_keys(routing, tracks, &id.to_string())
-                .next()
-                .is_some()
+                .any(|(index, ..)| !freeze.contains(tracks[index]))
         });
         if managed.is_empty() && !has_rack && !has_instruments {
             self.invalidate();
@@ -1166,20 +1173,22 @@ impl Runtime {
                 &document,
                 routing,
                 tracks,
+                freeze,
                 |track, address, id, bytes| {
                     let plugin = self.open_rack_instrument(id, rate, bytes)?;
                     PreparedOfflineRackInstrument::new(track, address, plugin)
                         .map_err(|_| NotaResult::InvalidArg)
                 },
             )?;
-            let renderer = HostedOfflineRenderer::prepare_with_rack_plugins(
+            let frozen = freeze.for_mix(&document, rate, tracks)?;
+            let renderer = HostedOfflineRenderer::prepare_with_frozen(
                 &document,
                 rate,
                 inserts,
-                rack_effects,
-                rack_instruments,
+                (rack_effects, rack_instruments),
                 custom,
                 StreamingPolicy::Memory,
+                frozen,
             )
             .map_err(|_| NotaResult::InvalidArg)?;
             self.offline = Some(Offline {
@@ -1188,16 +1197,7 @@ impl Runtime {
                 rate,
             });
         }
-        let render = &mut self
-            .offline
-            .as_mut()
-            .expect("prepared offline host")
-            .renderer;
-        if render.position() != frame {
-            render.seek(frame).map_err(|_| NotaResult::Unknown)?;
-        }
-        render.process(out).map_err(|_| NotaResult::Unknown)?;
-        Ok(Some(render.position()))
+        Ok(self.offline.as_mut().map(|cache| &mut cache.renderer))
     }
 }
 
@@ -1512,7 +1512,12 @@ pub unsafe extern "C" fn ndms_pluginhost_allow_stock_au(
         if worker.is_null()
             || engine.runtime.running()
             || engine.hosted.has_nodes()
-            || engine.hosted_nodes_active()
+            || engine.hosted.has_current_nodes(
+                engine.document(),
+                &engine.routing_identities,
+                &engine.ordered_track_ids(),
+                None,
+            )
         {
             return Err(NotaResult::InvalidArg);
         }
@@ -1872,3 +1877,6 @@ pub extern "C" fn nota_plugin_editor_is_open(
         )
     })
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod stock_freeze_test;

@@ -2008,6 +2008,7 @@ impl Desktop {
         let prior_actions = actions.len();
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
+        let project_control_focused = workspace_ui::project_control_focused(ctx);
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -2041,7 +2042,9 @@ impl Desktop {
                 if self.view == View::Arrangement && shortcuts.consume(input, Consolidate) {
                     actions.push(Action::ConsolidateClips);
                 }
-                if shortcuts.consume(input, Play) {
+                if !(project_control_focused && input.key_pressed(egui::Key::Space))
+                    && shortcuts.consume(input, Play)
+                {
                     actions.push(Action::PlayStop);
                 }
                 if shortcuts.consume(input, ZoomOut) {

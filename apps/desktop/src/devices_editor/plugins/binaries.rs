@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Context, Ui};
-use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginDescriptor, PluginId, StagedBinary};
+use ndms_plugins::{
+    ApprovedBinary, BinaryFormat, PluginDescriptor, PluginError, PluginId, StagedBinary,
+};
 use ndms_session::{Command, ProjectSession, TrackId};
 
 use super::{POLL, WORKER_TIMEOUT, worker};
@@ -21,9 +24,9 @@ pub(super) struct BinaryInspector {
     candidate: Option<(BinarySelection, StagedBinary)>,
     confirmed: bool,
     approval_revision: u64,
-    scanner: Option<(BinarySelection, Receiver<ScanResult>)>,
+    scanner: Option<(BinarySelection, String, Receiver<ScanResult>)>,
     approved: HashMap<PluginId, (PluginDescriptor, ApprovedBinary)>,
-    notice: Option<(TrackId, String)>,
+    notice: Option<(BinarySelection, String)>,
 }
 
 impl BinaryInspector {
@@ -55,13 +58,13 @@ impl BinaryInspector {
             Ok(_) => {
                 self.candidate = None;
                 self.notice = Some((
-                    request.track,
+                    request,
                     "The selected binary has a different format.".into(),
                 ));
             }
             Err(error) => {
                 self.candidate = None;
-                self.notice = Some((request.track, error));
+                self.notice = Some((request, error));
             }
         }
     }
@@ -92,6 +95,15 @@ impl BinaryInspector {
     }
 
     pub(super) fn poll(&mut self, ctx: &Context, session: Option<&ProjectSession>) {
+        self.poll_with_worker(ctx, session, || worker("ndms-plugin-scan"));
+    }
+
+    fn poll_with_worker(
+        &mut self,
+        ctx: &Context,
+        session: Option<&ProjectSession>,
+        resolve_worker: impl FnOnce() -> Result<PathBuf, String>,
+    ) {
         let generation = session.map(|session| session.stamp().generation);
         if self.generation != generation {
             *self = Self {
@@ -111,12 +123,20 @@ impl BinaryInspector {
         if std::mem::take(&mut self.confirmed)
             && let Some((request, candidate)) = self.candidate.take()
         {
-            match scan(candidate, request.expected) {
-                Ok(receiver) => self.scanner = Some((request, receiver)),
-                Err(error) => self.notice = Some((request.track, error)),
+            let name = candidate
+                .source_path()
+                .file_name()
+                .expect("staged binary has a file name")
+                .to_string_lossy()
+                .into_owned();
+            match resolve_worker().and_then(|path| scan(path, candidate, request.expected)) {
+                Ok(receiver) => self.scanner = Some((request, name, receiver)),
+                Err(error) => {
+                    self.notice = Some((request, format!("Could not scan {name}. {error}")))
+                }
             }
         }
-        if let Some((request, receiver)) = self.scanner.as_ref() {
+        if let Some((request, name, receiver)) = self.scanner.as_ref() {
             let request = *request;
             let result = match receiver.try_recv() {
                 Ok(result) => result,
@@ -126,12 +146,15 @@ impl BinaryInspector {
                 }
                 Err(TryRecvError::Disconnected) => Err("The binary scanner stopped.".into()),
             };
+            let result = result.map_err(|error| format!("Could not scan {name}. {error}"));
             self.scanner = None;
-            if !session.is_some_and(|session| matches_selection(session, request)) {
+            let Some(session) =
+                session.filter(|session| session.track_index(request.track).is_some())
+            else {
                 return;
-            }
+            };
             match result {
-                Ok((binary, descriptors)) => {
+                Ok((binary, descriptors)) if matches_selection(session, request) => {
                     self.approval_revision += 1;
                     for descriptor in descriptors {
                         self.approved
@@ -139,7 +162,8 @@ impl BinaryInspector {
                     }
                     self.notice = None;
                 }
-                Err(error) => self.notice = Some((request.track, error)),
+                Ok(_) => {}
+                Err(error) => self.notice = Some((request, error)),
             }
         }
     }
@@ -177,16 +201,19 @@ impl BinaryInspector {
                         .on_disabled_hover_text("Choose an empty instrument track first.")
                         .clicked()
                     {
-                        commands.push(Command::InsertHostedInstrument {
+                        commands.push(Command::InsertNamedHostedPlugin {
                             track,
+                            index: None,
                             plugin_id: plugin.id,
+                            name: plugin.name.clone(),
                         });
                     }
                 } else if ui.button(format!("Add {}", plugin.name)).clicked() {
-                    commands.push(Command::InsertHostedPlugin {
+                    commands.push(Command::InsertNamedHostedPlugin {
                         track,
-                        index,
+                        index: Some(index),
                         plugin_id: plugin.id,
+                        name: plugin.name.clone(),
                     });
                 }
             }
@@ -279,14 +306,14 @@ impl BinaryInspector {
         if self
             .scanner
             .as_ref()
-            .is_some_and(|(request, _)| request.track == track && request.expected == expected)
+            .is_some_and(|(request, _, _)| request.track == track && request.expected == expected)
         {
             ui.spinner();
         }
         if let Some((_, error)) = self
             .notice
             .as_ref()
-            .filter(|(selected, _)| *selected == track)
+            .filter(|(request, _)| request.track == track && request.expected == expected)
         {
             ui.label(egui::RichText::new(error).color(theme::WARNING));
         }
@@ -298,6 +325,7 @@ fn matches_selection(session: &ProjectSession, request: BinarySelection) -> bool
 }
 
 fn scan(
+    path: PathBuf,
     candidate: StagedBinary,
     expected: Option<PluginId>,
 ) -> Result<Receiver<ScanResult>, String> {
@@ -306,9 +334,12 @@ fn scan(
         .name("ndms-approved-plugin-scan".into())
         .spawn(move || {
             let binary = candidate.approve();
-            let result = worker("ndms-plugin-scan").and_then(|path| {
+            let result = (|| {
                 let mut descriptors = ndms_plugins::scan_binary(&path, &binary, WORKER_TIMEOUT)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| match error {
+                        PluginError::Timeout | PluginError::WorkerExit(_) => error.to_string(),
+                        _ => "The scanner could not read the selected plug-in.".into(),
+                    })?;
                 if let Some(id) = expected {
                     descriptors.retain(|plugin| plugin.id == id);
                 }
@@ -321,7 +352,7 @@ fn scan(
                     .into());
                 }
                 Ok((binary, descriptors))
-            });
+            })();
             let _ = sender.send(result);
         })
         .map_err(|error| error.to_string())?;
@@ -333,6 +364,112 @@ mod tests {
     use super::*;
     use ndms_project::ProjectDocument;
     use ndms_session::TrackKind;
+
+    #[test]
+    #[ignore = "requires the self-built NDMS scanner, Unicode VST3 fixture, and unresponsive worker"]
+    fn unicode_rescans_keep_one_catalog_entry_and_timeout_keeps_editor_usable() {
+        use crate::devices_editor::{
+            DeviceEditor,
+            tests::{find_text_position, frame, test_context, text_position},
+        };
+        use std::{path::Path, thread, time::Instant};
+
+        let scanner = PathBuf::from(std::env::var_os("NDMS_TEST_SCANNER").unwrap());
+        let stalled = PathBuf::from(std::env::var_os("NDMS_TEST_STALLED_SCANNER").unwrap());
+        let fixture = PathBuf::from(std::env::var_os("NDMS_TEST_VST3_FIXTURE").unwrap());
+        let filename = fixture.file_name().unwrap().to_str().unwrap();
+        assert!(!filename.is_ascii());
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Scan fixture".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        editor.poll_plugin(&ctx, Some(&session));
+        let click = |editor: &mut DeviceEditor, session: &ProjectSession, label: &str| {
+            let (shapes, _) = frame(&ctx, editor, session, track, None);
+            frame(
+                &ctx,
+                editor,
+                session,
+                track,
+                Some(text_position(&shapes, label)),
+            )
+            .1
+        };
+        click(&mut editor, &session, "VST plug-ins");
+        let start = |editor: &mut DeviceEditor, session: &ProjectSession, worker: &Path| {
+            click(editor, session, "Choose VST3 bundle…");
+            let request = editor.take_binary_selection_request().unwrap();
+            editor.set_binary_candidate(
+                request,
+                StagedBinary::stage(request.format, &fixture).map_err(|error| error.to_string()),
+                Some(session),
+            );
+            click(editor, session, "Approve and scan");
+            editor
+                .plugins
+                .binaries
+                .poll_with_worker(&ctx, Some(session), || Ok(worker.to_owned()));
+        };
+        let finish = |editor: &mut DeviceEditor, session: &ProjectSession| {
+            let deadline = Instant::now() + WORKER_TIMEOUT * 2;
+            while editor.plugins.binaries.scanner.is_some() {
+                assert!(Instant::now() < deadline, "scan did not complete");
+                editor.poll_plugin(&ctx, Some(session));
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let id = "vst3:4e444d53544553544741494e56335431"
+            .parse::<PluginId>()
+            .unwrap();
+        for _ in 0..2 {
+            start(&mut editor, &session, &scanner);
+            finish(&mut editor, &session);
+            let catalog = editor
+                .plugins
+                .binaries
+                .mcp_catalog(session.stamp().generation);
+            assert_eq!(catalog.len(), 1);
+            let commands = click(&mut editor, &session, "Add NDMS VST3 Gain");
+            assert!(matches!(commands.as_slice(),
+                [Command::InsertNamedHostedPlugin { plugin_id, .. }] if *plugin_id == id
+            ));
+        }
+        let commands = click(&mut editor, &session, "Add NDMS VST3 Gain");
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][0]["pluginName"],
+            "NDMS VST3 Gain"
+        );
+
+        start(&mut editor, &session, &stalled);
+        click(&mut editor, &session, "Add audio effect");
+        let commands = click(&mut editor, &session, "Compressor");
+        assert_eq!(commands.len(), 1);
+        session.apply(session.stamp(), &commands).unwrap();
+        finish(&mut editor, &session);
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        assert!(
+            find_text_position(
+                &shapes,
+                &format!("Could not scan {filename}. plugin worker timed out"),
+            )
+            .is_some()
+        );
+        let commands = click(&mut editor, &session, "Add NDMS VST3 Gain");
+        assert!(matches!(commands.as_slice(),
+            [Command::InsertNamedHostedPlugin { plugin_id, .. }] if *plugin_id == id
+        ));
+    }
 
     #[test]
     fn staging_a_file_never_starts_scanning_and_stale_selection_is_discarded() {

@@ -26,10 +26,20 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("throws", &[]),
 ];
 """, encoding="utf-8")
+            (source / "sample_info").mkdir()
+            (source / "sample_info/library.rs").write_text("""
+pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("search_samples", &["text"]),
+    ("get_sample_info", &["path"]),
+];
+""", encoding="utf-8")
             (source / "worker.rs").write_text("""
 let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
 let history_shared = state.local_run && state.project.shared_versions.is_some();
-let reads: Vec<_> = READ_OPERATIONS.iter().filter(|(name, _)| history_shared || *name != "list_versions").collect();
+let samples_available = sample_catalog.is_some();
+let sample_operations = if samples_available { project_samples::READ_OPERATIONS } else { &[] };
+let reads: Vec<_> = READ_OPERATIONS.iter().filter(|(name, _)| history_shared || *name != "list_versions")
+    .chain(sample_operations).collect();
 let operations = serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))?;
 commands.set("historyShared", history_shared)?;
 prepare.call((ctx.json_parse(operations)?,))?;
@@ -42,6 +52,10 @@ for (const [operation, fields] of [...edits, ...destructive]) {
 nota.read = getRead;
 if (historyShared) {
   nota.list_versions = () => reference('list_versions', {});
+}
+if (reads.some(([name]) => name === 'search_samples')) {
+  nota.search_samples = args => reference('search_samples', args ?? {});
+  nota.get_sample_info = args => reference('get_sample_info', args);
 }
 nota.throws = () => {
   throw new Error('unsupported');
@@ -59,14 +73,16 @@ Object.assign(globalThis, {
         nota = {
             name: {"kind": kind} for name, kind in (
                 ("edit", "change"), ("remove", "destroy"), ("read", "read"), ("advertised_only", "read"),
+                ("search_samples", "read"), ("get_sample_info", "read"),
                 ("list_versions", "read"), ("throws", "read"), ("list", "helper"), ("describe", "helper"),
             )
         }
         self.assertEqual(ndms["list_versions"]["requires"], "local run with shared version history")
+        self.assertEqual(ndms["get_sample_info"]["requires"], "local run with project sample metadata")
         self.assertEqual(helpers, {"tool", "percent"})
         self.assertEqual(advertised, {"advertised_only"})
         self.assertEqual(compare(nota, ndms, unsupported), {
-            "name_matches": ["edit", "list", "list_versions", "read", "remove"],
+            "name_matches": ["edit", "get_sample_info", "list", "list_versions", "read", "remove", "search_samples"],
             "missing_from_ndms": ["advertised_only", "describe"],
             "ndms_only": [],
             "ndms_unsupported_stubs": ["throws"],

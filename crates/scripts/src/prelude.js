@@ -43,6 +43,8 @@
     nota.list_versions = () => reference('list_versions', {});
   }
   nota.list_midi_output_roles = () => reference('list_midi_output_roles', {});
+  nota.get_external_midi = args => reference('get_external_midi', args);
+  nota.get_midi_routes = args => reference('get_midi_routes', args ?? {});
   nota.get_group_link = args => getTrackFlag(args, true);
   nota.get_piano_fold = args => getTrackFlag(args, false);
   nota.get_track_input = args => getTrackInput('get_track_input', args);
@@ -80,6 +82,10 @@
   nota.get_twin_pattern = getTwinPattern;
   nota.get_sampler_info = args => getSampleInfo('get_sampler_info', args);
   nota.get_grain_info = args => getSampleInfo('get_grain_info', args);
+  if (reads.some(([name]) => name === 'search_samples')) {
+    nota.search_samples = args => reference('search_samples', args ?? {});
+    nota.get_sample_info = args => reference('get_sample_info', args);
+  }
   nota.get_rhythm = args => getRhythm('get_rhythm', args);
   nota.get_rhythm_macros = args => getRhythm('get_rhythm_macros', args);
   nota.get_rhythm_voice_fx = args => getRhythm('get_rhythm_voice_fx', args);

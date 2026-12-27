@@ -710,6 +710,17 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
+        self.pump_with_audition(ctx, session, selected_track, start_beat, Audition::pump)
+    }
+
+    fn pump_with_audition(
+        &mut self,
+        ctx: &Context,
+        session: &mut ProjectSession,
+        selected_track: Option<TrackId>,
+        start_beat: f64,
+        pump_audition: impl FnOnce(&mut Audition, &Context) -> Result<bool, String>,
+    ) -> Result<bool, String> {
         let (mut changed, preset_saved) =
             self.presets.pump(session, &mut self.preferences.presets)?;
         self.dirty |= preset_saved;
@@ -849,7 +860,7 @@ impl BrowserState {
             }
         }
         if let Some(audition) = &mut self.audition {
-            match audition.pump(ctx) {
+            match pump_audition(audition, ctx) {
                 Ok(true) => (),
                 Ok(false) => {
                     self.audition = None;
@@ -1396,116 +1407,193 @@ mod tests {
         assert!(!replacement.can_undo());
     }
 
+    fn desktop_frame(
+        ctx: &Context,
+        desktop: &mut crate::Desktop,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 650.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                desktop.draw(ctx, &mut actions);
+                for action in actions {
+                    desktop.dispatch(action, ctx);
+                }
+            },
+        )
+    }
+
+    fn label_position(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|paint| match &paint.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_label(ctx: &Context, desktop: &mut crate::Desktop, label: &str) {
+        let output = desktop_frame(ctx, desktop, vec![]);
+        let pos = label_position(&output, label).unwrap_or_else(|| panic!("Missing {label:?}"));
+        desktop_frame(
+            ctx,
+            desktop,
+            vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
+        );
+        desktop_frame(ctx, desktop, vec![pointer_button(pos, false)]);
+    }
+
     #[test]
-    fn a_local_drop_commits_at_its_stamped_audio_track_and_position() {
+    fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
         let temp = tempfile::tempdir().unwrap();
-        let ctx = Context::default();
-        let mut browser = BrowserState::default();
-        browser.configure(Some(temp.path().join("ndms")));
-        let root = fs::canonicalize(temp.path()).unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("library");
+        fs::create_dir(&root).unwrap();
         fs::write(root.join("Other.wav"), []).unwrap();
         let source = root.join("パルス.wav");
-        Audio {
+        let audio = Audio {
             sample_rate: 48_000,
-            frames: vec![[0.25; 2]],
-        }
-        .write_wav(&source)
-        .unwrap();
-        browser.approve_folder(&ctx, &root).unwrap();
+            frames: vec![[0.25, -0.25], [-0.125, 0.125], [0.0625, -0.0625]],
+        };
+        audio.write_wav(&source).unwrap();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.browser_visible = true;
+        desktop.show_mixer = false;
+        desktop.show_inspector = false;
+        desktop.browser.configure(Some(temp.path().join("ndms")));
+        desktop.browser.approve_folder(&ctx, &root).unwrap();
 
-        let mut session = ProjectSession::new(ProjectDocument::new());
-        session
+        let mut workspace = crate::Workspace::new(ProjectDocument::new(), &ctx, false);
+        workspace
+            .session
             .apply(
-                session.stamp(),
-                &[Command::CreateTrack {
-                    kind: TrackKind::Audio,
-                    name: "Sample lane".into(),
-                }],
+                workspace.session.stamp(),
+                &[
+                    Command::CreateTrack {
+                        kind: TrackKind::Audio,
+                        name: "Selected lane".into(),
+                    },
+                    Command::CreateTrack {
+                        kind: TrackKind::Audio,
+                        name: "Drop lane".into(),
+                    },
+                ],
             )
             .unwrap();
-        let track = session.track_id(0).unwrap();
-        let expected = session.stamp();
+        workspace.refresh();
+        let selected = workspace.session.track_id(0).unwrap();
+        let track = workspace.session.track_id(1).unwrap();
+        workspace.arrangement.select(selected);
+        let expected = workspace.session.stamp();
+        desktop.workspace = Some(workspace);
+
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !browser.scans.is_empty() {
-            browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap();
-            assert!(Instant::now() < deadline, "timed out scanning sample");
+        while !desktop.browser.scans.is_empty() {
+            desktop.poll_panels(&ctx);
+            assert!(Instant::now() < deadline, "timed out scanning samples");
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.families.insert(
-            egui::FontFamily::Name("display".into()),
-            fonts.families[&egui::FontFamily::Proportional].clone(),
-        );
-        ctx.set_fonts(fonts);
-        browser.query = "ﾊﾟﾙｽ".into();
-        assert_eq!(browser.matching_samples().len(), 1);
-        let mut frame = |events| {
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(280.0, 450.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        browser.show(ui, &session, Some(track), 0.0);
-                    });
-                },
-            )
-        };
-        let output = frame(vec![]);
-        let row = output
+        click_label(&ctx, &mut desktop, "Search files and tags");
+        let output = desktop_frame(&ctx, &mut desktop, vec![egui::Event::Text("ﾊﾟﾙｽ".into())]);
+        assert!(label_position(&output, "Other.wav").is_none());
+        let row = label_position(&output, "パルス.wav").expect("Unicode search result");
+        let lane = label_position(&output, "Drop lane").expect("destination lane");
+        // The playhead is at beat zero and the default zoom is 28 points per beat.
+        let origin = output
             .shapes
             .iter()
             .find_map(|paint| match &paint.shape {
-                egui::Shape::Text(text) if text.galley.text() == "パルス.wav" => {
-                    Some(text.visual_bounding_rect().center())
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == theme::AMBER
+                        && points[0].x == points[1].x
+                        && (points[0].y..=points[1].y).contains(&lane.y) =>
+                {
+                    Some(points[0].x)
                 }
                 _ => None,
             })
-            .expect("the Unicode query shows the sample row");
-        frame(vec![
-            egui::Event::PointerMoved(row),
-            egui::Event::PointerButton {
-                pos: row,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ]);
-        frame(vec![egui::Event::PointerMoved(row + vec2(40.0, 0.0))]);
-        let payload =
-            egui::DragAndDrop::take_payload::<BrowserAudio>(&ctx).expect("browser audio drag");
-        assert_eq!(payload.0, source);
-        browser.request_insert(payload.0.clone(), expected, track, 3.5);
+            .expect("arrangement playhead");
+        let drop = pos2(origin + 4.0 * 28.0, lane.y);
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::PointerMoved(row), pointer_button(row, true)],
+        );
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::PointerMoved(row + vec2(20.0, 0.0))],
+        );
+        desktop_frame(&ctx, &mut desktop, vec![egui::Event::PointerMoved(drop)]);
+        desktop_frame(&ctx, &mut desktop, vec![pointer_button(drop, false)]);
+
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap() {
-            assert!(Instant::now() < deadline, "timed out staging sample");
+        while desktop.workspace.as_ref().unwrap().session.stamp() == expected {
+            desktop.poll_panels(&ctx);
+            assert!(desktop.modal.is_none(), "arrangement drop failed");
+            assert!(
+                Instant::now() < deadline,
+                "timed out importing the dropped sample"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
-
-        let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
-        assert_eq!(clip["startBeat"], 3.5);
+        let workspace = desktop.workspace.as_mut().unwrap();
+        let session = &mut workspace.session;
+        let current = session.stamp();
+        assert_eq!(current.revision, expected.revision + 1);
+        let path = temp.path().join("arrangement.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert!(
+            reopened.manifest()["tracks"][0]["audioClips"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+        let clips = reopened.manifest()["tracks"][1]["audioClips"]
+            .as_array()
+            .unwrap();
+        assert_eq!(clips.len(), 1);
+        let clip = &clips[0];
+        assert_eq!(clip["startBeat"], 4.0);
         assert_eq!(clip["name"], "パルス");
-        let resolved = session
-            .document()
+        let sample = reopened
             .resolve_sample(clip["sample"].as_str().unwrap())
             .unwrap();
-        assert_eq!(Audio::read(&resolved).unwrap().frames, [[0.25; 2]]);
+        let saved = Audio::read(&sample).unwrap();
+        assert_eq!(saved.sample_rate, audio.sample_rate);
+        assert_eq!(saved.frames, audio.frames);
 
-        let current = session.stamp();
-        browser.request_insert(source, expected, track, 7.0);
+        desktop.browser.request_insert(source, expected, track, 7.0);
         assert!(
-            browser
-                .pump(&ctx, &mut session, Some(track), 0.0)
+            desktop
+                .browser
+                .pump(&ctx, session, Some(selected), 0.0)
                 .unwrap_err()
                 .contains("changed before import")
         );
         assert_eq!(session.stamp(), current);
         let mut restarted = BrowserState::default();
         restarted.configure(Some(temp.path().join("ndms")));
-        assert_eq!(restarted.preferences.recent, browser.preferences.recent);
+        assert_eq!(
+            restarted.preferences.recent,
+            desktop.browser.preferences.recent
+        );
         assert_eq!(restarted.preferences.recent.len(), 1);
         assert_eq!(
             restarted.preferences.recent[0].file_name().unwrap(),
@@ -1513,9 +1601,110 @@ mod tests {
         );
         session.undo(current).unwrap();
         assert!(
-            session.document().manifest()["tracks"][0]["audioClips"]
+            session.document().manifest()["tracks"][1]["audioClips"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
         );
+    }
+
+    #[test]
+    fn preset_audition_leaves_the_open_song_and_its_undo_and_redo_unchanged() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let temp = tempfile::tempdir().unwrap();
+        let mut source = ProjectSession::new(ProjectDocument::new());
+        source
+            .apply(
+                source.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Song track".into(),
+                }],
+            )
+            .unwrap();
+        let path = temp.path().join("song.nota");
+        ndms_storage::save_as(source.document(), &path).unwrap();
+        let document = ProjectDocument::open(&path).unwrap();
+        let initial = document.manifest().clone();
+        let mut workspace = crate::Workspace::new(document, &ctx, false);
+        let session = &mut workspace.session;
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(session.stamp(), &[Command::SetVolume { track, value: 0.3 }])
+            .unwrap();
+        session
+            .apply(session.stamp(), &[Command::SetVolume { track, value: 0.8 }])
+            .unwrap();
+        let next = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        session.mark_saved();
+        let expected = session.document().manifest().clone();
+        let stamp = session.stamp();
+        workspace.refresh();
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(workspace);
+        desktop.browser_visible = true;
+        desktop.show_mixer = false;
+        desktop.show_inspector = false;
+        let instrument = ndms_instruments::parameter_values(0, None).unwrap();
+        let effect: Vec<_> = ndms_effects::builtin_parameters(4)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        desktop.browser.preferences.presets = serde_json::from_value(serde_json::json!([
+            {"name": "Preview synth", "family": "Instrument", "kind": 0, "params": instrument},
+            {"name": "Preview utility", "family": "Audio", "kind": 4, "params": effect},
+        ]))
+        .unwrap();
+
+        click_label(&ctx, &mut desktop, "Presets");
+        for label in [
+            "Preview synth  ·  Instrument",
+            "Preview utility  ·  Audio effect",
+        ] {
+            click_label(&ctx, &mut desktop, label);
+            click_label(&ctx, &mut desktop, "Audition preset");
+            let session = &mut desktop.workspace.as_mut().unwrap().session;
+            let mut block = None;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while block.is_none() {
+                let changed = desktop
+                    .browser
+                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                        block = audition.render_prepared()?;
+                        Ok(block.is_none())
+                    })
+                    .unwrap();
+                assert!(!changed);
+                assert_eq!(session.stamp(), stamp);
+                assert_eq!(*session.document().manifest(), expected);
+                assert!(!session.is_dirty());
+                assert!(session.can_undo() && session.can_redo());
+                assert!(
+                    Instant::now() < deadline,
+                    "preset \"{label}\" did not reach the synthetic endpoint"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let pcm = block.unwrap();
+            assert!(pcm.frames.iter().flatten().all(|sample| sample.is_finite()));
+            assert!(
+                pcm.frames
+                    .iter()
+                    .flatten()
+                    .any(|sample| sample.abs() > 0.001)
+            );
+        }
+        let session = &mut desktop.workspace.as_mut().unwrap().session;
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), initial);
+        assert!(!session.can_undo());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), expected);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), next);
+        assert!(!session.can_redo());
+        assert_eq!(*ProjectDocument::open(&path).unwrap().manifest(), initial);
     }
 }

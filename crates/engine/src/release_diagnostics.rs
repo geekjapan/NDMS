@@ -89,6 +89,7 @@ fn check_hosted_timing(document: &ProjectDocument) -> bool {
         hosted,
         &Default::default(),
         StreamingPolicy::Memory,
+        [],
     ) else {
         return false;
     };
@@ -299,6 +300,7 @@ fn articulation_blocks(document: &ProjectDocument) -> Option<Vec<Vec<ndms_plugin
         hosted,
         &Default::default(),
         StreamingPolicy::Memory,
+        [],
     )
     .ok()?;
     for _ in 0..2 {
@@ -333,6 +335,7 @@ mod tests {
                 host,
                 &Default::default(),
                 StreamingPolicy::Memory,
+                [],
             )
             .unwrap();
             for (channel, value) in [(0, 127), (1, 127), (0, 0), (1, 0)] {
@@ -455,6 +458,7 @@ mod tests {
                 inserts,
                 &Default::default(),
                 StreamingPolicy::Memory,
+                [],
             )
             .unwrap();
             let pcm = renderer.render(1152, 64).unwrap().frames;
@@ -511,6 +515,7 @@ fn default_and_addressed_channel_one_hold_one_physical_pedal_until_both_release(
             host,
             &Default::default(),
             StreamingPolicy::Memory,
+            [],
         )
         .unwrap();
         for (addressed, value) in [(false, 127), (true, 127), (false, 0), (true, 0)] {

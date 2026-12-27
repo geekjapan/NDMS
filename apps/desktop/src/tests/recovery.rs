@@ -320,7 +320,7 @@ fn recovered_script_keeps_its_bytes_and_requires_fresh_approval()
 fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::error::Error>> {
     const DIR: &str = "NDMS_TEST_PERIODIC_RECOVERY_CHILD";
     const SOURCE: &str = "throw new Error('not approved');\r\n";
-    let ctx = Context::default();
+    let ctx = desktop_context();
     if let Some(path) = std::env::var_os(DIR) {
         let path = PathBuf::from(path);
         let mut app = Desktop::initialize(
@@ -379,8 +379,10 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
     assert!(!child.wait()?.success());
     eprintln!("desktop autosave after {} ms", fs::read_to_string(ready)?);
     let state = root.path().join("state");
-    let mut app = Desktop::initialize(&ctx, vec![], None, Some(state), Default::default());
-    assert!(matches!(app.modal.take(), Some(Modal::Recovery)));
+    let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    desktop_frame(&ctx, &mut app, Default::default());
+    let dialog = desktop_frame(&ctx, &mut app, Default::default());
+    assert!(paints_text(&dialog, "Recover an unsaved project"));
     let offer = app.recovery_offer.as_ref().unwrap();
     assert_eq!(
         offer.original_path.as_deref(),
@@ -395,11 +397,15 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
         0.5
     );
     let restored = root.path().join("Restored.nota");
-    app.dispatch(
-        Action::Transition(Transition::Restore(restored.clone())),
-        &ctx,
+    files::TEST_DESTINATION.set(Some(restored.clone()));
+    desktop_frame(&ctx, &mut app, activate(&dialog, "Recover as…", None));
+    let recovered = desktop_frame(&ctx, &mut app, Default::default());
+    assert_gain(&recovered, 0.25);
+    assert_eq!(app.path(), Some(restored.canonicalize()?.as_path()));
+    assert_eq!(
+        ProjectDocument::open(&restored)?.manifest()["tracks"][0]["volume"],
+        0.25
     );
-    app.tick(&ctx);
     let tool = format!("scripting/{TOOL_ID}.js");
     assert_eq!(fs::read(restored.join(&tool))?, SOURCE.as_bytes());
     assert!(!source.join(&tool).exists());
@@ -410,5 +416,367 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
     );
     assert!(!session.can_undo());
     assert!(app.scripts.mcp_publications().next().is_none());
+    drop(app);
+
+    let ctx = desktop_context();
+    let mut rebooted = Desktop::initialize(
+        &ctx,
+        vec![],
+        Some(restored),
+        Some(state),
+        Default::default(),
+    );
+    let frame = desktop_frame(&ctx, &mut rebooted, Default::default());
+    assert!(!paints_text(&frame, "Recover an unsaved project"));
+    assert!(rebooted.recovery_offer.is_none());
+    assert_gain(&frame, 0.25);
+    Ok(())
+}
+
+const GAIN: &str = "Original gain, linear multiplier";
+
+fn desktop_context() -> Context {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    ctx
+}
+
+fn desktop_frame(ctx: &Context, app: &mut Desktop, mut input: egui::RawInput) -> egui::FullOutput {
+    input.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1440.0, 1000.0),
+    ));
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    ctx.run(input, |ctx| {
+        eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+    })
+}
+
+fn control<'a>(
+    output: &'a egui::FullOutput,
+    label: &str,
+) -> (egui::accesskit::NodeId, &'a egui::accesskit::Node) {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("accessibility update")
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label().or(node.value()).map(str::trim_end) == Some(label))
+        .map(|(id, node)| (*id, node))
+        .unwrap_or_else(|| panic!("Missing visible control {label}"))
+}
+
+fn activate(output: &egui::FullOutput, label: &str, value: Option<f64>) -> egui::RawInput {
+    use egui::accesskit::{Action, ActionData, ActionRequest};
+
+    egui::RawInput {
+        events: vec![Event::AccessKitActionRequest(ActionRequest {
+            target: control(output, label).0,
+            action: if value.is_some() {
+                Action::SetValue
+            } else {
+                Action::Click
+            },
+            data: value.map(ActionData::NumericValue),
+        })],
+        ..Default::default()
+    }
+}
+
+fn shortcut(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
+    egui::RawInput {
+        modifiers,
+        events: [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .into(),
+        ..Default::default()
+    }
+}
+
+fn paints_text(output: &egui::FullOutput, expected: &str) -> bool {
+    fn contains(shape: &egui::Shape, expected: &str, clip: egui::Rect) -> bool {
+        match shape {
+            egui::Shape::Text(text) => {
+                text.galley.text() == expected
+                    && !text.galley.elided
+                    && clip.contains_rect(text.visual_bounding_rect())
+            }
+            egui::Shape::Vec(group) => group.iter().any(|shape| contains(shape, expected, clip)),
+            _ => false,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .any(|shape| contains(&shape.shape, expected, shape.clip_rect))
+}
+
+fn assert_gain(output: &egui::FullOutput, value: f64) {
+    assert_eq!(control(output, GAIN).1.numeric_value(), Some(value));
+    assert!(
+        paints_text(output, &format!("{value:.2} ×")),
+        "gain {value:.2} is missing from the paint output"
+    );
+}
+
+#[test]
+fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let copy = root.path().join("Copy.nota");
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+
+    let frame = desktop_frame(&ctx, &mut app, Default::default());
+    assert_gain(&frame, 0.5);
+    let edited = desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
+    assert_gain(&edited, 0.25);
+
+    files::TEST_DESTINATION.set(Some(copy.clone()));
+    desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(
+            egui::Key::S,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        ),
+    );
+    let saved = desktop_frame(&ctx, &mut app, Default::default());
+    assert_gain(&saved, 0.25);
+    assert!(!app.dirty());
+    assert_eq!(app.path(), Some(copy.canonicalize()?.as_path()));
+    assert_eq!(
+        ProjectDocument::open(&copy)?.manifest()["tracks"][0]["volume"],
+        0.25
+    );
+    assert_eq!(
+        ProjectDocument::open(&source)?.manifest()["tracks"][0]["volume"],
+        0.5
+    );
+
+    let undone = desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::Z, egui::Modifiers::COMMAND),
+    );
+    assert_gain(&undone, 0.5);
+    assert!(app.dirty());
+    drop(app);
+
+    let ctx = desktop_context();
+    let mut reopened = Desktop::initialize(&ctx, vec![], Some(copy), None, Default::default());
+    let frame = desktop_frame(&ctx, &mut reopened, Default::default());
+    assert_gain(&frame, 0.25);
+    assert!(!reopened.dirty());
+    Ok(())
+}
+
+#[test]
+fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let other = root.path().join("Other.nota");
+    fs::create_dir(&other)?;
+    fs::write(
+        other.join("project.json"),
+        r#"{"formatVersion":39,"tracks":[{"type":0,"name":"Other track","volume":0.75}],"transport":{"bpm":120}}"#,
+    )?;
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![other, source.clone()],
+        None,
+        None,
+        Default::default(),
+    );
+    let welcome = desktop_frame(&ctx, &mut app, Default::default());
+    assert!(paints_text(&welcome, "Recent projects"));
+    assert!(paints_text(&welcome, "Other"));
+    assert!(app.path().is_none());
+
+    desktop_frame(&ctx, &mut app, activate(&welcome, "Current", None));
+    let opened = desktop_frame(&ctx, &mut app, Default::default());
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    assert_gain(&opened, 0.5);
+    Ok(())
+}
+
+#[test]
+fn p08_cancel_close_keeps_the_unsaved_gain_and_edit_position()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+    let frame = desktop_frame(&ctx, &mut app, Default::default());
+    let edited = desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
+    desktop_frame(
+        &ctx,
+        &mut app,
+        activate(&edited, "Playhead beat", Some(7.5)),
+    );
+
+    let mut close = egui::RawInput::default();
+    close
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let close_frame = desktop_frame(&ctx, &mut app, close);
+    assert!(
+        close_frame.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    );
+    desktop_frame(&ctx, &mut app, Default::default());
+    let dialog = desktop_frame(&ctx, &mut app, Default::default());
+    assert!(paints_text(&dialog, "Save your changes?"));
+    desktop_frame(&ctx, &mut app, activate(&dialog, "Cancel", None));
+
+    let resumed = desktop_frame(&ctx, &mut app, Default::default());
+    assert!(!paints_text(&resumed, "Save your changes?"));
+    assert!(
+        !resumed.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::Close)
+    );
+    assert!(app.dirty());
+    assert_gain(&resumed, 0.25);
+    assert_eq!(
+        control(&resumed, "Playhead beat").1.numeric_value(),
+        Some(7.5)
+    );
+    assert!(paints_text(&resumed, "00:03.250"));
+    Ok(())
+}
+
+#[test]
+fn p08_unsupported_instrument_opens_with_an_issue_and_without_playback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    fs::write(
+        source.join("project.json"),
+        r#"{"formatVersion":39,"transport":{"bpm":120},"tracks":[{"type":1,
+            "name":"Unsupported","instrument":{"kind":999},"midiClips":[{"startBeat":0,
+            "lengthBeats":4,"notes":[{"start":0,"length":1,"pitch":60,"velocity":0.8}]}]}]}"#,
+    )?;
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let warning = loop {
+        let frame = desktop_frame(&ctx, &mut app, Default::default());
+        if paints_text(&frame, "Playback unavailable for this project") {
+            break frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no painted compatibility warning"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    assert!(control(&warning, "Play").1.is_disabled());
+    let tabs = &warning
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    let issue_tab = tabs
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .find(|label| label.starts_with("Issues ("))
+        .expect("inspector tab with pending issues");
+    let issues = desktop_frame(&ctx, &mut app, activate(&warning, issue_tab, None));
+    assert!(paints_text(&issues, "Playback unavailable"));
+    assert!(
+        issues
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| {
+                node.value()
+                    .is_some_and(|text| text.contains("unsupported instrument kind 999"))
+            })
+    );
+
+    let frame = desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::Space, egui::Modifiers::NONE),
+    );
+    assert!(paints_text(&frame, "Playback unavailable for this project"));
+    assert!(control(&frame, "Play").1.is_disabled());
+    assert!(!app.playback.playing);
+    assert!(!app.playback.preparing);
+    Ok(())
+}
+
+#[test]
+fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let state = root.path().join("state");
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![],
+        Some(source.clone()),
+        Some(state.clone()),
+        Default::default(),
+    );
+    let frame = desktop_frame(&ctx, &mut app, Default::default());
+    desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
+    app.autosave_at = Some(Instant::now());
+    desktop_frame(&ctx, &mut app, Default::default());
+    drop(app);
+
+    let ctx = desktop_context();
+    let mut startup =
+        Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    desktop_frame(&ctx, &mut startup, Default::default());
+    let dialog = desktop_frame(&ctx, &mut startup, Default::default());
+    assert!(paints_text(&dialog, "Recover an unsaved project"));
+    let snapshot = startup
+        .recovery_offer
+        .as_ref()
+        .unwrap()
+        .bundle_path()
+        .to_owned();
+    desktop_frame(
+        &ctx,
+        &mut startup,
+        activate(&dialog, "Dismiss snapshot", None),
+    );
+    let dismissed = desktop_frame(&ctx, &mut startup, Default::default());
+    assert!(paints_text(&dismissed, "Open a project"));
+    assert!(!paints_text(&dismissed, "Recover an unsaved project"));
+    drop(startup);
+
+    let ctx = desktop_context();
+    let mut reopened =
+        Desktop::initialize(&ctx, vec![], Some(source), Some(state), Default::default());
+    let frame = desktop_frame(&ctx, &mut reopened, Default::default());
+    assert!(reopened.recovery_offer.is_none());
+    assert!(!paints_text(&frame, "Recover an unsaved project"));
+    assert_gain(&frame, 0.5);
+    assert_eq!(
+        ProjectDocument::open(&snapshot)?.manifest()["tracks"][0]["volume"],
+        0.25
+    );
     Ok(())
 }

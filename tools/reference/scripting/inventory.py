@@ -101,6 +101,12 @@ def ndms_api(root):
         rust_entries(wire, name)
         for name in ("EDIT_OPERATIONS", "DESTROY_OPERATIONS", "READ_OPERATIONS")
     )
+    sample_wire = (source / "sample_info/library.rs").read_text(encoding="utf-8")
+    samples = rust_entries(sample_wire, "READ_OPERATIONS")
+    require(worker, "let sample_operations = if samples_available", "project_samples::READ_OPERATIONS",
+            ".chain(sample_operations)", "let samples_available = sample_catalog.is_some()")
+    require(prelude, "if (reads.some(([name]) => name === 'search_samples')) {")
+    reads = unique([*reads, *samples])
     edits = unique([*changes, *destroys])
     direct = list(DIRECT.finditer(prelude))
     direct_names = unique(match[1] for match in direct)
@@ -119,6 +125,8 @@ def ndms_api(root):
     if "list_versions" not in reads or not re.search(r"if \(historyShared\) \{\s+nota\.list_versions\s*=", prelude):
         raise ValueError("Unrecognized list_versions permission guard")
     entries["list_versions"]["requires"] = "local run with shared version history"
+    for name in samples & direct_names:
+        entries[name]["requires"] = "local run with project sample metadata"
     unsupported = {match[1] for match in direct if THROW_ONLY.match(prelude, match.end())}
     globals_ = re.findall(r'^\s*globalThis\.(\w+)\s*=', prelude, re.MULTILINE)
     for body in re.findall(r'Object\.assign\(globalThis, \{\n(.*?)\n\s*\}\);', prelude, re.DOTALL):

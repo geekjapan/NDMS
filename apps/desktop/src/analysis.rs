@@ -491,6 +491,9 @@ impl AnalysisPanel {
         self.worker = None;
         match result {
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
+            Ok(Completed::Analysis(_)) if cancelled => {
+                self.error = Some(AnalysisError::Cancelled.to_string());
+            }
             Ok(Completed::Analysis(output)) => {
                 if let Output::Matches { profiles, .. } = &output {
                     self.latest_samples = Some(profiles.clone());

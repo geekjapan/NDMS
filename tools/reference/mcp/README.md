@@ -11,7 +11,7 @@ The audit reads the 339 pinned tool annotations, the 15 toolset definitions and 
 
 The baseline fixture has no permissions or local data publications. The approved fixture publishes synthetic metadata and enables owner callbacks for catalog inspection. Measure callback behavior separately with the SDK tests. The audit works with an in-memory synthetic project and sends checks through its own loopback listeners. With `local-models` enabled, the approved fixture reports synthetic `Verified` statuses for the runtime, Basic Pitch and HT Demucs. This checks the inventory response without loading models or running inference.
 
-`--strict` fails for scope, safety, resource or dynamic registration inconsistencies. Absent pinned names remain visible in the JSON.
+`--strict` fails when the approved `all` fixture omits a pinned tool or the audit finds scope, safety, resource or dynamic registration inconsistencies. The baseline fixture's grant-dependent absences are reported separately in the JSON.
 
 ## Compare published tool contracts
 

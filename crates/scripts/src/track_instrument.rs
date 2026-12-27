@@ -48,6 +48,7 @@ impl ProjectView {
         let mut instrument = Device::capture(&node, "kind");
         let kind = instrument.kind;
         track.instrument_kind = kind;
+        track.external_midi = Default::default();
         track.instrument_off = false;
         track.editable_instrument = true;
         track.groupable_instrument = ndms_session::rack_layout::can_group_instrument(&node);

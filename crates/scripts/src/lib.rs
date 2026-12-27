@@ -14,6 +14,7 @@ mod instrument_macros;
 mod listeners;
 mod midi_rack;
 mod midi_roles;
+mod midi_routes;
 mod mosaic;
 mod patch;
 pub use patch::validate_tool_patch;
@@ -440,6 +441,7 @@ impl ScriptHost {
         let mut twins = std::collections::BTreeMap::new();
         let mut twin_budget = twin::MAX_TWIN_TRACKS;
         let mut device_budget = project_view::MAX_DEVICES;
+        let mut midi_source_budget = wire::MAX_RESPONSE / 8;
         let mut parameter_budget = project_view::MAX_DEVICE_PARAMETERS;
         let mut master_devices = DeviceChain::capture(
             &session.document().manifest()["master"]["devices"],
@@ -458,6 +460,14 @@ impl ScriptHost {
             let mut view = Track::new(public_id, track, |index| {
                 session.track_id(index).and_then(script_track_id)
             });
+            if view.kind == "instrument" {
+                view.midi_sources = midi_routes::capture_sources(
+                    track,
+                    public_id,
+                    &mut midi_source_budget,
+                    |index| session.track_id(index).and_then(script_track_id),
+                );
+            }
             view.group_id = track["groupId"]
                 .as_u64()
                 .and_then(|index| usize::try_from(index).ok())
@@ -530,6 +540,7 @@ impl ScriptHost {
                 track,
                 &mut sample_budget,
                 !matches!(mode, RunMode::Published { .. }),
+                matches!(mode, RunMode::Run),
             ) {
                 sample_infos.insert(public_id, sample);
             }
@@ -666,6 +677,17 @@ impl ScriptHost {
                 .map_err(ScriptError::Input)?
             {
                 commands.push(Command::EditMidiOutputRole { edit });
+            } else if let Some((id, destination)) = midi_routes::stage(
+                &mut project,
+                &edit,
+                matches!(run.request.mode, RunMode::Run),
+            )
+            .map_err(ScriptError::Input)?
+            {
+                commands.push(Command::SetExternalMidi {
+                    track: track_order::resolve_track(&ids, id)?,
+                    destination,
+                });
             } else if let Some(request) = factory_presets::FactoryRequest::from_edit(&edit) {
                 let mut reservation = None;
                 let staged = request
@@ -969,36 +991,74 @@ impl ScriptHost {
     }
 
     /// Apply a successful run against the captured revision in one undo step.
+    /// MIDI output routing edits require the current transport state.
     pub fn commit(
         &self,
         session: &mut ProjectSession,
         staged: StagedRun,
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
-        if !matches!(staged.mode, RunMode::Run | RunMode::Published { .. }) {
-            return Err(ScriptError::Input(
-                "result requires its inspection or listener owner",
-            ));
-        }
-        if !staged.destructive_operations.is_empty() {
-            return Err(ScriptError::Input(
-                "confirm this run's destructive edits first",
-            ));
-        }
-        self.commit_run(session, staged, cancel)
+        self.commit_tool(session, staged, cancel, None, false)
     }
 
-    /// Apply this exact local batch once after the caller has confirmed its destructive edits.
+    /// Apply a successful run with the transport state at commit time.
+    pub fn commit_with_transport(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        transport: ScriptTransport,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(session, staged, cancel, Some(transport), false)
+    }
+
+    /// Apply this exact local batch once after confirming its destructive edits.
+    /// MIDI output routing edits require the current transport state.
     pub fn commit_with_destroy_confirmation(
         &self,
         session: &mut ProjectSession,
         staged: StagedRun,
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
-        if !matches!(staged.mode, RunMode::Run) || staged.destructive_operations.is_empty() {
-            return Err(ScriptError::Input("expected a destructive local tool run"));
+        self.commit_tool(session, staged, cancel, None, true)
+    }
+
+    /// Apply this exact confirmed local batch with the transport state at commit time.
+    pub fn commit_with_destroy_confirmation_and_transport(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        transport: ScriptTransport,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(session, staged, cancel, Some(transport), true)
+    }
+
+    fn commit_tool(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        transport: Option<ScriptTransport>,
+        destroy_confirmed: bool,
+    ) -> Result<RunResult, ScriptError> {
+        if destroy_confirmed {
+            if !matches!(staged.mode, RunMode::Run) || staged.destructive_operations.is_empty() {
+                return Err(ScriptError::Input("expected a destructive local tool run"));
+            }
+        } else {
+            if !matches!(staged.mode, RunMode::Run | RunMode::Published { .. }) {
+                return Err(ScriptError::Input(
+                    "result requires its inspection or listener owner",
+                ));
+            }
+            if !staged.destructive_operations.is_empty() {
+                return Err(ScriptError::Input(
+                    "confirm this run's destructive edits first",
+                ));
+            }
         }
-        self.commit_run(session, staged, cancel)
+        self.commit_run(session, staged, cancel, transport)
     }
 
     fn commit_run(
@@ -1006,9 +1066,20 @@ impl ScriptHost {
         session: &mut ProjectSession,
         staged: StagedRun,
         cancel: &Cancellation,
+        transport: Option<ScriptTransport>,
     ) -> Result<RunResult, ScriptError> {
         self.verify_staged(&staged, cancel)?;
         project_history::check(staged.version_publication.as_deref())?;
+        if transport.is_none_or(|live| live.playing)
+            && staged
+                .commands
+                .iter()
+                .any(|command| matches!(command, Command::SetExternalMidi { .. }))
+        {
+            return Err(ScriptError::Input(
+                "MIDI output routing edits require a current stopped transport state",
+            ));
+        }
         if let Some(review) = &staged.review {
             review.verify_session(session)?;
         }

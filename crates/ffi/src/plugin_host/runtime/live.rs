@@ -91,12 +91,17 @@ fn wait_for(
 }
 
 impl Runtime {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "live host needs the project sources and negotiated device period"
+    )]
     pub(crate) fn prepare_live(
         &mut self,
         document: &ProjectDocument,
         routing: &RoutingIdentities,
         tracks: &[i32],
         custom: &CustomPrograms,
+        freeze: &FreezeState,
         rate: u32,
         callback_frames: Option<u32>,
     ) -> Result<Option<Renderer>, NotaResult> {
@@ -110,7 +115,10 @@ impl Runtime {
             workers += 1;
             Ok(LiveStart { rate, frames })
         };
-        for (id, node, index) in keys(document, routing, tracks) {
+        let playing = |node| needs_host(node, tracks, freeze);
+        for (id, node, index) in
+            keys(document, routing, tracks).filter(|(_, node, _)| playing(*node))
+        {
             let Some(instance) = self.nodes.get_mut(&id) else {
                 continue;
             };
@@ -148,7 +156,8 @@ impl Runtime {
         let effect_ids: Vec<_> = self.rack_effect_ids().map(|id| id.to_string()).collect();
         let effect_keys = effect_ids
             .iter()
-            .flat_map(|id| rack_keys(routing, tracks, id));
+            .flat_map(|id| rack_keys(routing, tracks, id))
+            .filter(|(node, ..)| playing(*node));
         let effects = self.prepare_rack_effects(
             document,
             tracks,
@@ -174,6 +183,7 @@ impl Runtime {
             document,
             routing,
             tracks,
+            freeze,
             |track, address, id, bytes| {
                 let (endpoint, control) =
                     self.rack_instrument
@@ -186,12 +196,13 @@ impl Runtime {
         if inserts.is_empty() {
             return Ok(None);
         }
-        Renderer::prepare_with_hosted_sources(
+        Renderer::prepare_with_hosted_and_frozen(
             document,
             rate,
             inserts,
             custom,
             StreamingPolicy::Memory,
+            freeze.for_mix(document, rate, tracks)?,
         )
         .map(Some)
         .map_err(|_| NotaResult::InvalidArg)

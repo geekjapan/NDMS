@@ -13,7 +13,9 @@
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
-use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
+use ndms_scripts::{
+    Cancellation, Fingerprint, ScriptError, ScriptHost, ScriptTransport, StagedRun,
+};
 use ndms_session::ProjectSession;
 use serde_json::json;
 
@@ -64,8 +66,7 @@ fn approved_scripts_read_project_roles_and_stage_create_and_rename() {
                 safety:Object.fromEntries(nota.list().filter(t => t.name.endsWith('midi_output_role')
                     || t.name === 'list_midi_output_roles').map(t => [t.name, t.safety])),
                 fields:Object.keys(nota.describe('create_midi_output_role').properties),
-                hardware:['list_midi_outputs','rebind_midi_output_role','set_external_midi',
-                    'set_external_midi_role','get_midi_routes'].map(name => typeof nota[name])};
+                hardware:['list_midi_outputs','rebind_midi_output_role','set_external_midi'].map(name => typeof nota[name])};
         }});
     "#;
     let staged = stage(&host, &session, source, &cancel).unwrap();
@@ -106,13 +107,7 @@ fn approved_scripts_read_project_roles_and_stage_create_and_rename() {
     assert_eq!(result.result["fields"], json!(["name"]));
     assert_eq!(
         result.result["hardware"],
-        json!([
-            "undefined",
-            "undefined",
-            "undefined",
-            "undefined",
-            "undefined"
-        ])
+        json!(["undefined", "undefined", "undefined"])
     );
     let after = session.document().manifest().clone();
     assert_eq!(
@@ -385,4 +380,324 @@ fn oversize_role_lists_are_unavailable_without_blocking_unrelated_work() {
         Err(ScriptError::Rejected(_))
     ));
     assert!(!session.can_undo());
+}
+
+#[test]
+fn script_reads_saved_midi_route_fields_without_disclosing_ports() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["midiOutputRoles"] = json!([
+        {"id":"stage","name":"Stage","outputUid":"/private/out","outputName":"/private/output-name"}
+    ]);
+    manifest["tracks"] = json!([
+        {"type":1,"name":"Alpha","midiInputChannel":12,"instrument":{"kind":19,"externalMidi":{
+            "outputUid":"/private/direct","outputName":"/private/direct-name","channel":16
+        }}},
+        {"type":1,"name":"Beta","midiInputAllChannels":0,"midiFrom":0,"instrument":{"kind":19}},
+        {"type":1,"name":"Follower","midiFrom":0,"midiFromTracks":[1,0],
+         "midiInputs":[{"uid":"/private/input","channels":68}],"instrument":{"kind":19,
+         "externalMidi":{"roleId":"STAGE","outputUid":"/private/out","channel":0}}},
+        {"type":1,"name":"Default","instrument":{"kind":19}},
+        {"type":0,"name":"Audio"}
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest.clone()).unwrap());
+    let source = r#"
+        tool({can:'read',run() {
+            const [a,b,c] = nota.get_overview().tracks;
+            return {
+                external:nota.get_external_midi({trackId:c.id}),
+                direct:nota.get_external_midi({trackId:a.id}),
+                empty:nota.get_external_midi({trackId:b.id}),
+                rejectsArray:(() => {
+                    try { nota.get_external_midi([c.id]); return false; }
+                    catch (error) { return error.name === 'NotaError' && error.tool === 'get_external_midi'; }
+                })(),
+                rows:nota.get_midi_routes(),
+                filterSource:nota.get_midi_routes({source:`track:${b.id}`}).map(r => r.trackId),
+                filterAlpha:nota.get_midi_routes({source:`track:${a.id}`}).map(r => r.trackId),
+                filterRole:nota.get_midi_routes({destination:'role:stage'}).map(r => r.trackId),
+                filterAll:nota.get_midi_routes({source:'all'}).map(r => r.trackId),
+                filterRaw:nota.get_midi_routes({destination:'/private/direct'}).length,
+                catalog:Object.fromEntries(nota.list().filter(t =>
+                    ['get_external_midi','get_midi_routes','set_external_midi_role'].includes(t.name)
+                ).map(t => [t.name,t.safety]))
+            };
+        }});
+    "#;
+    let run = stage(&host, &session, source, &cancel).unwrap();
+    let result = host.commit(&mut session, run, &cancel).unwrap().result;
+    let rows = result["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let (a, b, c) = (
+        &rows[0]["trackId"],
+        &rows[1]["trackId"],
+        &rows[2]["trackId"],
+    );
+    assert_eq!(
+        result["external"],
+        json!({
+            "outputUid":null,"outputName":null,"role":"Stage","channel":"keep",
+            "availability":"configured","dropped":null
+        })
+    );
+    assert_eq!(
+        result["direct"],
+        json!({
+            "outputUid":null,"outputName":null,"role":null,"channel":"16",
+            "availability":"configured","dropped":null
+        })
+    );
+    assert_eq!(result["empty"]["availability"], "none");
+    assert_eq!(result["rejectsArray"], true);
+    assert_eq!(rows[1]["allInputs"], false);
+    assert_eq!(rows[1]["allInputsChannels"], "");
+    assert_eq!(rows[1]["inputs"], json!([]));
+    assert_eq!(rows[3]["allInputs"], true);
+    assert_eq!(rows[3]["allInputsChannels"], "");
+    assert_eq!(rows[0]["allInputsChannels"], "12");
+    assert_eq!(
+        rows[2],
+        json!({
+            "trackId":c,"trackName":"Follower","allInputs":false,"allInputsChannels":"",
+            "inputs":[{"key":null,"name":null,"detail":"3, 7","availability":"configured"}],
+            "midiFrom":{"key":format!("track:{b}"),"name":"Beta","detail":"","availability":"available"},
+            "midiSources":[
+                {"key":format!("track:{b}"),"name":"Beta","detail":"","availability":"available"},
+                {"key":format!("track:{a}"),"name":"Alpha","detail":"","availability":"available"}
+            ],
+            "instrument":"External MIDI",
+            "destination":{"key":"role:stage","name":"Stage","detail":"keep","availability":"configured"}
+        })
+    );
+    assert_eq!(result["filterSource"], json!([c]));
+    assert_eq!(result["filterAlpha"], json!([b, c]));
+    assert_eq!(result["filterRole"], json!([c]));
+    assert_eq!(result["filterAll"], json!([a, rows[3]["trackId"]]));
+    assert_eq!(result["filterRaw"], 0);
+    assert_eq!(
+        result["catalog"],
+        json!({
+            "get_external_midi":"read","get_midi_routes":"read","set_external_midi_role":"change"
+        })
+    );
+    assert!(!result.to_string().contains("/private/"));
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn script_assigns_only_unbound_roles_in_one_cancellable_and_undoable_batch() {
+    let host = host();
+    let mut session = session();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let source = r#"
+        tool({can:'change',run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            const role = nota.create_midi_output_role({name:'New stage'});
+            nota.set_external_midi_role({trackId, role});
+            return {
+                external:nota.get_external_midi({trackId}),
+                usedBy:nota.list_midi_output_roles().map(role => role.usedBy),
+                route:nota.get_midi_routes({destination:`role:${role}`})[0].destination
+            };
+        }});
+    "#;
+    let cancel = Cancellation::default();
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        host.commit_with_transport(&mut session, staged, &cancel, ScriptTransport::default()),
+        Err(ScriptError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+
+    let cancel = Cancellation::default();
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let result = host
+        .commit_with_transport(&mut session, staged, &cancel, ScriptTransport::default())
+        .unwrap();
+    assert_eq!(
+        result.result["external"],
+        json!({
+            "outputUid":null,"outputName":null,"role":"New stage","channel":"4",
+            "availability":"unbound","dropped":null
+        })
+    );
+    assert_eq!(result.result["usedBy"], json!([[], [], ["Follower"]]));
+    let after = session.document().manifest().clone();
+    let role = &after["midiOutputRoles"][2]["id"];
+    assert_eq!(
+        result.result["route"]["key"],
+        format!("role:{}", role.as_str().unwrap())
+    );
+    assert_eq!(
+        after["tracks"][0]["instrument"]["externalMidi"],
+        json!({
+            "outputUid":"","outputName":"","roleId":role,"channel":4
+        })
+    );
+    let undone = session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn script_rejects_bound_roles_invalid_arguments_and_playing_transport() {
+    let host = host();
+    let session = session();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    for (role, fields) in [
+        ("Stage synth", ""),
+        ("Spare", ",outputUid:'/private/output'"),
+        ("Spare", ",channel:'1'"),
+    ] {
+        let source = format!(
+            r#"
+            tool({{can:'change',run() {{
+                const trackId = nota.get_overview().tracks[0].id;
+                nota.create_midi_output_role({{name:'Attempt'}});
+                try {{ nota.set_external_midi_role({{trackId,role:{role:?}{fields}}}); }} catch {{}}
+            }}}});
+        "#
+        );
+        assert!(matches!(
+            stage(&host, &session, &source, &cancel),
+            Err(ScriptError::Rejected(_))
+        ));
+    }
+    let source = r#"
+        tool({can:'change',run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.set_external_midi_role({trackId,role:'Spare'});
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let prepared = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_transport(
+            &session,
+            ScriptTransport {
+                playing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        host.execute(prepared, &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn published_tools_cannot_assign_a_saved_midi_role() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("synthetic.nota");
+    std::fs::create_dir_all(bundle.join("scripting")).unwrap();
+    std::fs::write(
+        bundle.join("scripting/item.js"),
+        r#"
+        tool({name:'Route tool',can:'change',run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            try { nota.set_external_midi_role({trackId,role:'Spare'}); } catch {}
+        }});
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("project.json"),
+        json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":19}}],
+            "midiOutputRoles":[{"id":"spare","name":"Spare","outputUid":""}],
+            "scripting":{"items":[{"kind":"script","id":"synthetic","file":"scripting/item.js",
+                "name":"Synthetic","enabled":true}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let review = ndms_scripts::review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let inspection = host.prepare_bundle_inspection(&session, &review).unwrap();
+    let declaration = host
+        .finish_inspection(host.execute(inspection, &cancel).unwrap(), &cancel)
+        .unwrap()
+        .tool
+        .unwrap();
+    let run = host
+        .prepare_published_tool(&session, &review, &declaration, json!({}))
+        .unwrap();
+    assert!(matches!(
+        host.execute(run, &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn routing_batches_require_stopped_transport_evidence_at_commit() {
+    let host = host();
+    let mut session = session();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    let change = r#"
+        tool({can:'change',run() {
+            nota.set_external_midi_role({trackId:nota.get_overview().tracks[0].id,role:'Spare'});
+            nota.set_tempo({bpm:145});
+        }});
+    "#;
+    let staged = stage(&host, &session, change, &cancel).unwrap();
+    assert!(
+        matches!(host.commit(&mut session, staged, &cancel), Err(ScriptError::Input(reason))
+        if reason.contains("current stopped transport state"))
+    );
+    let playing = ScriptTransport {
+        playing: true,
+        ..Default::default()
+    };
+    let staged = stage(&host, &session, change, &cancel).unwrap();
+    assert!(
+        matches!(host.commit_with_transport(&mut session, staged, &cancel, playing),
+        Err(ScriptError::Input(reason)) if reason.contains("current stopped transport state"))
+    );
+
+    let destroy = r#"
+        tool({can:'destroy',run() {
+            nota.set_external_midi_role({trackId:nota.get_overview().tracks[0].id,role:'Spare'});
+            nota.delete_midi_output_role({role:'Stage synth'});
+        }});
+    "#;
+    let staged = stage(&host, &session, destroy, &cancel).unwrap();
+    assert_eq!(staged.destructive_operations(), ["delete_midi_output_role"]);
+    assert!(
+        matches!(host.commit_with_destroy_confirmation_and_transport(&mut session, staged, &cancel, playing),
+        Err(ScriptError::Input(reason)) if reason.contains("current stopped transport state"))
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    let unrelated = "tool({can:'change',run(){nota.set_tempo({bpm:145});}});";
+    let staged = stage(&host, &session, unrelated, &cancel).unwrap();
+    let edited = host
+        .commit_with_transport(&mut session, staged, &cancel, playing)
+        .unwrap()
+        .stamp;
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 145.0);
+    session.undo(edited).unwrap();
+    assert_eq!(session.document().manifest(), &before);
 }

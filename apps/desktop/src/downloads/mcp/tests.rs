@@ -17,6 +17,8 @@ use ndms_session::ProjectSession;
 use super::*;
 use crate::Desktop;
 
+mod desktop;
+
 #[test]
 fn public_download_names_do_not_expose_paths() {
     assert_eq!(public_name("/example/file", "demo"), "demo");

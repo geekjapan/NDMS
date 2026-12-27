@@ -339,7 +339,7 @@ def main():
     parser.add_argument("nota", help="Local checkout at the pinned Nota revision")
     parser.add_argument("binary", help="Locally built NDMS catalog_probe example")
     parser.add_argument("--pinned-contracts", type=Path, help="Compiled Nota tool contract export from PinnedCatalog")
-    parser.add_argument("--strict", action="store_true", help="Fail on scope, safety, resource, dynamic tool or requested schema differences")
+    parser.add_argument("--strict", action="store_true", help="Fail on missing approved tools, scope, safety, resource, dynamic tool or requested schema differences")
     args = parser.parse_args()
     groups, pinned, resources = pinned_catalog(args.nota)
     contracts = None
@@ -349,7 +349,12 @@ def main():
     inventory = compare(groups, pinned, resources, args.binary, contracts)
     print(json.dumps(inventory, ensure_ascii=False, sort_keys=True, indent=2))
     report = inventory.get("static_contracts", {})
-    differences = inventory["scope_or_annotation_issues"] or report.get("missing_from_ndms") or report.get("differences_by_tool")
+    differences = (
+        inventory["observed"]["approved"]["all"]["absent"]
+        or inventory["scope_or_annotation_issues"]
+        or report.get("missing_from_ndms")
+        or report.get("differences_by_tool")
+    )
     return int(args.strict and bool(differences))
 
 

@@ -265,7 +265,7 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
             continue;
         };
         let (all, mask, inputs) = match MidiInputRouting::from_track(track) {
-            MidiInputRouting::All(mask) => (true, mask, Vec::new()),
+            MidiInputRouting::All(mask) => (mask != 0, mask, Vec::new()),
             MidiInputRouting::Ports(ports) => (false, 0, ports.iter().map(|port| {
                 let public = port_view(view, &port.uid);
                 json!({"key":public.handle,"name":public.name,"detail":channel_label(port.channels),
@@ -292,15 +292,15 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
                     "detail":"","availability":if tracks[source]["type"] == 1 { "available" } else { "missing" }}));
             }
         }
-        if let Some(source) = args["source"].as_str()
+        if let Some(source) = args["source"].as_str().filter(|source| !source.is_empty())
             && !inputs.iter().any(|input| input["key"] == source)
             && !midi_sources.iter().any(|input| input["key"] == source)
             && !(all
-                && mask != 0
-                && view
-                    .selected_input
-                    .as_ref()
-                    .is_some_and(|port| port.handle() == source))
+                && (source == "all"
+                    || view
+                        .selected_input
+                        .as_ref()
+                        .is_some_and(|port| port.handle() == source)))
         {
             continue;
         }
@@ -323,7 +323,9 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
         } else {
             None
         };
-        if let Some(filter) = args["destination"].as_str()
+        if let Some(filter) = args["destination"]
+            .as_str()
+            .filter(|filter| !filter.is_empty())
             && !destination
                 .as_ref()
                 .is_some_and(|value| value["key"] == filter)

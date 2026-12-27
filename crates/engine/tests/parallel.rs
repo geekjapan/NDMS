@@ -149,6 +149,57 @@ fn actual_worker_lanes_reproduce_main_cue_and_seek_pcm_in_the_prepared_graph() {
 }
 
 #[test]
+fn four_offline_workers_reproduce_zero_worker_pcm_bit_for_bit() {
+    let project = routed_project();
+    let mut serial = Renderer::prepare(&project, RATE).unwrap();
+    let mut no_workers = ndms_engine::RenderWorkers::new(0).unwrap();
+    let mut parallel = ParallelOfflineRenderer::prepare(&project, RATE, 4).unwrap();
+    assert_eq!(no_workers.thread_count(), 0);
+
+    let mut expected = vec![[f32::NAN; 2]; FRAMES];
+    let mut expected_cue = expected.clone();
+    let mut actual = expected.clone();
+    let mut actual_cue = expected.clone();
+    for (main, cue) in expected.chunks_mut(512).zip(expected_cue.chunks_mut(512)) {
+        no_workers
+            .process_offline_observed(&mut serial, main, Some(cue), |_, _, _| {}, |_| {})
+            .unwrap();
+    }
+    for (main, cue) in actual.chunks_mut(512).zip(actual_cue.chunks_mut(512)) {
+        parallel.process_with_cue(main, cue).unwrap();
+    }
+
+    for (sequential, parallel) in [(&expected, &actual), (&expected_cue, &actual_cue)] {
+        assert!(sequential.iter().flatten().all(|sample| sample.is_finite()));
+        assert!(
+            sequential
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.05)
+        );
+        for (position, (expected, actual)) in sequential.iter().zip(parallel).enumerate() {
+            assert_eq!(
+                actual.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "frame {position}"
+            );
+        }
+    }
+    assert_eq!(serial.position(), FRAMES as u64);
+    assert_eq!(parallel.position(), serial.position());
+
+    let stats = parallel.worker_stats();
+    assert_eq!(stats.len(), 4);
+    let mut threads = HashSet::new();
+    for worker in stats {
+        assert_ne!(worker.thread, thread::current().id());
+        assert!(threads.insert(worker.thread));
+        assert!(worker.finished_blocks > 0);
+        assert_eq!(worker.finished_tracks, worker.finished_blocks);
+    }
+}
+
+#[test]
 fn reusable_lanes_follow_the_actual_graph_across_edits_and_unwind() {
     let mut workers = ndms_engine::RenderWorkers::new(2).unwrap();
     for project in [routed_project(), reference(), routed_project()] {

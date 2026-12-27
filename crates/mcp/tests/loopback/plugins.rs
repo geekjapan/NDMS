@@ -149,11 +149,14 @@ fn mcp_plugins_catalog_scopes_opaque_indices_and_atomic_project_edits() {
     assert_eq!(json!(session.track_id(1).unwrap()), synth_track);
     let tracks = &session.document().manifest()["tracks"];
     assert_eq!(tracks[1]["instrument"]["pluginId"], json!(SYNTH));
+    assert_eq!(tracks[0]["instrument"]["pluginName"], "Fixture Synth");
+    assert_eq!(tracks[1]["instrument"]["pluginName"], "Fixture Synth");
     assert_eq!(tracks[1]["instrument"]["bypassed"], true);
     assert_eq!(tracks[0]["volume"], 0.7);
     assert_eq!(tracks[0]["midiClips"][0]["startBeat"], 2);
     assert_eq!(tracks[0]["devices"][0]["builtinKind"], 0);
     assert_eq!(tracks[0]["devices"][1]["pluginId"], json!(EFFECT));
+    assert_eq!(tracks[0]["devices"][1]["pluginName"], "Fixture FX");
     assert_eq!(tracks[0]["devices"][1]["bypassed"], true);
     session.undo(session.stamp()).unwrap();
     assert_eq!(

@@ -28,6 +28,7 @@ use crate::{
     NotaClipInfo, NotaResult, NotaTrackInfo,
     automation::write::WriteState,
     cv_identity::CvIdentities,
+    freeze::{FreezeTimings, FrozenPlayback},
     gestures::{Key as MixKey, Values as MixValues},
     history::{Cancel, History},
     mixer::Meters,
@@ -225,7 +226,7 @@ pub(crate) struct Snapshot {
     rack_grains: Arc<crate::rack::grain::Bindings>,
     rack_checkpoint: Option<Arc<RackCheckpoint>>,
     authored_effect_states: HashSet<u64>,
-    freeze_timings: crate::freeze::FreezeTimings,
+    freeze_timings: FreezeTimings,
 }
 
 enum RendererHandoff {
@@ -245,8 +246,19 @@ enum SoundEdit {
 
 enum PendingEdit<'a> {
     ModulatorAdded,
+    FrozenTiming(FreezeTimings),
     Sample(&'a SampleAsset),
     InstrumentParameter(InstrumentParameterEdit),
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+struct HostedBlock<'a> {
+    renderer: &'a mut ndms_engine::HostedOfflineRenderer,
+    freeze: &'a mut crate::freeze::FreezeState,
+    meters: &'a mut Meters,
 }
 
 struct RackCheckpoint {
@@ -1239,28 +1251,9 @@ impl Engine {
             .has_output()
             .then(|| self.routing_activity_plan());
         let track_ids = self.ordered_track_ids();
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        let incompatible = self.hosted_live_incompatible();
-        self.runtime.publish_graph(
-            crate::runtime::GraphSources {
-                document: &document,
-                overrides: &overrides,
-                warp_build: &self.warp_build,
-                track_ids: &track_ids,
-                #[cfg(any(
-                    unix,
-                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-                ))]
-                hosted: Some(crate::runtime::HostedSources {
-                    runtime: &mut self.hosted,
-                    routing: &self.routing_identities,
-                    custom: &self.custom.programs,
-                    incompatible,
-                }),
-            },
+        let (runtime, graph) = self.graph_sources(&document, &overrides, &track_ids);
+        runtime.publish_graph(
+            graph,
             activity,
             if tempo_change.is_some() {
                 GraphClock::Beat
@@ -1375,17 +1368,30 @@ impl Engine {
         checkpoint: bool,
         edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
+        self.update_manifest_with_timing(checkpoint, None, edit)
+    }
+
+    pub(crate) fn update_manifest_with_timing<T>(
+        &mut self,
+        checkpoint: bool,
+        timing: Option<FreezeTimings>,
+        edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
+    ) -> Result<T, NotaResult> {
         let mut manifest = self.document().manifest().clone();
         let value = edit(&mut manifest)?;
         if manifest != *self.document().manifest() {
-            self.edit_document(checkpoint, |document| {
-                Ok((
-                    document
-                        .with_manifest(manifest)
-                        .map_err(|_| NotaResult::InvalidArg)?,
-                    (),
-                ))
-            })?;
+            let document = self
+                .document
+                .with_manifest(manifest)
+                .map_err(|_| NotaResult::InvalidArg)?;
+            self.commit_authoring_edit(
+                checkpoint,
+                document,
+                &self.ordered_track_ids(),
+                Arc::clone(&self.cv_identities),
+                timing.map(PendingEdit::FrozenTiming),
+                None,
+            )?;
         }
         Ok(value)
     }
@@ -2233,15 +2239,11 @@ impl Engine {
             snapshot.cv_identities,
             snapshot.routing_identities,
             snapshot.rack_grains,
-            None,
+            // Only the authored Tempo lane owns the retained clock in Undo.
+            restore_frozen_timing.then_some(PendingEdit::FrozenTiming(snapshot.freeze_timings)),
         )?;
         self.tracks = snapshot.tracks;
         self.next_modulator_ids = snapshot.next_modulator_ids;
-        // Flat BPM is live and not part of Undo. Mapping edits own their
-        // retained frozen clock alongside the authored Tempo lane.
-        if restore_frozen_timing {
-            self.freeze.restore_timing(snapshot.freeze_timings);
-        }
         Ok(())
     }
 
@@ -2389,7 +2391,7 @@ impl Engine {
                 same_tracks.then(|| sound_edit(old, new)).flatten(),
                 Some(sample),
             ),
-            Some(PendingEdit::ModulatorAdded) | None => (
+            Some(PendingEdit::ModulatorAdded | PendingEdit::FrozenTiming(_)) | None => (
                 same_instruments.then(|| sound_edit(old, new)).flatten(),
                 None,
             ),
@@ -2469,12 +2471,20 @@ impl Engine {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         let incompatible = self.hosted_live_incompatible();
-        self.runtime.publish_graph(
+        // Publish the new clock and its frozen audio together.
+        let prior_timing = if let Some(PendingEdit::FrozenTiming(timing)) = pending {
+            Some(self.freeze.swap_timing(timing))
+        } else {
+            None
+        };
+        if let Err(error) = self.runtime.publish_graph(
             crate::runtime::GraphSources {
                 document: playback,
                 overrides: &overrides,
                 warp_build: &self.warp_build,
                 track_ids: ids,
+                custom: &self.custom.programs,
+                freeze: &self.freeze,
                 #[cfg(any(
                     unix,
                     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -2482,7 +2492,6 @@ impl Engine {
                 hosted: Some(crate::runtime::HostedSources {
                     runtime: &mut self.hosted,
                     routing: &routing,
-                    custom: &self.custom.programs,
                     incompatible,
                 }),
             },
@@ -2506,7 +2515,12 @@ impl Engine {
             } else {
                 GraphClock::Frame
             },
-        )?;
+        ) {
+            if let Some(timing) = prior_timing {
+                self.freeze.swap_timing(timing);
+            }
+            return Err(error);
+        }
         if same_tracks && self.live_midi.has_active_notes() {
             for (index, &id) in ids.iter().enumerate() {
                 let bypassed =
@@ -2702,7 +2716,11 @@ impl Engine {
                 Ok(())
             }
         } else {
-            self.edit_live_manifest(|manifest| {
+            let timing = (!pin_frozen.is_empty()).then(|| {
+                self.freeze
+                    .retained_timing(&pin_frozen, FrozenPlayback::flat(before))
+            });
+            self.update_manifest_with_timing(false, timing, |manifest| {
                 manifest["transport"]["bpm"] = json!(bpm);
                 if let Some(tracks) = manifest["tracks"].as_array_mut() {
                     for track in tracks {
@@ -2714,8 +2732,6 @@ impl Engine {
         };
         if result.is_err() {
             self.automation_write.set_held_tempo(held);
-        } else {
-            self.freeze.retain_flat_audio_timing(&pin_frozen, before);
         }
         result
     }
@@ -3236,7 +3252,8 @@ impl Engine {
         out: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
     ) -> Result<(f64, usize), NotaResult> {
-        if self.pending_seek && self.playing {
+        // A hosted graph seeks its own synchronous workers in render_arrangement.
+        if self.pending_seek && self.playing && !self.hosted_nodes_active() {
             self.ensure_renderer()?;
             self.renderer
                 .as_ref()
@@ -3321,8 +3338,12 @@ impl Engine {
             return false;
         }
         let tracks = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
-        self.hosted
-            .has_current_nodes(&self.document, &self.routing_identities, &tracks)
+        self.hosted.has_current_nodes(
+            &self.document,
+            &self.routing_identities,
+            &tracks,
+            Some(&self.freeze),
+        )
     }
 
     #[cfg(not(any(
@@ -3382,6 +3403,57 @@ impl Engine {
         }
     }
 
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn offline_host(&mut self) -> Result<Option<HostedBlock<'_>>, NotaResult> {
+        let document = self.playback_document()?;
+        if self.runtime.running()
+            || self.recording.active()
+            || self.warp_build.is_deferred()
+            || !self.streaming_overrides(&document, None)?.is_empty()
+        {
+            return Err(NotaResult::InvalidArg);
+        }
+        let tracks = self.ordered_track_ids();
+        let renderer = self.hosted.offline_renderer(
+            &document,
+            self.rate,
+            self.revision,
+            &self.custom.programs,
+            &self.routing_identities,
+            &tracks,
+            &self.freeze,
+        )?;
+        Ok(renderer.map(|renderer| HostedBlock {
+            renderer,
+            freeze: &mut self.freeze,
+            meters: &mut self.meters,
+        }))
+    }
+
+    pub(crate) fn prepare_freeze_capture(&mut self, track: usize) -> Result<usize, NotaResult> {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if self.hosted_nodes_active()
+            && let Some(HostedBlock { renderer, .. }) = self.offline_host()?
+        {
+            return renderer
+                .prepare_track_capture(track)
+                .map_err(|_| NotaResult::InvalidArg);
+        }
+        let renderer = self.session_renderer()?;
+        renderer
+            .prepare_track_capture(track)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        renderer
+            .track_tap_latency(track)
+            .ok_or(NotaResult::InvalidArg)
+    }
+
     pub(crate) fn render_arrangement(
         &mut self,
         out: &mut [[f32; 2]],
@@ -3395,41 +3467,6 @@ impl Engine {
             return Ok(());
         }
         let loop_landing = crate::transport::loop_landing(self, &self.tempo);
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        if self.hosted_nodes_active() {
-            let document = self.playback_document()?;
-            if self.runtime.running()
-                || cue.is_some()
-                || self.freeze.has_frozen()
-                || self.freeze.capture_track().is_some()
-                || self.recording.active()
-                || monitor.is_some()
-                || self.warp_build.is_deferred()
-                || !self.streaming_overrides(&document, None)?.is_empty()
-            {
-                return Err(NotaResult::InvalidArg);
-            }
-            let track_ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
-            if let Some(frame) = self.hosted.render(
-                &document,
-                self.rate,
-                self.frame(),
-                self.revision,
-                &self.custom.programs,
-                &self.routing_identities,
-                &track_ids,
-                out,
-            )? {
-                self.position.advance(frame, out.len(), loop_landing);
-                self.renderer = None;
-                self.meters.clear();
-                return Ok(());
-            }
-        }
-        self.ensure_renderer()?;
         let capture_track = if cue.is_none() {
             self.freeze
                 .capture_track()
@@ -3437,6 +3474,43 @@ impl Engine {
         } else {
             None
         };
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if self.hosted_nodes_active() {
+            if monitor.is_some() {
+                return Err(NotaResult::InvalidArg);
+            }
+            if let Some(HostedBlock {
+                renderer,
+                freeze,
+                meters,
+            }) = self.offline_host()?
+            {
+                if renderer.position() != first_frame {
+                    renderer
+                        .seek(first_frame)
+                        .map_err(|_| NotaResult::Unknown)?;
+                }
+                if let Some(track) = capture_track {
+                    freeze
+                        .process_capture(renderer.sample_rate(), out, |block, tap| match tap {
+                            Some(tap) => renderer.process_freeze_tap(block, track, tap),
+                            None => renderer.process(block),
+                        })
+                        .map_err(|_| NotaResult::Unknown)?;
+                    meters.clear();
+                } else {
+                    meters.render_hosted(renderer, out, cue)?;
+                }
+                let frame = renderer.position();
+                self.position.advance(frame, out.len(), loop_landing);
+                self.renderer = None;
+                return Ok(());
+            }
+        }
+        self.ensure_renderer()?;
         let mut session_changes = Vec::new();
         let mut recorded = Ok(());
         let record_clock = self.playing && crate::recording::wants_session_clock(&self.recording);
@@ -3448,7 +3522,10 @@ impl Engine {
         }
         if let Some(track) = capture_track {
             self.freeze
-                .process_capture(renderer, track, out)
+                .process_capture(renderer.sample_rate(), out, |block, tap| match tap {
+                    Some(tap) => renderer.process_offline_freeze_tap(block, track, tap),
+                    None => renderer.process_offline(block),
+                })
                 .map_err(|_| NotaResult::Unknown)?;
         } else {
             self.meters.render(

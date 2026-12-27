@@ -23,6 +23,7 @@ pub(crate) struct TrackInputs {
     width: u8,
     source: RecordSource,
     midi_channels: Option<u16>,
+    pub(crate) midi_route: crate::midi_routes::MidiRouteInput,
     monitor: bool,
     armed: bool,
 }
@@ -44,9 +45,11 @@ impl TrackInputs {
             None if node["recordInput"].is_null() => RecordSource::Hardware,
             _ => RecordSource::Unknown,
         };
+        let midi_route =
+            crate::midi_routes::MidiRouteInput::from(MidiInputRouting::from_track(node));
         let midi_channels = if node["type"] == 1 && node["instrument"]["kind"] != 19 {
-            match MidiInputRouting::from_track(node) {
-                MidiInputRouting::All(mask) if mask != 0 => Some(mask),
+            match midi_route {
+                crate::midi_routes::MidiRouteInput::All(mask) if mask != 0 => Some(mask),
                 _ => None,
             }
         } else {
@@ -63,6 +66,7 @@ impl TrackInputs {
                 .unwrap_or(legacy_width),
             source,
             midi_channels,
+            midi_route,
             monitor: node["monitor"] == true,
             armed: node["armed"] == true,
         }
@@ -213,6 +217,7 @@ impl InputChange {
                     );
                 }
                 inputs.midi_channels = Some(channels);
+                inputs.midi_route = crate::midi_routes::MidiRouteInput::All(channels);
             }
             Self::MonitorOff if track.kind == "audio" => inputs.monitor = false,
             Self::Disarm if matches!(track.kind.as_str(), "audio" | "instrument") => {

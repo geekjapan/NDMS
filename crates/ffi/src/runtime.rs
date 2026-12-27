@@ -39,6 +39,8 @@ pub(crate) struct GraphSources<'a> {
     pub(crate) overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
     pub(crate) warp_build: &'a crate::warp_auto::build::WarpBuild,
     pub(crate) track_ids: &'a [i32],
+    pub(crate) custom: &'a ndms_engine::custom::CustomPrograms,
+    pub(crate) freeze: &'a crate::freeze::FreezeState,
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -53,7 +55,6 @@ pub(crate) struct GraphSources<'a> {
 pub(crate) struct HostedSources<'a> {
     pub(crate) runtime: &'a mut crate::plugin_host::Runtime,
     pub(crate) routing: &'a crate::tracks::identity::RoutingIdentities,
-    pub(crate) custom: &'a ndms_engine::custom::CustomPrograms,
     pub(crate) incompatible: bool,
 }
 
@@ -88,19 +89,21 @@ impl GraphSources<'_> {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Some(hosted) = self.hosted.as_mut()
-            && hosted
-                .runtime
-                .has_current_nodes(document, hosted.routing, self.track_ids)
+            && hosted.runtime.has_current_nodes(
+                document,
+                hosted.routing,
+                self.track_ids,
+                Some(self.freeze),
+            )
         {
-            let usable = !hosted.incompatible
-                && !self.warp_build.is_deferred()
-                && config.cue_pair.is_none()
-                && self.overrides.is_empty();
+            let usable =
+                !hosted.incompatible && !self.warp_build.is_deferred() && self.overrides.is_empty();
             let renderer = hosted.runtime.prepare_live(
                 document,
                 hosted.routing,
                 self.track_ids,
-                hosted.custom,
+                self.custom,
+                self.freeze,
                 config.sample_rate,
                 usable.then_some(config.buffer_frames).flatten(),
             )?;
@@ -108,11 +111,14 @@ impl GraphSources<'_> {
                 return Ok((renderer, provider));
             }
         }
+        let frozen = self
+            .freeze
+            .for_mix(document, config.sample_rate, self.track_ids)?;
         let renderer = Renderer::prepare_with_warp(
             document,
             config.sample_rate,
-            [],
-            &Default::default(),
+            frozen,
+            self.custom,
             StreamingPolicy::Memory,
             self.overrides,
             &mut provider,
@@ -725,33 +731,15 @@ impl Runtime {
 
     pub(crate) fn refresh_hybrid_graph(
         &mut self,
-        document: &ProjectDocument,
-        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
-        warp_build: &crate::warp_auto::build::WarpBuild,
+        graph: GraphSources<'_>,
         routing_activity: ndms_engine::RoutingActivityPlan,
-        track_ids: &[i32],
     ) -> Result<(), NotaResult> {
         if self.readback.hosted
             || (self.hybrid.mode == crate::hybrid::Mode::Off && self.readback.hybrid.is_none())
         {
             return Ok(());
         }
-        self.publish_graph_with(
-            GraphSources {
-                document,
-                overrides,
-                warp_build,
-                track_ids,
-                #[cfg(any(
-                    unix,
-                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-                ))]
-                hosted: None,
-            },
-            Some(routing_activity),
-            GraphClock::Frame,
-            true,
-        )
+        self.publish_graph_with(graph, Some(routing_activity), GraphClock::Frame, true)
     }
 
     fn publish_graph_with(
@@ -884,6 +872,8 @@ impl Runtime {
                     overrides: &BTreeMap::new(),
                     warp_build,
                     track_ids: &[],
+                    custom: &Default::default(),
+                    freeze: &Default::default(),
                     #[cfg(any(
                         unix,
                         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -996,13 +986,45 @@ fn renderer_has_hosted(renderer: &Renderer) -> bool {
 }
 
 impl Engine {
+    pub(crate) fn graph_sources<'a>(
+        &'a mut self,
+        document: &'a ProjectDocument,
+        overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
+        track_ids: &'a [i32],
+    ) -> (&'a mut Runtime, GraphSources<'a>) {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        let incompatible = self.hosted_live_incompatible();
+        (
+            &mut self.runtime,
+            GraphSources {
+                document,
+                overrides,
+                warp_build: &self.warp_build,
+                track_ids,
+                custom: &self.custom.programs,
+                freeze: &self.freeze,
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
+                hosted: Some(HostedSources {
+                    runtime: &mut self.hosted,
+                    routing: &self.routing_identities,
+                    incompatible,
+                }),
+            },
+        )
+    }
+
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     pub(crate) fn hosted_live_incompatible(&self) -> bool {
-        self.freeze.has_frozen()
-            || self.freeze.capture_track().is_some()
+        self.freeze.capture_track().is_some()
             || self.recording.active()
             || self.recording.monitor.enabled()
     }
@@ -1087,33 +1109,8 @@ impl Engine {
         let playing = self.playing();
         let routing_activity = self.routing_activity_plan();
         let track_ids = self.ordered_track_ids();
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        let incompatible = self.hosted_live_incompatible();
-        self.runtime.start(
-            GraphSources {
-                document: &document,
-                overrides: &overrides,
-                warp_build: &self.warp_build,
-                track_ids: &track_ids,
-                #[cfg(any(
-                    unix,
-                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-                ))]
-                hosted: Some(HostedSources {
-                    runtime: &mut self.hosted,
-                    routing: &self.routing_identities,
-                    custom: &self.custom.programs,
-                    incompatible,
-                }),
-            },
-            negotiation,
-            beat,
-            playing,
-            routing_activity,
-        )?;
+        let (runtime, graph) = self.graph_sources(&document, &overrides, &track_ids);
+        runtime.start(graph, negotiation, beat, playing, routing_activity)?;
         let config = self
             .runtime
             .output_config()
@@ -1380,3 +1377,6 @@ fn silent_clock_reports_its_abi_status_without_an_output_device() {
     assert_eq!(crate::audio::nota_audio_negotiated_buffer_frames(engine), 0);
     crate::nota_engine_destroy(engine);
 }
+
+#[cfg(test)]
+mod frozen_graph;

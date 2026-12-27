@@ -13,6 +13,7 @@ use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
 use crate::project_view::ProjectView;
+use crate::sample_info::library as project_samples;
 use crate::track_inputs::{self, InputChange};
 use crate::track_order::TrackOrder;
 use crate::wire::{
@@ -390,6 +391,10 @@ fn stage_project_edit(
     {
         state.edits.push(edit);
         return Ok(Some(reply));
+    }
+    if crate::midi_routes::stage(&mut state.project, &edit, state.local_run)?.is_some() {
+        state.edits.push(edit);
+        return Ok(Some(serde_json::Value::Null));
     }
     let Staging {
         project,
@@ -792,13 +797,28 @@ fn install_bridge<'js>(
         }
     })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-    let history_shared = {
+    let (history_shared, sample_catalog) = {
         let state = state.borrow();
-        state.local_run && state.project.shared_versions.is_some()
+        let sample_catalog = state
+            .local_run
+            .then(|| project_samples::capture(&state.project))
+            .transpose()
+            .map_err(|_| Exception::throw_type(ctx, "Invalid project sample metadata"))?;
+        (
+            state.local_run && state.project.shared_versions.is_some(),
+            sample_catalog,
+        )
+    };
+    let samples_available = sample_catalog.is_some();
+    let sample_operations = if samples_available {
+        project_samples::READ_OPERATIONS
+    } else {
+        &[]
     };
     let reads: Vec<_> = READ_OPERATIONS
         .iter()
         .filter(|(name, _)| history_shared || *name != "list_versions")
+        .chain(sample_operations)
         .collect();
     let operations = serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))?;
     let read_insert_macros = Function::new(ctx.clone(), {
@@ -1229,7 +1249,9 @@ fn install_bridge<'js>(
         }
     })?;
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
-        if !history_shared && name == "list_versions" {
+        if (!history_shared && name == "list_versions")
+            || (!samples_available && project_samples::description(&name).is_some())
+        {
             return Err(Exception::throw_range(&ctx, "unknown script operation"));
         }
         let tool = script_definition(&ndms_mcp::Toolsets::default(), &name)
@@ -1240,6 +1262,13 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            if let Some(catalog) = &sample_catalog
+                && project_samples::description(&name).is_some()
+            {
+                let result = project_samples::query(catalog, &name, &encoded)
+                    .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+                return ctx.json_parse(serialize(&result)?);
+            }
             // Internal reference calls also carry theme JSON or DSP source.
             // A tool's external invocation arguments retain their smaller wire limit.
             if encoded.len() > MAX_RESPONSE {
@@ -1258,6 +1287,17 @@ fn install_bridge<'js>(
                     .as_deref()
                     .ok_or(Error::Unknown)?;
                 return ctx.json_parse(versions);
+            }
+            if matches!(name.as_str(), "get_external_midi" | "get_midi_routes") {
+                if encoded.len() > MAX_OPERATION_BYTES {
+                    return Err(Exception::throw_range(
+                        &ctx,
+                        "MIDI route query exceeds its size limit",
+                    ));
+                }
+                let result = crate::midi_routes::query(&state.borrow().project, &name, args)
+                    .map_err(|reason| Exception::throw_type(&ctx, reason))?;
+                return ctx.json_parse(serialize(&result)?);
             }
             if name == "list_midi_output_roles" {
                 let state = state.borrow();
@@ -1338,6 +1378,11 @@ fn install_bridge<'js>(
 }
 
 fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_json::Value> {
+    if let Some(description) = project_samples::description(name) {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = description.into();
+        return Some(tool);
+    }
     crate::wire::operation_fields(name)?;
     let mut tool = catalog.definition(name)?;
     if name == "get_session" {
@@ -1367,6 +1412,15 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         });
     }
     match name {
+        "get_external_midi" => {
+            tool["description"] = "Read an External MIDI track's saved project role, channel and configuration status. Port identifiers, port names and live status are unavailable.".into();
+        }
+        "get_midi_routes" => {
+            tool["description"] = "Read saved MIDI routes. Filter by all, track:<id> or role:<id>. Port identifiers, port names and live status are unavailable.".into();
+        }
+        "set_external_midi_role" => {
+            tool["description"] = "Assign an unbound project MIDI output role to an External MIDI track and keep its channel. Stopped local tool runs only.".into();
+        }
         "list_midi_output_roles" => {
             tool["description"] = "Read saved MIDI output roles, configured or unbound status, and follower track names.".into();
         }
@@ -1563,6 +1617,7 @@ fn registered_argument_names_match_their_published_contracts() {
     for &(name, fields) in EDIT_OPERATIONS
         .iter()
         .chain(READ_OPERATIONS)
+        .chain(project_samples::READ_OPERATIONS)
         .chain(DESTROY_OPERATIONS)
     {
         let definition = script_definition(&catalog, name).unwrap();

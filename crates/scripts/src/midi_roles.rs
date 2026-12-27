@@ -37,7 +37,7 @@ impl MidiRoles {
             if id.len() + name.len() > budget {
                 return Self::default();
             }
-            let configured = row["outputUid"].as_str().is_some_and(|uid| !uid.is_empty());
+            let configured = !row["outputUid"].is_null() && row["outputUid"] != "";
             let role = json!({"id":id,"name":name,"configured":configured});
             let Some(remaining) = budget.checked_sub(role.to_string().len() + 1) else {
                 return Self::default();
@@ -81,6 +81,47 @@ impl MidiRoles {
         (track.instrument_kind == 19)
             .then(|| self.followers.get(&track.id).map(String::as_str))
             .flatten()
+    }
+
+    pub(crate) fn assign_unbound(
+        &mut self,
+        track: &Track,
+        role: &str,
+    ) -> Result<String, &'static str> {
+        let id = self.find(role)?;
+        let row = self.by_id(&id)?;
+        if row["configured"] == true {
+            return Err("a bound MIDI output role requires the owner outside the script");
+        }
+        self.followers.insert(track.id, id.clone());
+        Ok(id)
+    }
+
+    fn by_id(&self, id: &str) -> Result<&Value, &'static str> {
+        let rows = self
+            .rows
+            .as_ref()
+            .ok_or("MIDI output role snapshot is unavailable")?;
+        let mut matches = rows.iter().filter(|row| id_matches(row, id));
+        let role = matches.next().ok_or("unknown MIDI output role")?;
+        if matches.next().is_some() {
+            return Err("ambiguous MIDI output role");
+        }
+        Ok(role)
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn route_role(
+        &self,
+        track: &Track,
+    ) -> Result<Option<(&str, Option<&Value>)>, &'static str> {
+        self.rows
+            .as_ref()
+            .ok_or("MIDI output role snapshot is unavailable")?;
+        Ok(self.followed_role(track).map(|id| {
+            let role = self.by_id(id).ok();
+            (role.and_then(|row| row["id"].as_str()).unwrap_or(id), role)
+        }))
     }
 
     #[cfg(feature = "worker")]

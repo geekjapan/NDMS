@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use ndms_engine::{RenderError, Renderer};
+use ndms_engine::RenderError;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::Value;
@@ -42,6 +42,10 @@ pub(crate) struct FrozenPlayback {
 }
 
 impl FrozenPlayback {
+    pub(crate) fn flat(bpm: f64) -> Self {
+        Self { bpm, source: None }
+    }
+
     pub(crate) fn from_manifest(manifest: &Value, rate: u32, bpm: f64) -> Result<Self, NotaResult> {
         let source = capture_profile(manifest, rate, 0.0).ok_or(NotaResult::InvalidArg)?;
         Ok(Self { bpm, source })
@@ -63,20 +67,38 @@ impl FreezeState {
         !self.frozen.is_empty()
     }
 
-    pub(crate) fn retain_flat_audio_timing(&mut self, tracks: &[i32], bpm: f64) {
-        for track in tracks {
-            if let Some(frozen) = self.frozen.get_mut(track) {
-                frozen.retain_audio_timing(bpm, None);
-            }
-        }
+    pub(crate) fn contains(&self, track: i32) -> bool {
+        self.frozen.contains_key(&track)
     }
 
-    pub(crate) fn retain_mapped_audio_timing(&mut self, tracks: &[i32], clock: FrozenPlayback) {
-        for track in tracks {
-            if let Some(frozen) = self.frozen.get_mut(track) {
-                frozen.retain_audio_timing(clock.bpm, clock.source.as_ref());
-            }
-        }
+    pub(crate) fn for_mix(
+        &self,
+        doc: &ProjectDocument,
+        rate: u32,
+        tracks: &[i32],
+    ) -> Result<Vec<(usize, Arc<Audio>, usize)>, NotaResult> {
+        self.playback_sources(doc, rate, |id| tracks.iter().position(|&track| track == id))
+            .map_err(|_| NotaResult::InvalidArg)
+    }
+
+    pub(crate) fn retained_timing(&self, tracks: &[i32], clock: FrozenPlayback) -> FreezeTimings {
+        FreezeTimings(
+            tracks
+                .iter()
+                .filter_map(|&id| {
+                    let frozen = self.frozen.get(&id)?;
+                    Some((
+                        id,
+                        FreezeTiming {
+                            audio: Arc::downgrade(&frozen.audio),
+                            mapping: Some(
+                                frozen.retained_mapping(clock.bpm, clock.source.as_ref()),
+                            ),
+                        },
+                    ))
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn timing_snapshot(&self) -> FreezeTimings {
@@ -96,14 +118,15 @@ impl FreezeState {
         )
     }
 
-    pub(crate) fn restore_timing(&mut self, timings: FreezeTimings) {
-        for (track, timing) in timings.0 {
-            if let Some(frozen) = self.frozen.get_mut(&track)
+    pub(crate) fn swap_timing(&mut self, mut timings: FreezeTimings) -> FreezeTimings {
+        for (track, timing) in &mut timings.0 {
+            if let Some(frozen) = self.frozen.get_mut(track)
                 && std::ptr::eq(Arc::as_ptr(&frozen.audio), timing.audio.as_ptr())
             {
-                frozen.mapping = timing.mapping;
+                std::mem::swap(&mut frozen.mapping, &mut timing.mapping);
             }
         }
+        timings
     }
 
     pub(crate) fn capture_track(&self) -> Option<i32> {
@@ -112,12 +135,12 @@ impl FreezeState {
 
     pub(crate) fn process_capture(
         &mut self,
-        renderer: &mut Renderer,
-        track_index: usize,
+        rate: u32,
         frames: &mut [[f32; 2]],
+        mut render: impl FnMut(&mut [[f32; 2]], Option<&mut [[f32; 2]]>) -> Result<(), RenderError>,
     ) -> Result<(), RenderError> {
         if let Some(capture) = &mut self.capture {
-            if renderer.sample_rate() != capture.rate {
+            if rate != capture.rate {
                 return Err(RenderError::InvalidSetting(
                     "cannot change sample rate during freeze capture".into(),
                 ));
@@ -125,19 +148,18 @@ impl FreezeState {
             let count = frames.len().min(capture.pcm.len() - capture.cursor);
             if count > 0 {
                 let (capture_output, remaining) = frames.split_at_mut(count);
-                renderer.process_offline_freeze_tap(
+                render(
                     capture_output,
-                    track_index,
-                    &mut capture.pcm[capture.cursor..capture.cursor + count],
+                    Some(&mut capture.pcm[capture.cursor..capture.cursor + count]),
                 )?;
                 capture.cursor += count;
                 if !remaining.is_empty() {
-                    renderer.process_offline(remaining)?;
+                    render(remaining, None)?;
                 }
                 return Ok(());
             }
         }
-        renderer.process_offline(frames)
+        render(frames, None)
     }
 
     pub(crate) fn playback_sources(
@@ -162,6 +184,31 @@ impl FreezeState {
             })
             .collect()
     }
+}
+
+fn set_frozen(engine: &mut Engine, track: i32, frozen: Option<Frozen>) {
+    if let Some(print) = frozen {
+        engine.freeze.frozen.insert(track, print);
+    } else {
+        engine.freeze.frozen.remove(&track);
+    }
+    if engine.runtime.has_output() && engine.refresh_automation_view(false).is_err() {
+        // The void ABI cannot reject a thaw. Never keep playing the stale print.
+        engine.stop_transport();
+        engine.stop_runtime();
+        engine.audio.set_output_state(
+            None,
+            "Audio output stopped after a track freeze change".into(),
+            false,
+            false,
+        );
+    }
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    engine.hosted.invalidate();
+    engine.invalidate_renderer();
 }
 
 fn capture(engine: &mut Engine, track: i32, start: f64, end: f64, tail: bool) -> Option<i64> {
@@ -191,9 +238,7 @@ fn capture(engine: &mut Engine, track: i32, start: f64, end: f64, tail: bool) ->
         return None;
     }
     let mapping = capture_profile(doc.manifest(), rate, start)?;
-    let renderer = engine.session_renderer().ok()?;
-    let latency = renderer.track_tap_latency(index)?;
-    renderer.prepare_track_capture(index).ok()?;
+    let latency = engine.prepare_freeze_capture(index).ok()?;
     let frames = frames as usize;
     let mut pcm = Vec::new();
     pcm.try_reserve_exact(frames).ok()?;
@@ -254,8 +299,7 @@ pub extern "C" fn nota_track_freeze_end(engine: *mut NotaEngine, track: i32) {
             mapping: capture.mapping.map(Arc::new),
             routing: Some(capture.routing),
         };
-        engine.freeze.frozen.insert(track, frozen);
-        engine.invalidate_renderer();
+        set_frozen(engine, track, Some(frozen));
     });
 }
 
@@ -269,8 +313,8 @@ pub extern "C" fn nota_track_freeze_cancel(engine: *mut NotaEngine) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_track_unfreeze(engine: *mut NotaEngine, track: i32) {
     access(engine, (), (), |engine| {
-        if engine.track_index(track).is_some() && engine.freeze.frozen.remove(&track).is_some() {
-            engine.invalidate_renderer();
+        if engine.track_index(track).is_some() && engine.freeze.contains(track) {
+            set_frozen(engine, track, None);
         }
     });
 }
@@ -358,8 +402,7 @@ pub unsafe extern "C" fn nota_track_freeze_set_state(
         }
         let bytes = unsafe { std::slice::from_raw_parts(data, size as usize) };
         if let Some(frozen) = Frozen::decode(bytes, engine.sample_rate()) {
-            engine.freeze.frozen.insert(track, frozen);
-            engine.invalidate_renderer();
+            set_frozen(engine, track, Some(frozen));
         }
     })
 }
@@ -383,12 +426,13 @@ mod tests {
         };
         let mut state = FreezeState::default();
         state.frozen.insert(1, frozen_print(audio.clone()));
-        let original = state.timing_snapshot();
         let manifest = serde_json::json!({"master":{"automation":[{
             "target":6,"points":[{"beat":0.0,"value":120.0},{"beat":4.0,"value":120.0}]
         }]}});
         let old = FrozenPlayback::from_manifest(&manifest, rate, 120.0).unwrap();
-        state.retain_mapped_audio_timing(&[1], old);
+        let pending = state.retained_timing(&[1], old);
+        assert!(state.frozen[&1].mapping.is_none());
+        let original = state.swap_timing(pending);
 
         let slowed = ndms_transport::TempoMap::constant(60.0).unwrap();
         let frozen = &state.frozen[&1];
@@ -400,7 +444,7 @@ mod tests {
         );
 
         let retained = state.timing_snapshot();
-        state.restore_timing(original);
+        state.swap_timing(original);
         assert_eq!(
             state.frozen[&1]
                 .for_playback(&slowed, rate)
@@ -409,7 +453,7 @@ mod tests {
                 .len(),
             16
         );
-        state.restore_timing(retained.clone());
+        state.swap_timing(retained.clone());
         assert_eq!(
             state.frozen[&1].for_playback(&slowed, rate).unwrap().frames,
             audio.frames
@@ -418,7 +462,7 @@ mod tests {
         state
             .frozen
             .insert(1, frozen_print(Arc::new((*audio).clone())));
-        state.restore_timing(retained);
+        state.swap_timing(retained);
         assert!(state.frozen[&1].mapping.is_none());
     }
 }

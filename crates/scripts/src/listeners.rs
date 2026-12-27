@@ -212,7 +212,7 @@ impl ListenerSession {
                 Ok(staged.into_result(session.stamp()))
             }
             Some(StopMode::Keep) => {
-                let result = host.commit_run(session, staged, &self.cancel)?;
+                let result = host.commit_run(session, staged, &self.cancel, None)?;
                 self.preview = None;
                 Ok(result)
             }

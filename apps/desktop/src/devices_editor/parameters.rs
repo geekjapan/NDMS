@@ -168,16 +168,16 @@ pub(super) fn parameters(
             };
 
             let values = match (kind, native) {
-                (0 | 6 | 7, Some(Ok(values))) => Cow::Borrowed(values.as_slice()),
-                (0 | 6 | 7, Some(Err(error))) => return Err(error.clone()),
-                (0 | 6 | 7, None) => return Err("Instrument settings are loading.".into()),
                 (1, _) if value["state"].is_null() => Cow::Owned(
                     ndms_instruments::sampler_parameter_values(&value["sampler"])
                         .map_err(|error| error.to_string())?,
                 ),
-                _ => {
+                (1, _) => {
                     return Err("Editing this instrument's saved parameters is unavailable.".into());
                 }
+                (_, Some(Ok(values))) => Cow::Borrowed(values.as_slice()),
+                (_, Some(Err(error))) => return Err(error.clone()),
+                (_, None) => return Err("Instrument settings are loading.".into()),
             };
 
             registration

@@ -119,6 +119,10 @@ pub(crate) enum Edit {
     DeleteMidiOutputRole {
         role: String,
     },
+    SetExternalMidiRole {
+        track_id: u32,
+        role: String,
+    },
     SetTrackInstrument {
         track_id: u32,
         #[serde(deserialize_with = "builtin_instrument_kind")]
@@ -1010,6 +1014,7 @@ fn negative_one() -> i64 {
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("create_midi_output_role", &["name"]),
     ("rename_midi_output_role", &["role", "name"]),
+    ("set_external_midi_role", &["trackId", "role"]),
     (
         "set_mosaic_group",
         &[
@@ -1507,6 +1512,8 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("list_versions", &[]),
     ("list_midi_output_roles", &[]),
+    ("get_external_midi", &["trackId"]),
+    ("get_midi_routes", &["source", "destination"]),
     ("get_device_sidechain", &["trackId", "deviceIndex"]),
     ("get_instrument_sidechain", &["trackId"]),
     ("list_sidechain_sources", &[]),
@@ -1635,6 +1642,7 @@ impl Edit {
                 | Self::ApplyFactoryPresetInPlace { .. }
                 | Self::CreateMidiOutputRole { .. }
                 | Self::RenameMidiOutputRole { .. }
+                | Self::SetExternalMidiRole { .. }
                 | Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
                 | Self::SetTrackInstrument { .. }
@@ -1886,6 +1894,9 @@ impl Edit {
             Self::CreateMidiOutputRole { .. }
             | Self::RenameMidiOutputRole { .. }
             | Self::DeleteMidiOutputRole { .. } => unreachable!("handled MIDI output role edit"),
+            Self::SetExternalMidiRole { .. } => {
+                unreachable!("handled External MIDI role assignment")
+            }
             Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
             Self::ApplyFactoryPreset { .. } | Self::ApplyFactoryPresetInPlace { .. } => {
                 unreachable!("handled factory preset edit")

@@ -719,8 +719,18 @@ impl Settings {
             ui.heading(tr("Settings"));
             ui.horizontal(|ui| {
                 ui.label(tr("Appearance"));
-                ui.selectable_value(&mut draft.classic, false, tr("Current"));
-                ui.selectable_value(&mut draft.classic, true, tr("Classic"));
+                for (classic, label) in [(false, tr("Current")), (true, tr("Classic"))] {
+                    let selected = draft.classic == classic;
+                    let choice = ui.selectable_value(&mut draft.classic, classic, label);
+                    choice.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            choice.enabled(),
+                            selected,
+                            label,
+                        )
+                    });
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(tr("Language"));
@@ -781,6 +791,7 @@ impl Settings {
         });
         if before != draft.classic {
             theme::apply(ctx, draft.classic);
+            ctx.request_repaint();
         }
         if !can_change_storage {
             draft.stream_wav = self.current.stream_wav;
@@ -794,6 +805,7 @@ impl Settings {
         } else if cancel || modal.should_close() {
             self.draft = None;
             theme::apply(ctx, self.current.classic);
+            ctx.request_repaint();
         }
     }
 }

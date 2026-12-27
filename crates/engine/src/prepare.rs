@@ -28,10 +28,26 @@ use crate::{
     streaming::{AudioLoader, AudioStorage, StreamConfig},
 };
 
+pub(crate) type FrozenTracks = BTreeMap<usize, (Arc<Audio>, usize)>;
+
+pub(crate) fn frozen_tracks(
+    sources: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+) -> Result<FrozenTracks, RenderError> {
+    let mut frozen = BTreeMap::new();
+    for (track, audio, latency) in sources {
+        if frozen.insert(track, (audio, latency)).is_some() {
+            return Err(RenderError::InvalidSetting(format!(
+                "duplicate frozen track index {track}"
+            )));
+        }
+    }
+    Ok(frozen)
+}
+
 pub(crate) fn renderer(
     doc: &ProjectDocument,
     sample_rate: u32,
-    mut frozen: BTreeMap<usize, (Arc<Audio>, usize)>,
+    mut frozen: FrozenTracks,
     hosted: HostedInserts,
     custom: &CustomPrograms,
     streaming: StreamConfig<'_>,

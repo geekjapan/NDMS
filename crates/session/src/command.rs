@@ -974,6 +974,14 @@ pub enum Command {
         index: usize,
         plugin_id: ndms_plugins::PluginId,
     },
+    /// Insert a scanned plug-in with a display name. No index means an instrument.
+    #[serde(skip)]
+    InsertNamedHostedPlugin {
+        track: TrackId,
+        index: Option<usize>,
+        plugin_id: ndms_plugins::PluginId,
+        name: String,
+    },
     #[serde(skip)]
     SetHostedPluginState {
         device: DeviceId,

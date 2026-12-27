@@ -82,13 +82,8 @@ fn set_mode(engine: &mut Engine, mode: Mode) -> Result<(), NotaResult> {
     let routes = engine.routing_activity_plan();
     let track_ids = engine.ordered_track_ids();
     engine.runtime.set_hybrid_mode(mode);
-    if let Err(error) = engine.runtime.refresh_hybrid_graph(
-        &document,
-        &overrides,
-        &engine.warp_build,
-        routes,
-        &track_ids,
-    ) {
+    let (runtime, graph) = engine.graph_sources(&document, &overrides, &track_ids);
+    if let Err(error) = runtime.refresh_hybrid_graph(graph, routes) {
         engine.runtime.set_hybrid_mode(previous);
         return Err(error);
     }

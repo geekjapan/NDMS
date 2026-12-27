@@ -25,16 +25,17 @@ pub(crate) fn insert_instrument(
     edit: &mut Candidate<'_>,
     track: TrackId,
     plugin: PluginId,
+    name: Option<&str>,
 ) -> Result<(), SessionError> {
     if !matches!(plugin, PluginId::Vst3(_)) {
         return Err(SessionError::InvalidEdit("hosted instruments require VST3"));
     }
     let index = edit.track_index(track)?;
-    device::insert_instrument(
-        edit,
-        index,
-        json!({"kind":-1,"pluginId":plugin,"bypassed":true}),
-    )
+    let mut instrument = json!({"kind":-1,"pluginId":plugin,"bypassed":true});
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        instrument["pluginName"] = json!(name);
+    }
+    device::insert_instrument(edit, index, instrument)
 }
 
 fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
@@ -107,6 +108,7 @@ pub(crate) fn insert(
     track: TrackId,
     index: usize,
     plugin_id: PluginId,
+    name: Option<&str>,
 ) -> Result<(), SessionError> {
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();
@@ -121,7 +123,10 @@ pub(crate) fn insert(
             .collect();
         device::remap(edit, track, DeviceKind::Audio, &mapping)?;
     }
-    let effect = json!({"builtinKind":-1,"pluginId":plugin_id,"bypassed":true,"params":[]});
+    let mut effect = json!({"builtinKind":-1,"pluginId":plugin_id,"bypassed":true,"params":[]});
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        effect["pluginName"] = json!(name);
+    }
     list(&mut edit.manifest["tracks"][track], "devices")?.insert(index, effect);
     edit.ids.0[track]
         .device_chain_mut(DeviceKind::Audio)

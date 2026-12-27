@@ -93,6 +93,26 @@ impl ApprovedSampleCatalog {
             .ok_or_else(|| "Unknown approved sample reference".into())
     }
 
+    /// Query this in-memory catalog without starting an MCP server or resolving a file path.
+    pub fn query_metadata(&self, name: &str, mut args: Value) -> Result<Value, String> {
+        if !matches!(name, "search_samples" | "get_sample_info") {
+            return Err("Unknown sample metadata operation".into());
+        }
+        crate::tools::catalog(&crate::Toolsets::default())
+            .find(|tool| tool.name == name)
+            .ok_or("Unknown sample metadata operation")?
+            .bind(&mut args)?;
+        self.metadata(name, &args)
+    }
+
+    fn metadata(&self, name: &str, args: &Value) -> Result<Value, String> {
+        match name {
+            "search_samples" => self.search(args),
+            "get_sample_info" => self.lookup(&args["path"]).map(sample_value),
+            _ => Err("Unknown sample metadata operation".into()),
+        }
+    }
+
     fn search(&self, args: &Value) -> Result<Value, String> {
         let kind = match args["kind"]
             .as_str()
@@ -335,8 +355,7 @@ impl LocalCatalogs {
             .as_deref()
             .ok_or("No approved sample catalog")?;
         match name {
-            "search_samples" => catalog.search(args),
-            "get_sample_info" => catalog.lookup(&args["path"]).map(sample_value),
+            "search_samples" | "get_sample_info" => catalog.metadata(name, args),
             "find_similar_samples" => catalog.similar(args),
             _ => Err("Unknown local catalog operation".into()),
         }

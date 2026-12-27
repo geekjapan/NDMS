@@ -494,6 +494,55 @@ fn p17_subtractive_voice_limit_and_pedal_stop_allocate_nothing() {
 }
 
 #[test]
+fn subtractive_voice_overflow_keeps_the_same_notes_as_nota() {
+    let document = ProjectDocument::new();
+    let bass = include_bytes!("reference/bass.bin");
+    let mono = REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 7)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "mono")
+        .unwrap();
+    let bass = ndms_instruments::with_parameter_value(7, Some(bass), mono, 0.0).unwrap();
+    let volt = include_bytes!("reference/volt.bin");
+    let notes: [_; 17] = std::array::from_fn(|i| note_on(0, i as u64 + 1, 42 + i as u8, 91));
+
+    for (kind, state) in [(7, bass.as_slice()), (6, volt.as_slice())] {
+        let prepare = || {
+            Instrument::prepare_with_state(&document, &json!({"kind": kind}), Some(state), RATE)
+                .unwrap()
+        };
+        let mut actual = [[0.0; 2]; 512];
+        let mut expected = [[0.0; 2]; 512];
+
+        let mut instrument = prepare();
+        let mut reference = prepare();
+        // Both pinned findFreeVoice implementations choose the first slot on an envelope tie.
+        let mut survivors = notes;
+        survivors[0] = notes[16];
+        instrument.process(&mut actual, &notes);
+        reference.process(&mut expected, &survivors[..16]);
+        assert!(
+            actual == expected,
+            "kind {kind}: first occupied slot loses the tie"
+        );
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 1e-4));
+
+        let mut instrument = prepare();
+        let mut reference = prepare();
+        instrument.process(&mut actual, &notes[..15]);
+        reference.process(&mut expected, &notes[..15]);
+        // The just-started sixteenth voice is quieter than the other fifteen.
+        instrument.process(&mut actual, &notes[15..]);
+        reference.process(&mut expected, &notes[16..]);
+        assert!(actual == expected, "kind {kind}: the quietest voice loses");
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 1e-4));
+    }
+}
+
+#[test]
 fn nested_native_state_and_embedded_sample_restore_without_files() {
     let doc = ProjectDocument::new();
     let mut synth =

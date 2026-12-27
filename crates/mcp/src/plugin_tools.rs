@@ -243,9 +243,11 @@ impl PluginPublication {
                 if let Some(device) = session.device_id(track, DeviceKind::Instrument, 0) {
                     edits.push(Command::RemoveDevice { device });
                 }
-                edits.push(Command::InsertHostedInstrument {
+                edits.push(Command::InsertNamedHostedPlugin {
                     track,
+                    index: None,
                     plugin_id: plugin.id,
+                    name: plugin.name.clone(),
                 });
                 session
                     .apply(session.stamp(), &edits)
@@ -266,10 +268,11 @@ impl PluginPublication {
                 session
                     .apply(
                         session.stamp(),
-                        &[Command::InsertHostedPlugin {
+                        &[Command::InsertNamedHostedPlugin {
                             track,
-                            index,
+                            index: Some(index),
                             plugin_id: plugin.id,
+                            name: plugin.name.clone(),
                         }],
                     )
                     .map_err(crate::tools::session_error)?;

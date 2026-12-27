@@ -205,6 +205,7 @@ fn unsupported_and_over_budget_samples_leave_other_reads_available() {
                 first:nota.get_sampler_info(id(0)).hasSample,
                 last:nota.get_sampler_info(id(130)).hasSample,
                 hosted:nota.get_sampler_info(id(1)),
+                approved:nota.search_samples({limit:500}).samples.length,
                 failures:[
                     failure('get_sampler_info',id(131)),
                     failure('get_sampler_info',id(2)),
@@ -220,7 +221,7 @@ fn unsupported_and_over_budget_samples_leave_other_reads_available() {
     assert_eq!(
         result,
         json!({
-            "first":true,"last":true,"hosted":empty(),"n":132,"failures":[
+            "first":true,"last":true,"hosted":empty(),"n":132,"approved":128,"failures":[
                 ["NotaError","get_sampler_info","sample metadata is unavailable"],
                 ["NotaError","get_sampler_info","sample metadata is unavailable"],
                 ["NotaError","get_grain_info","sample metadata is unavailable"],
@@ -233,16 +234,123 @@ fn unsupported_and_over_budget_samples_leave_other_reads_available() {
 }
 
 #[test]
-fn published_script_cannot_read_local_sample_receipts() {
+fn local_script_searches_and_reads_prepared_sample_receipts() {
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([
+        {"type":1,"instrument":{"kind":1}},
+        {"type":1,"instrument":{"kind":10}},
+        {"type":1,"instrument":{"kind":10,"sampler":{"sample":"synthetic-private.wav"}}},
+    ])));
+    let search = r#"tool({can:'read',run(){ return nota.search_samples(); }});"#;
+    assert_eq!(
+        run(&host, &mut session, search),
+        json!({"samples":[],"stillAnalysing":0})
+    );
+    for (index, kind, audio) in [
+        (0, SampleInstrumentKind::Sampler, audio(1, 44_100, 4_410)),
+        (1, SampleInstrumentKind::Grain, audio(2, 48_000, 9_600)),
+    ] {
+        let track = session.track_id(index).unwrap();
+        session
+            .assign_prepared_sample(
+                session.stamp(),
+                PreparedSampleTarget::Instrument { track, kind },
+                audio,
+                60,
+                &format!("Sample {}", index + 1),
+            )
+            .unwrap();
+    }
+    let stamp = session.stamp();
+    let result = run(
+        &host,
+        &mut session,
+        r#"
+        tool({can:'read',run() {
+            const search = nota.search_samples({text:'SaMpLe'});
+            const [, grain] = search.samples;
+            const fail = (fn) => {
+                try { fn(); }
+                catch (error) { return [error.name,error.tool]; }
+            };
+            return {
+                search,
+                selected:nota.search_samples({text:'2 sample',limit:1}).samples,
+                info:nota.get_sample_info({path:grain.path}),
+                empty:[{kind:'loops'},{key:'F# minor'},{bpmMax:99}].map(
+                    filter => nota.search_samples(filter).samples),
+                errors:[
+                    fail(() => nota.get_sample_info({path:'/synthetic-private.wav'})),
+                    fail(() => nota.get_sample_info({path:'ndms-sample:unapproved'})),
+                    fail(() => nota.search_samples({unexpected:true})),
+                    fail(() => nota.search_samples({bpmMin:Infinity})),
+                    fail(() => nota.search_samples({limit:0})),
+                ],
+                listed:nota.list().filter(tool => ['search_samples','get_sample_info']
+                    .includes(tool.name)).map(tool => tool.safety),
+                required:nota.describe('get_sample_info').required,
+                loads:['add_sampler_track','load_sampler_sample','add_grain_track',
+                    'load_grain_sample','add_session_audio_file'].map(name => typeof nota[name]),
+            };
+        }});
+        "#,
+    );
+    assert_eq!(session.stamp(), stamp);
+    let rows = result["search"]["samples"].as_array().unwrap();
+    let row = |index: usize, label: &str, duration: f64| {
+        let reference = rows[index]["path"].as_str().unwrap();
+        assert!(reference.starts_with("ndms-sample:project-"));
+        assert_eq!(
+            rows[index],
+            json!({"path":reference,"name":label,"kind":"unknown","bpm":0,"key":null,
+                "durationSec":duration,"bpmSource":"unknown"})
+        );
+    };
+    assert_eq!(rows.len(), 2);
+    row(0, "Sample 1", 0.1);
+    row(1, "Sample 2", 0.2);
+    assert_ne!(rows[0]["path"], rows[1]["path"]);
+    assert_eq!(result["search"]["stillAnalysing"], 0);
+    assert_eq!(result["selected"], json!([rows[1]]));
+    assert_eq!(result["info"], rows[1]);
+    assert_eq!(result["empty"], json!([[], [], []]));
+    assert_eq!(
+        result["errors"],
+        json!([
+            ["NotaError", "get_sample_info"],
+            ["NotaError", "get_sample_info"],
+            ["NotaError", "search_samples"],
+            ["NotaError", "search_samples"],
+            ["NotaError", "search_samples"]
+        ])
+    );
+    assert_eq!(result["listed"], json!(["read", "read"]));
+    assert_eq!(result["required"], json!(["path"]));
+    assert_eq!(result["loads"], json!(vec!["undefined"; 5]));
+}
+
+#[test]
+fn sample_catalog_is_hidden_from_published_scripts_and_listeners() {
     let host = host();
     let cancel = Cancellation::default();
     let scratch = tempfile::tempdir().unwrap();
     fs::create_dir(scratch.path().join("scripting")).unwrap();
     let source = r#"
+        const visibility = () => {
+            const catalog = nota.list().filter(({name}) =>
+                ['get_sample_info','search_samples'].includes(name)).length;
+            let described;
+            try { nota.describe('get_sample_info'); }
+            catch (err) { described = err.name; }
+            return {catalog, described, info:typeof nota.get_sample_info, search:typeof nota.search_samples};
+        };
+        on('beat', () => log(visibility()));
         tool({name:'Sample read',can:'read',run() {
             const [{id:trackId}] = nota.get_overview().tracks;
-            try { return nota.get_sampler_info({trackId}); }
-            catch (error) { return error.message; }
+            try {
+                return {sampler:nota.get_sampler_info({trackId}), samples:nota.search_samples()};
+            }
+            catch (error) { return {error:error.message, ...visibility()}; }
         }});
     "#;
     fs::write(scratch.path().join("scripting/item.js"), source).unwrap();
@@ -264,21 +372,43 @@ fn published_script_cannot_read_local_sample_receipts() {
         audio(1, 44_100, 32),
         38,
     );
-    assert_eq!(run(&host, &mut session, source)["hasSample"], true);
+    let local = run(&host, &mut session, source);
+    assert_eq!(local["sampler"]["hasSample"], true);
+    assert_eq!(local["samples"]["samples"][0]["name"], "Sample 7");
     let review = ndms_scripts::review_bundle_script(session.document(), 0).unwrap();
     host.approve(review.fingerprint());
     let inspection = host.prepare_bundle_inspection(&session, &review).unwrap();
-    let declaration = host
+    let inspection = host
         .finish_inspection(host.execute(inspection, &cancel).unwrap(), &cancel)
-        .unwrap()
-        .tool
         .unwrap();
     let invocation = host
-        .prepare_published_tool(&session, &review, &declaration, json!({}))
+        .prepare_published_tool(
+            &session,
+            &review,
+            inspection.tool.as_ref().unwrap(),
+            json!({}),
+        )
         .unwrap();
     let staged = host.execute(invocation, &cancel).unwrap();
     let result = host.commit(&mut session, staged, &cancel).unwrap();
-    assert_eq!(result.result, "sample metadata is unavailable");
+    assert_eq!(
+        result.result,
+        json!({"error":"sample metadata is unavailable","catalog":0,"described":"NotaError",
+            "info":"undefined","search":"undefined"})
+    );
+    let mut listener = host
+        .start_listeners(&session, &review, &inspection)
+        .unwrap();
+    let event = listener
+        .prepare_event(&host, &session, "beat", json!({"beat": 1}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(event, listener.cancellation()).unwrap();
+    let result = listener.apply_event(&host, &mut session, staged).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.log[0]).unwrap(),
+        json!({"catalog":0,"described":"NotaError","info":"undefined","search":"undefined"})
+    );
 }
 
 #[test]

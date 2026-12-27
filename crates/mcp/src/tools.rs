@@ -654,7 +654,7 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("get_track_midi_input", ["mixer"], MidiRoutes, "Read an instrument track's saved MIDI input channels and any owner-shared input handle.", "trackId":"integer"),
     tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs or the selected input handle. Channel 0 means all channels. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?" = 0, "inputs":"midi_inputs?"),
-    tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved external routes and internal MIDI sources, with availability of the owner-selected output.", "source":"string?", "destination":"string?"),
+    tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved MIDI routes, internal MIDI sources, and availability of the owner-selected output. Filter source by all, an input handle, or track:<id>.", "source":"string?", "destination":"string?"),
     tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved destination, channel and availability.", "trackId":"integer"),
     tool!(
         "list_midi_output_roles",

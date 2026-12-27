@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::runtime::{GraphSources, HostedSources};
 use ndms_io::OutputConfig;
 use ndms_realtime::GraphStamp;
-use std::collections::BTreeMap;
 
 fn output(e: *mut NotaEngine, latency: usize) -> Vec<[f32; 2]> {
     let mut graph = None;
@@ -21,18 +19,9 @@ fn output(e: *mut NotaEngine, latency: usize) -> Vec<[f32; 2]> {
             latency_frames: None,
             sample_format: "f32".into(),
         };
-        let mut sources = GraphSources {
-            document: &document,
-            overrides: &BTreeMap::new(),
-            warp_build: &engine.warp_build,
-            track_ids: &engine.ordered_track_ids(),
-            hosted: Some(HostedSources {
-                runtime: &mut engine.hosted,
-                routing: &engine.routing_identities,
-                custom: &engine.custom.programs,
-                incompatible: false,
-            }),
-        };
+        let track_ids = engine.ordered_track_ids();
+        let overrides = Default::default();
+        let (_, mut sources) = engine.graph_sources(&document, &overrides, &track_ids);
         graph = Some(sources.prepare(&config).unwrap().0);
     });
     let graph = graph.unwrap();

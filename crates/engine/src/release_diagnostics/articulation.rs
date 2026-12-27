@@ -246,6 +246,7 @@ fn delivery_cases() -> Result<(), i32> {
         inserts,
         &Default::default(),
         StreamingPolicy::Memory,
+        [],
     )
     .map_err(|_| 20)?;
     host.process(&mut [[0.0; 2]; 128]);
@@ -546,6 +547,7 @@ fn hosted_renderer(
         inserts,
         &Default::default(),
         StreamingPolicy::Memory,
+        [],
     )
     .ok()?;
     Some((renderer, trace))
@@ -766,6 +768,7 @@ fn rack_renderer(
         inserts,
         &Default::default(),
         StreamingPolicy::Memory,
+        [],
     )
     .ok()?;
     Some((renderer, trace))

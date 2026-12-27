@@ -758,6 +758,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imported_audio_table_survives_save_and_reopen() {
+        use crate::{
+            live_midi::nota_track_note_on, nota_engine_create, nota_engine_destroy,
+            nota_engine_render_offline_at, track_instrument::nota_engine_add_wavetable_synth_track,
+        };
+        use std::{ffi::CString, mem::MaybeUninit};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("two-cycles.wav");
+        let bundle = scratch.path().join("Aurora.nota");
+        Audio {
+            sample_rate: 48_000,
+            frames: (0..2 * FRAME)
+                .map(|i| {
+                    let cycles = (i / FRAME + 1) as f32;
+                    let phase = std::f32::consts::TAU * cycles * (i % FRAME) as f32 / FRAME as f32;
+                    [phase.sin() * 0.5; 2]
+                })
+                .collect(),
+        }
+        .write_wav_with_channels(&source, 1)
+        .unwrap();
+        let path = CString::new(source.to_str().unwrap()).unwrap();
+        let mut handle = ptr::null_mut();
+        assert_eq!(
+            unsafe { file::nota_aurora_table_build(path.as_ptr(), &mut handle) },
+            0
+        );
+        assert!(!handle.is_null());
+        let mut expected_data = vec![0.0; 2 * FRAME];
+        let capacity = expected_data.len() as i64;
+        assert_eq!(
+            unsafe { nota_aurora_table_frames(handle, expected_data.as_mut_ptr(), capacity) },
+            capacity
+        );
+        assert_ne!(expected_data[..FRAME], expected_data[FRAME..]);
+
+        let read = |engine, track| {
+            let mut info = MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { nota_track_aurora_table_info(engine, track, 0, info.as_mut_ptr()) },
+                1
+            );
+            let info = unsafe { info.assume_init() };
+            assert_eq!(
+                (info.frames, info.origin, info.use_custom, info.missing),
+                (2, 0, 1, 0)
+            );
+            assert_eq!(info.name, c_name("two-cycles.wav"));
+            assert_eq!(
+                info.hash,
+                ndms_instruments::aurora_table_hash(&expected_data)
+            );
+            let mut data = vec![0.0; expected_data.len()];
+            assert_eq!(
+                unsafe {
+                    nota_track_aurora_table_read(engine, track, 0, data.as_mut_ptr(), capacity)
+                },
+                capacity
+            );
+            assert_eq!(data, expected_data);
+        };
+        let play = |engine, track| {
+            let mut pcm = [0.0_f32; 4096];
+            assert_eq!(nota_track_note_on(engine, track, 60, 0.8), NotaResult::Ok);
+            assert_eq!(
+                unsafe { nota_engine_render_offline_at(engine, pcm.as_mut_ptr(), 2048, 48_000.0) },
+                NotaResult::Ok
+            );
+            assert!(pcm.iter().all(|sample| sample.is_finite()));
+            assert!(pcm.iter().any(|sample| sample.abs() > 1e-4));
+            pcm
+        };
+
+        let engine = nota_engine_create();
+        let track = nota_engine_add_wavetable_synth_track(engine);
+        assert_eq!(nota_track_aurora_set_table(engine, track, 0, handle, 1), 1);
+        nota_aurora_table_free(handle);
+        read(engine, track);
+        assert!(access(engine, false, false, |engine| {
+            ndms_storage::save_as(engine.document(), &bundle).is_ok()
+        }));
+        let expected_audio = play(engine, track);
+        nota_engine_destroy(engine);
+        std::fs::remove_file(source).unwrap();
+
+        let reopened = ProjectDocument::open(&bundle).unwrap();
+        let engine = nota_engine_create();
+        let track = nota_engine_add_wavetable_synth_track(engine);
+        assert!(access(engine, false, false, |engine| {
+            engine.edit_document(false, |_| Ok((reopened, ()))).is_ok()
+        }));
+        read(engine, track);
+        assert_eq!(play(engine, track), expected_audio);
+        nota_engine_destroy(engine);
+    }
+
+    #[test]
     fn future_table_state_updates_only_its_parameter_prefix() {
         let document = ProjectDocument::new();
         let mut manifest = document.manifest().clone();

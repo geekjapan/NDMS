@@ -462,8 +462,6 @@ impl HostedPlan {
                 host.restore_state(&state)
                     .map_err(|error| make_error(error.to_string()))?;
             }
-            host.set_offline(true)
-                .map_err(|error| make_error(error.to_string()))?;
             let insert = match binding.slot {
                 Some(slot) => PreparedOfflineHostedInsert::new(
                     binding.track.map_or(HostedNode::Master, HostedNode::Track),
@@ -2435,6 +2433,9 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
 mod hosted_tests {
     use super::*;
     use ndms_session::{Command, DeviceKind};
+
+    #[cfg(target_os = "macos")]
+    mod stock_au;
 
     #[test]
     fn approval_binds_only_the_exact_live_device_and_project_generation()

@@ -65,28 +65,24 @@ impl Audition {
 
     pub(super) fn pump(&mut self, ctx: &Context) -> Result<bool, String> {
         match &mut self.state {
-            State::Preparing(receiver) => match receiver.try_recv() {
-                Ok(prepared) => {
-                    let prepared = prepared?;
-                    let stamp = GraphStamp {
-                        generation: 0,
-                        revision: 0,
-                    };
-                    let mut output = Output::open_default(&prepared.document, stamp)
-                        .map_err(|error| error.to_string())?;
-                    output.control().play();
-                    self.state = State::Playing {
-                        output: Box::new(output),
-                        duration: prepared.duration,
-                        started: Instant::now(),
-                        drain_started: None,
-                    };
-                }
-                Err(TryRecvError::Empty) => return Ok(true),
-                Err(TryRecvError::Disconnected) => {
-                    return Err("Audition worker stopped.".into());
-                }
-            },
+            State::Preparing(receiver) => {
+                let Some(prepared) = poll_prepared(receiver)? else {
+                    return Ok(true);
+                };
+                let stamp = GraphStamp {
+                    generation: 0,
+                    revision: 0,
+                };
+                let mut output = Output::open_default(&prepared.document, stamp)
+                    .map_err(|error| error.to_string())?;
+                output.control().play();
+                self.state = State::Playing {
+                    output: Box::new(output),
+                    duration: prepared.duration,
+                    started: Instant::now(),
+                    drain_started: None,
+                };
+            }
             State::Playing {
                 output,
                 duration,
@@ -116,6 +112,40 @@ impl Audition {
         }
         ctx.request_repaint_after(Duration::from_millis(30));
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_prepared(&mut self) -> Result<Option<Audio>, String> {
+        let State::Preparing(receiver) = &self.state else {
+            panic!("synthetic audition must never open system output");
+        };
+        let Some(prepared) = poll_prepared(receiver)? else {
+            return Ok(None);
+        };
+        let renderer = ndms_engine::Renderer::prepare(&prepared.document, 48_000)
+            .map_err(|error| error.to_string())?;
+        let (mut control, mut endpoint) = ndms_realtime::connect(
+            renderer,
+            GraphStamp {
+                generation: 0,
+                revision: 0,
+            },
+        );
+        control.play();
+        let mut frames = vec![[0.0; 2]; 2048];
+        endpoint.process(&mut frames);
+        Ok(Some(Audio {
+            sample_rate: 48_000,
+            frames,
+        }))
+    }
+}
+
+fn poll_prepared(receiver: &Receiver<Result<Excerpt, String>>) -> Result<Option<Excerpt>, String> {
+    match receiver.try_recv() {
+        Ok(prepared) => prepared.map(Some),
+        Err(TryRecvError::Empty) => Ok(None),
+        Err(TryRecvError::Disconnected) => Err("Audition worker stopped.".into()),
     }
 }
 

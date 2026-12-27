@@ -88,12 +88,23 @@ pub fn bundle_from_path(path: PathBuf) -> PathBuf {
     path
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_DESTINATION: std::cell::RefCell<Option<PathBuf>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 pub fn choose_destination(
     title: &str,
     suggestion: &str,
     extension: &str,
     parent: Option<&Path>,
 ) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_DESTINATION.with_borrow_mut(Option::take) {
+        return Some(path);
+    }
     let description = match extension {
         "nota" => "Nota project bundle",
         "wav" => "Stereo WAV",

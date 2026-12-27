@@ -5,6 +5,8 @@
 pub(crate) mod external_midi;
 mod midi_roles;
 pub(crate) mod mosaic;
+#[cfg(test)]
+mod p17_tests;
 mod parts;
 mod previews;
 mod sampler_state;

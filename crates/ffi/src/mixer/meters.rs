@@ -82,10 +82,77 @@ impl Meters {
         main: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
         emit_session: impl FnMut(SessionTransition),
-        mut tap: impl FnMut(NodeId, &[[f32; 2]]),
+        tap: impl FnMut(NodeId, &[[f32; 2]]),
         monitor: Option<(&mut crate::recording::monitor::Block, bool)>,
     ) -> Result<(), NotaResult> {
-        let track_count = renderer.session_track_count();
+        self.render_block(
+            renderer.session_track_count(),
+            renderer.has_cue_audio() || monitor.is_some(),
+            main,
+            cue,
+            tap,
+            |main, cue, emit_meter| {
+                if let Some((monitor, playing)) = monitor {
+                    renderer.process_offline_with_monitor(
+                        main,
+                        cue.expect("Cue buffer for monitor render"),
+                        emit_meter,
+                        emit_session,
+                        |track, _, output| monitor.render(track, output),
+                        playing,
+                    )
+                } else if renderer.has_device_hybrid()
+                    || (simulated_device && renderer.has_streamed_audio())
+                {
+                    renderer.process_device_observed(main, cue, emit_meter, emit_session)
+                } else if simulated_device {
+                    workers.process_simulated_device_observed(
+                        renderer,
+                        main,
+                        cue,
+                        emit_meter,
+                        emit_session,
+                    )
+                } else {
+                    workers.process_offline_observed(renderer, main, cue, emit_meter, emit_session)
+                }
+            },
+        )
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn render_hosted(
+        &mut self,
+        renderer: &mut ndms_engine::HostedOfflineRenderer,
+        main: &mut [[f32; 2]],
+        cue: Option<&mut [[f32; 2]]>,
+    ) -> Result<(), NotaResult> {
+        self.render_block(
+            renderer.session_track_count(),
+            renderer.has_cue_audio(),
+            main,
+            cue,
+            |_, _| {},
+            |main, cue, emit_meter| renderer.process_observed(main, cue, emit_meter),
+        )
+    }
+
+    fn render_block(
+        &mut self,
+        track_count: usize,
+        needs_cue: bool,
+        main: &mut [[f32; 2]],
+        cue: Option<&mut [[f32; 2]]>,
+        mut tap: impl FnMut(NodeId, &[[f32; 2]]),
+        render: impl FnOnce(
+            &mut [[f32; 2]],
+            Option<&mut [[f32; 2]]>,
+            &mut dyn FnMut(NodeId, u64, &[[f32; 2]]),
+        ) -> Result<(), ndms_engine::RenderError>,
+    ) -> Result<(), NotaResult> {
         self.tracks
             .try_reserve(track_count.saturating_sub(self.tracks.len()))
             .map_err(|_| NotaResult::Unknown)?;
@@ -93,7 +160,7 @@ impl Meters {
         let mut cue = match cue {
             Some(cue) if cue.len() != main.len() => return Err(NotaResult::InvalidArg),
             Some(cue) => Some(cue),
-            None if renderer.has_cue_audio() || monitor.is_some() => {
+            None if needs_cue => {
                 self.cue_buffer
                     .try_reserve(main.len().saturating_sub(self.cue_buffer.len()))
                     .map_err(|_| NotaResult::Unknown)?;
@@ -105,7 +172,7 @@ impl Meters {
         self.tracks.fill(Samples::default());
         self.master = Samples::default();
         self.cue = Samples::default();
-        let emit_meter = |node, _, block: &[[f32; 2]]| {
+        let mut emit_meter = |node, _, block: &[[f32; 2]]| {
             if let NodeId::Track(index) = node
                 && let Some(meter) = self.tracks.get_mut(index)
             {
@@ -113,36 +180,7 @@ impl Meters {
                 tap(node, block);
             }
         };
-        let result = if let Some((monitor, playing)) = monitor {
-            renderer.process_offline_with_monitor(
-                main,
-                cue.as_deref_mut().expect("Cue buffer for monitor render"),
-                emit_meter,
-                emit_session,
-                |track, _, output| monitor.render(track, output),
-                playing,
-            )
-        } else if renderer.has_device_hybrid()
-            || (simulated_device && renderer.has_streamed_audio())
-        {
-            renderer.process_device_observed(main, cue.as_deref_mut(), emit_meter, emit_session)
-        } else if simulated_device {
-            workers.process_simulated_device_observed(
-                renderer,
-                main,
-                cue.as_deref_mut(),
-                emit_meter,
-                emit_session,
-            )
-        } else {
-            workers.process_offline_observed(
-                renderer,
-                main,
-                cue.as_deref_mut(),
-                emit_meter,
-                emit_session,
-            )
-        };
+        let result = render(main, cue.as_deref_mut(), &mut emit_meter);
         if result.is_err() {
             self.tracks.fill(Samples::default());
             return Err(NotaResult::Unknown);

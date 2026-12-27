@@ -293,6 +293,31 @@ impl HostedOfflineRenderer {
         custom: &CustomPrograms,
         policy: StreamingPolicy,
     ) -> Result<Self, RenderError> {
+        Self::prepare_with_frozen(
+            document,
+            rate,
+            inserts,
+            (rack_effects, rack_instruments),
+            custom,
+            policy,
+            [],
+        )
+    }
+
+    /// An offline mix can play printed tracks alongside independently hosted inserts.
+    pub fn prepare_with_frozen(
+        document: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedOfflineHostedInsert>,
+        racks: (
+            Vec<PreparedOfflineRackEffect>,
+            Vec<PreparedOfflineRackInstrument>,
+        ),
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+    ) -> Result<Self, RenderError> {
+        let (rack_effects, rack_instruments) = racks;
         let mut hosted = HostedInserts::bind_offline(document, rate, inserts)?;
         let rack_faults = rack::bind(&mut hosted, document, rate, rack_effects, rack_instruments)?;
         Ok(Self {
@@ -302,6 +327,7 @@ impl HostedOfflineRenderer {
                 hosted,
                 &custom.for_offline(),
                 policy,
+                frozen,
             )?,
             rack_faults,
             failed: false,
@@ -327,8 +353,47 @@ impl HostedOfflineRenderer {
     }
 
     pub fn process(&mut self, output: &mut [Frame]) -> Result<(), RenderError> {
+        self.process_observed(output, None, |_, _, _| {})
+    }
+
+    pub fn session_track_count(&self) -> usize {
+        self.renderer.session_track_count()
+    }
+
+    pub fn has_cue_audio(&self) -> bool {
+        self.renderer.has_cue_audio()
+    }
+
+    pub fn process_observed(
+        &mut self,
+        output: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        meter: impl FnMut(NodeId, u64, &[Frame]),
+    ) -> Result<(), RenderError> {
         self.check_host()?;
-        let result = self.renderer.process_offline(output);
+        let result = self
+            .renderer
+            .process_offline_observed(output, cue, meter, |_| {});
+        self.check_host()?;
+        result
+    }
+
+    pub fn prepare_track_capture(&mut self, track: usize) -> Result<usize, RenderError> {
+        self.check_host()?;
+        self.renderer.prepare_track_capture(track)?;
+        self.renderer
+            .track_tap_latency(track)
+            .ok_or_else(|| RenderError::InvalidSetting("invalid capture track".into()))
+    }
+
+    pub fn process_freeze_tap(
+        &mut self,
+        output: &mut [Frame],
+        track: usize,
+        tap: &mut [Frame],
+    ) -> Result<(), RenderError> {
+        self.check_host()?;
+        let result = self.renderer.process_offline_freeze_tap(output, track, tap);
         self.check_host()?;
         result
     }

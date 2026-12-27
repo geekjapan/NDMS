@@ -668,6 +668,115 @@ mod tests {
     use ndms_project::ProjectDocument;
 
     #[test]
+    fn midi_routes_distinguish_disabled_inputs_from_all_channels() {
+        let document = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":1,"name":"Default"},
+                {"type":1,"name":"Disabled","midiInputAllChannels":0,"midiFromTracks":[0]},
+                {"type":1,"name":"Every port on 2 and 7","midiInputAllChannels":66},
+                {"type":1,"name":"One port","midiInputs":[{"uid":"synthetic-port","channels":32784}]}
+            ]
+        })).unwrap();
+        let mut session = ProjectSession::new(document);
+        let stamp = session.stamp();
+        let ids = (0..4)
+            .map(|index| session.track_id(index).unwrap())
+            .collect::<Vec<_>>();
+        let catalogs = LocalCatalogs {
+            midi_routes: Some(std::sync::Arc::new(crate::MidiRouteView {
+                generation: stamp.generation,
+                selected_input: Some(crate::SelectedMidiInput {
+                    project_uid: "synthetic-port".into(),
+                    handle: 7,
+                    available: true,
+                }),
+                selected_output: None,
+                allow_output_edit: false,
+                allow_input_edit: false,
+                allow_role_edit: false,
+                allow_role_delete: false,
+            })),
+            ..Default::default()
+        };
+        let mut call = |arguments| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                                 "params":{"name":"get_midi_routes","arguments":arguments}});
+            match dispatch(
+                request.to_string().as_bytes(),
+                &Toolsets::parse("arrangement").unwrap(),
+                &Publications::default(),
+                false,
+                &catalogs,
+            ) {
+                Dispatch::Reply(reply) => reply,
+                Dispatch::Project(call) => call.run(
+                    &mut session,
+                    &mut TransportView::default(),
+                    None,
+                    &catalogs,
+                    48_000,
+                    |_, _| panic!("route reads must not control transport"),
+                ),
+                _ => panic!("expected a project call or an argument error"),
+            }
+        };
+        let mut read = |arguments| -> Value {
+            let reply = call(arguments);
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let routes = read(json!({}));
+        assert_eq!(routes.as_array().unwrap().len(), 4);
+        assert_eq!(routes[0]["allInputs"], true);
+        assert_eq!(routes[0]["allInputsChannels"], "");
+        assert_eq!(routes[1]["allInputs"], false);
+        assert_eq!(routes[1]["allInputsChannels"], "");
+        assert_eq!(routes[1]["inputs"], json!([]));
+        assert_eq!(routes[2]["allInputs"], true);
+        assert_eq!(routes[2]["allInputsChannels"], "2, 7");
+        assert_eq!(routes[3]["allInputs"], false);
+        assert_eq!(
+            routes[3]["inputs"],
+            json!([{"key":"midi-input-7","name":"Selected MIDI input","detail":"5, 16","availability":"available"}])
+        );
+        let track_ids = |routes: Value| {
+            routes
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["trackId"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            track_ids(read(json!({"source":"all"}))),
+            vec![json!(ids[0]), json!(ids[2])]
+        );
+        assert_eq!(
+            track_ids(read(json!({"source":"midi-input-7"}))),
+            vec![json!(ids[0]), json!(ids[2]), json!(ids[3])]
+        );
+        let source = format!("track:{}", json!(ids[0]));
+        let internal = read(json!({"source":source}));
+        assert_eq!(track_ids(internal.clone()), vec![json!(ids[1])]);
+        assert_eq!(internal[0]["midiSources"][0]["key"], source);
+        assert_eq!(internal[0]["midiFrom"], internal[0]["midiSources"][0]);
+        assert_eq!(read(json!({"source":"","destination":""})), routes);
+        assert_eq!(read(json!({"source":null})), routes);
+        assert_eq!(read(json!({"source":"synthetic-port"})), json!([]));
+        for invalid in [
+            json!({"source":1}),
+            json!({"destination":[]}),
+            json!({"unexpected":"all"}),
+            json!([]),
+        ] {
+            let reply = call(invalid);
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+        }
+        assert_eq!(session.stamp(), stamp);
+    }
+
+    #[test]
     fn instrument_replacement_keeps_track_links_and_is_one_authorized_edit() {
         let document = ProjectDocument::new();
         let mut manifest = document.manifest().clone();

@@ -412,18 +412,10 @@ impl Renderer {
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
         warp: Option<&mut dyn WarpCacheProvider>,
     ) -> Result<Self, RenderError> {
-        let mut tracks = BTreeMap::new();
-        for (track, audio, latency) in frozen {
-            if tracks.insert(track, (audio, latency)).is_some() {
-                return Err(RenderError::InvalidSetting(format!(
-                    "duplicate frozen track index {track}"
-                )));
-            }
-        }
         prepare::renderer(
             doc,
             sample_rate,
-            tracks,
+            prepare::frozen_tracks(frozen)?,
             HostedInserts::default(),
             custom,
             StreamConfig {
@@ -472,8 +464,24 @@ impl Renderer {
         custom: &CustomPrograms,
         policy: StreamingPolicy,
     ) -> Result<Self, RenderError> {
+        Self::prepare_with_hosted_and_frozen(doc, rate, inserts, custom, policy, [])
+    }
+
+    /// Frozen tracks already contain their inserts. Supply live bindings only for the other tracks.
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn prepare_with_hosted_and_frozen(
+        doc: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedHostedInsert>,
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+    ) -> Result<Self, RenderError> {
         let hosted = HostedInserts::bind(doc, rate, inserts)?;
-        Self::prepare_hosted(doc, rate, hosted, custom, policy)
+        Self::prepare_hosted(doc, rate, hosted, custom, policy, frozen)
     }
 
     #[cfg(any(
@@ -486,11 +494,12 @@ impl Renderer {
         hosted: HostedInserts,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
     ) -> Result<Self, RenderError> {
         prepare::renderer(
             doc,
             rate,
-            BTreeMap::new(),
+            prepare::frozen_tracks(frozen)?,
             hosted,
             custom,
             StreamConfig {

@@ -955,7 +955,12 @@ impl ScriptPanel {
                     .as_ref()
                     .ok_or("Script approval was revoked.")?;
                 let outcome = host
-                    .commit_with_destroy_confirmation(session, staged, &run.cancel)
+                    .commit_with_destroy_confirmation_and_transport(
+                        session,
+                        staged,
+                        &run.cancel,
+                        transport,
+                    )
                     .map_err(|error| error.to_string())?;
                 self.feedback = Some(Ok(Completion {
                     outcome,
@@ -1151,7 +1156,17 @@ impl ScriptPanel {
         Ok(review)
     }
 
-    pub(crate) fn poll(&mut self, session: &mut ProjectSession, ctx: &Context) -> bool {
+    #[cfg(test)]
+    fn poll(&mut self, session: &mut ProjectSession, ctx: &Context) -> bool {
+        self.poll_run(session, ctx, ScriptTransport::default())
+    }
+
+    fn poll_run(
+        &mut self,
+        session: &mut ProjectSession,
+        ctx: &Context,
+        transport: ScriptTransport,
+    ) -> bool {
         self.sync_project(session);
         self.poll_approval(session, ctx);
         let stamp = session.stamp();
@@ -1244,7 +1259,7 @@ impl ScriptPanel {
                 });
                 Ok(None)
             } else {
-                host.commit(session, staged, &pending.cancel)
+                host.commit_with_transport(session, staged, &pending.cancel, transport)
                     .map(Some)
                     .map_err(|error| error.to_string())
             }

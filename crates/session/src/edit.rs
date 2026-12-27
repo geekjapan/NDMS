@@ -659,16 +659,25 @@ impl<'a> Candidate<'a> {
             CreateHostedInstrumentTrack { name, plugin_id } => {
                 self.create_track(crate::TrackKind::Instrument, name)?;
                 let track = self.ids.0.last().expect("new instrument track identity").id;
-                crate::hosted::insert_instrument(self, track, *plugin_id)?;
+                crate::hosted::insert_instrument(self, track, *plugin_id, Some(name))?;
             }
             InsertHostedInstrument { track, plugin_id } => {
-                crate::hosted::insert_instrument(self, *track, *plugin_id)?;
+                crate::hosted::insert_instrument(self, *track, *plugin_id, None)?;
             }
             InsertHostedPlugin {
                 track,
                 index,
                 plugin_id,
-            } => crate::hosted::insert(self, *track, *index, *plugin_id)?,
+            } => crate::hosted::insert(self, *track, *index, *plugin_id, None)?,
+            InsertNamedHostedPlugin {
+                track,
+                index,
+                plugin_id,
+                name,
+            } => match index {
+                Some(index) => crate::hosted::insert(self, *track, *index, *plugin_id, Some(name))?,
+                None => crate::hosted::insert_instrument(self, *track, *plugin_id, Some(name))?,
+            },
             SetHostedPluginState {
                 device,
                 expected_state,

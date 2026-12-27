@@ -62,6 +62,8 @@ pub(crate) struct Track {
     pub piano_fold: bool,
     pub edit_link: bool,
     pub inputs: crate::track_inputs::TrackInputs,
+    pub(crate) external_midi: crate::midi_routes::ExternalMidi,
+    pub(crate) midi_sources: Option<Vec<u32>>,
     pub(crate) instrument_kind: i32,
     pub(crate) instrument_off: bool,
     pub(crate) editable_instrument: bool,
@@ -160,6 +162,10 @@ impl Track {
             piano_fold: track["pianoFold"] == true,
             edit_link: track["type"] == 3 && track["editLink"] == true,
             inputs: crate::track_inputs::TrackInputs::capture(track, track_at),
+            external_midi: crate::midi_routes::ExternalMidi::capture(
+                &track["instrument"]["externalMidi"],
+            ),
+            midi_sources: Some(Vec::new()),
             instrument_kind: instrument
                 .and_then(|instrument| instrument["kind"].as_i64())
                 .and_then(|value| i32::try_from(value).ok())

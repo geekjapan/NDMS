@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
 
+#[cfg(test)]
+mod card_tests;
 mod compare;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller_focus;
@@ -330,7 +332,11 @@ impl DeviceEditor {
         {
             let values = node
                 .map(|track| &track["instrument"])
-                .filter(|instrument| matches!(instrument["kind"].as_i64(), Some(0 | 6 | 7)))
+                .filter(|instrument| {
+                    builtin_kind(DeviceKind::Instrument, instrument).is_some_and(|kind| {
+                        kind != 1 && registered_slug(DeviceKind::Instrument, kind).is_some()
+                    })
+                })
                 .map(|instrument| {
                     ndms_instruments::read_parameter_values(session.document(), instrument)
                         .map_err(|error| error.to_string())
@@ -950,8 +956,15 @@ fn card_name(card: Card<'_>) -> String {
         return "Apple Lowpass".into();
     }
     if kind(card) == Some(-1) || card.value["pluginId"].is_string() {
+        if let Some(name) = card.value["pluginName"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+        {
+            return name.to_owned();
+        }
         return card.value["pluginId"]
             .as_str()
+            .map(|id| legacy_plugin_name(id).unwrap_or(id))
             .filter(|name| !name.is_empty())
             .unwrap_or("Missing plug-in identifier")
             .to_owned();
@@ -980,6 +993,19 @@ fn card_name(card: Card<'_>) -> String {
             Some(kind) => format!("Unrecognized device ({kind})"),
             None => "Unrecognized device".into(),
         })
+}
+
+fn legacy_plugin_name(id: &str) -> Option<&str> {
+    let (format, rest) = id.split_once('-')?;
+    if !matches!(format, "VST" | "VST2" | "VST3" | "AudioUnit" | "CLAP") {
+        return None;
+    }
+    let (rest, uid) = rest.rsplit_once('-')?;
+    let (name, path_hash) = rest.rsplit_once('-')?;
+    [path_hash, uid]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(name)
 }
 
 fn unsupported(card: Card<'_>) -> Option<&'static str> {
@@ -1215,7 +1241,9 @@ mod tests {
                 },
             ]
         });
-        frame_with_events_at_height(ctx, editor, session, track, events, height)
+        let (output, commands) =
+            frame_with_events_at_height(ctx, editor, session, track, events, height);
+        (output.shapes, commands)
     }
 
     pub(super) fn frame_with_events(
@@ -1225,17 +1253,19 @@ mod tests {
         track: TrackId,
         events: Vec<Event>,
     ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
-        frame_with_events_at_height(ctx, editor, session, track, events, 620.0)
+        let (output, commands) =
+            frame_with_events_at_height(ctx, editor, session, track, events, 620.0);
+        (output.shapes, commands)
     }
 
-    fn frame_with_events_at_height(
+    pub(super) fn frame_with_events_at_height(
         ctx: &Context,
         editor: &mut DeviceEditor,
         session: &ProjectSession,
         track: TrackId,
         events: Vec<Event>,
         height: f32,
-    ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+    ) -> (egui::FullOutput, Vec<Command>) {
         let mut commands = Vec::new();
         editor.refresh(session, Some(track));
         let output = ctx.run(
@@ -1254,7 +1284,7 @@ mod tests {
                     });
             },
         );
-        (output.shapes, commands)
+        (output, commands)
     }
 
     pub(super) fn text_position(shapes: &[egui::epaint::ClippedShape], expected: &str) -> Pos2 {
@@ -1649,6 +1679,63 @@ mod tests {
         text_position(&shapes, "Internal");
         assert_eq!(render(&session), internal_pcm);
         assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn missing_plugins_display_names_and_round_trip_opaque_state() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.nota");
+        let state = b"opaque native state\x00\xff";
+        let reference = "plugin-states/original.bin";
+        std::fs::create_dir_all(source.join("plugin-states")).unwrap();
+        std::fs::write(source.join(reference), state).unwrap();
+
+        let modern_id = "vst3:4e444d53544553544741494e56335431";
+        let legacy_id = "VST3-Legacy-Test Gain-1a2b-3c4d";
+        let manifest = serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 0, "devices": [
+                {"builtinKind": -1, "pluginId": modern_id, "pluginName": "Saved Gain",
+                 "state": reference, "opaqueState": {"futureFlag": true}},
+                {"builtinKind": -1, "pluginId": legacy_id, "state": reference}
+            ]}]
+        });
+        std::fs::write(
+            source.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let original = ProjectDocument::open(&source).unwrap();
+        let copy = ndms_storage::save_as(&original, &root.path().join("copy.nota")).unwrap();
+        for document in [original, copy] {
+            let session = ProjectSession::new(document);
+            let track = session.track_id(0).unwrap();
+            let ctx = test_context();
+            let mut editor = DeviceEditor::default();
+            let (shapes, commands) = frame(&ctx, &mut editor, &session, track, None);
+            for name in ["Saved Gain", "Legacy-Test Gain"] {
+                text_position(&shapes, name);
+            }
+            assert!(commands.is_empty());
+            let devices = &session.document().manifest()["tracks"][0]["devices"];
+            assert_eq!(devices[0]["pluginId"], modern_id);
+            assert_eq!(devices[0]["pluginName"], "Saved Gain");
+            assert_eq!(
+                devices[0]["opaqueState"],
+                manifest["tracks"][0]["devices"][0]["opaqueState"]
+            );
+            assert_eq!(devices[1]["pluginId"], legacy_id);
+            assert!(devices[1].get("pluginName").is_none());
+            for device in devices.as_array().unwrap() {
+                let path = session
+                    .document()
+                    .resolve_bundle_file(device["state"].as_str().unwrap())
+                    .unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), state);
+            }
+        }
+        assert_eq!(std::fs::read(source.join(reference)).unwrap(), state);
     }
 
     #[cfg(target_os = "macos")]

@@ -808,3 +808,82 @@ fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
 
 #[cfg(target_os = "macos")]
 mod destroy_confirmation;
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
+    for (access, extra_edit) in [
+        ("change", "nota.set_tempo({bpm:145});"),
+        ("destroy", "nota.remove_track({trackId:tracks[1].id});"),
+    ] {
+        let source = format!(
+            "tool({{can:{access:?},run() {{
+                const tracks = nota.get_overview().tracks;
+                nota.set_external_midi_role({{trackId:tracks[0].id,role:'Spare'}});
+                {extra_edit}
+            }}}});"
+        );
+        let (_directory, _, mut session) = fixture(source.as_bytes());
+        let mut manifest = session.document().manifest().clone();
+        manifest["tracks"] = json!([
+            {"type":1,"name":"External","instrument":{"kind":19}},
+            {"type":0,"name":"Audio"}
+        ]);
+        manifest["midiOutputRoles"] = json!([{"id":"spare","name":"Spare","outputUid":""}]);
+        session.replace(session.document().with_manifest(manifest.clone()).unwrap());
+
+        let mut panel = ScriptPanel::default();
+        let ctx = Context::default();
+        let stopped = ScriptTransport::default();
+        let playing = ScriptTransport {
+            playing: true,
+            ..stopped
+        };
+        let dispatch = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent, live| {
+            panel.dispatch(
+                ScriptAction {
+                    stamp: session.stamp(),
+                    intent,
+                },
+                session,
+                &ctx,
+                live,
+            )
+        };
+        for intent in [Intent::Review(0), Intent::Approve] {
+            assert!(!dispatch(&mut panel, &mut session, intent, stopped));
+        }
+        wait_for_approval(&mut panel, &mut session, &ctx);
+        let stamp = session.stamp();
+        assert!(!dispatch(&mut panel, &mut session, Intent::Run, stopped));
+        assert!(panel.pending.is_some());
+        let destructive = access == "destroy";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline, "script did not finish");
+            panel.poll_with_transport(
+                &mut session,
+                &ctx,
+                if destructive { stopped } else { playing },
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if destructive {
+            let id = panel.confirmation.as_ref().unwrap().id;
+            assert!(!dispatch(
+                &mut panel,
+                &mut session,
+                Intent::ResolveDestroy { id, confirm: true },
+                playing
+            ));
+        }
+        assert!(panel.confirmation.is_none());
+        assert!(
+            matches!(&panel.feedback, Some(Err(reason)) if reason.contains("current stopped transport state")),
+            "{access}"
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &manifest);
+        assert!(!session.can_undo());
+    }
+}

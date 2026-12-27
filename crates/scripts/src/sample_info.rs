@@ -5,6 +5,9 @@ use ndms_session::{ProjectSession, SampleInstrumentKind, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "worker")]
+pub(crate) mod library;
+
 pub(crate) const MAX_SAMPLE_INFO_TRACKS: usize = 128;
 
 #[derive(Deserialize, Serialize)]
@@ -37,6 +40,7 @@ impl SampleSnapshot {
         track: &Value,
         budget: &mut usize,
         allowed: bool,
+        local_run: bool,
     ) -> Option<Self> {
         let instrument = &track["instrument"];
         if track["type"] != 1 || !instrument["pluginId"].is_null() {
@@ -72,7 +76,7 @@ impl SampleSnapshot {
                 channels: sample.channels,
                 frames: sample.frames,
                 sample_rate: sample.sample_rate,
-                name: if is_sampler {
+                name: if is_sampler || local_run {
                     sample.name
                 } else {
                     String::new()
@@ -144,7 +148,12 @@ pub(crate) fn query(
         match project.sample_infos.get(&track_id) {
             Some(SampleSnapshot::Unavailable) => return Err("sample metadata is unavailable"),
             Some(SampleSnapshot::Loaded { info, .. }) => {
-                return serde_json::to_value(info).map_err(|_| "sample metadata is unavailable");
+                let mut result =
+                    serde_json::to_value(info).map_err(|_| "sample metadata is unavailable")?;
+                if kind == 10 {
+                    result["name"] = Value::String(String::new());
+                }
+                return Ok(result);
             }
             None => {}
         }

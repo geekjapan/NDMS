@@ -124,18 +124,18 @@ impl Desktop {
             actions,
         );
         if !self.recent.is_empty() {
-            ui.menu_button(tr("Open recent"), |ui| {
+            let recent = ui.menu_button(tr("Open recent"), |ui| {
                 for path in &self.recent {
-                    if ui
+                    let response = ui
                         .button(files::title(path))
-                        .on_hover_text(path.to_string_lossy())
-                        .clicked()
-                    {
+                        .on_hover_text(path.to_string_lossy());
+                    if project_focus(ui, response).clicked() {
                         actions.push(Action::Transition(Transition::Open(path.clone())));
                         ui.close();
                     }
                 }
             });
+            project_focus(ui, recent.response);
         }
         menu(
             ui,
@@ -233,7 +233,19 @@ impl Desktop {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
-                    ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
+                    let before = actions.len();
+                    let file = ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
+                    if file.inner.is_some()
+                        && ctx.input(|input| {
+                            input.key_pressed(Key::Escape)
+                                || (actions.len() != before
+                                    && (input.key_pressed(Key::Enter)
+                                        || input.key_pressed(Key::Space)))
+                        })
+                    {
+                        file.response.request_focus();
+                    }
+                    project_focus(ui, file.response);
                     ui.menu_button(tr("View"), |ui| {
                         menu(
                             ui,
@@ -401,27 +413,25 @@ impl Desktop {
                             {
                                 actions.push(Action::Export);
                             }
-                            if ui
-                                .add(primary_button(tr("Save as…")))
-                                .on_hover_text(format!(
-                                    "{}  ·  {}",
-                                    tr("Save a new .nota bundle"),
-                                    self.settings.current.label(ctx, Shortcut::SaveAs)
-                                ))
-                                .clicked()
-                            {
+                            let save_as =
+                                ui.add(primary_button(tr("Save as…")))
+                                    .on_hover_text(format!(
+                                        "{}  ·  {}",
+                                        tr("Save a new .nota bundle"),
+                                        self.settings.current.label(ctx, Shortcut::SaveAs)
+                                    ));
+                            if project_focus(ui, save_as).clicked() {
                                 actions.push(Action::SaveAs { version: false });
                             }
-                        } else if ui
-                            .add(quiet_button(tr("Open…")))
-                            .on_hover_text(format!(
+                        } else {
+                            let open = ui.add(quiet_button(tr("Open…"))).on_hover_text(format!(
                                 "{}  ·  {}",
                                 tr("Open a .nota bundle"),
                                 self.settings.current.label(ctx, Shortcut::Open)
-                            ))
-                            .clicked()
-                        {
-                            actions.push(Action::OpenPicker);
+                            ));
+                            if project_focus(ui, open).clicked() {
+                                actions.push(Action::OpenPicker);
+                            }
                         }
                     });
                 });
@@ -1271,11 +1281,10 @@ impl Desktop {
                     );
                     ui.add_space(24.0);
                     ui.horizontal(|ui| {
-                        if ui
+                        let open = ui
                             .add(primary_button(tr("Open project…")))
-                            .on_hover_text(self.settings.current.label(ctx, Shortcut::Open))
-                            .clicked()
-                        {
+                            .on_hover_text(self.settings.current.label(ctx, Shortcut::Open));
+                        if project_focus(ui, open).clicked() {
                             actions.push(Action::OpenPicker);
                         }
                         if ui
@@ -1302,6 +1311,7 @@ impl Desktop {
                         ui.add_space(12.0);
                         egui::ScrollArea::vertical()
                             .id_salt("recent-projects")
+                            .animated(false)
                             .max_height((right.height() - 54.0).max(64.0))
                             .show(ui, |ui| {
                                 for path in &self.recent {
@@ -1310,7 +1320,11 @@ impl Desktop {
                                         [ui.available_width(), 30.0],
                                         Button::new(strong(files::title(path), 14.0)).truncate(),
                                     );
-                                    if response.on_hover_text(full.as_ref()).clicked() {
+                                    let response = response.on_hover_text(full.as_ref());
+                                    if response.gained_focus() {
+                                        response.scroll_to_me(None);
+                                    }
+                                    if project_focus(ui, response).clicked() {
                                         actions.push(Action::Transition(Transition::Open(
                                             path.clone(),
                                         )));
@@ -1528,11 +1542,20 @@ impl Desktop {
                     }));
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
-                        if ui.add(quiet_button(tr("Cancel"))).clicked() {
+                        let cancel = ui.add(quiet_button(tr("Cancel")));
+                        if ui.memory(|memory| memory.top_modal_layer() != Some(ui.layer_id())) {
+                            cancel.request_focus();
+                        }
+                        let cancel = project_focus(ui, cancel);
+                        let discard = ui.add(quiet_button(tr("Discard changes")));
+                        let discard = project_focus(ui, discard);
+                        let save = ui.add(primary_button(tr("Save as…")));
+                        let save = project_focus(ui, save);
+                        if cancel.clicked() {
                             Some(Decision::Cancel)
-                        } else if ui.add(quiet_button(tr("Discard changes"))).clicked() {
+                        } else if discard.clicked() {
                             Some(Decision::Discard)
-                        } else if ui.add(primary_button(tr("Save as…"))).clicked() {
+                        } else if save.clicked() {
                             Some(Decision::Save)
                         } else {
                             None
@@ -2029,13 +2052,44 @@ fn menu(
     action: Action,
     actions: &mut Vec<Action>,
 ) {
-    if ui
-        .add_enabled(enabled, Button::new(label).shortcut_text(shortcut))
-        .clicked()
-    {
+    let response = ui.add_enabled(enabled, Button::new(label).shortcut_text(shortcut));
+    let response = if matches!(
+        action,
+        Action::OpenPicker
+            | Action::Save
+            | Action::SaveAs { .. }
+            | Action::Transition(Transition::New)
+    ) {
+        project_focus(ui, response)
+    } else {
+        response
+    };
+    if response.clicked() {
         actions.push(action);
         ui.close();
     }
+}
+
+const PROJECT_FOCUS: &str = "project-file-control-focus";
+
+fn project_focus(ui: &Ui, response: egui::Response) -> egui::Response {
+    if response.enabled() && response.has_focus() {
+        ui.data_mut(|data| data.insert_temp(egui::Id::new(PROJECT_FOCUS), response.id));
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            ui.style().interact(&response).corner_radius,
+            Stroke::new(2.0, INK),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+pub(super) fn project_control_focused(ctx: &Context) -> bool {
+    let focused = ctx.memory(|memory| memory.focused());
+    focused.is_some_and(|id| {
+        ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new(PROJECT_FOCUS))) == Some(id)
+    })
 }
 
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -2480,3 +2534,6 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/ime.rs"]
 mod ime_tests;
+
+#[cfg(test)]
+mod project_keyboard_tests;

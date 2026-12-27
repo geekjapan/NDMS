@@ -394,10 +394,11 @@ impl PluginInspector {
                 Some(Ok(items)) => {
                     if let Some(plugin) = items.iter().find(|plugin| plugin.id == APPROVED) {
                         if ui.button(format!("Add {}", plugin.name)).clicked() {
-                            commands.push(Command::InsertHostedPlugin {
+                            commands.push(Command::InsertNamedHostedPlugin {
                                 track,
-                                index,
+                                index: Some(index),
                                 plugin_id: APPROVED,
+                                name: plugin.name.clone(),
                             });
                         }
                     } else {
@@ -424,6 +425,9 @@ impl PluginInspector {
         };
         let binary = self.binaries.approved(plugin).cloned();
         if plugin.binary_format().is_some() && binary.is_none() {
+            ui.label(theme::secondary(
+                "Plug-in unavailable. Saved state is retained.",
+            ));
             self.binaries.choose_for_device(ui, session, track, plugin);
             return;
         }

@@ -3,8 +3,11 @@
 import io
 import json
 import unittest
+from contextlib import redirect_stdout
+from subprocess import CompletedProcess
+from unittest.mock import patch
 
-from inventory import NOTA_REV, compare_contracts, load_pinned_contracts
+from inventory import NOTA_REV, compare_contracts, load_pinned_contracts, main
 
 
 def tool(properties=None, required=None, **schema):
@@ -90,6 +93,41 @@ class ContractTests(unittest.TestCase):
                 load_pinned_contracts(stream, declaration)
         stream = io.StringIO(json.dumps({"nota_revision": NOTA_REV, "tools": [tool()]}))
         self.assertEqual(load_pinned_contracts(stream, declaration), {"edit": tool()})
+
+
+class InventoryTests(unittest.TestCase):
+    def test_strict_requires_pinned_tools_in_approved_all_without_schema_export(self):
+        overview = tool() | {"name": "get_overview"}
+        play = tool() | {"name": "play"}
+        declared = {
+            row["name"]: {"groups": ["core"], "annotations": row["annotations"]}
+            for row in (overview, play)
+        }
+
+        for missing, strict, expected in ((False, True, 0), (True, True, 1), (True, False, 0)):
+            def observe(_binary, _selection, mode):
+                rows = {"get_overview": overview}
+                if mode == "approved" and not missing:
+                    rows["play"] = play
+                return rows, {}, 0, {"bundled": True}, False, "2025-11-25", True
+
+            args = ["inventory.py", "nota", "catalog_probe"]
+            if strict:
+                args.append("--strict")
+            output = io.StringIO()
+            with (
+                self.subTest(missing=missing, strict=strict),
+                patch("sys.argv", args),
+                patch("inventory.pinned_catalog", return_value=({"core": []}, declared, {})),
+                patch("inventory.SUBSETS", ()),
+                patch("inventory.observe", side_effect=observe),
+                patch("inventory.subprocess.run", return_value=CompletedProcess([], 1, stdout="")),
+                redirect_stdout(output),
+            ):
+                self.assertEqual(main(), expected)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["observed"]["baseline"]["all"]["absent"], ["play"])
+                self.assertEqual(report["observed"]["approved"]["all"]["absent"], ["play"] if missing else [])
 
 
 if __name__ == "__main__":

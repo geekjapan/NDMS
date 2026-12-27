@@ -1288,6 +1288,166 @@ fn a_queued_new_project_silences_the_previous_graph() {
 }
 
 #[test]
+fn removing_a_sounding_track_retires_its_workers_after_the_callback() {
+    // Debug builds place large graph-preparation temporaries on the control thread's stack.
+    std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(check_sounding_track_removal)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_sounding_track_removal() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    let removed = manifest["tracks"][0].clone();
+    let mut kept = removed.clone();
+    kept["armed"] = json!(true);
+    kept["pan"] = json!(-0.25);
+    manifest["tracks"] = json!([removed, kept]);
+    let document = source.with_manifest(manifest.clone()).unwrap();
+    let mut initial = Renderer::prepare(&document, RATE).unwrap();
+    let observer = initial
+        .enable_device_hybrid(&document, 0, Default::default())
+        .unwrap()
+        .unwrap();
+    let (mut control, mut audio) = connect(initial, FIRST);
+    assert_eq!(observer.stats(true).anticipative_tracks, 1);
+
+    manifest["tracks"].as_array_mut().unwrap().remove(0);
+    let edited = source.with_manifest(manifest).unwrap();
+    control.play();
+    let (entered, in_callback) = mpsc::sync_channel(1);
+    let (resume, resume_callback) = mpsc::sync_channel(1);
+    let deadline = Duration::from_secs(5);
+
+    let (first, mut audio) = std::thread::scope(|scope| {
+        let callback = scope.spawn(move || {
+            let mut block = [0.0; 2 * 512];
+            audio.process_interleaved_with_monitor(
+                &mut block,
+                2,
+                |sample| sample,
+                |stamp, frame, playing, frames| {
+                    assert_eq!(stamp, FIRST);
+                    assert!(playing);
+                    if frame == 256 {
+                        assert_ne!(frames[1][0], 0.0);
+                        entered.send(()).unwrap();
+                        resume_callback.recv_timeout(deadline).unwrap();
+                    }
+                },
+            );
+            (block, audio)
+        });
+
+        in_callback.recv_timeout(deadline).unwrap();
+        assert!(observer.stats(true).active);
+        control
+            .publish(revision(1), Renderer::prepare(&edited, RATE).unwrap())
+            .unwrap();
+        assert_eq!(control.reclaim(), 0);
+        assert!(observer.stats(true).active);
+        resume.send(()).unwrap();
+        callback.join().unwrap()
+    });
+
+    fn reference_block<const N: usize>(document: &ProjectDocument, frame: u64) -> [[f32; 2]; N] {
+        let mut reference = Renderer::prepare(document, RATE).unwrap();
+        reference.seek(frame);
+        let mut expected = [[0.0; 2]; N];
+        reference.process(&mut expected);
+        expected
+    }
+
+    let expected = reference_block::<512>(&document, 0);
+    assert_eq!(first.as_slice(), expected.as_flattened());
+    assert_ne!(expected[257][0], 0.0);
+    assert!(observer.stats(true).cache_hits > 0);
+    assert_eq!(control.snapshot().stamp, FIRST);
+    assert_eq!(control.snapshot().position, 512);
+    assert_eq!(control.reclaim(), 0);
+
+    let mut after_edit = [0.0; 2 * 128];
+    assert_eq!(
+        memory_operations(|| audio.process_interleaved(&mut after_edit, 2)),
+        (0, 0)
+    );
+    assert_eq!(control.snapshot().stamp, revision(1));
+    assert_eq!(control.snapshot().position, 640);
+    let unchanged = reference_block::<128>(&document, 512);
+    let expected = reference_block::<128>(&edited, 512);
+    assert_ne!(expected[1][1], 0.0);
+    assert_ne!(expected[1][1], unchanged[1][1]);
+    assert_eq!(after_edit.as_slice(), expected.as_flattened());
+
+    assert!(observer.stats(true).active);
+    assert_eq!(control.reclaim(), 1);
+    assert!(!observer.stats(true).active);
+    assert_eq!(control.reclaim(), 0);
+}
+
+#[test]
+fn stop_during_a_device_callback_precedes_endpoint_close() {
+    let mut renderer = Renderer::prepare(&impulse(), RATE).unwrap();
+    renderer.seek(256);
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    control.play();
+    let (entered, in_callback) = mpsc::sync_channel(1);
+    let (stopping, stop_requested) = mpsc::sync_channel(1);
+    let (silent, stopped) = mpsc::sync_channel(1);
+    let (closing, close_requested) = mpsc::sync_channel(1);
+    let timeout = Duration::from_secs(5);
+
+    std::thread::scope(|scope| {
+        let device = scope.spawn(move || {
+            let mut block = [0.0; 2 * 128];
+            audio.process_interleaved_with_monitor(
+                &mut block,
+                2,
+                |sample| sample,
+                |stamp, frame, playing, frames| {
+                    assert_eq!(stamp, FIRST);
+                    assert_eq!(frame, 256);
+                    assert!(playing);
+                    assert_ne!(frames[1][0], 0.0);
+                    entered.send(()).unwrap();
+                    stop_requested.recv_timeout(timeout).unwrap();
+                },
+            );
+            assert_ne!(block[2], 0.0);
+            assert_eq!(
+                memory_operations(|| audio.process_interleaved(&mut block, 2)),
+                (0, 0)
+            );
+            assert_eq!(block, [0.0; 2 * 128]);
+            silent.send(()).unwrap();
+            close_requested.recv_timeout(timeout).unwrap();
+            assert_eq!(memory_operations(|| drop(audio)), (0, 0));
+        });
+
+        in_callback.recv_timeout(timeout).unwrap();
+        assert!(!control.snapshot().closed);
+        control.stop();
+        stopping.send(()).unwrap();
+
+        stopped.recv_timeout(timeout).unwrap();
+        let snapshot = control.snapshot();
+        assert!(!snapshot.playing);
+        assert_eq!(snapshot.position, 0);
+        assert!(!snapshot.closed);
+        assert_eq!(control.reclaim(), 0);
+        closing.send(()).unwrap();
+        device.join().unwrap();
+    });
+
+    assert!(control.snapshot().closed);
+    assert_eq!(control.reclaim(), 1);
+    assert_eq!(control.reclaim(), 0);
+}
+
+#[test]
 fn control_and_audio_threads_exchange_a_thousand_graphs() {
     let doc = impulse();
     let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
