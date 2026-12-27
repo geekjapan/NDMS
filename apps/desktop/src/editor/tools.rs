@@ -635,9 +635,9 @@ impl Editor {
                 {
                     (to - from).max(MIN_LENGTH)
                 } else {
-                    self.tools.draw_step.unwrap_or_else(|| {
-                        grid_step(&target.song.meter, target.clip.start + start, grid.zoom)
-                    })
+                    self.tools
+                        .draw_step
+                        .unwrap_or_else(|| self.edit_grid(target).step(target.clip.start + start))
                 };
                 let velocity = if moved && modifiers.command {
                     (velocity + f64::from(stroke.anchor.y - stroke.last.y) / 127.0)

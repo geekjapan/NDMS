@@ -382,3 +382,6 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
         2
     );
 }
+
+#[path = "meter_track/tests.rs"]
+mod meter_track;

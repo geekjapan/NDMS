@@ -34,6 +34,22 @@ fn offline_transition_with_silent_output() {
         NotaResult::Ok
     );
     assert!(main[..SAMPLES].iter().any(|sample| sample.abs() > 0.1));
+    main.fill(MARKER);
+    assert_eq!(
+        unsafe { nota_engine_render_offline_at(engine, main.as_mut_ptr(), FRAMES, f64::NAN) },
+        NotaResult::Ok
+    );
+    assert!(main[..SAMPLES].iter().all(|sample| sample.is_finite()));
+    assert!(
+        main[..SAMPLES]
+            .chunks_exact(2)
+            .any(|pair| pair[0] > 0.0 && pair[1] < 0.0)
+    );
+    assert_eq!(main[SAMPLES], MARKER);
+    assert_eq!(
+        nota_transport_position_beats(engine),
+        4.0 * f64::from(FRAMES) / DEVICE_RATE
+    );
     assert_eq!(nota_transport_stop(engine), NotaResult::Ok);
     assert_eq!(nota_transport_seek(engine, 0.0), NotaResult::Ok);
     assert_eq!(
@@ -115,6 +131,13 @@ fn offline_transition_with_silent_output() {
     assert_eq!(main[SAMPLES], MARKER);
     assert_eq!(nota_transport_is_playing(engine), 1);
     assert_eq!(nota_engine_sample_rate(engine), DEVICE_RATE);
+    main.fill(MARKER);
+    assert_eq!(
+        unsafe { nota_engine_render_offline_at(engine, main.as_mut_ptr(), FRAMES, f64::NAN) },
+        NotaResult::Ok
+    );
+    assert_eq!(main[..SAMPLES], [0.0; SAMPLES]);
+    assert_eq!(main[SAMPLES], MARKER);
     assert_eq!(nota_engine_is_running(engine), 1);
 
     assert_eq!(nota_engine_stop(engine), NotaResult::Ok);
@@ -137,6 +160,63 @@ fn offline_transition_with_silent_output() {
     );
 
     nota_engine_destroy(engine);
+}
+
+#[test]
+fn device_restart_keeps_settled_samples_but_resolves_a_queued_seek_at_device_rate() {
+    for (settled, expected) in [(true, 2.0), (false, 1.0)] {
+        let engine = nota_engine_create();
+        let mut stereo = [0.0; 8];
+        let block = |pcm: &mut [f32; 8]| {
+            assert_eq!(
+                unsafe { nota_engine_render_offline(engine, pcm.as_mut_ptr(), 4) },
+                NotaResult::Ok
+            );
+            nota_transport_position_beats(engine)
+        };
+        assert_eq!(nota_transport_set_bpm(engine, 120.0), NotaResult::Ok);
+        assert_eq!(
+            nota_engine_set_offline_render(engine, 1, 96_000.0),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_transport_seek(engine, 1.0), NotaResult::Ok);
+        if settled {
+            assert_eq!(block(&mut stereo), 1.0);
+        }
+        assert_eq!(
+            change(engine, |engine| engine
+                .start_negotiated(ndms_io::Output::negotiate_silent())),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_engine_sample_rate(engine), 48_000.0);
+        assert_eq!(nota_engine_stop(engine), NotaResult::Ok);
+        let actual = block(&mut stereo);
+        nota_engine_destroy(engine);
+        assert_eq!(actual, expected, "settled={settled}");
+    }
+}
+
+#[test]
+fn closing_the_device_does_not_move_the_user_stop_anchor() {
+    let mut engine = crate::state::Engine::new();
+    engine.set_bpm(120.0).unwrap();
+    let start = 1.0 + 0.25 / 24_000.0;
+    engine.seek(start).unwrap();
+    engine.set_playing(true);
+    let mut stereo = [[0.0; 2]; 128];
+    engine.render(&mut stereo, None, Some(48_000)).unwrap();
+    engine.set_playing(false);
+    let paused = engine.position();
+    assert!(paused > start);
+    engine
+        .start_negotiated(ndms_io::Output::negotiate_silent())
+        .unwrap();
+    engine.stop_runtime();
+    engine.render(&mut stereo, None, None).unwrap();
+    assert!((engine.position() - paused).abs() < 1e-12);
+    engine.stop_transport();
+    engine.render(&mut stereo, None, None).unwrap();
+    assert!((engine.position() - start).abs() < 1e-12);
 }
 
 #[test]

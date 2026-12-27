@@ -6,9 +6,9 @@ use serde_json::Value;
 
 use crate::TimeError;
 
-const MIN_LANE_BPM: f64 = 20.0;
-const MAX_LANE_BPM: f64 = 300.0;
-const MIN_POINT_GAP: f64 = 1e-6;
+pub(crate) const MIN_LANE_BPM: f64 = 20.0;
+pub(crate) const MAX_LANE_BPM: f64 = 300.0;
+pub(crate) const MIN_POINT_GAP: f64 = 1e-6;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TempoPoint {

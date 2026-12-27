@@ -2,7 +2,9 @@
 // Click envelope, sample clock and mix placement adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::f64::consts::TAU;
+use std::{f64::consts::TAU, sync::Arc};
+
+use ndms_media::Audio;
 
 use ndms_midi::SessionMeter;
 use ndms_mixer::AuxInput;
@@ -18,17 +20,77 @@ pub enum ClickDestination {
     Both,
 }
 
+pub type ClickSounds = [Option<Arc<Audio>>; 2];
+
+#[derive(Default)]
+pub struct ClickVoice {
+    remaining: u32,
+    length: u32,
+    phase: f64,
+    phase_step: f64,
+    sample: Option<(usize, f64)>,
+}
+
+impl ClickVoice {
+    pub fn trigger(&mut self, accent: ClickAccent, rate: u32, sounds: &ClickSounds) {
+        *self = Self::default();
+        let index = match accent {
+            ClickAccent::Muted => return,
+            ClickAccent::Normal => 0,
+            ClickAccent::Strong => 1,
+        };
+        if sounds[index].is_some() {
+            self.sample = Some((index, 0.0));
+        } else {
+            let frequency = [1000.0, 1500.0][index];
+            self.phase_step = TAU * frequency / f64::from(rate);
+            self.length = click_length(rate);
+            self.remaining = self.length;
+        }
+    }
+
+    pub fn frame(&mut self, rate: u32, gain: f32, sounds: &ClickSounds) -> Frame {
+        if let Some((index, position)) = &mut self.sample {
+            let Some(sound) = &sounds[*index] else {
+                return [0.0; 2];
+            };
+            let index = *position as usize;
+            let Some(&now) = sound.frames.get(index) else {
+                return [0.0; 2];
+            };
+            let next = sound.frames.get(index + 1).copied().unwrap_or_default();
+            let fraction = (*position - index as f64) as f32;
+            *position += f64::from(sound.sample_rate) / f64::from(rate);
+            return std::array::from_fn(|channel| {
+                (now[channel] + (next[channel] - now[channel]) * fraction) * gain
+            });
+        }
+        if self.remaining == 0 {
+            return [0.0; 2];
+        }
+        let decay = self.remaining as f32 / self.length as f32;
+        let sample = self.phase.sin() as f32 * decay * 0.5 * gain;
+        self.phase += self.phase_step;
+        if self.phase >= TAU {
+            self.phase -= TAU;
+        }
+        self.remaining -= 1;
+        [sample; 2]
+    }
+}
+
+fn click_length(rate: u32) -> u32 {
+    (0.03 * f64::from(rate)) as u32
+}
+
 pub(crate) struct Metronome {
     meter: MeterMap,
     meter_lane: bool,
     destination: ClickDestination,
     gain: f32,
     rate: u32,
-    length: u32,
     last: Option<(u32, u64)>,
-    phase: f64,
-    phase_step: f64,
-    remaining: u32,
+    voice: ClickVoice,
     pcm: [Frame; MIX_FRAMES],
 }
 
@@ -40,11 +102,8 @@ impl Metronome {
             destination: ClickDestination::Main,
             gain: 1.0,
             rate,
-            length: (0.03 * f64::from(rate)) as u32,
             last: None,
-            phase: 0.0,
-            phase_step: 0.0,
-            remaining: 0,
+            voice: ClickVoice::default(),
             pcm: [[0.0; 2]; MIX_FRAMES],
         }
     }
@@ -54,8 +113,12 @@ impl Metronome {
         self.gain = gain.clamp(0.0, 2.0);
     }
 
+    pub(crate) fn output(&self) -> (ClickDestination, f32) {
+        (self.destination, self.gain)
+    }
+
     pub(crate) fn seek(&mut self, beat: f64, session_meter: Option<SessionMeter>) {
-        self.remaining = 0;
+        self.voice = ClickVoice::default();
         self.reset_pulse(beat, session_meter);
     }
 
@@ -91,6 +154,7 @@ impl Metronome {
         tempo: &TempoMap,
         clocks: &[ClockPoint],
         session_meter: Option<SessionMeter>,
+        sounds: &ClickSounds,
     ) -> AuxInput<'_> {
         let mut clock = 0;
         for offset in 0..len {
@@ -112,32 +176,9 @@ impl Metronome {
             let key = (bar, (local + 1e-10) as u64);
             if self.last != Some(key) {
                 self.last = Some(key);
-                self.phase = 0.0;
-                self.remaining = match accent {
-                    ClickAccent::Muted => 0,
-                    ClickAccent::Normal => {
-                        self.phase_step = TAU * 1_000.0 / f64::from(self.rate);
-                        self.length
-                    }
-                    ClickAccent::Strong => {
-                        self.phase_step = TAU * 1_500.0 / f64::from(self.rate);
-                        self.length
-                    }
-                };
+                self.voice.trigger(accent, self.rate, sounds);
             }
-            let sample = if self.remaining == 0 {
-                0.0
-            } else {
-                let decay = self.remaining as f32 / self.length as f32;
-                let sample = self.phase.sin() as f32 * decay * 0.5 * self.gain;
-                self.phase += self.phase_step;
-                if self.phase >= TAU {
-                    self.phase -= TAU;
-                }
-                self.remaining -= 1;
-                sample
-            };
-            self.pcm[offset] = [sample; 2];
+            self.pcm[offset] = self.voice.frame(self.rate, self.gain, sounds);
         }
 
         let pcm = &self.pcm[..len];

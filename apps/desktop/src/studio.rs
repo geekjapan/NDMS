@@ -26,6 +26,7 @@ pub(crate) struct StudioState {
 #[derive(Default)]
 pub(crate) struct StudioInput {
     pub(crate) commands: Vec<Command>,
+    pub(crate) midi_drop: Option<(crate::midi_drop::MidiDrop, TrackId, usize)>,
     pub(crate) select_track: Option<TrackId>,
     pub(crate) add_track: Option<AddTrack>,
     pub(crate) playback: Option<StudioPlayback>,
@@ -86,6 +87,10 @@ pub(crate) enum SessionSelection {
 impl StudioState {
     #[cfg(test)]
     pub(crate) fn select_slot_for_test(&mut self, stamp: Stamp, track: TrackId, scene: usize) {
+        self.select_slot(stamp, track, scene);
+    }
+
+    pub(crate) fn select_slot(&mut self, stamp: Stamp, track: TrackId, scene: usize) {
         self.selection = Some((stamp, authoring::Target::Slot { track, scene }));
     }
 

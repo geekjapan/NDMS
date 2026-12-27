@@ -111,7 +111,7 @@ fn draw(desktop: &mut Desktop, ctx: &Context, surface: ThemePreviewSurface) {
             desktop.footer(ctx, &mut actions);
             desktop.transport(ctx, &mut actions);
             desktop.mixer_dock(ctx, &mut actions);
-            desktop.browser_panel(ctx);
+            desktop.browser_panel(ctx, &mut Vec::new());
             desktop.inspect(ctx, &mut actions);
             desktop.timeline(ctx, &mut actions);
         }

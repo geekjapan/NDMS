@@ -35,7 +35,8 @@ pub use midi_effects::MidiEffectReadback;
 pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod metronome;
 mod modulation;
-pub use metronome::ClickDestination;
+pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
+pub use ndms_transport::ClickAccent;
 mod thread_clock;
 pub use thread_clock::thread_cpu_nanos;
 mod parallel;
@@ -248,6 +249,7 @@ pub struct Renderer {
     midi_cc: Vec<Vec<midi_effects::CcRoute>>,
     modulation: Option<Modulation>,
     metronome: Option<Box<metronome::Metronome>>,
+    click_sounds: ClickSounds,
     tempo: ndms_transport::TempoMap,
     midi: Option<MidiRender>,
     faulted: bool,
@@ -886,6 +888,7 @@ impl Renderer {
                 midi_cc,
                 modulation,
                 metronome,
+                click_sounds,
                 stereo,
                 track_peaks,
                 tracks,
@@ -930,7 +933,14 @@ impl Renderer {
                 .then_some(metronome.as_mut())
                 .flatten()
                 .map(|metronome| {
-                    metronome.render(start, output.len(), tempo, clocks, session_meter)
+                    metronome.render(
+                        start,
+                        output.len(),
+                        tempo,
+                        clocks,
+                        session_meter,
+                        click_sounds,
+                    )
                 });
             if let Some(midi) = midi.as_mut() {
                 *faulted |= !midi.prepare_routed_events(
@@ -1239,6 +1249,26 @@ impl Renderer {
         self.modulation
             .as_ref()
             .map_or(0, |modulation| modulation.scope(index, id, out))
+    }
+
+    /// Take ownership of prepared sounds and return the old allocation to the caller.
+    pub fn swap_click_sounds(&mut self, sounds: &mut ClickSounds) {
+        std::mem::swap(&mut self.click_sounds, sounds);
+    }
+
+    /// Keep endpoint-owned click samples with the new graph.
+    pub fn continue_click_sounds_from(&mut self, previous: &mut Self) {
+        self.swap_click_sounds(&mut previous.click_sounds);
+    }
+
+    pub fn click_sounds(&self) -> &ClickSounds {
+        &self.click_sounds
+    }
+
+    pub fn click_output(&self) -> (ClickDestination, f32) {
+        self.metronome
+            .as_deref()
+            .map_or((ClickDestination::Main, 1.0), metronome::Metronome::output)
     }
 
     /// Apply runtime click preferences to the prepared metronome.

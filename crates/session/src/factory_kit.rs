@@ -119,7 +119,7 @@ impl PreparedFactoryKit {
         self.install(candidate, track).map(|_| ())
     }
 
-    fn install(
+    pub(crate) fn install(
         &self,
         candidate: &mut Candidate<'_>,
         track: TrackId,

@@ -675,6 +675,44 @@ impl AudioPlacement {
 }
 
 impl Media<'_> {
+    pub(crate) fn retain_mapping_clock(
+        &mut self,
+        clip: &mut Value,
+        next: &TempoMap,
+        flat_bpm: f64,
+        points: &Value,
+    ) -> Result<(), SessionError> {
+        let timing = &clip["retainedTiming"];
+        let start_seconds = if timing.is_null() {
+            let beat = number(clip, "startBeat", Some(0.0))?;
+            let audio = audio_span(self, clip, beat, false)?;
+            let start_seconds = self.tempo.seconds_at(audio.start());
+            let end_seconds = self.tempo.seconds_at(audio.end());
+            if !start_seconds.is_finite()
+                || !end_seconds.is_finite()
+                || end_seconds <= start_seconds
+            {
+                return Err(SessionError::InvalidEdit(
+                    "invalid audio duration for tempo mapping",
+                ));
+            }
+            clip["retainedTiming"] = json!({
+                "originalStartBeat": beat,
+                "flatBpm": flat_bpm,
+                "startSeconds": start_seconds,
+                "endSeconds": end_seconds,
+                "tempoPoints": points,
+            });
+            start_seconds
+        } else {
+            number(timing, "startSeconds", None)?
+        };
+        let beat = next.beat_at_seconds(start_seconds);
+        crate::edit::validate_number(beat, 0.0, 1e8, "invalid audio position for tempo mapping")?;
+        clip["startBeat"] = json!(beat);
+        Ok(())
+    }
+
     pub(crate) fn validate_played_audio(
         &mut self,
         clip: &Value,

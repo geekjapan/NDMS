@@ -6,10 +6,12 @@
 mod meter;
 mod playback;
 mod tempo;
+mod tempo_mapping;
 
 pub use meter::{ClickAccent, GridLine, MeterMap, MeterMarker, MeterRegion};
 pub use playback::{BeatEvent, EventSchedule, PlaybackState, RenderSegment, Transport};
 pub use tempo::{TapTempo, TempoMap, TempoPoint};
+pub use tempo_mapping::{TempoMapping, TempoMappingCandidate, TempoMappingPreview};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeError {

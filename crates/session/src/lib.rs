@@ -23,6 +23,8 @@ pub use factory_kit::{
 };
 mod hosted;
 mod identity;
+mod midi_import;
+pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport};
 mod midi_input;
 pub use midi_input::{MidiInputPort, MidiInputRouting};
 mod midi_output_role;
@@ -153,6 +155,8 @@ pub enum SessionError {
     Time(#[from] ndms_transport::TimeError),
     #[error(transparent)]
     Project(#[from] ProjectError),
+    #[error(transparent)]
+    MidiImport(#[from] ndms_smf::SmfError),
 }
 
 #[derive(Debug)]
@@ -346,6 +350,10 @@ impl ProjectSession {
 
     pub fn document(&self) -> &ProjectDocument {
         &self.current.document
+    }
+
+    pub fn validate_tempo_mapping_audio(&self) -> Result<(), SessionError> {
+        curves::mapping::validate_audio(self.document().manifest())
     }
 
     pub fn stamp(&self) -> Stamp {

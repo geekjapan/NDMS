@@ -12,6 +12,10 @@ pub struct ProjectKey {
 }
 
 impl ProjectKey {
+    pub fn from_tonic(tonic: u8, minor: bool) -> Option<Self> {
+        (tonic < 12).then_some(Self { tonic, minor })
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
         let letter = value.chars().next()?.to_ascii_uppercase();

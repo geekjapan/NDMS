@@ -8,7 +8,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ndms_transport::{TempoMap, TempoPoint};
+use ndms_transport::{
+    TempoMap, TempoMapping, TempoMappingCandidate, TempoMappingPreview, TempoPoint,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -16,8 +18,6 @@ use crate::{
 };
 
 const MIN_GAP: f64 = 1e-6;
-const MIN_BPM: f64 = 20.0;
-const MAX_BPM: f64 = 300.0;
 const MAX_BEAT: f64 = 1e8;
 const INVALID: NotaResult = NotaResult::InvalidArg;
 
@@ -31,6 +31,18 @@ pub struct NotaTempoMappingPreview {
     maximum_seconds: f64,
     bpm_before: f64,
     bpm_after: f64,
+}
+
+impl From<TempoMappingPreview> for NotaTempoMappingPreview {
+    fn from(value: TempoMappingPreview) -> Self {
+        Self {
+            seconds: value.seconds,
+            minimum_seconds: value.minimum_seconds,
+            maximum_seconds: value.maximum_seconds,
+            bpm_before: value.bpm_before,
+            bpm_after: value.bpm_after,
+        }
+    }
 }
 
 const _: () = {
@@ -53,19 +65,9 @@ pub(super) struct MappingState {
 
 struct Edit {
     revision: u64,
-    original: TempoMap,
-    source: Vec<NotaAutomationPoint>,
+    solver: TempoMapping,
     flat_bpm: f64,
-    beat: f64,
-    left: f64,
-    right: f64,
-    right_curve: f32,
-    candidate: Option<Candidate>,
-}
-
-struct Candidate {
-    map: TempoMap,
-    points: Vec<NotaAutomationPoint>,
+    candidate: Option<TempoMappingCandidate>,
 }
 
 impl MappingState {
@@ -78,164 +80,41 @@ impl MappingState {
 
 impl Edit {
     fn new(engine: &Engine, beat: f64) -> Option<Self> {
-        if !(MIN_GAP..=MAX_BEAT).contains(&beat) {
-            return None;
-        }
         let manifest = engine.document().manifest();
         let transport = &manifest["transport"];
         let flat_bpm = transport["bpm"].as_f64().unwrap_or(120.0);
-        let mut source = tempo_lane(manifest)
-            .and_then(|lane| lane["points"].as_array())
-            .map(|rows| rows.iter().map(read_point).collect::<Option<Vec<_>>>())
-            .unwrap_or_else(|| Some(Vec::new()))?;
-        if source.is_empty() {
-            if !(MIN_BPM..=MAX_BPM).contains(&flat_bpm) {
-                return None;
-            }
-            source.push(point(0.0, flat_bpm as f32, 0.0));
-        }
-        for point in &mut source {
-            if !point.beat.is_finite() {
-                return None;
-            }
-            point.beat = point.beat.max(0.0);
-            point.value = point.value.clamp(MIN_BPM as f32, MAX_BPM as f32);
-            point.curve = point.curve.clamp(-1.0, 1.0);
-        }
-        source.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-        let original = compile(&source)?;
-        let left = original
-            .change_beats()
-            .take_while(|&anchor| anchor < beat)
-            .last()?;
-        let (right, right_curve) =
-            if let Some(right) = original.change_beats().find(|&anchor| anchor > beat) {
-                let curve = source
-                    .iter()
-                    .rev()
-                    .find(|p| p.beat >= right && p.beat - right < MIN_GAP)?
-                    .curve;
-                (right, curve)
-            } else {
-                let numerator = transport["timeSigNumerator"].as_f64().unwrap_or(4.0);
-                let denominator = transport["timeSigDenominator"].as_f64().unwrap_or(4.0);
-                let bar_beats = 4.0 * numerator / denominator;
-                (((beat / bar_beats).floor() + 1.0) * bar_beats, 0.0)
-            };
-        if !right.is_finite() || right > MAX_BEAT || beat - left < MIN_GAP || right - beat < MIN_GAP
-        {
-            return None;
-        }
-        let edit = Self {
+        let numerator = transport["timeSigNumerator"].as_f64().unwrap_or(4.0);
+        let denominator = transport["timeSigDenominator"].as_f64().unwrap_or(4.0);
+        let bar_beats = 4.0 * numerator / denominator;
+        let next_bar = ((beat / bar_beats).floor() + 1.0) * bar_beats;
+        let solver = TempoMapping::new(manifest, beat, next_bar).ok()?;
+        Some(Self {
             revision: engine.revision(),
-            original,
-            source,
+            solver,
             flat_bpm,
-            beat,
-            left,
-            right,
-            right_curve,
             candidate: None,
-        };
-        edit.preview(edit.original.seconds_at(beat), engine.sample_rate())?;
-        Some(edit)
-    }
-
-    fn preview(
-        &self,
-        seconds: f64,
-        rate: u32,
-    ) -> Option<(NotaTempoMappingPreview, Option<Candidate>)> {
-        if !seconds.is_finite() {
-            return None;
-        }
-        let left_seconds = self.original.seconds_at(self.left);
-        let right_seconds = self.original.seconds_at(self.right);
-        let before = 60.0 * (self.beat - self.left);
-        let after = 60.0 * (self.right - self.beat);
-        let minimum_seconds =
-            (left_seconds + before / MAX_BPM).max(right_seconds - after / MIN_BPM);
-        let maximum_seconds =
-            (left_seconds + before / MIN_BPM).min(right_seconds - after / MAX_BPM);
-        if minimum_seconds > maximum_seconds {
-            return None;
-        }
-        let target = seconds.clamp(minimum_seconds, maximum_seconds);
-        let current = self.original.seconds_at(self.beat);
-        if (target - current).abs() <= 1e-12 {
-            return Some((
-                NotaTempoMappingPreview {
-                    seconds: current,
-                    minimum_seconds,
-                    maximum_seconds,
-                    bpm_before: self.original.bpm_before(self.beat),
-                    bpm_after: self.original.bpm_at(self.beat),
-                },
-                None,
-            ));
-        }
-
-        let bpm_before = (before / (target - left_seconds)).clamp(MIN_BPM, MAX_BPM) as f32;
-        let bpm_after = (after / (right_seconds - target)).clamp(MIN_BPM, MAX_BPM) as f32;
-        let mut points: Vec<_> = self
-            .source
-            .iter()
-            .copied()
-            .take_while(|p| p.beat < self.left)
-            .collect();
-        let left_in = if self.left == 0.0 {
-            bpm_before
-        } else {
-            self.original.bpm_before(self.left) as f32
-        };
-        append_anchor(&mut points, self.left, left_in, bpm_before, 0.0);
-        append_anchor(&mut points, self.beat, bpm_before, bpm_after, 0.0);
-        append_anchor(
-            &mut points,
-            self.right,
-            bpm_after,
-            self.original.bpm_at(self.right) as f32,
-            self.right_curve,
-        );
-        points.extend(
-            self.source
-                .iter()
-                .copied()
-                .filter(|p| p.beat - self.right >= MIN_GAP),
-        );
-        let map = compile(&points)?;
-        if (map.seconds_at(self.right) - right_seconds).abs() > 1.0 / f64::from(rate.max(1)) {
-            return None;
-        }
-        Some((
-            NotaTempoMappingPreview {
-                seconds: left_seconds + before / f64::from(bpm_before),
-                minimum_seconds,
-                maximum_seconds,
-                bpm_before: f64::from(bpm_before),
-                bpm_after: f64::from(bpm_after),
-            },
-            Some(Candidate { map, points }),
-        ))
+        })
     }
 
     fn map(&self) -> &TempoMap {
         self.candidate
             .as_ref()
-            .map_or(&self.original, |candidate| &candidate.map)
+            .map_or_else(|| self.solver.original(), |candidate| &candidate.map)
     }
 
-    fn points(&self) -> &[NotaAutomationPoint] {
-        self.candidate
-            .as_ref()
-            .map_or(&self.source, |candidate| &candidate.points)
+    fn points(&self) -> &[TempoPoint] {
+        self.candidate.as_ref().map_or_else(
+            || self.solver.source(),
+            |candidate| candidate.points.as_slice(),
+        )
     }
 
     fn apply(self, engine: &mut Engine) -> Result<(), NotaResult> {
         let Some(candidate) = self.candidate else {
             return Ok(());
         };
-        let retained = retained_tracks(engine, &candidate.map, self.flat_bpm, &self.source)?;
+        let retained =
+            retained_tracks(engine, &candidate.map, self.flat_bpm, self.solver.source())?;
         let frozen = if engine.freeze.has_frozen() {
             let manifest = engine.document().manifest();
             let tracks = manifest["tracks"]
@@ -287,50 +166,8 @@ impl Edit {
     }
 }
 
-fn tempo_lane(manifest: &Value) -> Option<&Value> {
-    manifest["master"]["automation"]
-        .as_array()?
-        .iter()
-        .find(|lane| lane["target"].as_i64() == Some(6))
-}
-
-fn point(beat: f64, value: f32, curve: f32) -> NotaAutomationPoint {
-    NotaAutomationPoint { beat, value, curve }
-}
-
-fn point_json(point: &NotaAutomationPoint) -> Value {
-    json!({"beat":point.beat,"value":point.value,"curve":point.curve})
-}
-
-fn read_point(row: &Value) -> Option<NotaAutomationPoint> {
-    let value = row["value"].as_f64()? as f32;
-    let curve = row["curve"].as_f64().unwrap_or(0.0) as f32;
-    (value.is_finite() && curve.is_finite()).then_some(point(row["beat"].as_f64()?, value, curve))
-}
-
-fn append_anchor(
-    points: &mut Vec<NotaAutomationPoint>,
-    beat: f64,
-    arriving: f32,
-    departing: f32,
-    curve: f32,
-) {
-    if arriving != departing {
-        points.push(point(beat, arriving, 0.0));
-    }
-    points.push(point(beat, departing, curve));
-}
-
-fn compile(points: &[NotaAutomationPoint]) -> Option<TempoMap> {
-    let lane: Vec<_> = points
-        .iter()
-        .map(|point| TempoPoint {
-            beat: point.beat,
-            bpm: f64::from(point.value),
-            curve: f64::from(point.curve),
-        })
-        .collect();
-    TempoMap::from_points(&lane).ok()
+fn point_json(point: &TempoPoint) -> Value {
+    json!({"beat":point.beat,"value":point.bpm as f32,"curve":point.curve as f32})
 }
 
 type RetainedTrack = (usize, Option<Vec<Value>>, Option<Vec<Value>>);
@@ -339,7 +176,7 @@ fn retained_tracks(
     engine: &Engine,
     candidate: &TempoMap,
     flat_bpm: f64,
-    points: &[NotaAutomationPoint],
+    points: &[TempoPoint],
 ) -> Result<Vec<RetainedTrack>, NotaResult> {
     let manifest = engine.document().manifest();
     let points: Vec<_> = if engine.tempo_automated() {
@@ -505,9 +342,12 @@ pub unsafe extern "C" fn nota_tempo_mapping_preview(
             .as_mut()
             .filter(|edit| edit.revision == revision)
             .ok_or(INVALID)?;
-        let (preview, candidate) = edit.preview(destination_seconds, rate).ok_or(INVALID)?;
+        let (preview, candidate) = edit
+            .solver
+            .preview(destination_seconds, rate)
+            .ok_or(INVALID)?;
         edit.candidate = candidate;
-        unsafe { out.write(preview) };
+        unsafe { out.write(preview.into()) };
         Ok(())
     })
 }
@@ -596,7 +436,13 @@ pub unsafe extern "C" fn nota_tempo_mapping_points(
         }
         let count = cap.min(source.len());
         for (index, &point) in source.iter().take(count).enumerate() {
-            unsafe { points.add(index).write(point) };
+            unsafe {
+                points.add(index).write(NotaAutomationPoint {
+                    beat: point.beat,
+                    value: point.bpm as f32,
+                    curve: point.curve as f32,
+                })
+            };
         }
         count as i32
     })

@@ -219,6 +219,17 @@ fn clean_quit_keeps_an_unreviewed_offer_with_unsaved_edits()
 
     let mut reopened = restart();
     assert!(matches!(reopened.modal.take(), Some(Modal::Recovery)));
+    let original = fs::read(source.join("project.json"))?;
+    reopened.dispatch(
+        Action::Transition(Transition::Restore(source.clone())),
+        &ctx,
+    );
+    assert!(matches!(reopened.modal.take(), Some(Modal::Recovery)));
+    assert!(reopened.recovery_offer.is_some());
+    assert!(reopened.notice.as_ref().is_some_and(
+        |notice| notice.error && notice.message.starts_with("Could not recover project.")
+    ));
+    assert_eq!(fs::read(source.join("project.json"))?, original);
     let restored = root.path().join("Restored edits.nota");
     reopened.dispatch(
         Action::Transition(Transition::Restore(restored.clone())),
@@ -941,11 +952,18 @@ fn p08_cancel_close_keeps_the_unsaved_gain_and_edit_position()
     let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     let edited = desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
-    desktop_frame(
+    let position = desktop_frame(
         &ctx,
         &mut app,
         activate(&edited, "Playhead beat", Some(7.5)),
     );
+    desktop_frame(
+        &ctx,
+        &mut app,
+        activate(&position, "Switch between bars and time", None),
+    );
+    let before_close = desktop_frame(&ctx, &mut app, Default::default());
+    assert!(paints_text(&before_close, "0:03.250 time"));
 
     let mut close = egui::RawInput::default();
     close
@@ -978,7 +996,7 @@ fn p08_cancel_close_keeps_the_unsaved_gain_and_edit_position()
         control(&resumed, "Playhead beat").1.numeric_value(),
         Some(7.5)
     );
-    assert!(paints_text(&resumed, "00:03.250"));
+    assert!(paints_text(&resumed, "0:03.250 time"));
     Ok(())
 }
 

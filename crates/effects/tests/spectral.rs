@@ -227,6 +227,58 @@ fn vocoder_track_carrier_without_a_source_is_transparent() {
 }
 
 #[test]
+fn vocoder_32_band_track_carrier_preserves_stereo_and_metering_without_heap_ops() {
+    let input = signal(4_096);
+    let left_key: Vec<_> = input.iter().map(|frame| [frame[0], 0.0]).collect();
+    let right_key: Vec<_> = input.iter().map(|frame| [0.0, frame[0]]).collect();
+
+    let mut effect = processor(26, 48_000);
+    for (index, value) in [(0, 1.0), (2, 1.0), (4, 1.0), (8, 1.0), (11, 0.0)] {
+        effect.set_parameter(index, value);
+    }
+    let observer = effect.enable_observation().unwrap();
+    let mut left = input.clone();
+    let mut right = input.clone();
+    for (output, key, block, expect_carrier_meter) in [
+        (&mut left, &left_key, 128, true),
+        (&mut right, &right_key, 199, false),
+    ] {
+        effect.reset();
+        HEAP_OPS.set(0);
+        PROCESSING.set(true);
+        for (frames, key) in output.chunks_mut(block).zip(key.chunks(block)) {
+            effect.process(
+                frames,
+                ProcessContext {
+                    sidechain: Some(Sidechain {
+                        frames: key,
+                        gain_db: -3.0,
+                        mix: 1.0,
+                    }),
+                    ..context()
+                },
+            );
+        }
+        PROCESSING.set(false);
+        assert_eq!(HEAP_OPS.get(), 0);
+
+        let mut scope = [0.0; 100];
+        assert_eq!(observer.read_scope(&mut scope), 100);
+        assert_eq!(scope[3], 32.0);
+        assert!(scope[4..36].iter().any(|value| *value > 0.0));
+        assert_eq!(
+            scope[36..68].iter().any(|value| *value > 0.0),
+            expect_carrier_meter
+        );
+        assert_eq!(scope[67], 0.0); // The highest shifted band exceeds Nyquist.
+    }
+    assert!(left.iter().any(|frame| frame[0].abs() > 1.0e-3));
+    assert!(left.iter().all(|frame| frame[1].abs() < 1.0e-7));
+    right.iter_mut().for_each(|frame| frame.swap(0, 1));
+    compare(&left, &right, 1.0e-6);
+}
+
+#[test]
 #[ignore = "requires synthetic PCM captured by the pinned Nota native oracle"]
 fn matches_pinned_native_waveforms() {
     let reference = std::path::PathBuf::from(std::env::var_os("NDMS_SPECTRAL_NATIVE_PCM").unwrap());

@@ -439,7 +439,7 @@ impl SessionGrid {
                                                 } else {
                                                     TRACK_WIDTH
                                                 };
-                                                show_slot(
+                                                let slot = show_slot(
                                                     ui,
                                                     track,
                                                     scene,
@@ -448,6 +448,11 @@ impl SessionGrid {
                                                     (stamp, held),
                                                     width,
                                                 );
+                                                if let Some((drop, _)) =
+                                                    crate::midi_drop::take(ui, slot)
+                                                {
+                                                    input.midi_drop = Some((drop, track.id, scene));
+                                                }
                                                 if editable
                                                     && edit_button(
                                                         ui,
@@ -686,7 +691,7 @@ fn show_slot(
     input: &mut StudioInput,
     (stamp, held): (Stamp, &mut Option<HeldSlot>),
     width: f32,
-) {
+) -> egui::Rect {
     let launch = runtime.launch.as_ref().ok();
     let another_recording = runtime.session_recording;
     let slot = track.slots.get(&scene);
@@ -700,7 +705,7 @@ fn show_slot(
             None => ("Record slot", LaunchState::Ready),
         };
         let able = launch.is_some_and(|launch| launch.playing && launch.slots.is_some());
-        if launch_button(
+        let response = launch_button(
             ui,
             (stamp.revision, recording.is_some()),
             width,
@@ -708,9 +713,8 @@ fn show_slot(
             button_state,
             recording.is_some() || (able && !another_recording),
             "Record into this armed slot at the Session launch boundary.",
-        )
-        .clicked()
-        {
+        );
+        if response.clicked() {
             input.select_track = Some(track.id);
             input.selection = Some(Target::Slot {
                 track: track.id,
@@ -722,7 +726,7 @@ fn show_slot(
                 input.record_slot = Some((track.id, scene));
             }
         }
-        return;
+        return response.rect;
     }
     let live = launch
         .filter(|runtime| track.kind.playable(runtime))
@@ -746,11 +750,12 @@ fn show_slot(
             ("Stop track", None)
         }
         None => {
-            ui.add_sized(
-                [width, ROW_HEIGHT],
-                Label::new(theme::secondary("Empty").color(MUTED)),
-            );
-            return;
+            return ui
+                .add_sized(
+                    [width, ROW_HEIGHT],
+                    Label::new(theme::secondary("Empty").color(MUTED)),
+                )
+                .rect;
         }
     };
     let held_mode = slot.is_some_and(|slot| slot.held);
@@ -824,6 +829,7 @@ fn show_slot(
             }
         });
     }
+    response.rect
 }
 
 fn edit_button(ui: &mut Ui, name: String) -> bool {

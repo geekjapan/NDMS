@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, ProjectSession};
+use ndms_transport::MeterMap;
+use serde_json::{Value, json};
+
+fn set(from_bar: Option<u32>, bar: u32, numerator: u32, denominator: u32) -> Command {
+    Command::SetMeterMarker {
+        from_bar,
+        bar,
+        numerator,
+        denominator,
+    }
+}
+
+fn document(markers: Value) -> ProjectDocument {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] = json!({
+        "bpm": 120, "timeSigNumerator": 7, "timeSigDenominator": 8,
+        "loopStart": 2.5, "loopEnd": 13.25, "meterMarkers": markers
+    });
+    manifest["master"]["automation"] = json!([{"target": 6, "points": [
+        {"beat": 0, "value": 120},
+        {"beat": 4, "value": 120},
+        {"beat": 4, "value": 60}
+    ]}]);
+    doc.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn marker_edits_preserve_extensions_and_beat_anchors_through_undo_and_redo() {
+    let doc = document(json!([
+        {"bar": 0, "numerator": 7, "denominator": 8, "gridCount": 4, "gridAccents": 5},
+        {"bar": 2, "numerator": 3, "denominator": 4, "clickCount": 3, "clickAccents": 26,
+         "extension": "retain"},
+        {"bar": 5, "numerator": 4, "denominator": 4}
+    ]));
+    let mut session = ProjectSession::new(doc.clone());
+    let apply = |session: &mut ProjectSession, command| {
+        session.apply(session.stamp(), &[command]).unwrap();
+    };
+
+    apply(&mut session, set(None, 1, 5, 8));
+    apply(&mut session, set(Some(2), 4, 6, 8));
+    let moved = session.document().manifest().clone();
+    assert_eq!(moved["transport"]["meterMarkers"][2]["extension"], "retain");
+    assert_eq!(moved["transport"]["meterMarkers"][2]["clickAccents"], 26);
+    assert_eq!(
+        moved["transport"]["meterMarkers"][0],
+        doc.manifest()["transport"]["meterMarkers"][0]
+    );
+    assert_eq!(moved["transport"]["meterMarkers"][1]["gridAccents"], 5);
+    assert_eq!(
+        moved["transport"]["meterMarkers"][3],
+        doc.manifest()["transport"]["meterMarkers"][2]
+    );
+    assert_eq!(moved["master"], doc.manifest()["master"]);
+    assert_eq!(moved["transport"]["loopEnd"], 13.25);
+    let meter = MeterMap::from_manifest(&moved).unwrap();
+    assert_eq!(meter.beat_at_bar(4), 11.0);
+    assert_eq!(meter.at_beat(10.999).marker.bar, 1);
+    assert_eq!(meter.at_beat(11.0).marker.numerator, 6);
+
+    apply(&mut session, Command::DeleteMeterMarker { bar: 1 });
+    assert_eq!(
+        MeterMap::from_manifest(session.document().manifest())
+            .unwrap()
+            .beat_at_bar(4),
+        14.0
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &moved);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), doc.manifest());
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &moved);
+}
+
+#[test]
+fn implicit_base_survives_first_add_and_invalid_edits_leave_history_intact() {
+    let doc = document(json!([]));
+    let mut session = ProjectSession::new(doc.clone());
+    session
+        .apply(session.stamp(), &[set(None, 2, 3, 4)])
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let meter = MeterMap::from_manifest(&before).unwrap();
+    assert_eq!(meter.beat_at_bar(2), 7.0);
+    assert_eq!(meter.at_beat(6.999).marker.numerator, 7);
+    let stamp = session.stamp();
+    for invalid in [
+        set(None, 2, 6, 8),
+        set(Some(2), 0, 6, 8),
+        set(Some(0), 1, 4, 4),
+        set(Some(2), 2, 4, 6),
+        set(None, 3, 33, 4),
+        set(None, u32::MAX, 4, 4),
+        Command::DeleteMeterMarker { bar: 0 },
+        Command::DeleteMeterMarker { bar: 1 },
+    ] {
+        assert!(session.apply(stamp, &[invalid]).is_err());
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+    }
+    assert_eq!(
+        session.apply(stamp, &[set(Some(2), 2, 3, 4)]).unwrap(),
+        stamp
+    );
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), doc.manifest());
+
+    let malformed = document(json!([{"bar": 2, "numerator": 3, "denominator": 4}]));
+    let mut session = ProjectSession::new(malformed.clone());
+    assert!(
+        session
+            .apply(session.stamp(), &[set(None, 4, 3, 4)])
+            .is_err()
+    );
+    assert_eq!(session.document().manifest(), malformed.manifest());
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn initial_meter_edit_updates_legacy_fields_and_imported_meter_can_move() {
+    let mut session = ProjectSession::new(document(json!([
+        {"bar": 0, "numerator": 7, "denominator": 8},
+        {"bar": 2, "numerator": 5, "denominator": 6}
+    ])));
+    session
+        .apply(
+            session.stamp(),
+            &[set(Some(0), 0, 5, 4), set(Some(2), 3, 5, 6)],
+        )
+        .unwrap();
+    let manifest = session.document().manifest();
+    assert_eq!(manifest["transport"]["timeSigNumerator"], 5);
+    assert_eq!(manifest["transport"]["timeSigDenominator"], 4);
+    let map = MeterMap::from_manifest(manifest).unwrap();
+    assert_eq!(map.beat_at_bar(3), 15.0);
+    assert_eq!(map.at_beat(15.0).marker.denominator, 6);
+}

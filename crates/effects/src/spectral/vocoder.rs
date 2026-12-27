@@ -53,26 +53,37 @@ impl Coefficients {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Svf {
-    ic1: f64,
-    ic2: f64,
+struct Svf<T> {
+    ic1: T,
+    ic2: T,
 }
 
-impl Svf {
-    fn bandpass(&mut self, input: f64, c: Coefficients) -> f64 {
-        let v3 = input - self.ic2;
-        let v1 = c.a1 * self.ic1 + c.a2 * v3;
-        let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
-        self.ic1 = 2.0 * v1 - self.ic1;
-        self.ic2 = 2.0 * v2 - self.ic2;
-        c.k * v1
+impl<const CHANNELS: usize> Svf<[f64; CHANNELS]> {
+    fn bandpass(&mut self, input: [f64; CHANNELS], c: Coefficients) -> [f64; CHANNELS] {
+        std::array::from_fn(|channel| {
+            let ic1 = &mut self.ic1[channel];
+            let ic2 = &mut self.ic2[channel];
+            let v3 = input[channel] - *ic2;
+            let v1 = c.a1 * *ic1 + c.a2 * v3;
+            let v2 = *ic2 + c.a2 * *ic1 + c.a3 * v3;
+            *ic1 = 2.0 * v1 - *ic1;
+            *ic2 = 2.0 * v2 - *ic2;
+            c.k * v1
+        })
+    }
+
+    fn flush_denormals(&mut self) {
+        for value in self.ic1.iter_mut().chain(&mut self.ic2) {
+            flush(value);
+        }
     }
 }
 
 #[derive(Clone, Copy, Default)]
 struct Band {
-    analysis: [Svf; 2],
-    synthesis: [[Svf; 2]; 2],
+    analysis: [Svf<[f64; 1]>; 2],
+    // Keep matching stereo states adjacent so both channels can run in one vector.
+    synthesis: [Svf<[f64; 2]>; 2],
     analysis_coefs: Coefficients,
     synth_coefs: Coefficients,
     envelope: f64,
@@ -156,6 +167,12 @@ fn exp_map(value: f64, low: f64, high: f64) -> f64 {
 
 fn follower(previous: f64, value: f64, attack: f64, release: f64) -> f64 {
     value + (previous - value) * if value > previous { attack } else { release }
+}
+
+fn flush(value: &mut f64) {
+    if value.abs() < 1.0e-20 {
+        *value = 0.0;
+    }
 }
 
 fn soft(sample: f64) -> f64 {
@@ -260,19 +277,12 @@ impl Vocoder {
     }
 
     fn flush_denormals(&mut self) {
-        fn flush(value: &mut f64) {
-            if value.abs() < 1.0e-20 {
-                *value = 0.0;
-            }
-        }
         for band in &mut self.bands {
-            for filter in band
-                .analysis
-                .iter_mut()
-                .chain(band.synthesis.iter_mut().flatten())
-            {
-                flush(&mut filter.ic1);
-                flush(&mut filter.ic2);
+            for filter in &mut band.analysis {
+                filter.flush_denormals();
+            }
+            for filter in &mut band.synthesis {
+                filter.flush_denormals();
             }
             flush(&mut band.envelope);
         }
@@ -426,27 +436,25 @@ impl Processor for Vocoder {
             let mut wet = [0.0; 2];
             let mut total = 0.0;
             for band in &mut self.bands[..self.count] {
-                let a = band.analysis[1].bandpass(modulator, band.analysis_coefs);
-                let a = band.analysis[0].bandpass(a, band.analysis_coefs);
+                let a = band.analysis[1].bandpass([modulator], band.analysis_coefs);
+                let [a] = band.analysis[0].bandpass(a, band.analysis_coefs);
                 if !hold {
                     band.envelope = follower(band.envelope, a.abs(), attack, release).min(1.0);
                 }
                 total += band.envelope * band.envelope;
                 if band.live {
                     let weight = (band.envelope * weight).min(1.5);
-                    for channel in 0..2 {
-                        let path = &mut band.synthesis[channel];
-                        let sample = path[1].bandpass(carrier[channel], band.synth_coefs);
-                        let sample = path[0].bandpass(sample, band.synth_coefs);
-                        wet[channel] += sample * weight;
-                        if meters && channel == 0 {
-                            let peak = sample.abs();
-                            band.meter = if peak > band.meter {
-                                peak
-                            } else {
-                                peak + (band.meter - peak) * slow_level
-                            };
-                        }
+                    let sample = band.synthesis[1].bandpass(carrier, band.synth_coefs);
+                    let [left, right] = band.synthesis[0].bandpass(sample, band.synth_coefs);
+                    wet[0] += left * weight;
+                    wet[1] += right * weight;
+                    if meters {
+                        let peak = left.abs();
+                        band.meter = if peak > band.meter {
+                            peak
+                        } else {
+                            peak + (band.meter - peak) * slow_level
+                        };
                     }
                 }
             }

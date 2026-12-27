@@ -60,7 +60,7 @@ fn frame(
     let output = ctx.run(input, |ctx| {
         app.shortcuts(ctx, &mut actions);
         if app.browser_visible {
-            app.browser_panel(ctx);
+            app.browser_panel(ctx, &mut Vec::new());
         }
         app.dialog(ctx, &mut actions);
     });

@@ -522,6 +522,7 @@ pub(crate) fn renderer(
         midi_cc,
         modulation,
         metronome,
+        click_sounds: Default::default(),
         tempo,
         midi,
         faulted: false,

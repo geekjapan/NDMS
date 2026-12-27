@@ -718,6 +718,10 @@ pub unsafe extern "C" fn nota_engine_render_offline_at(
     frames: i32,
     rate: f64,
 ) -> NotaResult {
+    // The pinned explicit renderer treats NaN as an omitted rate. The mode setter rejects it.
+    if rate.is_nan() {
+        return unsafe { nota_engine_render_offline(handle, out, frames) };
+    }
     match sample_rate(rate) {
         Ok(rate) => unsafe { render(handle, out, ptr::null_mut(), frames, Some(rate), false) },
         Err(error) => error,

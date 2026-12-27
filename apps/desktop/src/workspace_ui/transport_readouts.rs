@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Readouts follow Nota TransportViewModel.cs and DragNumber.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Ui, WidgetInfo, WidgetType};
+use ndms_session::{Command, Stamp};
+use ndms_transport::MeterMarker;
+
+use super::project_focus;
+use crate::{settings::Language, song::Song, theme::*};
+
+pub(super) fn position(
+    ui: &mut Ui,
+    song: &Song,
+    beat: f64,
+    show_time: &mut bool,
+    language: Language,
+) {
+    let (text, unit) = if *show_time {
+        (
+            super::time_ruler::time_text(song.tempo.seconds_at(beat), 3),
+            "time",
+        )
+    } else {
+        let bar = song.meter.bar_at_beat(beat);
+        let marker = song.meter.at_beat(beat).marker;
+        let pulses =
+            (beat - song.meter.beat_at_bar(bar)).max(0.0) * f64::from(marker.denominator) / 4.0;
+        let pulse = (pulses.floor() as u32).saturating_add(1);
+        let ticks = (pulses.fract() * 100.0) as u32;
+        (
+            format!("{}.{pulse}.{ticks:02}", bar.saturating_add(1)),
+            "bars",
+        )
+    };
+    let name = language.text("Switch between bars and time");
+    let value = format!("{text} {}", language.text(unit));
+    let label = digits(&value, 15.0).color(AMBER);
+    let response = ui
+        .add_sized([117.0, 30.0], egui::Button::new(label).fill(CONTROL))
+        .on_hover_text(name);
+    let response = project_focus(ui, response);
+    response.widget_info(|| {
+        let mut info = WidgetInfo::selected(WidgetType::Button, true, *show_time, name);
+        info.current_text_value = Some(value.clone());
+        info
+    });
+    if response.clicked() {
+        *show_time = !*show_time;
+        ui.ctx().request_repaint();
+    }
+}
+
+pub(super) fn tempo(ui: &mut Ui, bpm: f64, stamp: Stamp, language: Language) -> Option<Command> {
+    Field::Tempo
+        .show(ui, bpm, stamp, language)
+        .map(|bpm| Command::SetTempo { bpm })
+}
+
+pub(super) fn meter(
+    ui: &mut Ui,
+    meter: MeterMarker,
+    stamp: Stamp,
+    locked: bool,
+    language: Language,
+) -> Option<Command> {
+    let language_text = language.text("The time signature track controls this meter.");
+    let response = ui.add_enabled_ui(!locked, |ui| {
+        let numerator = Field::Numerator.show(ui, f64::from(meter.numerator), stamp, language);
+        ui.label(secondary("/"));
+        let denominator =
+            Field::Denominator.show(ui, f64::from(meter.denominator), stamp, language);
+        (numerator, denominator)
+    });
+    if locked {
+        response.response.on_disabled_hover_text(language_text);
+    }
+    let (numerator, denominator) = response.inner;
+    if numerator.is_none() && denominator.is_none() {
+        return None;
+    }
+    Some(Command::SetTimeSignature {
+        numerator: u8::try_from(numerator.map_or(meter.numerator, |value| value as u32)).ok()?,
+        denominator: u8::try_from(denominator.map_or(meter.denominator, |value| value as u32))
+            .ok()?,
+    })
+}
+
+#[derive(Clone, Copy, Hash)]
+enum Field {
+    Tempo,
+    Numerator,
+    Denominator,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Drag {
+    start: f64,
+    y: f32,
+    preview: f64,
+}
+
+impl Field {
+    fn show(self, ui: &mut Ui, original: f64, stamp: Stamp, language: Language) -> Option<f64> {
+        let (name, range, decimals, width) = match self {
+            Self::Tempo => ("Tempo in BPM", 20.0..=300.0, 2, 56.0),
+            Self::Numerator => ("Time signature numerator", 1.0..=16.0, 0, 26.0),
+            Self::Denominator => ("Time signature denominator", 1.0..=16.0, 0, 26.0),
+        };
+        ui.push_id((self, stamp.generation, stamp.revision), |ui| {
+            let key = ui.id();
+            let previous = ui.data_mut(|data| data.remove_temp::<Drag>(key));
+            let mut value = previous.map_or(original, |drag| drag.preview);
+            let response = ui
+                .add_sized(
+                    [width, 26.0],
+                    egui::DragValue::new(&mut value)
+                        .range(range)
+                        .clamp_existing_to_range(false)
+                        .speed(0.5)
+                        .fixed_decimals(decimals)
+                        .update_while_editing(false),
+                )
+                .on_hover_text(language.text("Drag vertically or type a value"));
+            let response = project_focus(ui, response);
+            let editing =
+                response.enabled() && ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
+            let mut committed = None;
+            if editing {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let drag = previous.or_else(|| {
+                        ui.input(|i| {
+                            (response.is_pointer_button_down_on() && i.pointer.primary_pressed())
+                                .then(|| Drag {
+                                    start: original,
+                                    y: i.pointer.press_origin().unwrap_or(pointer).y,
+                                    preview: original,
+                                })
+                        })
+                    });
+                    if let Some(mut drag) = drag {
+                        let delta = f64::from(drag.y - pointer.y) * 0.5;
+                        drag.preview = if delta.abs() < 0.5 {
+                            drag.start
+                        } else {
+                            self.normalize(drag.start + delta, true)
+                        };
+                        if response.is_pointer_button_down_on() {
+                            ui.data_mut(|data| data.insert_temp(key, drag));
+                            if response.dragged() {
+                                ui.ctx().request_repaint();
+                            }
+                        } else if response.drag_stopped_by(egui::PointerButton::Primary)
+                            && ui.input(|i| i.pointer.primary_released())
+                            && drag.preview != drag.start
+                        {
+                            committed = Some(drag.preview);
+                        }
+                    }
+                }
+                if !response.dragged()
+                    && !response.drag_stopped()
+                    && response.changed()
+                    && value.is_finite()
+                {
+                    value = self.normalize(value, false);
+                    committed = (value != original).then_some(value);
+                } else {
+                    value = ui
+                        .data(|data| data.get_temp::<Drag>(key))
+                        .map_or(original, |d| d.preview);
+                }
+            } else {
+                value = original;
+            }
+            response.widget_info(|| {
+                let mut info = WidgetInfo::drag_value(response.enabled(), value);
+                info.label = Some(language.text(name).into());
+                info
+            });
+            committed
+        })
+        .inner
+    }
+
+    fn normalize(self, value: f64, dragging: bool) -> f64 {
+        match self {
+            Self::Tempo if dragging => value.round_ties_even().clamp(20.0, 300.0),
+            Self::Tempo => ((value * 100.0).round_ties_even() / 100.0).clamp(20.0, 300.0),
+            Self::Numerator => value.round_ties_even().clamp(1.0, 16.0),
+            Self::Denominator => [1.0_f64, 2.0, 4.0, 8.0, 16.0]
+                .into_iter()
+                .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+                .unwrap_or(4.0),
+        }
+    }
+}

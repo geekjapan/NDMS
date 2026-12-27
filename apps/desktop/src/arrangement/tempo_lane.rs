@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tempo gestures follow Nota ArrangementView.AutoEditor.cs and SegmentBend.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_session::{AutomationBreakpoint as Point, AutomationLaneKey, BuiltinAutomationEdit};
+
+use super::*;
+
+const TEMPO: AutomationLaneKey = AutomationLaneKey(6, -1, -1);
+const EPSILON: f64 = 1e-6;
+
+#[derive(Default)]
+pub(super) struct TempoLane {
+    target: Option<Target>,
+    range: Option<[f64; 2]>,
+    drag: Option<(Stamp, Gesture)>,
+    selection: Option<[f64; 2]>,
+    clipboard: Option<(f64, Vec<Point>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Volume,
+    Tempo,
+}
+
+impl Target {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Volume => "Volume",
+            Self::Tempo => "Tempo",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Gesture {
+    Move(usize, Pos2),
+    Bend(usize),
+    Select(f64),
+}
+
+#[derive(Clone, Copy)]
+struct Lane<'a> {
+    canvas: Rect,
+    scale: Scale<'a>,
+    range: [f64; 2],
+}
+
+impl Lane<'_> {
+    fn position(self, point: Point) -> Pos2 {
+        pos2(self.scale.x(point.beat), self.y(point.value))
+    }
+
+    fn y(self, bpm: f64) -> f32 {
+        let fraction = ((bpm - self.range[0]) / (self.range[1] - self.range[0])).clamp(0.0, 1.0);
+        egui::lerp(
+            self.canvas.bottom() - 8.0..=self.canvas.top() + 8.0,
+            fraction as f32,
+        )
+    }
+
+    fn bpm(self, y: f32) -> f64 {
+        let fraction =
+            ((self.canvas.bottom() - 8.0 - y) / (self.canvas.height() - 16.0)).clamp(0.0, 1.0);
+        egui::lerp(self.range[0]..=self.range[1], f64::from(fraction))
+    }
+
+    fn point_at(self, points: &[Point], pointer: Pos2) -> Option<usize> {
+        points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, self.position(*point).distance_sq(pointer)))
+            .filter(|(_, distance)| *distance <= 49.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index)
+    }
+
+    fn segment_at(self, points: &[Point], pointer: Pos2) -> Option<usize> {
+        let beat = self.scale.beat(pointer.x);
+        points.windows(2).position(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            if beat < a.beat
+                || beat > b.beat
+                || b.beat == a.beat
+                || (b.value - a.value).abs() < 1e-4
+            {
+                return false;
+            }
+            let t = (beat - a.beat) / (b.beat - a.beat);
+            (self.y(segment_value(a, b, t)) - pointer.y).abs() <= 6.0
+        })
+    }
+
+    fn paint(
+        self,
+        ui: &Ui,
+        points: &[Point],
+        bpm: f64,
+        selected: Option<[f64; 2]>,
+        overridden: bool,
+    ) {
+        let painter = ui.painter().with_clip_rect(self.canvas);
+        if let Some([start, end]) = selected {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(self.scale.x(start), self.canvas.top()),
+                    pos2(self.scale.x(end), self.canvas.bottom()),
+                ),
+                0.0,
+                AMBER.gamma_multiply(0.17),
+            );
+        }
+        let tone = if overridden { MUTED } else { AMBER };
+        let stroke = Stroke::new(1.5, tone);
+        let (Some(first), Some(last)) = (points.first(), points.last()) else {
+            painter.hline(self.canvas.x_range(), self.y(bpm), Stroke::new(1.0, MUTED));
+            return;
+        };
+        let from = self.position(*first);
+        let to = self.position(*last);
+        painter.line_segment([pos2(self.canvas.left(), from.y), from], stroke);
+        painter.line_segment([to, pos2(self.canvas.right(), to.y)], stroke);
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (from, to) = (self.position(a), self.position(b));
+            if to.x < self.canvas.left() || from.x > self.canvas.right() {
+                continue;
+            }
+            if from.x == to.x || (a.curve == 0.0 && self.scale.time.is_none()) {
+                painter.line_segment([from, to], stroke);
+            } else {
+                let beats = b.beat - a.beat;
+                let start =
+                    ((self.scale.beat(self.canvas.left()) - a.beat) / beats).clamp(0.0, 1.0);
+                let end = ((self.scale.beat(self.canvas.right()) - a.beat) / beats).clamp(0.0, 1.0);
+                let pixels = to.x.min(self.canvas.right()) - from.x.max(self.canvas.left());
+                let steps = ((pixels / 3.0).ceil() as usize).clamp(8, 256);
+                let path = (0..=steps)
+                    .map(|step| {
+                        let t = egui::lerp(start..=end, step as f64 / steps as f64);
+                        pos2(
+                            self.scale.x(a.beat + beats * t),
+                            self.y(segment_value(a, b, t)),
+                        )
+                    })
+                    .collect();
+                painter.add(Shape::line(path, stroke));
+            }
+        }
+        for &point in points {
+            let center = self.position(point);
+            if self.canvas.expand(5.0).contains(center) {
+                painter.circle_filled(center, 3.5, tone);
+            }
+        }
+    }
+}
+
+fn segment_value(a: Point, b: Point, t: f64) -> f64 {
+    let k = -8.0 * a.curve;
+    let shaped = if k.abs() < EPSILON {
+        t
+    } else {
+        (k * t).exp_m1() / k.exp_m1()
+    };
+    egui::lerp(a.value..=b.value, shaped)
+}
+
+fn bend(a: f64, b: f64, bpm: f64) -> f64 {
+    let fraction = ((bpm - a) / (b - a)).clamp(0.01, 0.99);
+    (-0.25 * (1.0 / fraction - 1.0).ln()).clamp(-1.0, 1.0)
+}
+
+fn lane_index(manifest: &Value) -> Option<usize> {
+    crate::song::array(&manifest["master"]["automation"])
+        .iter()
+        .position(|lane| AutomationLaneKey::from_lane(lane) == Some(TEMPO))
+}
+
+fn read_points(manifest: &Value, index: Option<usize>) -> Vec<Point> {
+    let Some(index) = index else {
+        return Vec::new();
+    };
+    let automation = &manifest["master"]["automation"][index]["points"];
+    let mut points: Vec<_> = crate::song::array(automation)
+        .iter()
+        .filter_map(|row| {
+            Some(Point {
+                beat: row["beat"].as_f64().unwrap_or(0.0).max(0.0),
+                value: row["value"].as_f64()?,
+                curve: row["curve"].as_f64().unwrap_or(0.0),
+            })
+        })
+        .collect();
+    points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    points
+}
+
+fn initial_range(bpm: f64, points: &[Point]) -> [f64; 2] {
+    let low = points.iter().fold(bpm - 40.0, |lo, p| lo.min(p.value));
+    let high = points.iter().fold(bpm + 40.0, |hi, p| hi.max(p.value));
+    let min = low.floor().clamp(20.0, 299.0);
+    [min, high.ceil().clamp(min + 1.0, 300.0)]
+}
+
+fn edit_lane(
+    manifest: &Value,
+    index: Option<usize>,
+    points: Vec<Point>,
+    commands: &mut Vec<Command>,
+) {
+    let index = index.unwrap_or_else(|| {
+        commands.push(Command::EditBuiltinAutomation {
+            track: None,
+            expected: TEMPO,
+            action: BuiltinAutomationEdit::Add { key: TEMPO },
+        });
+        crate::song::array(&manifest["master"]["automation"]).len()
+    });
+    commands.push(Command::EditBuiltinAutomation {
+        track: None,
+        expected: TEMPO,
+        action: BuiltinAutomationEdit::Replace { index, points },
+    });
+}
+
+impl Arrangement {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_master_lane(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        song: &Song,
+        scale: Scale<'_>,
+        canonical_scale: Scale<'_>,
+        row: Rect,
+        tempo_response: Option<&egui::Response>,
+        mapping: &super::tempo_mapping::MappingState,
+        playing: bool,
+        output: &mut ArrangementInput,
+    ) {
+        let manifest = session.document().manifest();
+        let index = lane_index(manifest);
+        let points = read_points(manifest, index);
+        let mut target = self.tempo_lane.target.unwrap_or(if index.is_some() {
+            Target::Tempo
+        } else {
+            Target::Volume
+        });
+        let header = Rect::from_min_max(row.min, pos2(scale.left, row.bottom()));
+        let canvas = Rect::from_min_max(pos2(scale.left, row.top()), row.max);
+        ui.painter()
+            .hline(row.x_range(), row.top(), Stroke::new(1.0, LINE));
+        ui.painter()
+            .rect_filled(header.shrink2(vec2(0.0, 1.0)), 0.0, PANEL);
+
+        let ranges = if target == Target::Tempo {
+            Some(
+                *self
+                    .tempo_lane
+                    .range
+                    .get_or_insert_with(|| initial_range(song.tempo.bpm_at(0.0), &points)),
+            )
+        } else {
+            None
+        };
+        let selected = ui
+            .scope_builder(
+                egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))),
+                |ui| {
+                    let selected = ui
+                        .horizontal(|ui| {
+                            let selected = ui
+                                .selectable_label(self.master_selected, "Master")
+                                .clicked();
+                            egui::ComboBox::from_id_salt("master-automation-target")
+                                .selected_text(target.label())
+                                .show_ui(ui, |ui| {
+                                    for choice in [Target::Volume, Target::Tempo] {
+                                        if ui
+                                            .selectable_value(&mut target, choice, choice.label())
+                                            .clicked()
+                                        {
+                                            self.tempo_lane.target = Some(choice);
+                                            self.tempo_lane.drag = None;
+                                            self.tempo_lane.selection = None;
+                                        }
+                                    }
+                                });
+                            selected
+                        })
+                        .inner;
+                    if let Some([mut low, mut high]) = ranges {
+                        ui.horizontal(|ui| {
+                            let low_edit = ui
+                                .add(
+                                    egui::DragValue::new(&mut low)
+                                        .range(20.0..=(high - 1.0))
+                                        .max_decimals(0),
+                                )
+                                .on_hover_text("Tempo lane minimum BPM");
+                            let high_edit = ui
+                                .add(
+                                    egui::DragValue::new(&mut high)
+                                        .range((low + 1.0)..=300.0)
+                                        .max_decimals(0),
+                                )
+                                .on_hover_text("Tempo lane maximum BPM");
+                            ui.label("BPM");
+                            if low_edit.changed() || high_edit.changed() {
+                                self.tempo_lane.range = Some([low.round(), high.round()]);
+                            }
+                        });
+                    }
+                    selected
+                },
+            )
+            .inner;
+        if selected {
+            self.select_master();
+            output.selection_detail = Some(SelectionDetail::Follow);
+        }
+        if target == Target::Tempo {
+            let range = *self
+                .tempo_lane
+                .range
+                .get_or_insert_with(|| initial_range(song.tempo.bpm_at(0.0), &points));
+            let lane = Lane {
+                canvas,
+                scale,
+                range,
+            };
+            if mapping.active() {
+                let points = mapping.points().map_or(points, |points| {
+                    points
+                        .iter()
+                        .map(|p| Point {
+                            beat: p.beat,
+                            value: p.bpm,
+                            curve: p.curve,
+                        })
+                        .collect()
+                });
+                lane.paint(
+                    ui,
+                    &points,
+                    song.tempo.bpm_at(self.playhead),
+                    self.tempo_lane.selection,
+                    false,
+                );
+            } else if let Some(response) = tempo_response {
+                self.edit_tempo_lane(
+                    ui, response, session, song, lane, index, points, playing, output,
+                );
+            } else {
+                lane.paint(
+                    ui,
+                    &points,
+                    song.tempo.bpm_at(self.playhead),
+                    self.tempo_lane.selection,
+                    session.tempo_overridden(),
+                );
+            }
+        }
+        if let Some(error) = &mapping.error {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(canvas.shrink(8.0)), |ui| {
+                ui.label(egui::RichText::new(error).size(11.0).color(WARNING));
+            });
+        }
+        let x = canonical_scale.x(self.playhead);
+        if canvas.x_range().contains(x) {
+            ui.painter()
+                .with_clip_rect(canvas)
+                .vline(x, canvas.y_range(), Stroke::new(1.0, AMBER));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edit_tempo_lane(
+        &mut self,
+        ui: &mut Ui,
+        response: &egui::Response,
+        session: &ProjectSession,
+        song: &Song,
+        lane: Lane<'_>,
+        index: Option<usize>,
+        points: Vec<Point>,
+        playing: bool,
+        output: &mut ArrangementInput,
+    ) {
+        let (modifiers, origin, pointer, escape) = ui.input(|input| {
+            (
+                input.modifiers,
+                input.pointer.press_origin(),
+                input.pointer.latest_pos(),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        let snap = |x: f32, bypass: bool| {
+            let beat = lane.scale.beat(x).max(0.0);
+            if bypass {
+                beat
+            } else {
+                self.snap_beat(song, beat)
+            }
+        };
+        let origin_beat = origin.map(|origin| snap(origin.x, false));
+        let destination = pointer.map(|pointer| snap(pointer.x, modifiers.alt));
+        let selection_end = pointer.map(|pointer| snap(pointer.x, false));
+        let paste_beat = self.snap_beat(song, self.playhead);
+        let stamp = session.stamp();
+        let state = &mut self.tempo_lane;
+        let mut preview = points.clone();
+        let mut commit = false;
+        if escape || state.drag.is_some_and(|(before, _)| before != stamp) {
+            state.drag = None;
+            if escape {
+                state.selection = None;
+            }
+        }
+        if !escape
+            && !modifiers.ctrl
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && let (Some(origin), Some(beat)) = (origin, origin_beat)
+        {
+            let gesture = if modifiers.shift {
+                Some(Gesture::Select(beat))
+            } else if let Some(index) = lane.point_at(&points, origin) {
+                Some(Gesture::Move(index, origin))
+            } else if modifiers.alt {
+                lane.segment_at(&points, origin).map(Gesture::Bend)
+            } else {
+                None
+            };
+            state.drag = gesture.map(|gesture| (stamp, gesture));
+            response.request_focus();
+        }
+        if let Some((_, gesture)) = state.drag
+            && let (Some(pointer), Some(beat)) = (pointer, destination)
+        {
+            match gesture {
+                Gesture::Select(start) => {
+                    state.selection = selection_end
+                        .filter(|end| (start - end).abs() > EPSILON)
+                        .map(|end| [start.min(end), start.max(end)]);
+                }
+                Gesture::Move(index, origin) => {
+                    let point = points[index];
+                    let low = index.checked_sub(1).map_or(0.0, |i| points[i].beat);
+                    let high = points.get(index + 1).map_or(f64::INFINITY, |p| p.beat);
+                    let candidate = beat.clamp(low, high);
+                    let neighbors = points
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, other)| {
+                            *i != index && (other.beat - candidate).abs() < EPSILON
+                        })
+                        .count();
+                    let delta = lane.bpm(pointer.y) - lane.bpm(origin.y);
+                    let bpm = point.value + delta * if modifiers.shift { 0.25 } else { 1.0 };
+                    preview[index].value = bpm.clamp(lane.range[0], lane.range[1]);
+                    if neighbors < 2 {
+                        preview[index].beat = if candidate > 0.0 && candidate < EPSILON {
+                            0.0
+                        } else {
+                            candidate
+                        };
+                    }
+                }
+                Gesture::Bend(index) => {
+                    preview[index].curve = bend(
+                        points[index].value,
+                        points[index + 1].value,
+                        lane.bpm(pointer.y),
+                    );
+                }
+            }
+            if response.drag_stopped_by(egui::PointerButton::Primary) {
+                state.drag = None;
+                commit = true;
+            }
+        }
+        if response.clicked() {
+            response.request_focus();
+            state.selection = None;
+        }
+        if !modifiers.ctrl
+            && (response.clicked() || response.secondary_clicked())
+            && let (Some(pointer), Some(beat)) = (pointer, destination)
+        {
+            let double = crate::workspace_ui::pointer_double_click(response);
+            if let Some(index) = lane.point_at(&points, pointer) {
+                if double || response.secondary_clicked() {
+                    preview.remove(index);
+                    commit = true;
+                }
+            } else if response.secondary_clicked() {
+                if let Some(index) = lane.segment_at(&points, pointer) {
+                    preview[index].curve = 0.0;
+                    commit = true;
+                }
+            } else if double
+                && points
+                    .iter()
+                    .filter(|point| (point.beat - beat).abs() < EPSILON)
+                    .count()
+                    < 2
+            {
+                preview.push(Point {
+                    beat: if beat < EPSILON { 0.0 } else { beat },
+                    value: lane.bpm(pointer.y),
+                    curve: 0.0,
+                });
+                commit = true;
+            } else if !playing && !modifiers.shift {
+                output.seek = Some(lane.scale.beat(pointer.x).max(0.0));
+            }
+        }
+        if response.has_focus() {
+            let action = clipboard_shortcut(ui);
+            commit |= state.edit_selection(&mut preview, action, delete_pressed(ui), paste_beat);
+        }
+        if commit && preview != points {
+            preview.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+            edit_lane(
+                session.document().manifest(),
+                index,
+                preview.clone(),
+                &mut output.commands,
+            );
+        }
+        lane.paint(
+            ui,
+            &preview,
+            song.tempo.bpm_at(self.playhead),
+            state.selection,
+            session.tempo_overridden(),
+        );
+    }
+}
+
+impl TempoLane {
+    pub(super) fn showing_tempo(&self, session: &ProjectSession) -> bool {
+        self.target.map_or_else(
+            || lane_index(session.document().manifest()).is_some(),
+            |target| target == Target::Tempo,
+        )
+    }
+
+    fn edit_selection(
+        &mut self,
+        points: &mut Vec<Point>,
+        action: Option<ClipClipboardAction>,
+        delete: bool,
+        paste: f64,
+    ) -> bool {
+        if action == Some(ClipClipboardAction::Paste) {
+            if let Some((length, clipboard)) = &self.clipboard {
+                let end = paste + length;
+                points.retain(|point| point.beat <= paste + EPSILON || point.beat > end + EPSILON);
+                let boundary = points
+                    .iter()
+                    .any(|point| (point.beat - paste).abs() <= EPSILON);
+                points.extend(
+                    clipboard
+                        .iter()
+                        .filter(|point| !boundary || point.beat > EPSILON)
+                        .map(|point| Point {
+                            beat: paste + point.beat,
+                            ..*point
+                        }),
+                );
+                self.selection = Some([paste, end]);
+                return true;
+            }
+        } else if let Some([start, end]) = self.selection {
+            let includes =
+                |point: &Point| point.beat >= start - EPSILON && point.beat <= end + EPSILON;
+            if matches!(
+                action,
+                Some(ClipClipboardAction::Copy | ClipClipboardAction::Cut)
+            ) {
+                let contents: Vec<_> = points
+                    .iter()
+                    .filter(|p| includes(p))
+                    .map(|point| Point {
+                        beat: (point.beat - start).max(0.0),
+                        ..*point
+                    })
+                    .collect();
+                self.clipboard = (!contents.is_empty()).then_some((end - start, contents));
+            }
+            if delete || action == Some(ClipClipboardAction::Cut) {
+                points.retain(|point| !includes(point));
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests;

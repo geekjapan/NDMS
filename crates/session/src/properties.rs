@@ -14,6 +14,8 @@ use crate::{
     identity::items,
 };
 
+mod meter_track;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Section {
@@ -32,12 +34,24 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             numerator,
             denominator,
         } => set_meter(manifest, *numerator, *denominator)?,
+        SetMeterMarker {
+            from_bar,
+            bar,
+            numerator,
+            denominator,
+        } => meter_track::set(manifest, *from_bar, *bar, *numerator, *denominator)?,
+        DeleteMeterMarker { bar } => meter_track::delete(manifest, *bar)?,
         SetLoop {
             enabled,
             start_beat,
             end_beat,
         } => set_loop(manifest, *enabled, *start_beat, *end_beat)?,
         SetMetronome { enabled } => set_bool(&mut manifest["transport"], "metronomeOn", *enabled)?,
+        SetClickPattern {
+            bar,
+            count,
+            accents,
+        } => set_click_pattern(manifest, *bar, *count, *accents)?,
         SetMasterVolume { volume } => {
             validate_number(*volume, 0.0, 4.0, "master volume must be between 0 and 4")?;
             set_number(&mut manifest["transport"], "masterVolume", *volume, 1.0)?;
@@ -65,6 +79,19 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
         }
         SetSections { sections } => set_sections(manifest, sections)?,
+        SetGridAccents {
+            bar,
+            count,
+            accents,
+        } => {
+            if !(1..=32).contains(count) || *accents & !(u32::MAX >> (32 - count)) != 0 {
+                return Err(SessionError::InvalidEdit("invalid grid accents"));
+            }
+            let marker = meter_marker_mut(manifest, *bar)?;
+            marker.insert("gridCount".into(), json!(count));
+            marker.insert("gridAccents".into(), json!(accents));
+            MeterMap::from_manifest(manifest)?;
+        }
         SetTrackColor { track, color_index } => {
             if *color_index < -1 {
                 return Err(SessionError::InvalidEdit(
@@ -117,6 +144,55 @@ fn set_meter(manifest: &mut Value, numerator: u8, denominator: u8) -> Result<(),
     }
     MeterMap::from_manifest(manifest)?;
     Ok(())
+}
+
+fn set_click_pattern(
+    manifest: &mut Value,
+    bar: u32,
+    count: u8,
+    accents: u64,
+) -> Result<(), SessionError> {
+    let current = MeterMap::from_manifest(manifest)?.at_bar(bar).marker;
+    let accents = if count == 0 { 0 } else { accents };
+    if current.bar == bar && (current.click_count, current.click_accents) == (count, accents) {
+        return Ok(());
+    }
+    let marker = meter_marker_mut(manifest, bar)?;
+    marker.insert("clickCount".into(), json!(count));
+    marker.insert("clickAccents".into(), json!(accents));
+    MeterMap::from_manifest(manifest)?;
+    Ok(())
+}
+
+pub(super) fn meter_marker_mut(
+    manifest: &mut Value,
+    bar: u32,
+) -> Result<&mut serde_json::Map<String, Value>, SessionError> {
+    let current = MeterMap::from_manifest(manifest)?.at_bar(bar).marker;
+    let missing = || SessionError::InvalidEdit("The meter region no longer exists");
+    if current.bar != bar {
+        return Err(missing());
+    }
+    let transport = &mut manifest["transport"];
+    let markers = object(transport, "transport")?
+        .entry("meterMarkers")
+        .or_insert(Value::Null);
+    if markers.is_null() || markers.as_array().is_some_and(Vec::is_empty) {
+        *markers = json!([{
+            "bar": 0,
+            "numerator": current.numerator,
+            "denominator": current.denominator,
+        }]);
+    }
+    let marker = markers
+        .as_array_mut()
+        .and_then(|markers| {
+            markers
+                .iter_mut()
+                .find(|marker| marker["bar"].as_u64().unwrap_or(0) == u64::from(bar))
+        })
+        .ok_or_else(missing)?;
+    object(marker, "meter marker")
 }
 
 fn set_loop(manifest: &mut Value, enabled: bool, start: f64, end: f64) -> Result<(), SessionError> {

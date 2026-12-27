@@ -131,6 +131,29 @@ def exercise(lib, native, null_drivers):
                 check("offline after stop", lambda: offline(engine, main, FRAMES), OK, True)
                 check_position(7 * FRAMES, 96_000)
 
+                pause = bind("transport_stop", status, handle)
+                assert pause(engine) == set_mode(engine, 1, 96_000) == seek(engine, 1.0) == OK
+                check("paused before restart", lambda: offline(engine, main, FRAMES), OK, True)
+                check_position(48_000, 96_000)
+                assert start(engine) == OK and running(engine) == 1 and silent(engine) == 1
+                restarted_rate = device_rate(engine)
+                assert stop(engine) == OK and running(engine) == 0 and playing(engine) == 0
+                check("paused after restart", lambda: offline(engine, main, FRAMES), OK, True)
+                check_position(48_000, restarted_rate)
+
+                assert set_mode(engine, 1, 96_000) == seek(engine, 1.0) == OK
+                assert start(engine) == OK and running(engine) == 1 and silent(engine) == 1
+                assert stop(engine) == OK and running(engine) == 0 and playing(engine) == 0
+                check("paused seek across restart", lambda: offline(engine, main, FRAMES), OK, True)
+                check_position(restarted_rate / 2, restarted_rate)
+                assert play(engine) == OK
+
+            assert set_mode(engine, 1, 96_000) == seek(engine, 0.0) == OK
+            check("NaN render rate", lambda: offline_at(engine, main, FRAMES, math.nan), OK, True)
+            check_position(FRAMES, 96_000)
+            check("implicit after NaN", lambda: offline(engine, main, FRAMES), OK, True)
+            check_position(2 * FRAMES, 96_000)
+
             result = OK if native else INVALID_ARG
             for fractional in (48_000.5, 0.5):
                 assert set_mode(engine, 1, 48_000) == seek(engine, 0.0) == OK
@@ -146,12 +169,11 @@ def exercise(lib, native, null_drivers):
                     check_position(FRAMES, fractional)
                 else:
                     assert beat(engine) == before
-            before = beat(engine)
-            check("NaN render rate", lambda: offline_at(engine, main, FRAMES, math.nan), result, native)
+            check("NaN after fractional render", lambda: offline_at(engine, main, FRAMES, math.nan), OK, True)
             if native:
                 check_position(2 * FRAMES, 0.5)
             else:
-                assert beat(engine) == before
+                check_position(FRAMES, 48_000)
         finally:
             destroy(engine)
 

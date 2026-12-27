@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use egui::{Context, Event, FullOutput, Modifiers, PointerButton, RawInput};
+use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
+use serde_json::json;
+
+use super::*;
+use crate::{Action, Desktop, Workspace};
+
+struct Harness {
+    app: Desktop,
+    ctx: Context,
+    time: f64,
+}
+
+impl Harness {
+    fn new(document: ProjectDocument) -> Self {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        let mut app = Desktop::empty(None, vec![]);
+        let mut workspace = Workspace::new(document, &ctx, false);
+        workspace.arrangement.pixels_per_beat = 48.0;
+        app.workspace = Some(workspace);
+        Self {
+            app,
+            ctx,
+            time: 0.0,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) -> FullOutput {
+        self.time += 0.01;
+        self.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 960.0))),
+                time: Some(self.time),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                self.app.shortcuts(ctx, &mut actions);
+                self.app.draw(ctx, &mut actions);
+                for action in actions {
+                    self.app.dispatch(action, ctx);
+                }
+            },
+        )
+    }
+
+    fn click(&mut self, pos: Pos2, button: PointerButton) {
+        self.frame(
+            vec![
+                Event::PointerMoved(pos),
+                pointer(pos, button, true, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+        );
+        self.frame(
+            vec![pointer(pos, button, false, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+    }
+
+    fn double_click(&mut self, pos: Pos2) {
+        self.time += 1.0;
+        self.click(pos, PointerButton::Primary);
+        self.click(pos, PointerButton::Primary);
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2, modifiers: Modifiers) {
+        self.frame(
+            vec![
+                Event::PointerMoved(from),
+                pointer(from, PointerButton::Primary, true, modifiers),
+            ],
+            modifiers,
+        );
+        self.frame(vec![Event::PointerMoved(to)], modifiers);
+        self.frame(
+            vec![pointer(to, PointerButton::Primary, false, modifiers)],
+            modifiers,
+        );
+    }
+
+    fn session(&self) -> &ProjectSession {
+        &self.app.workspace.as_ref().unwrap().session
+    }
+
+    fn tempo_points(&self) -> &[Value] {
+        let manifest = self.session().document().manifest();
+        lane_index(manifest).map_or(&[], |index| {
+            crate::song::array(&manifest["master"]["automation"][index]["points"])
+        })
+    }
+
+    fn canvas(&mut self) -> Rect {
+        rect(
+            &self.frame(vec![], Modifiers::NONE),
+            "Master tempo automation lane",
+        )
+    }
+}
+
+fn pointer(pos: Pos2, button: PointerButton, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    }
+}
+
+fn rect(output: &FullOutput, label: &str) -> Rect {
+    let update = output.platform_output.accesskit_update.as_ref().unwrap();
+    let bounds = update
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            ((node.label() == Some(label) || node.value() == Some(label))
+                && node.bounds().is_some())
+            .then(|| node.bounds().unwrap())
+        })
+        .unwrap_or_else(|| panic!("missing {label}"));
+    Rect::from_min_max(
+        pos2(bounds.x0 as f32, bounds.y0 as f32),
+        pos2(bounds.x1 as f32, bounds.y1 as f32),
+    )
+}
+
+fn position(ui: &Harness, canvas: Rect, beat: f64, bpm: f32) -> Pos2 {
+    let y = egui::lerp(
+        canvas.bottom() - 8.0..=canvas.top() + 8.0,
+        (bpm - 80.0) / 80.0,
+    );
+    let tempo = ui.session().playback_tempo().unwrap();
+    let first = ui.app.workspace.as_ref().unwrap().arrangement.first_beat;
+    let offset = if tempo.has_tempo_lane() {
+        (tempo.seconds_at(beat) - tempo.seconds_at(first)) * 96.0
+    } else {
+        (beat - first) * 48.0
+    };
+    pos2(canvas.left() + offset as f32, y)
+}
+
+#[test]
+fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
+    let mut ui = Harness::new(ProjectDocument::new());
+    let initial = ui.frame(vec![], Modifiers::NONE);
+    ui.click(rect(&initial, "Volume").center(), PointerButton::Primary);
+    let expanded = ui.frame(vec![], Modifiers::NONE);
+    ui.click(rect(&expanded, "Tempo").center(), PointerButton::Primary);
+    let canvas = ui.canvas();
+
+    ui.double_click(position(&ui, canvas, 1.14, 100.0));
+    ui.double_click(position(&ui, canvas, 4.13, 140.0));
+    assert_eq!(ui.tempo_points()[0]["beat"], 1.0);
+    assert_eq!(ui.tempo_points()[1]["beat"], 4.0);
+    assert!((ui.session().playback_tempo().unwrap().bpm_at(2.5) - 120.0).abs() < 0.1);
+
+    ui.drag(
+        position(&ui, canvas, 2.5, 120.0),
+        position(&ui, canvas, 2.5, 130.0),
+        Modifiers::ALT,
+    );
+    assert!((ui.session().playback_tempo().unwrap().bpm_at(2.5) - 130.0).abs() < 0.1);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.tempo_points()[0]["curve"], 0.0);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert!(ui.tempo_points()[0]["curve"].as_f64().unwrap() > 0.0);
+
+    ui.drag(
+        position(&ui, canvas, 4.0, 140.0),
+        position(&ui, canvas, 5.21, 152.0),
+        Modifiers::NONE,
+    );
+    assert_eq!(ui.tempo_points()[1]["beat"], 5.0);
+    assert!((ui.tempo_points()[1]["value"].as_f64().unwrap() - 152.0).abs() < 0.1);
+    ui.click(position(&ui, canvas, 5.0, 152.0), PointerButton::Secondary);
+    assert_eq!(ui.tempo_points().len(), 1);
+
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.tempo_points()[1]["beat"], 5.0);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.tempo_points()[1]["beat"], 4.0);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.tempo_points()[1]["beat"], 5.0);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.tempo_points().len(), 1);
+}
+
+#[test]
+fn desktop_tempo_step_and_range_paste_survive_save_and_reopen() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] =
+        json!({"automation":[{"target":6,"points":[{"beat":0.0,"value":120.0,"curve":0.0}]}]});
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+
+    ui.double_click(position(&ui, canvas, 4.0, 120.0));
+    ui.double_click(position(&ui, canvas, 4.0, 150.0));
+    assert_eq!(ui.tempo_points().len(), 3);
+    let tempo = ui.session().playback_tempo().unwrap();
+    assert!((tempo.bpm_before(4.0) - 120.0).abs() < 0.1);
+    assert!((tempo.bpm_at(4.0) - 150.0).abs() < 0.1);
+
+    ui.drag(
+        position(&ui, canvas, 3.0, 90.0),
+        position(&ui, canvas, 5.0, 90.0),
+        Modifiers::SHIFT,
+    );
+    ui.frame(vec![Event::Copy], Modifiers::NONE);
+    ui.app.dispatch(Action::Seek(8.0), &ui.ctx);
+    ui.frame(vec![Event::Paste(String::new())], Modifiers::NONE);
+    let tempo = ui.session().playback_tempo().unwrap();
+    assert!(ui.tempo_points().iter().any(|p| p["beat"] == 9.0));
+    assert!((tempo.bpm_at(9.0) - 150.0).abs() < 0.1);
+
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("Tempo.nota");
+    let authored = ui.session().document().manifest();
+    ndms_storage::save_as(ui.session().document(), &destination).unwrap();
+    let reopened = ProjectDocument::open(&destination).unwrap();
+    assert_eq!(
+        reopened.manifest()["master"]["automation"],
+        authored["master"]["automation"]
+    );
+    let map = TempoMap::from_manifest(reopened.manifest()).unwrap();
+    assert!((map.bpm_before(9.0) - 120.0).abs() < 0.1);
+    assert!((map.bpm_at(9.0) - 150.0).abs() < 0.1);
+}
+
+#[test]
+fn one_tempo_edit_keeps_unwarped_seconds_and_warped_and_midi_beats() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    manifest["tracks"] = json!([
+        {"type":0,"audioClips":[
+            {"startBeat":8.0,"lengthFrames":48000,"warpEnabled":0},
+            {"startBeat":8.0,"lengthFrames":48000,"warpEnabled":1}]},
+        {"type":1,"midiClips":[{"startBeat":8.0,"lengthBeats":4.0}]}
+    ]);
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let at = position(&ui, canvas, 1.0, 90.0);
+    ui.double_click(at);
+
+    let candidate = ui.session().document().manifest();
+    let map = ui.session().playback_tempo().unwrap();
+    let beat = candidate["tracks"][0]["audioClips"][0]["startBeat"]
+        .as_f64()
+        .unwrap();
+    assert!((map.bpm_at(1.0) - 90.0).abs() < 0.1);
+    assert!((map.seconds_at(beat) - 4.0).abs() < 1e-9);
+    assert_eq!(candidate["tracks"][0]["audioClips"][1]["startBeat"], 8.0);
+    assert_eq!(candidate["tracks"][1]["midiClips"][0]["startBeat"], 8.0);
+    assert!(candidate["tracks"][1].get("audioClips").is_none());
+
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!(ui.tempo_points().is_empty());
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["audioClips"][0]["startBeat"],
+        8.0
+    );
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["audioClips"][0]["startBeat"],
+        beat
+    );
+}
+
+fn mapping_document(looped: bool) -> (tempfile::TempDir, ProjectDocument) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Mapping.nota");
+    std::fs::create_dir_all(root.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 24_000,
+        frames: vec![[0.5, -0.25]; 24_000],
+    }
+    .write_wav(&root.join("samples/input.wav"))
+    .unwrap();
+    let mut audio = json!({"name":"Fixed audio","sample":"samples/input.wav","startBeat":2,"lengthFrames":24000});
+    if looped {
+        audio["loop"] = json!({"start":0,"end":2,"duration":4});
+    }
+    std::fs::write(root.join("project.json"), json!({
+        "formatVersion":39,
+        "transport":{"bpm":120},
+        "master":{"automation":[{"target":6,"points":[{"beat":0.0,"value":120.0,"curve":0.0}]}]},
+        "tracks":[
+            {"type":0,"name":"Audio","audioClips":[audio]},
+            {"type":1,"name":"MIDI","midiClips":[{"name":"Moving MIDI","startBeat":2,"lengthBeats":3}]}
+        ]
+    }).to_string()).unwrap();
+    (temp, ProjectDocument::open(&root).unwrap())
+}
+
+fn key(key: egui::Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn near(actual: f32, expected: f32) {
+    assert!((actual - expected).abs() < 0.2, "{actual} != {expected}");
+}
+
+#[test]
+fn control_drag_previews_the_grid_and_midi_against_audio_and_commits_once() {
+    let (_temp, doc) = mapping_document(false);
+    let mut ui = Harness::new(doc);
+    ui.app.workspace.as_mut().unwrap().arrangement.first_beat = 0.75;
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let from = position(&ui, canvas, 2.0, 110.0);
+    let to = from + vec2(24.0, 0.0);
+    let original = ui.session().document().manifest().clone();
+    let stamp = ui.session().stamp();
+    let bypass = Modifiers::CTRL | Modifiers::ALT;
+
+    ui.frame(
+        vec![
+            Event::PointerMoved(from),
+            pointer(from, PointerButton::Primary, true, bypass),
+        ],
+        bypass,
+    );
+    let preview = ui.frame(vec![Event::PointerMoved(to)], bypass);
+    near(rect(&preview, "Fixed audio").left(), from.x);
+    near(rect(&preview, "Moving MIDI").left(), to.x);
+    assert!(preview.shapes.iter().any(
+        |shape| matches!(&shape.shape, Shape::LineSegment { points, stroke }
+        if (stroke.color == GRID || stroke.color == GRID.gamma_multiply(0.55))
+            && (points[0].x - to.x).abs() < 0.2 && points[1].y - points[0].y > ROW)
+    ));
+    assert_eq!(ui.session().stamp(), stamp);
+    assert_eq!(ui.session().document().manifest(), &original);
+
+    ui.frame(
+        vec![pointer(to, PointerButton::Primary, false, bypass)],
+        bypass,
+    );
+    let after = ui.frame(vec![], Modifiers::NONE);
+    near(rect(&after, "Fixed audio").left(), from.x);
+    near(rect(&after, "Moving MIDI").left(), to.x);
+    assert!((ui.session().playback_tempo().unwrap().seconds_at(2.0) - 1.25).abs() < 1e-6);
+    assert_eq!(ui.session().stamp().revision, stamp.revision + 1);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &original);
+    assert!(!ui.session().can_undo());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert!((ui.session().playback_tempo().unwrap().seconds_at(2.0) - 1.25).abs() < 1e-6);
+}
+
+#[test]
+fn control_drag_escape_preserves_the_manifest_and_keyboard_mapping_uses_focused_lane() {
+    let (_temp, doc) = mapping_document(false);
+    let mut ui = Harness::new(doc);
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let from = position(&ui, canvas, 2.0, 110.0);
+    let to = from + vec2(28.0, 0.0);
+    let before = ui.session().document().manifest().clone();
+    let stamp = ui.session().stamp();
+
+    ui.frame(
+        vec![
+            Event::PointerMoved(from),
+            pointer(from, PointerButton::Primary, true, Modifiers::CTRL),
+        ],
+        Modifiers::CTRL,
+    );
+    let snapped = ui.frame(vec![Event::PointerMoved(to)], Modifiers::NONE);
+    near(rect(&snapped, "Moving MIDI").left(), from.x + 24.0);
+    ui.frame(
+        vec![key(egui::Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    ui.frame(
+        vec![pointer(to, PointerButton::Primary, false, Modifiers::CTRL)],
+        Modifiers::CTRL,
+    );
+    let cancelled = ui.frame(vec![], Modifiers::NONE);
+    near(rect(&cancelled, "Moving MIDI").left(), from.x);
+    assert_eq!(ui.session().document().manifest(), &before);
+    assert_eq!(ui.session().stamp(), stamp);
+    assert!(!ui.session().can_undo());
+
+    ui.click(from, PointerButton::Primary);
+    ui.app.dispatch(Action::Seek(2.0), &ui.ctx);
+    ui.frame(
+        vec![key(egui::Key::ArrowRight, Modifiers::CTRL)],
+        Modifiers::CTRL,
+    );
+    assert!(ui.session().playback_tempo().unwrap().seconds_at(2.0) > 1.0);
+    assert_eq!(ui.session().stamp().revision, stamp.revision + 1);
+}
+
+#[test]
+fn looped_audio_refuses_control_drag_without_moving_the_grid() {
+    let (_temp, doc) = mapping_document(true);
+    let mut ui = Harness::new(doc);
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let from = position(&ui, canvas, 2.0, 110.0);
+    let to = from + vec2(24.0, 0.0);
+    let stamp = ui.session().stamp();
+
+    ui.frame(
+        vec![
+            Event::PointerMoved(from),
+            pointer(from, PointerButton::Primary, true, Modifiers::CTRL),
+        ],
+        Modifiers::CTRL,
+    );
+    let refused = ui.frame(vec![Event::PointerMoved(to)], Modifiers::CTRL);
+    let labels = &refused
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    assert!(labels.iter().any(|(_, node)| {
+        node.label()
+            .or(node.value())
+            .is_some_and(|label| label.contains("looped audio"))
+    }));
+    near(rect(&refused, "Moving MIDI").left(), from.x);
+    ui.frame(
+        vec![pointer(to, PointerButton::Primary, false, Modifiers::CTRL)],
+        Modifiers::CTRL,
+    );
+    assert_eq!(ui.session().stamp(), stamp);
+    assert!(!ui.session().can_undo());
+}

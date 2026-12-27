@@ -173,6 +173,10 @@ impl MeterMap {
         )])
     }
 
+    pub fn regions(&self) -> &[MeterRegion] {
+        &self.regions
+    }
+
     pub fn at_beat(&self, beat: f64) -> MeterRegion {
         let index = self
             .regions

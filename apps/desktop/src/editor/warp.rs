@@ -9,8 +9,8 @@ use ndms_session::{
     ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
 };
 
-use super::{SelectedClip, number, paint_waveform};
-use crate::arrangement::snap_beat;
+use super::{SelectedClip, number, paint_audio_ruler, paint_waveform};
+use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{Waveform, array};
 use crate::theme::{AMBER, GRID, SUBTLE, WELL, secondary};
 
@@ -117,15 +117,32 @@ fn read_mapping(target: SelectedClip<'_>, source: Range<f64>, enabled: bool) -> 
     Some(ClipWarp { beats, markers })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Warp edits use the shared clip grid and retain the active marker gesture"
+)]
 pub(super) fn waveform(
     ui: &mut Ui,
     target: SelectedClip<'_>,
     wave: &Waveform,
     mut mapping: ClipWarp,
     position: f64,
+    settings: &mut GridSettings,
+    show_time: bool,
     drag: &mut Option<MarkerDrag>,
     out: &mut Vec<Command>,
 ) {
+    settings.control(
+        ui,
+        f64::from(ui.available_width()) / mapping.beats,
+        target
+            .song
+            .meter
+            .at_beat(target.clip.start)
+            .marker
+            .beats_per_bar(),
+        false,
+    );
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
@@ -137,6 +154,11 @@ pub(super) fn waveform(
     let stamp = target.session.stamp();
     let editable = audio_warp_editable(target.data);
     let x = |beat: f64| rect.left() + rect.width() * (beat / mapping.beats) as f32;
+    let grid = EditGrid {
+        meter: &target.song.meter,
+        settings: *settings,
+        zoom: f64::from(rect.width()) / mapping.beats,
+    };
     let mut changed = false;
     let mut commit = false;
     if !editable || ui.input(|input| input.key_pressed(Key::Escape)) {
@@ -147,11 +169,7 @@ pub(super) fn waveform(
             if ui.input(|input| input.modifiers.alt) {
                 beat
             } else {
-                snap_beat(
-                    &target.song.meter,
-                    target.clip.start + beat,
-                    f64::from(rect.width()) / mapping.beats,
-                ) - target.clip.start
+                grid.snap(target.clip.start + beat) - target.clip.start
             }
         };
         let hit = |px: f32| {
@@ -217,6 +235,16 @@ pub(super) fn waveform(
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 4.0, WELL);
     painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+    let origin = target.clip.start;
+    let lines = grid.lines(origin, origin + mapping.beats, PhraseBars::Off);
+    for beat in lines
+        .subdivisions
+        .into_iter()
+        .chain(lines.bars.into_iter().map(|(_, beat)| beat))
+    {
+        painter.vline(x(beat - origin), rect.y_range(), Stroke::new(1.0, GRID));
+    }
+
     paint_waveform(&painter, rect, target, wave, |progress| {
         source_at(&mapping.markers, progress * mapping.beats) as usize
     });
@@ -227,14 +255,34 @@ pub(super) fn waveform(
     } else {
         0.0
     };
-    let played = position - target.clip.start;
-    if (0.0..=length).contains(&played) {
-        let beat = if target.data["reversed"].as_bool().unwrap_or(false) {
+    let reversed = target.data["reversed"].as_bool().unwrap_or(false);
+    let material_beat = |arrangement_beat: f64| {
+        let played = arrangement_beat - origin;
+        if reversed {
             begin + length - played
         } else {
             begin + played
-        };
-        painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, SUBTLE));
+        }
+    };
+    let first = if reversed {
+        origin + begin + length - mapping.beats
+    } else {
+        origin - begin
+    };
+    paint_audio_ruler(
+        &painter,
+        rect,
+        target.song,
+        show_time,
+        [first, first + mapping.beats],
+        |beat| x(material_beat(beat)),
+    );
+    if (0.0..=length).contains(&(position - origin)) {
+        painter.vline(
+            x(material_beat(position)),
+            rect.y_range(),
+            Stroke::new(1.0, SUBTLE),
+        );
     }
     for (index, mark) in mapping.markers.iter().enumerate() {
         let color = if changed && drag.as_ref().is_some_and(|active| active.index == index) {

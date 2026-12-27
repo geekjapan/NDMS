@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
+use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Shape};
+use ndms_project::ProjectDocument;
+use serde_json::json;
+
+struct Harness {
+    app: Desktop,
+    ctx: Context,
+}
+
+impl Harness {
+    fn new(document: ProjectDocument) -> Self {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_offscreen(&ctx, false);
+        let mut app = Desktop::empty(None, Vec::new());
+        app.replace(document, &ctx);
+        app.workspace
+            .as_mut()
+            .unwrap()
+            .arrangement
+            .zoom_at(72.0 / 28.0, 0.0);
+        Self { app, ctx }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                self.app.draw(ctx, &mut actions);
+                for action in actions {
+                    self.app.dispatch(action, ctx);
+                }
+            },
+        )
+    }
+
+    fn click(&mut self, at: Pos2) -> FullOutput {
+        self.frame(vec![Event::PointerMoved(at), pointer(at, true)]);
+        self.frame(vec![pointer(at, false)]);
+        self.frame(vec![])
+    }
+
+    fn session(&self) -> &ndms_session::ProjectSession {
+        &self.app.workspace.as_ref().unwrap().session
+    }
+
+    fn drag(&mut self, label: &str, delta: egui::Vec2, expected: f64) {
+        let at = bounds(node(&self.frame(vec![]), label).1).center();
+        self.frame(vec![Event::PointerMoved(at), pointer(at, true)]);
+        let first = at + delta * 0.5;
+        self.frame(vec![Event::PointerMoved(first)]);
+        let end = at + delta;
+        let stamp = self.session().stamp();
+        let preview = self.frame(vec![Event::PointerMoved(end)]);
+        assert_eq!(node(&preview, label).1.numeric_value(), Some(expected));
+        assert_eq!(self.session().stamp(), stamp);
+        self.frame(vec![pointer(end, false)]);
+    }
+}
+
+fn node<'a>(output: &'a FullOutput, label: &str) -> (NodeId, &'a Node) {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (node.label() == Some(label)).then_some((*id, node)))
+        .unwrap_or_else(|| panic!("missing {label}"))
+}
+
+fn bounds(node: &Node) -> Rect {
+    let rect = node.bounds().unwrap();
+    Rect::from_min_max(
+        pos2(rect.x0 as f32, rect.y0 as f32),
+        pos2(rect.x1 as f32, rect.y1 as f32),
+    )
+}
+
+fn pointer(at: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos: at,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn access(output: &FullOutput, label: &str, action: AccessAction) -> Event {
+    Event::AccessKitActionRequest(ActionRequest {
+        target: node(output, label).0,
+        action,
+        data: None,
+    })
+}
+
+fn text_position(output: &FullOutput, text: &str, region: Rect) -> Option<Pos2> {
+    fn find(shape: &Shape, text: &str, region: Rect) -> Option<Pos2> {
+        match shape {
+            Shape::Text(shape) if shape.galley.text() == text && region.contains(shape.pos) => {
+                Some(shape.pos)
+            }
+            Shape::Vec(children) => children.iter().find_map(|shape| find(shape, text, region)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|entry| find(&entry.shape, text, region.intersect(entry.clip_rect)))
+}
+
+const POSITION: &str = "Switch between bars and time";
+const BPM: &str = "Tempo in BPM";
+const NUMERATOR: &str = "Time signature numerator";
+const DENOMINATOR: &str = "Time signature denominator";
+
+#[test]
+fn f0120_position_and_rulers_switch_using_meter_and_integrated_tempo() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 2, "numerator": 3, "denominator": 8}
+    ]);
+    manifest["master"]["automation"] = json!([{"target": 6, "points": [
+        {"beat": 0, "value": 120}, {"beat": 4, "value": 120}, {"beat": 4, "value": 60}
+    ]}]);
+    manifest["tracks"] = json!([{"type": 1, "name": "Lead", "midiClips": [
+        {"name": "Phrase", "startBeat": 4, "lengthBeats": 12, "notes": [
+            {"pitch": 60, "start": 0.5, "length": 1}
+        ]}
+    ]}]);
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.app.dispatch(Action::Seek(9.25), &ui.ctx);
+    let initial = ui.frame(vec![]);
+    let clip = bounds(node(&initial, "Phrase").1).center();
+    ui.app.editor_visible = true;
+    ui.click(clip);
+    let bars = ui.frame(vec![]);
+    let position = bounds(node(&bars, POSITION).1);
+    let ruler = bounds(node(&bars, "Seek using time ruler").1);
+    assert!(text_position(&bars, "3.3.50 bars", position).is_some());
+    let bar = text_position(&bars, "3", ruler).expect("third bar after tempo change");
+    assert!((bar.x - (ruler.left() + 6.0 * 144.0 + 5.0)).abs() < 1.0);
+    assert!(text_position(&bars, "Lead / Phrase", ui.ctx.content_rect()).is_some());
+
+    let time = ui.click(position.center());
+    assert!(text_position(&time, "0:07.250 time", position).is_some());
+    let tick = text_position(&time, "0:05", ruler)
+        .or_else(|| text_position(&time, "0:05.0", ruler))
+        .expect("seconds ruler after tempo step");
+    assert!((tick.x - (ruler.left() + 5.0 * 144.0 + 4.0)).abs() < 1.0);
+    assert!(text_position(&time, "3", ruler).is_none());
+    let clip_dock = Rect::from_min_max(pos2(0.0, 540.0), pos2(1440.0, 800.0));
+    assert!(
+        ["0:02", "0:02.0", "0:02.00"]
+            .into_iter()
+            .any(|text| { text_position(&time, text, clip_dock).is_some() })
+    );
+    assert_eq!(ui.app.playback.beat, 9.25);
+    assert!(!ui.session().can_undo());
+
+    ui.frame(vec![access(&time, POSITION, AccessAction::Click)]);
+    let bars_again = ui.frame(vec![]);
+    assert!(text_position(&bars_again, "3.3.50 bars", position).is_some());
+    assert!(text_position(&bars_again, "3", ruler).is_some());
+    assert!(text_position(&bars_again, "0:05", ruler).is_none());
+    assert!(text_position(&bars_again, "0:05.0", ruler).is_none());
+}
+
+#[test]
+fn f0138_transport_drags_commit_one_edit_and_preserve_legacy_meter_parts() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(7);
+    manifest["transport"]["timeSigDenominator"] = json!(4);
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.app.dispatch(Action::Seek(6.25), &ui.ctx);
+    ui.drag(BPM, vec2(50.0, -42.0), 141.0);
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["bpm"],
+        141.0
+    );
+    assert_eq!(ui.app.playback.beat, 6.25);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 120.0);
+    assert!(!ui.session().can_undo());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 141.0);
+
+    ui.drag(DENOMINATOR, vec2(6.0, -10.0), 8.0);
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["timeSigDenominator"],
+        8
+    );
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["timeSigNumerator"],
+        7
+    );
+
+    ui.drag(NUMERATOR, vec2(0.0, -80.0), 16.0);
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["timeSigNumerator"],
+        16
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["timeSigNumerator"],
+        7
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["timeSigDenominator"],
+        4
+    );
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["timeSigDenominator"],
+        8
+    );
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["transport"]["timeSigNumerator"],
+        16
+    );
+}
+
+#[test]
+fn f0138_meter_map_owns_the_active_signature_and_bpm_typing_keeps_precision() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 1, "numerator": 5, "denominator": 32}
+    ]);
+    manifest["master"]["automation"] =
+        json!([{"target": 6, "points": [{"beat": 0, "value": 145.0}]}]);
+    let mut ui = Harness::new(doc.with_manifest(manifest.clone()).unwrap());
+    ui.app.dispatch(Action::Seek(4.25), &ui.ctx);
+    let initial = ui.frame(vec![]);
+    let (_, denominator) = node(&initial, DENOMINATOR);
+    assert_eq!(denominator.numeric_value(), Some(32.0));
+    assert!(denominator.is_disabled());
+    let (_, numerator) = node(&initial, NUMERATOR);
+    assert_eq!(numerator.numeric_value(), Some(5.0));
+    assert!(numerator.is_disabled());
+
+    let field = bounds(node(&initial, BPM).1).center();
+    ui.frame(vec![Event::PointerMoved(field), pointer(field, true)]);
+    ui.frame(vec![Event::PointerMoved(field + vec2(54.0, 0.0))]);
+    ui.frame(vec![pointer(field + vec2(54.0, 0.0), false)]);
+    assert!(!ui.session().tempo_overridden());
+    assert!(!ui.session().can_undo());
+
+    ui.click(field);
+    ui.frame(vec![Event::Text("151.37".into())]);
+    ui.frame(vec![Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(ui.session().tempo_overridden());
+    assert_eq!(ui.session().manual_tempo_bpm(), Some(151.37));
+    assert_eq!(
+        ui.session().document().manifest()["master"]["automation"],
+        manifest["master"]["automation"]
+    );
+}
+
+#[test]
+fn f0120_audio_ruler_tracks_the_played_origin_in_source_and_reversed_warp_views() {
+    const SAMPLE: &str = "samples/pulse.wav";
+    for warped in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("transport.nota");
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.0; 2]; 192_000],
+        };
+        audio.write_wav(&bundle.join(SAMPLE)).unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        let mut clip =
+            json!({"name": "Pulse", "sample": SAMPLE, "startBeat": 4, "lengthFrames": 192000});
+        if warped {
+            clip["warpEnabled"] = json!(1);
+            clip["warpMode"] = json!(0);
+            clip["warpBeats"] = json!(8);
+            clip["warpPlayStart"] = json!(2);
+            clip["warpPlayEnd"] = json!(6);
+            clip["warpMarkers"] = json!([{"src":0,"beat":0}, {"src":192000,"beat":8}]);
+            clip["reversed"] = json!(true);
+        }
+        manifest["tracks"] = json!([{"type": 0, "audioClips": [clip]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let session = ndms_session::ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let mut assets = crate::song::Assets::empty(false);
+        assets.waveforms.insert(
+            SAMPLE.into(),
+            Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+                audio,
+            ))),
+        );
+        let song = crate::song::Song::read(&session, &assets);
+        let ctx = Context::default();
+        install_offscreen(&ctx, false);
+        let selection = crate::arrangement::Selection {
+            track: session.track_id(0).unwrap(),
+            clip: Some(0),
+        };
+        let mut editor = crate::editor::Editor::default();
+        let mut render = |show_time| {
+            editor.show_time = show_time;
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(
+                            editor
+                                .show(ui, &session, &song, &assets, Some(selection), 4.0)
+                                .is_empty()
+                        );
+                    });
+                },
+            )
+        };
+        let bars = render(false);
+        let time = render(true);
+        let rect = time
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Rect(shape)
+                    if shape.fill == WELL
+                        && shape.rect.width() > 650.0
+                        && shape.rect.height() > 100.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .expect("waveform");
+        let bar = text_position(&bars, "2", rect).expect("bar two at the clip start");
+        let tick = ["0:02.0", "0:02.00", "0:02"]
+            .into_iter()
+            .find_map(|label| text_position(&time, label, rect))
+            .expect("two seconds at the clip start");
+        let expected_x = rect.left() + rect.width() * if warped { 0.75 } else { 0.0 } + 4.0;
+        assert!((bar.x - expected_x).abs() < 1.0);
+        assert!((tick.x - expected_x).abs() < 1.0);
+        assert!(text_position(&time, "2", rect).is_none());
+    }
+}

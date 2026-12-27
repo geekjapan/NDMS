@@ -387,12 +387,28 @@ pub enum Command {
     SetTempo {
         bpm: f64,
     },
+    #[serde(skip)]
+    MapTempoBoundary {
+        beat: f64,
+        seconds: f64,
+        sample_rate: u32,
+    },
     SetProjectKey {
         key: Option<ProjectKey>,
     },
     SetTimeSignature {
         numerator: u8,
         denominator: u8,
+    },
+    /// Add or edit a meter marker at a zero-based bar.
+    SetMeterMarker {
+        from_bar: Option<u32>,
+        bar: u32,
+        numerator: u32,
+        denominator: u32,
+    },
+    DeleteMeterMarker {
+        bar: u32,
     },
     SetLoop {
         enabled: bool,
@@ -401,6 +417,11 @@ pub enum Command {
     },
     SetMetronome {
         enabled: bool,
+    },
+    SetClickPattern {
+        bar: u32,
+        count: u8,
+        accents: u64,
     },
     SetMasterVolume {
         volume: f64,
@@ -413,6 +434,11 @@ pub enum Command {
     },
     SetSections {
         sections: Vec<Section>,
+    },
+    SetGridAccents {
+        bar: u32,
+        count: u8,
+        accents: u32,
     },
     /// The destination is an insertion boundary in the pre-edit section list.
     MoveSectionWithContent {

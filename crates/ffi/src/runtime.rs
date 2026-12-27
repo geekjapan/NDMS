@@ -18,7 +18,6 @@ use ndms_engine::{
 use ndms_io::{Output, OutputConfig, OutputNegotiation, OutputProblem};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
-use ndms_transport::TempoMap;
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
@@ -311,16 +310,13 @@ impl Runtime {
         &mut self,
         mut graph: GraphSources<'_>,
         negotiation: OutputNegotiation,
-        beat: f64,
+        frame: u64,
         playing: bool,
         routing_activity: ndms_engine::RoutingActivityPlan,
     ) -> Result<(), NotaResult> {
         let rate = negotiation.config().sample_rate;
-        let tempo = TempoMap::from_manifest(graph.document.manifest())
-            .map_err(|_| NotaResult::InvalidArg)?;
         let (mut renderer, provider) = graph.prepare(negotiation.config())?;
         renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
-        let frame = tempo.beat_to_frame(beat, rate);
         renderer.seek(frame);
         let external =
             self.external_midi
@@ -1106,12 +1102,15 @@ impl Engine {
         self.check_capture_format(false, Some(negotiation.config().sample_rate))?;
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;
-        let beat = self.position();
+        let frame = match self.runtime.position() {
+            Some((frame, _)) => frame,
+            None => self.device_start_frame(negotiation.config().sample_rate)?,
+        };
         let playing = self.playing();
         let routing_activity = self.routing_activity_plan();
         let track_ids = self.ordered_track_ids();
         let (runtime, graph) = self.graph_sources(&document, &overrides, &track_ids);
-        runtime.start(graph, negotiation, beat, playing, routing_activity)?;
+        runtime.start(graph, negotiation, frame, playing, routing_activity)?;
         let config = self
             .runtime
             .output_config()
@@ -1133,8 +1132,7 @@ impl Engine {
     pub(crate) fn stop_runtime(&mut self) {
         crate::transport::cancel_device_count_in(self);
         if let Some((frame, rate)) = self.runtime.stop() {
-            let beat = self.beat_at_seconds(frame as f64 / f64::from(rate));
-            let _ = self.seek(beat);
+            self.restore_device_position(frame, rate);
         }
         self.audio
             .set_output_state(None, String::new(), false, false);

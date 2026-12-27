@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use super::{AUDIO_EXTENSIONS, presets::Preset};
+use super::{AUDIO_EXTENSIONS, is_midi, presets::Preset};
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -141,7 +141,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             let path = item.path();
             if kind.is_dir() {
                 folders.push(path);
-            } else if kind.is_file() && supported(&path) {
+            } else if kind.is_file() && (supported(&path) || is_midi(&path)) {
                 let detail = folder.strip_prefix(&root).unwrap_or(&folder);
                 let detail = if detail.as_os_str().is_empty() {
                     root.file_name()

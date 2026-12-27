@@ -22,6 +22,7 @@ pub enum Shortcut {
     Rename,
     Home,
     Play,
+    Loop,
     ZoomOut,
     ZoomIn,
     #[serde(rename = "browser.back")]
@@ -87,7 +88,7 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 19] = [
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 20] = [
     (
         New,
         "New project",
@@ -150,6 +151,11 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 19] = [
         KeyboardShortcut::new(Modifiers::NONE, Key::Space),
     ),
     (
+        Loop,
+        "Loop",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::L),
+    ),
+    (
         ZoomOut,
         "Zoom out",
         KeyboardShortcut::new(Modifiers::NONE, Key::Minus),
@@ -198,6 +204,23 @@ impl Language {
             "Edit" => "編集",
             "View" => "表示",
             "Toggle full screen" => "全画面表示を切り替え",
+            "Project key" => "プロジェクトキー",
+            "No key" => "キーなし",
+            "Major" => "メジャー",
+            "Minor" => "マイナー",
+            "Relative key" => "平行調",
+            "Pick a tonic" => "主音を選択",
+            "Time signature track" => "拍子トラック",
+            "Time signature lane" => "拍子レーン",
+            "Time signatures" | "Time signature" | "Meter" => "拍子",
+            "Bar" => "小節",
+            "Numerator" => "拍子の分子",
+            "Denominator" => "拍子の分母",
+            "Delete marker" => "マーカーを削除",
+            "Apply meter" => "拍子を適用",
+            "+ Add" => "+ 追加",
+            "Add a time signature at the playhead" => "再生ヘッドの位置に拍子を追加",
+            "Edit time signature at bar" => "拍子を編集する小節",
             "Tools" => "ツール",
             "Settings…" => "設定…",
             "Settings" => "設定",
@@ -219,6 +242,11 @@ impl Language {
                 "停止中に切り替えると出力を切断します。ワープ、クリップ内ループ、Session 音声はメモリ再生が必要です。"
             }
             "Appearance" => "外観",
+            "Phrase lines" => "フレーズ区切り線",
+            "4 bars" => "4 小節",
+            "8 bars" => "8 小節",
+            "16 bars" => "16 小節",
+            "32 bars" => "32 小節",
             "Current" => "標準",
             "Classic" => "クラシック",
             "Language" => "表示言語",
@@ -320,6 +348,44 @@ impl Language {
             "Play needs a supported audio arrangement" => "再生には対応する音声アレンジが必要です",
             "Stop and rewind" => "停止して先頭に戻る",
             "Tempo" => "テンポ",
+            "Tempo in BPM" => "テンポ（BPM）",
+            "Time signature numerator" => "拍子の分子",
+            "Time signature denominator" => "拍子の分母",
+            "The time signature track controls this meter." => {
+                "この拍子は拍子トラックで編集します。"
+            }
+            "Drag vertically or type a value" => "上下にドラッグするか、値を入力",
+            "Switch between bars and time" => "小節表示と時間表示を切り替え",
+            "bars" => "小節",
+            "time" => "時間",
+            "Click" => "クリック",
+            "Metronome" => "メトロノーム",
+            "Metronome settings" => "メトロノーム設定",
+            "Right-click to edit the click pattern" => "右クリックでクリックパターンを編集",
+            "The meter region changed. Reopen the editor." => {
+                "拍子区間が変わりました。設定を開き直してください。"
+            }
+            "Click pattern" => "クリックパターン",
+            "Sounds" => "サウンド",
+            "Pattern presets" => "パターンプリセット",
+            "Clicks per bar" => "小節あたりのクリック数",
+            "Add a click" => "クリックを追加",
+            "Remove a click" => "クリックを減らす",
+            "Strong" => "強",
+            "Normal" => "通常",
+            "Muted" => "消音",
+            "Preset name" => "プリセット名",
+            "Save preset" => "プリセットを保存",
+            "Built-in click" => "内蔵クリック",
+            "Choose audio file" => "オーディオファイルを選択",
+            "Use the built-in click" => "内蔵クリックを使用",
+            "A short audio file, up to 2 seconds." => {
+                "2秒以内の短いオーディオファイルを選んでください。"
+            }
+            "Could not load the click sound." => "クリック音を読み込めませんでした。",
+            "Stop preview" => "プレビューを停止",
+            "4/4 · Common time" => "4/4 · 四拍子",
+            "3/4 · Waltz" => "3/4 · ワルツ",
             "Tap tempo" => "タップテンポ",
             "Tap the beat to set the tempo" => "拍に合わせてタップしてテンポを設定",
             "Re-enable automation" => "オートメーションを再有効化",
@@ -535,7 +601,15 @@ pub struct Preferences {
     pub piano_roll_label_all_notes: bool,
     pub fade_audio_on_split: bool,
     pub open_detail_on_select: bool,
+    pub arrangement_show_meter_track: bool,
+    pub transport_show_time: bool,
+    pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
+    pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
+    pub(crate) arrangement_grid: crate::edit_grid::GridSettings,
+    #[serde(default = "crate::edit_grid::GridSettings::clip_default")]
+    pub(crate) clip_grid: crate::edit_grid::GridSettings,
+    pub(crate) phrase_bars: crate::edit_grid::PhraseBars,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
 }
@@ -551,7 +625,14 @@ impl Default for Preferences {
             piano_roll_label_all_notes: false,
             fade_audio_on_split: true,
             open_detail_on_select: false,
+            arrangement_show_meter_track: false,
+            transport_show_time: false,
+            metronome_sounds: Default::default(),
+            metronome_patterns: BTreeMap::new(),
             mcp_listener: None,
+            arrangement_grid: crate::edit_grid::GridSettings::default(),
+            clip_grid: crate::edit_grid::GridSettings::clip_default(),
+            phrase_bars: crate::edit_grid::PhraseBars::Off,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
         }
@@ -559,6 +640,16 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(crate) fn grid_mut(
+        &mut self,
+        target: crate::edit_grid::GridTarget,
+    ) -> &mut crate::edit_grid::GridSettings {
+        match target {
+            crate::edit_grid::GridTarget::Arrangement => &mut self.arrangement_grid,
+            crate::edit_grid::GridTarget::Clip => &mut self.clip_grid,
+        }
+    }
+
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
@@ -578,6 +669,7 @@ impl Preferences {
             Save,
             SaveAs,
             Consolidate,
+            Loop,
             BrowserBack,
             BrowserForward,
             BrowserUp,
@@ -587,10 +679,9 @@ impl Preferences {
         .chain(displaced)
         {
             if !prefs.shortcuts.contains_key(&id)
-                && prefs
-                    .shortcuts
-                    .values()
-                    .any(|&key| key == prefs.binding(id))
+                && prefs.shortcuts.iter().any(|(&other, &key)| {
+                    key == prefs.binding(id) && !shares_loop_binding(id, other, key)
+                })
             {
                 let default = prefs.binding(id);
                 let alternate = KeyboardShortcut::new(
@@ -641,7 +732,7 @@ impl Preferences {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
                 if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers));
             found |= matches
-                && !(matches!(command, Fullscreen | Consolidate)
+                && !(matches!(command, Fullscreen | Consolidate | Loop)
                     && matches!(event, Event::Key { repeat: true, .. }));
             !matches
         });
@@ -678,15 +769,20 @@ impl Preferences {
             if binding != default && (id.is_fixed() || !valid_replacement(id, binding)) {
                 return Some("Reserved shortcut");
             }
-            if let Some((_, label, _)) = commands()
-                .take(index)
-                .find(|(previous, ..)| self.binding(*previous) == binding)
-            {
+            if let Some((_, label, _)) = commands().take(index).find(|(previous, ..)| {
+                self.binding(*previous) == binding && !shares_loop_binding(id, *previous, binding)
+            }) {
                 return Some(label);
             }
         }
         None
     }
+}
+
+fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
+    // Browser path editing handles its default first while the file list has focus.
+    matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
 }
 
 fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -873,6 +969,18 @@ impl Settings {
                 }
             });
             ui.horizontal(|ui| {
+                let label = ui.label(tr("Phrase lines"));
+                egui::ComboBox::from_id_salt("arrangement-phrase-lines")
+                    .selected_text(tr(draft.phrase_bars.label()))
+                    .show_ui(ui, |ui| {
+                        for (bars, name) in crate::edit_grid::PhraseBars::OPTIONS {
+                            ui.selectable_value(&mut draft.phrase_bars, bars, tr(name));
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
                 ui.label(tr("Language"));
                 ui.selectable_value(&mut draft.language, Language::English, "English");
                 ui.selectable_value(&mut draft.language, Language::Japanese, "日本語");
@@ -996,6 +1104,69 @@ mod tests {
     }
 
     #[test]
+    fn f0120_transport_time_preference_defaults_to_bars_and_roundtrips() {
+        let mut storage = Store("(classic:true)".into());
+        let mut preferences = Preferences::load(Some(&storage));
+        assert!(preferences.classic);
+        assert!(!preferences.transport_show_time);
+        preferences.transport_show_time = true;
+        eframe::set_value(&mut storage, "preferences", &preferences);
+        let reopened = Preferences::load(Some(&storage));
+        assert!(reopened.transport_show_time);
+        assert!(reopened.classic);
+    }
+
+    #[test]
+    fn edit_grid_preferences_load_older_profiles_and_save_each_editor_independently() {
+        use crate::edit_grid::{EditGrid, PhraseBars};
+        let mut storage = Store("(classic:true,piano_roll_label_all_notes:true)".into());
+        let mut prefs = Preferences::load(Some(&storage));
+        assert!(prefs.classic && prefs.piano_roll_label_all_notes);
+        assert_eq!(prefs.phrase_bars, PhraseBars::Off);
+        let meter = ndms_transport::MeterMap::default();
+        let snap = |settings, beat| {
+            EditGrid {
+                meter: &meter,
+                settings,
+                zoom: 32.0,
+            }
+            .snap(beat)
+        };
+        assert_eq!(snap(prefs.arrangement_grid, 0.28), 0.5);
+        assert_eq!(snap(prefs.clip_grid, 0.28), 0.5);
+
+        let ctx = egui::Context::default();
+        let events = [Key::Num5, Key::Num3]
+            .into_iter()
+            .map(|key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            })
+            .collect();
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.input_mut(|input| prefs.clip_grid.shortcut(input));
+            },
+        );
+        prefs.phrase_bars = PhraseBars::Sixteen;
+        eframe::set_value(&mut storage, "preferences", &prefs);
+        let loaded = Preferences::load(Some(&storage));
+        assert_eq!(loaded.phrase_bars, PhraseBars::Sixteen);
+        assert_eq!(loaded.arrangement_grid, prefs.arrangement_grid);
+        assert_eq!(loaded.clip_grid, prefs.clip_grid);
+        assert_eq!(snap(loaded.arrangement_grid, 0.28), 0.5);
+        assert!((snap(loaded.clip_grid, 0.28) - 1.0 / 3.0).abs() < 1e-12);
+        assert!(loaded.classic && loaded.piano_roll_label_all_notes);
+    }
+
+    #[test]
     fn new_shortcuts_preserve_existing_assignments() {
         let mut store = Store::default();
         let defaults = Preferences::default();
@@ -1003,6 +1174,7 @@ mod tests {
             (Export, SaveAs),
             (SaveAs, Save),
             (Export, Consolidate),
+            (Export, Loop),
             (Export, BrowserBack),
             (Export, BrowserForward),
             (Export, BrowserUp),

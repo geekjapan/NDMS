@@ -236,6 +236,8 @@ pub struct Playback {
     typing: typing::Typing,
     remote_input: remote::Input,
     output: Option<Output>,
+    click_sounds: ndms_engine::ClickSounds,
+    click_sounds_dirty: bool,
     #[cfg(target_os = "linux")]
     startup_output_missing: Option<Arc<AtomicBool>>,
     external_midi: external_midi::Output,
@@ -986,6 +988,7 @@ impl Playback {
             self.startup_output_missing = None;
         }
         self.hosted_workers = workers;
+        self.click_sounds_dirty = self.click_sounds.iter().any(Option::is_some);
         self.render_extent = None;
         self.route = route;
         self.graph_target = Some(stamp);
@@ -999,6 +1002,41 @@ impl Playback {
         self.error = None;
         self.pending = None;
         self.preparing = false;
+    }
+
+    pub(crate) fn click_preview_available(&self) -> bool {
+        !self.playing
+            && self.output.as_ref().is_some_and(|output| {
+                output.is_available()
+                    && !output.status().needs_reconnect
+                    && !output.config().is_silent()
+                    && output.count_in_remaining() == 0
+            })
+    }
+
+    pub(crate) fn click_preview(
+        &mut self,
+        generation: u64,
+        preview: Option<ndms_realtime::ClickPreview>,
+    ) -> bool {
+        self.output
+            .as_mut()
+            .is_some_and(|output| output.control().preview_click(generation, preview))
+    }
+
+    pub(crate) fn click_preview_requested(&mut self) -> bool {
+        self.output
+            .as_mut()
+            .is_some_and(|output| output.control().click_preview_requested())
+    }
+
+    pub(crate) fn click_preview_step(&mut self) -> Option<u32> {
+        self.output.as_mut()?.control().click_preview_step()
+    }
+
+    pub(crate) fn set_click_sounds(&mut self, sounds: ndms_engine::ClickSounds) {
+        self.click_sounds = sounds;
+        self.click_sounds_dirty = true;
     }
 
     pub fn play(
@@ -1478,6 +1516,16 @@ impl Playback {
         output.control().reclaim();
         let status = output.status();
         let snapshot = output.control().snapshot();
+        if self.click_sounds_dirty
+            && !status.needs_reconnect
+            && !snapshot.closed
+            && !snapshot.faulted
+        {
+            self.click_sounds_dirty = !output.control().set_click_sounds(self.click_sounds.clone());
+            if self.click_sounds_dirty {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         #[cfg(all(windows, target_pointer_width = "64"))]
         if let Some(failure) = asio::Failure::detect(output, status, snapshot) {
             self.handle_asio_failure(ctx, session, tempo, failure, snapshot, _recording);

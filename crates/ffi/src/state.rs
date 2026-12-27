@@ -2806,6 +2806,33 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn device_start_frame(&self, rate: u32) -> Result<u64, NotaResult> {
+        // Only a seek that has not reached the renderer is still expressed in beats.
+        if self.pending_seek {
+            return Ok(ClockPosition::at_beat(&self.tempo, self.transport_anchor(), rate)?.frame());
+        }
+        Ok(if self.rewind_at_render {
+            self.stop_anchor.frame()
+        } else {
+            self.position.frame()
+        })
+    }
+
+    pub(crate) fn restore_device_position(&mut self, frame: u64, rate: u32) {
+        // Closing the output is not a user seek. Retain the stop anchor and fractional sample.
+        let mut resumed = self.position;
+        resumed.advance(frame, 0, None);
+        if rate != self.rate
+            || crate::recording::seek_audio(self, resumed.beat(&self.tempo, rate)).is_err()
+        {
+            return;
+        }
+        crate::recording::routed::clear_presses(&mut self.recording, true);
+        self.move_playhead(resumed);
+        self.beat_before_rate_change = None;
+        self.pending_seek = false;
+    }
+
     fn move_playhead(&mut self, position: ClockPosition) {
         self.continued_scope_history = None;
         if let Some(renderer) = self.renderer.as_mut() {

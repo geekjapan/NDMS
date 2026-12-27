@@ -21,8 +21,9 @@ use serde_json::Value;
 
 use crate::arrangement::{
     Selection, audio_split_supported, audio_trim_supported, clip_document, clip_id, delete_pressed,
-    grid_step, midi_loop, nudge_beat, snap_beat,
+    midi_loop,
 };
+use crate::edit_grid::{EditGrid, GridSettings, GridTarget, PhraseBars};
 use crate::playback::TypingInput;
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::*;
@@ -59,7 +60,8 @@ pub(crate) struct Editor {
     anchor: f64,
     high: u8,
     zoom: f64,
-    snap_off: bool,
+    pub(crate) grid_settings: GridSettings,
+    pub(crate) grid_available: bool,
     scale_highlight: bool,
     pattern: pattern::Pattern,
     floating: bool,
@@ -67,6 +69,7 @@ pub(crate) struct Editor {
     pub(crate) pressed_pitches: u128,
     pub(crate) single_click_adds_note: bool,
     pub(crate) label_all_notes: bool,
+    pub(crate) show_time: bool,
     page: Page,
     lanes: lanes::Lanes,
     fold_pads: FoldPads,
@@ -204,7 +207,7 @@ impl Editor {
         assets: &Assets,
         selection: Option<Selection>,
         position: f64,
-        mut shortcuts: impl FnMut(&Context),
+        mut shortcuts: impl FnMut(&Context, &mut Self),
     ) -> Vec<Command> {
         if !self.floating {
             return Vec::new();
@@ -237,7 +240,7 @@ impl Editor {
                 } else {
                     egui::CentralPanel::default().show(ctx, content);
                     if !dock {
-                        shortcuts(ctx);
+                        shortcuts(ctx, self);
                         self.typing_input = TypingInput::read(ctx);
                     }
                 }
@@ -262,6 +265,8 @@ impl Editor {
         selection: Option<Selection>,
         position: f64,
     ) -> Vec<Command> {
+        self.grid_available = false;
+        let bounds = ui.available_rect_before_wrap();
         let Some((track, index, clip, id)) = selection.and_then(|selection| {
             let track = song.track(selection.track)?;
             let index = selection.clip?;
@@ -408,6 +413,14 @@ impl Editor {
                 Page::Automation => self.lanes.automation(ui, target, &mut commands),
             }
         });
+        self.grid_available = self.page == Page::Clip
+            && (midi || target.data["warpEnabled"].as_i64().unwrap_or(0) != 0);
+        if self.grid_available
+            && ui.rect_contains_pointer(bounds)
+            && ui.input(|input| input.pointer.any_pressed())
+        {
+            GridTarget::Clip.activate(ui.ctx());
+        }
         commands
     }
 
@@ -514,10 +527,21 @@ impl Editor {
             if ui.button("Octave +").clicked() {
                 self.high = self.high.saturating_add(12).min(127);
             }
-            let mut snap = !self.snap_off;
-            ui.toggle_value(&mut snap, "Snap")
-                .on_hover_text("Snap note edits to the time grid");
-            self.snap_off = !snap;
+            self.grid_settings.control(
+                ui,
+                if self.zoom > 0.0 {
+                    self.zoom
+                } else {
+                    f64::from(ui.available_width()) / length
+                },
+                target
+                    .song
+                    .meter
+                    .at_beat(target.clip.start + self.first)
+                    .marker
+                    .beats_per_bar(),
+                true,
+            );
             ui.add_enabled_ui(self.drag.is_none(), |ui| {
                 ui.toggle_value(&mut self.scale_highlight, "C major")
                     .on_hover_text("Highlight the notes of C major");
@@ -679,11 +703,11 @@ impl Editor {
         let rows = ((canvas.height() / PITCH_ROW).floor().max(1.0) as usize).min(pitches.len());
         let max_top = pitches.len() - rows;
         let mut top = pitches.near(self.high).min(max_top);
-        let fit = (f64::from(canvas.width()) / length).clamp(4.0, 2400.0);
+        let fit = (f64::from(canvas.width()) / length).clamp(4.0, 524_288.0);
         self.zoom = if self.zoom <= 0.0 {
             fit
         } else {
-            self.zoom.clamp(4.0, 2400.0)
+            self.zoom.clamp(4.0, 524_288.0)
         };
         if response.hovered() && !self.tools.active() {
             let (zoom, scroll, shift, pointer) = ui.input(|i| {
@@ -698,7 +722,7 @@ impl Editor {
                 if (zoom - 1.0).abs() > f32::EPSILON {
                     let x = f64::from(pointer.x - canvas.left());
                     let beat = self.first + x / self.zoom;
-                    self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 2400.0);
+                    self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
                     self.first = beat - x / self.zoom;
                 } else if shift {
                     self.first -= f64::from(scroll.x + scroll.y) / self.zoom;
@@ -778,7 +802,15 @@ impl Editor {
                 body.hline(canvas.x_range(), top, Stroke::new(1.0, SUBTLE));
             }
         }
-        draw_time_grid(ui, area, grid, target, length);
+        draw_time_grid(
+            ui,
+            area,
+            grid,
+            target,
+            length,
+            self.grid_settings,
+            self.show_time,
+        );
         let cursor = source_cursor(target, position);
         if position >= target.clip.start && position <= target.clip.end {
             body.vline(grid.x(cursor), canvas.y_range(), Stroke::new(1.0, AMBER));
@@ -901,6 +933,8 @@ impl Editor {
         {
             let pixel = pointer - drag.anchor;
             let delta = f64::from(pixel.x) / grid.zoom;
+            let free = ui.input(|input| input.modifiers.alt);
+            let snap = |beat| if free { beat } else { self.snap(target, beat) };
             match &drag.kind {
                 NoteDragKind::Edit {
                     note,
@@ -914,7 +948,7 @@ impl Editor {
                     let mut next_length = note_length;
                     let mut next_pitch = pitch;
                     if *resize {
-                        next_length = (self.snap(target, start + note_length + delta) - start)
+                        next_length = (snap(start + note_length + delta) - start)
                             .clamp(MIN_LENGTH, (length - start).max(MIN_LENGTH));
                     } else {
                         if delta.abs() > 1e-9 {
@@ -922,7 +956,7 @@ impl Editor {
                                 start,
                                 start + note_length,
                                 length,
-                                self.snap(target, start + delta) - start,
+                                snap(start + delta) - start,
                             );
                         }
                         next_pitch = pitches.step(pitch, (pixel.y / PITCH_ROW).round() as isize);
@@ -959,7 +993,7 @@ impl Editor {
                     notes: members,
                 } => {
                     let delta = if delta.abs() > 1e-9 {
-                        self.snap(target, *start + delta) - *start
+                        snap(*start + delta) - *start
                     } else {
                         0.0
                     };
@@ -1078,14 +1112,11 @@ impl Editor {
                 }
                 for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
                     if roll_arrow(ui, Modifiers::SHIFT, key) {
-                        let step = if self.snap_off {
+                        let step = if !self.grid_settings.snap {
                             MIN_LENGTH
                         } else {
-                            grid_step(
-                                &target.song.meter,
-                                target.clip.start + original.start,
-                                self.zoom,
-                            )
+                            self.edit_grid(target)
+                                .step(target.clip.start + original.start)
                         };
                         for (id, index) in self.selected_note_indices(ids) {
                             let before = notes[index].end - notes[index].start;
@@ -1103,15 +1134,12 @@ impl Editor {
                             }
                         }
                     } else if roll_arrow(ui, Modifiers::NONE, key) {
-                        let start = if self.snap_off {
+                        let start = if !self.grid_settings.snap {
                             original.start + direction * 0.125
                         } else {
-                            nudge_beat(
-                                &target.song.meter,
-                                target.clip.start + original.start,
-                                self.zoom,
-                                direction,
-                            ) - target.clip.start
+                            self.edit_grid(target)
+                                .nudge(target.clip.start + original.start, direction)
+                                - target.clip.start
                         };
                         if self.selected_notes.len() > 1 {
                             let members = self.selected_note_indices(ids);
@@ -1218,7 +1246,7 @@ impl Editor {
             last = last.max(start + length);
             sources.push((id, value, start, length, pitch));
         }
-        let step = grid_step(&target.song.meter, target.clip.start + first, self.zoom);
+        let step = self.edit_grid(target).step(target.clip.start + first);
         let span = if sources.len() == 1 {
             sources[0].3
         } else {
@@ -1275,15 +1303,19 @@ impl Editor {
         Ok(())
     }
 
+    fn edit_grid<'a>(&self, target: SelectedClip<'a>) -> EditGrid<'a> {
+        EditGrid {
+            meter: &target.song.meter,
+            settings: self.grid_settings,
+            zoom: self.zoom.max(4.0),
+        }
+    }
+
     fn snap(&self, target: SelectedClip<'_>, local: f64) -> f64 {
-        if self.snap_off {
-            local
+        if self.grid_settings.snap {
+            self.edit_grid(target).snap(target.clip.start + local) - target.clip.start
         } else {
-            snap_beat(
-                &target.song.meter,
-                target.clip.start + local,
-                self.zoom.max(4.0),
-            ) - target.clip.start
+            local
         }
     }
 
@@ -1309,12 +1341,10 @@ impl Editor {
     fn create_note(&self, target: SelectedClip<'_>, start: f64, pitch: u8) -> Command {
         let end = source_length(target);
         let start = self.snap(target, start).clamp(0.0, end - MIN_LENGTH);
-        let length = grid_step(
-            &target.song.meter,
-            target.clip.start + start,
-            self.zoom.max(4.0),
-        )
-        .min(end - start);
+        let length = self
+            .edit_grid(target)
+            .step(target.clip.start + start)
+            .min(end - start);
         Command::CreateNote {
             clip: target.id,
             pitch,
@@ -1545,6 +1575,8 @@ impl Editor {
                 wave,
                 mapping,
                 position,
+                &mut self.grid_settings,
+                self.show_time,
                 &mut self.warp_drag,
                 out,
             );
@@ -1640,6 +1672,17 @@ impl Editor {
             let progress = if *reverse { 1.0 - progress } else { progress };
             (offset + progress * length as f64) as usize
         });
+        let duration = length as f64 / (f64::from(wave.sample_rate) * ratio);
+        paint_audio_ruler(
+            &painter,
+            rect,
+            target.song,
+            self.show_time,
+            [target.clip.start, tempo.beat_at_seconds(begin + duration)],
+            |beat| {
+                rect.left() + rect.width() * ((tempo.seconds_at(beat) - begin) / duration) as f32
+            },
+        );
         if (1..length).contains(&split_frame) {
             let x = rect.left() + rect.width() * (split_frame as f32 / length as f32);
             painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
@@ -1654,6 +1697,47 @@ impl Editor {
         if response.has_focus() {
             painter.rect_stroke(rect, 4.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
         }
+    }
+}
+
+fn paint_audio_ruler(
+    painter: &egui::Painter,
+    rect: Rect,
+    song: &Song,
+    show_time: bool,
+    [start, end]: [f64; 2],
+    x_at_beat: impl Fn(f64) -> f32,
+) {
+    let ruler = Rect::from_min_size(rect.min, vec2(rect.width(), TIME_HEADER));
+    let painter = painter.with_clip_rect(ruler);
+    if show_time {
+        let tempo = &song.tempo;
+        crate::workspace_ui::time_ruler::paint(
+            &painter,
+            ruler,
+            tempo.seconds_at(start),
+            tempo.seconds_at(end),
+            |seconds| x_at_beat(tempo.beat_at_seconds(seconds)),
+        );
+        return;
+    }
+    let from = song.meter.bar_at_beat(start);
+    let to = song.meter.bar_at_beat(end);
+    let labels = (ruler.width() / 38.0).max(1.0) as u32;
+    let every = to.saturating_sub(from).div_ceil(labels).max(1);
+    for bar in (from..=to).step_by(every as usize) {
+        let x = x_at_beat(song.meter.beat_at_bar(bar));
+        if !ruler.x_range().contains(x) {
+            continue;
+        }
+        painter.vline(x, ruler.y_range(), Stroke::new(1.0, SUBTLE));
+        painter.text(
+            pos2(x + 4.0, ruler.top() + 1.0),
+            Align2::LEFT_TOP,
+            bar.saturating_add(1).to_string(),
+            numeric(10.0),
+            MUTED,
+        );
     }
 }
 
@@ -1953,43 +2037,66 @@ fn draw_time_grid(
     grid: RollGeometry<'_>,
     target: SelectedClip<'_>,
     length: f64,
+    settings: GridSettings,
+    show_time: bool,
 ) {
     let painter = ui.painter().with_clip_rect(Rect::from_min_max(
         pos2(grid.canvas.left(), area.top()),
         area.max,
     ));
-    let meter = &target.song.meter;
     let origin = target.clip.start;
-    let start = origin + grid.first;
-    let end = origin + length.min(grid.beat(grid.canvas.right()));
-    let first_bar = meter.bar_at_beat(start);
-    let last_bar = meter.bar_at_beat(end);
-    let stride = (last_bar - first_bar).div_ceil(128).max(1) as usize;
-    for bar in (first_bar..=last_bar).step_by(stride) {
-        let beat = meter.beat_at_bar(bar);
-        let stroke = Stroke::new(1.0, LINE);
+    let lines = EditGrid {
+        meter: &target.song.meter,
+        settings,
+        zoom: grid.zoom,
+    }
+    .lines(
+        origin + grid.first,
+        origin + length.min(grid.beat(grid.canvas.right())),
+        PhraseBars::Off,
+    );
+    for beat in lines.subdivisions {
+        painter.vline(
+            grid.x(beat - origin),
+            grid.canvas.y_range(),
+            Stroke::new(1.0, GRID),
+        );
+    }
+    let mut last_label = f32::NEG_INFINITY;
+    for (bar, beat) in lines.bars {
         let x = grid.x(beat - origin);
-        painter.vline(x, area.y_range(), stroke);
-        if x >= grid.canvas.left() {
+        painter.vline(x, area.y_range(), Stroke::new(1.0, LINE));
+        if !show_time && x >= grid.canvas.left() && x > last_label + 29.0 {
             painter.text(
                 pos2(x + 4.0, area.top() + 2.0),
                 Align2::LEFT_TOP,
-                (bar + 1).to_string(),
+                bar.to_string(),
                 numeric(10.0),
                 MUTED,
             );
+            last_label = x;
         }
-        if stride > 1 {
-            continue;
-        }
-        let step = grid_step(meter, beat, grid.zoom);
-        let bar_end = meter.beat_at_bar(bar.saturating_add(1));
-        let first = ((start - beat) / step).ceil().max(1.0) as u64;
-        let last = ((bar_end.min(end + step / 100.0) - beat) / step).ceil() as u64;
-        for n in (first..last).take(256) {
-            let x = grid.x(beat + n as f64 * step - origin);
-            painter.vline(x, grid.canvas.y_range(), Stroke::new(1.0, GRID));
-        }
+    }
+    for beat in lines.accents {
+        painter.vline(
+            grid.x(beat - origin),
+            grid.canvas.y_range(),
+            Stroke::new(2.0, GRID),
+        );
+    }
+    if show_time {
+        let tempo = &target.song.tempo;
+        let ruler = Rect::from_min_max(
+            pos2(grid.canvas.left(), area.top()),
+            pos2(area.right(), grid.canvas.top()),
+        );
+        crate::workspace_ui::time_ruler::paint(
+            &painter,
+            ruler,
+            tempo.seconds_at(origin + grid.first),
+            tempo.seconds_at(origin + length.min(grid.beat(grid.canvas.right()))),
+            |seconds| grid.x(tempo.beat_at_seconds(seconds) - origin),
+        );
     }
     painter.vline(grid.x(length), area.y_range(), Stroke::new(1.0, SUBTLE));
 }
@@ -3510,7 +3617,7 @@ mod tests {
                                 &assets,
                                 arrangement.selection,
                                 0.0,
-                                |_| {}
+                                |_, _| {}
                             )
                             .is_empty()
                     );
@@ -3831,7 +3938,8 @@ mod performance {
         });
         let mut editor = Editor {
             target: Some(id),
-            high: 75,
+            // The fixture spans C4–B4 and needs one row above B4 for the upward drag.
+            high: 72,
             ..Editor::default()
         };
         let mut tick = 0;

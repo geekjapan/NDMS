@@ -66,3 +66,37 @@ fn click_respects_meter_accents_and_block_partitioning() {
     assert_eq!(a.frames[24_001], [0.0; 2]);
     assert!((a.frames[48_001][0] - click(1, 1000.0)).abs() < 1e-7);
 }
+
+#[test]
+fn selected_click_sounds_keep_stereo_level_and_muted_step_ends_the_voice() {
+    use ndms_media::Audio;
+    use std::sync::Arc;
+
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "transport":{"bpm":240,"metronomeOn":true,"meterMarkers":[
+                {"bar":0,"numerator":1,"denominator":16,"clickCount":3,"clickAccents":18}
+            ]}
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let mut sounds = [
+        Some(Arc::new(Audio {
+            sample_rate: RATE,
+            frames: vec![[0.5, -0.25]; 3_000],
+        })),
+        Some(Arc::new(Audio {
+            sample_rate: RATE,
+            frames: vec![[-0.125, 0.25]; 3_000],
+        })),
+    ];
+    renderer.swap_click_sounds(&mut sounds);
+    assert!(sounds.iter().all(Option::is_none));
+    let result = renderer.render(3_001, 128).unwrap();
+    assert_eq!(result.frames[0], [-0.125, 0.25]);
+    assert_eq!(result.frames[999], [-0.125, 0.25]);
+    assert_eq!(result.frames[1_000..2_000], [[0.0; 2]; 1_000]);
+    assert_eq!(result.frames[2_000], [0.5, -0.25]);
+    assert_eq!(result.frames[3_000], [-0.125, 0.25]);
+}

@@ -62,6 +62,66 @@ pub fn import_smf_into(
     score.project(doc, file_label(path), start_beat, false)
 }
 
+pub struct SmfClips {
+    pub name: String,
+    pub length_beats: f64,
+    pub parts: Vec<SmfPart>,
+}
+
+pub struct SmfPart {
+    pub name: String,
+    pub drums: bool,
+    pub notes: Vec<Value>,
+}
+
+/// Read the note-bearing parts for a drop into an existing project. Its transport
+/// and devices decide how to play the clip, independently of the file's conductor.
+pub fn read_clip_parts(path: &Path) -> Result<SmfClips, SmfError> {
+    let data = read_file(path)?;
+    let score = Score::parse(&data)?;
+    let ppq = f64::from(score.ppq);
+    let mut parts = Vec::new();
+    let mut end: f64 = 0.0;
+    for part in score
+        .parts
+        .into_iter()
+        .filter(|part| !part.notes.is_empty())
+    {
+        let drums = part.is_drums();
+        let mut name = part.label(parts.len());
+        name.retain(|ch| ch != '\0');
+        if name.trim().is_empty() {
+            name = format!("Part {}", parts.len() + 1);
+        }
+        let notes = part
+            .notes
+            .into_iter()
+            .map(|note| {
+                end = end.max(note.start as f64 / ppq + note.duration(ppq));
+                note.value(ppq)
+            })
+            .collect();
+        parts.push(SmfPart { name, drums, notes });
+    }
+    Ok(SmfClips {
+        name: {
+            let label = file_label(path);
+            if label.trim().is_empty() {
+                "MIDI"
+            } else {
+                label
+            }
+            .to_owned()
+        },
+        length_beats: rounded_clip_length(end),
+        parts,
+    })
+}
+
+fn rounded_clip_length(end: f64) -> f64 {
+    (4.0 * (end / 4.0 - 1e-9).ceil()).max(4.0)
+}
+
 fn read_file(path: &Path) -> Result<Vec<u8>, SmfError> {
     let io = |source| SmfError::Io {
         path: path.to_owned(),
@@ -159,6 +219,18 @@ struct Part {
 }
 
 impl Part {
+    fn label(&self, index: usize) -> String {
+        if self.name.is_empty() {
+            format!("Part {}", index + 1)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    fn is_drums(&self) -> bool {
+        !self.notes.is_empty() && self.notes.iter().all(|note| note.channel == 9)
+    }
+
     fn track(
         &self,
         index: usize,
@@ -168,21 +240,16 @@ impl Part {
         start: f64,
         span: f64,
     ) -> Value {
-        let label = if self.name.is_empty() {
-            format!("Part {}", index + 1)
-        } else {
-            self.name.clone()
-        };
+        let label = self.label(index);
         let (track, clip) = if multi {
             (label.clone(), format!("{file} · {label}"))
         } else {
             (file.to_owned(), file.to_owned())
         };
-        let drums = !self.notes.is_empty() && self.notes.iter().all(|note| note.channel == 9);
         json!({
             "type": 1,
             "name": track,
-            "instrument": {"kind": if drums { 12 } else { 6 }},
+            "instrument": {"kind": if self.is_drums() { 12 } else { 6 }},
             "midiClips": [{
                 "name": clip,
                 "active": true,
@@ -296,7 +363,7 @@ impl Score {
             .map(|e| e.tick as f64 / ppq)
             .max_by(f64::total_cmp);
         let end = end_event.map_or(end_note, |beat| end_note.max(beat + 1.0 / ppq));
-        let span = (4.0 * (end / 4.0 - 1e-9).ceil()).max(4.0);
+        let span = rounded_clip_length(end);
         if start + span > MAX_BEAT {
             return Err(SmfError::Placement);
         }

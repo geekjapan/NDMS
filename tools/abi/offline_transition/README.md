@@ -32,15 +32,16 @@ clock through Rust and tests the exported C entry points. The probe also checks
 playhead advancement at the default rate, after a mode switch, and after an
 explicit render rate. Every render check uses guard samples.
 
-The fixed ABI accepts positive fractional rates and treats a NaN argument to
-`render_offline_at` as retaining the current rate. NDMS keeps its finite,
-whole-number rate validation. Of the 27 shared cases, 20 match. Four fractional
-requests and one NaN request differ in result. The two implicit renders after
-fractional switches also show different beat positions. Nota uses the requested
-rate, including 0.5 Hz, while NDMS retains the previous whole-number rate.
+Both implementations keep the current rate on a NaN argument to
+`render_offline_at`. Of 29 shared cases, 22 match. Nota accepts the four
+fractional requests, including 0.5 Hz. NDMS rejects them and keeps the last
+whole-number rate. As a result, the two implicit renders after fractional
+switches and the NaN render after a fractional render publish different beats.
 
-The native probe records another 17 cases with Null drivers. The separate Rust
-test uses a software device. During playback a finite, nonnegative mode switch
+The native probe records another 20 cases with Null drivers. The separate Rust
+test uses a software device. A paused restart keeps the sample position of a
+completed render, even when the device rate changes. A seek that has yet to
+render keeps its target beat across restart. During playback a finite, nonnegative mode switch
 returns `AlreadyRunning` even for a fractional or oversized rate. Negative
 values, NaN and infinities return `InvalidArg`. After the control run the
 two fixtures resume at their respective device rates (44,100 and 48,000 Hz).

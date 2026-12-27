@@ -14,6 +14,9 @@ use ndms_realtime::{
 };
 use serde_json::json;
 
+#[path = "exchange/click_preview.rs"]
+mod click_preview;
+
 #[path = "exchange/count_in.rs"]
 mod count_in;
 

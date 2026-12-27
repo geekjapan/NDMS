@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::{FIRST, RATE, connect, memory_operations, silent};
+use ndms_engine::{ClickDestination, Renderer};
+use ndms_project::ProjectDocument;
+use ndms_realtime::{ClickPreview, GraphStamp};
+
+fn pattern() -> ClickPreview {
+    ClickPreview {
+        beats_per_bar: 0.5,
+        pulses: 2,
+        accents: Some(2),
+        bpm: 240.0,
+    }
+}
+
+#[test]
+fn stopped_click_loops_at_project_tempo_mutes_the_second_step_and_never_moves_playhead() {
+    let (mut control, mut callback) = connect(silent(), FIRST);
+    control.seek(13_500);
+    assert!(control.set_click_sounds(Default::default()));
+    assert!(control.preview_click(FIRST.generation, Some(pattern())));
+    let mut frames = [[0.0; 2]; 3_000];
+    assert_eq!(memory_operations(|| callback.process(&mut frames)), (0, 0));
+    let downbeat = frames;
+    assert!(downbeat.iter().any(|&frame| frame != [0.0; 2]));
+    assert_eq!(control.click_preview_step(), Some(0));
+    assert_eq!(memory_operations(|| callback.process(&mut frames)), (0, 0));
+    assert_eq!(frames, [[0.0; 2]; 3_000]);
+    assert_eq!(control.click_preview_step(), Some(1));
+    callback.process(&mut frames);
+    assert_eq!(frames, downbeat);
+    assert_eq!(control.snapshot().position, 13_500);
+    assert!(!control.snapshot().playing);
+
+    assert!(control.preview_click(FIRST.generation, None));
+    callback.process(&mut frames);
+    assert_eq!(frames, [[0.0; 2]; 3_000]);
+    assert_eq!(control.click_preview_step(), None);
+}
+
+#[test]
+fn stopped_click_obeys_cue_route_and_count_in_and_project_changes_cancel_it() {
+    let original = ProjectDocument::new();
+    let mut manifest = original.manifest().clone();
+    manifest["transport"]["metronomeOn"] = true.into();
+    let mut renderer = Renderer::prepare(&original.with_manifest(manifest).unwrap(), RATE).unwrap();
+    assert!(renderer.set_click_output(ClickDestination::Cue, 0.4));
+    let (mut control, mut callback) = connect(renderer, FIRST);
+    let mut device = [0.0; 4 * 128];
+    let mut run = || {
+        callback.process_interleaved_with_cue(
+            &mut device,
+            4,
+            [1, 0, 2, 3],
+            |sample| sample,
+            |_, _, _, _| {},
+        );
+        device
+    };
+    assert!(control.preview_click(FIRST.generation, Some(pattern())));
+    let frame = run();
+    assert_eq!(&frame[4..6], &[0.0; 2]);
+    let expected = (std::f64::consts::TAU * 1500.0 / f64::from(RATE)).sin() as f32
+        * (1439.0 / 1440.0)
+        * 0.5
+        * 0.4;
+    assert_eq!(&frame[6..8], &[expected; 2]);
+
+    control
+        .play_after_count_in(
+            256,
+            Box::new(|main, cue| {
+                main.fill([0.0; 2]);
+                if let Some(cue) = cue {
+                    cue.fill([0.0; 2]);
+                }
+            }),
+        )
+        .unwrap();
+    assert!(!control.preview_click(FIRST.generation, Some(pattern())));
+    assert_eq!(run(), [0.0; 4 * 128]);
+    assert_eq!(control.click_preview_step(), None);
+
+    control.stop();
+    assert!(control.preview_click(FIRST.generation, Some(pattern())));
+    assert_ne!(run(), [0.0; 4 * 128]);
+    let next = GraphStamp {
+        generation: FIRST.generation + 1,
+        revision: 0,
+    };
+    control.publish(next, silent()).unwrap();
+    assert!(!control.preview_click(FIRST.generation, Some(pattern())));
+    assert_eq!(run(), [0.0; 4 * 128]);
+    assert_eq!(control.click_preview_step(), None);
+}

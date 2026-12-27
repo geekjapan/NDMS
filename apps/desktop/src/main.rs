@@ -7,12 +7,14 @@ mod connections;
 mod custom_devices;
 mod devices_editor;
 mod downloads;
+mod edit_grid;
 mod editor;
 mod files;
 #[cfg(target_os = "macos")]
 mod mac_quit;
 mod mcp_host;
 mod mcp_scripts;
+mod midi_drop;
 mod midi_monitor;
 mod mixer;
 mod playback;
@@ -218,6 +220,11 @@ enum Action {
         track: TrackId,
         beat: f64,
     },
+    ImportMidi(
+        ndms_session::Stamp,
+        ndms_session::MidiImportTarget,
+        midi_drop::MidiDrop,
+    ),
     OpenClipEditor,
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
@@ -244,6 +251,11 @@ enum Action {
     Stop,
     Seek(f64),
     TapTempo(f64),
+    MetronomePreset {
+        stamp: ndms_session::Stamp,
+        bar: u32,
+        preset: workspace_ui::metronome::Preset,
+    },
     Undo,
     Redo,
     AddTrack(ndms_session::Stamp, arrangement::add_track::AddTrack),
@@ -347,8 +359,10 @@ struct Desktop {
     workspace: Option<Workspace>,
     show_welcome: bool,
     consolidation: Option<PendingConsolidation>,
+    midi_drop: Option<midi_drop::Pending>,
     playback: Playback,
     tap_tempo: ndms_transport::TapTempo,
+    metronome: workspace_ui::metronome::Editor,
     tap_tempo_until: f64,
     devices: Devices,
     midi_monitor: midi_monitor::Monitor,
@@ -497,11 +511,13 @@ impl Desktop {
     fn empty(state_root: Option<&std::path::Path>, recent: Vec<PathBuf>) -> Self {
         Self {
             consolidation: None,
+            midi_drop: None,
             settings: settings::Settings::default(),
             workspace: None,
             show_welcome: false,
             playback: Playback::default(),
             tap_tempo: ndms_transport::TapTempo::default(),
+            metronome: workspace_ui::metronome::Editor::new(state_root),
             tap_tempo_until: 0.0,
             devices: Devices::default(),
             midi_monitor: midi_monitor::Monitor::default(),
@@ -625,6 +641,7 @@ impl Desktop {
         self.tap_tempo.reset();
         self.tap_tempo_until = 0.0;
         self.browser.cancel_or_reset();
+        self.midi_drop = None;
         self.device_editor.reset_project();
         self.reset_connections();
         self.editor_visible = false;
@@ -1594,6 +1611,7 @@ impl Desktop {
                 action,
                 Action::Commands(_)
                     | Action::PanelCommands(..)
+                    | Action::MetronomePreset { .. }
                     | Action::ReenableAutomation
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
@@ -1609,6 +1627,7 @@ impl Desktop {
                     | Action::ImportAudio
                     | Action::ImportMosaic
                     | Action::ImportAt { .. }
+                    | Action::ImportMidi(..)
                     | Action::Export
                     | Action::StartMcp
             )
@@ -1708,6 +1727,9 @@ impl Desktop {
                 beat,
             } => {
                 self.browser.request_insert(path, stamp, track, beat);
+            }
+            Action::ImportMidi(stamp, target, drop) => {
+                self.begin_midi_drop(ctx, stamp, target, drop);
             }
             Action::OpenClipEditor => self.editor_visible = true,
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
@@ -1914,6 +1936,17 @@ impl Desktop {
                         let label = self.settings.preview().language.text("Tap tempo");
                         self.status(format!("{label} · {bpm:.0} BPM"));
                     }
+                }
+            }
+            Action::MetronomePreset { stamp, bar, preset } => {
+                let mut applied = false;
+                self.edit(ctx, |session| {
+                    let result = session.apply_manual(stamp, &[preset.command(bar)]);
+                    applied = result.is_ok();
+                    result
+                });
+                if applied {
+                    self.metronome.load_preset_sounds(ctx, preset);
                 }
             }
             Action::Commands(commands) => {
@@ -2308,6 +2341,7 @@ impl Desktop {
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_consolidation(ctx);
+        self.tick_midi_drop(ctx);
         if let Some(workspace) = &self.workspace
             && workspace.session.is_dirty()
             && self.recovery_offer.is_none()
@@ -2397,6 +2431,7 @@ impl Desktop {
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
         let prior_actions = actions.len();
+        let grid_target = self.grid_target(ctx);
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let project_control_focused = workspace_ui::project_control_focused(ctx);
@@ -2441,6 +2476,16 @@ impl Desktop {
                 }
             }
             if let Some(workspace) = &mut self.workspace {
+                if !popup_open && shortcuts.consume(input, Loop) {
+                    actions.push(Action::PanelCommands(
+                        workspace.session.stamp(),
+                        vec![
+                            workspace
+                                .arrangement
+                                .keyboard_loop(&workspace.session, &workspace.song),
+                        ],
+                    ));
+                }
                 if self.view == View::Arrangement && shortcuts.consume(input, Consolidate) {
                     actions.push(Action::ConsolidateClips);
                 }
@@ -2457,6 +2502,17 @@ impl Desktop {
                 }
             }
         });
+        if !popup_open
+            && !self.show_welcome
+            && text_active.is_none()
+            && let Some(target) = grid_target
+        {
+            ctx.input_mut(|input| {
+                if input.focused {
+                    self.settings.current.grid_mut(target).shortcut(input);
+                }
+            });
+        }
         if actions.len() > prior_actions
             && let Some(id) = text_active
         {
@@ -2598,6 +2654,10 @@ impl eframe::App for Desktop {
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        if midi_drop::locate_external_drop(_ctx, input) {
+            self.error("Could not import MIDI", "The drop location is unavailable.");
         }
         self.ime_input = self.ime_active
             || input

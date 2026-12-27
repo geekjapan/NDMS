@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Automation addresses adapted from Nota DAW Team and contributors (2026).
 
+use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -255,6 +256,14 @@ pub(crate) fn apply(
     {
         return Err(unavailable());
     }
+    let from = match action {
+        BuiltinAutomationEdit::Remove { .. } | BuiltinAutomationEdit::Replace { .. }
+            if key.0 == 6 =>
+        {
+            Some(TempoMap::from_manifest(&edit.manifest)?)
+        }
+        _ => None,
+    };
     match action {
         BuiltinAutomationEdit::Add { .. }
         | BuiltinAutomationEdit::AddInstrumentParameter { .. } => {
@@ -302,5 +311,40 @@ pub(crate) fn apply(
             list(owner, "automation")?[*index]["points"] = json!(points);
             Ok(())
         }
+    }?;
+    if let Some(from) = from {
+        keep_unwarped_starts(&mut edit.manifest, &from)?;
     }
+    Ok(())
+}
+
+fn keep_unwarped_starts(manifest: &mut Value, from: &TempoMap) -> Result<(), SessionError> {
+    let to = TempoMap::from_manifest(manifest)?;
+    if *from == to {
+        return Ok(());
+    }
+    for track in manifest
+        .get_mut("tracks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for clip in clips {
+            let warped = clip["warpEnabled"]
+                .as_bool()
+                .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
+            let Some(beat) = clip["startBeat"].as_f64() else {
+                continue;
+            };
+            if !warped && clip["retainedTiming"].is_null() {
+                let new_beat = to.beat_at_seconds(from.seconds_at(beat));
+                validate_position(new_beat)?;
+                clip["startBeat"] = json!(new_beat);
+            }
+        }
+    }
+    Ok(())
 }

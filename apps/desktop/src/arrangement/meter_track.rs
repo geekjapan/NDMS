@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors.
+// Meter marker editing follows Nota ArrangementView.Meter.cs at ea4778c2.
+
+use eframe::egui::{
+    self, Button, PointerButton, Pos2, Rect, Sense, Ui, WidgetInfo, WidgetType, pos2, vec2,
+};
+use ndms_session::{Command, ProjectSession, Stamp};
+use ndms_transport::{MeterMap, MeterMarker};
+
+use super::{Arrangement, Grid, Scale};
+use crate::{settings::Language, theme::*};
+
+const HEIGHT: f32 = 30.0;
+const MAX_BAR: u32 = i32::MAX as u32 - 1;
+const DENOMINATORS: [u32; 6] = [1, 2, 4, 8, 16, 32];
+
+#[derive(Default)]
+pub(super) struct MeterTrack {
+    visible: bool,
+    language: Language,
+    gesture: Option<(Stamp, Gesture)>,
+}
+
+enum Gesture {
+    Edit(Draft),
+    Drag { marker: MeterMarker, offset: f32 },
+}
+
+struct Draft {
+    anchor: Pos2,
+    original: MeterMarker,
+    from_bar: Option<u32>,
+    display_bar: u32,
+    numerator: u32,
+    denominator: u32,
+    error: Option<String>,
+}
+
+impl Draft {
+    fn at(meter: &MeterMap, bar: u32, anchor: Pos2) -> Self {
+        let original = meter.at_bar(bar).marker;
+        Self {
+            anchor,
+            original,
+            from_bar: (original.bar == bar).then_some(bar),
+            display_bar: bar + 1,
+            numerator: original.numerator,
+            denominator: original.denominator,
+            error: None,
+        }
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        language: Language,
+        open: &mut bool,
+    ) -> Option<Command> {
+        let tr = |text| language.text(text);
+        let response = egui::Popup::new(
+            ui.id().with("meter-marker-editor"),
+            ui.ctx().clone(),
+            self.anchor,
+            ui.layer_id(),
+        )
+        .open_bool(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.label(strong(tr("Time signature"), 14.0));
+            egui::Grid::new("meter-editor-fields").show(ui, |ui| {
+                let edit_bar = self.from_bar != Some(0);
+                ui.label(tr("Bar"));
+                ui.add_enabled(
+                    edit_bar,
+                    egui::DragValue::new(&mut self.display_bar)
+                        .range(1..=(MAX_BAR + 1).max(self.original.bar + 1)),
+                )
+                .widget_info(|| WidgetInfo::labeled(WidgetType::DragValue, edit_bar, tr("Bar")));
+                ui.end_row();
+                ui.label(tr("Numerator"));
+                ui.add(
+                    egui::DragValue::new(&mut self.numerator)
+                        .range(1..=self.original.numerator.max(32)),
+                )
+                .widget_info(|| WidgetInfo::labeled(WidgetType::DragValue, true, tr("Numerator")));
+                ui.end_row();
+                ui.label(tr("Denominator"));
+                ui.horizontal(|ui| {
+                    if !DENOMINATORS.contains(&self.denominator) {
+                        ui.label(self.denominator.to_string());
+                    }
+                    for value in DENOMINATORS {
+                        let choice =
+                            ui.selectable_value(&mut self.denominator, value, value.to_string());
+                        crate::workspace_ui::project_focus(ui, choice);
+                    }
+                });
+                ui.end_row();
+            });
+            if let Some(error) = &self.error {
+                ui.colored_label(WARNING, error);
+            }
+            ui.horizontal(|ui| {
+                if let Some(bar) = self.from_bar.filter(|&bar| bar != 0)
+                    && ui.add(quiet_button(tr("Delete marker"))).clicked()
+                {
+                    return Some(Command::DeleteMeterMarker { bar });
+                }
+                let apply = ui.add(primary_button(tr("Apply meter")));
+                if crate::workspace_ui::project_focus(ui, apply).clicked()
+                    || ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    return Some(Command::SetMeterMarker {
+                        from_bar: self.from_bar,
+                        bar: self.display_bar - 1,
+                        numerator: self.numerator,
+                        denominator: self.denominator,
+                    });
+                }
+                None
+            })
+            .inner
+        });
+        let command = response?.inner?;
+        match session.preview(session.stamp(), std::slice::from_ref(&command)) {
+            Ok(_) => Some(command),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                None
+            }
+        }
+    }
+}
+
+impl Arrangement {
+    pub(crate) fn show_meter_track(&mut self, visible: bool, language: Language) {
+        self.meter_track.visible = visible;
+        self.meter_track.language = language;
+    }
+}
+
+impl MeterTrack {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        meter: &MeterMap,
+        scale: Scale<'_>,
+        grid: &Grid,
+        playhead: f64,
+    ) -> Option<Command> {
+        let stamp = session.stamp();
+        if !self.visible {
+            self.gesture = None;
+            return None;
+        }
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected != stamp)
+            || !ui.input(|input| input.focused)
+        {
+            self.gesture = None;
+        }
+
+        let language = self.language;
+        let tr = |text| language.text(text);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+        let lane = Rect::from_min_max(pos2(scale.left.min(row.right()), row.top()), row.max);
+        ui.painter().rect_filled(row, 0.0, PANEL);
+        let painter = ui.painter().with_clip_rect(lane);
+        grid.lines(&painter, lane, scale);
+        ui.painter().hline(
+            row.x_range(),
+            row.bottom() - 0.5,
+            egui::Stroke::new(1.0, LINE),
+        );
+
+        let header = Rect::from_min_max(row.min + vec2(12.0, 0.0), lane.left_bottom());
+        let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
+        let add = header_ui
+            .horizontal_centered(|ui| {
+                ui.label(secondary(tr("Time signatures")));
+                ui.add(quiet_button(tr("+ Add")))
+                    .on_hover_text(tr("Add a time signature at the playhead"))
+            })
+            .inner;
+
+        let background = ui.interact(lane, ui.id().with("meter-lane"), Sense::click());
+        background.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, true, tr("Time signature lane"))
+        });
+        if add.clicked() {
+            let bar = nearest_bar(meter, playhead);
+            self.gesture = Some((
+                stamp,
+                Gesture::Edit(Draft::at(meter, bar, add.rect.left_bottom())),
+            ));
+        } else if (background.secondary_clicked()
+            || crate::workspace_ui::pointer_double_click(&background))
+            && let Some(pointer) = background.interact_pointer_pos()
+        {
+            let bar = nearest_bar(meter, scale.beat(pointer.x));
+            self.gesture = Some((stamp, Gesture::Edit(Draft::at(meter, bar, pointer))));
+        }
+
+        {
+            let mut ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("meter-markers")
+                    .max_rect(lane),
+            );
+            ui.set_clip_rect(ui.clip_rect().intersect(lane));
+            for region in meter.regions() {
+                let marker = region.marker;
+                let x = scale.x(region.start_beat);
+                let rect = Rect::from_min_size(pos2(x, row.top() + 3.0), vec2(48.0, HEIGHT - 6.0));
+                if !rect.intersects(lane) {
+                    continue;
+                }
+                ui.push_id(marker.bar, |ui| {
+                    let label = format!("{}/{}", marker.numerator, marker.denominator);
+                    let button = Button::new(label).sense(if marker.bar == 0 {
+                        Sense::click()
+                    } else {
+                        Sense::click_and_drag()
+                    });
+                    let response = ui.put(rect, button).on_hover_text(format!(
+                        "{} {}",
+                        tr("Edit time signature at bar"),
+                        marker.bar + 1
+                    ));
+                    if response.clicked() || response.secondary_clicked() {
+                        let draft = Draft::at(meter, marker.bar, response.rect.left_bottom());
+                        self.gesture = Some((stamp, Gesture::Edit(draft)));
+                    } else if response.drag_started_by(PointerButton::Primary)
+                        && let Some(press) = ui.input(|input| input.pointer.press_origin())
+                    {
+                        self.gesture = Some((
+                            stamp,
+                            Gesture::Drag {
+                                marker,
+                                offset: press.x - x,
+                            },
+                        ));
+                    }
+                });
+            }
+        }
+
+        let (_, gesture) = self.gesture.as_mut()?;
+        match gesture {
+            Gesture::Edit(draft) => {
+                let mut open = true;
+                let command = draft.show(ui, session, language, &mut open);
+                if !open || command.is_some() {
+                    self.gesture = None;
+                }
+                command
+            }
+            Gesture::Drag { marker, offset } => {
+                let (pointer, released, down, canceled) = ui.input(|input| {
+                    (
+                        input.pointer.interact_pos(),
+                        input.pointer.button_released(PointerButton::Primary),
+                        input.pointer.button_down(PointerButton::Primary),
+                        input.key_pressed(egui::Key::Escape),
+                    )
+                });
+                let marker = *marker;
+                let bar = pointer
+                    .map(|at| nearest_bar(meter, scale.beat(at.x - *offset)))
+                    .filter(|&bar| bar != marker.bar && meter.at_bar(bar).marker.bar != bar);
+                if canceled || released || !down {
+                    self.gesture = None;
+                    return bar.filter(|_| released && !canceled).map(|bar| {
+                        Command::SetMeterMarker {
+                            from_bar: Some(marker.bar),
+                            bar,
+                            numerator: marker.numerator,
+                            denominator: marker.denominator,
+                        }
+                    });
+                }
+                if let Some(bar) = bar {
+                    painter.vline(
+                        scale.x(meter.beat_at_bar(bar)),
+                        lane.y_range(),
+                        egui::Stroke::new(2.0, AMBER),
+                    );
+                }
+                None
+            }
+        }
+    }
+}
+
+fn nearest_bar(meter: &MeterMap, beat: f64) -> u32 {
+    let region = meter.at_beat(beat);
+    let local = (beat - region.start_beat).max(0.0) / region.marker.beats_per_bar();
+    region
+        .marker
+        .bar
+        .saturating_add(local.round() as u32)
+        .min(MAX_BAR)
+}

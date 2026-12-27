@@ -7,14 +7,19 @@ use eframe::egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{ClipId, ClipKind, ClipSnapshot, Command, ProjectSession, Stamp, TrackId};
-use ndms_transport::MeterMap;
+use ndms_transport::{MeterMap, TempoMap};
 
 use crate::browser::BrowserAudio;
+use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
 use crate::theme::*;
 use serde_json::Value;
 
 pub(crate) mod add_track;
+mod loop_brace;
+mod meter_track;
+mod tempo_lane;
+mod tempo_mapping;
 
 use add_track::{AddTrack, TrackMenu};
 
@@ -23,7 +28,7 @@ const OVERVIEW: f32 = 31.0;
 const RULER: f32 = 28.0;
 const ROW: f32 = 72.0;
 const MIN_ZOOM: f64 = 6.0;
-const MAX_ZOOM: f64 = 4800.0;
+const MAX_ZOOM: f64 = 524_288.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -50,18 +55,24 @@ pub struct Arrangement {
     initial_view: bool,
     selected_clip: Option<ClipId>,
     drag: Option<ClipDrag>,
+    drag_edges: Vec<f64>,
     picked_alone: bool,
     additional: Vec<(ClipId, bool)>,
     time_range: Option<TimeRange>,
     range_drag: Option<(usize, f64, bool, Stamp)>,
-    snap: bool,
-    grid_bar_stride: u32,
+    brace_drag: Option<loop_brace::BraceDrag>,
+    meter_track: meter_track::MeterTrack,
+    pub(crate) grid_settings: GridSettings,
+    pub(crate) phrase_bars: PhraseBars,
+    pub(crate) show_time: bool,
     clipboard: Vec<ClipClipboard>,
     range_clipboard: bool,
     clipboard_error: Option<&'static str>,
     paste_cursor: f64,
     playhead: f64,
     pending_unique: Option<(TrackId, f64, f64, Stamp)>,
+    tempo_lane: tempo_lane::TempoLane,
+    tempo_mapping: tempo_mapping::MappingState,
 }
 
 impl Default for Arrangement {
@@ -77,18 +88,24 @@ impl Default for Arrangement {
             initial_view: true,
             selected_clip: None,
             drag: None,
+            drag_edges: Vec::new(),
             picked_alone: false,
             additional: Vec::new(),
             time_range: None,
             range_drag: None,
-            snap: true,
-            grid_bar_stride: 1,
+            brace_drag: None,
+            meter_track: meter_track::MeterTrack::default(),
+            grid_settings: GridSettings::default(),
+            phrase_bars: PhraseBars::Off,
+            show_time: false,
             clipboard: Vec::new(),
             range_clipboard: false,
             clipboard_error: None,
             paste_cursor: 0.0,
             playhead: 0.0,
             pending_unique: None,
+            tempo_lane: tempo_lane::TempoLane::default(),
+            tempo_mapping: tempo_mapping::MappingState::default(),
         }
     }
 }
@@ -139,6 +156,7 @@ pub struct ArrangementInput {
     pub consolidate: bool,
     pub(crate) selection_detail: Option<SelectionDetail>,
     pub(crate) add_track: Option<AddTrack>,
+    pub midi_drop: Option<(crate::midi_drop::MidiDrop, Option<TrackId>, f64)>,
     pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
 }
 
@@ -668,6 +686,9 @@ impl Arrangement {
     ) -> ArrangementInput {
         let (position, playing) = transport;
         let mut result = ArrangementInput::default();
+        let mut tempo_mapping = std::mem::take(&mut self.tempo_mapping);
+        tempo_mapping.restore_viewport(self, &song.tempo, session.stamp());
+
         self.playhead = position;
         self.sync_selection(session, song);
         if self.drag.is_some_and(|drag| drag.stamp != session.stamp())
@@ -683,8 +704,10 @@ impl Arrangement {
                 self.fit(1.0_f64.max(song.end_beat), timeline_width);
             }
         }
-        let span = f64::from(timeline_width) / self.pixels_per_beat;
-        if playing
+        let view = Scale::new(0.0, self.first_beat, self.pixels_per_beat, &song.tempo);
+        let span = view.beat(timeline_width) - self.first_beat;
+        if !tempo_mapping.active()
+            && playing
             && self.follow
             && (position < self.first_beat || position > self.first_beat + span * 0.9)
         {
@@ -692,7 +715,7 @@ impl Arrangement {
         }
         let bounds = ui.available_rect_before_wrap();
         let origin = bounds.left() + HEADER;
-        if ui.rect_contains_pointer(bounds) {
+        if !tempo_mapping.active() && ui.rect_contains_pointer(bounds) {
             let (pointer, scroll, zoom, shifted) = ui.input(|input| {
                 (
                     input.pointer.hover_pos(),
@@ -702,29 +725,56 @@ impl Arrangement {
                 )
             });
             if let Some(pointer) = pointer.filter(|point| point.x >= origin) {
+                let scale = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
                 if (zoom - 1.0).abs() > f32::EPSILON {
+                    let anchor = scale.beat(pointer.x);
                     self.zoom_at(f64::from(zoom), f64::from(pointer.x - origin));
-                } else if shifted {
-                    self.first_beat -= f64::from(scroll.x + scroll.y) / self.pixels_per_beat;
+                    if let Some(axis) = scale.time {
+                        let seconds = axis.clock.seconds_at(anchor)
+                            - f64::from(pointer.x - origin) / (self.pixels_per_beat * 2.0);
+                        self.first_beat = axis.clock.beat_at_seconds(seconds);
+                    }
                 } else {
-                    self.first_beat -= f64::from(scroll.x) / self.pixels_per_beat;
+                    let distance = if shifted {
+                        scroll.x + scroll.y
+                    } else {
+                        scroll.x
+                    };
+                    self.first_beat = scale.beat(origin - distance);
                 }
             }
         }
         self.first_beat = self.first_beat.clamp(0.0, song.end_beat.max(0.0) + span);
-        let span = f64::from(timeline_width) / self.pixels_per_beat;
+        let footer = Rect::from_min_max(
+            pos2(bounds.left(), (bounds.bottom() - ROW).max(bounds.top())),
+            bounds.right_bottom(),
+        );
+        let tempo_response = self.tempo_lane.showing_tempo(session).then(|| {
+            let canvas = Rect::from_min_max(pos2(origin, footer.top()), footer.max);
+            let response = ui.interact(canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
+                .on_hover_text("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.");
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Master tempo automation lane"));
+            response
+        });
+        let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
+        tempo_mapping.advance(
+            self,
+            session,
+            song,
+            initial,
+            tempo_response.as_ref(),
+            &mut result.commands,
+        );
+        let preview = tempo_mapping.scale(initial);
+        let span = preview.beat(bounds.right()) - preview.beat(origin);
         ui.spacing_mut().item_spacing.y = 0.0;
         let (overview, _) = ui.allocate_exact_size(vec2(width, OVERVIEW), Sense::hover());
         self.overview(ui, overview, song, span, position);
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let ruler_canvas = Rect::from_min_max(pos2(origin, ruler.top()), ruler.max);
-        let scale = Scale {
-            left: origin,
-            first: self.first_beat,
-            pixels_per_beat: self.pixels_per_beat,
-        };
-        let grid = Grid::new(song, self.first_beat, span, self.pixels_per_beat);
-        self.grid_bar_stride = grid.bar_stride;
+        let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
+        let scale = tempo_mapping.scale(initial);
+        let canonical_scale = scale.with_clock(&song.tempo);
 
         ui.painter().rect_filled(ruler, 0.0, PANEL);
         let controls = Rect::from_min_max(
@@ -734,8 +784,12 @@ impl Arrangement {
         ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.label(secondary("Tracks"));
-                ui.toggle_value(&mut self.snap, "Snap")
-                    .on_hover_text("Snap arrangement edits to the visible time grid");
+                self.grid_settings.control(
+                    ui,
+                    self.pixels_per_beat,
+                    song.meter.at_beat(self.first_beat).marker.beats_per_bar(),
+                    false,
+                );
                 if let Some(error) = self.clipboard_error {
                     ui.label(egui::RichText::new("Clip edit").size(10.0).color(WARNING))
                         .on_hover_text(error);
@@ -745,21 +799,33 @@ impl Arrangement {
                 });
             });
         });
-        let seek = ui.interact(
-            ruler_canvas,
-            ui.id().with("time-ruler"),
-            Sense::click_and_drag(),
-        );
-        seek.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Seek using time ruler"));
-        if let Some(pointer) = seek
-            .interact_pointer_pos()
-            .filter(|_| seek.clicked() || seek.dragged())
-        {
-            result.seek = Some(scale.beat(pointer.x).max(0.0));
+        let grid = Grid(self.edit_grid(song).lines(
+            scale.beat(ruler_canvas.left()).max(0.0),
+            scale.beat(ruler_canvas.right()).max(0.0),
+            self.phrase_bars,
+        ));
+        if ui.rect_contains_pointer(bounds) && ui.input(|input| input.pointer.any_pressed()) {
+            GridTarget::Arrangement.activate(ui.ctx());
         }
+        let (loop_region, loop_dragging) =
+            self.loop_ruler(ui, ruler_canvas, scale, session, song, &mut result);
         let ruler_painter = ui.painter().with_clip_rect(ruler_canvas);
-        grid.ruler(&ruler_painter, ruler_canvas, scale);
-        let playhead_x = scale.x(position);
+        if self.show_time {
+            let tempo = &song.tempo;
+            crate::workspace_ui::time_ruler::paint(
+                &ruler_painter,
+                ruler_canvas,
+                tempo.seconds_at(canonical_scale.beat(ruler_canvas.left())),
+                tempo.seconds_at(canonical_scale.beat(ruler_canvas.right())),
+                |seconds| canonical_scale.x(tempo.beat_at_seconds(seconds)),
+            );
+        } else {
+            grid.ruler(&ruler_painter, ruler_canvas, scale);
+        }
+        if loop_dragging {
+            loop_region.paint_readout(&ruler_painter, ruler_canvas, scale, &song.meter);
+        }
+        let playhead_x = canonical_scale.x(position);
         if ruler_canvas.x_range().contains(playhead_x) {
             ruler_painter.add(Shape::convex_polygon(
                 vec![
@@ -771,6 +837,13 @@ impl Arrangement {
                 Stroke::NONE,
             ));
             ruler_painter.vline(playhead_x, ruler.y_range(), Stroke::new(1.0, AMBER));
+        }
+
+        if let Some(command) =
+            self.meter_track
+                .show(ui, session, &song.meter, scale, &grid, position)
+        {
+            result.commands.push(command);
         }
 
         let body = ui.available_rect_before_wrap();
@@ -795,6 +868,7 @@ impl Arrangement {
             .collect();
         let scroll = egui::ScrollArea::vertical()
             .id_salt("arrangement-tracks")
+            .max_height((body.height() - ROW).max(0.0))
             .auto_shrink([false, false])
             .show_rows(ui, ROW, song.tracks.len(), |ui, range| {
                 if let Some(track) = self.reveal_track.take()
@@ -833,7 +907,7 @@ impl Arrangement {
                         self.select(track.id);
                         self.range_drag = Some((
                             index,
-                            self.snap_beat(song, scale.beat(origin.x)),
+                            self.snap_maybe(song, scale.beat(origin.x), modifiers.alt),
                             modifiers.alt,
                             session.stamp(),
                         ));
@@ -848,7 +922,7 @@ impl Arrangement {
                                 ((pointer.y - lane.center().y) / ROW).round() as isize
                             )
                             .min(song.tracks.len() - 1);
-                        let end = self.snap_beat(song, scale.beat(pointer.x));
+                        let end = self.snap_maybe(song, scale.beat(pointer.x), modifiers.alt);
                         self.time_range = (end != start).then_some(TimeRange {
                             rows: [start_row.min(row), start_row.max(row)],
                             beats: [start.min(end), start.max(end)],
@@ -960,7 +1034,15 @@ impl Arrangement {
                             length_beats: meter.beats_per_bar(),
                         });
                     }
+                    if let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
+                        result.midi_drop = Some((
+                            drop,
+                            Some(track.id),
+                            self.snap_beat(song, scale.beat(pointer.x.max(origin))),
+                        ));
+                    }
                     if track.kind == "Audio"
+                        && egui::DragAndDrop::has_payload_of_type::<BrowserAudio>(ui.ctx())
                         && ui.rect_contains_pointer(lane)
                         && ui.input(|input| input.pointer.any_released())
                         && let Some(payload) =
@@ -978,7 +1060,11 @@ impl Arrangement {
                             ui,
                             &painter,
                             lane,
-                            scale,
+                            if matches!(clip.content, ClipContent::Audio { .. }) {
+                                canonical_scale
+                            } else {
+                                scale
+                            },
                             clip_index,
                             track,
                             clip,
@@ -1002,6 +1088,13 @@ impl Arrangement {
             scroll.inner_rect.max,
         );
         if below_tracks.is_positive() {
+            if let Some((drop, pointer)) = crate::midi_drop::take(ui, below_tracks) {
+                result.midi_drop = Some((
+                    drop,
+                    None,
+                    self.snap_beat(song, scale.beat(pointer.x.max(origin))),
+                ));
+            }
             ui.interact(below_tracks, ui.id().with("empty-tracks"), Sense::click())
                 .context_menu(|ui| track_menu.items(ui, None, &mut result.add_track));
         }
@@ -1010,6 +1103,7 @@ impl Arrangement {
         }
         let clip = body_canvas.intersect(scroll.inner_rect);
         let painter = ui.painter().with_clip_rect(clip);
+        loop_region.paint_lanes(&painter, clip, scale);
         for preview in drag_preview {
             painter.rect_filled(preview, 4.0, AMBER.linear_multiply(0.22));
             painter.rect_stroke(preview, 4.0, Stroke::new(1.0, AMBER), StrokeKind::Inside);
@@ -1017,6 +1111,25 @@ impl Arrangement {
         if clip.x_range().contains(playhead_x) {
             painter.vline(playhead_x, clip.y_range(), Stroke::new(1.0, AMBER));
         }
+        self.show_master_lane(
+            ui,
+            session,
+            song,
+            scale,
+            canonical_scale,
+            footer,
+            tempo_response.as_ref(),
+            &tempo_mapping,
+            playing,
+            &mut result,
+        );
+        tempo_mapping.paint(
+            ui,
+            Rect::from_min_max(ruler_canvas.min, footer.max),
+            initial,
+        );
+        tempo_mapping.finish_frame();
+        self.tempo_mapping = tempo_mapping;
         ui.painter().vline(
             origin,
             egui::Rangef::new(overview.top(), body.bottom()),
@@ -1045,25 +1158,68 @@ impl Arrangement {
         }
     }
 
+    fn edit_grid<'a>(&self, song: &'a Song) -> EditGrid<'a> {
+        EditGrid {
+            meter: &song.meter,
+            settings: self.grid_settings,
+            zoom: self.pixels_per_beat,
+        }
+    }
+
     fn snap_beat(&self, song: &Song, beat: f64) -> f64 {
-        let beat = beat.max(0.0);
-        if !self.snap {
-            return beat;
-        }
-        let meter = &song.meter;
-        let stride = self.grid_bar_stride;
-        if stride == 1 {
-            return snap_beat(meter, beat, self.pixels_per_beat);
-        }
-        let bar = meter.bar_at_beat(beat);
-        let lower = bar - bar % stride;
-        let left = meter.beat_at_bar(lower);
-        let right = meter.beat_at_bar(lower.saturating_add(stride));
-        if beat - left < right - beat {
-            left
+        self.edit_grid(song).snap(beat)
+    }
+
+    fn snap_maybe(&self, song: &Song, beat: f64, alt: bool) -> f64 {
+        if alt {
+            beat.max(0.0)
         } else {
-            right
+            self.snap_beat(song, beat)
         }
+    }
+
+    fn collect_drag_edges(&mut self, session: &ProjectSession, song: &Song) {
+        let dragged: std::collections::HashSet<_> = self
+            .selected_scope(session, song)
+            .into_iter()
+            .map(|target| (target.track.id, target.index))
+            .collect();
+        self.drag_edges.clear();
+        for track in &song.tracks {
+            for (index, clip) in track.clips.iter().enumerate() {
+                if !dragged.contains(&(track.id, index)) {
+                    self.drag_edges.extend([clip.start, clip.end]);
+                }
+            }
+        }
+        let transport = &session.document().manifest()["transport"];
+        if let (Some(start), Some(end)) = (
+            transport["loopStart"].as_f64(),
+            transport["loopEnd"].as_f64(),
+        ) && end > start
+        {
+            self.drag_edges.extend([start, end]);
+        }
+        self.drag_edges
+            .retain(|beat| beat.is_finite() && *beat >= 0.0);
+        self.drag_edges.sort_unstable_by(f64::total_cmp);
+    }
+
+    fn snap_drag(&self, song: &Song, beat: f64, alt: bool) -> f64 {
+        let beat = beat.max(0.0);
+        let snapped = self.snap_maybe(song, beat, alt);
+        let threshold = (beat - snapped).abs();
+        let next = self.drag_edges.partition_point(|edge| *edge < beat);
+        [next.checked_sub(1), Some(next)]
+            .into_iter()
+            .flatten()
+            .filter_map(|index| self.drag_edges.get(index).copied())
+            .filter(|edge| {
+                let distance = (*edge - beat).abs();
+                distance * self.pixels_per_beat <= 8.0 && distance < threshold
+            })
+            .min_by(|a, b| (*a - beat).abs().total_cmp(&(*b - beat).abs()))
+            .unwrap_or(snapped)
     }
 
     fn overview(&mut self, ui: &mut Ui, area: Rect, song: &Song, span: f64, position: f64) {
@@ -1262,7 +1418,7 @@ impl Arrangement {
         ui: &mut Ui,
         painter: &Painter,
         lane: Rect,
-        scale: Scale,
+        scale: Scale<'_>,
         index: usize,
         track: &Track,
         clip: &Clip,
@@ -1372,8 +1528,8 @@ impl Arrangement {
             }
             for (key, direction) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                    let start_beat = if self.snap {
-                        nudge_beat(&song.meter, clip.start, self.pixels_per_beat, direction)
+                    let start_beat = if self.grid_settings.snap {
+                        self.edit_grid(song).nudge(clip.start, direction)
                     } else {
                         (clip.start + direction * 0.125).max(0.0)
                     };
@@ -1398,6 +1554,10 @@ impl Arrangement {
         }
         response.context_menu(|ui| {
             self.consolidation_menu(ui, &mut input.consolidate);
+            if ui.button("Loop selection").clicked() {
+                commands.push(self.clip_loop(session, song, clip));
+                ui.close();
+            }
             let range = self.time_range.is_some();
             for (action, label) in [
                 (
@@ -1486,6 +1646,7 @@ impl Arrangement {
         if response.drag_started_by(egui::PointerButton::Primary)
             && let Some(cursor) = ui.input(|input| input.pointer.press_origin())
         {
+            self.collect_drag_edges(session, song);
             self.drag = Some(ClipDrag {
                 id,
                 stamp: session.stamp(),
@@ -1502,7 +1663,11 @@ impl Arrangement {
             } else {
                 clip.start
             };
-            let target = self.snap_beat(song, original_beat + delta);
+            let target = self.snap_drag(
+                song,
+                original_beat + delta,
+                ui.input(|input| input.modifiers.alt),
+            );
             let row_offset = ((pointer.y - lane.center().y) / ROW).round() as isize;
             let scope = self.selected_scope(session, song);
             let linked = scope.len() > 1;
@@ -1910,7 +2075,7 @@ fn move_targets(
         .collect()
 }
 
-fn drag_rect(rect: Rect, scale: Scale, start: f64, end: f64, y: f32) -> Rect {
+fn drag_rect(rect: Rect, scale: Scale<'_>, start: f64, end: f64, y: f32) -> Rect {
     Rect::from_min_max(
         pos2(scale.x(start), rect.top() + y),
         pos2(scale.x(end).max(scale.x(start) + 1.0), rect.bottom() + y),
@@ -2109,47 +2274,6 @@ fn trim_clip(
     }
 }
 
-pub(crate) fn grid_step(meter: &MeterMap, beat: f64, pixels_per_beat: f64) -> f64 {
-    let marker = meter.at_beat(beat).marker;
-    let count = if marker.grid_count == 0 {
-        marker.numerator
-    } else {
-        u32::from(marker.grid_count)
-    };
-    let width = marker.beats_per_bar();
-    let base = width / f64::from(count);
-    let pixels = base * pixels_per_beat;
-    if pixels < 10.0 {
-        let grouping = (10.0 / pixels).ceil();
-        return width / (f64::from(count) / grouping).floor().max(1.0);
-    }
-    base / (pixels / 22.0).max(1.0).log2().floor().exp2().min(32.0)
-}
-
-pub(crate) fn snap_beat(meter: &MeterMap, beat: f64, pixels_per_beat: f64) -> f64 {
-    let beat = beat.max(0.0);
-    let bar = meter.bar_at_beat(beat);
-    let downbeat = meter.beat_at_bar(bar);
-    let end = meter.beat_at_bar(bar.saturating_add(1));
-    let step = grid_step(meter, beat, pixels_per_beat);
-    (downbeat + ((beat - downbeat) / step).round() * step).min(end.max(downbeat))
-}
-
-pub(crate) fn nudge_beat(meter: &MeterMap, beat: f64, zoom: f64, direction: f64) -> f64 {
-    let probe = (beat + direction * 1e-8).max(0.0);
-    let bar = meter.bar_at_beat(probe);
-    let start = meter.beat_at_bar(bar);
-    let end = meter.beat_at_bar(bar.saturating_add(1));
-    let step = grid_step(meter, probe, zoom);
-    let index = (probe - start) / step;
-    let index = if direction < 0.0 {
-        index.floor()
-    } else {
-        index.ceil()
-    };
-    (start + index * step).clamp(start, end.max(start))
-}
-
 pub(crate) fn midi_loop(value: &Value) -> Option<ndms_session::ClipLoop> {
     let value = &value["loop"];
     let begin = value["begin"].as_f64()?;
@@ -2232,66 +2356,77 @@ pub fn state_button(label: &'static str, active: bool, tone: Color32) -> Button<
 }
 
 #[derive(Clone, Copy)]
-struct Scale {
+struct Scale<'a> {
     left: f32,
     first: f64,
     pixels_per_beat: f64,
+    time: Option<TimeAxis<'a>>,
 }
 
-impl Scale {
+#[derive(Clone, Copy)]
+struct TimeAxis<'a> {
+    clock: &'a TempoMap,
+    first_seconds: f64,
+    pixels_per_second: f64,
+}
+
+impl<'a> Scale<'a> {
+    fn new(left: f32, first: f64, pixels_per_beat: f64, clock: &'a TempoMap) -> Self {
+        Self {
+            left,
+            first,
+            pixels_per_beat,
+            time: clock.has_tempo_lane().then(|| TimeAxis {
+                clock,
+                first_seconds: clock.seconds_at(first),
+                pixels_per_second: pixels_per_beat * 2.0,
+            }),
+        }
+    }
+
+    fn with_clock(self, clock: &'a TempoMap) -> Self {
+        Self {
+            time: self.time.map(|axis| TimeAxis { clock, ..axis }),
+            ..self
+        }
+    }
+
     fn x(self, beat: f64) -> f32 {
-        self.left + ((beat - self.first) * self.pixels_per_beat).clamp(-1e7, 1e7) as f32
+        let offset = if let Some(axis) = self.time {
+            (axis.clock.seconds_at(beat) - axis.first_seconds) * axis.pixels_per_second
+        } else {
+            (beat - self.first) * self.pixels_per_beat
+        };
+        self.left + offset.clamp(-1e7, 1e7) as f32
     }
 
     fn beat(self, x: f32) -> f64 {
-        self.first + f64::from(x - self.left) / self.pixels_per_beat
+        let offset = f64::from(x - self.left);
+        if let Some(axis) = self.time {
+            axis.clock
+                .beat_at_seconds(axis.first_seconds + offset / axis.pixels_per_second)
+        } else {
+            self.first + offset / self.pixels_per_beat
+        }
     }
 }
 
-struct Grid {
-    bar_stride: u32,
-    bars: Vec<(u32, f64)>,
-    subdivisions: Vec<f64>,
-}
+struct Grid(GridLines);
 
 impl Grid {
-    fn new(song: &Song, start: f64, span: f64, pixels_per_beat: f64) -> Self {
-        let meter = &song.meter;
-        let first = meter.bar_at_beat(start);
-        let last = meter.bar_at_beat(start + span);
-        let limit = ((span * pixels_per_beat / 13.0) as u32).clamp(1, 256);
-        let stride = ((last - first).div_ceil(limit)).max(1);
-        let aligned = first - first % stride;
-        let mut bars = Vec::new();
-        let mut subdivisions = Vec::new();
-        for bar in (aligned..=last).step_by(stride as usize) {
-            let beat = meter.beat_at_bar(bar);
-            bars.push((bar + 1, beat));
-            if stride == 1 {
-                let step = grid_step(meter, beat, pixels_per_beat);
-                let width = meter.at_bar(bar).marker.beats_per_bar();
-                let first = ((start - beat) / step).ceil().max(1.0) as u64;
-                let last = ((width.min(start + span - beat)) / step).ceil().max(0.0) as u64;
-                subdivisions.extend((first..last).take(256).map(|n| beat + n as f64 * step));
-            }
-        }
-        Self {
-            bar_stride: stride,
-            bars,
-            subdivisions,
-        }
-    }
-
     fn ruler(&self, painter: &Painter, rect: Rect, scale: Scale) {
-        for beat in &self.subdivisions {
+        for beat in &self.0.subdivisions {
             painter.vline(
                 scale.x(*beat),
                 egui::Rangef::new(rect.bottom() - 5.0, rect.bottom()),
                 Stroke::new(1.0, LINE),
             );
         }
+        for beat in &self.0.phrases {
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, SUBTLE));
+        }
         let mut last_label = f32::NEG_INFINITY;
-        for (bar, beat) in &self.bars {
+        for (bar, beat) in &self.0.bars {
             let x = scale.x(*beat);
             painter.vline(
                 x,
@@ -2312,15 +2447,21 @@ impl Grid {
     }
 
     fn lines(&self, painter: &Painter, rect: Rect, scale: Scale) {
-        for beat in &self.subdivisions {
+        for beat in &self.0.subdivisions {
             painter.vline(
                 scale.x(*beat),
                 rect.y_range(),
                 Stroke::new(1.0, GRID.gamma_multiply(0.55)),
             );
         }
-        for (_, beat) in &self.bars {
+        for (_, beat) in &self.0.bars {
             painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(1.0, GRID));
+        }
+        for beat in &self.0.accents {
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, GRID));
+        }
+        for beat in &self.0.phrases {
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, SUBTLE));
         }
     }
 }
@@ -2642,28 +2783,89 @@ mod tests {
 
     #[test]
     fn snaps_to_the_rendered_subdivision_across_a_meter_change() {
-        let meter = MeterMap::new(&[
+        let meter = ndms_transport::MeterMap::new(&[
             ndms_transport::MeterMarker::new(0, 7, 8),
             ndms_transport::MeterMarker::new(1, 3, 4),
         ])
         .unwrap();
-        assert_eq!(snap_beat(&meter, 3.46, 32.0), 3.5);
-        assert_eq!(snap_beat(&meter, 3.55, 32.0), 3.5);
-        assert_eq!(snap_beat(&meter, 3.99, 32.0), 3.5);
-        assert_eq!(snap_beat(&meter, 4.01, 32.0), 4.5);
-        assert_eq!(nudge_beat(&meter, 3.5, 32.0, -1.0), 3.0);
-        assert_eq!(nudge_beat(&meter, 3.5, 32.0, 1.0), 4.5);
+        let grid = EditGrid {
+            meter: &meter,
+            settings: GridSettings::default(),
+            zoom: 32.0,
+        };
+        assert_eq!(grid.snap(3.46), 3.5);
+        assert_eq!(grid.snap(3.55), 3.5);
+        assert_eq!(grid.snap(3.99), 4.0);
+        assert_eq!(grid.snap(4.01), 4.0);
+        assert_eq!(grid.nudge(3.5, -1.0), 3.0);
+        assert_eq!(grid.nudge(3.5, 1.0), 4.0);
+        let drawn = grid.lines(2.5, 5.5, PhraseBars::Off);
+        for beat in [3.46, 3.55, 3.99, 4.01] {
+            let actual = grid.snap(beat);
+            assert!(
+                drawn.bars.iter().any(|&(_, bar)| bar == actual)
+                    || drawn.subdivisions.contains(&actual)
+            );
+        }
+    }
+
+    #[test]
+    fn drag_uses_nearby_clip_edges_when_closer_than_the_grid_but_alt_is_free() {
         let (session, ctx) = linked_fixture();
         let assets = Assets::load(session.document(), &ctx);
-        let mut song = Song::read(&session, &assets);
-        song.meter = meter;
-        let grid = Grid::new(&song, 2.5, 3.0, 32.0);
-        for beat in [3.46, 3.55, 3.99, 4.01] {
-            let actual = snap_beat(&song.meter, beat, 32.0);
-            assert!(
-                grid.bars.iter().any(|&(_, bar)| bar == actual)
-                    || grid.subdivisions.contains(&actual)
+        let song = Song::read(&session, &assets);
+        let mut arrangement = Arrangement {
+            pixels_per_beat: 16.0,
+            drag_edges: vec![1.3, 1.45, 8.31],
+            ..Arrangement::default()
+        };
+        assert_eq!(arrangement.snap_drag(&song, 1.36, false), 1.3);
+        assert_eq!(arrangement.snap_drag(&song, 1.44, false), 1.45);
+        assert_eq!(arrangement.snap_drag(&song, 1.36, true), 1.36);
+        assert_eq!(arrangement.snap_drag(&song, 1.85, false), 2.0);
+        arrangement.grid_settings.snap = false;
+        assert_eq!(arrangement.snap_drag(&song, 1.36, false), 1.36);
+    }
+
+    #[test]
+    fn phrase_line_paints_the_ruler_and_lane_at_the_same_project_bar() {
+        let ctx = egui::Context::default();
+        let meter = ndms_transport::MeterMap::new(&[
+            ndms_transport::MeterMarker::new(0, 4, 4),
+            ndms_transport::MeterMarker::new(2, 7, 8),
+        ])
+        .unwrap();
+        let model = EditGrid {
+            meter: &meter,
+            settings: GridSettings::default(),
+            zoom: 32.0,
+        };
+        let scale = Scale {
+            left: 30.0,
+            first: 12.0,
+            pixels_per_beat: 32.0,
+            time: None,
+        };
+        let grid = Grid(model.lines(12.0, 20.0, PhraseBars::Four));
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            grid.ruler(
+                &painter,
+                Rect::from_min_max(pos2(30.0, 0.0), pos2(286.0, 20.0)),
+                scale,
             );
+            grid.lines(
+                &painter,
+                Rect::from_min_max(pos2(30.0, 20.0), pos2(286.0, 100.0)),
+                scale,
+            );
+        });
+        for yrange in [[0.0, 20.0], [20.0, 100.0]] {
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::LineSegment { points, stroke }
+                    if *stroke == Stroke::new(2.0, SUBTLE)
+                    && *points == [pos2(126.0, yrange[0]), pos2(126.0, yrange[1])])
+            }));
         }
     }
 

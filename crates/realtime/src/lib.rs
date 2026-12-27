@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod bus_capture;
+mod click;
 mod count_in;
 mod live_midi;
 mod mix;
 mod session;
 
 pub use bus_capture::{BusCapture, BusCaptureFault, BusCaptureStartError};
+pub use click::ClickPreview;
 pub use count_in::{CountInError, CountInMixer};
 pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
 
@@ -440,6 +442,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let (session_control, session_audio) = session::connect();
     let (bus_commands, bus_audio) = bus_capture::connect();
     let (count_in_control, count_in_audio) = count_in::connect();
+    let (click_control, click_audio) = click::connect();
     let intent = Intent {
         stamp,
         seek_version: 0,
@@ -464,6 +467,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             session: session_control,
             bus: bus_commands,
             count_in: count_in_control,
+            click: click_control,
             device_action_request: None,
             live: live_control,
             mix,
@@ -479,6 +483,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             session: session_audio,
             bus: bus_audio,
             count_in: count_in_audio,
+            click: click_audio,
             live: live_audio,
             active: Some(Box::new(graph)),
             shared,
@@ -497,6 +502,7 @@ pub struct Control {
     session: SessionControl,
     bus: bus_capture::Commands,
     count_in: count_in::Control,
+    click: click::Control,
     device_action_request: Option<SessionRequestId>,
     live: live_midi::LiveControl,
     mix: mix::Writer,
@@ -693,7 +699,35 @@ impl Control {
         self.live.stats()
     }
 
+    /// Loop one meter pattern while the current graph's transport is stopped.
+    pub fn preview_click(&mut self, generation: u64, pattern: Option<ClickPreview>) -> bool {
+        if pattern.is_some_and(|pattern| {
+            generation != self.intent.stamp.generation
+                || self.intent.playing
+                || !self.shared.accepting_graphs.load(Acquire)
+                || !pattern.valid()
+        }) {
+            return false;
+        }
+        self.click.preview(generation, pattern);
+        true
+    }
+
+    pub fn click_preview_requested(&self) -> bool {
+        self.click.requested()
+    }
+
+    pub fn click_preview_step(&self) -> Option<u32> {
+        self.click.step()
+    }
+
+    /// Queue already-decoded sounds. Replaced samples are reclaimed on this thread.
+    pub fn set_click_sounds(&mut self, sounds: ndms_engine::ClickSounds) -> bool {
+        self.shared.accepting_graphs.load(Acquire) && self.click.set_sounds(sounds)
+    }
+
     pub fn play(&mut self) {
+        self.click.preview(0, None);
         self.intent.playing = true;
         self.intent.count_in_frames = 0;
         self.shared.intent.write(self.intent.words());
@@ -715,6 +749,7 @@ impl Control {
         }
         let version = self.intent.count_in_version.wrapping_add(1);
         self.count_in.request(version, mixer)?;
+        self.click.preview(0, None);
         self.intent.count_in_version = version;
         self.intent.count_in_frames = frames;
         self.intent.playing = true;
@@ -747,6 +782,7 @@ impl Control {
     fn stop_at_position(&mut self, position: SeekPosition) {
         self.intent.playing = false;
         self.intent.stop_version = self.intent.seek_version.wrapping_add(1);
+        self.click.preview(0, None);
         self.set_seek(position);
     }
 
@@ -1097,6 +1133,7 @@ pub struct AudioEndpoint {
     session: SessionAudio,
     bus: bus_capture::Audio,
     count_in: count_in::Audio,
+    click: click::Audio,
     live: live_midi::LiveAudio,
     active: Option<Box<Graph>>,
     shared: Arc<Shared>,
@@ -1147,7 +1184,7 @@ impl AudioEndpoint {
     }
 
     /// Render Main L/R and Cue L/R to four distinct device channels in one pass.
-    /// Only Main receives input monitoring and browser previews.
+    /// Input monitoring and browser previews use Main. The metronome keeps its own route.
     pub fn process_interleaved_with_cue<T: Copy>(
         &mut self,
         output: &mut [T],
@@ -1182,6 +1219,7 @@ impl AudioEndpoint {
             && self.shared.control_alive.load(Acquire)
             && (self.playing
                 || self.count_in.is_active()
+                || self.click.active()
                 || monitor.is_some()
                 || self
                     .active
@@ -1340,6 +1378,9 @@ impl AudioEndpoint {
             } else {
                 None
             };
+            graph
+                .renderer
+                .continue_click_sounds_from(&mut current.renderer);
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
             match continued_sound {
                 Some(Err(payload)) => {
@@ -1362,6 +1403,7 @@ impl AudioEndpoint {
 
         if let Some(graph) = &mut self.active {
             graph.previews.apply(&mut graph.renderer);
+            self.click.apply_sounds(&mut graph.renderer);
         }
         let intent = self.shared.intent.read().map(Intent::from_words);
         let active = self.active.as_ref().expect("active graph").stamp;
@@ -1399,6 +1441,11 @@ impl AudioEndpoint {
             self.count_in.cancel();
             self.playing = false;
         }
+
+        self.click.sync(
+            active.generation,
+            !self.playing && !self.count_in.is_active(),
+        );
 
         for _ in 0..requests {
             let Some(request) = self
@@ -1559,6 +1606,14 @@ impl AudioEndpoint {
             return;
         }
 
+        if !playing
+            && !self.count_in.is_active()
+            && let Some(graph) = &self.active
+            && !graph.renderer.faulted()
+        {
+            self.click
+                .render(&graph.renderer, frames, cue.as_deref_mut());
+        }
         sanitize_and_measure(frames, peak);
         if let Some(cue) = cue {
             sanitize_and_measure(cue, &mut [0.0; 2]);

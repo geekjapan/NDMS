@@ -257,6 +257,13 @@ impl<'a> Candidate<'a> {
                 validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
                 set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
             }
+            MapTempoBoundary {
+                beat,
+                seconds,
+                sample_rate,
+            } => {
+                crate::curves::mapping::apply(self, *beat, *seconds, *sample_rate)?;
+            }
             SetProjectKey { key } => {
                 let transport = object(&mut self.manifest["transport"], "transport")?;
                 if let Some(key) = key {
@@ -266,12 +273,16 @@ impl<'a> Candidate<'a> {
                 }
             }
             SetTimeSignature { .. }
+            | SetMeterMarker { .. }
+            | DeleteMeterMarker { .. }
             | SetLoop { .. }
             | SetMetronome { .. }
+            | SetClickPattern { .. }
             | SetMasterVolume { .. }
             | SetMasterPan { .. }
             | SetPanLaw { .. }
             | SetSections { .. }
+            | SetGridAccents { .. }
             | SetTrackColor { .. }
             | SetPianoFold { .. }
             | SetGroupLink { .. } => crate::properties::apply(self, command)?,

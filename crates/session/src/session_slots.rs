@@ -140,6 +140,27 @@ pub(crate) fn add_prepared_audio(
     Ok(())
 }
 
+pub(crate) fn import_midi(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    scene: usize,
+    length: f64,
+    notes: Vec<Value>,
+) -> Result<(), SessionError> {
+    validate_slot_length(length)?;
+    let slot = Slot::resolve(edit, track, scene)?;
+    slot.require_kind(ClipKind::Midi)?;
+    if slot.index(edit)?.is_some() {
+        let index = slot.existing(edit)?;
+        let row = &mut edit.manifest["tracks"][slot.track][SLOTS][index];
+        row["lengthBeats"] = json!(length);
+        row["notes"] = json!(notes);
+    } else {
+        slot.insert(edit, json!({"lengthBeats": length, "notes": notes}))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Slot {
     pub(crate) track: usize,

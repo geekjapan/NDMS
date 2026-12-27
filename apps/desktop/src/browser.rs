@@ -15,6 +15,7 @@ use eframe::egui::{self, Context, Rect, Sense, Stroke, Ui, pos2, vec2};
 use ndms_import::{ImportJob, StagedImport};
 use ndms_session::{ProjectSession, Stamp, TrackId};
 
+use crate::midi_drop::{BrowserMidi, is_midi};
 use crate::theme;
 use audition::Audition;
 use library::{Entry, Preferences, Scan, normalize, scan, supported};
@@ -66,7 +67,7 @@ type RelinkJob =
 #[derive(Default, PartialEq)]
 enum Tab {
     #[default]
-    Samples,
+    Files,
     Presets,
     Settings,
 }
@@ -89,6 +90,7 @@ pub(crate) struct BrowserState {
     selected: Option<PathBuf>,
     tag_input: String,
     requests: Vec<Request>,
+    midi_open: Option<PathBuf>,
     pending: Option<Pending>,
     relink: Option<RelinkJob>,
     preview: Option<(PathBuf, StagedImport)>,
@@ -206,6 +208,14 @@ impl BrowserState {
         self.preferences.roots.iter().chain(&self.pack_roots)
     }
 
+    pub(crate) fn in_approved_folder(&self, path: &Path) -> bool {
+        self.roots().any(|root| path.starts_with(root))
+    }
+
+    pub(crate) fn take_midi_open(&mut self) -> Option<PathBuf> {
+        self.midi_open.take()
+    }
+
     fn prune_folders(&mut self) {
         let roots = self.roots().cloned().collect::<Vec<_>>();
         self.scans.retain(|(path, _)| roots.contains(path));
@@ -237,7 +247,7 @@ impl BrowserState {
         use crate::settings::Shortcut;
         use egui::{Key, Modifiers};
 
-        if self.tab != Tab::Samples || !ctx.memory(|memory| memory.has_focus(files_focus())) {
+        if self.tab != Tab::Files || !ctx.memory(|memory| memory.has_focus(files_focus())) {
             return;
         }
         self.files.key = ctx.input_mut(|input| {
@@ -307,6 +317,7 @@ impl BrowserState {
             )
         });
         self.pending = None;
+        self.midi_open = None;
         self.relink = None;
         self.audition = None;
         self.preview = None;
@@ -342,7 +353,7 @@ impl BrowserState {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_value(&mut self.tab, Tab::Samples, "Samples")
+                    .selectable_value(&mut self.tab, Tab::Files, "Files")
                     .clicked()
                 {
                     self.files.focus_list = true;
@@ -365,10 +376,10 @@ impl BrowserState {
                 };
             }
             match self.tab {
-                Tab::Samples => {
+                Tab::Files => {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.spacing_mut().interact_size.y = 20.0;
-                    self.show_samples(ui, session, selected_track, start_beat)
+                    self.show_files(ui, session, selected_track, start_beat)
                 }
                 Tab::Presets => {
                     self.dirty |= self.presets.show(
@@ -381,7 +392,7 @@ impl BrowserState {
                 Tab::Settings => self.show_settings(ui),
             }
         });
-        if self.tab == Tab::Samples
+        if self.tab == Tab::Files
             && ui.input(|input| {
                 input
                     .pointer
@@ -394,7 +405,9 @@ impl BrowserState {
                     .raw
                     .dropped_files
                     .iter()
-                    .filter_map(|file| file.path.clone())
+                    .filter_map(|file| file.path.as_ref())
+                    .filter(|path| !is_midi(path))
+                    .cloned()
                     .collect::<Vec<_>>()
             });
             if paths.len() == 1 {
@@ -412,7 +425,7 @@ impl BrowserState {
         }
     }
 
-    fn show_samples(
+    fn show_files(
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
@@ -475,14 +488,16 @@ impl BrowserState {
         } else {
             entries.iter().filter(|row| row.file.is_some()).count()
         };
-        ui.label(theme::secondary(if self.scans.is_empty() {
-            format!("{count} audio files")
+        let unit = if count == 1 { "file" } else { "files" };
+        let scanning = if self.scans.is_empty() {
+            ""
         } else {
-            format!("Scanning folders…  {count} audio files")
-        }));
+            "Scanning folders…  "
+        };
+        ui.label(theme::secondary(format!("{scanning}{count} {unit}")));
         if entries.is_empty() {
             ui.label(theme::secondary(if self.roots().next().is_none() {
-                "Add a local folder to browse audio."
+                "Add a local folder to browse audio and MIDI."
             } else {
                 "No matching files or folders."
             }));
@@ -538,7 +553,10 @@ impl BrowserState {
                 {
                     toggle = Some(row.path.to_owned());
                 }
-                Some(KeyAction::Audition) if row.file.is_some() => {
+                Some(KeyAction::Enter) if is_midi(row.path) => {
+                    insert = Some(row.path.to_owned());
+                }
+                Some(KeyAction::Audition) if row.file.is_some() && !is_midi(row.path) => {
                     audition = Some(row.path.to_owned())
                 }
                 _ => {}
@@ -628,7 +646,11 @@ impl BrowserState {
                             }
                         });
                         if let Some(entry) = row.file {
-                            response.dnd_set_drag_payload(BrowserAudio(entry.path.clone()));
+                            if is_midi(&entry.path) {
+                                response.dnd_set_drag_payload(BrowserMidi(entry.path.clone()));
+                            } else {
+                                response.dnd_set_drag_payload(BrowserAudio(entry.path.clone()));
+                            }
                             if response.double_clicked() {
                                 insert = Some(entry.path.clone());
                             }
@@ -702,10 +724,13 @@ impl BrowserState {
                 });
             }
         }
-        if let Some(path) = insert
-            && let Some(destination) = self.destination(session, selected_track, start_beat)
-        {
-            self.request_insert(path, destination.stamp, destination.track, destination.beat);
+        if let Some(path) = insert {
+            if is_midi(&path) {
+                self.midi_open = Some(path);
+            } else if let Some(destination) = self.destination(session, selected_track, start_beat)
+            {
+                self.request_insert(path, destination.stamp, destination.track, destination.beat);
+            }
         }
 
         if let Some(path) = self.selected.clone()
@@ -954,39 +979,45 @@ impl BrowserState {
         )
         .on_hover_text(path.display().to_string());
         ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::primary_button("Add to track")).clicked()
-                && let Some(destination) = self.destination(session, selected_track, start_beat)
-            {
-                self.request_insert(
-                    path.clone(),
-                    destination.stamp,
-                    destination.track,
-                    destination.beat,
-                );
-            }
-            if ui
-                .add_enabled(
-                    self.preferences.show_waveform != Some(false),
-                    theme::quiet_button("Waveform"),
-                )
-                .clicked()
-            {
-                self.requests.push(Request::Prepare {
-                    source: path.clone(),
-                    from_library: true,
-                    intent: Intent::Waveform,
-                });
-            }
-            if ui
-                .add(theme::quiet_button("Audition"))
-                .on_hover_text("Play up to six seconds through the system default output")
-                .clicked()
-            {
-                self.requests.push(Request::Prepare {
-                    source: path.clone(),
-                    from_library: true,
-                    intent: Intent::Audition,
-                });
+            if is_midi(&path) {
+                if ui.add(theme::primary_button("Add MIDI track")).clicked() {
+                    self.midi_open = Some(path.clone());
+                }
+            } else {
+                if ui.add(theme::primary_button("Add to track")).clicked()
+                    && let Some(destination) = self.destination(session, selected_track, start_beat)
+                {
+                    self.request_insert(
+                        path.clone(),
+                        destination.stamp,
+                        destination.track,
+                        destination.beat,
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        self.preferences.show_waveform != Some(false),
+                        theme::quiet_button("Waveform"),
+                    )
+                    .clicked()
+                {
+                    self.requests.push(Request::Prepare {
+                        source: path.clone(),
+                        from_library: true,
+                        intent: Intent::Waveform,
+                    });
+                }
+                if ui
+                    .add(theme::quiet_button("Audition"))
+                    .on_hover_text("Play up to six seconds through the system default output")
+                    .clicked()
+                {
+                    self.requests.push(Request::Prepare {
+                        source: path.clone(),
+                        from_library: true,
+                        intent: Intent::Audition,
+                    });
+                }
             }
             let position = self
                 .preferences
@@ -1774,7 +1805,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
         );
-        for tab in [Tab::Samples, Tab::Presets, Tab::Settings] {
+        for tab in [Tab::Files, Tab::Presets, Tab::Settings] {
             browser.tab = tab;
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(280.0, 450.0));
             let _ = ctx.run(
