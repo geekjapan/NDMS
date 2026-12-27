@@ -661,3 +661,124 @@ pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_project::ProjectDocument;
+
+    #[test]
+    fn instrument_replacement_keeps_track_links_and_is_one_authorized_edit() {
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([
+            {"type":1,"name":"Instrument","volume":0.7,
+             "instrument":{"kind":4,"bypassed":true},
+             "midiClips":[{"start":1,"length":4,"notes":[]}],
+             "devices":[{"builtinKind":4}],
+             "midiEffects":[{"kind":0,"ccDestDevice":-1,"ccDestParam":3}],
+             "automation":[{"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]},
+                           {"target":2,"deviceIndex":-100000,"chain":0,"slot":0,"paramIndex":0,"points":[]}],
+             "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":1}]},
+            {"type":0,"cvLinks":[{"targetTrack":0,"targetKind":1,"device":-1}]},
+            {"type":1,"instrument":{"kind":6,"pluginId":"synthetic"}},
+            {"type":1,"instrument":{"kind":20}}
+        ]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let before = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        let audio = session.track_id(1).unwrap();
+        let hosted = session.track_id(2).unwrap();
+        let custom = session.track_id(3).unwrap();
+        let stamp = session.stamp();
+        let catalogs = LocalCatalogs::default();
+        let publications = Publications::default();
+        let toolsets = Toolsets::parse("instruments,arrangement").unwrap();
+        let prepare = |toolsets: &Toolsets, name: &str, arguments: Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                                 "params":{"name":name,"arguments":arguments}});
+            dispatch(
+                request.to_string().as_bytes(),
+                toolsets,
+                &publications,
+                false,
+                &catalogs,
+            )
+        };
+        let run = |session: &mut ProjectSession, request: Dispatch, observed| match request {
+            Dispatch::Reply(reply) => reply,
+            Dispatch::Project(call) => call.run(
+                session,
+                &mut TransportView {
+                    playing: true,
+                    position_beats: 0.0,
+                },
+                observed,
+                &catalogs,
+                48_000,
+                |_, _| panic!("instrument replacement must not grant transport access"),
+            ),
+            _ => panic!("expected a project call or an argument error"),
+        };
+        let replace = |arguments| prepare(&toolsets, "set_track_instrument", arguments);
+        let args = |track, kind| json!({"trackId":track,"kind":kind});
+
+        let disabled = prepare(
+            &Toolsets::parse("core").unwrap(),
+            "set_track_instrument",
+            args(track, 1),
+        );
+        assert!(matches!(disabled, Dispatch::Reply(reply) if reply["error"].is_object()));
+        let bad = run(&mut session, replace(args(track, 1)), None);
+        assert_eq!(bad["result"]["isError"], true, "{bad}");
+        for invalid in [
+            args(track, 20),
+            args(track, -1),
+            args(track, i64::from(i32::MAX) + 1),
+            json!({"trackId":track,"kind":1.5}),
+            json!({"trackId":track}),
+            json!({"trackId":track,"kind":1,"outputUid":"synthetic"}),
+            args(audio, 1),
+            args(hosted, 1),
+        ] {
+            let rejected = run(&mut session, replace(invalid), Some(stamp));
+            assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(session.document().manifest(), &before);
+            assert!(!session.can_undo());
+        }
+
+        let reply = run(&mut session, replace(args(track, 1)), Some(stamp));
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(reply["result"]["content"][0]["text"], "true");
+        let mut expected = before.clone();
+        expected["tracks"][0]["instrument"] =
+            json!({"kind":1,"sampler":{"sample":"","rootNote":60,"loop":false,"params":[]}});
+        assert_eq!(session.document().manifest(), &expected);
+        let replaced = session.stamp();
+        let protected = run(&mut session, replace(args(custom, 1)), Some(replaced));
+        assert_eq!(protected["result"]["isError"], true, "{protected}");
+        assert_eq!(session.stamp(), replaced);
+        let stale = run(&mut session, replace(args(track, 19)), Some(stamp));
+        assert_eq!(stale["result"]["isError"], true, "{stale}");
+        assert_eq!(session.document().manifest(), &expected);
+
+        let undone = session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+        let redone = session.redo(undone).unwrap();
+        assert_eq!(session.document().manifest(), &expected);
+        let reply = run(&mut session, replace(args(track, 19)), Some(redone));
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["instrument"],
+            json!({"kind":19})
+        );
+        let routed = prepare(
+            &toolsets,
+            "set_external_midi",
+            json!({"trackId":track,"outputUid":"synthetic"}),
+        );
+        assert!(matches!(routed, Dispatch::Reply(reply) if reply["error"].is_object()));
+    }
+}

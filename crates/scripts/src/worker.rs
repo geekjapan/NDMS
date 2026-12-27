@@ -291,6 +291,14 @@ fn stage_edit<'js>(
         state.edits.push(edit);
         return id.into_js(&ctx);
     }
+    if let Edit::SetTrackInstrument { track_id, kind } = edit {
+        state
+            .project
+            .replace_track_instrument(track_id, kind)
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return true.into_js(&ctx);
+    }
     if let Some((track, _, root)) = edit
         .sample_root(&state.project)
         .map_err(|reason| state.reject(&ctx, reason))?
@@ -317,6 +325,16 @@ fn stage_edit<'js>(
         state.edits.push(edit);
         return ctx.json_parse(serialize(&result)?);
     }
+    stage_project_edit(ctx, state, edit)
+}
+
+// Keep the remaining edit handlers' frame off the parameter reply's QuickJS parse path.
+#[inline(never)]
+fn stage_project_edit<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    edit: Edit,
+) -> rquickjs::Result<Value<'js>> {
     let Staging {
         project,
         arrangement,
@@ -339,6 +357,13 @@ fn stage_edit<'js>(
         state.project.sidechains.device_edit(track_id, action);
         state.edits.push(edit);
         return ctx.json_parse(serialize(&result)?);
+    }
+    if let Some((_, reply)) = edit
+        .stage_device_move(&mut state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&reply)?);
     }
     if let Some((id, action)) = edit
         .automation_edit()
@@ -477,6 +502,7 @@ fn install_bridge<'js>(
                         | "set_macro_curve"
                         | "set_device_sidechain"
                         | "set_instrument_sidechain"
+                        | "move_device_to_track"
                 ) {
                 ctx.json_stringify_replacer(value, check_number)
                     .and_then(|value| value.map(|value| value.to_string()).transpose())

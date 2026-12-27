@@ -944,26 +944,30 @@ pub(super) fn edit(
                 }
                 _ => return Err("This built-in device kind is unavailable".into()),
             };
-            let mut commands = Vec::new();
-            let (index, result) = if kind == DeviceKind::Instrument {
+            let (command, result) = if kind == DeviceKind::Instrument {
                 if !node["instrument"]["pluginId"].is_null() {
                     return Err("Use the desktop to replace a hosted instrument".into());
                 }
-                if let Ok(device) = device(kind, 0) {
-                    commands.push(Command::RemoveDevice { device });
-                }
-                (0, json!(true))
+                (
+                    Command::ReplaceBuiltinInstrument {
+                        track,
+                        kind: builtin_kind as u32,
+                    },
+                    json!(true),
+                )
             } else {
                 let index = items(&node[chain(kind)]).len();
-                (index, json!(index))
+                (
+                    Command::InsertDevice {
+                        track,
+                        kind,
+                        builtin_kind,
+                        index,
+                    },
+                    json!(index),
+                )
             };
-            commands.push(Command::InsertDevice {
-                track,
-                kind,
-                builtin_kind,
-                index,
-            });
-            (commands, result)
+            (vec![command], result)
         }
         "remove_device" | "remove_midi_fx" => {
             let (kind, key) = if name == "remove_device" {

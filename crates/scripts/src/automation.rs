@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use ndms_session::{
-    AutomationBreakpoint, AutomationLaneKey, ProjectSession, TrackId,
+    AutomationBreakpoint, AutomationLaneKey, DeviceKind, ProjectSession, TrackId,
     rack_layout::{RackAddress, automation_address, set_automation_address},
 };
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,92 @@ impl AutomationView {
                 false
             }
         });
+    }
+
+    pub(crate) fn transfer(
+        &mut self,
+        kind: DeviceKind,
+        (source, from): (u32, usize),
+        (target, to): (u32, usize),
+        copy: bool,
+    ) -> Result<(), &'static str> {
+        let family = match kind {
+            DeviceKind::Audio => ndms_session::rack_layout::GroupFamily::Effect,
+            DeviceKind::Midi => ndms_session::rack_layout::GroupFamily::Midi,
+            DeviceKind::Instrument => return Err("instrument transfers are unavailable"),
+        };
+        let flat = |AutomationLaneKey(target, index, _)| {
+            let index = usize::try_from(index).ok()?;
+            matches!(
+                (kind, target),
+                (DeviceKind::Audio, 2 | 3) | (DeviceKind::Midi, 4)
+            )
+            .then_some(index)
+        };
+        let guard = |owner: &Owner, first| {
+            for lane in &owner.lanes {
+                let affected = if let Some([target, index, param, chain, slot]) = lane.hidden {
+                    automation_address(&serde_json::json!({
+                        "target": target, "deviceIndex": index, "paramIndex": param,
+                        "chain": chain, "slot": slot,
+                    }))
+                    .is_some_and(|address| address.family == family && address.index >= first)
+                } else {
+                    lane.key.and_then(flat).is_some_and(|index| index >= first)
+                };
+                if affected && (lane.hidden.is_some() || lane.concealed || lane.points.is_none()) {
+                    return Err("device transfer would affect hidden automation");
+                }
+            }
+            Ok(())
+        };
+        guard(self.owner(target)?, to)?;
+        let mut lanes = Vec::new();
+        let mut overrides = Vec::new();
+        if !copy {
+            guard(self.owner(source)?, from)?;
+            let owner = self
+                .owners
+                .get_mut(&source)
+                .and_then(Option::as_mut)
+                .unwrap();
+            let mut extract = |key: &mut AutomationLaneKey| {
+                let Some(index) = flat(*key) else {
+                    return false;
+                };
+                if index == from {
+                    key.1 = to as i64;
+                    true
+                } else {
+                    key.1 -= i64::from(index > from);
+                    false
+                }
+            };
+            lanes.extend(
+                owner
+                    .lanes
+                    .extract_if(.., |lane| lane.key.as_mut().is_some_and(&mut extract)),
+            );
+            overrides.extend(owner.overridden.extract_if(.., extract));
+        }
+        let owner = self
+            .owners
+            .get_mut(&target)
+            .and_then(Option::as_mut)
+            .unwrap();
+        for key in owner
+            .lanes
+            .iter_mut()
+            .filter_map(|lane| lane.key.as_mut())
+            .chain(&mut owner.overridden)
+        {
+            if flat(*key).is_some_and(|index| index >= to) {
+                key.1 += 1;
+            }
+        }
+        owner.lanes.extend(lanes);
+        owner.overridden.extend(overrides);
+        Ok(())
     }
 
     pub(crate) fn invalidate_tracks(&mut self) {

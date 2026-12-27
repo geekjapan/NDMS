@@ -475,6 +475,19 @@ fn parent_interrupts_live_worker_and_next_run_recovers() {
 }
 
 #[test]
+fn worker_reports_stack_limit_for_recursive_tool() {
+    let host = host();
+    let session = session();
+    let script = "tool({run() { return (function again() { return again(); })(); }});";
+    host.approve(Fingerprint::of(script).unwrap());
+    let run = host.prepare(&session, script, json!({})).unwrap();
+    assert!(matches!(
+        host.execute(run, &Cancellation::default()),
+        Err(ScriptError::Rejected(reason)) if reason.contains("Maximum call stack size exceeded")
+    ));
+}
+
+#[test]
 fn worker_exposes_no_io_or_native_module_api() {
     let host = host();
     let mut session = session();

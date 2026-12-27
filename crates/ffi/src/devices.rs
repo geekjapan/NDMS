@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::state::{Engine, MASTER_TRACK_ID};
 use crate::track_instrument::external_midi::{EXTERNAL_KIND, unrouted_instrument};
-use crate::tracks::identity::{Edit, List, structural_manifest, with_edit};
+use crate::tracks::identity::{Edit, List};
 use crate::{NotaEngine, NotaResult, access, change};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -680,98 +680,47 @@ const INSTRUMENT_NAMES: [&str; 21] = [
 ];
 
 fn instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), NotaResult> {
-    with_edit(
-        engine,
-        |engine| set_instrument(engine, track, kind),
-        |ids, _| ids.replace_instrument(track, None),
-    )
-}
-
-fn set_instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), NotaResult> {
-    let node = node_index(engine, track).ok_or(NotaResult::Unknown)?;
-    if node.read(engine.document().manifest())["type"].as_i64() != Some(1) {
+    let source = engine.track_index(track).ok_or(NotaResult::Unknown)?;
+    let manifest = engine.document().manifest();
+    let old = &manifest["tracks"][source];
+    if old["type"].as_i64() != Some(1) {
         return Err(NotaResult::Unknown);
     }
-    if kind == -2 && device(node.read(engine.document().manifest()), -1).is_none() {
+    if kind == -2 && device(old, -1).is_none() {
         return Err(NotaResult::Unknown);
     }
-    if matches!(kind, 3 | 4) {
-        let rack_kind = if kind == 3 {
-            ndms_racks::RackKind::Instrument
-        } else {
-            ndms_racks::RackKind::Drum
-        };
-        let rack = ndms_racks::RackState::empty(rack_kind);
-        return engine.edit_document(true, |doc| {
-            let (doc, reference) = stage_rack(doc, &rack)?;
-            let mut manifest = doc.manifest().clone();
-            replace_instrument(&mut manifest, node, json!({"kind":kind,"state":reference}));
-            Ok((
-                doc.with_manifest(manifest)
-                    .map_err(|_| NotaResult::InvalidArg)?,
-                (),
-            ))
-        });
-    }
-    if !matches!(kind, -2 | EXTERNAL_KIND | 20)
+    if !matches!(kind, -2 | 3 | 4 | EXTERNAL_KIND | 20)
         && !ndms_instruments::REGISTRATIONS
             .iter()
             .any(|registration| registration.kind == kind)
     {
         return Err(NotaResult::Unknown);
     }
-    structural_manifest(engine, |manifest| {
+    engine.edit_instrument_replacement(track, |document| {
+        let mut document = document.clone();
         let instrument = match kind {
+            3 | 4 => {
+                let rack = ndms_racks::RackState::empty(if kind == 3 {
+                    ndms_racks::RackKind::Instrument
+                } else {
+                    ndms_racks::RackKind::Drum
+                });
+                let (staged, reference) = stage_rack(&document, &rack)?;
+                document = staged;
+                json!({"kind":kind,"state":reference})
+            }
             1 => json!({"kind":1,"sampler":{"sample":"","rootNote":60,"loop":false,"params":[]}}),
             EXTERNAL_KIND => unrouted_instrument(),
             20 => crate::custom::empty_row(ndms_custom::Kind::Instrument),
             _ => json!({"kind":kind}),
         };
-        replace_instrument(manifest, node, instrument);
-        Ok(())
+        let mut manifest = document.manifest().clone();
+        ndms_session::replace_instrument_row(&mut manifest, source, instrument)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        document
+            .with_manifest(manifest)
+            .map_err(|_| NotaResult::InvalidArg)
     })
-}
-
-fn replace_instrument(manifest: &mut Value, node: Node, instrument: Value) {
-    if let Node::Track(source) = node {
-        let retire = |bus: &mut Value| {
-            let mark = |row: &mut Value, from, part| {
-                if row[from].as_u64() == Some(source as u64) && row[part].as_u64().is_some() {
-                    row[part] = json!(-2);
-                }
-            };
-            if let Some(instrument) = bus.get_mut("instrument") {
-                mark(instrument, "sidechainSource", "sidechainPart");
-            }
-            if let Some(effects) = bus.get_mut("devices").and_then(Value::as_array_mut) {
-                for effect in effects {
-                    mark(effect, "sidechainSource", "sidechainPart");
-                }
-            }
-            if let Some(routes) = bus
-                .get_mut("nestedSidechains")
-                .and_then(Value::as_array_mut)
-            {
-                for route in routes {
-                    mark(route, "source", "part");
-                }
-            }
-        };
-        if let Some(tracks) = manifest["tracks"].as_array_mut() {
-            tracks.iter_mut().for_each(retire);
-        }
-        if let Some(master) = manifest.get_mut("master") {
-            retire(master);
-        }
-    }
-    let track = node.get_mut(manifest);
-    track["instrument"] = instrument;
-    if let Some(lanes) = track.get_mut("automation").and_then(Value::as_array_mut) {
-        lanes.retain(|lane| {
-            lane["deviceIndex"].as_i64() != Some(-1)
-                || !matches!(lane["target"].as_i64(), Some(2 | 3))
-        });
-    }
 }
 
 #[unsafe(no_mangle)]

@@ -5,6 +5,7 @@ mod automation;
 mod bundle;
 mod controller;
 mod declaration;
+mod device_move;
 mod effect_rack;
 mod exchange;
 mod insert_macros;
@@ -34,6 +35,7 @@ pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter}
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
 mod track_inputs;
+mod track_instrument;
 mod track_order;
 mod twin;
 mod wire;
@@ -462,7 +464,8 @@ impl ScriptHost {
             view.capture_devices(
                 track,
                 &mut device_budget,
-                session.document(),
+                session,
+                id,
                 &mut parameter_budget,
             );
             view.capture_insert_racks(session, id, &mut rack_budget);
@@ -722,12 +725,25 @@ impl ScriptHost {
                     kind,
                     root,
                 });
+            } else if let wire::Edit::SetTrackInstrument { track_id, kind } = edit {
+                project
+                    .replace_track_instrument(track_id, kind)
+                    .map_err(ScriptError::Input)?;
+                commands.push(Command::ReplaceBuiltinInstrument {
+                    track: track_order::resolve_track(&ids, track_id)?,
+                    kind,
+                });
             } else if let Some((track_id, action)) = edit.device_edit() {
                 project
                     .stage_device_edit(track_id, action)
                     .map_err(ScriptError::Input)?;
                 project.sidechains.device_edit(track_id, action);
                 commands.push(edit.command(&ids)?);
+            } else if let Some((transfer, _)) = edit
+                .stage_device_move(&mut project)
+                .map_err(ScriptError::Input)?
+            {
+                commands.push(transfer.command(&ids)?);
             } else if let Some((id, action)) = edit.automation_edit().map_err(ScriptError::Input)? {
                 let action =
                     action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;
@@ -798,7 +814,11 @@ impl ScriptHost {
                 change
                     .stage(&mut project, id, matches!(run.request.mode, RunMode::Run))
                     .map_err(ScriptError::Input)?;
-                commands.push(change.command(track_order::resolve_track(&ids, id)?));
+                commands.push(
+                    change.command(track_order::resolve_track(&ids, id)?, |source| {
+                        track_order::resolve_track(&ids, source)
+                    })?,
+                );
             } else if let Some((track_id, edit)) = edit
                 .stage_track_rack(&mut project)
                 .map_err(ScriptError::Input)?

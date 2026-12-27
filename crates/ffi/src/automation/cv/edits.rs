@@ -502,3 +502,122 @@ pub unsafe extern "C" fn nota_routing_set_cv(
         }
     })
 }
+
+#[cfg(test)]
+mod instrument_replacement_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_instrument_keeps_indexed_automation_and_cv() {
+        use crate::{
+            automation::{
+                NotaAutomationPoint,
+                cv::{nota_routing_cv_id, nota_track_cv_link_count},
+                modulation::nota_track_add_modulator,
+                nota_track_add_automation_lane, nota_track_automation_get_points,
+                nota_track_automation_lane_count, nota_track_automation_set_points,
+            },
+            devices::{
+                nota_track_add_builtin_device, nota_track_clear_instrument,
+                nota_track_instrument_kind, nota_track_set_builtin_instrument,
+            },
+            history::{
+                nota_engine_can_undo, nota_engine_clear_undo_history, nota_engine_redo,
+                nota_engine_undo,
+            },
+            nota_engine_create, nota_engine_destroy,
+            track_instrument::nota_engine_add_empty_instrument_track,
+            tracks::nota_track_instrument_id,
+        };
+
+        let engine = nota_engine_create();
+        let track = nota_engine_add_empty_instrument_track(engine);
+        let owner = crate::nota_engine_add_audio_track(engine);
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, track, 0),
+            NotaResult::Ok
+        );
+        let original = nota_track_instrument_id(engine, track);
+        let lane = nota_track_add_automation_lane(engine, track, 3, -1, 0);
+        assert_eq!(lane, 0);
+        let point = NotaAutomationPoint {
+            beat: 1.0,
+            value: 0.4,
+            curve: 0.0,
+        };
+        assert_eq!(
+            unsafe { nota_track_automation_set_points(engine, track, lane, &point, 1) },
+            NotaResult::Ok
+        );
+        let modulator = nota_track_add_modulator(engine, owner, 0);
+        assert_eq!(
+            nota_track_add_cv_link_to_target(engine, owner, modulator, 1, track, -1, 0),
+            0
+        );
+        let route = nota_routing_cv_id(engine, owner, 0);
+        assert!(route > 0);
+        assert_eq!(nota_track_add_builtin_device(engine, owner, 0), 0);
+        assert_eq!(nota_track_add_cv_link(engine, owner, modulator, 0, 0), 1);
+        let effect_route = nota_routing_cv_id(engine, owner, 1);
+        assert!(effect_route > 0);
+        nota_engine_clear_undo_history(engine);
+
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, track, 999),
+            NotaResult::Unknown
+        );
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, owner, 0),
+            NotaResult::Unknown
+        );
+        assert_eq!(nota_engine_can_undo(engine), 0);
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, track, 0),
+            NotaResult::Ok
+        );
+        let fresh = nota_track_instrument_id(engine, track);
+        assert!(fresh > 0 && fresh != original);
+        assert_eq!(nota_track_automation_lane_count(engine, track), 1);
+        assert_eq!(nota_routing_cv_id(engine, owner, 0), route);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert_eq!(nota_track_instrument_id(engine, track), original);
+        assert_eq!(nota_engine_can_undo(engine), 0);
+        assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+        assert_eq!(nota_track_instrument_id(engine, track), fresh);
+
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, track, 18),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_instrument_kind(engine, track), 18);
+        let mut actual = NotaAutomationPoint {
+            beat: 0.0,
+            value: 0.0,
+            curve: 0.0,
+        };
+        assert_eq!(
+            unsafe { nota_track_automation_get_points(engine, track, lane, &mut actual, 1) },
+            1
+        );
+        assert_eq!(
+            (actual.beat, actual.value, actual.curve),
+            (point.beat, point.value, point.curve)
+        );
+        assert_eq!(nota_routing_cv_id(engine, owner, 0), route);
+
+        assert_eq!(nota_track_clear_instrument(engine, track), NotaResult::Ok);
+        assert_eq!(nota_track_automation_lane_count(engine, track), 0);
+        assert_eq!(nota_track_cv_link_count(engine, owner), 1);
+        assert_eq!(nota_routing_cv_id(engine, owner, 0), effect_route);
+        assert_eq!(
+            nota_track_clear_instrument(engine, track),
+            NotaResult::Unknown
+        );
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert_eq!(nota_track_instrument_kind(engine, track), 18);
+        assert_eq!(nota_track_automation_lane_count(engine, track), 1);
+        assert_eq!(nota_routing_cv_id(engine, owner, 0), route);
+        assert_eq!(nota_routing_cv_id(engine, owner, 1), effect_route);
+        nota_engine_destroy(engine);
+    }
+}

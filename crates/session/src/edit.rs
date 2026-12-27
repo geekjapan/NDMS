@@ -570,6 +570,7 @@ impl<'a> Candidate<'a> {
                 depth,
             } => crate::studio::set_cv_depth(self, *owner, *index, *expected, *depth)?,
             EditBuiltinDevice { .. }
+            | ReplaceBuiltinInstrument { .. }
             | InsertDevice { .. }
             | MoveDevice { .. }
             | MoveDeviceToTrack { .. }

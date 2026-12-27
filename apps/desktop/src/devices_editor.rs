@@ -20,6 +20,9 @@ mod parameters;
 ))]
 mod plugins;
 mod racks;
+#[cfg(test)]
+#[path = "devices_editor/replacement_tests.rs"]
+mod replacement_tests;
 mod window;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
@@ -59,6 +62,7 @@ pub(crate) struct DeviceEditor {
     selected: Option<DeviceId>,
     location: window::EditorLocation,
     compare: Compare,
+    instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
     instrument_values: Option<InstrumentValues>,
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
@@ -165,6 +169,7 @@ impl DeviceEditor {
     pub(crate) fn reset_project(&mut self) {
         self.clear_compare();
         self.selected = None;
+        self.instrument_menu = None;
         self.close_window();
     }
 
@@ -367,6 +372,55 @@ impl DeviceEditor {
         self.show_chain(ui, session, selected_track, commands, None);
     }
 
+    fn choose_instrument(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: TrackId,
+        index: usize,
+    ) -> Option<Command> {
+        let stamp = session.stamp();
+        if !self
+            .instrument_menu
+            .is_some_and(|(cached, owner, _)| cached == stamp && owner == track)
+        {
+            self.instrument_menu = Some((stamp, track, instrument_menu(session, track, index)));
+        }
+        let (_, _, menu) = self.instrument_menu?;
+        let menu = menu?;
+        let (label, current, custom) = match menu {
+            InstrumentMenu::Insert => ("Choose instrument", None, true),
+            InstrumentMenu::Choose { custom } => ("Choose instrument", Some(0), custom),
+            InstrumentMenu::Replace { current } => ("Replace instrument", Some(current), false),
+        };
+        let kind = device_picker(
+            ui,
+            label,
+            available_devices(DeviceKind::Instrument)
+                .into_iter()
+                .filter(|(kind, _)| {
+                    !matches!(menu, InstrumentMenu::Replace { current } if *kind == current)
+                        && (*kind != 20 || custom)
+                }),
+        )?;
+        if current == Some(kind) {
+            return None;
+        }
+        Some(if current.is_some() && kind != 20 {
+            Command::ReplaceBuiltinInstrument {
+                track,
+                kind: kind as u32,
+            }
+        } else {
+            Command::InsertDevice {
+                track,
+                kind: DeviceKind::Instrument,
+                builtin_kind: kind,
+                index: 0,
+            }
+        })
+    }
+
     fn show_chain(
         &mut self,
         ui: &mut Ui,
@@ -396,22 +450,26 @@ impl DeviceEditor {
                         continue;
                     }
                     let values = stage_values(node, stage);
-                    let insert = stage != DeviceKind::Instrument
-                        || values.is_empty()
-                        || pristine_instrument(&values[0]);
                     ui.push_id(stage_label(stage), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(theme::strong(stage_label(stage), 13.0));
-                            if insert && let Some(builtin_kind) = add_device(ui, stage) {
+                            let label = match stage {
+                                DeviceKind::Instrument => {
+                                    commands
+                                        .extend(self.choose_instrument(ui, session, track, index));
+                                    return;
+                                }
+                                DeviceKind::Midi => "Add MIDI effect",
+                                DeviceKind::Audio => "Add audio effect",
+                            };
+                            if let Some(builtin_kind) =
+                                device_picker(ui, label, available_devices(stage))
+                            {
                                 commands.push(Command::InsertDevice {
                                     track,
                                     kind: stage,
                                     builtin_kind,
-                                    index: if stage == DeviceKind::Instrument {
-                                        0
-                                    } else {
-                                        values.len()
-                                    },
+                                    index: values.len(),
                                 });
                             }
                         });
@@ -748,6 +806,72 @@ fn stage_values(track: &Value, stage: DeviceKind) -> &[Value] {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InstrumentMenu {
+    Insert,
+    Choose { custom: bool },
+    Replace { current: i32 },
+}
+
+fn instrument_menu(
+    session: &ProjectSession,
+    track: TrackId,
+    index: usize,
+) -> Option<InstrumentMenu> {
+    let manifest = session.document().manifest();
+    let node = &manifest["tracks"][index];
+    let instrument = &node["instrument"];
+    if (!node["frozenState"].is_null() && node["frozenState"] != "")
+        || !instrument["pluginId"].is_null()
+    {
+        return None;
+    }
+    if instrument.is_null() || instrument["kind"].as_i64() == Some(-2) {
+        return Some(InstrumentMenu::Insert);
+    }
+    let current = builtin_kind(DeviceKind::Instrument, instrument)?;
+    if !u32::try_from(current).is_ok_and(DeviceKind::supports_builtin_instrument) {
+        return None;
+    }
+    if pristine_instrument(instrument) {
+        let insert = Command::InsertDevice {
+            track,
+            kind: DeviceKind::Instrument,
+            builtin_kind: 20,
+            index: 0,
+        };
+        // Inserting Custom over the default Synth must leave all indexed controls intact.
+        let custom = session
+            .preview(session.stamp(), &[insert])
+            .is_ok_and(|preview| {
+                let after = preview.document().manifest();
+                manifest["master"] == after["master"]
+                    && array(&manifest["tracks"])
+                        .iter()
+                        .zip(array(&after["tracks"]))
+                        .enumerate()
+                        .all(|(position, (before, after))| {
+                            if position == index {
+                                before.as_object().is_some_and(|fields| {
+                                    fields.iter().all(|(key, value)| {
+                                        key == "instrument" || *value == after[key]
+                                    })
+                                })
+                            } else {
+                                before == after
+                            }
+                        })
+            });
+        return Some(InstrumentMenu::Choose { custom });
+    }
+    if matches!(current, 3 | 4) {
+        // The session checks nested devices and rack routes using the saved rack state.
+        let replace = Command::ReplaceBuiltinInstrument { track, kind: 0 };
+        session.preview(session.stamp(), &[replace]).ok()?;
+    }
+    Some(InstrumentMenu::Replace { current })
+}
+
 fn pristine_instrument(instrument: &Value) -> bool {
     instrument["kind"].as_i64() == Some(0)
         && instrument.as_object().is_some_and(|value| value.len() == 1)
@@ -905,16 +1029,15 @@ fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
     available
 }
 
-fn add_device(ui: &mut Ui, stage: DeviceKind) -> Option<i32> {
+fn device_picker(
+    ui: &mut Ui,
+    label: &str,
+    devices: impl IntoIterator<Item = (i32, &'static str)>,
+) -> Option<i32> {
     let mut selected = None;
-    let label = match stage {
-        DeviceKind::Midi => "Add MIDI effect",
-        DeviceKind::Instrument => "Choose instrument",
-        DeviceKind::Audio => "Add audio effect",
-    };
     ui.menu_button(label, |ui| {
         ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
-            for (kind, slug) in available_devices(stage) {
+            for (kind, slug) in devices {
                 if ui.button(device_name(slug)).clicked() {
                     selected = Some(kind);
                     ui.close();
@@ -1135,6 +1258,13 @@ mod tests {
     }
 
     pub(super) fn text_position(shapes: &[egui::epaint::ClippedShape], expected: &str) -> Pos2 {
+        find_text_position(shapes, expected).unwrap_or_else(|| panic!("missing text {expected:?}"))
+    }
+
+    pub(super) fn find_text_position(
+        shapes: &[egui::epaint::ClippedShape],
+        expected: &str,
+    ) -> Option<Pos2> {
         use egui::Shape;
 
         fn find(shape: &Shape, expected: &str) -> Option<Pos2> {
@@ -1147,10 +1277,7 @@ mod tests {
             }
         }
 
-        shapes
-            .iter()
-            .find_map(|shape| find(&shape.shape, expected))
-            .unwrap_or_else(|| panic!("missing text {expected:?}"))
+        shapes.iter().find_map(|shape| find(&shape.shape, expected))
     }
 
     pub(super) fn test_context() -> Context {

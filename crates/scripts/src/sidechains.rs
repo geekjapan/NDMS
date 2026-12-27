@@ -63,7 +63,7 @@ impl Key {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Effect {
     key: Key,
     accepts: bool,
@@ -269,6 +269,25 @@ impl Sidechains {
         }
     }
 
+    pub(crate) fn replace_instrument(&mut self, id: u32, kind: u32) {
+        for input in self.tracks.values_mut().chain(self.master.iter_mut()) {
+            for key in std::iter::once(&mut input.instrument)
+                .chain(input.effects.iter_mut().map(|effect| &mut effect.key))
+                .chain(input.nested.iter_mut().map(|(_, key)| key))
+            {
+                if key.source == Some(id) && key.part >= 0 {
+                    key.part = -2;
+                }
+            }
+        }
+        if let Some(input) = self.tracks.get_mut(&id) {
+            input.kind = i64::from(kind);
+            input.flux = kind == 11;
+            input.bypassed = false;
+            input.instrument = Key::whole(None);
+        }
+    }
+
     pub(crate) fn after_grouping(&mut self, track_id: u32) {
         self.stale = true;
         self.displaced.insert(track_id);
@@ -347,6 +366,93 @@ impl Sidechains {
             } => input.bypassed = bypassed,
             _ => {}
         }
+    }
+
+    pub(crate) fn transfer(
+        &mut self,
+        tracks: &[crate::project_view::Track],
+        kind: DeviceKind,
+        (source, from): (u32, usize),
+        (target, to): (u32, usize),
+        copy: bool,
+    ) -> Result<bool, &'static str> {
+        self.current()?;
+        if self.stale_sends {
+            return Err("device transfer requires unchanged send automation");
+        }
+        let host_slot = |host| match kind {
+            DeviceKind::Audio if host >= 0 => Some(host as usize),
+            DeviceKind::Midi if host <= -1000 && host > -100_000 => Some((-1000 - host) as usize),
+            _ => None,
+        };
+        let host_at = |index: usize| match kind {
+            DeviceKind::Midi => -1000 - index as i64,
+            _ => index as i64,
+        };
+        let source = self.tracks.get_mut(&source).ok_or("unknown trackId")?;
+        let mut effect = if kind == DeviceKind::Audio {
+            let effect = source
+                .effects
+                .get(from)
+                .ok_or("sidechain source device is unavailable")?;
+            Some(if copy {
+                effect.clone()
+            } else {
+                source.effects.remove(from)
+            })
+        } else {
+            None
+        };
+        let mut nested: Vec<_> = if copy {
+            source
+                .nested
+                .iter()
+                .filter(|(host, _)| *host == host_at(from))
+                .copied()
+                .collect()
+        } else {
+            source
+                .nested
+                .extract_if(.., |(host, _)| match host_slot(*host) {
+                    Some(index) if index == from => true,
+                    Some(index) if index > from => {
+                        *host = host_at(index - 1);
+                        false
+                    }
+                    _ => false,
+                })
+                .collect()
+        };
+        let mut cleared = false;
+        let mut clear = |key: &mut Key| {
+            cleared |= key.source == Some(target);
+            key.remove_source(target);
+        };
+        let destination = self
+            .tracks
+            .get_mut(&target)
+            .ok_or("unknown targetTrackId")?;
+        if let Some(ref mut effect) = effect {
+            clear(&mut effect.key);
+        }
+        if let Some(effect) = effect {
+            if to > destination.effects.len() {
+                return Err("sidechain destination device is unavailable");
+            }
+            destination.effects.insert(to, effect);
+        }
+        for (host, _) in &mut destination.nested {
+            if let Some(index) = host_slot(*host).filter(|&index| index >= to) {
+                *host = host_at(index + 1);
+            }
+        }
+        for (host, key) in &mut nested {
+            *host = host_at(to);
+            clear(key);
+        }
+        destination.nested.extend(nested);
+        self.validate_graph(tracks)?;
+        Ok(cleared)
     }
 
     pub(crate) fn device_parameters(

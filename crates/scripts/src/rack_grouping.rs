@@ -561,6 +561,7 @@ fn devices(chain: &mut DeviceChain) -> Result<&mut Vec<Device>, &'static str> {
 
 fn new_device(family: DeviceKind, kind: i32) -> Device {
     Device {
+        id: None,
         kind,
         hosted: false,
         name: None,
@@ -593,6 +594,7 @@ fn take_run(
 }
 
 fn restored(mut device: Device, family: DeviceKind) -> Device {
+    device.id = None;
     device.name = None;
     if family == DeviceKind::Instrument && device.kind == 1 {
         device.parameters = None;

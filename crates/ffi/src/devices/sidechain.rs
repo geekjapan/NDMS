@@ -259,6 +259,64 @@ pub extern "C" fn nota_sidechain_route_in_use(
 }
 
 #[test]
+fn a_fresh_instrument_never_inherits_its_predecessors_sidechain_part_ids() {
+    use crate::{
+        devices::{nota_track_add_builtin_device, nota_track_set_builtin_instrument},
+        history::{nota_engine_redo, nota_engine_undo},
+        nota_engine_add_audio_track, nota_engine_create, nota_engine_destroy,
+        track_instrument::nota_engine_add_empty_instrument_track,
+    };
+
+    let engine = nota_engine_create();
+    let source = nota_engine_add_empty_instrument_track(engine);
+    let listener = nota_engine_add_audio_track(engine);
+    assert_eq!(
+        nota_track_set_builtin_instrument(engine, source, 12),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_track_add_builtin_device(engine, listener, 1), 0);
+    assert_eq!(
+        nota_device_set_sidechain_key(engine, listener, 0, source, 7),
+        0
+    );
+    let check = |expected_part| {
+        let (mut actual_source, mut part) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                nota_device_sidechain_key(engine, listener, 0, &mut actual_source, &mut part)
+            },
+            0
+        );
+        assert_eq!((actual_source, part), (source, expected_part));
+        assert_eq!(
+            nota_sidechain_route_in_use(engine, source, 7),
+            i32::from(expected_part == 7)
+        );
+        let mut block = [0.0; 256];
+        assert_eq!(
+            unsafe {
+                crate::nota_engine_render_offline_at(engine, block.as_mut_ptr(), 128, 48_000.0)
+            },
+            NotaResult::Ok
+        );
+    };
+    for kind in [12, 0] {
+        check(7);
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, source, kind),
+            NotaResult::Ok
+        );
+        check(-2);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        check(7);
+        assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+        check(-2);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+    }
+    nota_engine_destroy(engine);
+}
+
+#[test]
 fn midi_key_change_chases_held_notes_through_the_arpeggiator() {
     use crate::{
         devices::{

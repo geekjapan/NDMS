@@ -360,3 +360,61 @@ pub unsafe extern "C" fn nota_routing_sidechain(
         1
     })
 }
+
+#[test]
+fn replacing_a_rack_with_a_part_route_rejects_the_missing_destination() {
+    use crate::{
+        devices::{nota_track_clear_instrument, nota_track_set_builtin_instrument},
+        history::{nota_engine_can_undo, nota_engine_clear_undo_history, nota_engine_undo},
+        nota_engine_create, nota_engine_destroy,
+        rack::{nota_rack_add_chain, nota_rack_add_chain_device, nota_rack_chain_device_count},
+        track_instrument::nota_engine_add_empty_instrument_track,
+        tracks::nota_track_instrument_id,
+    };
+
+    let engine = nota_engine_create();
+    let source = nota_engine_add_empty_instrument_track(engine);
+    let rack = nota_engine_add_empty_instrument_track(engine);
+    assert_eq!(
+        nota_track_set_builtin_instrument(engine, source, 12),
+        NotaResult::Ok
+    );
+    assert_eq!(
+        nota_track_set_builtin_instrument(engine, rack, 3),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_rack_add_chain(engine, rack, 0), 0);
+    assert_eq!(nota_rack_add_chain_device(engine, rack, 0, 1), 0);
+    assert_eq!(
+        nota_routing_set_sidechain(engine, rack, -1, 0, 1, 0, source, 7, 0, 0., 1.),
+        0
+    );
+    let original = nota_track_instrument_id(engine, rack);
+    nota_engine_clear_undo_history(engine);
+    let render = || {
+        let mut block = [0.0; 256];
+        assert_eq!(
+            unsafe {
+                crate::nota_engine_render_offline_at(engine, block.as_mut_ptr(), 128, 48_000.0)
+            },
+            NotaResult::Ok
+        );
+    };
+    render();
+    for kind in [3, 0] {
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, rack, kind),
+            NotaResult::InvalidArg
+        );
+        assert_eq!(nota_track_instrument_id(engine, rack), original);
+        assert_eq!(nota_rack_chain_device_count(engine, rack, 0), 1);
+        assert_eq!(nota_engine_can_undo(engine), 0);
+        render();
+    }
+    assert_eq!(nota_track_clear_instrument(engine, rack), NotaResult::Ok);
+    render();
+    assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+    assert_eq!(nota_track_instrument_id(engine, rack), original);
+    render();
+    nota_engine_destroy(engine);
+}

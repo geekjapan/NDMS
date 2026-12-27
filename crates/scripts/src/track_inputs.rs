@@ -7,10 +7,10 @@ use serde_json::Value;
 #[cfg(feature = "worker")]
 use serde_json::json;
 
-use crate::{project_view::ProjectView, wire::Edit};
+use crate::{ScriptError, project_view::ProjectView, wire::Edit};
 
-#[derive(Deserialize, Serialize)]
-enum RecordSource {
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum RecordSource {
     Hardware,
     Master,
     Track(u32),
@@ -84,6 +84,7 @@ impl TrackInputs {
 }
 
 pub(crate) enum InputChange {
+    Source(RecordSource),
     Hardware { first: u16, width: u8 },
     Midi(u16),
     MonitorOff,
@@ -93,6 +94,17 @@ pub(crate) enum InputChange {
 impl InputChange {
     pub(crate) fn from_edit(edit: &Edit) -> Result<Option<(u32, Self)>, &'static str> {
         let (id, change) = match *edit {
+            Edit::SetRecordInput { track_id, source } => {
+                let source = match source {
+                    -1 => RecordSource::Master,
+                    0 => RecordSource::Hardware,
+                    1.. => RecordSource::Track(
+                        u32::try_from(source).map_err(|_| "invalid recording source")?,
+                    ),
+                    _ => return Err("invalid recording source"),
+                };
+                (track_id, Self::Source(source))
+            }
             Edit::SetTrackInput {
                 track_id,
                 first,
@@ -158,6 +170,14 @@ impl InputChange {
         if !local_change {
             return Err("track input edits require a local change tool run");
         }
+        if let Self::Source(RecordSource::Track(source)) = *self {
+            if source == id {
+                return Err("recording input cannot route to itself");
+            }
+            if !project.tracks.iter().any(|track| track.id == source) {
+                return Err("unknown recording source trackId");
+            }
+        }
         let track = project
             .tracks
             .iter_mut()
@@ -165,6 +185,14 @@ impl InputChange {
             .ok_or("unknown trackId")?;
         let inputs = &mut track.inputs;
         match *self {
+            Self::Source(source) => {
+                if track.kind != "audio" || inputs.armed || inputs.monitor {
+                    return Err(
+                        "recording source changes require an unarmed, unmonitored audio track",
+                    );
+                }
+                inputs.source = source;
+            }
             Self::Hardware { first, width } => {
                 if track.kind != "audio"
                     || !matches!(inputs.source, RecordSource::Hardware)
@@ -197,8 +225,25 @@ impl InputChange {
         Ok(())
     }
 
-    pub(crate) fn command(self, track: TrackId) -> Command {
-        match self {
+    pub(crate) fn command(
+        self,
+        track: TrackId,
+        resolve_source: impl FnOnce(u32) -> Result<TrackId, ScriptError>,
+    ) -> Result<Command, ScriptError> {
+        Ok(match self {
+            Self::Source(source) => Command::SetTrackRecordInput {
+                track,
+                input: match source {
+                    RecordSource::Hardware => RecordInput::SavedHardware,
+                    RecordSource::Master => RecordInput::Master,
+                    RecordSource::Track(id) => RecordInput::Track {
+                        track: resolve_source(id)?,
+                    },
+                    RecordSource::Unknown => {
+                        return Err(ScriptError::Input("invalid recording source"));
+                    }
+                },
+            },
             Self::Hardware { first, width } => Command::SetTrackRecordInput {
                 track,
                 input: RecordInput::Hardware { first, width },
@@ -215,7 +260,7 @@ impl InputChange {
                 track,
                 value: false,
             },
-        }
+        })
     }
 }
 
@@ -279,6 +324,14 @@ pub(crate) fn describe(name: &str, tool: &mut Value) {
             "Read the saved All inputs channel. Port-specific routes are withheld and reported with a null channel. Live connection status is reported as false."
         }
         "get_track_monitor" => "Read the saved track input-monitor flag.",
+        "set_record_input" => {
+            properties["source"]["minimum"] = json!(-1);
+            properties["source"]["maximum"] = json!(u32::MAX);
+            properties["source"]["description"] = json!(
+                "-1 selects master, 0 selects saved hardware channels, and a positive ID selects another track."
+            );
+            "Change the saved recording source on an unarmed, unmonitored audio track. Local tool runs only."
+        }
         "set_track_input" => {
             "Change the saved audio channel selection on an unarmed, unmonitored audio track already using hardware input. Local tool runs only."
         }

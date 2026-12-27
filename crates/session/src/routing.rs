@@ -318,6 +318,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     }
                     0
                 }
+                RecordInput::SavedHardware => 0,
                 RecordInput::Master => -1,
                 RecordInput::Track { track: source } => {
                     if source == track {
@@ -334,7 +335,8 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     "audio input requires audio track",
                 ));
             }
-            if node["recordInput"].as_i64().unwrap_or(0) != source {
+            let saved = &node["recordInput"];
+            if saved.as_i64() != Some(source) && !(source == 0 && saved.is_null()) {
                 object(node, "track")?.insert("recordInput".into(), json!(source));
             }
             if let RecordInput::Hardware { first, width } = input {

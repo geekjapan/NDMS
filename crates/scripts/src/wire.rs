@@ -85,6 +85,11 @@ pub(crate) struct DeviceAddress {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    SetTrackInstrument {
+        track_id: u32,
+        #[serde(deserialize_with = "builtin_instrument_kind")]
+        kind: u32,
+    },
     GroupDevices {
         track_id: u32,
         #[serde(default)]
@@ -421,6 +426,10 @@ pub(crate) enum Edit {
         first: u16,
         width: u8,
     },
+    SetRecordInput {
+        track_id: u32,
+        source: i64,
+    },
     SetInputChannels {
         track_id: u32,
         channels: u8,
@@ -511,6 +520,20 @@ pub(crate) enum Edit {
         track_id: u32,
         from_index: usize,
         to_index: usize,
+    },
+    MoveDeviceToTrack {
+        track_id: u32,
+        chain: DeviceKind,
+        index: i32,
+        target_track_id: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "insertion_index"
+        )]
+        at_index: Option<i32>,
+        #[serde(default)]
+        copy: bool,
     },
     AddMidiFx {
         track_id: u32,
@@ -928,6 +951,12 @@ fn scene_index(index: i32) -> Result<usize, ScriptError> {
     usize::try_from(index).map_err(|_| ScriptError::Input("invalid scene index"))
 }
 
+fn insertion_index<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i32>, D::Error> {
+    i32::deserialize(deserializer).map(Some)
+}
+
 fn builtin_instrument_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<u32, D::Error> {
@@ -1069,6 +1098,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("add_audio_track", &[]),
     ("add_instrument_track", &["kind"]),
+    ("set_track_instrument", &["trackId", "kind"]),
     ("add_return_track", &[]),
     ("set_macro", &["trackId", "macro", "value"]),
     ("set_macro_name", &["trackId", "macro", "name"]),
@@ -1211,6 +1241,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_track_pan", &["trackId", "pan"]),
     ("set_track_mute", &["trackId", "mute"]),
     ("set_track_solo", &["trackId", "solo"]),
+    ("set_record_input", &["trackId", "source"]),
     ("set_track_input", &["trackId", "first", "width"]),
     ("set_input_channels", &["trackId", "channels"]),
     (
@@ -1239,6 +1270,17 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("set_device_bypass", &["trackId", "deviceIndex", "bypassed"]),
     ("move_device", &["trackId", "fromIndex", "toIndex"]),
+    (
+        "move_device_to_track",
+        &[
+            "trackId",
+            "chain",
+            "index",
+            "targetTrackId",
+            "atIndex",
+            "copy",
+        ],
+    ),
     (
         "set_midi_rack_chain_bypass",
         &["trackId", "midiIndex", "chain", "device", "bypassed"],
@@ -1542,6 +1584,7 @@ impl Edit {
             self,
             Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
+                | Self::SetTrackInstrument { .. }
                 | Self::Mosaic { .. }
                 | Self::GroupDevices { .. }
                 | Self::UngroupRack { .. }
@@ -1605,6 +1648,7 @@ impl Edit {
                 | Self::SetProjectKey { .. }
                 | Self::SetTimeSignature { .. }
                 | Self::SetMetronome { .. }
+                | Self::SetRecordInput { .. }
                 | Self::SetTrackInput { .. }
                 | Self::SetInputChannels { .. }
                 | Self::SetTrackMidiInput { .. }
@@ -1626,6 +1670,7 @@ impl Edit {
                 | Self::AddDevice { .. }
                 | Self::SetDeviceBypass { .. }
                 | Self::MoveDevice { .. }
+                | Self::MoveDeviceToTrack { .. }
                 | Self::SetMidiRackChainBypass { .. }
                 | Self::SetMidiRackChainMix { .. }
                 | Self::SetMidiRackChainName { .. }
@@ -1785,6 +1830,7 @@ impl Edit {
             });
         }
         Ok(match self {
+            Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
             Self::GroupDevices { .. } | Self::UngroupRack { .. } => {
                 return Err(ScriptError::Input("rack grouping requires a staged layout"));
             }
@@ -1823,7 +1869,9 @@ impl Edit {
             | Self::AddMidiFx { .. }
             | Self::RemoveMidiFx { .. }
             | Self::SetMidiFxBypass { .. } => unreachable!("handled device edit"),
-            Self::SetTrackInput { .. }
+            Self::MoveDeviceToTrack { .. } => unreachable!("handled device transfer"),
+            Self::SetRecordInput { .. }
+            | Self::SetTrackInput { .. }
             | Self::SetInputChannels { .. }
             | Self::SetTrackMidiInput { .. }
             | Self::SetTrackMonitor { .. }

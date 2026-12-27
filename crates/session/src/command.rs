@@ -166,6 +166,7 @@ pub enum TrackOutput {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecordInput {
     Hardware { first: u16, width: u8 },
+    SavedHardware,
     Master,
     Track { track: TrackId },
 }
@@ -768,6 +769,10 @@ pub enum Command {
     EditBuiltinDevice {
         track: TrackId,
         action: BuiltinDeviceEdit,
+    },
+    ReplaceBuiltinInstrument {
+        track: TrackId,
+        kind: u32,
     },
     InsertDevice {
         track: TrackId,

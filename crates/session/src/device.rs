@@ -10,6 +10,8 @@ use crate::{
     BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
 };
 
+mod instrument;
+pub use instrument::replace_instrument_row;
 pub mod preset;
 pub(crate) mod rhythm;
 mod transfer;
@@ -22,6 +24,9 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
     use Command::*;
     match command {
         EditBuiltinDevice { track, action } => edit_builtin(edit, *track, *action)?,
+        ReplaceBuiltinInstrument { track, kind } => {
+            replace_builtin_instrument(edit, *track, *kind)?
+        }
         InsertDevice {
             track,
             kind,
@@ -357,6 +362,75 @@ pub(crate) fn insert_instrument(
     Ok(())
 }
 
+fn fresh_builtin_instrument(kind: i32) -> Value {
+    let mut instrument = json!({"kind":kind});
+    if kind == 1 {
+        instrument["sampler"] = json!({"sample":"","rootNote":60,"loop":false,"params":[]});
+    }
+    instrument
+}
+
+fn replace_builtin_instrument(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    kind: u32,
+) -> Result<(), SessionError> {
+    if !DeviceKind::supports_builtin_instrument(kind) {
+        return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
+    }
+    let track = edit.track_index(track)?;
+    let node = &edit.manifest["tracks"][track];
+    let current = &node["instrument"];
+    let current_kind = current["kind"].as_i64();
+    if node["type"].as_u64() != Some(1)
+        || !node["frozenState"].is_null() && node["frozenState"] != ""
+        || !(current.is_object() || current.is_null())
+        || !current["pluginId"].is_null()
+        || !current_kind.map_or(current["kind"].is_null(), |code| {
+            code == -2 || u32::try_from(code).is_ok_and(DeviceKind::supports_builtin_instrument)
+        })
+    {
+        return Err(SessionError::InvalidEdit(
+            "track has no replaceable built-in instrument",
+        ));
+    }
+    if matches!(current_kind, Some(3 | 4)) {
+        let position = DevicePosition {
+            track,
+            kind: DeviceKind::Instrument,
+            index: 0,
+        };
+        let rack = crate::rack_edit::read_at(&edit.document, current, position)?;
+        if !replaceable_rack(&rack) {
+            return Err(SessionError::InvalidEdit(
+                "rack contains hosted or Custom devices",
+            ));
+        }
+    }
+    replace_instrument_row(
+        &mut edit.manifest,
+        track,
+        fresh_builtin_instrument(kind as i32),
+    )?;
+    edit.ids.0[track].instrument = Some(DeviceId::new());
+    Ok(())
+}
+
+fn replaceable_rack(rack: &ndms_racks::RackState) -> bool {
+    let native = |child: &ndms_racks::Child| {
+        child.plugin_id.is_empty() && child.payload.rack().is_none_or(replaceable_rack)
+    };
+    rack.chains.iter().all(|chain| {
+        chain.instrument.kind != 20
+            && native(&chain.instrument)
+            && chain
+                .effects
+                .iter()
+                .all(|child| child.kind != 28 && native(child))
+            && chain.midi.iter().all(native)
+    })
+}
+
 fn insert(
     edit: &mut Candidate<'_>,
     track: usize,
@@ -381,11 +455,7 @@ fn insert(
         {
             return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
         }
-        let mut instrument = json!({"kind":builtin_kind});
-        if builtin_kind == 1 {
-            instrument["sampler"] = json!({"sample":"","rootNote":60,"loop":false,"params":[]});
-        }
-        return insert_instrument(edit, track, instrument);
+        return insert_instrument(edit, track, fresh_builtin_instrument(builtin_kind));
     }
     let params = defaults(kind, builtin_kind)
         .ok_or(SessionError::InvalidEdit("effect kind is unavailable"))?;
@@ -993,12 +1063,17 @@ fn require_unused_sidechain_part(manifest: &Value, source: usize) -> Result<(), 
             "instrument is a Flux sidechain part source",
         ));
     }
-    if tracks
-        .iter()
-        .chain([&manifest["master"]])
-        .flat_map(|track| crate::identity::items(&track["devices"]))
-        .any(uses_part)
-    {
+    if tracks.iter().chain([&manifest["master"]]).any(|listener| {
+        crate::identity::items(&listener["devices"])
+            .iter()
+            .any(uses_part)
+            || crate::identity::items(&listener["nestedSidechains"])
+                .iter()
+                .any(|route| {
+                    route["source"].as_u64() == Some(source as u64)
+                        && route["part"].as_u64().is_some()
+                })
+    }) {
         return Err(SessionError::InvalidEdit(
             "instrument is an effect sidechain part source",
         ));
@@ -1114,7 +1189,7 @@ fn automation_address(lane: &Value) -> Option<Address> {
 fn decode_index(address: Address, raw: i64) -> Option<(DeviceKind, usize)> {
     let (kind, index) = match (address, raw) {
         (Address::Host, -1) => (DeviceKind::Instrument, 0),
-        (Address::Host, n) if n <= DRUM_RACK_BASE => return None,
+        (Address::Host, n) if n <= DRUM_RACK_BASE => (DeviceKind::Instrument, 0),
         (Address::Host, n) if n <= MIDI_RACK_BASE => (DeviceKind::Midi, MIDI_RACK_BASE - n),
         (Address::Host, n) if n >= 0 => (DeviceKind::Audio, n),
         (Address::Plain(kind), n) if n >= 0 => (kind, n),

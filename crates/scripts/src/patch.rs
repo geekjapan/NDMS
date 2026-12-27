@@ -295,7 +295,11 @@ impl<'a> Graph<'a> {
                             | "copy_twin_side"
                             | "copy_twin_part"
                             | "set_twin_morph_side" => Some("Twin edits require an On run block"),
-                            "set_track_input"
+                            "set_track_instrument" | "move_device_to_track" => {
+                                Some("device edits require an On run block")
+                            }
+                            "set_record_input"
+                            | "set_track_input"
                             | "set_input_channels"
                             | "set_track_midi_input"
                             | "set_track_monitor"
@@ -382,7 +386,8 @@ impl<'a> Graph<'a> {
                                         | "withInstrument"
                                         | "fxFirst"
                                         | "fxCount"
-                                ) | ("ungroup_rack", "index")
+                                ) | ("move_device_to_track", "atIndex" | "copy")
+                                    | ("ungroup_rack", "index")
                                     | ("get_rhythm", "bank")
                                     | (
                                         "set_device_sidechain" | "set_instrument_sidechain",

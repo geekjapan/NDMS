@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Track and transport tool conventions adapted from Nota DAW Team and contributors (2026).
 
-use ndms_project::ProjectDocument;
-use ndms_session::{BuiltinDeviceEdit, DeviceKind, ProjectSession, TrackId, TrackKind};
+use ndms_session::{BuiltinDeviceEdit, DeviceId, DeviceKind, ProjectSession, TrackId, TrackKind};
 use serde::{Deserialize, Serialize};
 
 use crate::{ScriptError, ScriptTransport};
@@ -175,14 +174,15 @@ impl Track {
         &mut self,
         track: &Value,
         budget: &mut usize,
-        document: &ProjectDocument,
+        session: &ProjectSession,
+        track_id: TrackId,
         parameter_budget: &mut usize,
     ) {
         let mut snapshot = |node: &Value, kind: DeviceKind| {
             if *parameter_budget == 0 {
                 return None;
             }
-            let values = kind.builtin_parameter_values(document, node)?;
+            let values = kind.builtin_parameter_values(session.document(), node)?;
             *parameter_budget = parameter_budget.checked_sub(values.len())?;
             Some(values)
         };
@@ -193,6 +193,14 @@ impl Track {
             DeviceChain::capture(&track["devices"], "builtinKind", budget, |node| {
                 snapshot(node, DeviceKind::Audio)
             });
+        for (family, devices) in [
+            (DeviceKind::Audio, &mut self.audio_devices),
+            (DeviceKind::Midi, &mut self.midi_effects),
+        ] {
+            for (index, device) in devices.0.iter_mut().flatten().enumerate() {
+                device.id = session.device_id(track_id, family, index);
+            }
+        }
         if self.kind == "instrument" && self.editable_instrument {
             let node = &track["instrument"];
             let mut instrument = Device::capture(node, "kind");
@@ -272,6 +280,8 @@ impl DeviceChain {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Device {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<DeviceId>,
     pub(crate) kind: i32,
     pub(crate) hosted: bool,
     pub(crate) name: Option<String>,
@@ -284,6 +294,7 @@ pub(crate) struct Device {
 impl Device {
     pub(crate) fn capture(node: &Value, kind_field: &str) -> Self {
         Self {
+            id: None,
             kind: node[kind_field]
                 .as_i64()
                 .and_then(|value| i32::try_from(value).ok())
@@ -577,6 +588,21 @@ impl ProjectView {
             .ok_or("expected a supported built-in insert rack at this device index")
     }
 
+    pub(crate) fn check_extra_device(&self) -> Result<(), &'static str> {
+        let count = self
+            .tracks
+            .iter()
+            .flat_map(|track| [&track.audio_devices, &track.midi_effects])
+            .chain([&self.master_devices])
+            .filter_map(|chain| chain.0.as_ref())
+            .map(Vec::len)
+            .sum::<usize>();
+        if count >= MAX_DEVICES {
+            return Err("device list exceeds the script snapshot limit");
+        }
+        Ok(())
+    }
+
     pub(crate) fn stage_device_edit(
         &mut self,
         track_id: u32,
@@ -586,17 +612,7 @@ impl ProjectView {
             return Err("master device edits are unavailable");
         }
         if matches!(action, BuiltinDeviceEdit::Append { .. }) {
-            let count = self
-                .tracks
-                .iter()
-                .flat_map(|track| [&track.audio_devices, &track.midi_effects])
-                .chain([&self.master_devices])
-                .filter_map(|chain| chain.0.as_ref())
-                .map(Vec::len)
-                .sum::<usize>();
-            if count >= MAX_DEVICES {
-                return Err("device list exceeds the script snapshot limit");
-            }
+            self.check_extra_device()?;
         }
         let track = self
             .tracks
@@ -633,6 +649,7 @@ impl ProjectView {
             }
             let index = devices.len();
             devices.push(Device {
+                id: None,
                 kind,
                 hosted: false,
                 name: None,
@@ -696,47 +713,19 @@ impl ProjectView {
             TrackKind::Group => (3, None),
         };
         self.automation.add_track(id);
-        let instrument_node = instrument.map(|kind| serde_json::json!({"kind":kind}));
         let row = serde_json::json!({
             "name": name,
             "type": kind,
             "returnIndex": return_index,
-            "instrument": instrument_node,
+            "instrument": instrument.map(|kind| serde_json::json!({"kind":kind})),
             "inputChannels": (kind == 0).then_some(1),
         });
-        let mut track = Track::new(id, &row, |_| None);
-        if let Some(rack) = crate::rack::RackKind::capture(&row) {
-            self.racks.insert(id, rack);
-            self.rack_chains
-                .insert(id, crate::rack::RackChains::for_new_track());
-            use ndms_session::rack_layout::{RackKind, RackLayout};
-            let kind = match rack {
-                crate::rack::RackKind::Instrument => RackKind::Instrument,
-                crate::rack::RackKind::Drum => RackKind::Drum,
-            };
-            self.rack_layouts.insert(id, RackLayout::empty(kind));
-        }
-        if let Some(node) = instrument_node {
-            let mut instrument = Device::capture(&node, "kind");
-            instrument.parameters =
-                DeviceKind::Instrument.builtin_parameter_defaults(instrument.kind);
-            track.parameter_instrument = Some(instrument);
-        }
-        if instrument == Some(12) && self.rhythms.len() < crate::rhythm::MAX_RHYTHM_TRACKS {
-            self.rhythms
-                .insert(id, crate::rhythm::RhythmTrack::for_new_instrument());
-        }
-        if track.is_builtin_twin()
-            && self.twins.len() < crate::twin::MAX_TWIN_TRACKS
-            && let Ok(snapshot) = ndms_session::twin::ScriptTwinSnapshot::for_new_instrument()
-        {
-            self.twins.insert(id, snapshot.into());
-        }
-        if instrument == Some(17) && self.mosaics.len() < crate::mosaic::MAX_TRACKS {
-            self.mosaics.insert(id, String::new());
-        }
         self.sidechains.add_track(id, &row);
-        self.tracks.push(track);
+        let index = self.tracks.len();
+        self.tracks.push(Track::new(id, &row, |_| None));
+        if let Some(kind) = instrument {
+            self.install_instrument_view(index, kind);
+        }
     }
 
     pub(crate) fn set_sidechain_send(&mut self, track_id: u32, bus: u8, level: f64) {

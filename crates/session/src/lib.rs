@@ -67,11 +67,11 @@ pub use command::{
     ClipWarpMode, Command, DeviceKind, ExpressionDimension, HostedEffect, RecordInput, SessionNote,
     TrackKind, TrackOutput, WarpMarker,
 };
-pub use device::preset;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
     RhythmState, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern,
 };
+pub use device::{preset, replace_instrument_row};
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;

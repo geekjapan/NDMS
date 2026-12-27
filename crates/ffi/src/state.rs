@@ -1424,6 +1424,26 @@ impl Engine {
         )
     }
 
+    pub(crate) fn edit_instrument_replacement(
+        &mut self,
+        track: i32,
+        edit: impl FnOnce(&ProjectDocument) -> Result<ProjectDocument, NotaResult>,
+    ) -> Result<(), NotaResult> {
+        let document = edit(&self.document)?;
+        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        let mut routing = Arc::clone(&self.routing_identities);
+        Arc::make_mut(&mut routing).replace_instrument(track, None);
+        // CV links keep their indexed addresses across a new instrument identity.
+        self.commit_authoring_edit(
+            true,
+            document,
+            &ids,
+            Arc::clone(&self.cv_identities),
+            None,
+            Some(routing),
+        )
+    }
+
     // Commit routing before history and hosted devices observe the new slot order.
     pub(crate) fn edit_manifest_with_routing<T>(
         &mut self,
@@ -1529,15 +1549,17 @@ impl Engine {
                     if old[index] != new[index] {
                         return true;
                     }
-                    // Identical inserts still exchange their live identities when reordered.
+                    // Identical rows can still represent a new instrument or reordered inserts.
                     routing.as_ref().is_some_and(|next| {
                         let track = ids[index];
-                        old[index]["devices"].as_array().is_some_and(|rows| {
-                            (0..rows.len() as i32).any(|slot| {
-                                self.routing_identities.query(track, -1, -1, 1, slot)
-                                    != next.query(track, -1, -1, 1, slot)
+                        self.routing_identities.query(track, -1, -1, 0, -1)
+                            != next.query(track, -1, -1, 0, -1)
+                            || old[index]["devices"].as_array().is_some_and(|rows| {
+                                (0..rows.len() as i32).any(|slot| {
+                                    self.routing_identities.query(track, -1, -1, 1, slot)
+                                        != next.query(track, -1, -1, 1, slot)
+                                })
                             })
-                        })
                     })
                 })
                 .collect::<Vec<_>>()
@@ -2344,6 +2366,11 @@ impl Engine {
             .iter()
             .copied()
             .eq(self.tracks.iter().map(|track| track.id));
+        let same_instruments = same_tracks
+            && ids.iter().all(|&track| {
+                self.routing_identities.query(track, -1, -1, 0, -1)
+                    == routing.query(track, -1, -1, 0, -1)
+            });
         let preserve_scope_history =
             same_tracks && matches!(pending, Some(PendingEdit::ModulatorAdded));
         let (sound_edit, pending_sample) = match pending {
@@ -2362,11 +2389,12 @@ impl Engine {
                 same_tracks.then(|| sound_edit(old, new)).flatten(),
                 Some(sample),
             ),
-            Some(PendingEdit::ModulatorAdded) | None => {
-                (same_tracks.then(|| sound_edit(old, new)).flatten(), None)
-            }
+            Some(PendingEdit::ModulatorAdded) | None => (
+                same_instruments.then(|| sound_edit(old, new)).flatten(),
+                None,
+            ),
         };
-        let external_routes = same_tracks
+        let external_routes = same_instruments
             && self.playing
             && !self.recording.monitor.enabled()
             && only_external_midi_sources_changed(old, new);
@@ -2389,7 +2417,7 @@ impl Engine {
         } else {
             BTreeSet::new()
         };
-        let session_gates = same_tracks
+        let session_gates = same_instruments
             && only_session_compatible_track_fields_changed(
                 old,
                 new,
@@ -2473,7 +2501,7 @@ impl Engine {
                 GraphClock::ExternalRoutes
             } else if session_gates {
                 GraphClock::SessionGates
-            } else if same_tracks && only_audio_routing_fields_changed(old, new) {
+            } else if same_instruments && only_audio_routing_fields_changed(old, new) {
                 GraphClock::Routing
             } else {
                 GraphClock::Frame

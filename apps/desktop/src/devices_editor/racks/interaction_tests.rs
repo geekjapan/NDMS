@@ -78,6 +78,10 @@ fn creates_all_rack_kinds_and_edits_chains_in_egui() {
             }],
         );
         let track = session.track_id(0).unwrap();
+        if stage == DeviceKind::Instrument {
+            let device = session.device_id(track, stage, 0).unwrap();
+            apply(&mut session, &[Command::RemoveDevice { device }]);
+        }
         let mut editor = DeviceEditor::default();
         assert!(click(&ctx, &mut editor, &session, track, picker).is_empty());
         let create = click(&ctx, &mut editor, &session, track, title);
