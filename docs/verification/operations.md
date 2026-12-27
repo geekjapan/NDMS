@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 265 件、FAIL 1 件、BLOCKED 21 件、NOT RUN 13 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 266 件、FAIL 1 件、BLOCKED 21 件、NOT RUN 12 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -27,7 +27,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P15　音源の取り込み、編集、ワープを再現する](#p15) | 10 | 0 | 0 | 0 |
 | [P16　再生と同じ経路でミックスとステムを書き出す](#p16) | 10 | 0 | 0 | 0 |
 | [P17　残りの内蔵楽器を識別子ごとに移植する](#p17) | 10 | 0 | 0 | 0 |
-| [P18　音声エフェクトの特性と状態をそろえる](#p18) | 9 | 0 | 0 | 1 |
+| [P18　音声エフェクトの特性と状態をそろえる](#p18) | 10 | 0 | 0 | 0 |
 | [P19　ラックと入れ子の参照を復元する](#p19) | 10 | 0 | 0 | 0 |
 | [P20　プラグインのスキャン、処理、編集窓を接続する](#p20) | 10 | 0 | 0 | 0 |
 | [P21　Arrangement と各クリップエディターを仕上げる](#p21) | 10 | 0 | 0 | 0 |
@@ -372,7 +372,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 
 | 番号 | 操作 | 結果 | 確認したこと・残る条件 | 根拠 |
 |---|---|---|---|---|
-| P18.01 | 29種のエフェクトへ基準信号を渡す | NOT RUN | 29 種の基準信号を固定版と Rust 版に通し、事前検査は全種で通った。全登録の連続比較結果は集計中。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/rt-check/bench.py)・[試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/dynamics.rs#L276)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/color.rs#L460)・[試験3](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/modulation.rs#L170) |
+| P18.01 | 29 種のエフェクトへ基準信号を渡す | PASS | fa033b6 で 29 種すべての申告遅延が固定版と一致した。出力の最大絶対差は 7.153 × 10⁻⁷ 以下。初回の期限超過と別の版で実施した連続試験は計測表に記録した。 | [計測表](effects.md)・[照合](https://github.com/geekjapan/NDMS/blob/fa033b61fe4bc630aae433ee31155258c4ade62c/tools/rt-check/effects.py)・[試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/dynamics.rs#L276)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/color.rs#L460)・[試験3](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/modulation.rs#L170) |
 | P18.02 | Utility の左右片側だけを反転する | PASS | 左右が異なる二つの入力で、左チャンネルだけが符号反転し、右の値は入力と一致した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/core.rs#L133) |
 | P18.03 | EQ の位相モードを切り替える | PASS | EQ の3位相モードで申告遅延とインパルス応答の値を固定版と照合し、ブロック長を変えても同じ結果になった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/core.rs#L169) |
 | P18.04 | Compressor の外部入力を切り替える | PASS | 外部キーの切替で減衰が始まる位置はキーの立ち上がりと同じ777フレーム目だった。固定版の応答点とも一致した。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/engine/tests/insert_effects.rs#L125)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/effects/tests/dynamics.rs#L276) |

@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Selection gestures follow Nota's DeviceSelection.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use eframe::egui::{self, Button, Modifiers, Ui};
+use ndms_racks::{grouping, links::LinkOwner};
+use ndms_session::{Command, DeviceId, DeviceKind, Stamp, TrackId};
+
+use super::{
+    Card, Chain, DeviceEditor, card_name, is_plugin, kind, rack_kind, stage_values, track_name,
+};
+
+#[derive(Default)]
+pub(super) struct ChainSelection {
+    owner: Option<(u64, TrackId)>,
+    members: Vec<DeviceId>,
+    anchor: Option<DeviceId>,
+}
+
+impl DeviceEditor {
+    pub(super) fn track_selection(&mut self, owner: Option<(u64, TrackId)>) {
+        if self.selection.owner.is_some() && self.selection.owner != owner {
+            self.select_one(None);
+            self.last_header_click = None;
+        }
+        self.selection.owner = owner;
+    }
+
+    pub(super) fn select_one(&mut self, device: Option<DeviceId>) {
+        self.selected = device;
+        self.selection.members.clear();
+        self.selection.anchor = device;
+    }
+
+    pub(super) fn is_selected(&self, device: DeviceId) -> bool {
+        self.selected == Some(device) || self.selection.members.contains(&device)
+    }
+
+    pub(super) fn select_card(&mut self, device: DeviceId, chain: Chain<'_>, modifiers: Modifiers) {
+        let cards = chain_cards(chain);
+        if modifiers.shift {
+            let anchor = self.selection.anchor.or(self.selected);
+            if let Some(first) = cards.iter().position(|card| Some(card.id) == anchor)
+                && let Some(last) = cards.iter().position(|card| card.id == device)
+            {
+                self.selection.members = cards[first.min(last)..=first.max(last)]
+                    .iter()
+                    .map(|card| card.id)
+                    .collect();
+                self.selected = Some(device);
+                return;
+            }
+        } else if modifiers.command || modifiers.ctrl {
+            let was_selected = self.is_selected(device);
+            self.selection.members = cards
+                .iter()
+                .filter(|card| {
+                    if card.id == device {
+                        !was_selected
+                    } else {
+                        self.is_selected(card.id)
+                    }
+                })
+                .map(|card| card.id)
+                .collect();
+            self.selection.anchor = Some(device);
+            self.selected = if was_selected {
+                self.selection.members.last().copied()
+            } else {
+                Some(device)
+            };
+            return;
+        }
+        self.select_one(Some(device));
+    }
+
+    pub(super) fn header_drag(
+        &self,
+        ui: &Ui,
+        title: &egui::Response,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+    ) {
+        if card.stage == DeviceKind::Instrument || !title.enabled() {
+            return;
+        }
+        let stamp = chain.session.stamp();
+        title.dnd_set_drag_payload(DeviceDrag {
+            stamp,
+            track: chain.track,
+            device: card.id,
+            stage: card.stage,
+        });
+        let Some(drag) = title.dnd_hover_payload::<DeviceDrag>() else {
+            return;
+        };
+        if drag.stamp != stamp || drag.track != chain.track || drag.stage != card.stage {
+            return;
+        }
+        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        let after = pointer.y > title.rect.center().y;
+        let y = if after {
+            title.rect.bottom()
+        } else {
+            title.rect.top()
+        };
+        ui.painter().hline(
+            title.rect.x_range(),
+            y,
+            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+        );
+
+        if title.dnd_release_payload::<DeviceDrag>().is_some() {
+            let cards = chain_cards(chain);
+            let group = self.is_selected(drag.device);
+            let chosen = |candidate: &Card<'_>| {
+                if group {
+                    self.is_selected(candidate.id)
+                } else {
+                    candidate.id == drag.device
+                }
+            };
+            let mut current: Vec<_> = cards
+                .iter()
+                .filter(|candidate| candidate.stage == card.stage)
+                .copied()
+                .collect();
+            let (moved, mut remaining): (Vec<_>, Vec<_>) =
+                current.iter().copied().partition(chosen);
+            let gap = card.slot + usize::from(after);
+            let at = gap
+                - moved
+                    .iter()
+                    .filter(|candidate| candidate.slot < gap)
+                    .count();
+            remaining.splice(at..at, moved);
+            for (index, candidate) in remaining.into_iter().enumerate() {
+                if current[index].id != candidate.id {
+                    let old = current
+                        .iter()
+                        .position(|card| card.id == candidate.id)
+                        .expect("reordered device");
+                    let item = current.remove(old);
+                    current.insert(index, item);
+                    commands.push(Command::MoveDevice {
+                        device: candidate.id,
+                        index,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn header_keys(
+        &mut self,
+        title: &egui::Response,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+    ) {
+        if !title.enabled()
+            || !title.has_focus()
+            || self.racks.has_confirmation()
+            || egui::Popup::is_any_open(&title.ctx)
+        {
+            return;
+        }
+        if title
+            .ctx
+            .input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::Escape))
+        {
+            self.select_one(None);
+            self.last_header_click = None;
+        }
+        if title.ctx.input_mut(|input| {
+            input.consume_key(Modifiers::NONE, egui::Key::Delete)
+                || input.consume_key(Modifiers::NONE, egui::Key::Backspace)
+        }) {
+            let selected: Vec<_> = chain_cards(chain)
+                .into_iter()
+                .filter(|card| self.is_selected(card.id))
+                .collect();
+            self.remove_cards(chain, &selected, commands);
+        }
+    }
+
+    pub(super) fn bypass_checkbox(
+        &self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        name: &str,
+        commands: &mut Vec<Command>,
+    ) {
+        let mut bypassed = bypassed(card);
+        let response = ui
+            .add_enabled(
+                self.can_bypass(card, chain, !bypassed),
+                egui::Checkbox::new(&mut bypassed, "Bypass"),
+            )
+            .on_hover_text(format!("Bypass {name}"))
+            .on_disabled_hover_text("Plug-in playback requires explicit activation.");
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                response.enabled(),
+                bypassed,
+                format!("Bypass {name}"),
+            )
+        });
+        if response.changed() {
+            commands.push(Command::SetDeviceBypass {
+                device: card.id,
+                bypassed,
+            });
+        }
+    }
+
+    fn can_bypass(&self, card: Card<'_>, chain: Chain<'_>, bypass: bool) -> bool {
+        if bypass || !bypassed(card) || !is_plugin(card) {
+            return true;
+        }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        return self.plugins.processing_allowed(chain.session, card);
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        {
+            let _ = chain;
+            false
+        }
+    }
+
+    pub(super) fn selection_menu(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+    ) -> bool {
+        let cards = chain_cards(chain);
+        let selected: Vec<_> = cards
+            .iter()
+            .copied()
+            .filter(|member| self.is_selected(member.id))
+            .collect();
+        let multiple = selected.len() > 1;
+        if multiple {
+            ui.label(format!("{} devices selected", selected.len()));
+            ui.separator();
+        }
+        for (label, folded) in [
+            (if multiple { "Fold selected" } else { "Fold" }, true),
+            (
+                if multiple {
+                    "Unfold selected"
+                } else {
+                    "Unfold"
+                },
+                false,
+            ),
+        ] {
+            let needs_change =
+                |member: &Card<'_>| member.value["folded"].as_bool().unwrap_or(false) != folded;
+            if selected.iter().any(needs_change) && ui.button(label).clicked() {
+                commands.extend(selected.iter().filter(|member| needs_change(member)).map(
+                    |member| Command::SetDeviceFolded {
+                        device: member.id,
+                        folded,
+                    },
+                ));
+                ui.close();
+            }
+        }
+
+        if multiple {
+            for (label, bypass) in [("Bypass selected", true), ("Enable selected", false)] {
+                let enabled = selected.iter().any(|member| bypassed(*member) != bypass)
+                    && selected
+                        .iter()
+                        .all(|member| self.can_bypass(*member, chain, bypass));
+                if ui.add_enabled(enabled, Button::new(label)).clicked() {
+                    commands.extend(
+                        selected
+                            .iter()
+                            .filter(|member| bypassed(**member) != bypass)
+                            .map(|member| Command::SetDeviceBypass {
+                                device: member.id,
+                                bypassed: bypass,
+                            }),
+                    );
+                    ui.close();
+                }
+            }
+        }
+
+        if let Some(group) = group_selection(&selected, chain) {
+            if ui.button("Group into rack").clicked() {
+                commands.push(group);
+                ui.close();
+            }
+        } else if multiple {
+            ui.add_enabled(false, Button::new("Group into rack"))
+                .on_disabled_hover_text("Select adjacent devices that can share a rack.");
+        }
+
+        if card.stage != DeviceKind::Instrument {
+            for (label, direction) in [("Move up", -1), ("Move down", 1)] {
+                let moves = move_selection(&cards, &selected, card.stage, direction);
+                if ui
+                    .add_enabled(!moves.is_empty(), Button::new(label))
+                    .clicked()
+                {
+                    commands.extend(moves);
+                    ui.close();
+                }
+            }
+        }
+        if !selected.is_empty()
+            && selected.iter().all(|member| {
+                !is_plugin(*member)
+                    && kind(*member).is_some_and(|kind| member.stage.supports_builtin_effect(kind))
+                    && crate::custom_devices::kind(member.stage, member.value).is_none()
+            })
+        {
+            ui.menu_button("Move to track", |ui| {
+                let mut has_destination = false;
+                for (index, destination) in chain.tracks.iter().enumerate() {
+                    let Some(track) = chain
+                        .session
+                        .track_id(index)
+                        .filter(|track| *track != chain.track)
+                    else {
+                        continue;
+                    };
+                    if destination["type"].as_u64() != Some(1)
+                        && selected
+                            .iter()
+                            .any(|member| member.stage == DeviceKind::Midi)
+                    {
+                        continue;
+                    }
+                    has_destination = true;
+                    let name = track_name(destination, index);
+                    if selected.iter().any(|member| {
+                        ndms_session::effect_uses_sidechain(
+                            chain.node,
+                            member.stage,
+                            member.slot,
+                            index,
+                        )
+                    }) {
+                        ui.add_enabled(false, Button::new(format!("{name} (sidechain source)")));
+                        continue;
+                    }
+                    if ui.button(name).clicked() {
+                        for stage in [DeviceKind::Midi, DeviceKind::Audio] {
+                            let offset = stage_values(destination, stage).len();
+                            commands.extend(
+                                selected
+                                    .iter()
+                                    .filter(|member| member.stage == stage)
+                                    .enumerate()
+                                    .map(|(index, member)| Command::MoveDeviceToTrack {
+                                        device: member.id,
+                                        track,
+                                        index: offset + index,
+                                        copy: false,
+                                    }),
+                            );
+                        }
+                        ui.close();
+                    }
+                }
+                if !has_destination {
+                    ui.label("No compatible destination tracks.");
+                }
+            });
+        }
+        let label = if multiple {
+            "Remove selected"
+        } else {
+            "Remove"
+        };
+        if ui
+            .add_enabled(!selected.is_empty(), Button::new(label))
+            .clicked()
+        {
+            self.remove_cards(chain, &selected, commands);
+            ui.close();
+        }
+        !multiple
+    }
+
+    pub(super) fn remove_cards(
+        &mut self,
+        chain: Chain<'_>,
+        selected: &[Card<'_>],
+        commands: &mut Vec<Command>,
+    ) {
+        let removal: Vec<_> = selected
+            .iter()
+            .map(|card| Command::RemoveDevice { device: card.id })
+            .collect();
+        if selected.iter().any(|card| rack_kind(*card).is_some())
+            || selected.len() > 1
+                && selected
+                    .iter()
+                    .any(|card| card.stage == DeviceKind::Instrument)
+        {
+            let subject = if let [card] = selected {
+                card_name(*card)
+            } else {
+                let index = chain.session.track_index(chain.track).expect("shown track");
+                format!(
+                    "{} devices from {}",
+                    selected.len(),
+                    track_name(chain.node, index)
+                )
+            };
+            self.racks
+                .request_removal(chain.session.stamp(), chain.track, subject, removal);
+        } else {
+            commands.extend(removal);
+        }
+    }
+}
+
+struct DeviceDrag {
+    stamp: Stamp,
+    track: TrackId,
+    device: DeviceId,
+    stage: DeviceKind,
+}
+
+fn bypassed(card: Card<'_>) -> bool {
+    card.value["bypassed"].as_bool().unwrap_or(false)
+}
+
+fn chain_cards(chain: Chain<'_>) -> Vec<Card<'_>> {
+    [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
+        .into_iter()
+        .flat_map(|stage| {
+            stage_values(chain.node, stage)
+                .iter()
+                .enumerate()
+                .filter_map(move |(slot, value)| {
+                    let id = chain.session.device_id(chain.track, stage, slot)?;
+                    Some(Card {
+                        id,
+                        stage,
+                        slot,
+                        value,
+                    })
+                })
+        })
+        .collect()
+}
+
+fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Option<Command> {
+    if selected.is_empty()
+        || selected.iter().any(|member| {
+            is_plugin(*member) || crate::custom_devices::kind(member.stage, member.value).is_some()
+        })
+    {
+        return None;
+    }
+    let run = |stage| {
+        let mut slots = selected
+            .iter()
+            .filter(|card| card.stage == stage)
+            .map(|card| card.slot);
+        let Some(first) = slots.next() else {
+            return Some((0, 0));
+        };
+        let mut count = 1;
+        for slot in slots {
+            if slot != first + count {
+                return None;
+            }
+            count += 1;
+        }
+        Some((i32::try_from(first).ok()?, i32::try_from(count).ok()?))
+    };
+    let midi = run(DeviceKind::Midi)?;
+    let effects = run(DeviceKind::Audio)?;
+    let instrument = selected
+        .iter()
+        .any(|card| card.stage == DeviceKind::Instrument);
+    let index = chain.session.track_index(chain.track)?;
+    grouping::plan_group(
+        chain.session.document().manifest(),
+        LinkOwner::Track(index),
+        midi,
+        instrument,
+        effects,
+    )
+    .ok()?;
+    Some(Command::GroupDevices {
+        track: Some(chain.track),
+        midi,
+        instrument,
+        effects,
+    })
+}
+
+fn move_selection(
+    cards: &[Card<'_>],
+    selected: &[Card<'_>],
+    stage: DeviceKind,
+    direction: isize,
+) -> Vec<Command> {
+    let mut slots: Vec<_> = cards
+        .iter()
+        .filter(|card| card.stage == stage)
+        .map(|card| selected.iter().any(|member| member.id == card.id))
+        .collect();
+    let mut moves = Vec::new();
+    let selected = selected.iter().filter(|card| card.stage == stage);
+    let mut move_card = |card: &Card<'_>| {
+        if let Some(index) = card.slot.checked_add_signed(direction)
+            && slots.get(index) == Some(&false)
+        {
+            slots.swap(index, card.slot);
+            moves.push(Command::MoveDevice {
+                device: card.id,
+                index,
+            });
+        }
+    };
+    if direction > 0 {
+        selected.rev().for_each(&mut move_card);
+    } else {
+        selected.for_each(&mut move_card);
+    }
+    moves
+}
+
+#[cfg(test)]
+mod tests;

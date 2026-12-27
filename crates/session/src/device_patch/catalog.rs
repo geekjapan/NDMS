@@ -9,14 +9,14 @@ use ndms_custom::{
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Signal {
+pub enum Signal {
     Control,
     Audio,
     Midi,
 }
 
 impl Signal {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Control => "control",
             Self::Audio => "audio",

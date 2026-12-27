@@ -179,3 +179,50 @@ fn approved_custom_instrument_leaf_exposes_normalized_cv_input() {
         Err(ndms_engine::RenderError::InvalidSetting(reason)) if reason.contains("Custom instrument CV")
     ));
 }
+
+#[test]
+fn routing_chases_held_notes_for_custom_sources_and_midi_processors() {
+    let mut programs = CustomPrograms::default();
+    let _voice = grant(&mut programs, 1, VOICE);
+    let _transpose = grant(&mut programs, 2, TRANSPOSE);
+    for (instrument, chain) in [
+        (reference("kind", 20, 1, VOICE), json!([])),
+        (
+            reference("kind", 20, 1, VOICE),
+            json!([reference("kind", 7, 2, TRANSPOSE)]),
+        ),
+        (
+            json!({"kind":0}),
+            json!([reference("kind", 7, 2, TRANSPOSE)]),
+        ),
+    ] {
+        let render = |volume: f64| {
+            let doc = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"transport":{"bpm":120},
+                    "tracks":[{"type":1,"volume":volume,"pan":0,
+                        "instrument":instrument,"midiEffects":chain,
+                        "midiClips":[{"startBeat":0.0,"lengthBeats":1.0,"active":true,
+                        "notes":[{"pitch":60,"start":0.0,"length":0.25,"velocity":1.0}]}]}]
+                }))
+                .unwrap();
+            Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap()
+        };
+        let mut before = render(1.0);
+        let mut after = render(0.5);
+        let mut block = [[0.0; 2]; 128];
+        before.process(&mut block);
+        assert!(block.iter().flatten().any(|v| v.abs() > 1e-5));
+        if after.continue_routing_from(&mut before) {
+            after.continue_session_wires(&mut before, true);
+        } else {
+            after.seek_for_graph_install(before.position());
+        }
+        after.process(&mut block);
+        assert!(
+            block.iter().flatten().any(|v| v.abs() > 1e-5),
+            "lost note with {instrument} / {chain}"
+        );
+        assert_eq!(after.position(), 256);
+    }
+}

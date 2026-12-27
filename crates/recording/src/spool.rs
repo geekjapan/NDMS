@@ -10,6 +10,7 @@ use rtrb::Consumer;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::preview::TakePreview;
 use crate::stream::{self, AudioWriter, wav_header};
 use crate::{CaptureStats, RecordingConfig, RecordingError};
 
@@ -527,8 +528,10 @@ impl Spool {
         audio: &mut [Consumer<AudioFrame>],
         event_queues: [&mut Consumer<Event>; 3],
         rolling_bounds: Option<Range<u64>>,
-    ) -> Result<bool, RecordingError> {
+        mut preview: Option<&mut TakePreview>,
+    ) -> Result<(bool, bool), RecordingError> {
         let mut wrote = false;
+        let mut preview_changed = false;
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
             let incoming = queue.slots();
             for _ in 0..incoming {
@@ -537,6 +540,9 @@ impl Spool {
                     .as_ref()
                     .is_none_or(|bounds| bounds.contains(&packet.frame))
                 {
+                    if let Some(preview) = &mut preview {
+                        preview_changed |= preview.audio(&packet);
+                    }
                     writer.write(packet)?;
                 }
             }
@@ -554,6 +560,9 @@ impl Spool {
                     .as_ref()
                     .is_none_or(|bounds| bounds.contains(&event.frame()))
                 {
+                    if let Some(preview) = &mut preview {
+                        preview_changed |= preview.midi(event);
+                    }
                     self.write_event(&path, WireEvent::try_from(event)?)?;
                     events_written = true;
                 }
@@ -562,7 +571,7 @@ impl Spool {
         if events_written {
             at(&path, self.events.flush())?;
         }
-        Ok(wrote || events_written)
+        Ok((wrote || events_written, preview_changed))
     }
 
     pub fn finish(&mut self) -> Result<(), RecordingError> {

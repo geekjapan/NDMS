@@ -209,3 +209,23 @@ fn master_volume_and_pan_previews_use_their_own_curves_and_cancel_in_place() {
     assert!(frames.iter().any(|f| f[1].abs() > 1e-3));
     assert_eq!(control.snapshot().stamp, FIRST);
 }
+
+#[test]
+fn folding_between_note_preview_and_the_audio_block_still_plays_the_preview() {
+    let mut base = Renderer::prepare(&document(None, true), RATE).unwrap();
+    let readback = base.observe_instruments().unwrap().unwrap();
+    let (mut control, mut audio) = connect(base, FIRST);
+    control.play();
+    for i in 0..2 {
+        let stamp = if i == 0 { FIRST } else { revision(i) };
+        let note = 60 + i as u8;
+        control.preview_midi(stamp, preview(note, true)).unwrap();
+        control.publish_device_fold(revision(i + 1)).unwrap();
+        assert_eq!(
+            memory_operations(|| audio.process(&mut [[0.0; 2]; 32])),
+            (0, 0)
+        );
+        assert_eq!(readback.sounding_notes(0), Some([1 << note, 0]));
+        control.reclaim();
+    }
+}

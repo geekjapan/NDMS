@@ -117,9 +117,9 @@ impl RackInspector {
         stamp: Stamp,
         track: TrackId,
         name: String,
-        command: Command,
+        commands: Vec<Command>,
     ) {
-        self.confirmation = Some(ConfirmRackEdit::remove(stamp, track, name, command));
+        self.confirmation = Some(ConfirmRackEdit::remove(stamp, track, name, commands));
     }
 
     pub(super) fn has_confirmation(&self) -> bool {

@@ -80,7 +80,7 @@ pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
     RhythmState, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern,
 };
-pub use device::{preset, replace_instrument_row};
+pub use device::{effect_uses_sidechain, preset, pristine_instrument, replace_instrument_row};
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
@@ -176,6 +176,7 @@ pub struct ProjectSession {
     current: Snapshot,
     stamp: Stamp,
     saved: note_journal::Saved,
+    saved_identity: Option<(u64, Arc<Identities>)>,
     undo: VecDeque<History>,
     redo: Vec<History>,
     piano_folds: HashMap<TrackId, bool>,
@@ -348,6 +349,7 @@ impl ProjectSession {
         };
         Self {
             saved: note_journal::Saved::current(),
+            saved_identity: Some((0, current.ids.clone())),
             current,
             stamp: Stamp {
                 generation: next_id(),
@@ -402,6 +404,18 @@ impl ProjectSession {
     pub fn clip_id(&self, track: TrackId, kind: ClipKind, index: usize) -> Option<ClipId> {
         let track = self.track_index(track)?;
         Some(self.current.ids.0[track].clips(kind).get(index)?.id)
+    }
+
+    /// Authored processor order, including identical devices with different runtime state.
+    pub fn device_order(&self) -> impl Iterator<Item = DeviceId> + '_ {
+        self.current.ids.0.iter().flat_map(|track| {
+            track
+                .midi_devices
+                .iter()
+                .chain(&track.instrument)
+                .chain(&track.audio_devices)
+                .copied()
+        })
     }
 
     pub fn device_id(&self, track: TrackId, kind: DeviceKind, index: usize) -> Option<DeviceId> {
@@ -560,13 +574,22 @@ impl ProjectSession {
         self.saved.is_dirty(&self.current.document)
     }
 
+    /// Whether content and runtime identities match the current save point.
+    pub fn is_saved_revision(&self) -> bool {
+        self.saved_identity.as_ref().is_some_and(|(revision, ids)| {
+            self.stamp.revision == *revision || (ids == &self.current.ids && !self.is_dirty())
+        })
+    }
+
     /// A recovery copy backs the assets but is not a user-confirmed save point.
     pub fn mark_recovered(&mut self) {
         self.saved = note_journal::Saved::Unsaved;
+        self.saved_identity = None;
     }
 
     pub fn mark_saved(&mut self) {
         self.saved = note_journal::Saved::current();
+        self.saved_identity = Some((self.stamp.revision, self.current.ids.clone()));
     }
 
     /// Rebase retained revisions after a successful Save As of the current project.
@@ -605,8 +628,8 @@ impl ProjectSession {
         self.undo = undo;
         self.redo = redo;
         self.current.document = Arc::new(rebase.finish());
-        self.mark_saved();
         self.stamp.revision = revision;
+        self.mark_saved();
         Ok(())
     }
 
@@ -682,8 +705,8 @@ impl ProjectSession {
         self.undo = undo;
         self.redo.clear();
         self.prune_manual_automation();
-        self.mark_saved();
         self.stamp.revision = revision;
+        self.mark_saved();
         Ok(self.stamp)
     }
 

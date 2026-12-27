@@ -507,6 +507,29 @@ impl RemoteHub {
         events
     }
 
+    /// Refresh the current project for existing peers without resuming command processing.
+    pub fn refresh_suspended(&self, session: &ProjectSession, transport: &Transport) {
+        let mut core = lock(&self.core);
+        let stamp = session.stamp();
+        if !core.suspended
+            || (core.generation != 0 && core.generation != stamp.generation)
+            || core.connections.is_empty()
+        {
+            return;
+        }
+        if core.catalog.stamp != Some(stamp) {
+            drop(core);
+            let catalog = snapshot::Catalog::from_session(session);
+            core = lock(&self.core);
+            core.catalog = catalog;
+        }
+        core.generation = stamp.generation;
+        core.catalog_revision = stamp.revision;
+        core.flags = TransportFlags::from_manifest(session.document().manifest());
+        snapshot::push(&mut core, session, transport, &self.name);
+        core.meters = None;
+    }
+
     /// Sync the desktop's current selection for phones using "follow".
     pub fn set_selected_track(&self, track: Option<TrackId>) {
         lock(&self.core).selected_track = track;
@@ -802,6 +825,12 @@ impl Core {
                             .is_none_or(|device| device.access != Access::Control)
                     {
                         peer.send(json!({"t":"toast","msg":"This phone may play notes only."}));
+                        return true;
+                    }
+                    if self.suspended {
+                        if let Action::Sub { s, .. } = &request.action {
+                            peer.selection.screen = clean_screen(s);
+                        }
                         return true;
                     }
                     if let Action::Art { id, i, s } = &request.action

@@ -95,6 +95,7 @@ pub(super) struct State {
     pages: [Page; 3],
     notice: Option<String>,
     tag_editor: tags::Editor,
+    instrument_click: Option<(egui::Id, f64)>,
 }
 
 #[derive(Default)]
@@ -570,6 +571,18 @@ impl State {
         target: &BrowserTarget<'_>,
         options: &mut Preferences,
     ) -> (bool, Vec<Command>) {
+        let release = ui.input(|input| {
+            input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some((input.time, modifiers.alt)),
+                _ => None,
+            })
+        });
+        let previous_click = release.and_then(|_| self.instrument_click.take());
         let (page, categories, title) = match stage {
             DeviceKind::Instrument => (&mut self.pages[0], INSTRUMENTS, "Instruments"),
             DeviceKind::Audio => (&mut self.pages[1], AUDIO, "Audio Effects"),
@@ -653,23 +666,25 @@ impl State {
             Destination::new(target.session, target.selected_track, stage)
         };
         if let Err(reason) = destination {
-            ui.label(theme::secondary(reason));
+            let status = if stage == DeviceKind::Instrument && !target.blocked {
+                "Activate an instrument to add it on a new track."
+            } else {
+                reason
+            };
+            ui.label(theme::secondary(status));
         }
         if let Some(notice) = &self.notice {
             ui.label(theme::secondary(notice).color(theme::WARNING));
         }
         ui.separator();
-        if rows.is_empty() {
+        let empty = if rows.is_empty() {
             let filtered = !terms.is_empty()
                 || page.category.is_some()
                 || page.filter != tags::Filter::All
                 || page.plugins.format.is_some()
                 || page.plugins.vendor.is_some();
             let (label, hint) = match (filtered, stage) {
-                (true, _) => (
-                    "No matching devices.",
-                    "Try a different search or clear the filters.",
-                ),
+                (true, _) => ("No matches", "Try a different search or clear the filters."),
                 (false, DeviceKind::Instrument) => (
                     "No instruments yet",
                     "Choose and approve a VST3 instrument in the track's VST plug-ins section to add it here.",
@@ -683,16 +698,45 @@ impl State {
                     "Add MIDI effects before an instrument to process incoming notes.",
                 ),
             };
-            ui.label(theme::secondary(label));
-            ui.label(theme::secondary(hint).size(11.0));
-        }
+            Some((label, hint))
+        } else {
+            None
+        };
         let mut builtin = 0;
         let mut plugins = 0;
         let mut preset_rows = 0;
-        egui::ScrollArea::vertical()
-            .id_salt(("browser devices", title))
+        let mut list = egui::ScrollArea::vertical();
+        if empty.is_some() {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        list.id_salt(("browser devices", title))
             .auto_shrink([false; 2])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                if let Some((label, hint)) = empty {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), viewport.height()),
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown)
+                            .with_cross_justify(false),
+                        |ui| {
+                            let response = ui.add(
+                                egui::Label::new(theme::secondary(label).size(10.0))
+                                    .halign(egui::Align::Center)
+                                    .selectable(false),
+                            );
+                            ui.ctx().accesskit_node_builder(response.id, |node| {
+                                node.set_description(hint);
+                            });
+                            if response.contains_pointer() {
+                                egui::Tooltip::for_widget(&response)
+                                    .at_pointer()
+                                    .show(|ui| {
+                                        ui.label(hint);
+                                    });
+                            }
+                        },
+                    );
+                    return;
+                }
                 let group_by_vendor = page.plugins.group_by_vendor;
                 let group_by_source = options.group_by_source;
                 let mut show_row = |ui: &mut Ui, row: &Row| {
@@ -703,19 +747,65 @@ impl State {
                             &terms[..]
                         };
                         let mut show_device = |ui: &mut Ui| {
-                            let response = device_row(ui, row, options);
-                            if response.clicked() {
-                                match &destination {
-                                    Ok(destination) => {
-                                        match destination.command(target.session, stage, row) {
-                                            Ok(command) => {
-                                                self.notice = None;
-                                                commands.push(command);
-                                            }
-                                            Err(error) => self.notice = Some(error),
-                                        }
+                            let response = device_row(ui, stage, row, options);
+                            let activation = if stage != DeviceKind::Instrument {
+                                response.clicked().then_some(false)
+                            } else if response.clicked_by(egui::PointerButton::Primary)
+                                && let Some((now, alt)) = release
+                            {
+                                let delay = ui.ctx().options(|options| {
+                                    options.input_options.max_double_click_delay
+                                });
+                                let same_row = previous_click.is_some_and(|(id, then)| {
+                                    id == response.id && now - then < delay
+                                });
+                                self.instrument_click = (!same_row).then_some((response.id, now));
+                                same_row.then_some(alt)
+                            } else if response.clicked() {
+                                ui.input(|input| {
+                                    if input.has_accesskit_action_request(
+                                        response.id,
+                                        egui::accesskit::Action::Click,
+                                    ) {
+                                        return Some(false);
                                     }
-                                    Err(_) => self.notice = None,
+                                    input.events.iter().find_map(|event| match event {
+                                        egui::Event::Key {
+                                            key: egui::Key::Enter | egui::Key::Space,
+                                            pressed: true,
+                                            repeat: false,
+                                            modifiers,
+                                            ..
+                                        } => Some(modifiers.alt),
+                                        _ => None,
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(alt) = activation {
+                                self.notice = None;
+                                self.instrument_click = None;
+                                if stage == DeviceKind::Instrument
+                                    && !target.blocked
+                                    && (destination.is_err() || alt)
+                                {
+                                    commands.push(match row.source {
+                                        Source::Builtin(kind) => {
+                                            Command::CreateInstrumentTrack { kind: kind as u32 }
+                                        }
+                                        Source::Plugin(plugin_id) => {
+                                            Command::CreateHostedInstrumentTrack {
+                                                name: row.name.clone(),
+                                                plugin_id,
+                                            }
+                                        }
+                                    });
+                                } else if let Ok(destination) = &destination {
+                                    match destination.command(target.session, stage, row) {
+                                        Ok(command) => commands.push(command),
+                                        Err(error) => self.notice = Some(error),
+                                    }
                                 }
                             }
                             response.context_menu(|ui| {
@@ -784,7 +874,7 @@ impl State {
                             show_section(ui, section);
                         }
                     }
-                } else if !rows.is_empty() {
+                } else {
                     show_section(ui, &rows);
                 }
             });
@@ -816,6 +906,7 @@ impl State {
 
     pub(super) fn clear_notice(&mut self) {
         self.notice = None;
+        self.instrument_click = None;
     }
 }
 
@@ -856,7 +947,7 @@ fn search_field(ui: &mut Ui, title: &str, label: egui::Id, query: &mut String) -
     count
 }
 
-fn device_row(ui: &mut Ui, row: &Row, options: &Preferences) -> egui::Response {
+fn device_row(ui: &mut Ui, stage: DeviceKind, row: &Row, options: &Preferences) -> egui::Response {
     let name = if options.favorites.contains(&row.key) {
         format!("★ {}", row.name)
     } else {
@@ -914,9 +1005,20 @@ fn device_row(ui: &mut Ui, row: &Row, options: &Preferences) -> egui::Response {
     if !marks.text.is_empty() {
         button = button.right_text(marks);
     }
+    let action = if stage == DeviceKind::Instrument {
+        "Double-click to add"
+    } else {
+        "Add"
+    };
     let response = ui
         .add_sized([width, 20.0], button)
-        .on_hover_text(format!("Add {} · {detail}", row.name));
+        .on_hover_text(format!("{action} {} · {detail}", row.name));
+    if stage == DeviceKind::Instrument {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(detail.as_str());
+        });
+    }
     project_focus(ui, response)
 }
 

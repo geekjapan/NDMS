@@ -409,11 +409,9 @@ impl SessionObserver for Performance<'_> {
     }
 
     fn tempo(&mut self, frame: u64, beat: f64, bpm: f64) {
-        if self.audio.capture_clock.is_some_and(|(stamp, id)| {
-            stamp == self.stamp && id.0 > self.audio.closed_through.load(Ordering::Acquire)
-        }) {
+        if let Some(stamp) = self.audio.recording_stamp() {
             self.audio.event(
-                self.stamp,
+                stamp,
                 SessionEventKind::Tempo(SessionTempo::new(frame, beat, bpm)),
             );
         }
@@ -453,7 +451,24 @@ impl SessionAudio {
             .expect("reserved Session receipt slot");
     }
 
+    fn recording_stamp(&self) -> Option<GraphStamp> {
+        let (stamp, id) = self.capture_clock?;
+        (id.0 > self.closed_through.load(Ordering::Acquire)).then_some(stamp)
+    }
+
     pub fn event(&mut self, stamp: GraphStamp, kind: SessionEventKind) {
+        // A pass keeps its opening revision through folds, up to the first actual replacement.
+        let stamp = match kind {
+            SessionEventKind::GraphReplaced { .. } | SessionEventKind::Closed { .. } => {
+                let original = self.recording_stamp();
+                self.capture_clock = None;
+                original.unwrap_or(stamp)
+            }
+            SessionEventKind::Transition(_) | SessionEventKind::RenderFault { .. } => {
+                self.recording_stamp().unwrap_or(stamp)
+            }
+            _ => stamp,
+        };
         self.event_sequence = self.event_sequence.wrapping_add(1);
         let event = SessionEvent {
             sequence: self.event_sequence,
@@ -510,7 +525,7 @@ impl SessionAudio {
                 for track in tracks {
                     if let Some(scene) = renderer.active_slot(track) {
                         self.event(
-                            stamp,
+                            request.stamp,
                             SessionEventKind::SceneClip {
                                 request: request.id,
                                 track,
@@ -525,6 +540,7 @@ impl SessionAudio {
                 }
             }
             Command::CaptureActiveSlots | Command::StartPass => {
+                let stamp = request.stamp;
                 let frame = renderer.position();
                 let recording = matches!(request.command, Command::StartPass);
                 if recording {

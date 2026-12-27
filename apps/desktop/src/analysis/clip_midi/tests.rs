@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::{Arc, Mutex, mpsc};
+
+use ndms_analysis::Cancellation;
+use ndms_project::ProjectDocument;
+use ndms_session::Command;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::analysis::Worker;
+
+#[test]
+fn synthetic_transcription_commits_the_trimmed_clip_at_its_tempo_in_one_undo_step() {
+    let (scratch, mut session) = project(|manifest| {
+        manifest["master"]["automation"] = json!([{
+            "target": 6,
+            "points": [
+                {"beat": 0, "value": 60}, {"beat": 3, "value": 60}, {"beat": 3, "value": 120},
+            ],
+        }]);
+    });
+    let source_clip = session.document().manifest()["tracks"][0]["audioClips"][0].clone();
+    let original = std::fs::read(scratch.path().join("source.wav")).unwrap();
+    let mut panel = AnalysisPanel::default();
+    let cancel = Cancellation::default();
+    let mut job = Job {
+        cancellation: &cancel,
+        progress: &mut |_| {},
+    };
+    let source = source(&session);
+    let input = MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job).unwrap();
+    assert_eq!(input.audio.frames.len(), 16_000);
+    assert!(input.audio.frames[0][0] > 0.49);
+    assert!(input.audio.frames[8000][0] < -0.49);
+    let edit = input
+        .prepare_edit(
+            source,
+            MidiMode::Harmony,
+            vec![note(60, 1.25, 1.75)],
+            &mut job,
+        )
+        .unwrap();
+    post_synthetic_result(&mut panel, edit);
+    let AudioAnalysisReceipt::Midi { notes, track } =
+        panel.finish_clip_midi(&mut session).unwrap().unwrap()
+    else {
+        panic!("expected the new MIDI track");
+    };
+    assert_eq!(notes, 1);
+    assert_eq!(session.track_id(1), Some(track));
+    let manifest = session.document().manifest();
+    assert_eq!(manifest["tracks"][0]["audioClips"][0], source_clip);
+    assert_eq!(manifest["tracks"][1]["instrument"]["kind"], 6);
+    let result = &manifest["tracks"][1]["midiClips"][0];
+    assert_eq!(result["startBeat"], 2.0);
+    assert_eq!(result["lengthBeats"], 3.0);
+    assert_eq!(result["notes"][0]["start"], 1.5);
+    assert_eq!(result["notes"][0]["length"], 1.0);
+    assert_eq!(result["notes"][0]["pitch"], 60);
+    assert!(panel.finish_clip_midi(&mut session).is_none());
+    assert_eq!(
+        std::fs::read(scratch.path().join("source.wav")).unwrap(),
+        original
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(session.track_id(1).is_none());
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.track_id(1), Some(track));
+
+    let destination = scratch.path().join("Converted.nota");
+    ndms_storage::save_as(session.document(), &destination).unwrap();
+    let saved = ProjectDocument::open(&destination).unwrap();
+    assert_eq!(
+        saved.manifest()["tracks"][1]["midiClips"][0]["notes"],
+        session.document().manifest()["tracks"][1]["midiClips"][0]["notes"],
+    );
+}
+
+#[test]
+fn synthetic_melody_follows_the_reversed_warp_trim_and_excludes_overlapping_notes() {
+    let (_scratch, mut session) = project(|manifest| {
+        let clip = &mut manifest["tracks"][0]["audioClips"][0];
+        clip["warpEnabled"] = json!(1);
+        clip["warpMarkers"] = json!([
+            {"src": 8000, "beat": 0}, {"src": 16000, "beat": 4}, {"src": 24000, "beat": 6},
+        ]);
+        clip["warpPlayStart"] = json!(2);
+        clip["warpPlayEnd"] = json!(6);
+        clip["reversed"] = json!(true);
+    });
+    let source = source(&session);
+    let cancel = Cancellation::default();
+    let mut job = Job {
+        cancellation: &cancel,
+        progress: &mut |_| {},
+    };
+    let input = MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job).unwrap();
+    assert_eq!(input.audio.frames.len(), 12_000);
+    assert!(input.audio.frames[0][0] < -0.49);
+    let edit = input
+        .prepare_edit(
+            source,
+            MidiMode::Melody,
+            vec![note(60, 0.5, 1.25), note(64, 0.5, 0.75)],
+            &mut job,
+        )
+        .unwrap();
+    edit.commit(&mut session).unwrap();
+    let result = &session.document().manifest()["tracks"][1]["midiClips"][0];
+    assert_eq!(result["lengthBeats"], 4.0);
+    let notes = result["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pitch"], 60);
+    assert_eq!(notes[0]["start"], 1.0);
+    assert_eq!(notes[0]["length"], 2.0);
+}
+
+#[test]
+fn synthetic_notes_use_the_authored_warp_window_even_before_the_first_marker() {
+    for (low, high, reverse, onset, end, expected_start, expected_length) in [
+        (0.0, 3.0, false, 0.5, 0.75, 2.0, 0.5),
+        (0.5, 2.5, false, 0.0, 0.25, 0.5, 0.5),
+        (0.5, 2.5, true, 0.25, 0.75, 0.5, 1.0),
+        (1.5, 2.5, true, 0.25, 0.5, 0.5, 0.5),
+    ] {
+        let (_scratch, mut session) = project(|manifest| {
+            let clip = &mut manifest["tracks"][0]["audioClips"][0];
+            clip["warpEnabled"] = json!(1);
+            clip["warpMarkers"] = json!([{"src": 0, "beat": 1}, {"src": 8000, "beat": 3}]);
+            clip["warpPlayStart"] = json!(low);
+            clip["warpPlayEnd"] = json!(high);
+            clip["reversed"] = json!(reverse);
+        });
+        let source = source(&session);
+        let mut job = Job {
+            cancellation: &Cancellation::default(),
+            progress: &mut |_| {},
+        };
+        MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job)
+            .unwrap()
+            .prepare_edit(
+                source,
+                MidiMode::Harmony,
+                vec![note(60, onset, end)],
+                &mut job,
+            )
+            .unwrap()
+            .commit(&mut session)
+            .unwrap();
+        let clip = &session.document().manifest()["tracks"][1]["midiClips"][0];
+        assert_eq!(clip["lengthBeats"], high - low);
+        assert_eq!(clip["notes"][0]["start"], expected_start);
+        assert_eq!(clip["notes"][0]["length"], expected_length);
+    }
+}
+
+#[test]
+fn synthetic_melody_stays_monophonic_when_warp_compresses_notes() {
+    let (_scratch, mut session) = project(|manifest| {
+        let clip = &mut manifest["tracks"][0]["audioClips"][0];
+        clip["warpEnabled"] = json!(1);
+        clip["warpMarkers"] = json!([{"src": 0, "beat": 0}, {"src": 8000, "beat": 0.2}]);
+    });
+    let source = source(&session);
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job)
+        .unwrap()
+        .prepare_edit(
+            source,
+            MidiMode::Melody,
+            vec![note(60, 0.0, 0.15), note(62, 0.20, 0.35)],
+            &mut job,
+        )
+        .unwrap()
+        .commit(&mut session)
+        .unwrap();
+    let notes = session.document().manifest()["tracks"][1]["midiClips"][0]["notes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["pitch"], 60);
+    assert_eq!(notes[1]["pitch"], 62);
+    let first_end = notes[0]["start"].as_f64().unwrap() + notes[0]["length"].as_f64().unwrap();
+    let second_start = notes[1]["start"].as_f64().unwrap();
+    assert!((second_start - 0.04).abs() < 1e-12);
+    assert!(first_end <= second_start);
+}
+
+#[test]
+fn synthetic_transcription_uses_live_tempo_and_rejects_a_resumed_tempo_lane() {
+    let (_scratch, mut session) = project(|manifest| {
+        manifest["master"]["automation"] = json!([{
+            "target": 6, "points": [{"beat": 0, "value": 60}],
+        }]);
+        manifest["tracks"][0]["audioClips"][0]["lengthFrames"] = json!(8000);
+    });
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 120.0 }])
+        .unwrap();
+    assert_eq!(session.manual_tempo_bpm(), Some(120.0));
+
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let mut convert = |session: &ProjectSession| {
+        let source = source(session);
+        MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job)
+            .unwrap()
+            .prepare_edit(
+                source,
+                MidiMode::Harmony,
+                vec![note(60, 0.5, 0.75)],
+                &mut job,
+            )
+            .unwrap()
+    };
+    convert(&session).commit(&mut session).unwrap();
+    let clip = &session.document().manifest()["tracks"][1]["midiClips"][0];
+    assert_eq!(clip["lengthBeats"], 2.0);
+    assert_eq!(clip["notes"][0]["start"], 1.0);
+
+    let mut panel = AnalysisPanel::default();
+    post_synthetic_result(&mut panel, convert(&session));
+    let stamp = session.stamp();
+    session.reenable_all_automation(stamp).unwrap();
+    assert_eq!(session.stamp().generation, stamp.generation);
+    assert!(session.stamp().revision > stamp.revision);
+    assert!(panel.finish_clip_midi(&mut session).unwrap().is_err());
+    assert!(session.track_id(2).is_none());
+}
+
+#[test]
+fn cancelled_and_stale_synthetic_completions_leave_the_project_unchanged() {
+    let (_scratch, mut session) = project(|_| {});
+    let cancel = Cancellation::default();
+    let mut job = Job {
+        cancellation: &cancel,
+        progress: &mut |_| {},
+    };
+    let mut panel = AnalysisPanel::default();
+    let make_edit = |session: &ProjectSession, job: &mut Job<'_>| {
+        let source = source(session);
+        MidiInput::read(&source, session.playback_tempo().unwrap(), job)
+            .unwrap()
+            .prepare_edit(source, MidiMode::Harmony, vec![note(60, 0.5, 0.75)], job)
+            .unwrap()
+    };
+
+    let cancellation = post_synthetic_result(&mut panel, make_edit(&session, &mut job));
+    cancellation.cancel();
+    assert!(panel.finish_clip_midi(&mut session).unwrap().is_err());
+    assert!(!session.can_undo());
+
+    post_synthetic_result(&mut panel, make_edit(&session, &mut job));
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Changed".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        panel.finish_clip_midi(&mut session).unwrap().err().unwrap(),
+        "The project changed while transcribing the audio clip."
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Changed"
+    );
+    assert!(session.track_id(1).is_none());
+
+    post_synthetic_result(&mut panel, make_edit(&session, &mut job));
+    panel.poll_worker();
+    panel.discard_conversion();
+    assert!(panel.finish_clip_midi(&mut session).is_none());
+    assert!(session.track_id(1).is_none());
+}
+
+#[test]
+fn arrangement_action_with_no_verified_model_opens_setup_without_editing() {
+    let (_scratch, session) = project(|_| {});
+    let ctx = Context::default();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.workspace = Some(crate::Workspace::new(
+        session.document().clone(),
+        &ctx,
+        false,
+    ));
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    desktop.dispatch(
+        crate::Action::ConvertAudioClip(stamp, track, 0, MidiMode::Harmony),
+        &ctx,
+    );
+    assert!(desktop.analysis_visible);
+    assert!(!desktop.analysis.converting());
+    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+fn project(customize: impl FnOnce(&mut Value)) -> (tempfile::TempDir, ProjectSession) {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("source.wav");
+    let audio = Audio {
+        sample_rate: 8000,
+        frames: [[0.0; 2], [0.5; 2], [-0.5; 2], [0.0; 2]]
+            .into_iter()
+            .flat_map(|frame| std::iter::repeat_n(frame, 8000))
+            .collect(),
+    };
+    audio.write_wav(&path).unwrap();
+    let document = ProjectDocument::new()
+        .with_sample_file(scratch.path(), &path)
+        .unwrap();
+    let (_, sample) = document.sample_files().next().unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type": 0, "name": "Audio",
+        "audioClips": [{
+            "sample": sample, "startBeat": 2, "sourceOffsetFrames": 8000,
+            "lengthFrames": 16000, "active": true,
+        }],
+    }]);
+    customize(&mut manifest);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    (scratch, session)
+}
+
+fn source(session: &ProjectSession) -> AudioClipAnalysis {
+    session
+        .prepare_audio_clip_analysis(session.stamp(), session.track_id(0).unwrap(), 0)
+        .unwrap()
+}
+
+fn note(midi: u8, start_seconds: f64, end_seconds: f64) -> Note {
+    Note {
+        midi,
+        start_seconds,
+        end_seconds,
+        amplitude: 0.8,
+    }
+}
+
+fn post_synthetic_result(panel: &mut AnalysisPanel, edit: AudioAnalysisEdit) -> Arc<Cancellation> {
+    let (send, result) = mpsc::sync_channel(1);
+    let cancellation = Arc::new(Cancellation::default());
+    panel.worker = Some(Worker {
+        task: Task::ClipMidi,
+        cancellation: cancellation.clone(),
+        progress: Arc::new(Mutex::new(None)),
+        result,
+    });
+    assert!(send.send(Ok(Completed::ClipMidi(Box::new(edit)))).is_ok());
+    cancellation
+}

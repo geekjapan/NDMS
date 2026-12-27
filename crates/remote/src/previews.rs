@@ -13,13 +13,13 @@ pub enum ClipContent {
     Peaks(Vec<u8>),
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ClipPreview {
     name: String,
     color: [u8; 3],
     length: f64,
     recording: bool,
-    content: ClipContent,
+    content: Arc<ClipContent>,
 }
 
 impl ClipPreview {
@@ -43,14 +43,14 @@ impl ClipPreview {
                 0.0
             },
             recording,
-            content,
+            content: Arc::new(content),
         }
     }
 
     fn wire(&self, id: TrackId, index: usize) -> Value {
         let [r, g, b] = self.color;
         let mut value = json!({"id":id,"i":index,"nm":self.name,"col":format!("#{r:02X}{g:02X}{b:02X}"),"len":self.length});
-        match &self.content {
+        match self.content.as_ref() {
             ClipContent::Notes(notes) => {
                 value["k"] = json!("n");
                 value["n"] = json!(notes);

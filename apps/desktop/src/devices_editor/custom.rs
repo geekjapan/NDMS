@@ -44,6 +44,7 @@ struct Draft {
     stamp: Stamp,
     source: String,
     samples: Vec<(u8, Vec<u8>)>,
+    patch_editor: patch::Editor,
     validation: Option<Result<(), String>>,
     submitted: bool,
 }
@@ -90,6 +91,7 @@ impl Inspector {
                 stamp,
                 source: source.to_owned(),
                 samples: Vec::new(),
+                patch_editor: patch::Editor::default(),
                 validation: None,
                 submitted: false,
             },
@@ -132,6 +134,7 @@ impl Inspector {
                             stamp,
                             source: file.source,
                             samples: file.samples,
+                            patch_editor: patch::Editor::default(),
                             validation: None,
                             submitted: false,
                         });
@@ -307,6 +310,7 @@ impl Inspector {
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
                     samples: Vec::new(),
+                    patch_editor: patch::Editor::default(),
                     validation: None,
                     submitted: false,
                 });
@@ -517,10 +521,15 @@ fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mu
     }
     let patch_source = ndms_session::device_patch::DevicePatch::looks_like(&draft.source);
     let changed = if patch_source {
-        let mut changed = patch::edit(ui, &mut draft.source);
+        let mut changed = draft.patch_editor.edit(ui, &mut draft.source);
         egui::CollapsingHeader::new("Patch JSON")
             .default_open(true)
-            .show(ui, |ui| changed |= source_text(ui, &mut draft.source));
+            .show(ui, |ui| {
+                if source_text(ui, &mut draft.source) {
+                    draft.patch_editor = patch::Editor::default();
+                    changed = true;
+                }
+            });
         changed
     } else {
         source_text(ui, &mut draft.source)

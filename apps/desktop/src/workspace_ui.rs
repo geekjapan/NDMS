@@ -1231,6 +1231,9 @@ impl Desktop {
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);
                 }
+                if let Some((track, index, mode)) = input.clip_midi {
+                    actions.push(Action::ConvertAudioClip(stamp, track, index, mode));
+                }
                 if let Some((drop, track, beat)) = input.midi_drop {
                     actions.push(Action::ImportMidi(
                         stamp,
@@ -1270,7 +1273,9 @@ impl Desktop {
 
     fn browser_panel(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let blocked = self.device_editing_blocked();
-        let workspace = self.workspace.as_ref().expect("browser requires a project");
+        let freeze = self.freeze_availability();
+        let can_edit = !blocked && self.pending_project_save.is_none();
+        let workspace = self.workspace.as_mut().expect("browser requires a project");
         let stamp = workspace.session.stamp();
         let plugins = self.device_editor.browser_plugin_catalog(stamp.generation);
         let side = self.settings.preview().dock_placement.browser;
@@ -1297,7 +1302,7 @@ impl Desktop {
             ))
             .show(ctx, |ui| {
                 let mut content = ui.new_child(egui::UiBuilder::new());
-                let commands = self.browser.show_with_target(
+                let commands = self.browser.show_with_inspector(
                     &mut content,
                     crate::browser::BrowserTarget {
                         session: &workspace.session,
@@ -1307,6 +1312,14 @@ impl Desktop {
                         blocked,
                     },
                     self.playback.beat,
+                    Some(crate::browser::TrackInspectorControls {
+                        arrangement: &mut workspace.arrangement,
+                        articulation: &mut self.articulation,
+                        actions,
+                        freeze,
+                        language: self.settings.preview().language,
+                        can_edit,
+                    }),
                 );
                 edge.show(
                     ui,
@@ -1433,6 +1446,7 @@ impl Desktop {
                     });
                 });
                 workspace.editor.show_time = self.settings.current.transport_show_time;
+                workspace.editor.set_pattern_playing(self.playback.playing);
                 workspace.editor.grid_settings = self.settings.current.clip_grid;
                 workspace
                     .editor
@@ -1441,6 +1455,9 @@ impl Desktop {
                 workspace.editor.clip_panel_side =
                     self.settings.preview().dock_placement.clip_panel;
                 workspace.editor.clip_panel = self.settings.current.clip_panel;
+                workspace.editor.tool_clips = workspace
+                    .arrangement
+                    .additional_midi_selections(&workspace.session, &workspace.song);
                 let commands = workspace.editor.show(
                     ui,
                     &workspace.session,
@@ -1490,6 +1507,7 @@ impl Desktop {
             .as_mut()
             .expect("clip editor requires a project");
         workspace.editor.show_time = self.settings.current.transport_show_time;
+        workspace.editor.set_pattern_playing(self.playback.playing);
         workspace.editor.grid_settings = self.settings.current.clip_grid;
         workspace
             .editor
@@ -1498,6 +1516,9 @@ impl Desktop {
         workspace.editor.clip_panel_side = clip_panel_side;
         workspace.editor.clip_panel = self.settings.current.clip_panel;
         workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
+        workspace.editor.tool_clips = workspace
+            .arrangement
+            .additional_midi_selections(&workspace.session, &workspace.song);
         let commands = workspace.editor.detached(
             ctx,
             &workspace.session,
@@ -2841,6 +2862,9 @@ fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mu
             actions.push(Action::SelectMixerMaster(stamp.generation))
         }
         None => {}
+    }
+    if let Some((track, device)) = input.device {
+        actions.push(Action::OpenMixerDevices(stamp.generation, track, device));
     }
     if !input.commands.is_empty() {
         actions.push(Action::PanelCommands(stamp, input.commands));

@@ -897,6 +897,13 @@ impl VoiceEngine for Rhythm {
         Some(self)
     }
 
+    fn can_continue_midi_routing(&self) -> bool {
+        self.effects
+            .iter()
+            .flatten()
+            .all(|insert| insert.effect.observer().is_none())
+    }
+
     fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
         Some(|action, voice| action == 8 && (0..PADS as i32).contains(&voice))
     }

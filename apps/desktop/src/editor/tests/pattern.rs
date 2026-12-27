@@ -413,6 +413,7 @@ fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
     let previous = editor.text("Previous", None);
     assert!(editor.click(previous, Modifiers::NONE).is_empty());
     editor.text("Page 2 / 4 · Beat 4.5", None);
+    editor.editor.set_pattern_playing(true);
     editor.position = 11.75;
     let fragment = editor.text("01", Some("E4"));
     let output = editor.draw(Vec::new(), Modifiers::NONE).0;
@@ -455,6 +456,8 @@ fn pattern_highlights_the_source_step_at_the_repeated_clip_cursor() {
     };
     assert!(!indicated(editor.draw(Vec::new(), Modifiers::NONE).0));
     editor.position = 8.125;
+    assert!(!indicated(editor.draw(Vec::new(), Modifiers::NONE).0));
+    editor.editor.set_pattern_playing(true);
     assert!(indicated(editor.draw(Vec::new(), Modifiers::NONE).0));
     editor.position = 11.225;
     assert!(indicated(editor.draw(Vec::new(), Modifiers::NONE).0));
@@ -595,4 +598,59 @@ fn pattern_press_previews_until_release_without_opening_the_row_menu() {
     );
     assert!(commands.is_empty());
     assert!(!editor.session.can_undo());
+}
+
+#[test]
+fn pattern_can_jump_to_a_bar_and_edit_it_while_playback_moves_elsewhere() {
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(20.1);
+    let document = editor.session.document().with_manifest(manifest).unwrap();
+    editor.session = ProjectSession::new(document);
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    let before = editor.notes().clone();
+    editor.width = 700.0;
+
+    let chooser = editor.text("Bar 1", None);
+    assert!(editor.click(chooser, Modifiers::NONE).is_empty());
+    let fifth = editor.text("Bar 5", None);
+    assert!(editor.click(fifth, Modifiers::NONE).is_empty());
+    editor.text("Page 5 / 6 · Beat 17", None);
+    assert_eq!(editor.notes(), &before);
+
+    editor.editor.set_pattern_playing(true);
+    editor.position = 24.3;
+    let step = editor.text("02", Some("C4"));
+    let indicated = |output: egui::FullOutput| {
+        output.shapes.into_iter().any(|shape| {
+            matches!(shape.shape, Shape::Rect(rect) if rect.stroke.color == AMBER
+                && rect.stroke.width == 1.5 && rect.rect.contains(step))
+        })
+    };
+    assert!(indicated(editor.draw(Vec::new(), Modifiers::NONE).0));
+
+    assert!(editor.pointer(step, true, Modifiers::NONE).is_empty());
+    editor.position = 8.25;
+    let (output, commands) = editor.draw(Vec::new(), Modifiers::NONE);
+    assert!(commands.is_empty());
+    assert!(!indicated(output));
+    editor.text("Page 5 / 6 · Beat 17", None);
+
+    let commands = editor.pointer(step, false, Modifiers::NONE);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::CreateNote {
+            pitch: 60,
+            start: 16.25,
+            length: 0.25,
+            ..
+        }]
+    ));
+    editor.apply(&commands);
+    assert_eq!(
+        &array(editor.notes())[..array(&before).len()],
+        array(&before)
+    );
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
 }

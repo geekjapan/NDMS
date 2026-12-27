@@ -3,6 +3,7 @@
 use super::*;
 use eframe::egui::accesskit::{Action, ActionRequest, TreeUpdate};
 
+mod multi_clip;
 mod pitch_expression;
 
 struct Roll {
@@ -21,6 +22,10 @@ impl Roll {
     }
 
     fn with_chord(chord: bool) -> Self {
+        Self::with_note_fixture(chord, |_| {})
+    }
+
+    fn with_note_fixture(chord: bool, setup: impl FnOnce(&mut Value)) -> Self {
         let (source, ctx) = fixture();
         ctx.enable_accesskit();
         let mut manifest = source.document().manifest().clone();
@@ -40,6 +45,7 @@ impl Roll {
                 .unwrap()
                 .push(json!({"pitch": 64, "start": 0.5, "length": 1.0, "velocity": 0.8}));
         }
+        setup(&mut first["notes"]);
         let mut second = first.clone();
         second["startBeat"] = json!(4);
         second["notes"][0]["extension"] = json!({"tag": 6});
@@ -693,11 +699,8 @@ fn generated_preview_sounds_in_transport_and_escape_restores_linked_material() {
     let (mut control, mut endpoint) = connect(renderer, graph);
     let mut block = [[0.0; 2]; 128];
     roll.generate("Euclidean", false);
-    let (_, command) = roll.editor.piano_preview().unwrap();
-    let candidate = roll
-        .session
-        .preview(stamp, std::slice::from_ref(command))
-        .unwrap();
+    let (_, commands) = roll.editor.piano_preview(roll.session.stamp()).unwrap();
+    let candidate = roll.session.preview(stamp, commands).unwrap();
     let preview = MidiPreview::prepare(candidate.document(), 48_000.0).unwrap();
     control.preview_midi(graph, preview).unwrap();
     endpoint.process(&mut block);
@@ -711,7 +714,7 @@ fn generated_preview_sounds_in_transport_and_escape_restores_linked_material() {
     assert_eq!(readback.sounding_notes(0), Some([1 << 36, 0]));
 
     roll.choose(Key::Escape);
-    assert!(roll.editor.piano_preview().is_none());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
     control.cancel_midi_preview();
     endpoint.process(&mut block);
     assert_eq!(readback.sounding_notes(0), Some([0, 0]));

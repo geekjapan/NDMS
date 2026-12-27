@@ -2382,6 +2382,15 @@ fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
 
 #[test]
 fn an_external_midi_cable_edit_chases_sounded_voices_and_keeps_pending_strum_time() {
+    check_cable_chase(false);
+}
+
+#[test]
+fn routing_keeps_the_new_scope_and_the_sounding_notes_for_a_later_cable_change() {
+    check_cable_chase(true);
+}
+
+fn check_cable_chase(with_routing: bool) {
     use ndms_engine::{
         ExternalMidiEvent as MidiEvent, ExternalMidiLive, ExternalMidiOutput, MidiEventKind,
     };
@@ -2434,24 +2443,37 @@ fn an_external_midi_cable_edit_chases_sounded_voices_and_keeps_pending_strum_tim
     }
     assert!(silent.pop().is_err());
 
+    let mut scope = [0.0; 32];
+    if with_routing {
+        let (replacement, _unused, readback) = prepare(&[]);
+        control
+            .publish_routing_edit(revision(1), replacement)
+            .unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        assert!(
+            readback.scope(0, &mut scope) > 23 && scope[23] > -100.0,
+            "replacement Twin should receive scope samples"
+        );
+    }
     let (connected, mut notes, instruments) = prepare(&[0, 1]);
     control
-        .publish_external_routes(revision(1), connected)
+        .publish_external_routes(revision(2), connected)
         .unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
-    let mut scope = [0.0; 32];
+    scope.fill(0.0);
     assert!(instruments.scope(0, &mut scope) > 23);
     assert!(
         scope[23] > -100.0,
         "the replacement Twin scope still receives audio"
     );
-    assert_eq!(notes.pop().unwrap(), (2048, 60));
-    assert_eq!(notes.pop().unwrap(), (2048, 64));
+    let start = if with_routing { 2176 } else { 2048 };
+    assert_eq!(notes.pop().unwrap(), (start, 60));
+    assert_eq!(notes.pop().unwrap(), (start, 64));
     assert!(notes.pop().is_err());
 
     let (reordered, mut notes, _) = prepare(&[1, 0]);
     control
-        .publish_external_routes(revision(2), reordered)
+        .publish_external_routes(revision(3), reordered)
         .unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
     for _ in 0..18 {
@@ -2711,4 +2733,258 @@ fn midi_slot_length_publication_preserves_active_phase_and_pending_launch_withou
             ..
         }
     ));
+}
+
+#[test]
+fn folding_a_device_keeps_the_wet_tail_sample_exact_without_callback_heap_activity() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind": 2}]);
+    let prepare =
+        |manifest| Renderer::prepare(&source.with_manifest(manifest).unwrap(), RATE).unwrap();
+    let (mut control, mut audio) = connect(prepare(manifest.clone()), FIRST);
+    let (mut unchanged, mut reference) = connect(prepare(manifest.clone()), FIRST);
+    let mut output = [[0.0; 2]; 512];
+    let mut expected = output;
+    control.play();
+    unchanged.play();
+    audio.process(&mut output);
+    reference.process(&mut expected);
+    control.publish_device_fold(revision(1)).unwrap();
+    let mut heard_tail = false;
+    for _ in 0..16 {
+        assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+        reference.process(&mut expected);
+        assert_eq!(output, expected);
+        heard_tail |= output.iter().flatten().any(|sample| sample.abs() > 1e-4);
+    }
+    assert!(heard_tail);
+}
+
+#[test]
+fn fold_and_routing_keep_arrangement_and_live_notes_without_retriggering_or_allocating() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+    let prepare = || {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[{"type":1, "instrument":{"kind":0},
+                    "midiEffects":[{"kind":4}],
+                    "midiClips":[{"startBeat":0,"lengthBeats":8,"active":true,
+                        "notes":[{"pitch":60,"start":0,"length":2,"velocity":0.8}]}]}]
+            }))
+            .unwrap();
+        Renderer::prepare(&document, RATE).unwrap()
+    };
+    let wire = |kind| {
+        LiveMidiEvent::new(MidiWireEvent {
+            track: 0,
+            kind,
+            frame_offset: 0,
+            role: 0,
+            channel: 0,
+        })
+    };
+    let note_id = (1 << 63) | 64;
+    let press = wire(LiveMidiKind::NoteOn {
+        note_id,
+        pitch: 64,
+        velocity: 0.75,
+    });
+    let release = wire(LiveMidiKind::NoteOff {
+        note_id,
+        pitch: 64,
+        velocity: 0,
+    });
+    let (mut control, mut audio) = connect(prepare(), FIRST);
+    let (mut unchanged, mut reference) = connect(prepare(), FIRST);
+    let mut out = [[0.0; 2]; 128];
+    let mut expected = out;
+    for port in [&mut control, &mut unchanged] {
+        port.play();
+        port.enqueue_live_midi(FIRST, &[press]).unwrap();
+    }
+    for block in 0..450 {
+        if block == 17 {
+            control.publish_device_fold(revision(1)).unwrap();
+        }
+        if block == 31 {
+            control
+                .publish_routing_edit(revision(2), prepare())
+                .unwrap();
+        }
+        if block == 60 {
+            control.enqueue_live_midi(revision(2), &[release]).unwrap();
+            unchanged.enqueue_live_midi(FIRST, &[release]).unwrap();
+        }
+        assert_eq!(memory_operations(|| audio.process(&mut out)), (0, 0));
+        reference.process(&mut expected);
+        if block == 16 {
+            assert!(expected.iter().flatten().any(|s| s.abs() > 0.01));
+        }
+        if let Some(frame) = out.iter().zip(expected.iter()).position(|(a, b)| a != b) {
+            panic!(
+                "block {block}, frame {frame}: {:?} != {:?}",
+                out[frame], expected[frame]
+            );
+        }
+    }
+    assert_eq!(control.snapshot().stamp, revision(2));
+}
+
+#[test]
+fn fold_preserves_queued_launch_but_cannot_skip_a_rejected_audio_edit() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    audio.process(&mut [[0.0; 2]; 1]);
+    let launch = control.queue_scene(FIRST, 0).unwrap();
+    for index in 1..=8 {
+        control.publish_device_fold(revision(index)).unwrap();
+    }
+    assert_eq!(control.snapshot().stamp, revision(8));
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 64])),
+        (0, 0)
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, launch);
+    assert_eq!(receipt.stamp, FIRST);
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::Queued { scene: 0, .. }
+    ));
+    assert_eq!(control.snapshot().pending_scene, Some(0));
+    for index in 9..=12 {
+        control
+            .publish_routing_edit(revision(index), session_renderer())
+            .unwrap();
+    }
+    assert_eq!(
+        control.publish_routing_edit(revision(13), session_renderer()),
+        Err(PublishError::Full)
+    );
+    assert_eq!(
+        control.publish_device_fold(revision(14)),
+        Err(PublishError::Stale)
+    );
+    assert_eq!(
+        control.publish_device_fold(GraphStamp {
+            generation: 2,
+            revision: 13
+        }),
+        Err(PublishError::Stale)
+    );
+    assert_eq!(control.snapshot().stamp, revision(8));
+    audio.process(&mut [[0.0; 2]; 64]);
+    assert_eq!(control.snapshot().stamp, revision(12));
+    control
+        .publish_routing_edit(revision(14), session_renderer())
+        .unwrap();
+    let delayed = control.queue_scene(revision(14), 1).unwrap();
+    control.publish_device_fold(revision(15)).unwrap();
+    audio.process(&mut [[0.0; 2]; 64]);
+    assert!(control.poll_session_receipt().is_none());
+    assert_eq!(control.reclaim(), 4);
+    // The snapshot cannot claim an enqueued sound change until the audio side receives it.
+    assert_eq!(control.snapshot().stamp, revision(12));
+    audio.process(&mut [[0.0; 2]; 64]);
+    assert_eq!(control.snapshot().stamp, revision(15));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, delayed);
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::Queued { scene: 1, .. }
+    ));
+    drop(audio);
+    assert_eq!(
+        control.publish_device_fold(revision(16)),
+        Err(PublishError::Closed)
+    );
+}
+
+#[test]
+fn routing_at_the_exact_loop_boundary_preserves_the_pending_release() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":1},
+            "tracks":[{"type":1,"instrument":{"kind":0},"midiClips":[
+                {"startBeat":0,"lengthBeats":4,"active":true,"notes":[
+                    {"pitch":60,"start":0.5,"length":1.0,"velocity":0.9}
+                ]}
+            ]}]
+        }))
+        .unwrap();
+    let prepare = || Renderer::prepare(&doc, RATE).unwrap();
+    let (mut control, mut audio) = connect(prepare(), FIRST);
+    let (mut unchanged, mut reference) = connect(prepare(), FIRST);
+    control.play();
+    unchanged.play();
+    let mut out = [[0.0; 2]; 240];
+    let mut expected = out;
+    for _ in 0..100 {
+        audio.process(&mut out);
+        reference.process(&mut expected);
+    }
+    assert_eq!(control.snapshot().position, 0);
+    assert!(out.iter().flatten().any(|s| s.abs() > 0.001));
+    control
+        .publish_routing_edit(revision(1), prepare())
+        .unwrap();
+    for block in 0..50 {
+        assert_eq!(memory_operations(|| audio.process(&mut out)), (0, 0));
+        reference.process(&mut expected);
+        assert!(
+            out == expected,
+            "different release after wrap at block {block}"
+        );
+    }
+}
+
+#[test]
+fn folding_keeps_session_tempo_and_transitions_on_the_recording_pass() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    audio.process(&mut [[0.; 2]; 1]);
+    let pass = control.start_session_pass(FIRST).unwrap();
+    control.publish_device_fold(revision(1)).unwrap();
+    audio.process(&mut [[0.; 2]; 255]);
+    let start = control.poll_session_event().unwrap();
+    assert_eq!(start.stamp, FIRST);
+    assert!(matches!(start.kind,SessionEventKind::PassStarted{request,..} if request==pass.id()));
+    control.queue_scene(revision(1), 1).unwrap();
+    control.publish_device_fold(revision(2)).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.; 2]; 704])),
+        (0, 0)
+    );
+    let step = control.poll_session_event().unwrap();
+    assert!(
+        matches!(step.kind,SessionEventKind::Tempo(tempo) if tempo.frame==480 && tempo.bpm()==90.0)
+    );
+    assert_eq!(step.stamp, FIRST);
+    let slot = control.poll_session_event().unwrap();
+    assert!(
+        matches!(slot.kind,SessionEventKind::Transition(change) if change.started && change.scene==1)
+    );
+    assert_eq!(slot.stamp, FIRST);
+    assert!(control.poll_session_event().is_none());
+
+    let snapshot = control.snapshot_active_scene(revision(2)).unwrap();
+    control.publish_device_fold(revision(3)).unwrap();
+    audio.process(&mut []);
+    let clip = control.poll_session_event().unwrap();
+    assert!(matches!(clip.kind,SessionEventKind::SceneClip{request,..} if request==snapshot));
+    assert_eq!(clip.stamp, revision(2));
+    control.publish(revision(4), session_renderer()).unwrap();
+    audio.process(&mut []);
+    let end = control.poll_session_event().unwrap();
+    assert!(matches!(end.kind, SessionEventKind::GraphReplaced{next,..} if next==revision(4)));
+    assert_eq!(end.stamp, FIRST);
+    control.queue_scene(revision(4), 1).unwrap();
+    audio.process(&mut [[0.; 2]; 1024]);
+    while let Some(event) = control.poll_session_event() {
+        assert_eq!(event.stamp, revision(4));
+        assert!(!matches!(event.kind, SessionEventKind::Tempo(_)));
+    }
+    drop(pass);
 }

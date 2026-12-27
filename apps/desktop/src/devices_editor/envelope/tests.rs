@@ -87,7 +87,7 @@ fn circles(output: &FullOutput, radius: f32) -> Vec<Pos2> {
 #[test]
 fn all_pinned_instruments_draw_envelope_handles() {
     for (kind, handles) in [
-        (0, 0),
+        (0, 3),
         (1, 3),
         (2, 3),
         (5, 6),

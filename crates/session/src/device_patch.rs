@@ -4,7 +4,9 @@
 
 mod catalog;
 mod lower;
-pub use catalog::list;
+pub use catalog::{Signal, list};
+
+use std::collections::{HashMap, HashSet};
 
 use ndms_custom::compiler::{self, Diagnostic};
 use serde::Deserialize;
@@ -64,6 +66,11 @@ pub struct Wire {
     pub to: String,
 }
 
+pub struct BlockPorts<'a> {
+    pub inputs: Vec<(&'a str, Signal)>,
+    pub outputs: Vec<(&'a str, Signal)>,
+}
+
 #[derive(Deserialize)]
 struct Parameter {
     id: String,
@@ -118,6 +125,110 @@ impl DevicePatch {
             ));
         }
         Ok(patch)
+    }
+
+    /// Port names and signal types in block order, including formula and parameter ports.
+    pub fn ports(&self) -> Result<Vec<BlockPorts<'_>>, String> {
+        use catalog::Operation;
+        let definitions = catalog::definitions(catalog::kind(&self.kind)?);
+        let mut ports: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|block| {
+                let mut ports = BlockPorts {
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                };
+                if let Some(def) = definitions.iter().find(|def| def.key == block.block_type) {
+                    match def.operation {
+                        Operation::Formula => {
+                            ports.inputs.extend(
+                                block
+                                    .inputs
+                                    .iter()
+                                    .map(|name| (name.as_str(), Signal::Control)),
+                            );
+                            ports.outputs.extend(
+                                block
+                                    .outputs
+                                    .iter()
+                                    .map(|name| (name.as_str(), Signal::Control)),
+                            );
+                        }
+                        Operation::Parameter => ports.outputs.extend(
+                            self.params
+                                .iter()
+                                .filter(|parameter| {
+                                    block.params.get("ids").is_none_or(|ids| {
+                                        ids.as_array().is_some_and(|ids| {
+                                            ids.iter().any(|id| id.as_str() == Some(&parameter.id))
+                                        })
+                                    })
+                                })
+                                .map(|parameter| (parameter.id.as_str(), Signal::Control)),
+                        ),
+                        _ => {
+                            ports
+                                .inputs
+                                .extend(def.inputs.iter().map(|p| (p.name, p.signal)));
+                            ports
+                                .outputs
+                                .extend(def.outputs.iter().map(|p| (p.name, p.signal)));
+                        }
+                    }
+                }
+                ports
+            })
+            .collect();
+        let by_id: HashMap<_, _> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block.id.as_str(), index))
+            .collect();
+        let mut downstream: HashMap<_, Vec<_>> = HashMap::new();
+        for wire in &self.wires {
+            let Some((from, output)) = wire.from.rsplit_once('.') else {
+                continue;
+            };
+            let Some((to, input)) = wire.to.rsplit_once('.') else {
+                continue;
+            };
+            if let (Some(&from), Some(&to)) = (by_id.get(from), by_id.get(to))
+                && self.blocks[to].block_type == "formula"
+            {
+                downstream
+                    .entry((from, output))
+                    .or_default()
+                    .push((to, input));
+            }
+        }
+        let mut audio: Vec<_> = ports
+            .iter()
+            .enumerate()
+            .flat_map(|(index, ports)| {
+                ports.outputs.iter().filter_map(move |&(name, signal)| {
+                    (signal == Signal::Audio).then_some((index, name))
+                })
+            })
+            .collect();
+        let mut stereo = HashSet::new();
+        while let Some(endpoint) = audio.pop() {
+            for &(to, input) in downstream.get(&endpoint).into_iter().flatten() {
+                if let Some((_, signal)) =
+                    ports[to].inputs.iter_mut().find(|(name, _)| *name == input)
+                {
+                    *signal = Signal::Audio;
+                    if stereo.insert(to) {
+                        for (name, signal) in &mut ports[to].outputs {
+                            *signal = Signal::Audio;
+                            audio.push((to, *name));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ports)
     }
 
     pub fn name(&self) -> &str {

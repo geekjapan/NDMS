@@ -4,13 +4,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ndms_midi::MidiEvent;
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::preview::TakePreview;
 use crate::spool::{AudioFrame, Event, Spool, Stop, recover_stopped};
 use crate::{CaptureStats, ProjectLoop, Recording, RecordingConfig, RecordingError};
 
@@ -371,6 +372,7 @@ pub struct Recorder {
     directory: PathBuf,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<Result<(), RecordingError>>>,
+    preview: Option<Arc<Mutex<TakePreview>>>,
 }
 
 impl Recorder {
@@ -381,6 +383,10 @@ impl Recorder {
 
     pub fn stats(&self) -> CaptureStats {
         self.shared.stats()
+    }
+
+    pub fn take_preview(&self) -> Option<TakePreview> {
+        Some(self.preview.as_ref()?.try_lock().ok()?.clone())
     }
 
     /// Persist callback acknowledgement so recovery can retain lead-in MIDI even if no
@@ -480,7 +486,7 @@ pub fn open_with_manual_tempo(
     config: RecordingConfig,
     manual_bpm: Option<f64>,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
-    open_with_span(recovery_parent, config, manual_bpm, None)
+    open_with_span(recovery_parent, config, manual_bpm, None, None)
 }
 
 /// Gate the journal on callback placement while its sources can queue the first samples.
@@ -500,7 +506,40 @@ pub fn open_rolling(
     {
         return Err(RecordingError::Config);
     }
-    open_with_span(recovery_parent, config, manual_bpm, Some(Box::new(resolve)))
+    open_with_span(
+        recovery_parent,
+        config,
+        manual_bpm,
+        Some(Box::new(resolve)),
+        None,
+    )
+}
+
+/// Open a single-track linear take with a live, in-memory preview.
+pub fn open_with_take_preview(
+    recovery_parent: &Path,
+    config: RecordingConfig,
+    manual_bpm: Option<f64>,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
+    if config.audio.len() + config.midi.len() != 1
+        || config.loop_frames.is_some()
+        || config.project_loop.is_some()
+        || config.session_slots
+    {
+        return Err(RecordingError::Config);
+    }
+    let track = config
+        .audio
+        .first()
+        .map(|route| route.track)
+        .or_else(|| config.midi.first().map(|route| route.track))
+        .ok_or(RecordingError::Config)?;
+    let preview = TakePreview::new(
+        track,
+        config.begin(),
+        config.audio.first().map(|route| route.channels),
+    );
+    open_with_span(recovery_parent, config, manual_bpm, None, Some(preview))
 }
 
 fn open_with_span(
@@ -508,6 +547,7 @@ fn open_with_span(
     mut config: RecordingConfig,
     manual_bpm: Option<f64>,
     mut resolve: Option<Box<ResolveSpan>>,
+    mut preview: Option<TakePreview>,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
     config.validate()?;
     let mut spool = Spool::open(recovery_parent, &config, manual_bpm)?;
@@ -558,11 +598,15 @@ fn open_with_span(
         .map(|_| config.midi_passes());
     let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
+    let preview_state = preview.clone().map(|preview| Arc::new(Mutex::new(preview)));
+    let writer_preview = preview_state.clone();
     let worker = thread::Builder::new()
         .name("ndms-recording".into())
         .spawn(move || {
             let result = (|| {
                 let mut incomplete = false;
+                let mut preview_dirty = false;
+                let mut preview_at = Instant::now();
                 loop {
                     let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
                     if let Some(anchor) = &resolve {
@@ -599,7 +643,7 @@ fn open_with_span(
                             incomplete = true;
                         }
                     }
-                    let wrote = spool.drain(
+                    let (wrote, preview_changed) = spool.drain(
                         &mut consumers,
                         [
                             &mut midi_consumer,
@@ -610,7 +654,18 @@ fn open_with_span(
                             .rolling
                             .get()
                             .map(|rolling| rolling.begin..rolling.end),
+                        preview.as_mut(),
                     )?;
+                    preview_dirty |= preview_changed;
+                    if preview_dirty
+                        && preview_at.elapsed() >= Duration::from_millis(250)
+                        && let Some((local, shared)) = preview.as_ref().zip(writer_preview.as_ref())
+                        && let Ok(mut shared) = shared.try_lock()
+                    {
+                        shared.clone_from(local);
+                        preview_dirty = false;
+                        preview_at = Instant::now();
+                    }
                     if stopped {
                         if !wrote {
                             return spool.finish();
@@ -635,6 +690,7 @@ fn open_with_span(
         directory,
         shared,
         worker: Some(worker),
+        preview: preview_state,
     };
     Ok((stream, recorder))
 }

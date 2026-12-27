@@ -10,9 +10,18 @@ use ndms_remote::{
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
 
-use crate::{Workspace, playback::Playback, studio::SessionSelection, theme};
+use crate::{
+    Workspace, playback::Playback, record::RemoteSlotTake, settings::SessionGridOrientation,
+    studio::SessionSelection, theme,
+};
 
 mod presentation;
+
+pub(crate) struct RemoteSessionPresentation<'a> {
+    pub(crate) selection: Option<SessionSelection>,
+    pub(crate) orientation: SessionGridOrientation,
+    pub(crate) take: Option<RemoteSlotTake<'a>>,
+}
 
 pub(crate) struct RemoteAction {
     generation: Option<u64>,
@@ -183,19 +192,28 @@ impl RemotePanel {
         playback: &Playback,
         classic: bool,
         skin_radii: Option<[u8; 2]>,
-        selection: Option<SessionSelection>,
+        session_view: RemoteSessionPresentation<'_>,
     ) {
         let session = &workspace.session;
         let (tracks, master) = playback.remote_meters(session);
         self.hub.set_meters(session.stamp(), tracks, master);
         self.presentation.update(
-            &self.hub, workspace, playback, classic, skin_radii, selection,
+            &self.hub,
+            workspace,
+            playback,
+            classic,
+            skin_radii,
+            session_view,
         );
         if !self.capabilities.macros && self.presentation.has_controls() {
             self.capabilities.macros = true;
             self.capabilities.xy = true;
             self.hub.set_host_capabilities(self.capabilities);
         }
+    }
+
+    pub(crate) fn refresh_suspended(&self, session: &ProjectSession, transport: &Transport) {
+        self.hub.refresh_suspended(session, transport);
     }
 
     pub(crate) fn suspend(&self) -> Vec<RemoteEvent> {

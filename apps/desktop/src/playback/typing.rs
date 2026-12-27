@@ -97,6 +97,12 @@ impl Default for Typing {
 }
 
 impl Typing {
+    pub(super) fn advance_fold(&mut self, old: GraphStamp, next: GraphStamp) {
+        if self.stamp == Some(old) {
+            self.stamp = Some(next);
+        }
+    }
+
     fn bind(
         &mut self,
         mut control: Option<&mut Control>,
@@ -319,9 +325,9 @@ impl Desktop {
             if let Some(preview) = w.editor.automation_preview(w.session.stamp()) {
                 return super::piano_preview::Request::automation(&w.session, preview);
             }
-            let (edit, command) = w.editor.piano_preview()?;
+            let (edit, commands) = w.editor.piano_preview(w.session.stamp())?;
             Some(super::piano_preview::Request::piano(
-                &w.session, edit, command,
+                &w.session, edit, commands,
             ))
         });
         let typing = &mut self.playback.typing;

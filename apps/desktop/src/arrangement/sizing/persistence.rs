@@ -83,6 +83,7 @@ impl Arrangement {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn layout_changed(&self) -> bool {
         self.sizing.changed
     }

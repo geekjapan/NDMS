@@ -10,6 +10,8 @@ use ndms_engine::{HybridStatistics, StreamingStats};
 use super::*;
 use crate::settings::Language;
 
+mod system;
+
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 const HISTORY_RANGES: [u32; 3] = [10, 30, 60];
 
@@ -34,12 +36,18 @@ struct Point {
     callback_cpu: Option<f64>,
 }
 
+struct Frozen {
+    points: VecDeque<Point>,
+    system: system::Reading,
+}
+
 pub(super) struct Monitor {
     open: bool,
     breakdown: bool,
     range: u32,
     live: VecDeque<Point>,
-    paused: Option<VecDeque<Point>>,
+    paused: Option<Frozen>,
+    system: system::Sampler,
     previous: Option<Point>,
     sampled_at: Option<f64>,
     last_xruns: Option<u64>,
@@ -53,6 +61,7 @@ impl Default for Monitor {
             range: 30,
             live: VecDeque::new(),
             paused: None,
+            system: system::Sampler::default(),
             previous: None,
             sampled_at: None,
             last_xruns: None,
@@ -99,7 +108,20 @@ impl Playback {
             .map(|(output, _)| f64::from(output.cpu_load()));
         let button = ui
             .add(quiet_button(format!("DSP {}", percent(reading))).min_size(vec2(65.0, 29.0)))
-            .on_hover_text(language.text("DSP monitor"));
+            .on_hover_ui(|ui| {
+                self.dsp_monitor.system.update(ui.ctx());
+                ui.set_max_width(ui.spacing().tooltip_width);
+                ui.label(format!(
+                    "{} · {}",
+                    language.text("DSP load"),
+                    percent(reading)
+                ));
+                ui.label(format!(
+                    "{} · {}",
+                    language.text("Process CPU (one logical CPU)"),
+                    percent(self.dsp_monitor.system.reading.process_cpu)
+                ));
+            });
         button.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Button,
@@ -121,6 +143,7 @@ impl Playback {
         if !self.dsp_monitor.open {
             return false;
         }
+        self.dsp_monitor.system.update(ctx);
         let now = ctx.input(|input| input.time);
         if self.dsp_monitor.sample_due(now) {
             let reading = self.dsp_reading();
@@ -183,7 +206,7 @@ impl Monitor {
     fn reset(&mut self, xruns: Option<u64>) {
         self.live.clear();
         if let Some(paused) = &mut self.paused {
-            paused.clear();
+            paused.points.clear();
         }
         self.last_xruns = xruns;
     }
@@ -209,16 +232,25 @@ impl Monitor {
                         .button(tr(if paused { "Resume" } else { "Pause" }))
                         .clicked()
                     {
-                        self.paused = (!paused).then(|| self.live.clone());
+                        self.paused = (!paused).then(|| Frozen {
+                            points: self.live.clone(),
+                            system: self.system.reading.clone(),
+                        });
                     }
                     if ui.button(tr("Reset history")).clicked() {
                         self.reset(xruns);
                     }
                 });
                 ui.separator();
-                let points = self.paused.as_ref().unwrap_or(&self.live);
+                let (points, system) = self
+                    .paused
+                    .as_ref()
+                    .map_or((&self.live, &self.system.reading), |frozen| {
+                        (&frozen.points, &frozen.system)
+                    });
                 if self.breakdown {
                     breakdown(ui, language, points.back().copied());
+                    system.breakdown(ui, language);
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(tr("History range"));
@@ -235,13 +267,17 @@ impl Monitor {
                             });
                     });
                     overview(ui, language, points, self.range);
+                    system.overview(ui, language);
                     settings = ui.button(tr("Audio settings…")).clicked();
                 }
             });
         if open {
             ctx.request_repaint_after(SAMPLE_INTERVAL);
         } else {
-            *self = Self::default();
+            *self = Self {
+                system: std::mem::take(&mut self.system),
+                ..Self::default()
+            };
         }
         settings
     }

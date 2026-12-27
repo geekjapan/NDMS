@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Wire shapes follow RemoteHub.State.cs at Nota ea4778c2.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::Color32;
 use ndms_effects::ParameterInfo;
@@ -10,19 +13,29 @@ use ndms_remote::{
     ClipContent, ClipPreview, ControlBinding, ControlDevice, ControlKnob, ControlPage, RemoteHub,
     TrackControls,
 };
-use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{DeviceId, DeviceKind, ProjectSession, SessionTakeKind, Stamp, TrackId};
 use serde_json::{Value, json};
 
-use crate::{Workspace, playback::Playback, song::Assets, studio::SessionSelection, theme};
+use crate::{
+    Workspace, playback::Playback, record::RemoteSlotTake, settings::SessionGridOrientation,
+    song::Assets, studio::SessionSelection, theme,
+};
+
+use super::RemoteSessionPresentation;
 
 const MAX_TRACKS: usize = 128;
 const MAX_SCENES: usize = 128;
+const RECORD_PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
+
+type ClipGrid = BTreeMap<(TrackId, usize), ClipPreview>;
+type RecordingSlot = (TrackId, usize, bool);
 
 #[derive(Default)]
 pub(super) struct Presentation {
     controls: Option<Stamp>,
     packets: Option<(Stamp, Appearance, SceneStatus)>,
-    clips: Option<(Stamp, u64)>,
+    clips: Option<((Stamp, u64), ClipGrid)>,
+    live_clip: Option<(RecordingSlot, Instant)>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -32,6 +45,8 @@ struct SceneStatus {
     pending: Vec<(TrackId, usize)>,
     positions: BTreeMap<TrackId, u64>,
     selection: Option<SessionSelection>,
+    orientation: SessionGridOrientation,
+    recording: Option<RecordingSlot>,
 }
 
 // Light variants follow Nota Studio Light and Classic Ember Paper, with readable accent and warning text.
@@ -90,7 +105,11 @@ impl Presentation {
         playback: &Playback,
         classic: bool,
         skin_radii: Option<[u8; 2]>,
-        selection: Option<SessionSelection>,
+        RemoteSessionPresentation {
+            selection,
+            orientation,
+            take,
+        }: RemoteSessionPresentation<'_>,
     ) {
         let session = &workspace.session;
         let stamp = session.stamp();
@@ -118,15 +137,47 @@ impl Presentation {
                 .collect();
             hub.set_track_colors(stamp, colors);
         }
-        let revision = (stamp, workspace.assets.waveform_revision);
-        if (self.clips != Some(revision) || appearance_changed) && hub.has_scenes_clients() {
-            hub.set_session_previews(stamp, clip_previews(session, &workspace.assets));
-            self.clips = Some(revision);
+        let recording = take
+            .as_ref()
+            .map(|take| (take.plan.track, take.plan.scene, take.pending));
+        if hub.has_scenes_clients() {
+            let revision = (stamp, workspace.assets.waveform_revision);
+            let clips_changed =
+                appearance_changed || self.clips.as_ref().is_none_or(|(was, _)| *was != revision);
+            if clips_changed {
+                self.clips = Some((revision, clip_previews(session, &workspace.assets)));
+            }
+            let take_changed = recording != self.live_clip.as_ref().map(|(slot, _)| *slot);
+            let preview_due = self
+                .live_clip
+                .as_ref()
+                .is_some_and(|((_, _, pending), updated)| {
+                    !pending && updated.elapsed() >= RECORD_PREVIEW_INTERVAL
+                });
+            if clips_changed || take_changed || preview_due {
+                let (_, clips) = self.clips.as_ref().expect("current clip grid");
+                let live = take.as_ref().and_then(|take| {
+                    let input = take.preview();
+                    if input.is_none() && !take.pending && !take_changed && !clips_changed {
+                        return None;
+                    }
+                    recording_clip(session, take, input)
+                });
+                if take.is_none() || live.is_some() || clips_changed || take_changed {
+                    let mut clips = clips.clone();
+                    if let Some((key, clip)) = live {
+                        clips.insert(key, clip);
+                    }
+                    hub.set_session_previews(stamp, clips);
+                    self.live_clip = recording.map(|slot| (slot, Instant::now()));
+                }
+            }
         }
-
         let runtime = playback.studio_runtime(session, false);
         let mut status = SceneStatus {
             selection,
+            orientation,
+            recording,
             ..Default::default()
         };
         if let Ok(launch) = &runtime.launch {
@@ -267,6 +318,12 @@ fn scene_packet(session: &ProjectSession, status: &SceneStatus) -> Value {
             };
             slots[scene] = (state, rounded(duration, 100.0), rounded(progress, 1000.0));
         }
+        if let Some((_, scene, pending)) = status
+            .recording
+            .filter(|&(track, scene, _)| track == id && scene < count)
+        {
+            slots[scene] = (if pending { 5 } else { 4 }, 0.0, 0.0);
+        }
         let mut row = json!({"id":id,"c":slots});
         if let Some(scene) = waiting {
             row["w"] = json!(scene);
@@ -283,7 +340,11 @@ fn scene_packet(session: &ProjectSession, status: &SceneStatus) -> Value {
         }
         _ => Value::Null,
     };
-    json!({"t":"ses","n":count,"tr":rows,"q":queued,"sel":selection})
+    let mut packet = json!({"t":"ses","n":count,"tr":rows,"q":queued,"sel":selection});
+    if status.orientation == SessionGridOrientation::Across {
+        packet["ax"] = json!("across");
+    }
+    packet
 }
 
 fn slot_index(slot: &Value, count: usize) -> Option<usize> {
@@ -310,10 +371,7 @@ fn rounded(value: f64, scale: f64) -> f64 {
     }
 }
 
-fn clip_previews(
-    session: &ProjectSession,
-    assets: &Assets,
-) -> BTreeMap<(TrackId, usize), ClipPreview> {
+fn clip_previews(session: &ProjectSession, assets: &Assets) -> ClipGrid {
     let tracks = array(&session.document().manifest()["tracks"]);
     let count = scene_count(session);
     let mut grid = BTreeMap::new();
@@ -330,19 +388,11 @@ fn clip_previews(
             };
             let audio = &slot["audio"];
             let duration = clip_length(slot);
-            let fallback_title = || {
-                let numbered = format!("Track {}", index + 1);
-                let track_name = track["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(&numbered);
-                format!("{track_name} {}", scene + 1)
-            };
             let title = slot["name"]
                 .as_str()
                 .filter(|name| !name.is_empty())
                 .or_else(|| audio["name"].as_str().filter(|name| !name.is_empty()));
-            let title = title.map_or_else(fallback_title, str::to_owned);
+            let title = title.map_or_else(|| slot_title(track, index, scene), str::to_owned);
             let color = slot["color"]
                 .as_u64()
                 .or_else(|| track["colorIndex"].as_u64())
@@ -368,14 +418,101 @@ fn clip_previews(
     grid
 }
 
-fn note_bars(notes: &[Value], length: f64) -> Vec<(u8, u8, u8)> {
-    let mut pitches = [0u64; 128];
-    for note in notes {
-        let Some(pitch) = note["pitch"].as_u64().filter(|pitch| *pitch < 128) else {
-            continue;
+fn slot_title(track: &Value, index: usize, scene: usize) -> String {
+    let numbered = format!("Track {}", index + 1);
+    let name = track["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&numbered);
+    format!("{name} {}", scene + 1)
+}
+
+fn recording_clip(
+    session: &ProjectSession,
+    take: &RemoteSlotTake<'_>,
+    input: Option<(ndms_recording::TakePreview, u64)>,
+) -> Option<((TrackId, usize), ClipPreview)> {
+    let plan = take.plan;
+    let index = session.track_index(plan.track)?;
+    if index >= MAX_TRACKS || plan.scene >= scene_count(session) {
+        return None;
+    }
+    let track = &session.document().manifest()["tracks"][index];
+    let color = theme::track_color(track["colorIndex"].as_u64().unwrap_or(index as u64) as usize);
+    let (length, content) = if let Some((preview, frame)) = input {
+        let tempo = session.playback_tempo().ok()?;
+        let relative_beat = |frame: u64| {
+            let frame = frame
+                .saturating_sub(plan.count_in_frames)
+                .max(plan.start_frame);
+            (tempo.frame_to_beat(frame, plan.rate) - plan.start_beat).max(0.0)
         };
-        let start = note["start"].as_f64().unwrap_or(0.0);
-        let duration = note["length"].as_f64().unwrap_or(0.0);
+        let duration = relative_beat(frame);
+        match plan.kind {
+            SessionTakeKind::Audio => (
+                duration,
+                ClipContent::Peaks(normalize_peaks(preview.peaks())),
+            ),
+            SessionTakeKind::Midi => {
+                let notes = preview.notes().iter().map(|note| {
+                    (
+                        note.pitch,
+                        relative_beat(note.start),
+                        relative_beat(note.end.unwrap_or(frame)),
+                    )
+                });
+                let end = notes.clone().map(|(_, _, end)| end).fold(0.0, f64::max);
+                let length = (((end + 1e-6) / 4.0).ceil() * 4.0).max(4.0);
+                let length = plan
+                    .clip_length(&tempo, frame.saturating_sub(plan.count_in_frames))
+                    .map_or(length, |limit| length.min(limit));
+                let bars = preview_note_bars(
+                    notes.map(|(pitch, start, end)| (pitch, start, end - start)),
+                    length,
+                );
+                (length, ClipContent::Notes(bars))
+            }
+        }
+    } else {
+        match plan.kind {
+            SessionTakeKind::Audio => (0.0, ClipContent::Peaks(Vec::new())),
+            SessionTakeKind::Midi => (4.0, ClipContent::Notes(Vec::new())),
+        }
+    };
+    Some((
+        (plan.track, plan.scene),
+        ClipPreview::new(
+            &slot_title(track, index, plan.scene),
+            [color.r(), color.g(), color.b()],
+            rounded(length, 100.0),
+            true,
+            content,
+        ),
+    ))
+}
+
+fn note_bars(notes: &[Value], length: f64) -> Vec<(u8, u8, u8)> {
+    preview_note_bars(
+        notes.iter().filter_map(|note| {
+            Some((
+                u8::try_from(note["pitch"].as_u64()?).ok()?,
+                note["start"].as_f64().unwrap_or_default(),
+                note["length"].as_f64().unwrap_or_default(),
+            ))
+        }),
+        length,
+    )
+}
+
+fn preview_note_bars(
+    notes: impl Iterator<Item = (u8, f64, f64)>,
+    length: f64,
+) -> Vec<(u8, u8, u8)> {
+    let mut pitches = [0u64; 128];
+    for (pitch, start, duration) in notes {
+        if pitch >= 128 {
+            continue;
+        }
         if length <= 0.0 || start >= length || duration <= 0.0 {
             continue;
         }
@@ -433,9 +570,13 @@ fn audio_peaks(assets: &Assets, clip: &Value) -> Vec<u8> {
     if clip["reversed"].as_bool() == Some(true) {
         values.reverse();
     }
+    normalize_peaks(&values)
+}
+
+fn normalize_peaks(values: &[f32]) -> Vec<u8> {
     let max = values.iter().copied().fold(1e-6_f32, f32::max);
     values
-        .into_iter()
+        .iter()
         .map(|peak| (peak / max * 99.0).round_ties_even() as u8)
         .collect()
 }
@@ -731,6 +872,7 @@ mod tests {
                 pending: vec![(track, 1)],
                 positions: BTreeMap::from([(track, 500)]),
                 selection: Some(SessionSelection::Slot { track, scene: 1 }),
+                ..Default::default()
             },
         );
         assert_eq!(packet["q"], json!([1]));
@@ -743,6 +885,32 @@ mod tests {
             packet["tr"][1]["c"],
             json!([[3, 2.0, 0.25], [2, 4.0, 0.0], [0, 0.0, 0.0]])
         );
+    }
+
+    #[test]
+    fn scene_wire_carries_live_host_axis_and_the_recording_slot_lifecycle() {
+        let session = project();
+        let track = session.track_id(1).unwrap();
+        let other = session.track_id(0).unwrap();
+        let mut status = SceneStatus {
+            orientation: SessionGridOrientation::Across,
+            recording: Some((track, 2, true)),
+            ..Default::default()
+        };
+        let pending = scene_packet(&session, &status);
+        assert_eq!(pending["ax"], "across");
+        assert_eq!(pending["tr"][0], json!({"id":other,"c":[]}));
+        assert_eq!(
+            pending["tr"][1]["c"],
+            json!([[1, 2.0, 0.0], [1, 4.0, 0.0], [5, 0.0, 0.0]])
+        );
+        status.recording = Some((track, 2, false));
+        assert_eq!(scene_packet(&session, &status)["tr"][1]["c"][2][0], 4);
+        status.recording = None;
+        status.orientation = SessionGridOrientation::Down;
+        let finished = scene_packet(&session, &status);
+        assert!(finished.get("ax").is_none());
+        assert_eq!(finished["tr"][1]["c"][2][0], 0);
     }
 
     #[test]

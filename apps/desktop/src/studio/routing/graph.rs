@@ -20,14 +20,25 @@ use model::{Graph, Jack, Node, NodeId, Port, Signals};
 const HEADER: f32 = 26.0;
 const JACK_RADIUS: f32 = 8.0;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum View {
+    #[default]
+    Routes,
+    Global,
+    Track,
+}
+
 #[derive(Default)]
 pub(in crate::studio) struct Editor {
-    pub(super) open: bool,
+    pub(super) view: View,
     layout: Option<Layout>,
+    track_layouts: BTreeMap<TrackId, Layout>,
+    scope: Option<TrackId>,
     projection: Option<(Stamp, Graph)>,
     patch: Option<(Stamp, Port)>,
     front: Option<NodeId>,
     focused: Option<NodeId>,
+    reveal: Option<NodeId>,
     search: String,
     no_match: bool,
     signals: Signals,
@@ -35,9 +46,14 @@ pub(in crate::studio) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn close(&mut self) {
-        self.open = false;
+    pub(super) fn toggle(&mut self, view: View) {
+        self.view = if self.view == view {
+            View::Routes
+        } else {
+            view
+        };
         self.patch = None;
+        self.reveal = None;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -74,6 +90,13 @@ impl Editor {
         input: &mut StudioInput,
     ) {
         let stamp = session.stamp();
+        let scope = selected.filter(|_| self.view == View::Track);
+        let scope_changed = self.scope != scope;
+        if scope_changed {
+            self.scope = scope;
+            self.patch = None;
+            self.focused = None;
+        }
         let graph_changed = self
             .projection
             .as_ref()
@@ -85,8 +108,10 @@ impl Editor {
                 .is_some_and(|(old, _)| old.generation != stamp.generation)
             {
                 self.layout = None;
+                self.track_layouts.clear();
                 self.front = None;
                 self.focused = None;
+                self.reveal = None;
                 self.search.clear();
                 self.no_match = false;
             }
@@ -118,7 +143,16 @@ impl Editor {
                 "一致するノードなし",
             ],
         };
-        let mut scroll_to = None;
+        let mut scroll_to = self.reveal.take().filter(|id| {
+            graph.nodes.iter().any(|node| {
+                node.id == *id
+                    && scope.is_none_or(|track| node.owner == Some(track))
+                    && self.signals.shows_node(node)
+            })
+        });
+        if let Some(id) = scroll_to {
+            self.focused = Some(id);
+        }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(find);
             let search = ui
@@ -132,9 +166,9 @@ impl Editor {
             ]
             .into_iter()
             .any(|changed| changed);
-            if search.changed() || filters_changed || graph_changed {
+            if search.changed() || filters_changed || graph_changed || scope_changed {
                 self.patch = None;
-                let found = graph.search(strips, &self.search, &self.signals);
+                let found = graph.search(strips, &self.search, &self.signals, scope);
                 self.no_match = !self.search.trim().is_empty() && found.is_none();
                 if search.changed()
                     && let Some(node) = found
@@ -154,19 +188,26 @@ impl Editor {
         let paths = focused
             .filter(|_| self.selected_paths)
             .map(|id| graph.paths(id));
-        let layout = self.layout.as_mut().expect("current routing layout");
-        let mut nodes: Vec<_> = graph
-            .nodes
-            .iter()
-            .map(|node| {
-                let placement = layout
-                    .positions
-                    .get(&node.id)
-                    .copied()
-                    .unwrap_or_else(|| Placement::default_for(node));
-                (node, placement)
-            })
-            .collect();
+        let layout = match scope {
+            Some(track) => self.track_layouts.entry(track).or_default(),
+            None => self.layout.as_mut().expect("current routing layout"),
+        };
+        let mut nodes: Vec<_> = if let Some(track) = scope {
+            layout.track_nodes(graph.nodes.iter().filter(|node| node.owner == Some(track)))
+        } else {
+            graph
+                .nodes
+                .iter()
+                .map(|node| {
+                    let placement = layout
+                        .positions
+                        .get(&node.id)
+                        .copied()
+                        .unwrap_or_else(|| Placement::default_for(node, node.row));
+                    (node, placement)
+                })
+                .collect()
+        };
         nodes.sort_by_key(|(node, _)| self.front == Some(node.id));
 
         let (min, max) =
@@ -310,7 +351,14 @@ impl Editor {
                     let moved = header_response.drag_delta();
                     let resized = grip_response.drag_delta();
                     if moved != Vec2::ZERO || resized != Vec2::ZERO {
-                        let position = placement.position + moved;
+                        let position = if scope.is_some() {
+                            layout
+                                .positions
+                                .get(&node.id)
+                                .map_or(Pos2::ZERO, |edit| edit.position)
+                        } else {
+                            placement.position
+                        } + moved;
                         layout.positions.insert(
                             node.id,
                             Placement {
@@ -324,6 +372,19 @@ impl Editor {
                         layout.changed = true;
                         self.front = Some(node.id);
                         ui.ctx().request_repaint();
+                    }
+
+                    if scope.is_some()
+                        && let NodeId::Device(device) = node.id
+                        && let Some(controls) = graph.devices.get(&device)
+                    {
+                        let area = Rect::from_min_max(
+                            egui::pos2(rect.left() + 8.0, rect.bottom() - 27.0),
+                            rect.max - egui::vec2(18.0, 3.0),
+                        );
+                        let mut controls_ui =
+                            ui.new_child(egui::UiBuilder::new().id_salt(device).max_rect(area));
+                        controls.show(&mut controls_ui, device, (&node.title, language), input);
                     }
 
                     for (outputs, jacks) in [(false, &node.inputs), (true, &node.outputs)] {
@@ -356,7 +417,7 @@ impl Editor {
                                 theme::MUTED,
                             );
 
-                            if outputs && graph.can_patch(node, jack) {
+                            if outputs && scope.is_none() && graph.can_patch(node, jack) {
                                 let response = ui
                                     .interact(hit, ui.id().with(port), Sense::click_and_drag())
                                     .on_hover_cursor(egui::CursorIcon::Crosshair);
@@ -416,9 +477,13 @@ impl Editor {
                                         for wire in
                                             graph.wires.iter().filter(|wire| wire.to == port)
                                         {
-                                            let (Some(link), Some((source, _))) =
-                                                (wire.cv, positioned.get(&wire.from.0))
-                                            else {
+                                            let (Some(link), Some(source)) = (
+                                                wire.cv,
+                                                graph
+                                                    .nodes
+                                                    .iter()
+                                                    .find(|node| node.id == wire.from.0),
+                                            ) else {
                                                 continue;
                                             };
                                             let name = match link.source {
@@ -430,6 +495,36 @@ impl Editor {
                                             ui.push_id((wire.from, link.index), |ui| {
                                                 let caption = format!("{name} → {}", link.target);
                                                 ui.label(&caption);
+                                                if source.id != node.id {
+                                                    let owner = strips
+                                                        .iter()
+                                                        .find(|strip| {
+                                                            Some(strip.id) == source.owner
+                                                        })
+                                                        .map_or("Master", |strip| {
+                                                            strip.name.as_str()
+                                                        });
+                                                    let locate = match language {
+                                                        Language::English => "Go to source",
+                                                        Language::Japanese => "送信元へ移動",
+                                                    };
+                                                    if ui
+                                                        .button(format!(
+                                                            "{locate} · {owner} / {name}"
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        if scope.is_some() && source.owner.is_none()
+                                                        {
+                                                            self.view = View::Global;
+                                                        }
+                                                        input.select_track = source.owner;
+                                                        self.reveal = Some(source.id);
+                                                        self.patch = None;
+                                                        ui.ctx().request_repaint();
+                                                        ui.close();
+                                                    }
+                                                }
                                                 if let Some(depth) = crate::mixer::number(
                                                     ui,
                                                     link.depth,

@@ -9,6 +9,8 @@ use egui::{
 
 use super::*;
 
+mod clip_scope;
+
 const ROOT: ViewportId = ViewportId::ROOT;
 
 fn mixer_id() -> ViewportId {

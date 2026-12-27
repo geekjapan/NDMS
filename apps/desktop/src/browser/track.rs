@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Track inspector controls follow Nota TrackInspectorView.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Button, ComboBox, Ui};
 use ndms_session::{Command, RecordInput, Stamp, TrackId};
 use serde_json::Value;
 
 use super::BrowserTarget;
-use crate::theme;
+use crate::{
+    Action, arrangement::Arrangement, editor::articulation, freeze, settings::Language, theme,
+};
+
+pub(crate) struct Controls<'a> {
+    pub(crate) arrangement: &'a mut Arrangement,
+    pub(crate) articulation: &'a mut articulation::Panel,
+    pub(crate) actions: &'a mut Vec<Action>,
+    pub(crate) freeze: freeze::Availability,
+    pub(crate) language: Language,
+    pub(crate) can_edit: bool,
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -13,7 +26,12 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn show(&mut self, ui: &mut Ui, target: &BrowserTarget<'_>) -> Vec<Command> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        target: &BrowserTarget<'_>,
+        controls: Option<Controls<'_>>,
+    ) -> Vec<Command> {
         let session = target.session;
         let stamp = session.stamp();
         let manifest = session.document().manifest();
@@ -139,6 +157,39 @@ impl State {
                         midi_input(ui, target, track, index, tracks, &mut commands);
                     }
                 });
+
+                if let Some(controls) = controls {
+                    if kind != 2 {
+                        ui.add_enabled_ui(controls.can_edit, |ui| {
+                            controls
+                                .arrangement
+                                .track_height_presets(ui, track, controls.language);
+                        });
+                    }
+                    if let Some(edit) = freeze::Edit::of(node) {
+                        let blocked = controls.freeze.blocked(edit);
+                        let mut response = ui.add_enabled(
+                            blocked.is_none(),
+                            Button::new(edit.label(1, controls.language)),
+                        );
+                        if let Some(reason) = blocked {
+                            response =
+                                response.on_disabled_hover_text(controls.language.text(reason));
+                        }
+                        if crate::workspace_ui::project_focus(ui, response).clicked() {
+                            controls
+                                .actions
+                                .push(Action::TrackFreeze(stamp, edit, vec![track]));
+                        }
+                    }
+                    if kind == 1 {
+                        ui.add_enabled_ui(controls.can_edit, |ui| {
+                            controls
+                                .articulation
+                                .inspector(ui, session, track, controls.actions);
+                        });
+                    }
+                }
             });
         commands
     }

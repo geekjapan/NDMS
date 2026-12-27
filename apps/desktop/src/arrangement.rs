@@ -180,6 +180,7 @@ pub struct ArrangementInput {
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
     pub consolidate: bool,
+    pub(crate) clip_midi: Option<(TrackId, usize, crate::analysis::MidiMode)>,
     pub(crate) selection_detail: Option<SelectionDetail>,
     pub(crate) track_edit: Option<(TrackEdit, Vec<TrackId>)>,
     pub(crate) track_freeze: Option<(crate::freeze::Edit, Vec<TrackId>)>,
@@ -250,6 +251,31 @@ impl Arrangement {
             }
         }
         scope
+    }
+
+    pub(crate) fn additional_midi_selections(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+    ) -> Vec<(ClipId, Selection)> {
+        self.additional
+            .iter()
+            .filter_map(|&(id, _)| {
+                song.tracks.iter().find_map(|track| {
+                    track.clips.iter().enumerate().find_map(|(index, clip)| {
+                        (matches!(clip.content, ClipContent::Midi(_))
+                            && clip_id(session, track, index) == Some(id))
+                        .then_some((
+                            id,
+                            Selection {
+                                track: track.id,
+                                clip: Some(index),
+                            },
+                        ))
+                    })
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn consolidation_selection(
@@ -347,7 +373,7 @@ impl Arrangement {
         self.select_placed(placed.into_iter(), true);
     }
 
-    fn select_placed(
+    pub(crate) fn select_placed(
         &mut self,
         mut placed: impl Iterator<Item = (TrackId, usize, ClipId)>,
         isolated: bool,
@@ -1213,11 +1239,49 @@ impl Arrangement {
         let painter = ui.painter().with_clip_rect(clip);
         loop_region.paint_lanes(&painter, clip, scale);
         for preview in drag_preview {
-            painter.rect_filled(preview, 4.0, themed(AMBER).linear_multiply(0.22));
+            let border = themed(AMBER);
+            painter.rect_filled(preview.rect, 4.0, border.linear_multiply(0.22));
+            if let Some((previous, audio)) = preview.audio {
+                let area = waveform_rect(preview.rect);
+                for (left, right) in [
+                    (previous.left(), area.left().min(area.center().x)),
+                    (area.right().max(area.center().x), previous.right()),
+                ] {
+                    let hidden = Rect::from_min_max(
+                        pos2(left, previous.top()),
+                        pos2(right, previous.bottom()),
+                    )
+                    .intersect(previous);
+                    if hidden.is_positive() {
+                        painter.rect_filled(hidden, 0.0, themed(CANVAS).linear_multiply(0.75));
+                    }
+                }
+                if area.is_positive() {
+                    painter.rect_filled(area, 0.0, mix(themed(CANVAS), border, 0.22));
+                    audio_view::waveform(
+                        &painter,
+                        area,
+                        audio.wave,
+                        waveform_style(),
+                        border,
+                        |x| {
+                            let elapsed = song.tempo.seconds_at(scale.beat(x)) - audio.begin;
+                            let fraction = (elapsed / audio.duration).clamp(0.0, 1.0);
+                            let played = if audio.reverse {
+                                1.0 - fraction
+                            } else {
+                                fraction
+                            };
+                            audio.offset + played * audio.length
+                        },
+                        |_| audio.gain,
+                    );
+                }
+            }
             painter.rect_stroke(
-                preview,
+                preview.rect,
                 4.0,
-                Stroke::new(1.0, themed(AMBER)),
+                Stroke::new(1.0, border),
                 StrokeKind::Inside,
             );
         }
@@ -1796,7 +1860,7 @@ impl Arrangement {
         clippy::too_many_arguments,
         reason = "The arrangement owns the render geometry and selection"
     )]
-    fn clip(
+    fn clip<'a>(
         &mut self,
         ui: &mut Ui,
         painter: &Painter,
@@ -1808,10 +1872,10 @@ impl Arrangement {
         song: &Song,
         outline: &Outline,
         rows: &Rows,
-        assets: &Assets,
+        assets: &'a Assets,
         session: &ProjectSession,
         input: &mut ArrangementInput,
-        drag_preview: &mut Vec<Rect>,
+        drag_preview: &mut Vec<DragPreview<'a>>,
         selected_partners: &[ClipId],
     ) {
         let commands = &mut input.commands;
@@ -1837,10 +1901,7 @@ impl Arrangement {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &clip.title)
         });
         let authored = clip_document(session, track, index);
-        let waveform_area = Rect::from_min_max(
-            pos2(rect.left() + 2.0, rect.top() + 20.0),
-            rect.max - vec2(2.0, 3.0),
-        );
+        let waveform_area = waveform_rect(rect);
         let adsr_frame = audio_view::AdsrFrame {
             rect: waveform_area.shrink2(vec2(4.0, 4.0)),
             length: clip.end - clip.start,
@@ -2009,6 +2070,21 @@ impl Arrangement {
                 }
                 return;
             }
+            if matches!(clip.content, ClipContent::Audio { .. }) {
+                use crate::analysis::MidiMode;
+
+                ui.menu_button("Convert", |ui| {
+                    for (label, mode) in [
+                        ("Melody to new MIDI track", MidiMode::Melody),
+                        ("Harmony to new MIDI track", MidiMode::Harmony),
+                    ] {
+                        if ui.button(label).clicked() {
+                            input.clip_midi = Some((track.id, index, mode));
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if matches!(clip.content, ClipContent::Midi(_)) {
                 if ui.button("Duplicate linked").clicked() {
                     commands.extend(
@@ -2126,7 +2202,16 @@ impl Arrangement {
                         previews.clear();
                         break;
                     };
-                    previews.push(preview(outline.position(item.track), trim.start, trim.end));
+                    let row = outline.position(item.track);
+                    previews.push(DragPreview {
+                        rect: preview(row, trim.start, trim.end),
+                        audio: trim.audio.map(|audio| {
+                            (
+                                waveform_rect(preview(row, item.clip.start, item.clip.end)),
+                                audio,
+                            )
+                        }),
+                    });
                     edits.extend(trim.commands);
                 }
             } else if pointer.x >= lane.left()
@@ -2141,7 +2226,10 @@ impl Arrangement {
                     let row = outline
                         .position(item.track)
                         .saturating_add_signed(row_offset);
-                    previews.push(preview(row, start, end));
+                    previews.push(DragPreview {
+                        rect: preview(row, start, end),
+                        audio: None,
+                    });
                 }
                 edits = moved;
             }
@@ -2312,7 +2400,13 @@ impl Arrangement {
                 let trim = warp
                     .as_ref()
                     .map(|mapping| warp::play_window(authored, mapping.beats));
-                let edit = adsr_edit.expect("audio clips have an ADSR view");
+                let mut edit = adsr_edit.expect("audio clips have an ADSR view");
+                if selected
+                    && !edit.owns_pointer
+                    && let Some(preview) = audio_view::editor_preview(ui.ctx(), id, session.stamp())
+                {
+                    edit.preview = preview;
+                }
                 audio_view::waveform(
                     &painter.with_clip_rect(inner),
                     waveform_area,
@@ -2363,6 +2457,21 @@ struct ClipDrag {
     stamp: Stamp,
     edge: Option<TrimEdge>,
     anchor_beat: f64,
+}
+
+struct DragPreview<'a> {
+    rect: Rect,
+    audio: Option<(Rect, TrimWaveform<'a>)>,
+}
+
+struct TrimWaveform<'a> {
+    wave: &'a crate::song::Waveform,
+    begin: f64,
+    duration: f64,
+    offset: f64,
+    length: f64,
+    gain: f32,
+    reverse: bool,
 }
 
 fn clip_tracks(tracks: &[&Track]) -> Vec<TrackId> {
@@ -2522,6 +2631,10 @@ fn clip_rect(left: f32, right: f32, top: f32, height: f32) -> Rect {
     Rect::from_min_max(pos2(left, top + 8.0), pos2(right, top + height - 8.0))
 }
 
+fn waveform_rect(clip: Rect) -> Rect {
+    Rect::from_min_max(clip.min + vec2(2.0, 20.0), clip.max - vec2(2.0, 3.0))
+}
+
 fn clip_location(track: &Track, index: usize) -> Option<(ClipKind, usize)> {
     let first_midi = track
         .clips
@@ -2583,26 +2696,27 @@ pub(crate) fn audio_split_supported(clip: &Value) -> bool {
         && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
 }
 
-struct TrimEdit {
+struct TrimEdit<'a> {
     start: f64,
     end: f64,
     commands: Vec<Command>,
+    audio: Option<TrimWaveform<'a>>,
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "An audio trim needs the session target, clip data, and decoded source bounds"
 )]
-fn trim_clip(
+fn trim_clip<'a>(
     id: ClipId,
     track: TrackId,
     clip: &Clip,
     target: f64,
     edge: TrimEdge,
     song: &Song,
-    assets: &Assets,
+    assets: &'a Assets,
     authored: &Value,
-) -> Option<TrimEdit> {
+) -> Option<TrimEdit<'a>> {
     let beat = if edge == TrimEdge::End {
         clip.end
     } else {
@@ -2623,6 +2737,7 @@ fn trim_clip(
                         clip: id,
                         start_beat: start,
                     }],
+                    audio: None,
                 });
             }
             let minimum = if loop_region.is_some() {
@@ -2640,10 +2755,14 @@ fn trim_clip(
                     clip: id,
                     length_beats,
                 }],
+                audio: None,
             })
         }
         ClipContent::Audio {
-            reference, reverse, ..
+            reference,
+            reverse,
+            gain,
+            ..
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
             let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
@@ -2709,6 +2828,15 @@ fn trim_clip(
                 start,
                 end,
                 commands,
+                audio: Some(TrimWaveform {
+                    wave,
+                    begin: seconds(start),
+                    duration: length / rate,
+                    offset: new_offset,
+                    length,
+                    gain: *gain as f32,
+                    reverse: *reverse,
+                }),
             })
         }
     }

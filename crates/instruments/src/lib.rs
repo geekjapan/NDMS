@@ -121,6 +121,9 @@ pub(crate) trait VoiceEngine: Send {
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
+    fn can_continue_midi_routing(&self) -> bool {
+        true
+    }
     fn set_live_parameter(&mut self, _: usize, _: f32) {}
 
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
@@ -256,6 +259,7 @@ pub struct Instrument {
     actions: Option<ActionQueue>,
     pedals: pedals::Pedals,
     scope: Option<ScopeTiming>,
+    mosaic_readback: Option<MosaicReadback>,
 }
 
 enum StateSource<'a> {
@@ -276,6 +280,20 @@ fn validate_processing_rate(sample_rate: f64) -> Result<(), InstrumentError> {
 }
 
 impl Instrument {
+    fn with_device(device: Option<Box<dyn VoiceEngine>>) -> Self {
+        let mosaic_readback = device
+            .as_deref()
+            .and_then(VoiceEngine::mosaic_readback)
+            .cloned();
+        Self {
+            device,
+            actions: None,
+            pedals: Default::default(),
+            scope: None,
+            mosaic_readback,
+        }
+    }
+
     pub fn has_device(&self) -> bool {
         self.device.is_some()
     }
@@ -328,12 +346,7 @@ impl Instrument {
         let manifest = serde_json::json!({"rootNote": root, "loop": loop_enabled});
         let sampler =
             sampler::Sampler::with_sample(&manifest, Some(Arc::new(audio)), state, sample_rate)?;
-        Ok(Self {
-            device: Some(Box::new(sampler)),
-            scope: None,
-            actions: None,
-            pedals: Default::default(),
-        })
+        Ok(Self::with_device(Some(Box::new(sampler))))
     }
 
     /// Prepares a Grain leaf against an owned sample sourced by the control thread.
@@ -345,17 +358,8 @@ impl Instrument {
     ) -> Result<Self, InstrumentError> {
         let sample_rate = sample_rate.into();
         validate_processing_rate(sample_rate)?;
-        Ok(Self {
-            scope: None,
-            device: Some(Box::new(grain::Grain::prepare_sample(
-                state,
-                sample_rate,
-                audio,
-                root.clamp(0, 127),
-            )?)),
-            actions: None,
-            pedals: Default::default(),
-        })
+        let grain = grain::Grain::prepare_sample(state, sample_rate, audio, root.clamp(0, 127))?;
+        Ok(Self::with_device(Some(Box::new(grain))))
     }
 
     /// Returns the Grain sample synthesized after creating a fresh instrument.
@@ -373,12 +377,7 @@ impl Instrument {
         let kind = read_kind(instrument)?;
         let bypassed = optional(instrument, "bypassed", Value::as_bool)?.unwrap_or(false);
         if bypassed || kind == -2 {
-            return Ok(Self {
-                device: None,
-                scope: None,
-                actions: None,
-                pedals: Default::default(),
-            });
+            return Ok(Self::with_device(None));
         }
         let index = REGISTRATIONS
             .iter()
@@ -401,12 +400,7 @@ impl Instrument {
             StateSource::Inline(state) => state,
         };
         let device = PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?;
-        Ok(Self {
-            device: Some(device),
-            scope: None,
-            actions: None,
-            pedals: Default::default(),
-        })
+        Ok(Self::with_device(Some(device)))
     }
 
     /// Renders ordered events for a single track. An event at the end of the block
@@ -547,15 +541,15 @@ impl Instrument {
         true
     }
 
-    /// Whether the voice engine can move without moving device-owned readback handles.
+    /// Whether the device has no observer writers that would follow its voice state.
     pub fn can_continue_midi_routing(&self) -> bool {
-        self.device.as_ref().is_none_or(|device| {
-            device.mosaic_readback().is_none()
-                && !matches!(device.synth_scope(), Some(SynthScope::Rhythm(_)))
-        })
+        self.device
+            .as_deref()
+            .is_none_or(VoiceEngine::can_continue_midi_routing)
     }
 
-    /// Move voices while leaving the replacement graph's scope and action readers attached.
+    /// Move voices while leaving both graphs' readback and action readers attached.
+    /// The caller must check both instruments and verify their prepared configurations match.
     pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
         if let (Some(device), Some(actions)) = (&mut previous.device, &mut previous.actions) {
             actions.drain(|action| device.apply_action(action));
@@ -657,7 +651,7 @@ impl Instrument {
     }
 
     pub fn mosaic_readback(&self) -> Option<&MosaicReadback> {
-        self.device.as_ref()?.mosaic_readback()
+        self.mosaic_readback.as_ref()
     }
 
     pub fn observe_synth_scope(&mut self) -> Option<InstrumentScope> {

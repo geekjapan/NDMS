@@ -302,7 +302,7 @@ fn tagging_from_device_context_menu_creates_assigns_clears_and_deletes() {
     app.open_row_tags("Arp");
     app.press_lower("Groove");
     let output = app.frame(Vec::new());
-    assert!(text_position(&output, "No matching devices.").is_some());
+    assert!(text_position(&output, "No matches").is_some());
     assert!(text_position(&output, "Groove").is_some());
 
     app.press("Groove");

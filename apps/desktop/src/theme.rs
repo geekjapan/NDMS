@@ -9,6 +9,7 @@ mod builtin;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
 mod preview;
+pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
     contrast_ink, invalid_custom_accent, solid_clips, waveform_style,

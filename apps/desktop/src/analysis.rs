@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod clip_midi;
 mod jobs;
 mod mcp;
 mod sharing;
-pub(crate) use sharing::SampleCandidate;
+pub(crate) use {clip_midi::MidiMode, sharing::SampleCandidate};
 
 use std::{
     future::Future,
@@ -37,6 +38,7 @@ pub(crate) struct AnalysisPanel {
     saved: Option<PathBuf>,
     dialog: Option<Dialog>,
     worker: Option<Worker>,
+    clip_midi: Option<Result<Box<ndms_session::AudioAnalysisEdit>, String>>,
     error: Option<String>,
     latest_samples: Option<Arc<[SampleProfile]>>,
     retain_sample_audio: bool,
@@ -58,14 +60,19 @@ enum Task {
     Verify,
     Analyze,
     Convert,
+    ClipMidi,
     Save,
 }
 
 impl Task {
+    fn converting(self) -> bool {
+        matches!(self, Self::Convert | Self::ClipMidi)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Verify => "Checking asset sizes and SHA-256",
-            Self::Analyze | Self::Convert => "Analyzing audio",
+            Self::Analyze | Self::Convert | Self::ClipMidi => "Analyzing audio",
             Self::Save => "Writing the new project",
         }
     }
@@ -75,6 +82,7 @@ enum Completed {
     Assets(Assets),
     Analysis(Output),
     McpAnalysis(Result<Box<ndms_session::AudioAnalysisEdit>, ndms_mcp::HostRequestError>),
+    ClipMidi(Box<ndms_session::AudioAnalysisEdit>),
     InvalidModelAssets(AnalysisError),
     Saved(PathBuf),
 }
@@ -144,13 +152,19 @@ impl AnalysisPanel {
     }
 
     pub(crate) fn converting(&self) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|worker| matches!(worker.task, Task::Convert))
+        self.clip_midi.is_some()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.task.converting())
     }
 
     pub(crate) fn discard_conversion(&mut self) {
-        if self.converting()
+        self.clip_midi = None;
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.task.converting())
             && let Some(worker) = self.worker.take()
         {
             worker.cancellation.cancel();
@@ -161,7 +175,7 @@ impl AnalysisPanel {
         let Some(worker) = self
             .worker
             .as_ref()
-            .filter(|worker| matches!(worker.task, Task::Convert))
+            .filter(|worker| worker.task.converting())
         else {
             return;
         };
@@ -367,7 +381,7 @@ impl AnalysisPanel {
         let Some(worker) = self
             .worker
             .as_ref()
-            .filter(|worker| !matches!(worker.task, Task::Convert))
+            .filter(|worker| !worker.task.converting())
         else {
             return;
         };
@@ -558,6 +572,7 @@ impl AnalysisPanel {
             }
         };
         let cancelled = worker.cancellation.is_cancelled();
+        let clip_midi = matches!(worker.task, Task::ClipMidi);
         self.worker = None;
         match result {
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
@@ -580,11 +595,23 @@ impl AnalysisPanel {
                     });
                 }
             }
+            Ok(Completed::ClipMidi(edit)) => {
+                self.clip_midi = Some(if cancelled {
+                    Err(AnalysisError::Cancelled.to_string())
+                } else {
+                    Ok(edit)
+                });
+            }
             Ok(Completed::InvalidModelAssets(error)) => {
                 self.invalidate_model_sharing();
-                self.error = Some(error.to_string());
+                if clip_midi {
+                    self.clip_midi = Some(Err(error.to_string()));
+                } else {
+                    self.error = Some(error.to_string());
+                }
             }
             Ok(Completed::Saved(path)) => self.saved = Some(path),
+            Err(error) if clip_midi => self.clip_midi = Some(Err(error)),
             Err(error) => {
                 if self.mcp_analysis_running() {
                     self.mcp.completed = Some(Err(ndms_mcp::HostRequestError::Failed));

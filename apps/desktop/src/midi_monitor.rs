@@ -43,6 +43,18 @@ impl Monitor {
         self.controller.save(_storage);
     }
 
+    pub(crate) fn project_saved(&mut self, _session: &ProjectSession) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.controller.project_saved(_session);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn invalidate_device_locations(&mut self, session: &ProjectSession) {
+        self.controller
+            .preferences
+            .invalidate_device_locations(session);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub fn show(
         &mut self,

@@ -228,18 +228,36 @@ fn click_child(number: i64) {
 
 #[cfg(target_os = "linux")]
 fn play_key(number: i64) {
+    use x11rb::{NONE, connection::Connection, protocol::xproto::ConnectionExt};
+
+    let window = u32::try_from(number).unwrap();
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let screen = &connection.setup().roots[screen];
+    let right = i16::try_from(screen.width_in_pixels - 1).unwrap();
+    let bottom = i16::try_from(screen.height_in_pixels - 1).unwrap();
+    // X11 sends keys to a descendant under the pointer before the focused parent.
+    let (x, y) = [(0, 0), (right, 0), (0, bottom), (right, bottom)]
+        .into_iter()
+        .find(|&(x, y)| {
+            connection
+                .translate_coordinates(screen.root, window, x, y)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .child
+                == NONE
+        })
+        .expect("root corner outside the embedded X11 child");
+    connection
+        .warp_pointer(NONE, screen.root, 0, 0, 0, 0, x, y)
+        .unwrap()
+        .check()
+        .unwrap();
+    let pointer = connection.query_pointer(window).unwrap().reply().unwrap();
+    assert_eq!(pointer.child, NONE, "pointer is over an embedded X11 child");
     assert!(
         std::process::Command::new("xdotool")
-            .args([
-                "mousemove",
-                "0",
-                "0",
-                "windowfocus",
-                "--sync",
-                &number.to_string(),
-                "key",
-                "a"
-            ])
+            .args(["windowfocus", "--sync", &number.to_string(), "key", "a"])
             .status()
             .unwrap()
             .success()

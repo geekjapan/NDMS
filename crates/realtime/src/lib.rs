@@ -88,6 +88,8 @@ pub enum PublishError {
 
 struct Graph {
     stamp: GraphStamp,
+    // Captures, prerolls and note previews belong to this renderer across presentation edits.
+    render_stamp: GraphStamp,
     renderer: Renderer,
     position: GraphPosition,
     external_routes_from: Option<GraphStamp>,
@@ -365,6 +367,8 @@ enum SeekPosition {
 #[derive(Clone, Copy)]
 struct Intent {
     stamp: GraphStamp,
+    // Presentation changes advance the document revision without replacing the renderer.
+    render_revision: u64,
     seek_version: u64,
     stop_version: u64,
     count_in_version: u64,
@@ -375,7 +379,19 @@ struct Intent {
 }
 
 impl Intent {
-    fn words(self) -> [u64; 8] {
+    fn render_stamp(&self) -> GraphStamp {
+        GraphStamp {
+            revision: self.render_revision,
+            ..self.stamp
+        }
+    }
+
+    fn renders(&self, stamp: GraphStamp) -> bool {
+        self.stamp.generation == stamp.generation
+            && (self.render_revision..=self.stamp.revision).contains(&stamp.revision)
+    }
+
+    fn words(self) -> [u64; 9] {
         let (position, by_beat) = match self.position {
             SeekPosition::Frame(frame) => (frame, false),
             SeekPosition::Beat(beat) => (beat.to_bits(), true),
@@ -383,6 +399,7 @@ impl Intent {
         [
             self.stamp.generation,
             self.stamp.revision,
+            self.render_revision,
             self.seek_version,
             self.stop_version,
             self.count_in_version,
@@ -398,19 +415,21 @@ impl Intent {
         [
             generation,
             revision,
+            render_revision,
             seek_version,
             stop_version,
             count_in_version,
             count_in_frames,
             position,
             flags,
-        ]: [u64; 8],
+        ]: [u64; 9],
     ) -> Self {
         Self {
             stamp: GraphStamp {
                 generation,
                 revision,
             },
+            render_revision,
             seek_version,
             stop_version,
             count_in_version,
@@ -427,7 +446,7 @@ impl Intent {
 }
 
 struct Shared {
-    intent: Mailbox<8>,
+    intent: Mailbox<9>,
     snapshot: Mailbox<17>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
@@ -446,6 +465,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let (mix, previews) = mix::connect(&renderer);
     let graph = Graph {
         stamp,
+        render_stamp: stamp,
         renderer,
         position: GraphPosition::Sample,
         external_routes_from: None,
@@ -458,6 +478,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let (click_control, click_audio) = click::connect();
     let intent = Intent {
         stamp,
+        render_revision: stamp.revision,
         seek_version: 0,
         stop_version: 0,
         count_in_version: 0,
@@ -547,7 +568,12 @@ impl Control {
             return Err(BusCaptureStartError::Stale);
         }
         self.bus
-            .start(&self.shared, stamp, Some((node, capacity_frames)), None)
+            .start(
+                &self.shared,
+                self.intent.render_stamp(),
+                Some((node, capacity_frames)),
+                None,
+            )
             .map(|capture| capture.expect("requested a bus"))
     }
 
@@ -572,7 +598,7 @@ impl Control {
             .wrapping_add(u64::from(retake_frame.is_some()));
         let capture = self.bus.start(
             &self.shared,
-            stamp,
+            self.intent.render_stamp(),
             source,
             Some(bus_capture::RollingStart {
                 seek_version,
@@ -614,7 +640,10 @@ impl Control {
             Err(PublishError::Stale)
         } else if preview.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
-        } else if self.midi_preview.submit(stamp, preview) {
+        } else if self
+            .midi_preview
+            .submit(self.intent.render_stamp(), preview)
+        {
             Ok(())
         } else {
             Err(PublishError::Full)
@@ -663,8 +692,24 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::SessionSlotLength(slot))
     }
 
-    /// Continue Session through a mix or audio routing edit. Both graphs must have the same
-    /// ordered tracks, clip content, instruments, MIDI routing and MIDI processors.
+    /// Advance one presentation-only revision without touching devices or their queues.
+    /// The caller must verify that the only manifest changes are device folds.
+    pub fn publish_device_fold(&mut self, stamp: GraphStamp) -> Result<(), PublishError> {
+        if !self.shared.accepting_graphs.load(Acquire) {
+            return Err(PublishError::Closed);
+        }
+        if stamp.generation != self.intent.stamp.generation
+            || self.intent.stamp.revision.checked_add(1) != Some(stamp.revision)
+        {
+            return Err(PublishError::Stale);
+        }
+        self.intent.stamp = stamp;
+        self.shared.intent.write(self.intent.words());
+        Ok(())
+    }
+
+    /// Continue Session through mix, routing or built-in effect parameter edits. Both graphs
+    /// must have the same ordered tracks, clips, instruments, MIDI routing and processor IDs.
     pub fn publish_routing_edit(
         &mut self,
         stamp: GraphStamp,
@@ -719,6 +764,7 @@ impl Control {
             let (mix, previews) = mix::connect(&renderer);
             slot.fill_from_iter([Box::new(Graph {
                 stamp,
+                render_stamp: stamp,
                 renderer,
                 position,
                 external_routes_from: None,
@@ -736,6 +782,7 @@ impl Control {
                 self.live.receipts = receipts;
                 let changed_generation = stamp.generation != self.intent.stamp.generation;
                 self.intent.stamp = stamp;
+                self.intent.render_revision = stamp.revision;
                 if changed_generation {
                     self.stop();
                 } else {
@@ -859,7 +906,7 @@ impl Control {
             frames,
             mixer,
             Some(count_in::Boundary {
-                stamp,
+                stamp: self.intent.render_stamp(),
                 frame,
                 slot: None,
             }),
@@ -884,7 +931,7 @@ impl Control {
             frames,
             mixer,
             Some(count_in::Boundary {
-                stamp,
+                stamp: self.intent.render_stamp(),
                 frame,
                 slot: Some(slot),
             }),
@@ -1079,8 +1126,8 @@ impl Control {
             return false;
         };
         if self.intent.playing
-            || stamp != accepted
-            || self.intent.stamp != accepted
+            || self.intent.stamp != stamp
+            || !self.intent.renders(accepted)
             || self.intent.seek_version != seek
             || !self.shared.accepting_graphs.load(Acquire)
         {
@@ -1278,6 +1325,9 @@ impl Control {
         if let Some(words) = self.shared.snapshot.read() {
             snapshot.update_from_words(words);
             self.cached.set(snapshot);
+        }
+        if self.intent.renders(snapshot.stamp) {
+            snapshot.stamp = self.intent.stamp;
         }
         snapshot.closed = closed;
         if closed {
@@ -1518,8 +1568,11 @@ impl AudioEndpoint {
             let same_generation = current.stamp.generation == graph.stamp.generation;
             let continued_session = same_generation
                 && match graph.position {
-                    GraphPosition::Session | GraphPosition::Routing => {
+                    GraphPosition::Session => {
                         graph.renderer.continue_session_from(&mut current.renderer)
+                    }
+                    GraphPosition::Routing => {
+                        graph.renderer.continue_routing_from(&mut current.renderer)
                     }
                     GraphPosition::SessionSlotLength(slot) => graph
                         .renderer
@@ -1636,8 +1689,13 @@ impl AudioEndpoint {
             self.click.apply_sounds(&mut graph.renderer);
         }
         let intent = self.shared.intent.read().map(Intent::from_words);
-        let active = self.active.as_ref().expect("active graph").stamp;
         let Some(intent) = intent else { return };
+        let graph = self.active.as_mut().expect("active graph");
+        if intent.renders(graph.stamp) {
+            graph.stamp = intent.stamp;
+        }
+        let active = graph.stamp;
+        let render_stamp = graph.render_stamp;
         let arrangement_running = self.playing && self.stop_version == intent.stop_version;
         if intent.stamp.generation == active.generation {
             self.count_in.sync(
@@ -1673,7 +1731,7 @@ impl AudioEndpoint {
             self.playing = false;
         }
 
-        self.bus.refresh(active, intent, self.playing);
+        self.bus.refresh(render_stamp, intent, self.playing);
         self.click.sync(
             active.generation,
             !self.playing && !self.count_in.is_active(),
@@ -1681,20 +1739,21 @@ impl AudioEndpoint {
 
         if let Some(graph) = &mut self.active {
             self.midi_preview.sync(
-                graph.stamp,
+                render_stamp,
                 &mut graph.renderer,
                 live_count == 0 && !self.count_in.is_active(),
             );
         }
 
         for _ in 0..requests {
-            let Some(request) = self
-                .session
-                .next(|request| request.stamp < intent.stamp || request.stamp <= active)
-            else {
+            let Some(request) = self.session.next(|request| {
+                // A presentation change may follow a renderer still waiting for retirement space.
+                request.stamp <= active
+                    || request.stamp < intent.stamp && !intent.renders(request.stamp)
+            }) else {
                 break;
             };
-            let outcome = if request.stamp != active || request.stamp != intent.stamp {
+            let outcome = if active != intent.stamp || !intent.renders(request.stamp) {
                 SessionOutcome::Stale
             } else if request.seek_version != intent.seek_version {
                 SessionOutcome::Superseded
@@ -1743,9 +1802,8 @@ impl AudioEndpoint {
             let graph = self.active.as_mut().expect("active graph");
             self.live.drain(
                 active,
-                intent.stamp,
+                intent,
                 graph.external_routes_from,
-                intent.seek_version,
                 live_count,
                 &mut graph.renderer,
             );
@@ -1768,9 +1826,9 @@ impl AudioEndpoint {
             && self.shared.control_alive.load(Acquire)
         {
             let boundary = self.count_in.boundary();
-            if boundary
-                .is_some_and(|boundary| boundary.stamp != stamp || boundary.frame != position)
-            {
+            if boundary.is_some_and(|boundary| {
+                boundary.stamp != graph.render_stamp || boundary.frame != position
+            }) {
                 self.count_in.reject();
                 self.playing = false;
                 frames.fill([0.0; 2]);
@@ -1896,6 +1954,7 @@ impl AudioEndpoint {
         peak: &mut [f32; 2],
     ) {
         let playing = self.playing;
+        let render_stamp = self.active.as_ref().expect("active graph").render_stamp;
         if self.faulted
             || !self.shared.control_alive.load(Acquire)
             || !self.run_renderer(|renderer, session, stamp, bus| {
@@ -1904,7 +1963,7 @@ impl AudioEndpoint {
                 if playing {
                     let emit = session.performance(stamp);
                     if !frames.is_empty()
-                        && let Some(writer) = bus.writer(stamp, position, faulted)
+                        && let Some(writer) = bus.writer(render_stamp, position, faulted)
                     {
                         if !writer.render(renderer, frames, cue.as_deref_mut(), emit) {
                             frames.fill([0.0; 2]);

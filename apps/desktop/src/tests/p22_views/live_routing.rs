@@ -405,3 +405,81 @@ fn modular_exposes_a_sidechain_picker_for_a_builtin_eq() {
     ui.frame(Some(widget_action(&keyed, "Undo", None)));
     assert!(!ui.session().can_undo());
 }
+#[test]
+fn folding_and_live_device_parameters_keep_the_playing_session_clip() {
+    use ndms_session::{Command, DeviceKind};
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":1,"session":{"launchQuant":0.0625},
+            "tracks":[{"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":4}],
+                "midiEffects":[{"kind":4}],
+                "sessionSlots":[{"scene":0,"lengthBeats":32,"launchMode":1,
+                "notes":[{"pitch":60,"start":0,"length":30,"velocity":0.8}]}]}]
+        }))
+        .unwrap();
+    let mut ui = Harness::from_document(doc);
+    let track = ui.session().track_id(0).unwrap();
+    let audio = ui.session().device_id(track, DeviceKind::Audio, 0).unwrap();
+    let midi = ui.session().device_id(track, DeviceKind::Midi, 0).unwrap();
+    let instrument = ui
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    ui.start_software_clock(None);
+    ui.app.dispatch(
+        Action::Studio(studio::StudioPlayback::LaunchScene(0)),
+        &ui.ctx,
+    );
+    let playing = |ui: &Harness| {
+        ui.app
+            .playback
+            .studio_runtime(ui.session(), false)
+            .launch
+            .is_ok_and(|x| x.active_scene == Some(0))
+    };
+    ui.await_frame("launched session", playing);
+    let level = |ui: &mut Harness| {
+        ui.capture_master()
+            .iter()
+            .map(|x| x[0].abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let before = level(&mut ui);
+    assert!(before > 0.01);
+    for action in [
+        Action::Commands(
+            [instrument, midi, audio]
+                .map(|device| Command::SetDeviceFolded {
+                    device,
+                    folded: true,
+                })
+                .to_vec(),
+        ),
+        Action::Undo,
+        Action::Redo,
+        Action::Commands(vec![Command::SetDeviceParameter {
+            device: midi,
+            index: 0,
+            value: 1.5,
+        }]),
+        Action::Commands(vec![Command::SetDeviceParameter {
+            device: audio,
+            index: 0,
+            value: -18.,
+        }]),
+    ] {
+        let old = ui.session().stamp();
+        ui.app.dispatch(action, &ui.ctx);
+        assert_ne!(ui.session().stamp(), old);
+        ui.await_frame("new graph", |ui| ui.app.playback.studio_ready(ui.session()));
+        assert!(playing(&ui));
+    }
+    let lowered = level(&mut ui);
+    assert!(
+        lowered > 0.0001 && lowered < before * 0.4,
+        "{before} to {lowered}"
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.await_frame("restored session", playing);
+    assert!(level(&mut ui) > lowered * 2.);
+}

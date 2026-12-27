@@ -117,7 +117,11 @@ impl TrackInstrument {
     pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) -> bool {
         match (self, previous) {
             (Self::Leaf(next), Self::Leaf(old)) => {
-                std::mem::swap(next, old);
+                if next.can_continue_midi_routing() && old.can_continue_midi_routing() {
+                    next.continue_midi_routing_from(old);
+                } else {
+                    std::mem::swap(next, old);
+                }
                 true
             }
             (Self::Rack(next, _), Self::Rack(old, _)) if old.is_builtin() && next.is_builtin() => {

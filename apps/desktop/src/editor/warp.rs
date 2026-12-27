@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use eframe::egui::{self, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
 use ndms_session::{
-    ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
+    ClipAdsr, ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
 };
 
 use super::{SelectedClip, audio_view, edit_waveform_adsr, number, paint_audio_ruler};
@@ -141,7 +141,7 @@ pub(super) fn waveform(
     settings: &mut GridSettings,
     show_time: bool,
     drag: &mut Option<MarkerDrag>,
-    (adsr_drag, adsr_handles): (&mut Option<audio_view::AdsrDrag>, bool),
+    adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
     out: &mut Vec<Command>,
 ) {
     settings.control(
@@ -188,7 +188,15 @@ pub(super) fn waveform(
         ),
         length,
     };
-    let edit = edit_waveform_adsr(&response, adsr_drag, target, frame, adsr_handles, out);
+    let (adsr_drag, adsr_handles, value_preview) = adsr;
+    let edit = edit_waveform_adsr(
+        &response,
+        adsr_drag,
+        target,
+        frame,
+        (adsr_handles, value_preview),
+        out,
+    );
     let grid = EditGrid {
         meter: &target.song.meter,
         settings: *settings,

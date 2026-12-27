@@ -223,3 +223,27 @@ fn stale_group_slots_and_receipts_cannot_change_the_new_graph_or_start_playback(
     audio.process(&mut []);
     slot(&mut control, 2, None, None);
 }
+
+#[test]
+fn a_fold_between_group_request_and_start_keeps_the_accepted_launch() {
+    let doc = document(json!({"type":2,"returnIndex":0}));
+    for before_dispatch in [true, false] {
+        let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+        control.queue_slot_group(FIRST, 0, 1).unwrap();
+        if before_dispatch {
+            control.publish_device_fold(revision(1)).unwrap();
+        }
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+        let receipt = control.poll_session_receipt().unwrap();
+        assert!(matches!(
+            receipt.outcome,
+            SessionOutcome::SlotGroupQueued { .. }
+        ));
+        if !before_dispatch {
+            control.publish_device_fold(revision(1)).unwrap();
+        }
+        assert!(control.play_after_group_launch(revision(1)));
+        audio.process(&mut [[0.0; 2]; 32]);
+        assert!(control.snapshot().playing);
+    }
+}

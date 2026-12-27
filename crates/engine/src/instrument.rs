@@ -1016,6 +1016,7 @@ impl MidiRender {
             self.continue_session_from(previous);
         } else {
             self.mode = Schedule::Indexed;
+            self.release_at_seam = previous.release_at_seam;
         }
         self.dispatched_stops = previous.dispatched_stops;
     }
@@ -1060,6 +1061,7 @@ impl MidiRender {
         }
         std::mem::swap(&mut self.player, &mut previous.player);
         self.mode = previous.mode;
+        self.release_at_seam = previous.release_at_seam;
         true
     }
 

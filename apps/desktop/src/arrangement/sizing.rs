@@ -10,6 +10,7 @@ mod persistence;
 
 const MIN_ROW: f32 = 30.0;
 const MAX_ROW: f32 = 256.0;
+const ROW_PRESETS: [f32; 3] = [MIN_ROW, 54.0, 128.0];
 const MIN_HEADER: f32 = 160.0;
 const MAX_HEADER: f32 = 480.0;
 const MIN_LANE: f32 = 240.0;
@@ -226,6 +227,40 @@ impl Sizing {
 }
 
 impl Arrangement {
+    pub(crate) fn track_height_presets(
+        &mut self,
+        ui: &mut Ui,
+        track: TrackId,
+        language: crate::settings::Language,
+    ) {
+        let (label, names) = match language {
+            crate::settings::Language::English => {
+                ("Track height", ["Compact", "Standard", "Large"])
+            }
+            crate::settings::Language::Japanese => ("トラックの高さ", ["コンパクト", "標準", "大"]),
+        };
+        ui.label(label);
+        ui.horizontal_wrapped(|ui| {
+            for (height, name) in ROW_PRESETS.into_iter().zip(names) {
+                let selected = (self.sizing.height(track) - height).abs() < 0.5;
+                let response = ui.selectable_label(selected, name);
+                response.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        selected,
+                        name,
+                    )
+                });
+                if crate::workspace_ui::project_focus(ui, response).clicked()
+                    && self.sizing.set_heights(&[track], height)
+                {
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+    }
+
     pub(crate) fn timeline_width(&self, width: f32) -> f32 {
         (width - self.sizing.header_width(width)).max(1.0)
     }
@@ -295,7 +330,7 @@ impl Arrangement {
 }
 
 fn snap_height(height: f32) -> f32 {
-    [30.0, 54.0, 128.0]
+    ROW_PRESETS
         .into_iter()
         .find(|preset| (height - preset).abs() <= 4.0)
         .unwrap_or_else(|| height.round().clamp(MIN_ROW, MAX_ROW))

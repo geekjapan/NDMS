@@ -137,8 +137,10 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     assert!(text_position(&output, "7").is_some());
     assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
     let aurora = text_position(&output, "Aurora").unwrap();
-    frame(pointer(aurora, egui::PointerButton::Primary, true));
-    frame(pointer(aurora, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(aurora, egui::PointerButton::Primary, true));
+        frame(pointer(aurora, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     assert!(
         text_position(&output, "Select a track with an empty instrument slot.").is_some()
@@ -274,14 +276,134 @@ fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
     let output = frame(vec![select_all, Event::Text("volt".into())]);
     assert!(text_position(&output, "12").is_some());
     let volt = text_position(&output, "Volt").unwrap();
-    frame(pointer(volt, egui::PointerButton::Primary, true));
-    frame(pointer(volt, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(volt, egui::PointerButton::Primary, true));
+        frame(pointer(volt, egui::PointerButton::Primary, false));
+    }
     let session = &desktop.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp().revision, stamp.revision + 1);
     assert_eq!(
         session.document().manifest()["tracks"][0]["instrument"]["kind"],
         6
     );
+}
+
+#[test]
+fn instrument_double_click_creates_one_track_without_replacing_edited_instruments() {
+    for (selected, second_click_alt, frame_alt, blocked, new_track) in [
+        (Some(0), false, false, false, true),
+        (Some(1), true, false, false, true),
+        (Some(1), false, true, false, false),
+        (None, false, false, false, true),
+        (None, true, false, true, false),
+    ] {
+        let ctx = context();
+        let mut browser = BrowserState {
+            tab: Tab::Instruments,
+            ..Default::default()
+        };
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39, "tracks":[
+                {"type":1,"name":"Edited","instrument":{"kind":6,"params":[0.25]}},
+                {"type":1,"name":"Empty","instrument":{"kind":-2}}
+            ]}))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let before = session.document().manifest().clone();
+        let selected_track = selected.and_then(|index| session.track_id(index));
+        let mut draw = |events| {
+            let mut edits = Vec::new();
+            let mut raw = input(events, 900.0);
+            raw.modifiers.alt = frame_alt;
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    edits = browser.show_with_target(
+                        ui,
+                        BrowserTarget {
+                            session: &session,
+                            selected_track,
+                            plugins: &[],
+                            master_selected: false,
+                            blocked,
+                        },
+                        0.0,
+                    );
+                });
+            });
+            (output, edits)
+        };
+        let (output, _) = draw(Vec::new());
+        let aurora = text_position(&output, "Aurora").unwrap();
+        let consort = text_position(&output, "Consort").unwrap();
+        let mut click_row = |pos, released_with_alt| {
+            assert!(
+                draw(pointer(pos, egui::PointerButton::Primary, true))
+                    .1
+                    .is_empty()
+            );
+            draw(vec![Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers {
+                    alt: released_with_alt,
+                    ..Default::default()
+                },
+            }])
+            .1
+        };
+
+        assert!(click_row(aurora, false).is_empty());
+        assert!(click_row(consort, !second_click_alt).is_empty());
+        let edits = click_row(consort, second_click_alt);
+        assert!(click_row(consort, false).is_empty());
+        if blocked {
+            assert!(edits.is_empty());
+            assert_eq!(session.document().manifest(), &before);
+            continue;
+        }
+
+        let mut activations = vec![(edits, new_track)];
+        if selected == Some(1) {
+            draw(vec![Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Focus,
+                    target: control(&output, "Consort", accesskit::Action::Focus).unwrap(),
+                    data: None,
+                },
+            )]);
+            let enter = |pressed| Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    alt: second_click_alt,
+                    ..Default::default()
+                },
+            };
+            activations.push((draw(vec![enter(true)]).1, new_track));
+            assert!(draw(vec![enter(true)]).1.is_empty());
+            assert!(draw(vec![enter(false)]).1.is_empty());
+            activations.push((draw(vec![click(&output, "Consort")]).1, false));
+        }
+        for (edits, new_track) in activations {
+            assert_eq!(edits.len(), 1);
+            session.apply_manual(session.stamp(), &edits).unwrap();
+            let rows = session.document().manifest()["tracks"].as_array().unwrap();
+            assert_eq!(rows[0], before["tracks"][0]);
+            if new_track {
+                assert_eq!(rows[1], before["tracks"][1]);
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[2]["instrument"]["kind"], 15);
+            } else {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1]["instrument"]["kind"], 15);
+            }
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+        }
+    }
 }
 
 #[test]
@@ -356,12 +478,11 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
     frame(vec![click(&output, "Other")]);
     let output = frame(Vec::new());
     assert!(text_position(&output, "0 built-in · 1 plug-in").is_some());
-    let plugin = text_position(&output, "Synth Fixture").unwrap();
+    assert!(text_position(&output, "Synth Fixture").is_some());
     assert!(text_position(&output, "Unsupported Synth").is_none());
     assert!(text_position(&output, "Effect Fixture").is_none());
     assert!(text_position(&output, "VST3").is_some());
-    frame(pointer(plugin, egui::PointerButton::Primary, true));
-    frame(pointer(plugin, egui::PointerButton::Primary, false));
+    frame(vec![click(&output, "Synth Fixture")]);
     assert_eq!(commands.len(), 1);
     session.apply_manual(session.stamp(), &commands).unwrap();
     let instrument = &session.document().manifest()["tracks"][0]["instrument"];
@@ -839,6 +960,16 @@ fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
     let output = frame(vec![Event::Text("Mystery".into())]);
     assert!(text_position(&output, "0 built-in · 0 plug-ins").is_some());
     assert!(text_position(&output, "0").is_some());
-    assert!(text_position(&output, "No matching devices.").is_some());
-    assert!(text_position(&output, "Try a different search or clear the filters.").is_some());
+    let message = text_position(&output, "No matches").unwrap();
+    assert!(message.y > placeholder.y + 200.0);
+    assert!(message.x > placeholder.x + 50.0);
+    let hint = "Try a different search or clear the filters.";
+    assert!(text_position(&output, hint).is_none());
+    assert!(output.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().any(
+        |(_, node)| node.value() == Some("No matches") && node.description() == Some(hint)
+    ));
+    frame(vec![Event::PointerMoved(message)]);
+    frame(Vec::new());
+    let output = frame(Vec::new());
+    assert!(text_position(&output, hint).is_some());
 }

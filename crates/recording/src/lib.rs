@@ -5,17 +5,19 @@ mod capture;
 mod controllers;
 mod passes;
 mod performance;
+mod preview;
 mod project;
 mod spool;
 mod stream;
 
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, RecordingSpan,
-    SessionInput, monitor_pair, open, open_rolling, open_with_manual_tempo,
+    SessionInput, monitor_pair, open, open_rolling, open_with_manual_tempo, open_with_take_preview,
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
 pub use passes::ProjectLoop;
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, repetitions, unroll_midi};
+pub use preview::{PreviewNote, TakePreview};
 pub use project::select_saved_audio_take;
 pub use spool::{AudioTake, Recording, Take, recover};
 

@@ -12,7 +12,7 @@ use ndms_io::{
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use super::mapping::{
-    Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, track_name,
+    Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device, track_name,
 };
 use super::profiles::{Catalog, Runtime};
 use crate::theme::*;
@@ -34,7 +34,8 @@ pub(super) struct Controller {
     cutoff: u64,
     was_enabled: bool,
     pending: Option<LearnTarget>,
-    parameter: Parameter,
+    learn_error: Option<&'static str>,
+    picker: LearnPicker,
     follow_selection: bool,
     held: BTreeSet<Control>,
     received: u64,
@@ -43,6 +44,18 @@ pub(super) struct Controller {
     serial: u8,
     channel: u8,
     last_test: Option<(Control, u8, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LearnPicker {
+    Mixer(Parameter),
+    Device(device::Target),
+}
+
+impl Default for LearnPicker {
+    fn default() -> Self {
+        Self::Mixer(Parameter::default())
+    }
 }
 
 impl Controller {
@@ -70,6 +83,7 @@ impl Controller {
         self.learn_armed = armed;
         if !armed {
             self.pending = None;
+            self.learn_error = None;
         }
     }
 
@@ -87,6 +101,7 @@ impl Controller {
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
         let mut preferences = self.preferences.clone();
         preferences.validate();
+        preferences.discard_session_only_bindings();
         eframe::set_value(storage, STORAGE_KEY, &preferences);
     }
 
@@ -264,27 +279,53 @@ impl Controller {
             .on_hover_text("MIDI channel 1 · CC 7 gain and CC 10 pan on the selected track");
         });
         ui.horizontal_wrapped(|ui| {
+            let devices = session
+                .zip(selected)
+                .map(|(session, track)| device::choices(session, track))
+                .unwrap_or_default();
+            let label = match self.picker {
+                LearnPicker::Mixer(parameter) => parameter.label(),
+                LearnPicker::Device(target) => devices
+                    .iter()
+                    .find(|(device, _)| *device == target)
+                    .map_or("Choose parameter", |(_, label)| label),
+            };
             egui::ComboBox::from_id_salt("midi-learn-parameter")
-                .selected_text(self.parameter.label())
+                .selected_text(label)
                 .show_ui(ui, |ui| {
                     for parameter in Parameter::ALL {
-                        ui.selectable_value(&mut self.parameter, parameter, parameter.label());
+                        ui.selectable_value(
+                            &mut self.picker,
+                            LearnPicker::Mixer(parameter),
+                            parameter.label(),
+                        );
+                    }
+                    if !devices.is_empty() {
+                        ui.separator();
+                    }
+                    for (target, label) in &devices {
+                        ui.selectable_value(&mut self.picker, LearnPicker::Device(*target), label);
                     }
                 });
-            ui.checkbox(&mut self.follow_selection, "Follow track selection");
-            let target = session
-                .zip(selected)
-                .filter(|(session, track)| session.track_index(*track).is_some())
-                .map(|(session, track)| {
-                    if self.follow_selection {
-                        (LearnTarget::Selected(self.parameter), "Selected track")
-                    } else {
-                        (
-                            LearnTarget::Fixed(track, self.parameter),
-                            track_name(session, track).unwrap_or("Unnamed track"),
-                        )
-                    }
-                });
+            let target = match self.picker {
+                LearnPicker::Mixer(parameter) => {
+                    ui.checkbox(&mut self.follow_selection, "Follow track selection");
+                    session
+                        .zip(selected)
+                        .and_then(|(session, track)| Some((track, track_name(session, track)?)))
+                        .map(|(track, name)| {
+                            if self.follow_selection {
+                                (LearnTarget::Selected(parameter), "Selected track")
+                            } else {
+                                (LearnTarget::Fixed(track, parameter), name)
+                            }
+                        })
+                }
+                LearnPicker::Device(target) => devices
+                    .iter()
+                    .any(|(device, _)| *device == target)
+                    .then_some((LearnTarget::Device(target), "Fixed device")),
+            };
             if let Some((_, label)) = target {
                 ui.label(secondary(label));
             }
@@ -306,13 +347,16 @@ impl Controller {
                 self.learn_target(target);
             }
         });
+        if let Some(error) = self.learn_error {
+            ui.label(RichText::new(error).size(12.0).color(DANGER));
+        }
         if let Some(source) = &self.preferences.source {
             let mut remove = None;
             egui::ScrollArea::vertical()
                 .id_salt("midi-learn-bindings")
                 .max_height(120.0)
                 .show(ui, |ui| {
-                    for (index, binding) in self.preferences.bindings.iter().enumerate() {
+                    for (index, binding) in self.preferences.bindings.iter_mut().enumerate() {
                         if binding.belongs_to(source, session) {
                             ui.push_id(index, |ui| {
                                 ui.horizontal_wrapped(|ui| {
@@ -321,6 +365,19 @@ impl Controller {
                                         "{} → {label}",
                                         binding.control.label()
                                     )));
+                                    ui.add(
+                                        egui::DragValue::new(&mut binding.range.min)
+                                            .range(0.0..=1.0)
+                                            .speed(0.01)
+                                            .prefix("Min "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut binding.range.max)
+                                            .range(0.0..=1.0)
+                                            .speed(0.01)
+                                            .prefix("Max "),
+                                    );
+                                    ui.checkbox(&mut binding.range.invert, "Invert");
                                     if ui
                                         .add(quiet_button("Remove"))
                                         .on_hover_text(format!("Remove mapping to {label}"))
@@ -341,6 +398,7 @@ impl Controller {
 
     pub(super) fn learn_target(&mut self, target: LearnTarget) {
         self.pending = Some(target);
+        self.learn_error = None;
         if let Some(test) = &mut self.test {
             test.queued.clear();
         }
@@ -363,6 +421,14 @@ impl Controller {
     fn stop_feedback(&mut self) {
         if let Some(feedback) = self.feedback.take() {
             self.recent_feedback = feedback.sent;
+        }
+    }
+
+    pub(super) fn project_saved(&mut self, session: &ProjectSession) {
+        if self.project_stamp == Some(session.stamp()) {
+            self.preferences.sync(Some(session), false);
+        } else {
+            self.sync_project(Some(session));
         }
     }
 
@@ -467,8 +533,14 @@ impl Controller {
                         if signal.learnable()
                             && let Some(target) = self.pending.take()
                         {
-                            self.preferences
-                                .bind(port.clone(), signal.control, target, session);
+                            if !self
+                                .preferences
+                                .bind(port.clone(), signal.control, target, session)
+                            {
+                                self.learn_error = Some(
+                                    "MIDI Learn could not assign this target. Save the project before replacing a saved mapping.",
+                                );
+                            }
                         } else if self.profile.active.is_some()
                             && self
                                 .preferences
@@ -637,6 +709,8 @@ fn port(ui: &mut Ui, label: &str, selection: &mut Option<Port>, devices: &[MidiP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod device_learn;
 
     #[derive(Default)]
     struct Storage(BTreeMap<String, String>);

@@ -698,7 +698,13 @@ impl Capture {
                 }),
             )
         } else {
-            let (stream, recorder) = open(root, config, origin.manual_bpm)?;
+            let (stream, recorder) = if slot.is_some() {
+                create_journal_root(root)?;
+                ndms_recording::open_with_take_preview(root, config, origin.manual_bpm)
+                    .map_err(|error| error.to_string())?
+            } else {
+                open(root, config, origin.manual_bpm)?
+            };
             (stream, recorder, None)
         };
         let bus_routes = stream.audio.split_off(mappings.len());
@@ -1095,6 +1101,10 @@ impl Capture {
 
     pub(super) fn stats(&self) -> CaptureStats {
         self.recorder.stats()
+    }
+
+    pub(super) fn take_preview(&self) -> Option<(ndms_recording::TakePreview, u64)> {
+        Some((self.recorder.take_preview()?, self.now))
     }
 
     pub(super) fn elapsed(&self) -> f64 {

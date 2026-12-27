@@ -90,8 +90,12 @@ fn row_height(ui: &Ui) -> f32 {
     ui.spacing().interact_size.y + ui.spacing().item_spacing.y
 }
 
+pub(super) fn fits(ui: &Ui, rows: f32) -> bool {
+    ui.available_height() >= rows * row_height(ui)
+}
+
 pub(super) fn more(ui: &mut Ui, rows: f32, body: impl FnOnce(&mut Ui)) {
-    if ui.available_height() >= rows * row_height(ui) {
+    if fits(ui, rows) {
         body(ui);
     } else {
         let height = ui.ctx().content_rect().height() * 0.7;
@@ -101,6 +105,22 @@ pub(super) fn more(ui: &mut Ui, rows: f32, body: impl FnOnce(&mut Ui)) {
                 .show(ui, body);
         });
     }
+}
+
+pub(super) fn more_menu(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    let height = (ui.ctx().content_rect().height() * 0.7).min(320.0);
+    let button = ui.button("More…");
+    egui::Popup::menu(&button)
+        .align(egui::RectAlign::TOP_START)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                // Keep the note rows inside the popup when either scope list expands.
+                .min_scrolled_height(height)
+                .auto_shrink([true, false])
+                .show(ui, body);
+        });
 }
 
 pub(super) fn show(

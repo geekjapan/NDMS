@@ -14,6 +14,7 @@ use super::model::{Graph, Node, NodeId};
 
 const SIDECAR: &str = "modular-global-layout.json";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const TRACK_NODE_GAP: f32 = 20.0;
 pub(super) const COORDINATE_LIMIT: f32 = 1_000_000.0;
 pub(super) const MIN_SIZE: Vec2 = egui::vec2(144.0, 118.0);
 pub(super) const MAX_SIZE: Vec2 = egui::vec2(460.0, 320.0);
@@ -25,12 +26,9 @@ pub(super) struct Placement {
 }
 
 impl Placement {
-    pub(super) fn default_for(node: &Node) -> Self {
+    pub(super) fn default_for(node: &Node, row: usize) -> Self {
         Self {
-            position: egui::pos2(
-                18.0 + 200.0 * node.column as f32,
-                18.0 + 150.0 * node.row as f32,
-            ),
+            position: egui::pos2(18.0 + 200.0 * node.column as f32, 18.0 + 150.0 * row as f32),
             size: egui::vec2(164.0, 120.0),
         }
     }
@@ -45,6 +43,38 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn track_nodes<'a>(
+        &self,
+        nodes: impl Iterator<Item = &'a Node>,
+    ) -> Vec<(&'a Node, Placement)> {
+        let row = |node: &Node| usize::from(matches!(node.id, NodeId::Modulator(..)));
+        let mut nodes: Vec<_> = nodes.collect();
+        nodes.sort_by_key(|node| (row(node), node.column));
+        let mut next_left = [f32::NEG_INFINITY; 2];
+        let mut next_row_top = f32::NEG_INFINITY;
+        nodes
+            .into_iter()
+            .map(|node| {
+                let row = row(node);
+                let mut placement = Placement::default_for(node, row);
+                // Track edits keep offsets relative to the node's current chain position.
+                if let Some(edit) = self.positions.get(&node.id) {
+                    placement.position += edit.position.to_vec2();
+                    placement.size = edit.size;
+                }
+                placement.position.x = placement.position.x.max(next_left[row]);
+                next_left[row] = placement.position.x + placement.size.x + TRACK_NODE_GAP;
+                if row == 0 {
+                    next_row_top =
+                        next_row_top.max(placement.position.y + placement.size.y + TRACK_NODE_GAP);
+                } else {
+                    placement.position.y = placement.position.y.max(next_row_top);
+                }
+                (node, placement)
+            })
+            .collect()
+    }
+
     pub(super) fn load(root: &Path, graph: impl FnOnce() -> Graph) -> Self {
         let mut layout = Self::default();
         let Ok(Some(saved)) = read(root) else {
@@ -59,7 +89,7 @@ impl Layout {
             };
             let size = pair(&saved["NdmsSizes"][&node.key])
                 .filter(|size| size.min(MIN_SIZE) == MIN_SIZE && size.max(MAX_SIZE) == MAX_SIZE)
-                .unwrap_or_else(|| Placement::default_for(&node).size);
+                .unwrap_or_else(|| Placement::default_for(&node, node.row).size);
             layout.positions.insert(
                 node.id,
                 Placement {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, Button, ComboBox, RichText, ScrollArea, Ui};
+pub(crate) use ndms_session::pristine_instrument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
@@ -16,6 +17,8 @@ mod envelope;
 mod filter_graph;
 mod parameters;
 pub(crate) use parameters::automation_parameters;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) use parameters::learnable_effect_parameters;
 #[cfg(any(
     target_os = "macos",
     all(
@@ -28,6 +31,8 @@ mod racks;
 #[cfg(test)]
 #[path = "devices_editor/replacement_tests.rs"]
 mod replacement_tests;
+mod selection;
+mod synth;
 mod transfer;
 mod window;
 use compare::Compare;
@@ -68,6 +73,9 @@ pub(crate) struct BinarySelection {
 #[derive(Default)]
 pub(crate) struct DeviceEditor {
     selected: Option<DeviceId>,
+    reveal: Option<DeviceId>,
+    selection: selection::ChainSelection,
+    last_header_click: Option<DeviceId>,
     location: window::EditorLocation,
     compare: Compare,
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
@@ -232,9 +240,30 @@ impl DeviceEditor {
 
     pub(crate) fn reset_project(&mut self) {
         self.clear_compare();
-        self.selected = None;
+        self.select_one(None);
+        self.reveal = None;
         self.instrument_menu = None;
         self.close_window();
+    }
+
+    pub(crate) fn reveal_from_mixer(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        device: Option<DeviceId>,
+    ) -> bool {
+        let Some(index) = session.track_index(track) else {
+            return false;
+        };
+        let node = &session.document().manifest()["tracks"][index];
+        if device.is_some_and(|id| find_card(session, track, node, id).is_none()) {
+            return false;
+        }
+        self.close_window();
+        self.track_selection(Some((session.stamp().generation, track)));
+        self.select_one(device);
+        self.reveal = device;
+        true
     }
 
     pub(crate) fn prune_compare(&mut self, session: &ProjectSession) {
@@ -501,6 +530,7 @@ impl DeviceEditor {
         let Some((track, index)) =
             selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
         else {
+            self.track_selection(None);
             self.racks.cancel_confirmation();
             self.cancel_instrument_transfer();
             ui.label(theme::secondary("Select a track to edit its devices."));
@@ -508,6 +538,7 @@ impl DeviceEditor {
         };
         let tracks = array(&session.document().manifest()["tracks"]);
         let node = &tracks[index];
+        self.track_selection(Some((session.stamp().generation, track)));
 
         ui.add(egui::Label::new(theme::strong(track_name(node, index), 15.0)).truncate());
         ui.separator();
@@ -585,6 +616,17 @@ impl DeviceEditor {
                     });
                     ui.add_space(5.0);
                 }
+                let height = ui.clip_rect().bottom() - ui.cursor().top();
+                if height > 0.0
+                    && ui
+                        .allocate_response(
+                            egui::vec2(ui.available_width(), height),
+                            egui::Sense::click(),
+                        )
+                        .clicked()
+                {
+                    self.select_one(None);
+                }
             });
         if ui.is_enabled() {
             self.racks
@@ -620,87 +662,118 @@ impl DeviceEditor {
         let name = card_name(card);
         let in_window = self.location.is_detached() && dock.is_none();
         let open = self.selected == Some(card.id) || in_window;
-        let bypassed = card.value["bypassed"].as_bool().unwrap_or(false);
-        theme::panel(if open { SELECTED } else { PANEL }, 8, 6)
+        let highlighted = in_window || self.is_selected(card.id);
+        let folded = !in_window && card.value["folded"].as_bool().unwrap_or(false);
+        let border = if highlighted {
+            ui.visuals().selection.stroke.color
+        } else {
+            LINE
+        };
+        theme::panel(if highlighted { SELECTED } else { PANEL }, 8, 6)
             .corner_radius(4.0)
-            .stroke(egui::Stroke::new(1.0, LINE))
+            .stroke(egui::Stroke::new(1.0, border))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.spacing_mut().interact_size.y = 22.0;
 
-                let title = ui.add(
-                    Button::new(theme::strong(&name, 13.0))
-                        .selected(open)
-                        .truncate()
-                        .min_size(egui::vec2(ui.available_width(), 22.0)),
-                );
+                let title = |ui: &mut Ui, width| {
+                    ui.add(
+                        Button::new(theme::strong(&name, 13.0))
+                            .selected(highlighted)
+                            .sense(if !in_window && card.stage != DeviceKind::Instrument {
+                                egui::Sense::click_and_drag()
+                            } else {
+                                egui::Sense::click()
+                            })
+                            .truncate()
+                            .min_size(egui::vec2(width, 22.0)),
+                    )
+                    .on_hover_text(&name)
+                };
+                let title = if folded {
+                    ui.horizontal(|ui| {
+                        self.bypass_checkbox(ui, card, chain, &name, commands);
+                        title(ui, ui.available_width())
+                    })
+                    .inner
+                } else {
+                    title(ui, ui.available_width())
+                };
+
+                if self.reveal == Some(card.id) {
+                    title.scroll_to_me(Some(egui::Align::Center));
+                    self.reveal = None;
+                }
+                let can_compare = !is_plugin(card)
+                    && !external_midi(card)
+                    && crate::custom_devices::kind(card.stage, card.value).is_none()
+                    && rack_kind(card).is_none()
+                    && unsupported(card).is_none();
+
+                if in_window {
+                    if can_compare {
+                        title.context_menu(|ui| {
+                            let instrument = self
+                                .instrument_values
+                                .as_ref()
+                                .filter(|cached| {
+                                    cached.stamp == chain.session.stamp()
+                                        && cached.track == Some(chain.track)
+                                })
+                                .and_then(|cached| cached.values.as_ref());
+                            self.compare
+                                .menu(ui, card, chain.session.stamp(), instrument);
+                        });
+                    }
+                } else {
+                    if title.secondary_clicked() && !self.is_selected(card.id) {
+                        self.select_one(Some(card.id));
+                    }
+                    if title.clicked() {
+                        let modifiers = ui.input(|input| input.modifiers);
+                        if title.double_clicked()
+                            && self.last_header_click == Some(card.id)
+                            && modifiers.is_none()
+                        {
+                            commands.push(Command::SetDeviceFolded {
+                                device: card.id,
+                                folded: !folded,
+                            });
+                            self.last_header_click = None;
+                        } else {
+                            self.last_header_click = Some(card.id);
+                            self.select_card(card.id, chain, modifiers);
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    self.header_drag(ui, &title, card, chain, commands);
+                    self.header_keys(&title, chain, commands);
+                    title.context_menu(|ui| {
+                        if self.selection_menu(ui, card, chain, commands) && can_compare && !folded
+                        {
+                            let instrument = self
+                                .instrument_values
+                                .as_ref()
+                                .filter(|cached| {
+                                    cached.stamp == chain.session.stamp()
+                                        && cached.track == Some(chain.track)
+                                })
+                                .and_then(|cached| cached.values.as_ref());
+                            self.compare
+                                .menu(ui, card, chain.session.stamp(), instrument);
+                        }
+                    });
+                }
+                if folded {
+                    return;
+                }
                 ui.push_id("pop-out-control", |ui| {
                     if let Some(dock) = dock {
                         self.pop_out_control(ui, card, chain, dock);
                     }
                 });
-
-                let plugin = kind(card) == Some(-1) || card.value["pluginId"].is_string();
-                let instrument = self
-                    .instrument_values
-                    .as_ref()
-                    .filter(|cached| {
-                        cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
-                    })
-                    .and_then(|cached| cached.values.as_ref());
-                if !plugin
-                    && !external_midi(card)
-                    && crate::custom_devices::kind(card.stage, card.value).is_none()
-                    && rack_kind(card).is_none()
-                    && unsupported(card).is_none()
-                {
-                    title.context_menu(|ui| {
-                        self.compare
-                            .menu(ui, card, chain.session.stamp(), instrument);
-                    });
-                }
-                if title.on_hover_text(&name).clicked() && !in_window {
-                    self.selected = if open { None } else { Some(card.id) };
-                    ui.ctx().request_repaint();
-                }
-
-                let mut bypass = bypassed;
-                #[cfg(any(
-                    target_os = "macos",
-                    all(
-                        any(windows, target_os = "linux"),
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    )
-                ))]
-                let can_activate =
-                    !plugin || !bypassed || self.plugins.processing_allowed(chain.session, card);
-                #[cfg(not(any(
-                    target_os = "macos",
-                    all(
-                        any(windows, target_os = "linux"),
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    )
-                )))]
-                let can_activate = !plugin || !bypassed;
-                let bypass_response = ui
-                    .add_enabled(can_activate, egui::Checkbox::new(&mut bypass, "Bypass"))
-                    .on_hover_text(format!("Bypass {name}"))
-                    .on_disabled_hover_text("Plug-in playback requires explicit activation.");
-                bypass_response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
-                        true,
-                        bypass,
-                        format!("Bypass {name}"),
-                    )
-                });
-                if bypass_response.changed() {
-                    commands.push(Command::SetDeviceBypass {
-                        device: card.id,
-                        bypassed: bypass,
-                    });
-                }
+                self.bypass_checkbox(ui, card, chain, &name, commands);
                 if !open {
                     return;
                 }
@@ -733,17 +806,7 @@ impl DeviceEditor {
                         }
                     }
                     if ui.button("Remove").clicked() {
-                        let command = Command::RemoveDevice { device: card.id };
-                        if rack_kind(card).is_some() {
-                            self.racks.request_removal(
-                                chain.session.stamp(),
-                                chain.track,
-                                name.clone(),
-                                command,
-                            );
-                        } else {
-                            commands.push(command);
-                        }
+                        self.remove_cards(chain, &[card], commands);
                     }
                 });
 
@@ -799,6 +862,13 @@ impl DeviceEditor {
                     sidechain(ui, card, chain, commands);
                 }
 
+                let instrument = self
+                    .instrument_values
+                    .as_ref()
+                    .filter(|cached| {
+                        cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
+                    })
+                    .and_then(|cached| cached.values.as_ref());
                 match parameters(card.stage, card.value, instrument) {
                     Ok(params) if !params.is_empty() => {
                         ui.separator();
@@ -808,6 +878,10 @@ impl DeviceEditor {
                             let live = self.instrument_meters.as_ref().and_then(|meters| {
                                 meters.read(chain.session, chain.track, &mut scope, &mut audio)
                             });
+                            if kind(card) == Some(0) {
+                                synth::show(ui, card, chain, &params, commands, live);
+                                return;
+                            }
                             let stamp = chain.session.stamp();
                             envelope::show(
                                 ui,
@@ -890,6 +964,28 @@ fn find_card<'a>(
                     slot,
                     value,
                 })
+        })
+}
+
+pub(crate) fn chain_rows<'a>(
+    session: &'a ProjectSession,
+    track: TrackId,
+    node: &'a Value,
+    stage: DeviceKind,
+) -> impl Iterator<Item = (DeviceId, String, bool)> + 'a {
+    stage_values(node, stage)
+        .iter()
+        .enumerate()
+        .filter_map(move |(slot, value)| {
+            let id = session.device_id(track, stage, slot)?;
+            let name = card_name(Card {
+                id,
+                stage,
+                slot,
+                value,
+            });
+            let bypassed = value["bypassed"] == true;
+            Some((id, name, bypassed))
         })
 }
 
@@ -982,16 +1078,15 @@ fn instrument_menu(
     Some(InstrumentMenu::Replace { current })
 }
 
-pub(crate) fn pristine_instrument(instrument: &Value) -> bool {
-    instrument["kind"].as_i64() == Some(0)
-        && instrument.as_object().is_some_and(|value| value.len() == 1)
+fn is_plugin(card: Card<'_>) -> bool {
+    kind(card) == Some(-1) || card.value["pluginId"].is_string()
 }
 
 fn kind(card: Card<'_>) -> Option<i32> {
     builtin_kind(card.stage, card.value)
 }
 
-fn builtin_kind(stage: DeviceKind, value: &Value) -> Option<i32> {
+pub(crate) fn builtin_kind(stage: DeviceKind, value: &Value) -> Option<i32> {
     let field = match stage {
         DeviceKind::Audio => "builtinKind",
         DeviceKind::Midi | DeviceKind::Instrument => "kind",
@@ -1048,7 +1143,7 @@ pub(crate) fn device_name(slug: &str) -> String {
         .join(" ")
 }
 
-fn registered_slug(stage: DeviceKind, kind: i32) -> Option<&'static str> {
+pub(crate) fn registered_slug(stage: DeviceKind, kind: i32) -> Option<&'static str> {
     match stage {
         DeviceKind::Audio => u32::try_from(kind).ok().and_then(ndms_effects::builtin_id),
         DeviceKind::Instrument => ndms_instruments::REGISTRATIONS

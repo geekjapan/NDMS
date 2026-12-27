@@ -48,11 +48,6 @@ impl VoiceEngine for TraceVoice {
 
 pub fn instrument() -> (Instrument, Trace) {
     let output = Trace::default();
-    let instrument = Instrument {
-        device: Some(Box::new(TraceVoice(output.clone()))),
-        actions: None,
-        scope: None,
-        pedals: Default::default(),
-    };
+    let instrument = Instrument::with_device(Some(Box::new(TraceVoice(output.clone()))));
     (instrument, output)
 }

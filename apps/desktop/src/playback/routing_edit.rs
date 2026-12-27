@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_project::ProjectDocument;
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
 use serde_json::Value;
 
 pub(crate) struct RoutingEdit {
     generation: u64,
     document: ProjectDocument,
     tracks: Vec<TrackId>,
+    devices: Vec<DeviceId>,
 }
 
 impl RoutingEdit {
@@ -20,17 +21,34 @@ impl RoutingEdit {
             generation: session.stamp().generation,
             document,
             tracks,
+            devices: session.device_order().collect(),
         }
     }
 
     fn same_tracks(&self, session: &ProjectSession) -> bool {
         self.generation == session.stamp().generation
+            && session.device_order().eq(self.devices.iter().copied())
             && self.tracks.len() == rows(&session.document().manifest()["tracks"]).len()
             && self
                 .tracks
                 .iter()
                 .enumerate()
                 .all(|(index, &id)| session.track_id(index) == Some(id))
+    }
+
+    pub(crate) fn fold_only(&self, session: &ProjectSession) -> bool {
+        let before = self.document.manifest();
+        let after = session.document().manifest();
+        let fold = |old: &Value, next: &Value| same_except(old, next, &["folded"]);
+        self.same_tracks(session)
+            && before != after
+            && same_except(before, after, &["tracks"])
+            && same_rows(&before["tracks"], &after["tracks"], |old, next| {
+                same_except(old, next, &["instrument", "devices", "midiEffects"])
+                    && fold(&old["instrument"], &next["instrument"])
+                    && same_rows(&old["devices"], &next["devices"], fold)
+                    && same_rows(&old["midiEffects"], &next["midiEffects"], fold)
+            })
     }
 
     pub(crate) fn matches(&self, session: &ProjectSession) -> bool {
@@ -57,10 +75,15 @@ impl RoutingEdit {
                         "sendPre",
                         "cue",
                         "devices",
+                        "midiEffects",
                         "cvLinks",
                     ],
                 ) && same_rows(&old["devices"], &next["devices"], |old, next| {
-                    same_except(old, next, &["sidechainSource", "sidechainPart"])
+                    same_except(old, next, &["sidechainSource", "sidechainPart", "params"])
+                        && compatible_params(old, next, DeviceKind::Audio)
+                }) && same_rows(&old["midiEffects"], &next["midiEffects"], |old, next| {
+                    same_except(old, next, &["params"])
+                        && compatible_params(old, next, DeviceKind::Midi)
                 }) && same_cv_links(&old["cvLinks"], &next["cvLinks"])
             })
     }
@@ -110,6 +133,13 @@ impl RoutingEdit {
     }
 }
 
+fn compatible_params(old: &Value, next: &Value, stage: DeviceKind) -> bool {
+    old["params"] == next["params"]
+        || old["pluginId"].is_null()
+            && crate::devices_editor::builtin_kind(stage, old)
+                .is_some_and(|kind| stage.supports_builtin_effect(kind))
+}
+
 fn same_cv_links(before: &Value, after: &Value) -> bool {
     same_rows(before, after, |old, next| {
         same_except(old, next, &["depth"])
@@ -151,6 +181,49 @@ fn rows(value: &Value) -> &[Value] {
 mod tests {
     use super::*;
     use ndms_session::{Command, DeviceKind};
+
+    #[test]
+    fn equally_typed_processors_cannot_exchange_playing_state() {
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{"type":1, "midiEffects":[{"kind":4},{"kind":4}]}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+        let before = RoutingEdit::before(&session);
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::SetDeviceParameter {
+                        device,
+                        index: 0,
+                        value: 1.5,
+                    },
+                    Command::MoveDevice { device, index: 1 },
+                ],
+            )
+            .unwrap();
+        assert_eq!(session.device_id(track, DeviceKind::Midi, 1), Some(device));
+        assert!(!before.matches(&session));
+        assert!(!before.fold_only(&session));
+        session.undo(session.stamp()).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: 1.5,
+                }],
+            )
+            .unwrap();
+        assert!(before.matches(&session));
+        assert!(!before.fold_only(&session));
+    }
 
     #[test]
     fn live_routing_undo_keeps_the_slot_only_for_compatible_graphs() {

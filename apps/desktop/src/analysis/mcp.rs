@@ -218,7 +218,7 @@ impl AnalysisPanel {
     }
 }
 
-enum ClipError {
+pub(super) enum ClipError {
     Analysis(AnalysisError),
     Request(HostRequestError),
 }
@@ -282,34 +282,9 @@ fn read_clip(
     job: &mut Job<'_>,
 ) -> Result<(Audio, f64, f64), ClipError> {
     let unavailable = || ClipError::Request(HostRequestError::Unavailable);
-    let clip = source.clip();
-    let reference = clip["sample"].as_str().ok_or_else(unavailable)?;
-    job.cancellation.check()?;
-    let path = source
-        .document()
-        .resolve_sample(reference)
-        .map_err(|_| unavailable())?;
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags};
-        rustix::fs::open(
-            &path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|_| unavailable())?
-    };
-    #[cfg(not(unix))]
-    let file = File::open(path).map_err(|_| unavailable())?;
-    if !file.metadata().map_err(|_| unavailable())?.is_file() {
-        return Err(unavailable());
-    }
-    let mut reader = WavReader::open(file).map_err(|_| unavailable())?;
+    let mut reader = open_clip_audio(source, job)?;
     let rate = reader.sample_rate();
-    if !(8000..=192_000).contains(&rate) {
-        return Err(unavailable());
-    }
+    let clip = source.clip();
     let offset = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
     if !(0.0..reader.len() as f64).contains(&offset) {
         return Err(unavailable());
@@ -342,6 +317,63 @@ fn read_clip(
     {
         return Err(unavailable());
     }
+    let audio = read_clip_frames(&mut reader, from..to, job)?;
+    let beats = if warped {
+        warped_audio_length(clip, Some(reader.len() as u64)).map_err(|_| unavailable())?
+    } else {
+        let tempo =
+            TempoMap::from_manifest(source.document().manifest()).map_err(|_| unavailable())?;
+        let beat = clip["startBeat"].as_f64().unwrap_or(0.0);
+        let pitch = clip["pitchSemitones"].as_f64().unwrap_or(0.0);
+        let seconds = (end - start) as f64 / (f64::from(rate) * (pitch / 12.0).exp2());
+        tempo.beat_at_seconds(tempo.seconds_at(beat) + seconds) - beat
+    };
+    Ok((audio, offset - from as f64, beats))
+}
+
+pub(super) fn open_clip_audio(
+    source: &AudioClipAnalysis,
+    job: &mut Job<'_>,
+) -> Result<WavReader, ClipError> {
+    let unavailable = || ClipError::Request(HostRequestError::Unavailable);
+    let clip = source.clip();
+    let reference = clip["sample"].as_str().ok_or_else(unavailable)?;
+    job.cancellation.check()?;
+    let path = source
+        .document()
+        .resolve_sample(reference)
+        .map_err(|_| unavailable())?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| unavailable())?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path).map_err(|_| unavailable())?;
+    if !file.metadata().map_err(|_| unavailable())?.is_file() {
+        return Err(unavailable());
+    }
+    let reader = WavReader::open(file).map_err(|_| unavailable())?;
+    let rate = reader.sample_rate();
+    if !(8000..=192_000).contains(&rate) {
+        return Err(unavailable());
+    }
+    Ok(reader)
+}
+
+pub(super) fn read_clip_frames(
+    reader: &mut WavReader,
+    range: std::ops::Range<usize>,
+    job: &mut Job<'_>,
+) -> Result<Audio, ClipError> {
+    let (from, to) = (range.start, range.end);
+    let unavailable = || ClipError::Request(HostRequestError::Unavailable);
     let mut frames = Vec::new();
     frames
         .try_reserve_exact(to - from)
@@ -355,34 +387,37 @@ fn read_clip(
         }
         position += block.len();
     }
-    let beats = if warped {
-        warped_audio_length(clip, Some(reader.len() as u64)).map_err(|_| unavailable())?
-    } else {
-        let tempo =
-            TempoMap::from_manifest(source.document().manifest()).map_err(|_| unavailable())?;
-        let beat = clip["startBeat"].as_f64().unwrap_or(0.0);
-        let pitch = clip["pitchSemitones"].as_f64().unwrap_or(0.0);
-        let seconds = (end - start) as f64 / (f64::from(rate) * (pitch / 12.0).exp2());
-        tempo.beat_at_seconds(tempo.seconds_at(beat) + seconds) - beat
-    };
-    Ok((
-        Audio {
-            sample_rate: rate,
-            frames,
-        },
-        offset - from as f64,
-        beats,
-    ))
+    Ok(Audio {
+        sample_rate: reader.sample_rate(),
+        frames,
+    })
 }
 
 fn clip_notes(
-    mut notes: Vec<Note>,
+    notes: Vec<Note>,
     kind: AnalysisKind,
     seconds: f64,
     beats: f64,
     job: &mut Job<'_>,
 ) -> Result<Vec<SessionNote>, AnalysisError> {
-    if kind == AnalysisKind::Melody {
+    let scale = beats / seconds;
+    midi_notes(
+        notes,
+        kind == AnalysisKind::Melody,
+        beats,
+        |seconds| seconds * scale,
+        job,
+    )
+}
+
+pub(super) fn midi_notes(
+    mut notes: Vec<Note>,
+    melody: bool,
+    beats: f64,
+    beat_at: impl Fn(f64) -> f64,
+    job: &mut Job<'_>,
+) -> Result<Vec<SessionNote>, AnalysisError> {
+    if melody {
         let weight =
             |note: &Note| f64::from(note.amplitude) * (note.end_seconds - note.start_seconds);
         notes.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
@@ -399,13 +434,21 @@ fn clip_notes(
         kept.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
         notes = kept;
     }
-    let scale = beats / seconds;
-    let mut result = Vec::new();
+    let mut result: Vec<SessionNote> = Vec::new();
     for note in notes {
         job.cancellation.check()?;
-        let start = note.start_seconds.max(0.0) * scale;
-        if start < beats {
-            let end = (note.end_seconds * scale).min(beats);
+        let start = beat_at(note.start_seconds.max(0.0));
+        let end = beat_at(note.end_seconds).min(beats);
+        if start < beats && (!melody || start < end) {
+            if melody
+                && let Some(previous) = result.last_mut()
+                && previous.start + previous.length > start
+            {
+                previous.length = start - previous.start;
+                if previous.start + previous.length > start {
+                    previous.length = previous.length.next_down();
+                }
+            }
             let length = (end - start).max(0.05).min(beats - start);
             let velocity = f64::from(note.amplitude * 127.0)
                 .round_ties_even()

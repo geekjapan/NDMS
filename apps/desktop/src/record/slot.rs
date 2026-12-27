@@ -77,7 +77,37 @@ pub(super) struct Landing {
     until: Instant,
 }
 
+pub(crate) struct RemoteSlotTake<'a> {
+    pub(crate) plan: SessionTakePlan,
+    pub(crate) pending: bool,
+    capture: &'a Capture,
+}
+
+impl RemoteSlotTake<'_> {
+    pub(crate) fn preview(&self) -> Option<(ndms_recording::TakePreview, u64)> {
+        if self.pending {
+            return None;
+        }
+        self.capture.take_preview()
+    }
+}
+
 impl RecordingState {
+    pub(crate) fn remote_slot_take(&self, generation: u64) -> Option<RemoteSlotTake<'_>> {
+        let active = self.active_slot.as_ref()?;
+        let Phase::Capturing(capture) = &self.phase else {
+            return None;
+        };
+        if active.cancelled || capture.stopping() || active.plan.stamp.generation != generation {
+            return None;
+        }
+        Some(RemoteSlotTake {
+            plan: active.plan,
+            pending: self.slot_indicator()?.2,
+            capture,
+        })
+    }
+
     pub(crate) fn slot_indicator(&self) -> Option<(TrackId, usize, bool)> {
         let active = self.active_slot.as_ref()?;
         let waiting = active.count_in_clock.is_some()

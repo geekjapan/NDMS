@@ -57,7 +57,7 @@ impl DeviceEditor {
         });
         let card = cards[selected];
         if direction.is_some() {
-            self.selected = Some(card.id);
+            self.select_one(Some(card.id));
         }
         let (section, prefix, index) = match card.stage {
             DeviceKind::Midi => ("midi", "builtin:midi:", json!(card.slot)),

@@ -46,6 +46,15 @@ impl Spec {
 fn specs(kind: i32, selection: usize) -> Vec<Spec> {
     let spec = Spec::new;
     match kind {
+        0 => vec![Spec {
+            ids: ["attack", "decay", "sustain", "release", "", "", ""],
+            ..spec(
+                "Amplitude envelope",
+                "",
+                [(0.001, 2.0), (0.002, 2.0), (0.002, 3.0)],
+                None,
+            )
+        }],
         1 => vec![spec("Amplitude envelope", "", SAMPLER, Some(8))],
         2 => {
             let mut noise = spec("Noise envelope", "", VOLT, Some(100));
@@ -182,16 +191,21 @@ impl Envelope {
             spec,
             indices: [0; 7],
             defaults: [0.0; 7],
-            values: [0.0; 7],
+            values: [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0],
             release_locked: kind == 13,
             fixed_release: match kind {
                 13 => lookup("", "decayon")?.1 <= 0.5,
                 14 => lookup("", "releaseon")?.1 <= 0.5,
                 _ => false,
             },
-            sustain_db: matches!(kind, 1 | 17),
+            sustain_db: matches!(kind, 0 | 1 | 17),
         };
-        for (slot, id) in spec.ids.into_iter().enumerate() {
+        for (slot, id) in spec
+            .ids
+            .into_iter()
+            .enumerate()
+            .filter(|(_, id)| !id.is_empty())
+        {
             let (index, value, default) = lookup(spec.prefix, id)?;
             envelope.indices[slot] = index;
             envelope.values[slot] = value;
@@ -294,8 +308,16 @@ impl Plot {
                 self.point(3, 1.0),
                 !envelope.release_locked && !envelope.fixed_release,
             ),
-            (Handle::DecayCurve, self.point(1, 0.5), true),
-            (Handle::ReleaseCurve, self.point(3, 0.5), true),
+            (
+                Handle::DecayCurve,
+                self.point(1, 0.5),
+                !envelope.spec.ids[4].is_empty(),
+            ),
+            (
+                Handle::ReleaseCurve,
+                self.point(3, 0.5),
+                !envelope.spec.ids[5].is_empty(),
+            ),
         ]
     }
 
@@ -580,6 +602,9 @@ fn paint(ui: &Ui, rect: Rect, plot: Plot, envelope: Envelope, scope: &[f32], pps
     painter.add(Shape::line(line, Stroke::new(1.5, ink)));
     for (handle, pos, enabled) in plot.handles(envelope) {
         if handle.curve() {
+            if !enabled {
+                continue;
+            }
             let corners = [
                 egui::vec2(0.0, -3.5),
                 egui::vec2(3.5, 0.0),

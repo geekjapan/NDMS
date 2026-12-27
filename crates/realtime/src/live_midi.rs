@@ -100,12 +100,13 @@ impl LiveAudio {
     pub fn drain(
         &mut self,
         active: GraphStamp,
-        desired: GraphStamp,
+        intent: super::Intent,
         external_routes_from: Option<GraphStamp>,
-        seek: u64,
         mut count: usize,
         renderer: &mut Renderer,
     ) {
+        let desired = intent.stamp;
+        let seek = intent.seek_version;
         while count != 0 {
             let Ok(message) = self.pending.peek().copied() else {
                 break;
@@ -124,7 +125,7 @@ impl LiveAudio {
                 .read_chunk(message.size)
                 .expect("atomic MIDI batch");
             count -= message.size;
-            let current = message.stamp == active && message.stamp == desired;
+            let current = active == desired && intent.renders(message.stamp);
             let continued = active.generation == desired.generation
                 && external_routes_from.is_some_and(|first| {
                     message.stamp.generation == first.generation

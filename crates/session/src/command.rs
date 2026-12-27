@@ -751,6 +751,15 @@ pub enum Command {
         fade_ms: f64,
         replace_bend: bool,
     },
+    SetNoteLiltBypass {
+        clip: ClipId,
+        notes: Vec<NoteId>,
+        bypassed: bool,
+    },
+    RemoveNoteLilt {
+        clip: ClipId,
+        notes: Vec<NoteId>,
+    },
     SetArmed {
         track: TrackId,
         value: bool,
@@ -946,6 +955,12 @@ pub enum Command {
     SetDeviceBypass {
         device: DeviceId,
         bypassed: bool,
+    },
+    /// Save the desktop card's fold state without changing device processing.
+    #[serde(skip)]
+    SetDeviceFolded {
+        device: DeviceId,
+        folded: bool,
     },
     /// Set a saved route at the current position in an ordered device edit batch.
     SetTrackSidechain {

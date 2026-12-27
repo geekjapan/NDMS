@@ -123,7 +123,7 @@ enum Gesture {
 
 struct Stroke {
     stamp: Stamp,
-    row: (u8, Resolution, f64, f32),
+    row: (u8, Resolution, f64, f64, f32),
     viewport: egui::ViewportId,
     mode: Gesture,
     origin: Pos2,
@@ -202,7 +202,7 @@ impl Pattern {
         &mut self,
         ui: &mut Ui,
         target: SelectedClip<'_>,
-        position: f64,
+        position: Option<f64>,
         anchor: f64,
         pads: Option<&[(u8, String)]>,
         out: &mut Vec<Command>,
@@ -289,9 +289,10 @@ impl Pattern {
         }) {
             self.cancel();
         }
-        let cursor = (target.clip.start..target.clip.end)
-            .contains(&position)
-            .then(|| source_cursor(target, position));
+        let cursor = position
+            .filter(|beat| (target.clip.start..target.clip.end).contains(beat))
+            .map(|beat| source_cursor(target, beat));
+        let previous_page = self.page_beat;
         let mut scroll_to_pitch = None;
         let width = (ui.available_width() - ROW_HEADER - 18.0).max(MIN_STEP_WIDTH);
         let beats_per_bar = target
@@ -352,6 +353,7 @@ impl Pattern {
             let min_beat_width = MIN_STEP_WIDTH * TICKS_PER_BEAT as f32 / finest as f32;
             let fit_beats = f64::from(width) / f64::from(min_beat_width);
             let fit_bars = ((fit_beats + EPS) / beats_per_bar).floor();
+            // Below one bar, use complete quarter beats and keep the steps wide enough to edit.
             let page_beats = if fit_bars >= 1.0 {
                 fit_bars * beats_per_bar
             } else {
@@ -368,6 +370,39 @@ impl Pattern {
                 .clicked()
             {
                 page += 1;
+            }
+            if pages > 1 {
+                let (unit, singular, plural) = if fit_bars >= 1.0 {
+                    (beats_per_bar, "Bar", "Bars")
+                } else {
+                    (1.0, "Beat", "Beats")
+                };
+                let name = |page: usize| {
+                    let start = (page as f64 * page_beats / unit + EPS).floor() as usize + 1;
+                    let end = ((length.min((page as f64 + 1.0) * page_beats) / unit - EPS).ceil()
+                        as usize)
+                        .max(start);
+                    if start == end {
+                        format!("{singular} {start}")
+                    } else {
+                        format!("{plural} {start}–{end}")
+                    }
+                };
+                ui.menu_button(name(page), |ui| {
+                    ScrollArea::vertical().max_height(220.0).show_rows(
+                        ui,
+                        ui.spacing().interact_size.y,
+                        pages,
+                        |ui, visible| {
+                            for index in visible {
+                                if ui.selectable_label(index == page, name(index)).clicked() {
+                                    page = index;
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                });
             }
             first = page as f64 * page_beats;
             end = (first + page_beats).min(length);
@@ -398,6 +433,10 @@ impl Pattern {
             })
             .max_height(ui.available_height().max(height))
             .auto_shrink([false, true]);
+        if previous_page != self.page_beat {
+            self.stroke = None;
+            scroll = scroll.horizontal_scroll_offset(0.0);
+        }
         if let Some(index) =
             scroll_to_pitch.and_then(|pitch| rows.iter().position(|r| r.pitch == pitch))
         {
@@ -481,7 +520,7 @@ impl Pattern {
                                 cell.loudest = cell.loudest.max(hit.velocity);
                             }
                         }
-                        let row = (pitch, *resolution, first, beat_width);
+                        let row = (pitch, *resolution, first, end, beat_width);
                         let mut rects = Vec::with_capacity(cells.len());
                         ui.push_id((first.to_bits(), resolution.ticks, stamp.generation), |ui| {
                             for (index, cell) in cells.iter().enumerate() {

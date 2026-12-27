@@ -8,10 +8,12 @@ use eframe::egui::Color32;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
 
 use super::super::{Strip, index, label, send_gain, track_for_index};
+use crate::devices_editor::{device_name, registered_slug};
 use crate::song::array;
 use crate::theme;
 
 mod cv;
+mod device;
 pub(super) use cv::CvLink;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -121,6 +123,7 @@ pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     pub(super) wires: Vec<Wire>,
     midi_outputs: BTreeMap<TrackId, NodeId>,
+    pub(super) devices: BTreeMap<DeviceId, device::Controls>,
 }
 
 impl Graph {
@@ -159,11 +162,20 @@ impl Graph {
                     let Some(id) = session.device_id(strip.id, DeviceKind::Midi, slot) else {
                         continue;
                     };
+                    graph.devices.insert(
+                        id,
+                        device::Controls::read(
+                            DeviceKind::Midi,
+                            device,
+                            slot,
+                            array(&strip.data["midiEffects"]).len(),
+                        ),
+                    );
                     let next = NodeId::Device(id);
                     graph.nodes.push(Node {
                         id: next,
                         key: format!("{row}/-1/-1/2/{slot}"),
-                        title: label(&device["name"]).unwrap_or("MIDI effect").to_owned(),
+                        title: midi_effect_title(device),
                         row,
                         column,
                         owner: Some(strip.id),
@@ -175,6 +187,15 @@ impl Graph {
                     column += 1;
                 }
                 if let Some(id) = session.device_id(strip.id, DeviceKind::Instrument, 0) {
+                    graph.devices.insert(
+                        id,
+                        device::Controls::read(
+                            DeviceKind::Instrument,
+                            &strip.data["instrument"],
+                            0,
+                            1,
+                        ),
+                    );
                     let next = NodeId::Device(id);
                     graph.nodes.push(Node {
                         id: next,
@@ -206,6 +227,15 @@ impl Graph {
                     .and_then(|kind| i32::try_from(kind).ok());
                 let has_key =
                     device["pluginId"].is_null() && kind.is_some_and(DeviceKind::builtin_sidechain);
+                graph.devices.insert(
+                    id,
+                    device::Controls::read(
+                        DeviceKind::Audio,
+                        device,
+                        slot,
+                        array(&strip.data["devices"]).len(),
+                    ),
+                );
                 let next = NodeId::Device(id);
                 graph.nodes.push(Node {
                     id: next,
@@ -335,6 +365,7 @@ impl Graph {
         strips: &[Strip<'_>],
         query: &str,
         signals: &Signals,
+        scope: Option<TrackId>,
     ) -> Option<&Node> {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
@@ -345,7 +376,8 @@ impl Graph {
             .map(|strip| (strip.id, strip.name.to_lowercase()))
             .collect();
         self.nodes.iter().find(|node| {
-            signals.shows_node(node)
+            scope.is_none_or(|track| node.owner == Some(track))
+                && signals.shows_node(node)
                 && (node.title.to_lowercase().contains(&query)
                     || node
                         .owner
@@ -481,6 +513,17 @@ impl Graph {
     fn is_instrument(session: &ProjectSession, node: NodeId, track: TrackId) -> bool {
         matches!(node, NodeId::Device(id) if session.device_id(track, DeviceKind::Instrument, 0) == Some(id))
     }
+}
+
+fn midi_effect_title(device: &serde_json::Value) -> String {
+    if let Some(name) = label(&device["name"]) {
+        return name.to_owned();
+    }
+    device["kind"]
+        .as_i64()
+        .and_then(|kind| i32::try_from(kind).ok())
+        .and_then(|kind| registered_slug(DeviceKind::Midi, kind))
+        .map_or_else(|| "MIDI effect".to_owned(), device_name)
 }
 
 fn effect_title(device: &serde_json::Value) -> String {

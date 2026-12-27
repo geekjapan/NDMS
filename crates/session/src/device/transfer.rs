@@ -13,6 +13,21 @@ use super::{
     replace_instrument_row, validate_builtin_instrument_replacement,
 };
 
+/// Moving onto the key source would turn the sidechain into a self-connection.
+pub fn effect_uses_sidechain(track: &Value, stage: DeviceKind, slot: usize, source: usize) -> bool {
+    let expected = Some(source as u64);
+    items(&track[field(stage)])
+        .get(slot)
+        .is_some_and(|row| row["sidechainSource"].as_u64() == expected)
+        || items(&track["nestedSidechains"]).iter().any(|row| {
+            row["source"].as_u64() == expected
+                && row["host"]
+                    .as_i64()
+                    .and_then(|host| decode_index(Address::Host, host))
+                    == Some((stage, slot))
+        })
+}
+
 pub(super) fn transfer(
     edit: &mut Candidate<'_>,
     source: DevicePosition,

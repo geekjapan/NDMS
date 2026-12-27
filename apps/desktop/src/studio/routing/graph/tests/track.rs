@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_session::DeviceKind;
+
+use super::{ProjectSession, Surface, accesskit, json, project};
+
+#[test]
+fn track_diagram_edits_the_selected_chain_and_undo_restores_it() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type": 0, "name": "Unrelated", "devices": [
+            {"name": "Other Gain", "builtinKind": 4}
+        ]},
+        {"type": 1, "name": "Keys",
+         "midiEffects": [
+             {"name": "Transpose", "kind": 0},
+             {"name": "Velocity", "kind": 1}
+         ],
+         "instrument": {"name": "Lead", "kind": 0},
+         "devices": [{"name": "Gain", "builtinKind": 4}]
+        }
+    ])));
+    let track = session.track_id(1).unwrap();
+    let transpose = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let initial = session.document().manifest().clone();
+    let mut canvas = Surface::new(&session);
+    canvas.selected = Some(track);
+    assert!(canvas.click(&session, "Track diagram").commands.is_empty());
+    canvas.frame(&session, vec![]);
+    assert_eq!(
+        canvas.node("Bypass Lead").1.role(),
+        accesskit::Role::CheckBox
+    );
+    assert_eq!(
+        canvas.node("Bypass Gain").1.role(),
+        accesskit::Role::CheckBox
+    );
+    assert!(!canvas.tree.nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.contains("Other Gain"))
+    }));
+    assert!(!session.is_dirty());
+
+    let edit = canvas.click(&session, "Bypass Transpose");
+    assert_eq!(edit.commands.len(), 1);
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    canvas.frame(&session, vec![]);
+    assert_eq!(
+        canvas.node("Bypass Transpose").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][1]["midiEffects"][0]["bypassed"],
+        true
+    );
+
+    assert!(
+        canvas
+            .click(&session, "Order Transpose")
+            .commands
+            .is_empty()
+    );
+    canvas.frame(&session, vec![]);
+    assert!(canvas.node("Move earlier").1.is_disabled());
+    let edit = canvas.click(&session, "Move later");
+    assert_eq!(edit.commands.len(), 1);
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    canvas.frame(&session, vec![]);
+    assert_eq!(
+        session.device_id(track, DeviceKind::Midi, 1),
+        Some(transpose)
+    );
+    assert!(canvas.bounds("Velocity").left() < canvas.bounds("Transpose").left());
+    assert_eq!(
+        canvas.node("Bypass Transpose").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+
+    session.undo(session.stamp()).unwrap();
+    canvas.frame(&session, vec![]);
+    assert!(canvas.bounds("Transpose").left() < canvas.bounds("Velocity").left());
+    session.undo(session.stamp()).unwrap();
+    canvas.frame(&session, vec![]);
+    assert_eq!(
+        canvas.node("Bypass Transpose").1.toggled(),
+        Some(accesskit::Toggled::False)
+    );
+    assert_eq!(session.document().manifest(), &initial);
+}
+
+#[test]
+fn track_diagram_cannot_enable_a_bypassed_hosted_plugin() {
+    let session = ProjectSession::new(project(json!([
+        {"type": 0, "devices": [
+            {"name": "Hosted", "pluginId": "test-only", "bypassed": true}
+        ]}
+    ])));
+    let mut canvas = Surface::new(&session);
+    canvas.click(&session, "Track diagram");
+    canvas.frame(&session, vec![]);
+    assert!(canvas.node("Bypass Hosted").1.is_disabled());
+    assert!(canvas.click(&session, "Bypass Hosted").commands.is_empty());
+    assert!(!session.is_dirty());
+}
+
+#[test]
+fn track_diagram_can_follow_an_incoming_cv_route_to_its_source_track() {
+    let session = ProjectSession::new(project(json!([
+        {"type": 0, "name": "Receiver", "devices": [
+            {"name": "Driven Gain", "builtinKind": 4}
+        ]},
+        {"type": 0, "name": "Control",
+         "modulators": [{"kind": 0, "id": 1}],
+         "cvLinks": [{"source": 1, "targetTrack": 0, "device": 0, "param": 0, "depth": 0.25}]
+        }
+    ])));
+    let mut canvas = Surface::new(&session);
+    canvas.click(&session, "Track diagram");
+    canvas.frame(&session, vec![]);
+    assert!(
+        !canvas
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("LFO 1"))
+    );
+    canvas.click(&session, "Driven Gain · CV in");
+    canvas.frame(&session, vec![]);
+    assert_eq!(
+        canvas.node("CV depth · LFO 1 → Gain").1.numeric_value(),
+        Some(0.25)
+    );
+    let edit = canvas.click(&session, "Go to source · Control / LFO 1");
+    assert_eq!(edit.select_track, session.track_id(1));
+    assert!(edit.commands.is_empty());
+    canvas.selected = edit.select_track;
+    canvas.frame(&session, vec![]);
+    assert_eq!(canvas.node("LFO 1").1.role(), accesskit::Role::Button);
+    assert!(
+        !canvas
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Driven Gain"))
+    );
+    assert!(!session.is_dirty());
+}
+
+#[test]
+fn resized_track_nodes_keep_their_dimensions_and_chain_order_through_reorder_and_undo() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type": 1, "name": "Keys", "midiEffects": [
+            {"name": "First", "kind": 0}, {"name": "Second", "kind": 4}
+        ]}
+    ])));
+    let mut canvas = Surface::new(&session);
+    canvas.click(&session, "Track diagram");
+    canvas.frame(&session, vec![]);
+
+    let original = canvas.bounds("First");
+    let header = original.center();
+    assert!(
+        canvas
+            .drag(&session, header, header + super::egui::vec2(0.0, 30.0))
+            .is_empty()
+    );
+    let grip = canvas.bounds("Resize First").center();
+    assert!(
+        canvas
+            .drag(&session, grip, grip + super::egui::vec2(115.0, 47.0))
+            .is_empty()
+    );
+    let resized = canvas.bounds("First");
+    let resized_grip = canvas.bounds("Resize First");
+    assert!(resized.width() > original.width());
+    assert!(resized.top() > original.top());
+    assert!(resized.right() < canvas.bounds("Second").left());
+
+    canvas.click(&session, "Order First");
+    canvas.frame(&session, vec![]);
+    let edit = canvas.click(&session, "Move later");
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    canvas.frame(&session, vec![]);
+    let moved = canvas.bounds("First");
+    assert!(canvas.bounds("Second").right() < moved.left());
+    assert_eq!(moved.width(), resized.width());
+    assert_eq!(moved.top(), resized.top());
+    assert_eq!(
+        canvas.bounds("Resize First").bottom() - moved.top(),
+        resized_grip.bottom() - resized.top()
+    );
+    assert!(canvas.bounds("Bypass Second").right() < canvas.bounds("Bypass First").left());
+
+    session.undo(session.stamp()).unwrap();
+    canvas.frame(&session, vec![]);
+    assert_eq!(canvas.bounds("First"), resized);
+    assert_eq!(canvas.bounds("Resize First"), resized_grip);
+    assert!(canvas.bounds("First").right() < canvas.bounds("Second").left());
+}
+
+#[test]
+fn track_diagram_names_new_midi_effect_controls_using_their_registered_kind() {
+    use ndms_midi_effects::MidiEffectKind;
+    use ndms_session::Command;
+
+    let mut session = ProjectSession::new(project(json!([{"type": 1, "name": "Keys"}])));
+    let track = session.track_id(0).unwrap();
+    let devices = [MidiEffectKind::Arpeggiator, MidiEffectKind::Velocity];
+    let commands = devices
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| Command::InsertDevice {
+            track,
+            kind: DeviceKind::Midi,
+            builtin_kind: kind as i32,
+            index,
+        })
+        .collect::<Vec<_>>();
+    session.apply(session.stamp(), &commands).unwrap();
+
+    let mut canvas = Surface::new(&session);
+    canvas.click(&session, "Track diagram");
+    canvas.frame(&session, vec![]);
+    for name in ["Arpeggiator", "Velocity"] {
+        assert_eq!(
+            canvas.node(&format!("Bypass {name}")).1.role(),
+            accesskit::Role::CheckBox
+        );
+        assert_eq!(
+            canvas.node(&format!("Order {name}")).1.role(),
+            accesskit::Role::Button
+        );
+    }
+
+    let edit = canvas.click(&session, "Bypass Velocity");
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    let effects = &session.document().manifest()["tracks"][0]["midiEffects"];
+    assert_eq!(effects[0]["bypassed"], false);
+    assert_eq!(effects[1]["bypassed"], true);
+}

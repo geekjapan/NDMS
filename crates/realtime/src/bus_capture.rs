@@ -282,14 +282,14 @@ impl Audio {
             let valid = if let Some(rolling) = &mut active.rolling {
                 // A seek and its take can arrive after this block read intent.
                 if rolling.state == RollingState::Pending
-                    && intent.stamp == active.stamp
+                    && intent.render_stamp() == active.stamp
                     && intent.seek_version < rolling.seek_version
                 {
                     return;
                 }
                 let valid = rolling.state != RollingState::Rejected
                     && stamp == active.stamp
-                    && intent.stamp == active.stamp
+                    && intent.render_stamp() == active.stamp
                     && intent.seek_version == rolling.seek_version
                     && playing;
                 if valid && rolling.state == RollingState::Pending {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::path::{Path, PathBuf};
+
 use eframe::egui::{self, Rect, Stroke, StrokeKind, pos2, vec2};
 
 use super::{Language, Preferences};
@@ -9,9 +11,36 @@ use crate::theme::{self, Accent, Appearance, ClipStyle, ColorMode, Palette, Wave
 pub(super) struct Editor {
     hex: Option<String>,
     error: Option<&'static str>,
+    themes: Option<(PathBuf, theme::user::UserThemes)>,
+    refreshed: bool,
 }
 
 impl Editor {
+    pub(super) fn new(root: Option<&Path>) -> Self {
+        Self {
+            themes: root.map(|path| (path.to_owned(), theme::user::UserThemes::scan(path))),
+            refreshed: root.is_some(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn catalog(&self) -> Option<&theme::user::UserThemes> {
+        self.themes.as_ref().map(|(_, catalog)| catalog)
+    }
+
+    pub(super) fn take_catalog(&mut self) -> Option<theme::user::UserThemes> {
+        self.themes.take().map(|(_, catalog)| catalog)
+    }
+
+    pub(super) fn take_refreshed(&mut self) -> bool {
+        std::mem::take(&mut self.refreshed)
+    }
+
+    pub(super) fn reset_accent(&mut self) {
+        self.hex = None;
+        self.error = None;
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
         let lang = draft.language;
         let tr = |s: &'static str| lang.text(s);
@@ -72,10 +101,17 @@ impl Editor {
                     } else {
                         appearance.dark.unwrap_or(Palette::StudioDark)
                     };
+                    let user_theme = if palette.is_light() {
+                        &mut draft.user_light_theme
+                    } else {
+                        &mut draft.user_dark_theme
+                    };
                     let selected = pick == palette
+                        && user_theme.is_none()
                         && (appearance.color_mode == ColorMode::System
                             || appearance.color_mode == mode);
                     if palette_card(ui, palette, draft.classic, selected).clicked() {
+                        *user_theme = None;
                         if palette.is_light() {
                             appearance.light = palette;
                         } else {
@@ -88,6 +124,8 @@ impl Editor {
                 }
             });
         }
+        self.user_themes(ui, draft);
+        let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Accent"));
             for (value, label) in Accent::OPTIONS {
@@ -121,6 +159,68 @@ impl Editor {
                 ui.selectable_value(&mut appearance.text_step, step, tr(label));
             }
         });
+    }
+
+    fn user_themes(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
+        let Some((path, catalog)) = &mut self.themes else {
+            return;
+        };
+        let tr = |s| draft.language.text(s);
+        ui.horizontal(|ui| {
+            ui.label(tr("User themes"));
+            if ui.button(tr("Reload themes")).clicked() {
+                *catalog = theme::user::UserThemes::scan(path);
+                self.refreshed = true;
+            }
+        });
+        ui.small(tr(
+            "Theme files go in the Themes folder in NDMS’s data directory.",
+        ));
+        ui.horizontal_wrapped(|ui| {
+            for theme in &catalog.choices {
+                let (mode, slot) = if theme::user::is_light(theme) {
+                    (ColorMode::Light, &mut draft.user_light_theme)
+                } else {
+                    (ColorMode::Dark, &mut draft.user_dark_theme)
+                };
+                let active_mode = draft.appearance.color_mode;
+                let selected = slot.as_deref() == Some(theme.id())
+                    && (active_mode == mode || active_mode == ColorMode::System);
+                let name = theme::user::label(theme.data()["name"].as_str().unwrap_or(theme.id()));
+                if ui
+                    .push_id(theme.id(), |ui| ui.selectable_label(selected, name))
+                    .inner
+                    .clicked()
+                {
+                    *slot = Some(theme.id().to_owned());
+                    if active_mode != ColorMode::System {
+                        draft.appearance.color_mode = mode;
+                    }
+                }
+            }
+        });
+        for (mode, light, id) in [
+            (ColorMode::Dark, false, draft.user_dark_theme.as_deref()),
+            (ColorMode::Light, true, draft.user_light_theme.as_deref()),
+        ] {
+            if (draft.appearance.color_mode == ColorMode::System
+                || draft.appearance.color_mode == mode)
+                && let Some(id) = id
+                && catalog.find(id, light).is_none()
+            {
+                ui.small(format!(
+                    "{} ({})",
+                    tr("Using the built-in theme because this user theme is unavailable"),
+                    theme::user::label(id)
+                ));
+            }
+        }
+        if !catalog.problems.is_empty() {
+            ui.label(tr("Some theme files could not be loaded"));
+            for (file, reason) in &catalog.problems {
+                ui.small(format!("{file} • {reason}"));
+            }
+        }
     }
 
     fn custom_color(&mut self, ui: &mut egui::Ui, appearance: &mut Appearance, lang: Language) {
@@ -256,9 +356,43 @@ mod tests {
     fn waveform_preference_reopens_and_old_appearance_defaults_to_smooth() {
         let legacy: Appearance = serde_json::from_str(r#"{"clip_style":"Tinted"}"#).unwrap();
         assert_eq!(legacy.waveform_style, WaveformStyle::Smooth);
-        let mut appearance = legacy;
-        appearance.waveform_style = WaveformStyle::Bars;
-        let encoded = serde_json::to_string(&appearance).unwrap();
+        let mut draft = Preferences {
+            language: Language::English,
+            appearance: legacy,
+            ..Preferences::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut editor = Editor::default();
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 400.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, &mut draft));
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let (bars, _) = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Bars"))
+            .expect("Appearance exposes the Bars choice");
+        draw(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target: bars,
+                data: None,
+            },
+        )]);
+        let encoded = serde_json::to_string(&draft.appearance).unwrap();
         let restored: Appearance = serde_json::from_str(&encoded).unwrap();
         assert_eq!(restored.waveform_style, WaveformStyle::Bars);
         assert_eq!(restored.clip_style, ClipStyle::Tinted);

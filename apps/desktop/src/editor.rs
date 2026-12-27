@@ -73,6 +73,7 @@ pub(crate) struct Editor {
     articulation_colours: bool,
     articulation_menu_stamp: Option<Stamp>,
     pattern: pattern::Pattern,
+    pattern_playing: bool,
     pitch_expression: pitch_expression::Controls,
     floating: bool,
     pub(crate) pressed_pitches: u128,
@@ -87,7 +88,9 @@ pub(crate) struct Editor {
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
     adsr_drag: Option<audio_view::AdsrDrag>,
+    adsr_value_preview: Option<(ClipId, Stamp, ClipAdsr)>,
     tools: tools::Tools,
+    pub(crate) tool_clips: Vec<(ClipId, Selection)>,
     palette_transform: Option<(Stamp, ClipId, &'static str)>,
 }
 
@@ -100,6 +103,22 @@ struct SelectedClip<'a> {
     data: &'a Value,
     song: &'a Song,
     session: &'a ProjectSession,
+}
+
+impl<'a> SelectedClip<'a> {
+    fn resolve(session: &'a ProjectSession, song: &'a Song, selection: Selection) -> Option<Self> {
+        let track = song.track(selection.track)?;
+        let index = selection.clip?;
+        Some(Self {
+            id: clip_id(session, track, index)?,
+            clip: track.clips.get(index)?,
+            track,
+            track_data: &session.document().manifest()["tracks"][track.number - 1],
+            data: clip_document(session, track, index),
+            song,
+            session,
+        })
+    }
 }
 
 struct PendingNoteCopy {
@@ -178,12 +197,16 @@ impl Editor {
         self.floating
     }
 
-    pub(crate) fn piano_preview(&self) -> Option<(u64, &Command)> {
-        self.tools.generate.audition()
+    pub(crate) fn piano_preview(&self, stamp: Stamp) -> Option<(u64, &[Command])> {
+        self.tools.generate.audition(stamp)
     }
 
     pub(crate) fn automation_preview(&self, stamp: Stamp) -> Option<&AutomationPreview> {
         self.lanes.automation_preview(stamp)
+    }
+
+    pub(crate) fn set_pattern_playing(&mut self, playing: bool) {
+        self.pattern_playing = playing;
     }
 
     pub(crate) fn take_pattern_audition(&mut self) -> Option<(usize, u8)> {
@@ -201,6 +224,7 @@ impl Editor {
         self.drag = None;
         self.warp_drag = None;
         self.adsr_drag = None;
+        self.adsr_value_preview = None;
         self.tools.cancel();
         self.tools.generate.close();
         self.lanes.cancel_gestures();
@@ -239,8 +263,10 @@ impl Editor {
         let commands = self.content(ui, session, song, assets, selection, position);
         if self.floating {
             self.cancel_gestures();
+            audio_view::publish_editor_preview(ui.ctx(), None);
             return Vec::new();
         }
+        self.publish_adsr_preview(ui.ctx());
         commands
     }
 
@@ -280,6 +306,7 @@ impl Editor {
                     dock = ui.button("Dock clip editor").clicked();
                     if !dock {
                         commands = self.content(ui, session, song, assets, selection, position);
+                        self.publish_adsr_preview(ui.ctx());
                     }
                 };
                 if class == egui::ViewportClass::Embedded {
@@ -302,10 +329,16 @@ impl Editor {
         if !open || dock {
             self.floating = false;
             self.cancel_gestures();
+            audio_view::publish_editor_preview(ctx, None);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return Vec::new();
         }
         commands
+    }
+
+    fn publish_adsr_preview(&self, ctx: &Context) {
+        let draft = self.adsr_drag.and_then(audio_view::AdsrDrag::draft);
+        audio_view::publish_editor_preview(ctx, draft.or(self.adsr_value_preview));
     }
 
     fn content(
@@ -318,17 +351,11 @@ impl Editor {
         position: f64,
     ) -> Vec<Command> {
         self.grid_available = false;
+        self.adsr_value_preview = None;
         let bounds = ui.available_rect_before_wrap();
-        let Some((track, index, clip, id)) = selection.and_then(|selection| {
-            let track = song.track(selection.track)?;
-            let index = selection.clip?;
-            Some((
-                track,
-                index,
-                track.clips.get(index)?,
-                clip_id(session, track, index)?,
-            ))
-        }) else {
+        let Some(target) =
+            selection.and_then(|selection| SelectedClip::resolve(session, song, selection))
+        else {
             self.target = None;
             self.tools.reset_target();
             self.clear_notes();
@@ -338,15 +365,9 @@ impl Editor {
             ui.label(secondary("Select a clip in the arrangement."));
             return Vec::new();
         };
-        let target = SelectedClip {
-            id,
-            clip,
-            song,
-            session,
-            track,
-            track_data: &session.document().manifest()["tracks"][track.number - 1],
-            data: clip_document(session, track, index),
-        };
+        let SelectedClip {
+            id, clip, track, ..
+        } = target;
         let midi = matches!(clip.content, ClipContent::Midi(_));
         if self.target != Some(id) {
             self.target = Some(id);
@@ -488,6 +509,7 @@ impl Editor {
             });
             if previous_page != self.page {
                 self.lanes.cancel_gestures();
+                self.adsr_drag = None;
             }
             if self.page != Page::Clip || !midi {
                 self.tools.cancel();
@@ -519,7 +541,7 @@ impl Editor {
                     self.pattern.show(
                         ui,
                         target,
-                        position,
+                        self.pattern_playing.then_some(position),
                         self.anchor,
                         pads.as_deref().map(Vec::as_slice),
                         &mut commands,
@@ -1707,7 +1729,7 @@ impl Editor {
                 }
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
                     self.pitch_expression
-                        .show(ui, target.id, &self.selected_notes, out);
+                        .show(ui, target, &self.selected_notes, out);
                 });
             })
         });
@@ -2011,6 +2033,7 @@ impl Editor {
         };
         let mut panel = self.clip_panel.audio;
         let mut adsr_handles = false;
+        let mut value_preview = None;
         let bounds = if panel.shown {
             side_panel::show(
                 ui,
@@ -2035,7 +2058,7 @@ impl Editor {
                     }
                     Section::Adsr => {
                         adsr_handles = picked;
-                        adsr_control(ui, target, out, true);
+                        adsr_control(ui, target, out, true, &mut value_preview);
                     }
                     _ => unreachable!(),
                 },
@@ -2043,13 +2066,15 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            adsr_handles = adsr_control(ui, target, out, false);
+            adsr_handles = adsr_control(ui, target, out, false, &mut value_preview);
             if let Some(source) = source {
                 mapping = warp::controls(ui, target, source, out);
             }
             ui.available_rect_before_wrap()
         };
         self.clip_panel.audio = panel;
+        self.adsr_value_preview =
+            value_preview.map(|shape| (target.id, target.session.stamp(), shape));
         let ui = &mut side_panel::canvas(ui, bounds);
         if !adsr_handles {
             self.adsr_drag = None;
@@ -2076,7 +2101,7 @@ impl Editor {
                 &mut self.grid_settings,
                 self.show_time,
                 &mut self.warp_drag,
-                (&mut self.adsr_drag, adsr_handles),
+                (&mut self.adsr_drag, adsr_handles, value_preview),
                 out,
             );
             return;
@@ -2106,7 +2131,7 @@ impl Editor {
             &mut self.adsr_drag,
             target,
             frame,
-            adsr_handles,
+            (adsr_handles, value_preview),
             out,
         );
         if let Some(pointer) = response
@@ -2221,21 +2246,27 @@ fn edit_waveform_adsr(
     drag: &mut Option<audio_view::AdsrDrag>,
     target: SelectedClip<'_>,
     frame: audio_view::AdsrFrame,
-    enabled: bool,
+    (enabled, value_preview): (bool, Option<ClipAdsr>),
     out: &mut Vec<Command>,
 ) -> audio_view::AdsrInteraction {
     let authored = audio_view::read_adsr(target.data);
-    if !enabled {
+    let mut edit = if enabled {
+        audio_view::adsr_interaction(
+            response,
+            drag,
+            (target.id, target.session.stamp()),
+            frame,
+            authored,
+        )
+    } else {
         *drag = None;
-        return audio_view::AdsrInteraction::idle(authored);
+        audio_view::AdsrInteraction::idle(authored)
+    };
+    if !edit.owns_pointer
+        && let Some(preview) = value_preview
+    {
+        edit.preview = preview;
     }
-    let edit = audio_view::adsr_interaction(
-        response,
-        drag,
-        (target.id, target.session.stamp()),
-        frame,
-        authored,
-    );
     if let Some(adsr) = edit.commit {
         out.push(Command::SetAudioClipAdsr {
             clip: target.id,
@@ -2290,6 +2321,7 @@ fn adsr_control(
     target: SelectedClip<'_>,
     out: &mut Vec<Command>,
     in_panel: bool,
+    preview: &mut Option<ClipAdsr>,
 ) -> bool {
     let current = audio_view::read_adsr(target.data);
     let displayed_length = target.clip.end - target.clip.start;
@@ -2304,41 +2336,73 @@ fn adsr_control(
     let body = |ui: &mut Ui| {
         let stamp = target.session.stamp();
         let mut adsr = current;
+        let mut draft = current;
+        let field = |ui: &mut Ui, name, value: &mut f64, draft: &mut f64, range| {
+            let (commit, held) = live_numeric_edit(ui, name, *value, range, 0.01, true);
+            if let Some(held) = held {
+                *draft = held;
+            }
+            if let Some(commit) = commit {
+                *value = commit;
+            }
+        };
         ui.push_id((stamp.generation, stamp.revision), |ui| {
             ui.horizontal_wrapped(|ui| {
                 let times = [
                     (
                         "Attack (beats)",
                         &mut adsr.attack,
+                        &mut draft.attack,
                         (length - current.decay.max(0.0)).max(0.0),
                     ),
                     (
                         "Decay (beats)",
                         &mut adsr.decay,
+                        &mut draft.decay,
                         (length - current.attack.max(0.0)).max(0.0),
                     ),
-                    ("Release (beats)", &mut adsr.release, length),
+                    (
+                        "Release (beats)",
+                        &mut adsr.release,
+                        &mut draft.release,
+                        length,
+                    ),
                 ];
-                for (label, value, limit) in times {
-                    if let Some(next) = numeric_edit(ui, label, *value, 0.0..=limit, 0.01) {
-                        *value = next;
-                    }
+                for (label, value, draft, limit) in times {
+                    field(ui, label, value, draft, 0.0..=limit);
                 }
-                if let Some(next) = numeric_edit(ui, "Sustain", adsr.sustain, 0.0..=1.0, 0.01) {
-                    adsr.sustain = next;
-                }
+                field(
+                    ui,
+                    "Sustain",
+                    &mut adsr.sustain,
+                    &mut draft.sustain,
+                    0.0..=1.0,
+                );
             });
             ui.horizontal_wrapped(|ui| {
                 let curves = [
-                    ("Attack curve", &mut adsr.attack_curve, adsr.attack),
-                    ("Decay curve", &mut adsr.decay_curve, adsr.decay),
-                    ("Release curve", &mut adsr.release_curve, adsr.release),
+                    (
+                        "Attack curve",
+                        &mut adsr.attack_curve,
+                        &mut draft.attack_curve,
+                        adsr.attack,
+                    ),
+                    (
+                        "Decay curve",
+                        &mut adsr.decay_curve,
+                        &mut draft.decay_curve,
+                        adsr.decay,
+                    ),
+                    (
+                        "Release curve",
+                        &mut adsr.release_curve,
+                        &mut draft.release_curve,
+                        adsr.release,
+                    ),
                 ];
-                for (label, value, length) in curves {
+                for (label, value, draft, length) in curves {
                     ui.add_enabled_ui(length > 0.0, |ui| {
-                        if let Some(next) = numeric_edit(ui, label, *value, -1.0..=1.0, 0.01) {
-                            *value = next;
-                        }
+                        field(ui, label, value, draft, -1.0..=1.0)
                     });
                 }
                 if ui.button("Reset ADSR").clicked() {
@@ -2346,10 +2410,13 @@ fn adsr_control(
                 }
             });
         });
+        if draft != current {
+            *preview = Some(audio_view::clear_empty_curves(draft));
+        }
         if adsr != current {
             out.push(Command::SetAudioClipAdsr {
                 clip: target.id,
-                adsr,
+                adsr: audio_view::clear_empty_curves(adsr),
             });
         }
     };
@@ -2747,11 +2814,22 @@ fn numeric_edit(
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
 ) -> Option<f64> {
+    live_numeric_edit(ui, name, current, range, speed, false).0
+}
+
+fn live_numeric_edit(
+    ui: &mut Ui,
+    name: &str,
+    current: f64,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    track_adsr_gesture: bool,
+) -> (Option<f64>, Option<f64>) {
     let draft_id = ui.make_persistent_id(("numeric-edit", name));
-    let draft: Option<(f64, f64)> = ui.data(|data| data.get_temp(draft_id));
-    let mut value = draft
-        .filter(|(original, _)| *original == current)
-        .map_or(current, |(_, value)| value);
+    type Draft = (f64, f64, Option<Pos2>);
+    let draft: Option<Draft> = ui.data(|data| data.get_temp(draft_id));
+    let draft = draft.filter(|(authored, ..)| *authored == current);
+    let mut value = draft.map_or(current, |(_, value, _)| value);
     let keyboard_commit =
         ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab));
     let label = ui.label(secondary(name));
@@ -2759,21 +2837,52 @@ fn numeric_edit(
         .add(
             DragValue::new(&mut value)
                 .speed(speed)
-                .range(range)
+                .range(range.clone())
                 .clamp_existing_to_range(false)
                 .max_decimals(4)
                 .update_while_editing(false),
         )
         .labelled_by(label.id)
         .on_hover_text("Drag to adjust, or press Enter to confirm an entered value");
-    if response.dragged() {
-        ui.data_mut(|data| data.insert_temp(draft_id, (current, value)));
-        return None;
+    if track_adsr_gesture
+        && (response.dragged() || draft.is_some())
+        && ui.input(|input| !input.focused || input.key_pressed(Key::Escape))
+    {
+        if response.dragged() {
+            ui.ctx().stop_dragging();
+        }
+        ui.data_mut(|data| data.remove::<Draft>(draft_id));
+        return (None, None);
     }
-    ui.data_mut(|data| data.remove::<(f64, f64)>(draft_id));
+    if response.dragged() {
+        let draft = (current, value, response.interact_pointer_pos());
+        ui.data_mut(|data| data.insert_temp(draft_id, draft));
+        return (None, value.is_finite().then_some(value));
+    }
+    ui.data_mut(|data| data.remove::<Draft>(draft_id));
+    if track_adsr_gesture
+        && response.drag_stopped_by(egui::PointerButton::Primary)
+        && let Some((_, last_value, Some(last_pos))) = draft
+        && let Some((released_at, modifiers)) = audio_view::primary_release(&response)
+    {
+        let delta = released_at - last_pos;
+        if delta != egui::Vec2::ZERO {
+            let speed = if modifiers.shift_only() {
+                speed / 10.0
+            } else {
+                speed
+            };
+            let final_value = last_value + f64::from(delta.x - delta.y) * speed;
+            value =
+                egui::emath::round_to_decimals(final_value, 4).clamp(*range.start(), *range.end());
+        }
+    }
     let committed = response.drag_stopped()
         || response.changed() && (!response.lost_focus() || keyboard_commit);
-    (committed && value.is_finite() && value != current).then_some(value)
+    (
+        (committed && value.is_finite() && value != current).then_some(value),
+        None,
+    )
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
 mod search;
+mod track;
 
 fn project(tracks: serde_json::Value) -> ProjectDocument {
     let document = ProjectDocument::new();
@@ -24,6 +25,7 @@ struct Surface {
     tree: accesskit::TreeUpdate,
     shapes: Vec<egui::epaint::ClippedShape>,
     studio: StudioState,
+    selected: Option<ndms_session::TrackId>,
 }
 
 impl Surface {
@@ -35,14 +37,16 @@ impl Surface {
         let ctx = egui::Context::default();
         crate::theme::install_offscreen(&ctx, false);
         ctx.enable_accesskit();
-        let (_, output) = frame(&ctx, &mut studio, session, vec![]);
+        let selected = session.track_id(0);
+        let (_, output) = frame(&ctx, &mut studio, session, selected, vec![]);
         let mut surface = Self {
             ctx,
             tree: output.platform_output.accesskit_update.unwrap(),
             shapes: output.shapes,
             studio,
+            selected,
         };
-        if !surface.studio.routing.open {
+        if surface.studio.routing.view != super::View::Global {
             surface.click(session, "Routing graph");
             surface.frame(session, vec![]);
         }
@@ -50,7 +54,7 @@ impl Surface {
     }
 
     fn frame(&mut self, session: &ProjectSession, events: Vec<egui::Event>) -> StudioInput {
-        let (input, output) = frame(&self.ctx, &mut self.studio, session, events);
+        let (input, output) = frame(&self.ctx, &mut self.studio, session, self.selected, events);
         self.tree = output.platform_output.accesskit_update.unwrap();
         self.shapes = output.shapes;
         input
@@ -114,6 +118,7 @@ fn frame(
     ctx: &egui::Context,
     studio: &mut StudioState,
     session: &ProjectSession,
+    selected: Option<ndms_session::TrackId>,
     events: Vec<egui::Event>,
 ) -> (StudioInput, egui::FullOutput) {
     let mut input = StudioInput::default();
@@ -128,8 +133,7 @@ fn frame(
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                input =
-                    studio.show_modular(ui, session, session.track_id(0), None, Language::English);
+                input = studio.show_modular(ui, session, selected, None, Language::English);
             });
         },
     );

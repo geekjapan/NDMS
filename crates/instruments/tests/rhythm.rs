@@ -400,3 +400,66 @@ fn color_delays_only_its_own_rhythm_pad_and_bypass_restores_the_dry_timing() {
         assert!((delayed - dry).abs() < 1e-6, "{delayed} != {dry}");
     }
 }
+
+#[test]
+fn routing_handoff_keeps_rhythm_sound_and_replacement_scope_and_actions() {
+    let prepare = || new(None, Value::Null, 48000).unwrap();
+    let mut old = prepare();
+    let mut next = prepare();
+    let mut reference = prepare();
+    let old_scope = old.observe_synth_scope().unwrap();
+    let next_scope = next.observe_synth_scope().unwrap();
+    let old_actions = old.enable_actions().unwrap();
+    let next_actions = next.enable_actions().unwrap();
+    let reference_actions = reference.enable_actions().unwrap();
+
+    let mut audio = [[0.0; 2]; 128];
+    let mut expected = audio;
+    old.process(&mut audio, &[note(0, PADS[0])]);
+    reference.process(&mut expected, &[note(0, PADS[0])]);
+    assert_eq!(audio, expected);
+    let mut old_values = [0.0; 21];
+    let mut next_values = [0.0; 21];
+    assert_eq!(old_scope.read(&mut old_values), 21);
+    assert_eq!(old_values[3], 1.0);
+    assert_eq!(next_scope.read(&mut next_values), 21);
+    assert_eq!(next_values[3], 0.0);
+
+    assert!(old_actions.enqueue(8, 1, 0.7));
+    assert!(reference_actions.enqueue(8, 1, 0.7));
+    allocator::assert_no_heap(|| {
+        assert!(old.can_continue_midi_routing() && next.can_continue_midi_routing());
+        next.continue_midi_routing_from(&mut old);
+        next.process(&mut audio, &[]);
+    });
+    reference.process(&mut expected, &[]);
+    assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.01));
+    assert_eq!(audio, expected);
+    next_scope.read(&mut next_values);
+    assert_eq!(next_values[3], 2.0);
+    assert_eq!(&next_values[5..9], &[1.0, 1.0, 0.0, 0.0]);
+
+    assert!(old_actions.enqueue(8, 2, 0.7));
+    assert!(next_actions.enqueue(8, 3, 0.7));
+    assert!(reference_actions.enqueue(8, 3, 0.7));
+    allocator::assert_no_heap(|| next.process(&mut audio, &[]));
+    reference.process(&mut expected, &[]);
+    assert_eq!(audio, expected);
+    let mut old_after = [0.0; 21];
+    old_scope.read(&mut old_after);
+    assert_eq!(old_after, old_values);
+    next_scope.read(&mut next_values);
+    assert_eq!(&next_values[7..9], &[0.0, 1.0]);
+}
+
+#[test]
+fn observed_rhythm_pad_insert_requires_routing_fallback() {
+    let state = include_bytes!("rhythm/sample.bin");
+    let dto = json!([{"voice":0,"sample":"samples/synthetic.wav"}]);
+    let mut rhythm = new(Some(state), dto, 48000).unwrap();
+    assert!(rhythm.can_continue_midi_routing());
+
+    rhythm.enable_rhythm_observation(|_, _, _| {});
+    assert!(rhythm.rhythm_effect_observer(0, 0).is_some());
+    allocator::assert_no_heap(|| assert!(!rhythm.can_continue_midi_routing()));
+}

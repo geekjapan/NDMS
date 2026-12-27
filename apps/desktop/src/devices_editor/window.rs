@@ -111,7 +111,7 @@ impl DeviceEditor {
         if button.clicked() {
             self.racks.cancel_confirmation();
             self.cancel_instrument_transfer();
-            self.selected = Some(card.id);
+            self.select_one(Some(card.id));
             self.location = EditorLocation::Opening(target);
             ui.ctx().request_repaint();
         }

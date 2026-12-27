@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_session::DeviceKind;
+use serde_json::{Value, json};
+
+use super::*;
+
+fn project(path: &std::path::Path, gains: &[f64], uid: &str) -> ProjectSession {
+    let effects = gains
+        .iter()
+        .map(|gain| json!({"builtinKind": 4, "params": [gain]}))
+        .chain([json!({"builtinKind": 0})])
+        .collect::<Vec<_>>();
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::write(
+        path.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "uid": uid,
+            "tracks": [
+                { "type": 1, "name": "Source", "devices": effects, "midiEffects": [{"kind": 2}] },
+                { "type": 1, "name": "Other", "devices": [] },
+            ],
+            "transport": {"bpm": 120},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    reopen(path)
+}
+
+fn reopen(path: &std::path::Path) -> ProjectSession {
+    ProjectSession::new(ndms_project::ProjectDocument::open(path).unwrap())
+}
+
+fn learn(controller: &mut Controller, session: &ProjectSession, label: &str, packet: [u8; 3]) {
+    controller.test = Some(TestPort::default());
+    controller.preferences.source = Some(source());
+    controller.preferences.auto_mixer = true;
+    controller.sync_project(Some(session));
+    let track = session.track_id(0).unwrap();
+    let target = device::choices(session, track)
+        .into_iter()
+        .find(|(_, choice)| choice == label)
+        .unwrap_or_else(|| panic!("Missing MIDI Learn target {label}"))
+        .0;
+    controller.learn_target(LearnTarget::Device(target));
+    assert!(poll(controller, session, Some(track), &[packet], true).is_empty());
+    assert!(controller.pending.is_none());
+}
+
+fn poll(
+    controller: &mut Controller,
+    session: &ProjectSession,
+    selected: Option<TrackId>,
+    packets: &[[u8; 3]],
+    enabled: bool,
+) -> Vec<Command> {
+    controller.test.as_mut().unwrap().queued.extend(packets);
+    controller.poll(&Context::default(), Some(session), selected, enabled)
+}
+
+fn document(session: &ProjectSession) -> &Value {
+    session.document().manifest()
+}
+
+const UID: &str = "56f38767-5208-40da-b711-9864a2e70483";
+
+#[test]
+fn learned_builtin_effects_dispatch_native_ranges_and_report_feedback() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = project(&temp.path().join("device.nota"), &[0.0], UID);
+    let mut controller = Controller::default();
+    let choices = device::choices(&session, session.track_id(0).unwrap());
+    assert!(
+        choices
+            .iter()
+            .all(|(_, label)| !label.ends_with(" · Phase Mode")
+                && !label.ends_with(" · View")
+                && !label.ends_with(" · Learn"))
+    );
+
+    learn(&mut controller, &session, "1 Utility · Gain", [0xB0, 7, 0]);
+    controller.preferences.bindings[0].range = super::super::super::mapping::MappingRange {
+        min: 0.25,
+        max: 0.75,
+        invert: true,
+    };
+    learn(
+        &mut controller,
+        &session,
+        "1 Scale · Transpose",
+        [0x90, 64, 100],
+    );
+    let other = session.track_id(1);
+    assert!(poll(&mut controller, &session, other, &[[0xB0, 7, 127]], false).is_empty());
+    let commands = poll(
+        &mut controller,
+        &session,
+        other,
+        &[[0xB0, 7, 0], [0xB0, 7, 127]],
+        true,
+    );
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        document(&session)["tracks"][0]["devices"][0]["params"][0],
+        -12.0
+    );
+    assert!(document(&session)["tracks"][1]["volume"].is_null());
+
+    let commands = poll(
+        &mut controller,
+        &session,
+        other,
+        &[[0x90, 64, 127], [0x80, 64, 0]],
+        true,
+    );
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        document(&session)["tracks"][0]["midiEffects"][0]["params"][2],
+        24.0
+    );
+    assert!(poll(&mut controller, &session, other, &[], true).is_empty());
+    let reply = &controller.test.as_ref().unwrap().reply;
+    assert!(reply.chunks_exact(3).any(|packet| packet == [0xB0, 7, 127]));
+    assert!(
+        reply
+            .chunks_exact(3)
+            .any(|packet| packet == [0x90, 64, 127])
+    );
+}
+
+#[test]
+fn learned_device_follows_reorder_and_refuses_a_different_track_or_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = project(&temp.path().join("reorder.nota"), &[0.0, 3.0], UID);
+    let mut controller = Controller::default();
+    learn(&mut controller, &session, "1 Utility · Gain", [0xB0, 7, 1]);
+
+    let track = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::MoveDevice { device, index: 1 }])
+        .unwrap();
+    let commands = poll(
+        &mut controller,
+        &session,
+        Some(other),
+        &[[0xB0, 7, 127]],
+        true,
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let devices = &document(&session)["tracks"][0]["devices"];
+    assert_eq!(devices[0]["params"][0], 3.0);
+    assert_eq!(devices[1]["params"][0], 24.0);
+
+    session
+        .apply(
+            session.stamp(),
+            &[Command::MoveDeviceToTrack {
+                device,
+                track: other,
+                index: 0,
+                copy: false,
+            }],
+        )
+        .unwrap();
+    assert!(
+        poll(
+            &mut controller,
+            &session,
+            Some(other),
+            &[[0xB0, 7, 0]],
+            true
+        )
+        .is_empty()
+    );
+    assert!(
+        controller.preferences.bindings[0]
+            .label(Some(&session))
+            .starts_with("Missing target")
+    );
+    session.undo(session.stamp()).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::RemoveDevice { device },
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 4,
+                    index: 1,
+                },
+            ],
+        )
+        .unwrap();
+    assert!(
+        poll(
+            &mut controller,
+            &session,
+            Some(track),
+            &[[0xB0, 7, 0]],
+            true
+        )
+        .is_empty()
+    );
+
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    std::fs::write(
+        session.document().root().join("project.json"),
+        document(&session).to_string(),
+    )
+    .unwrap();
+    let reopened = reopen(session.document().root());
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&reopened));
+    assert!(
+        poll(
+            &mut loaded,
+            &reopened,
+            reopened.track_id(0),
+            &[[0xB0, 7, 127]],
+            true
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn persisted_device_learn_reopens_with_fresh_ids_and_rejects_changed_or_ambiguous_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stored.nota");
+    let session = project(&path, &[0.0, 3.0], UID);
+    let mut controller = Controller::default();
+    learn(&mut controller, &session, "1 Utility · Gain", [0xB0, 33, 1]);
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    let mut same = reopen(&path);
+    assert_ne!(session.track_id(0), same.track_id(0));
+    loaded.sync_project(Some(&same));
+    let commands = poll(&mut loaded, &same, None, &[[0xB0, 33, 0]], true);
+    assert_eq!(commands.len(), 1);
+    same.apply(same.stamp(), &commands).unwrap();
+    assert_eq!(
+        document(&same)["tracks"][0]["devices"][0]["params"][0],
+        -24.0
+    );
+    assert_eq!(document(&same)["tracks"][0]["devices"][1]["params"][0], 3.0);
+
+    for changed in [
+        project(&path, &[3.0, 0.0], UID),
+        project(&path, &[0.0, 0.0], UID),
+        project(&path, &[0.0, 3.0], "4131abf7-e86c-4510-9aac-2550f3319142"),
+    ] {
+        let mut loaded = Controller::load(Some(&storage));
+        loaded.test = Some(TestPort::default());
+        loaded.sync_project(Some(&changed));
+        assert!(poll(&mut loaded, &changed, None, &[[0xB0, 33, 127]], true).is_empty());
+    }
+}
+
+#[test]
+fn midi_learn_picker_arms_a_builtin_effect_through_the_panel() {
+    use egui::accesskit::{Action, ActionRequest};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = project(&temp.path().join("picker.nota"), &[0.0], UID);
+    let track = session.track_id(0);
+    let mut controller = Controller {
+        test: Some(TestPort::default()),
+        ..Default::default()
+    };
+    controller.preferences.source = Some(source());
+    controller.sync_project(Some(&session));
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let frame = |controller: &mut Controller, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    controller.mapping_ui(ui, Some(&session), track);
+                });
+            },
+        )
+    };
+    let click = |output: &egui::FullOutput, label: &str| {
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label().or_else(|| node.value()) == Some(label)
+                    && node.supports_action(Action::Click)
+            })
+            .unwrap_or_else(|| panic!("Missing clickable control {label}"))
+            .0;
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        })
+    };
+
+    let output = frame(&mut controller, vec![]);
+    let output = frame(&mut controller, vec![click(&output, "Gain")]);
+    let output = frame(&mut controller, vec![click(&output, "1 Scale · Transpose")]);
+    frame(&mut controller, vec![click(&output, "Learn")]);
+
+    assert!(poll(&mut controller, &session, track, &[[0xB0, 32, 0]], true).is_empty());
+    let commands = poll(&mut controller, &session, track, &[[0xB0, 32, 127]], true);
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        document(&session)["tracks"][0]["midiEffects"][0]["params"][2],
+        24.0
+    );
+}
+
+#[test]
+fn discarded_device_reorder_does_not_rebind_to_another_saved_device() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("discard.nota");
+    let mut session = project(&path, &[0.0, 3.0], UID);
+    let mut controller = Controller::default();
+    learn(&mut controller, &session, "1 Utility · Gain", [0xB0, 33, 1]);
+    let track = session.track_id(0).unwrap();
+    let original = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device: original,
+                    index: 0,
+                    value: 3.0,
+                },
+                Command::MoveDevice {
+                    device: original,
+                    index: 1,
+                },
+            ],
+        )
+        .unwrap();
+    assert!(poll(&mut controller, &session, Some(track), &[], true).is_empty());
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+
+    let mut reopened = reopen(&path);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&reopened));
+    let commands = poll(&mut loaded, &reopened, None, &[[0xB0, 33, 127]], true);
+    assert_eq!(commands.len(), 1);
+    reopened.apply(reopened.stamp(), &commands).unwrap();
+    assert_eq!(
+        document(&reopened)["tracks"][0]["devices"][0]["params"][0],
+        24.0
+    );
+    assert_eq!(
+        document(&reopened)["tracks"][0]["devices"][1]["params"][0],
+        3.0
+    );
+}
+
+#[test]
+fn dirty_device_learn_is_session_local_until_save_as() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dirty.nota");
+    let mut session = project(&path, &[0.0, 3.0], UID);
+    let mut monitor = crate::midi_monitor::Monitor::default();
+    let track = session.track_id(0).unwrap();
+    let original = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device: original,
+                    index: 0,
+                    value: 3.0,
+                },
+                Command::MoveDevice {
+                    device: original,
+                    index: 1,
+                },
+            ],
+        )
+        .unwrap();
+    learn(
+        &mut monitor.controller,
+        &session,
+        "2 Utility · Gain",
+        [0xB0, 33, 1],
+    );
+    let mut storage = Storage::default();
+    monitor.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    let reopened = reopen(&path);
+    loaded.sync_project(Some(&reopened));
+    assert!(poll(&mut loaded, &reopened, None, &[[0xB0, 33, 127]], true).is_empty());
+
+    // Separate the two devices again so the saved destination has a unique locator.
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device: original,
+                index: 0,
+                value: 6.0,
+            }],
+        )
+        .unwrap();
+    let destination = temp.path().join("saved.nota");
+    let saved_document = ndms_storage::save_as(session.document(), &destination).unwrap();
+    session.mark_saved_as(saved_document).unwrap();
+    monitor.project_saved(&session);
+    monitor.save(&mut storage);
+
+    let mut saved = reopen(&destination);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&saved));
+    let commands = poll(&mut loaded, &saved, None, &[[0xB0, 33, 127]], true);
+    assert_eq!(commands.len(), 1);
+    saved.apply(saved.stamp(), &commands).unwrap();
+    assert_eq!(
+        document(&saved)["tracks"][0]["devices"][0]["params"][0],
+        3.0
+    );
+    assert_eq!(
+        document(&saved)["tracks"][0]["devices"][1]["params"][0],
+        24.0
+    );
+}
+
+#[test]
+fn saving_an_identical_replacement_invalidates_the_deleted_device_locator() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("replacement.nota");
+    let mut session = project(&path, &[0.0], UID);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let working = ndms_history::WorkingCopy::from_saved(session.document()).unwrap();
+    let mut monitor = crate::midi_monitor::Monitor::default();
+    learn(
+        &mut monitor.controller,
+        &session,
+        "1 Utility · Gain",
+        [0xB0, 7, 1],
+    );
+    let track = session.track_id(0).unwrap();
+    let original = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    replace_first_utility(&mut session);
+    assert_eq!(document(&session), document(&reopen(&path)));
+    assert!(!session.is_dirty());
+    assert_ne!(
+        session.device_id(track, DeviceKind::Audio, 0),
+        Some(original)
+    );
+    assert!(
+        poll(
+            &mut monitor.controller,
+            &session,
+            Some(track),
+            &[[0xB0, 7, 127]],
+            true
+        )
+        .is_empty()
+    );
+    session.undo(session.stamp()).unwrap();
+    let commands = poll(
+        &mut monitor.controller,
+        &session,
+        Some(track),
+        &[[0xB0, 7, 127]],
+        true,
+    );
+    assert_eq!(
+        commands,
+        [Command::SetDeviceParameter {
+            device: original,
+            index: 0,
+            value: 24.0
+        }]
+    );
+
+    session.redo(session.stamp()).unwrap();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let (replacement, previous) = working
+            .save_with_recording(session.document(), false)
+            .unwrap();
+        session
+            .mark_saved_after_exchange(replacement, &previous)
+            .unwrap();
+    }
+    #[cfg(target_os = "windows")]
+    let path = {
+        let destination = temp.path().join("saved-replacement.nota");
+        let saved = ndms_storage::save_as(session.document(), &destination).unwrap();
+        session.mark_saved_as(saved).unwrap();
+        destination
+    };
+    monitor.project_saved(&session);
+    let mut storage = Storage::default();
+    monitor.save(&mut storage);
+
+    let reopened = reopen(&path);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&reopened));
+    assert!(
+        poll(
+            &mut loaded,
+            &reopened,
+            reopened.track_id(0),
+            &[[0xB0, 7, 127]],
+            true
+        )
+        .is_empty()
+    );
+}
+
+fn replace_first_utility(session: &mut ProjectSession) {
+    let track = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    let original = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::MoveDeviceToTrack {
+                device: original,
+                track: other,
+                index: 0,
+                copy: true,
+            }],
+        )
+        .unwrap();
+    let copy = session.device_id(other, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::RemoveDevice { device: original },
+                Command::MoveDeviceToTrack {
+                    device: copy,
+                    track,
+                    index: 0,
+                    copy: false,
+                },
+            ],
+        )
+        .unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn desktop_no_content_save_commits_midi_identity_without_writing_a_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("plain-save.nota");
+    let project = project(&path, &[0.0], UID);
+    let mut app = crate::Desktop::empty(None, vec![]);
+    let ctx = Context::default();
+    app.replace(project.document().clone(), &ctx);
+    app.update_save_location(false);
+    let workspace = app.workspace.as_mut().unwrap();
+    let track = workspace.session.track_id(0).unwrap();
+    learn(
+        &mut app.midi_monitor.controller,
+        &workspace.session,
+        "1 Utility · Gain",
+        [0xB0, 33, 1],
+    );
+    // Undo restores the known saved identity even though the revision counter advances.
+    replace_first_utility(&mut workspace.session);
+    workspace.session.undo(workspace.session.stamp()).unwrap();
+    workspace.session.undo(workspace.session.stamp()).unwrap();
+    learn(
+        &mut app.midi_monitor.controller,
+        &workspace.session,
+        "1 Utility · Gain",
+        [0xB0, 34, 1],
+    );
+
+    let before = std::fs::read_dir(temp.path()).unwrap().count();
+    assert!(app.save_working_copy(&ctx));
+    let mut storage = Storage::default();
+    app.midi_monitor.save(&mut storage);
+    let reopened = reopen(&path);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&reopened));
+    assert_eq!(
+        poll(&mut loaded, &reopened, None, &[[0xB0, 34, 127]], true).len(),
+        1
+    );
+
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    replace_first_utility(session);
+    assert!(!session.is_dirty());
+    assert_eq!(document(session), document(&reopened));
+    assert!(
+        poll(
+            &mut app.midi_monitor.controller,
+            session,
+            Some(track),
+            &[],
+            true
+        )
+        .is_empty()
+    );
+    assert!(app.save_working_copy(&ctx));
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), before);
+    app.midi_monitor.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&reopened));
+    assert!(poll(&mut loaded, &reopened, None, &[[0xB0, 34, 127]], true).is_empty());
+}
+
+#[test]
+fn dirty_learning_cannot_displace_saved_device_or_global_mixer_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("learn-replacement.nota");
+    let mut session = project(&path, &[0.0, 3.0], UID);
+    let mut controller = Controller::default();
+    let track = session.track_id(0).unwrap();
+    learn(&mut controller, &session, "1 Utility · Gain", [0xB0, 33, 1]);
+    controller.learn_target(LearnTarget::Selected(Parameter::Pan));
+    assert!(
+        poll(
+            &mut controller,
+            &session,
+            Some(track),
+            &[[0xB0, 35, 1]],
+            true
+        )
+        .is_empty()
+    );
+
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 130.0 }])
+        .unwrap();
+    for source in [33, 35] {
+        learn(
+            &mut controller,
+            &session,
+            "2 Utility · Gain",
+            [0xB0, source, 1],
+        );
+        assert!(controller.learn_error.unwrap().contains("saved mapping"));
+    }
+
+    let reopened = reopen(&path);
+    let track = reopened.track_id(0).unwrap();
+    controller.sync_project(Some(&reopened));
+    let commands = poll(
+        &mut controller,
+        &reopened,
+        Some(track),
+        &[[0xB0, 33, 127], [0xB0, 35, 127]],
+        true,
+    );
+    assert!(commands.contains(&Command::SetPan { track, value: 1.0 }));
+    assert!(commands.contains(&Command::SetDeviceParameter {
+        device: reopened.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        index: 0,
+        value: 24.0,
+    }));
+    assert_eq!(commands.len(), 2);
+    learn(
+        &mut controller,
+        &reopened,
+        "2 Utility · Gain",
+        [0xB0, 33, 1],
+    );
+    assert!(controller.learn_error.is_none());
+    assert_eq!(
+        poll(
+            &mut controller,
+            &reopened,
+            Some(track),
+            &[[0xB0, 33, 127]],
+            true
+        ),
+        [Command::SetDeviceParameter {
+            device: reopened.device_id(track, DeviceKind::Audio, 1).unwrap(),
+            index: 0,
+            value: 24.0,
+        }],
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn desktop_history_switch_cannot_rebind_to_an_older_device_with_the_same_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let seed = project(&temp.path().join("seed.nota"), &[0.0], UID);
+    let path = temp.path().join("history.nota");
+    let project = ndms_history::save_version(seed.document(), &path, None).unwrap();
+    let initial = ndms_history::read_history(&path).unwrap().head.unwrap();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    let ctx = Context::default();
+    app.settings.current.record_version_history = true;
+    app.replace(project, &ctx);
+    app.update_save_location(false);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    replace_first_utility(session);
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 130.0 }])
+        .unwrap();
+    assert!(app.save_working_copy(&ctx));
+    let workspace = app.workspace.as_ref().unwrap();
+    learn(
+        &mut app.midi_monitor.controller,
+        &workspace.session,
+        "1 Utility · Gain",
+        [0xB0, 33, 1],
+    );
+    assert_eq!(
+        poll(
+            &mut app.midi_monitor.controller,
+            &workspace.session,
+            None,
+            &[[0xB0, 33, 127]],
+            true
+        )
+        .len(),
+        1,
+    );
+    let index = ndms_history::read_history(&path).unwrap();
+    let (older, backup) = workspace
+        .working_copy
+        .as_ref()
+        .unwrap()
+        .switch_version(&index, &initial)
+        .unwrap();
+    app.adopt_switched_version(older, &backup, &ctx);
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(document(&workspace.session)["transport"]["bpm"], 120.0);
+    assert!(
+        poll(
+            &mut app.midi_monitor.controller,
+            &workspace.session,
+            None,
+            &[[0xB0, 33, 127]],
+            true
+        )
+        .is_empty()
+    );
+    let mut storage = Storage::default();
+    app.midi_monitor.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    let reopened = reopen(&path);
+    loaded.sync_project(Some(&reopened));
+    assert!(poll(&mut loaded, &reopened, None, &[[0xB0, 33, 127]], true).is_empty());
+}

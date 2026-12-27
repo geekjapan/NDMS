@@ -113,9 +113,6 @@ enum GraphDestination {
         beat: f64,
         change: GraphChange,
     },
-    Routing {
-        beat: f64,
-    },
     Open {
         negotiation: Box<OutputNegotiation>,
         route: OutputRoute,
@@ -128,6 +125,7 @@ pub(crate) enum GraphChange {
     Replace,
     SessionGates,
     SessionSlotLength((usize, usize)),
+    DeviceFold,
     Routing,
 }
 
@@ -1421,25 +1419,77 @@ impl Playback {
         self.update_graph_for_change(ctx, session, GraphChange::Replace);
     }
 
+    pub(crate) fn has_graph(&self) -> bool {
+        self.output.is_some() || self.playing
+    }
+
+    fn advance_fold(&mut self, target: GraphStamp) -> bool {
+        let (Some(output), Some(old)) = (&mut self.output, self.graph_target) else {
+            return false;
+        };
+        if self.pending.is_some()
+            || self.unpublished_non_routing_edit
+            || old.generation != target.generation
+            || old.revision.checked_add(1) != Some(target.revision)
+            || output.control().publish_device_fold(target).is_err()
+        {
+            return false;
+        }
+        self.graph_target = Some(target);
+        self.typing.advance_fold(old, target);
+        for stamp in [
+            self.snapshot.as_mut().map(|v| &mut v.stamp),
+            self.instrument_meters.as_mut().map(|v| &mut v.graph),
+            self.hybrid_observer.as_mut().map(|v| &mut v.0),
+            self.track_peaks.as_mut().map(|v| &mut v.0),
+            self.mixer_reader.as_mut().map(|v| &mut v.0),
+            self.stereo.as_mut().map(|v| &mut v.0),
+            self.render_extent.as_mut().map(|v| &mut v.0),
+            self.routing_release.as_mut().map(|v| &mut v.target),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if *stamp == old {
+                *stamp = target;
+            }
+        }
+        true
+    }
+
     pub(crate) fn update_graph_for_change(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
         mut change: GraphChange,
     ) -> bool {
+        if change == GraphChange::DeviceFold {
+            if self.advance_fold(stamp(session)) {
+                return true;
+            }
+            // An outstanding or rejected edit must be prepared from the latest document.
+            change = GraphChange::Routing;
+        }
         let previous_release = self.routing_release.take();
         self.withdraw_device_action();
         self.external_midi.playing(false);
         self.custom_permissions.refresh(session);
         // Unpublished revisions are folded into this graph even when their preparation failed.
+        let routing_pending = self.pending.as_ref().is_some_and(|job| {
+            matches!(
+                job.destination,
+                GraphDestination::Publish {
+                    change: GraphChange::Routing,
+                    ..
+                }
+            )
+        });
         if self.unpublished_non_routing_edit
-            || matches!(
-                change,
-                GraphChange::SessionGates | GraphChange::SessionSlotLength(_)
-            ) && self
-                .pending
-                .as_ref()
-                .is_some_and(|job| matches!(job.destination, GraphDestination::Routing { .. }))
+            || routing_pending
+                && matches!(
+                    change,
+                    GraphChange::SessionGates | GraphChange::SessionSlotLength(_)
+                )
         {
             change = GraphChange::Replace;
         }
@@ -1482,13 +1532,9 @@ impl Playback {
                 rate,
                 frames,
                 self.hosted_workers.clone(),
-                if change == GraphChange::Routing {
-                    GraphDestination::Routing { beat: self.beat }
-                } else {
-                    GraphDestination::Publish {
-                        beat: self.beat,
-                        change,
-                    }
+                GraphDestination::Publish {
+                    beat: self.beat,
+                    change,
                 },
             )
         });
@@ -1604,23 +1650,21 @@ impl Playback {
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
-            GraphDestination::Publish { .. } | GraphDestination::Routing { .. } => {
+            GraphDestination::Publish { change, .. } => {
                 if let Some(output) = &mut self.output {
                     let control = output.control();
                     control.reclaim();
-                    let result = match destination {
-                        GraphDestination::Routing { .. } => {
+                    let result = match change {
+                        GraphChange::Routing | GraphChange::DeviceFold => {
                             control.publish_routing_edit(target, renderer)
                         }
-                        GraphDestination::Publish {
-                            change: GraphChange::SessionGates,
-                            ..
-                        } => control.publish_session_gates(target, renderer),
-                        GraphDestination::Publish {
-                            change: GraphChange::SessionSlotLength(slot),
-                            ..
-                        } => control.publish_session_slot_length(target, renderer, slot),
-                        _ => control.publish(target, renderer),
+                        GraphChange::SessionGates => {
+                            control.publish_session_gates(target, renderer)
+                        }
+                        GraphChange::SessionSlotLength(slot) => {
+                            control.publish_session_slot_length(target, renderer, slot)
+                        }
+                        GraphChange::Replace => control.publish(target, renderer),
                     };
                     match result {
                         Ok(()) => {
@@ -2412,7 +2456,7 @@ fn prepare_graph(
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
-        GraphDestination::Publish { beat, .. } | GraphDestination::Routing { beat } => *beat,
+        GraphDestination::Publish { beat, .. } => *beat,
     };
     let ctx = ctx.clone();
     let (sender, incoming) = mpsc::channel();

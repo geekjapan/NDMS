@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use eframe::egui::{Slider, Ui};
-use ndms_session::{ClipId, Command, NoteId};
+use ndms_session::{Command, NoteId};
+
+use super::SelectedClip;
 
 pub(super) struct Controls {
     depth: f64,
@@ -29,7 +31,7 @@ impl Controls {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        clip: ClipId,
+        target: SelectedClip<'_>,
         notes: &BTreeSet<NoteId>,
         out: &mut Vec<Command>,
     ) {
@@ -45,7 +47,7 @@ impl Controls {
             ] {
                 if ui.button(label).clicked() {
                     out.push(Command::GenerateNoteVibrato {
-                        clip,
+                        clip: target.id,
                         notes: notes.iter().copied().collect(),
                         depth_cents: self.depth,
                         rate_hz: self.rate,
@@ -56,6 +58,44 @@ impl Controls {
                     });
                     ui.close();
                 }
+            }
+            ui.separator();
+            let (mut active, mut bypassed) = (false, false);
+            for &note in notes {
+                match target.session.note_lilt_bypassed(note) {
+                    Some(false) => active = true,
+                    Some(true) => bypassed = true,
+                    None => {}
+                }
+                if active && bypassed {
+                    break;
+                }
+            }
+            for (label, enabled, bypassed) in [
+                ("Bypass LILT", active, true),
+                ("Restore LILT", bypassed, false),
+            ] {
+                if ui
+                    .add_enabled(enabled, eframe::egui::Button::new(label))
+                    .clicked()
+                {
+                    out.push(Command::SetNoteLiltBypass {
+                        clip: target.id,
+                        notes: notes.iter().copied().collect(),
+                        bypassed,
+                    });
+                    ui.close();
+                }
+            }
+            if ui
+                .add_enabled(active || bypassed, eframe::egui::Button::new("Remove LILT"))
+                .clicked()
+            {
+                out.push(Command::RemoveNoteLilt {
+                    clip: target.id,
+                    notes: notes.iter().copied().collect(),
+                });
+                ui.close();
             }
         });
     }

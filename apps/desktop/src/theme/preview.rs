@@ -95,6 +95,7 @@ pub(crate) fn templates() -> Arc<ThemeTemplates> {
 pub(crate) struct SkinPreview {
     id: String,
     previous: Arc<Style>,
+    previous_colors: Option<BTreeMap<[u8; 4], Color32>>,
     context: egui::Context,
 }
 
@@ -113,7 +114,35 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let mut patch = prepare(look, theme)?;
+        let patch = prepare(look, theme)?;
+        Some(Self::wear(ctx, look, theme, false, patch, theme_accent))
+    }
+
+    pub(crate) fn wear_user(
+        ctx: &egui::Context,
+        look: AppearanceLook,
+        theme: &ThemeDraft,
+        theme_accent: bool,
+    ) -> Option<Self> {
+        let patch = palette_patch(look, theme)?;
+        Some(Self::wear(
+            ctx,
+            look,
+            theme,
+            super::user::is_light(theme),
+            patch,
+            theme_accent,
+        ))
+    }
+
+    fn wear(
+        ctx: &egui::Context,
+        look: AppearanceLook,
+        theme: &ThemeDraft,
+        light: bool,
+        mut patch: PalettePatch,
+        theme_accent: bool,
+    ) -> Self {
         if !theme_accent {
             let classic = look == AppearanceLook::Classic;
             for stock in [AMBER, AMBER_WELL] {
@@ -130,7 +159,7 @@ impl SkinPreview {
                 .copied()
                 .unwrap_or(stock)
         };
-        let mut style = super::appearance_style(ctx, look == AppearanceLook::Classic, false, shade);
+        let mut style = super::appearance_style(ctx, look == AppearanceLook::Classic, light, shade);
         let v = &mut style.visuals;
         v.window_stroke = Stroke::new(1.0, shade(LINE));
         v.selection.stroke = Stroke::new(1.0, shade(AMBER));
@@ -145,19 +174,21 @@ impl SkinPreview {
         ] {
             widget.corner_radius = CornerRadius::same(patch.field);
         }
-        MAPPING.with_borrow_mut(|mapping| *mapping = Some(patch.colors));
+        let previous_colors = MAPPING.with_borrow_mut(|mapping| mapping.replace(patch.colors));
         ctx.set_style(style);
-        Some(Self {
+        ctx.request_repaint();
+        Self {
             id: theme.id().to_owned(),
             previous,
+            previous_colors,
             context: ctx.clone(),
-        })
+        }
     }
 }
 
 impl Drop for SkinPreview {
     fn drop(&mut self) {
-        MAPPING.with_borrow_mut(|mapping| *mapping = None);
+        MAPPING.with_borrow_mut(|mapping| *mapping = self.previous_colors.take());
         self.context.set_style(self.previous.clone());
     }
 }
@@ -204,16 +235,23 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     }) {
         return None;
     }
-    let channel = |name: &str| {
+    palette_patch(look, theme)
+}
+
+fn palette_patch(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
+    let classic = look == AppearanceLook::Classic;
+    let (base_card, base_field) = super::corner_radii(classic);
+    let data = theme.data();
+    let radius_scale = data["radius"]["scale"].as_f64().unwrap_or(1.0);
+    let channel = |name: &str, base: u8| {
         data["radius"]["steps"][name]
             .as_f64()
-            .or_else(|| base.data()["radius"]["steps"][name].as_f64())
-            .unwrap_or_default()
+            .unwrap_or(f64::from(base) * radius_scale)
             .round() as u8
     };
     let mut colors = BTreeMap::new();
-    for (name, stock) in supported {
-        let hex = theme_colors[&name].as_str()?.strip_prefix('#')?;
+    for (name, stock) in supported_names() {
+        let hex = data["colors"][&name].as_str()?.strip_prefix('#')?;
         let shade = u32::from_str_radix(hex, 16).ok()?;
         let alpha = if hex.len() == 8 {
             (shade >> 24) as u8
@@ -231,7 +269,7 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     }
     Some(PalettePatch {
         colors,
-        card: channel("card"),
-        field: channel("field"),
+        card: channel("card", base_card),
+        field: channel("field", base_field),
     })
 }

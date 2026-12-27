@@ -465,11 +465,12 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         "ls":loop_start,"le":loop_end,"can":session.can_undo()});
     let mix = json!({"t":"mix","ch":mixer_rows,"m":master});
     let ses = json!({"t":"ses","n":core.catalog.scenes,"tr":slots,"q":[],"sel":null});
-    let mut presentation_session = core
-        .extras
-        .iter()
-        .find(|extra| extra["t"] == "ses")
-        .cloned();
+    let extras = if core.presentation_generation == stamp.generation {
+        core.extras.as_slice()
+    } else {
+        &[]
+    };
+    let mut presentation_session = extras.iter().find(|extra| extra["t"] == "ses").cloned();
     if let Some(rows) = presentation_session
         .as_mut()
         .and_then(|ses| ses["tr"].as_array_mut())
@@ -542,7 +543,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             packets.push(ses.clone());
         }
         packets.extend(
-            core.extras
+            extras
                 .iter()
                 .filter(|extra| match extra["t"].as_str() {
                     Some("mac" | "xy") => core.controls.stamp.is_none(),
@@ -667,9 +668,23 @@ mod tests {
                 ),
             )]),
         );
-        hub.tick(&mut session, &mut transport, |_| {});
+        let other = ProjectSession::new(doc.clone());
+        hub.set_presentation(
+            other.stamp().generation,
+            &[json!({"t":"ses","n":99,"tr":[]})],
+        );
+        assert!(hub.suspend().is_empty());
+        hub.refresh_suspended(&session, &transport);
         {
             let wire = state.borrow();
+            assert_eq!(wire.packets[0]["g"], stamp.generation);
+            assert_eq!(
+                wire.packets
+                    .iter()
+                    .find(|packet| packet["t"] == "ses")
+                    .unwrap()["n"],
+                3
+            );
             assert_eq!(
                 wire.packets[0]["key"],
                 json!({"root":6,"minor":true,"name":"F# minor"})
@@ -680,22 +695,61 @@ mod tests {
             assert!(wire.packets[0]["tracks"][2].get("mpe").is_none());
             assert!(wire.clips.is_none());
         }
-        lock(&hub.core)
-            .connections
-            .get_mut(&1)
-            .unwrap()
-            .selection
-            .screen = "Scenes".into();
+        let preview = |recording, peaks| {
+            BTreeMap::from([(
+                (track, 0),
+                ClipPreview::new(
+                    "Synthetic take",
+                    [0x7B, 0xC4, 0xBA],
+                    1.0,
+                    recording,
+                    ClipContent::Peaks(peaks),
+                ),
+            )])
+        };
+        let device = lock(&hub.core).connections[&1].device.clone().unwrap();
+        assert!(hub.set_access(&device, Access::Control));
+        hub.set_host_capabilities(crate::HostCapabilities {
+            scenes: true,
+            ..Default::default()
+        });
+        assert!(hub.suspend().is_empty());
+        assert!(lock(&hub.core).receive(
+            1,
+            &json!({"t":"sub","s":"Scenes","g":stamp.generation}).to_string(),
+            "Test"
+        ));
         assert!(hub.has_scenes_clients());
-        hub.tick(&mut session, &mut transport, |_| {});
-        {
-            let wire = state.borrow();
-            let batch = crate::previews::changes(wire.clips.as_ref().unwrap(), None)
-                .next()
-                .unwrap();
-            assert_eq!(batch["s"][0]["p"], json!([17, 99]));
-            assert_eq!(batch["s"][0]["nm"], "Synthetic take");
-        }
+        assert!(lock(&hub.core).receive(1, r#"{"t":"play"}"#, "Test"));
+        assert!(lock(&hub.core).receive(1, r#"{"t":"stopAll"}"#, "Test"));
+        hub.set_session_previews(stamp, preview(true, vec![17, 99]));
+        hub.refresh_suspended(&session, &transport);
+        let first = state.borrow().clips.clone().unwrap();
+        let batch = crate::previews::changes(&first, None).next().unwrap();
+        assert_eq!(batch["s"][0]["p"], json!([17, 99]));
+        assert_eq!(batch["s"][0]["nm"], "Synthetic take");
+        assert_eq!(batch["s"][0]["rec"], true);
+
+        hub.set_session_previews(stamp, preview(true, vec![17, 72, 99]));
+        hub.refresh_suspended(&session, &transport);
+        let next = state.borrow().clips.clone().unwrap();
+        let batch = crate::previews::changes(&next, Some(&first))
+            .next()
+            .unwrap();
+        assert_eq!(batch["s"][0]["p"], json!([17, 72, 99]));
+        assert_eq!(batch["all"], false);
+        let previous = state.borrow().clone();
+        hub.refresh_suspended(&other, &transport);
+        assert!(Arc::ptr_eq(&state.borrow(), &previous));
+        assert!(lock(&hub.core).receive(1, r#"{"t":"sub","s":"Keys"}"#, "Test"));
+        hub.refresh_suspended(&session, &transport);
+        assert!(state.borrow().clips.is_none());
+
+        hub.tick(&mut session, &mut transport, |event| {
+            panic!("a suspended command ran: {:?}", event.action)
+        });
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(transport.state(), PlaybackState::Stopped);
         let mut next = ProjectSession::new(doc);
         hub.tick(&mut next, &mut transport, |_| {});
         assert!(state.borrow().clips.is_none());

@@ -245,6 +245,7 @@ enum Action {
     ClipClipboard(arrangement::ClipClipboardAction),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
+    ConvertAudioClip(ndms_session::Stamp, TrackId, usize, analysis::MidiMode),
     HostedApproval(devices_editor::HostedApproval),
     #[cfg(any(
         target_os = "macos",
@@ -287,6 +288,7 @@ enum Action {
     DeviceEditorEdit(devices_editor::DeviceEditorEdit),
     SelectTrack(TrackId),
     SelectMixerMaster(u64),
+    OpenMixerDevices(u64, TrackId, Option<ndms_session::DeviceId>),
     Rename,
     DeviceWindow,
     OutputBuffer(Option<u32>),
@@ -472,11 +474,7 @@ impl Desktop {
         );
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
         app.recording.restore_loop_record_mode(creation.storage);
-        theme::apply_appearance(
-            &creation.egui_ctx,
-            app.settings.current.classic,
-            app.settings.current.appearance,
-        );
+        app.settings.apply_stored_appearance(&creation.egui_ctx);
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
@@ -544,7 +542,7 @@ impl Desktop {
         Self {
             consolidation: None,
             midi_drop: None,
-            settings: settings::Settings::default(),
+            settings: settings::Settings::with_state_root(state_root),
             workspace: None,
             show_welcome: false,
             playback: Playback::default(),
@@ -898,7 +896,7 @@ impl Desktop {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn save_working_copy(&mut self, ctx: &Context) -> bool {
-        let Some(workspace) = &self.workspace else {
+        let Some(workspace) = &mut self.workspace else {
             return false;
         };
         let Some(target) = &workspace.working_copy else {
@@ -909,6 +907,10 @@ impl Desktop {
             && !self.studio.routing_layout_changed()
             && !workspace.arrangement.layout_changed()
         {
+            if !workspace.session.is_saved_revision() {
+                workspace.session.mark_saved();
+                self.midi_monitor.project_saved(&workspace.session);
+            }
             self.status("No unsaved changes");
             return true;
         }
@@ -1047,6 +1049,9 @@ impl Desktop {
     }
 
     fn update_save_location(&mut self, new_location: bool) {
+        if let Some(workspace) = &self.workspace {
+            self.midi_monitor.project_saved(&workspace.session);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let workspace = self.workspace.as_mut().expect("successful save");
@@ -1218,11 +1223,13 @@ impl Desktop {
         let previous = workspace.session.stamp();
         let routing = self
             .playback
-            .playing
+            .has_graph()
             .then(|| RoutingEdit::before(&workspace.session));
         match edit(&mut workspace.session) {
             Ok(stamp) if stamp != previous => {
                 let change = match routing {
+                    Some(before) if before.fold_only(&workspace.session) => GraphChange::DeviceFold,
+                    Some(_) if !self.playback.playing => GraphChange::Replace,
                     Some(before) if before.matches(&workspace.session) => GraphChange::Routing,
                     Some(before) => before
                         .resized_session_slot(&workspace.session)
@@ -1808,6 +1815,7 @@ impl Desktop {
                     | Action::ClipClipboard(_)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
+                    | Action::ConvertAudioClip(..)
                     | Action::Save
                     | Action::SaveAs { .. }
                     | Action::PlayStop
@@ -1976,6 +1984,9 @@ impl Desktop {
                 self.edit_arrangement_tracks(ctx, stamp, edit, &tracks);
             }
             Action::ConsolidateClips => self.begin_consolidation(ctx),
+            Action::ConvertAudioClip(stamp, track, index, mode) => {
+                self.begin_clip_midi(ctx, stamp, track, index, mode);
+            }
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
                     let plugin = approval.plugin_id;
@@ -2285,6 +2296,17 @@ impl Desktop {
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                 }
             }
+            Action::OpenMixerDevices(generation, track, device) => {
+                if let Some(workspace) = &mut self.workspace
+                    && workspace.session.stamp().generation == generation
+                    && self
+                        .device_editor
+                        .reveal_from_mixer(&workspace.session, track, device)
+                {
+                    workspace.arrangement.select(track);
+                    self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
+                }
+            }
             Action::SelectMixerMaster(generation) => {
                 if let Some(workspace) = &mut self.workspace
                     && workspace.session.stamp().generation == generation
@@ -2458,18 +2480,26 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
-        let Some(workspace) = &mut self.workspace else {
-            return;
-        };
+        let recording = !draining && self.recording.capturing();
         if !draining
             && (self.modal.is_some()
                 || self.pending_project_save.is_some()
                 || self.after_export.is_some()
-                || self.recording.capturing())
+                || recording)
         {
             self.suspend_remote();
-            return;
+            if !recording
+                || self.modal.is_some()
+                || self.pending_project_save.is_some()
+                || self.after_export.is_some()
+                || self.recording.slot_indicator().is_none()
+            {
+                return;
+            }
         }
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
         self.remote
             .set_host_capabilities(self.playback.remote_capabilities(&workspace.session));
         let before = workspace.session.stamp();
@@ -2495,7 +2525,7 @@ impl Desktop {
             return;
         };
         if self.playback.playing {
-            clock.play(false);
+            clock.play(recording);
         } else {
             clock.stop();
         }
@@ -2516,8 +2546,16 @@ impl Desktop {
                         style.visuals.widgets.inactive.corner_radius.nw,
                     ]
                 }),
-                selection,
+                connections::RemoteSessionPresentation {
+                    selection,
+                    orientation: self.settings.current.session_grid,
+                    take: self.recording.remote_slot_take(before.generation),
+                },
             );
+        }
+        if recording {
+            self.remote.refresh_suspended(&workspace.session, clock);
+            return;
         }
         let notes = if has_clients
             && !self.exit_approved
@@ -2643,6 +2681,7 @@ impl Desktop {
         );
         self.tick_export(ctx);
         self.tick_freeze(ctx);
+        self.tick_clip_midi(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_consolidation(ctx);

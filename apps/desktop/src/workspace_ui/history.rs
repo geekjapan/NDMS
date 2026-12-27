@@ -511,6 +511,30 @@ impl HistoryBrowser {
 }
 
 impl Desktop {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn adopt_switched_version(
+        &mut self,
+        document: ndms_project::ProjectDocument,
+        backup: &std::path::Path,
+        ctx: &egui::Context,
+    ) {
+        if let Some(workspace) = &self.workspace {
+            self.midi_monitor
+                .invalidate_device_locations(&workspace.session);
+        }
+        self.replace(document, ctx);
+        self.restore_custom_approvals();
+        self.status(format!(
+            "{} {}",
+            self.settings
+                .current
+                .language
+                .text("Previous copy saved at"),
+            backup.display()
+        ));
+        self.update_save_location(false);
+    }
+
     pub(super) fn show_version_history(
         &mut self,
         ctx: &Context,
@@ -563,14 +587,7 @@ impl Desktop {
                 if let Some(copy) = target {
                     match copy.switch_version(&browser.index, &id) {
                         Ok((document, backup)) => {
-                            self.replace(document, ctx);
-                            self.restore_custom_approvals();
-                            self.status(format!(
-                                "{} {}",
-                                language.text("Previous copy saved at"),
-                                backup.display()
-                            ));
-                            self.update_save_location(false);
+                            self.adopt_switched_version(document, &backup, ctx);
                             return;
                         }
                         Err(error) => {

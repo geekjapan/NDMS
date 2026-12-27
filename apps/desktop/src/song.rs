@@ -290,6 +290,36 @@ impl Waveform {
         [low.min(0.0), high.max(0.0)]
     }
 
+    pub(crate) fn smooth_statistics(&self, start: f64, end: f64) -> [f32; 3] {
+        let width = self.bin_frames as f64;
+        let first = start.floor() as usize;
+        if end - start >= width || self.peaks.is_empty() {
+            return self.statistics(first, (end.ceil() as usize).max(first.saturating_add(1)));
+        }
+        let at = start.midpoint(end);
+        if at < 0.0 || at > self.frames as f64 {
+            return [0.0; 3];
+        }
+        let center = |bin: usize| {
+            let left = bin * self.bin_frames;
+            (left as f64).midpoint((left + self.bin_frames).min(self.frames) as f64)
+        };
+        let last = self.peaks.len() - 1;
+        let bin = ((at / width) as usize).min(last);
+        let (left, right) = if at < center(bin) {
+            (bin.saturating_sub(1), bin)
+        } else {
+            (bin, (bin + 1).min(last))
+        };
+        let a = self.statistics(left * self.bin_frames, left * self.bin_frames + 1);
+        if left == right {
+            return a;
+        }
+        let b = self.statistics(right * self.bin_frames, right * self.bin_frames + 1);
+        let blend = ((at - center(left)) / (center(right) - center(left))) as f32;
+        std::array::from_fn(|i| a[i] + blend * (b[i] - a[i]))
+    }
+
     pub(crate) fn statistics(&self, start: usize, end: usize) -> [f32; 3] {
         let first = (start / self.bin_frames).min(self.peaks.len());
         let last = end.div_ceil(self.bin_frames).min(self.peaks.len());

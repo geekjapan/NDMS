@@ -28,6 +28,10 @@ enum Control {
 }
 
 impl Parameter {
+    pub(super) fn value(&self) -> f64 {
+        self.value
+    }
+
     pub(super) fn snapshot(&self) -> Option<(usize, f64)> {
         self.snapshot.then_some((self.index, self.value))
     }
@@ -244,6 +248,44 @@ pub(super) fn parameters(
                 })
                 .collect()
         }
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) fn learnable_effect_parameters(
+    stage: DeviceKind,
+    node: &Value,
+) -> impl Iterator<Item = (usize, String, f64, f64, f64)> {
+    let sound = match stage {
+        DeviceKind::Audio => builtin_kind(stage, node)
+            .and_then(|kind| u32::try_from(kind).ok())
+            .filter(|&kind| ndms_effects::builtin_is_supported(kind))
+            .and_then(ndms_effects::builtin_parameters),
+        _ => None,
+    };
+    let supported = node["pluginId"].is_null() && (sound.is_some() || stage == DeviceKind::Midi);
+    let part_sidechain =
+        node["builtinKind"].as_i64() == Some(19) && node["sidechainPart"].as_u64().is_some();
+    if supported {
+        parameters(stage, node, None).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+    .into_iter()
+    .filter_map(move |p| {
+        if !p.snapshot || p.normalized().is_none() {
+            return None;
+        }
+        if let Some(metadata) = sound {
+            if metadata.get(p.index)?.flags & ParameterInfo::CONFIG != 0 {
+                return None;
+            }
+            // These controls can invalidate an existing part sidechain in MIDI trigger mode.
+            if part_sidechain && matches!(p.index, 16 | 24) {
+                return None;
+            }
+        }
+        Some((p.index, p.name.into_owned(), p.value, p.low, p.high))
     })
 }
 

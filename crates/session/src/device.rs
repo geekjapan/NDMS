@@ -15,6 +15,7 @@ pub use instrument::replace_instrument_row;
 pub mod preset;
 pub(crate) mod rhythm;
 mod transfer;
+pub use transfer::effect_uses_sidechain;
 
 const MIDI_RACK_BASE: i64 = -1000;
 const DRUM_RACK_BASE: i64 = -100_000;
@@ -159,6 +160,10 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 && node["bypassed"].as_bool().unwrap_or(false) != *bypassed;
             set_bool(node, "bypassed", *bypassed)?;
             edit.validate_audio_routes |= validate;
+        }
+        SetDeviceFolded { device, folded } => {
+            let position = position(edit, *device)?;
+            set_bool(get_mut(edit, position)?, "folded", *folded)?;
         }
         SetTrackSidechain {
             track,
@@ -333,6 +338,16 @@ fn field(kind: DeviceKind) -> &'static str {
     }
 }
 
+/// A fold is presentation state. Any authored sound or plugin state still requires replacement.
+pub fn pristine_instrument(instrument: &Value) -> bool {
+    instrument["kind"].as_i64() == Some(0)
+        && instrument.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .all(|(key, value)| key == "kind" || key == "folded" && value.is_boolean())
+        })
+}
+
 pub(crate) fn insert_instrument(
     edit: &mut Candidate<'_>,
     track: usize,
@@ -344,7 +359,7 @@ pub(crate) fn insert_instrument(
             "instruments require an instrument track",
         ));
     }
-    let pristine = node["instrument"].is_null() || node["instrument"] == json!({"kind":0});
+    let pristine = node["instrument"].is_null() || pristine_instrument(&node["instrument"]);
     if !node["instrument"].is_null() && node["instrument"] != json!({"kind":-2}) && !pristine {
         return Err(SessionError::InvalidEdit(
             "remove current instrument before inserting a new one",

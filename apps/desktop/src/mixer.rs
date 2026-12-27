@@ -18,6 +18,8 @@ use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
 mod cue;
+mod devices;
+mod folds;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
@@ -91,6 +93,7 @@ pub(crate) enum MixerSelection {
 #[derive(Default)]
 pub struct MixerInput {
     pub(crate) selection: Option<MixerSelection>,
+    pub(crate) device: Option<(TrackId, Option<ndms_session::DeviceId>)>,
     pub commands: Vec<Command>,
 }
 
@@ -155,6 +158,16 @@ pub(crate) fn show_with_stereo(
             .and_then(|id| song.track(id))
     });
     let stamp = session.stamp();
+    let folds = folds::Folds::read(ui, stamp.generation);
+    let selected_strip = match selected {
+        Some(MixerSelection::Track(track)) => Some(
+            session
+                .track_index(track)
+                .and_then(|index| folds.hiding_group(session, routing, index))
+                .unwrap_or(track),
+        ),
+        _ => None,
+    };
     let group_links = group_link::GroupLinks::read(session);
     let cue_sources: Vec<_> = song
         .tracks
@@ -181,47 +194,75 @@ pub(crate) fn show_with_stereo(
     };
     let output_room = output_layout.output_room() * if show_cue { 2.0 } else { 1.0 };
     let show_strips = |ui: &mut Ui, input: &mut MixerInput| {
+        let track_height = (ui.available_height()
+            - ui.spacing().interact_size.y
+            - 2.0 * ui.spacing().item_spacing.y)
+            .max(180.0);
         let track_width = (ui.available_width() - output_room).max(min_track_width);
         ui.allocate_ui_with_layout(
-            vec2(track_width, 155.0),
+            vec2(track_width, track_height),
             Layout::top_down(Align::Min),
             |ui| {
                 ui.set_max_width(track_width);
                 if song.tracks.is_empty() {
                     ui.label(secondary("Add a track to open its mixer controls."));
                 }
-                egui::ScrollArea::horizontal()
+                let offset_id = Id::new("mixer-track-scroll-offset");
+                let previous = ui.data(|data| data.get_temp::<(u64, Id, f32)>(offset_id));
+                let mut scroll = egui::ScrollArea::both()
                     .id_salt("mixer-tracks")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            for track in &song.tracks {
-                                if let Some((index, route)) = session
-                                    .track_index(track.id)
-                                    .and_then(|index| Some((index, routing.get(index)?)))
-                                {
-                                    ui.push_id(track.id, |ui| {
-                                        strip(
-                                            ui,
-                                            layout,
-                                            track,
-                                            route,
-                                            session,
-                                            song,
-                                            &returns,
-                                            meters.0.get(index).copied().flatten(),
-                                            stamp,
-                                            &group_links,
-                                            playing,
-                                            selected == Some(MixerSelection::Track(track.id)),
-                                            stereo_pan,
-                                            input,
-                                        );
-                                    });
-                                }
+                    .max_height(track_height)
+                    .auto_shrink([false, true]);
+                if let Some((generation, owner, offset)) = previous
+                    && generation == stamp.generation
+                    && owner != ui.id()
+                {
+                    scroll = scroll.horizontal_scroll_offset(offset);
+                }
+                let result = scroll.show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        for track in &song.tracks {
+                            let Some(index) = session.track_index(track.id) else {
+                                continue;
+                            };
+                            let Some(route) = routing.get(index) else {
+                                continue;
+                            };
+                            if folds.hiding_group(session, routing, index).is_some() {
+                                continue;
                             }
-                        });
+                            let id = ("mixer-strip", ui.layer_id(), track.id);
+                            ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+                                ui.vertical(|ui| {
+                                    strip(
+                                        ui,
+                                        layout,
+                                        track,
+                                        route,
+                                        session,
+                                        song,
+                                        &returns,
+                                        meters.0.get(index).copied().flatten(),
+                                        stamp,
+                                        &group_links,
+                                        &folds,
+                                        playing,
+                                        selected_strip == Some(track.id),
+                                        stereo_pan,
+                                        input,
+                                    );
+                                    devices::show(ui, layout, track, route, session, input);
+                                });
+                            });
+                        }
                     });
+                });
+                ui.data_mut(|data| {
+                    data.insert_temp(
+                        offset_id,
+                        (stamp.generation, ui.id(), result.state.offset.x),
+                    )
+                });
             },
         );
         ui.separator();
@@ -324,6 +365,7 @@ fn strip(
     meter: Option<MixerLevel>,
     stamp: Stamp,
     group_links: &group_link::GroupLinks,
+    folds: &folds::Folds,
     playing: bool,
     selected: bool,
     stereo_pan: bool,
@@ -374,6 +416,10 @@ fn strip(
                 let (dot, _) = ui.allocate_exact_size(vec2(5.0, 16.0), Sense::hover());
                 ui.painter().rect_filled(dot, 1.0, track_color(track.color));
                 let mut title_width = if compact { 53.0 } else { 80.0 };
+                if track.kind == "Group" {
+                    folds.button(ui, track);
+                    title_width -= 19.0;
+                }
                 if group_links.linked(track.id) {
                     group_link::linked_mark(ui, &track.title);
                     title_width -= 18.0;
@@ -957,6 +1003,7 @@ mod tests {
 
     use super::*;
 
+    mod fold_device_tests;
     mod group_link_tests;
     mod routing_tests;
 
@@ -1202,6 +1249,7 @@ mod tests {
                         | crate::Action::SelectTrack(_)
                         | crate::Action::ShowSelectionDetail(_)
                         | crate::Action::SelectMixerMaster(_)
+                        | crate::Action::OpenMixerDevices(..)
                         | crate::Action::ReenableAutomation
                         | crate::Action::Undo
                 ));

@@ -231,3 +231,58 @@ fn mosaic_rejects_malformed_or_unavailable_state() {
         Err(InstrumentError::Invalid(_))
     ));
 }
+
+#[test]
+fn routing_handoff_keeps_mosaic_sound_and_replacement_readback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    sample(&root.join("fixture.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let program = "mosaic 1\nfile fixture.wav\nzone f=0 lm=1\n";
+    let doc = open(root, &instrument, &state(&[], program));
+    let track = track(instrument);
+    let prepare = || Instrument::prepare(&doc, &track, RATE).unwrap();
+    let mut old = prepare();
+    let mut next = prepare();
+    let mut reference = prepare();
+    let old_scope = old.observe_synth_scope().unwrap();
+    let next_scope = next.observe_synth_scope().unwrap();
+    let old_assets = old.mosaic_readback().unwrap().clone();
+    let next_assets = next.mosaic_readback().unwrap().clone();
+    let next_zone = next_assets.zone(0).unwrap();
+    assert!(!std::ptr::eq(old_assets.zone(0).unwrap(), next_zone));
+
+    let mut audio = [[0.0; 2]; 128];
+    let mut expected = audio;
+    old.process(&mut audio, &[note_on(60)]);
+    reference.process(&mut expected, &[note_on(60)]);
+    assert_eq!(audio, expected);
+
+    let mut old_values = [0.0; 138];
+    let mut next_values = [0.0; 138];
+    assert_eq!(old_scope.read(&mut old_values), 138);
+    old_scope.read(&mut old_values);
+    assert_eq!(old_values[2], 1.0);
+    assert_eq!(next_scope.read(&mut next_values), 138);
+    assert_eq!(next_values[2], 0.0);
+
+    without_allocations(|| {
+        assert!(old.can_continue_midi_routing() && next.can_continue_midi_routing());
+        next.continue_midi_routing_from(&mut old);
+        next.process(&mut audio, &[]);
+    });
+
+    reference.process(&mut expected, &[]);
+    assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.01));
+    assert_eq!(audio, expected);
+    let mut old_after = [0.0; 138];
+    old_scope.read(&mut old_after);
+    assert_eq!(old_after, old_values);
+    next_scope.read(&mut next_values);
+    assert_eq!(next_values[2], 1.0);
+    assert!(next_values[7] > old_values[7]);
+    assert!(std::ptr::eq(
+        next.mosaic_readback().unwrap().zone(0).unwrap(),
+        next_zone
+    ));
+}

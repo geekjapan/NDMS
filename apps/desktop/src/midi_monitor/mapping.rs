@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 
 use ndms_io::{MidiEvent, MidiPortInfo};
-use ndms_session::{Command, ProjectSession, TrackId};
+use ndms_session::{Command, DeviceId, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub(super) mod device;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Port {
@@ -122,6 +124,7 @@ pub(super) enum Parameter {
     Pan,
     Mute,
     Solo,
+    Device,
 }
 
 impl Parameter {
@@ -133,6 +136,7 @@ impl Parameter {
             Self::Pan => "Pan",
             Self::Mute => "Mute",
             Self::Solo => "Solo",
+            Self::Device => "Device parameter",
         }
     }
 
@@ -140,18 +144,19 @@ impl Parameter {
         matches!(self, Self::Mute | Self::Solo)
     }
 
-    fn value(self, track: &Value) -> f64 {
-        match self {
+    fn value(self, track: &Value) -> Option<f64> {
+        let value = match self {
             Self::Gain => track["volume"].as_f64().unwrap_or(1.0) / 1.5,
             Self::Pan => (track["pan"].as_f64().unwrap_or(0.0) + 1.0) / 2.0,
             Self::Mute => u8::from(track["mute"].as_bool().unwrap_or(false)).into(),
             Self::Solo => u8::from(track["solo"].as_bool().unwrap_or(false)).into(),
-        }
-        .clamp(0.0, 1.0)
+            Self::Device => return None,
+        };
+        Some(value.clamp(0.0, 1.0))
     }
 
-    fn command(self, track: TrackId, value: f64) -> Command {
-        match self {
+    fn command(self, track: TrackId, value: f64) -> Option<Command> {
+        Some(match self {
             Self::Gain => Command::SetVolume {
                 track,
                 value: value * 1.5,
@@ -168,7 +173,8 @@ impl Parameter {
                 track,
                 value: value >= 0.5,
             },
-        }
+            Self::Device => return None,
+        })
     }
 }
 
@@ -176,6 +182,7 @@ impl Parameter {
 pub(super) enum LearnTarget {
     Selected(Parameter),
     Fixed(TrackId, Parameter),
+    Device(device::Target),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -200,15 +207,19 @@ pub(super) fn tracks(session: &ProjectSession) -> &[Value] {
 
 impl TrackLocation {
     fn capture(session: &ProjectSession, track: TrackId) -> Option<Self> {
+        let location = Self::describe(session, track)?;
+        (location.resolve(session) == Some(track)).then_some(location)
+    }
+
+    fn describe(session: &ProjectSession, track: TrackId) -> Option<Self> {
         let index = session.track_index(track)?;
         let node = tracks(session).get(index)?;
-        let location = Self {
-            project: project_path(session)?.to_owned(),
+        Some(Self {
+            project: project_path(session).unwrap_or_default().to_owned(),
             index,
             name: node["name"].as_str().unwrap_or_default().to_owned(),
             kind: node["type"].as_u64().unwrap_or_default(),
-        };
-        (location.resolve(session) == Some(track)).then_some(location)
+        })
     }
 
     fn resolve(&self, session: &ProjectSession) -> Option<TrackId> {
@@ -235,6 +246,13 @@ enum Scope {
         location: Option<TrackLocation>,
         #[serde(skip)]
         id: Option<TrackId>,
+    },
+    Device {
+        location: device::Location,
+        #[serde(skip)]
+        target: Option<device::Target>,
+        #[serde(skip)]
+        session_only: bool,
     },
 }
 
@@ -292,13 +310,29 @@ impl Binding {
                             session.and_then(project_path) == Some(&location.project)
                         })
                 }
+                Scope::Device {
+                    location, target, ..
+                } => {
+                    target.is_some() || session.is_some_and(|session| location.belongs_to(session))
+                }
             }
+    }
+
+    fn session_only(&self) -> bool {
+        matches!(
+            self.scope,
+            Scope::Device {
+                session_only: true,
+                ..
+            }
+        )
     }
 
     fn track(&self, selected: Option<TrackId>) -> Option<TrackId> {
         match self.scope {
             Scope::Selected => selected,
             Scope::Fixed { id, .. } => id,
+            Scope::Device { .. } => None,
         }
     }
 
@@ -314,6 +348,20 @@ impl Binding {
                         |location| format!("Missing track ({})", location.name),
                     )
                 }),
+            Scope::Device {
+                location, target, ..
+            } => {
+                let label = location.label();
+                return if session
+                    .zip(*target)
+                    .and_then(|(session, target)| target.parameter(session))
+                    .is_some()
+                {
+                    label
+                } else {
+                    format!("Missing target ({label})")
+                };
+            }
         };
         format!("{track} · {}", self.parameter.label())
     }
@@ -344,22 +392,67 @@ impl Preferences {
             }
             binding.control.is_valid()
                 && !matches!(binding.scope, Scope::Fixed { location: None, .. })
+                && (binding.parameter == Parameter::Device)
+                    == matches!(binding.scope, Scope::Device { .. })
         });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn invalidate_device_locations(&mut self, session: &ProjectSession) {
+        for binding in &mut self.bindings {
+            if let Scope::Device { location, .. } = &mut binding.scope
+                && location.belongs_to(session)
+            {
+                location.invalidate();
+            }
+        }
+    }
+
+    pub fn discard_session_only_bindings(&mut self) {
+        self.bindings.retain(|binding| !binding.session_only());
     }
 
     pub fn sync(&mut self, session: Option<&ProjectSession>, changed_project: bool) {
         if changed_project {
+            self.discard_session_only_bindings();
             self.validate();
         }
+        let saved = session.filter(|session| session.is_saved_revision());
         for binding in &mut self.bindings {
-            let Scope::Fixed { id, location } = &mut binding.scope else {
-                continue;
-            };
-            if changed_project {
-                *id = session.and_then(|session| location.as_ref()?.resolve(session));
-            }
-            if let (Some(session), Some(id)) = (session, *id) {
-                *location = TrackLocation::capture(session, id);
+            match &mut binding.scope {
+                Scope::Selected => {}
+                Scope::Fixed { id, location } => {
+                    if changed_project {
+                        *id = session.and_then(|session| location.as_ref()?.resolve(session));
+                    }
+                    if let (Some(session), Some(id)) = (session, *id) {
+                        *location = TrackLocation::capture(session, id);
+                    }
+                }
+                Scope::Device {
+                    location,
+                    target,
+                    session_only,
+                } => {
+                    if changed_project {
+                        *target = saved.and_then(|session| location.resolve(session));
+                        if target.is_none()
+                            && saved.is_some_and(|session| location.belongs_to(session))
+                        {
+                            location.invalidate();
+                        }
+                    }
+                    if let (Some(session), Some(target)) = (saved, *target) {
+                        if let Some(current) = device::Location::capture(session, target)
+                            && current.resolve(session) == Some(target)
+                        {
+                            *location = current;
+                            *session_only = false;
+                        } else if location.belongs_to(session) {
+                            location.invalidate();
+                        }
+                    }
+                }
             }
         }
     }
@@ -370,12 +463,12 @@ impl Preferences {
         control: Control,
         target: LearnTarget,
         session: &ProjectSession,
-    ) {
+    ) -> bool {
         let (parameter, scope) = match target {
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
             LearnTarget::Fixed(id, parameter) => {
                 if session.track_index(id).is_none() {
-                    return;
+                    return false;
                 }
                 (
                     parameter,
@@ -385,17 +478,49 @@ impl Preferences {
                     },
                 )
             }
+            LearnTarget::Device(target) => {
+                let Some(location) = device::Location::capture(session, target) else {
+                    return false;
+                };
+                let session_only =
+                    !session.is_saved_revision() || location.resolve(session) != Some(target);
+                (
+                    Parameter::Device,
+                    Scope::Device {
+                        location,
+                        target: Some(target),
+                        session_only,
+                    },
+                )
+            }
         };
-        self.bindings.retain(|binding| {
-            !binding.belongs_to(&source, Some(session))
-                || (binding.control != control
-                    && (binding.parameter != parameter
-                        || match (&binding.scope, &scope) {
-                            (Scope::Selected, Scope::Selected) => false,
-                            (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a != b,
-                            _ => true,
-                        }))
-        });
+        let conflicts = |binding: &Binding| {
+            binding.belongs_to(&source, Some(session))
+                && (binding.control == control
+                    || binding.parameter == parameter
+                        && match (&binding.scope, &scope) {
+                            (Scope::Selected, Scope::Selected) => true,
+                            (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a == b,
+                            (Scope::Device { target: a, .. }, Scope::Device { target: b, .. }) => {
+                                a == b
+                            }
+                            _ => false,
+                        })
+        };
+        if matches!(
+            scope,
+            Scope::Device {
+                session_only: true,
+                ..
+            }
+        ) && self
+            .bindings
+            .iter()
+            .any(|binding| !binding.session_only() && conflicts(binding))
+        {
+            return false;
+        }
+        self.bindings.retain(|binding| !conflicts(binding));
         self.bindings.push(Binding {
             port: source,
             control,
@@ -403,6 +528,7 @@ impl Preferences {
             scope,
             range: MappingRange::default(),
         });
+        true
     }
 
     pub fn binding(
@@ -439,9 +565,13 @@ impl Preferences {
         session: &ProjectSession,
         selected: Option<TrackId>,
         auto_mixer: bool,
-    ) -> Option<(TrackId, Parameter, MappingRange)> {
+    ) -> Option<(Destination, MappingRange)> {
         if let Some(binding) = self.binding(port, control, session) {
-            return Some((binding.track(selected)?, binding.parameter, binding.range));
+            let target = match binding.scope {
+                Scope::Device { target, .. } => Destination::Device(target?),
+                _ => Destination::Track(binding.track(selected)?, binding.parameter),
+            };
+            return Some((target, binding.range));
         }
         let parameter = match control {
             Control {
@@ -458,7 +588,10 @@ impl Preferences {
         };
         let track = selected?;
         let replaced = self.has_target(port, session, selected, track, parameter);
-        (!replaced).then_some((track, parameter, MappingRange::default()))
+        (!replaced).then_some((
+            Destination::Track(track, parameter),
+            MappingRange::default(),
+        ))
     }
 
     pub fn feedback(
@@ -481,9 +614,12 @@ impl Preferences {
         mapped
             .chain(auto)
             .filter_map(|control| {
-                let (track, parameter, range) =
-                    self.route(port, control, session, selected, auto_mixer)?;
-                let value = range.unapply(current(session, track, parameter)?);
+                let (target, range) = self.route(port, control, session, selected, auto_mixer)?;
+                let normalized = match target {
+                    Destination::Track(track, parameter) => current(session, track, parameter)?,
+                    Destination::Device(target) => target.parameter(session)?.normalized(),
+                };
+                let value = range.unapply(normalized);
                 Some((control, Signal { control, value }.feedback_value()))
             })
             .collect()
@@ -500,10 +636,26 @@ impl Preferences {
         auto_mixer: bool,
         edits: &mut Edits,
     ) {
-        let Some((track, parameter, range)) =
-            self.route(port, signal.control, session, selected, auto_mixer)
+        let Some((target, range)) = self.route(port, signal.control, session, selected, auto_mixer)
         else {
             return;
+        };
+        let (track, parameter) = match target {
+            Destination::Device(target) => {
+                if signal.learnable()
+                    && let Some(parameter) = target.parameter(session)
+                {
+                    edits.devices.insert(
+                        (parameter.id, parameter.index),
+                        (
+                            parameter.current,
+                            parameter.value(range.apply(signal.value)),
+                        ),
+                    );
+                }
+                return;
+            }
+            Destination::Track(track, parameter) => (track, parameter),
         };
         let Some(current) = current(session, track, parameter) else {
             return;
@@ -526,18 +678,24 @@ impl Preferences {
     }
 }
 
+enum Destination {
+    Track(TrackId, Parameter),
+    Device(device::Target),
+}
+
 pub(super) fn current(
     session: &ProjectSession,
     track: TrackId,
     parameter: Parameter,
 ) -> Option<f64> {
-    Some(parameter.value(tracks(session).get(session.track_index(track)?)?))
+    parameter.value(tracks(session).get(session.track_index(track)?)?)
 }
 
 #[derive(Default)]
 pub(super) struct Edits {
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
+    devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
 }
 
 impl Edits {
@@ -545,7 +703,19 @@ impl Edits {
         self.tracks
             .into_iter()
             .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
-            .map(|((track, parameter), (_, new))| parameter.command(track, new))
+            .filter_map(|((track, parameter), (_, new))| parameter.command(track, new))
+            .chain(
+                self.devices
+                    .into_iter()
+                    .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
+                    .map(
+                        |((device, index), (_, value))| Command::SetDeviceParameter {
+                            device,
+                            index,
+                            value,
+                        },
+                    ),
+            )
             .chain(
                 self.master
                     .filter(|(old, new)| (old - new).abs() > f64::EPSILON)

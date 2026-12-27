@@ -382,3 +382,78 @@ fn session_count_in_monitors_live_notes_while_the_playhead_waits() {
     assert!(!control.snapshot().playing);
     assert_eq!(control.count_in_remaining(), 768);
 }
+
+#[test]
+fn folding_preserves_an_open_bus_but_a_renderer_change_still_ends_it() {
+    let (mut control, mut audio) = connect(synth(), FIRST);
+    let mut tap = control
+        .start_bus_capture(FIRST, NodeId::Master, 128)
+        .unwrap();
+    control.play();
+    let mut expected = [[0.0; 2]; 96];
+    for (i, frames) in expected.chunks_mut(32).enumerate() {
+        if i != 0 {
+            control.publish_device_fold(revision(i as u64)).unwrap();
+        }
+        assert_eq!(memory_operations(|| audio.process(frames)), (0, 0));
+        assert_eq!(tap.fault(), None);
+    }
+    let mut saved = [[0.0; 2]; 96];
+    assert_eq!(tap.read(&mut saved), saved.len());
+    assert_eq!(saved, expected);
+    control.publish(revision(3), synth()).unwrap();
+    audio.process(&mut [[0.0; 2]; 1]);
+    assert_eq!(
+        tap.fault(),
+        Some(ndms_realtime::BusCaptureFault::GraphChanged)
+    );
+}
+
+#[test]
+fn folding_during_recording_count_in_keeps_the_boundary_and_the_first_frame() {
+    let (mut control, mut audio) = connect(synth(), FIRST);
+    let drops = Arc::new(AtomicUsize::new(0));
+    control.publish_device_fold(revision(1)).unwrap();
+    control
+        .play_after_arrangement_count_in(revision(1), 64, 40, click(&drops))
+        .unwrap();
+    let capture = control
+        .start_bus_capture(revision(1), NodeId::Master, 128)
+        .unwrap();
+    let mut block = [[0.0; 2]; 32];
+    audio.process(&mut block);
+    assert_eq!(control.count_in_remaining(), 8);
+    control.publish_device_fold(revision(2)).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    assert!(control.snapshot().playing);
+    assert_eq!(control.snapshot().position, 88);
+    assert_eq!(capture.available_frames(), 24);
+}
+
+#[test]
+fn folding_before_rolling_capture_acknowledges_exactly_once() {
+    let (mut control, mut audio) = connect(synth(), FIRST);
+    control.play();
+    let mut block = [[0.0; 2]; 32];
+    audio.process(&mut block);
+    let acknowledgements = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&acknowledgements);
+    let capture = control
+        .arm_rolling_capture(
+            FIRST,
+            Some((NodeId::Master, 128)),
+            None,
+            Box::new(move |frame| {
+                received.fetch_add(if frame == Some(32) { 1 } else { 100 }, Relaxed);
+                true
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    for i in 1..=2 {
+        control.publish_device_fold(revision(i)).unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    }
+    assert_eq!(acknowledgements.load(Relaxed), 1);
+    assert_eq!(capture.available_frames(), 64);
+}

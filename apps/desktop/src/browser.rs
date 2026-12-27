@@ -17,6 +17,8 @@ mod sample_player;
 mod tags;
 mod track;
 
+pub(crate) use track::Controls as TrackInspectorControls;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -429,6 +431,16 @@ impl BrowserState {
         target: BrowserTarget<'_>,
         start_beat: f64,
     ) -> Vec<Command> {
+        self.show_with_inspector(ui, target, start_beat, None)
+    }
+
+    pub(crate) fn show_with_inspector(
+        &mut self,
+        ui: &mut Ui,
+        target: BrowserTarget<'_>,
+        start_beat: f64,
+        inspector: Option<TrackInspectorControls<'_>>,
+    ) -> Vec<Command> {
         let session = target.session;
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
@@ -483,7 +495,9 @@ impl BrowserState {
                             self.show_projects(ui, session.document().root());
                         }
                         Tab::Settings => self.show_settings(ui),
-                        Tab::TrackInspector => commands = self.track_inspector.show(ui, &target),
+                        Tab::TrackInspector => {
+                            commands = self.track_inspector.show(ui, &target, inspector)
+                        }
                         Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => {
                             let stage = match self.tab {
                                 Tab::Instruments => DeviceKind::Instrument,
@@ -1835,6 +1849,8 @@ fn sample_label(facts: ndms_import::SampleFacts) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod track_tests;
+
     use super::*;
     use ndms_media::Audio;
     use ndms_project::ProjectDocument;

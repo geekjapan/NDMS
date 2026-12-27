@@ -39,6 +39,7 @@ mod metronome;
 mod modulation;
 pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
 pub use ndms_transport::ClickAccent;
+pub mod system_usage;
 mod thread_clock;
 pub use thread_clock::thread_cpu_nanos;
 mod parallel;

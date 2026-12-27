@@ -4,9 +4,8 @@ pub(super) fn choices(slug: &str) -> &'static [&'static str] {
     match slug {
         "aurora" | "volt" => &["Filter 1", "Filter 2"],
         "twin" => &["Lower A", "Lower B", "Upper A", "Upper B"],
-        "bass" | "operator" | "sampler" | "mosaic" | "monolith" | "pentad" | "consort" => {
-            &["Filter"]
-        }
+        "synth" | "bass" | "operator" | "sampler" | "mosaic" | "monolith" | "pentad"
+        | "consort" => &["Filter"],
         _ => &[],
     }
 }
@@ -108,6 +107,12 @@ impl Filter {
                 "fil2reso",
                 [20.0, 18_000.0],
                 svf("fil2type", 4.0, 1, Some("fil2slope"), 1.94)?,
+            ),
+            ("synth", 0) => (
+                "cutoff",
+                "resonance",
+                [20.0, 18_000.0],
+                svf("filtype", 3.0, 0, None, 1.94)?,
             ),
             ("bass", 0) => (
                 "filfreq",

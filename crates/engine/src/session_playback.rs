@@ -485,13 +485,16 @@ impl Renderer {
             if native_chain {
                 next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
             }
-            if (same_external_route
+            if same_external_route
                 || keep_native_voices
                     && native_chain
-                    && next.instrument.continue_unchanged(&mut old.instrument))
-                && let (Some(next), Some(old)) = (&mut self.midi, &mut previous.midi)
+                    && next.instrument.continue_unchanged(&mut old.instrument)
             {
-                next.continue_track_notes(old, track);
+                // A later cable change chases already-sounding notes from the source wire.
+                std::mem::swap(&mut next.wire, &mut old.wire);
+                if let (Some(midi), Some(previous_midi)) = (&mut self.midi, &mut previous.midi) {
+                    midi.continue_track_notes(previous_midi, track);
+                }
             }
         }
     }
@@ -502,7 +505,7 @@ impl Renderer {
 
         if self.sample_rate != previous.sample_rate
             || self.tracks.len() != previous.tracks.len()
-            || previous.tracks.iter().any(|track| {
+            || self.tracks.iter().chain(&previous.tracks).any(|track| {
                 matches!(track, TrackSource::Instrument(source)
                 if !source.chain.is_native()
                     || !match &source.instrument {
@@ -549,6 +552,40 @@ impl Renderer {
         true
     }
 
+    /// A routing edit leaves the schedule intact. Arrangement playback from zero uses
+    /// indexed events, so there is no Session player to rebind or chase in that case.
+    pub fn continue_routing_from(&mut self, previous: &mut Self) -> bool {
+        use crate::rack::TrackInstrument;
+
+        if self.sample_rate != previous.sample_rate || self.tracks.len() != previous.tracks.len() {
+            return false;
+        }
+        let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) else {
+            return false;
+        };
+        if old.uses_player() {
+            if !self.continue_session_from(previous) {
+                return false;
+            }
+        } else {
+            // An indexed schedule has no note chase. Non-transferable voices need a seek.
+            if self.tracks.iter().chain(&previous.tracks).any(|track| {
+                matches!(track,TrackSource::Instrument(source)
+                if !source.chain.is_native() || match &source.instrument {
+                    TrackInstrument::Leaf(leaf) => !leaf.can_continue_midi_routing(),
+                    TrackInstrument::ExternalMidi(_) => false,
+                    instrument => !instrument.is_native(),
+                })
+            }) {
+                return false;
+            }
+            midi.continue_unchanged_schedule(old);
+            self.continue_playhead_from(previous);
+        }
+        self.continue_live_preview(previous);
+        true
+    }
+
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
         self.continue_session_rows(previous, None)
@@ -579,13 +616,17 @@ impl Renderer {
         if !midi.rebind_session(old_midi, inserted, resized_slot) {
             return false;
         }
+        self.continue_playhead_from(previous);
+        true
+    }
+
+    fn continue_playhead_from(&mut self, previous: &mut Self) {
         if self.sample_rate == previous.sample_rate {
             self.position = previous.position;
             self.loop_armed = previous.loop_armed;
             std::mem::swap(&mut self.metronome, &mut previous.metronome);
         }
         self.arrangement_running = previous.arrangement_running;
-        true
     }
 
     /// Resolve an Arrangement beat against this graph's prepared clock.

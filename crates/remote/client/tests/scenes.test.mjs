@@ -304,3 +304,30 @@ test('folded group summaries act on a single group target and share folding with
   app.sceneSlots.get('7:0').emit('click');
   assert.equal(app.sent.filter(message => message.t === 'launch').length, 1);
 });
+
+test('Scenes displays the pending take, grows its recording preview and removes an abandoned take', () => {
+  const app = client();
+  const slot = app.sceneSlots.get('5:1');
+  const grid = { t: 'ses', g: 4, n: 2 };
+  const state = state => app.receive({ ...grid, tr: [{ id: 5, c: [[3, 4, 0.25], [state, 0, 0]] }] });
+  const wire = { t: 'clips', g: 4, all: false };
+  const take = { id: 5, i: 1, nm: 'Synth 2', col: '#7BC4BA', rec: true, k: 'p' };
+  state(5);
+  app.receive({ ...wire, s: [{ ...take, p: [] }] });
+  assert.equal(slot.children[1].textContent, 'Rec');
+  assert.equal(slot.attributes['aria-label'], 'Synth 2 · Recording');
+  assert.equal(slot.querySelector('canvas'), undefined);
+
+  state(4);
+  app.receive({ ...wire, s: [{ ...take, p: [99] }] });
+  const canvas = slot.querySelector('canvas');
+  assert.deepEqual(canvas.pixels, [[0, 0, 39.68, 20]]);
+  app.receive({ ...wire, s: [{ ...take, p: [99, 50] }] });
+  assert.deepEqual(canvas.pixels.slice(1).map(([x]) => x), [0, 32]);
+
+  state(0);
+  app.receive({ ...wire, s: [{ id: 5, i: 1, k: 'x' }] });
+  assert.equal(slot.querySelector('canvas'), undefined);
+  assert.equal(slot.children[1].textContent, '');
+  assert.equal(slot.disabled, true);
+});

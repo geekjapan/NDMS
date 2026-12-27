@@ -2,10 +2,15 @@
 
 use eframe::egui::{self, Context, Event, InputState, Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 mod appearance;
 mod shortcuts;
+#[cfg(test)]
+mod user_theme_tests;
 use shortcuts::Slot;
 
 use crate::theme;
@@ -355,6 +360,15 @@ impl Language {
             "Smooth" => "滑らか",
             "Bars" => "バー",
             "Colour theme" => "配色テーマ",
+            "User themes" => "ユーザーテーマ",
+            "Reload themes" => "テーマを再読み込み",
+            "Theme files go in the Themes folder in NDMS’s data directory." => {
+                "テーマファイルは NDMS のデータディレクトリ内の Themes フォルダーに置きます。"
+            }
+            "Some theme files could not be loaded" => "読み込めなかったテーマファイルがあります",
+            "Using the built-in theme because this user theme is unavailable" => {
+                "ユーザーテーマを利用できないため、組み込みテーマを表示しています"
+            }
             "Dark" => "ダーク",
             "Light" => "ライト",
             "Follow system" => "システムに合わせる",
@@ -545,6 +559,12 @@ impl Language {
                 "ディスクストリーミング：供給不足 / 読み込みエラー"
             }
             "Lookahead cache: hits / misses" => "先読みキャッシュ：ヒット / ミス",
+            "Process CPU (one logical CPU)" => "プロセスの CPU 使用率（論理 CPU 1 基あたり）",
+            "Estimated system memory usage" => "システムメモリ使用量の推定値",
+            "Process resident memory" => "プロセスの常駐メモリ",
+            "Logical CPU usage" => "論理 CPU ごとの使用率",
+            "Physical core mapping unavailable" => "物理コアとの対応情報なし",
+            "Core" => "コア",
             "Unavailable" => "計測値なし",
             "Audio settings…" => "音声設定…",
             "Buffer size" => "バッファサイズ",
@@ -945,6 +965,10 @@ pub struct Preferences {
     pub(crate) last_seen_version: Option<String>,
     pub classic: bool,
     pub(crate) appearance: theme::Appearance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_dark_theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_light_theme: Option<String>,
     pub stream_wav: bool,
     pub(crate) record_version_history: bool,
     pub lookahead: bool,
@@ -984,6 +1008,8 @@ impl Default for Preferences {
             last_seen_version: None,
             classic: false,
             appearance: Default::default(),
+            user_dark_theme: None,
+            user_light_theme: None,
             stream_wav: false,
             record_version_history: true,
             lookahead: false,
@@ -1416,13 +1442,62 @@ pub struct Settings {
     appearance_editor: appearance::Editor,
     shortcut_editor: shortcuts::Editor,
     mcp_preview: Option<theme::SkinPreview>,
+    user_skin: Option<theme::SkinPreview>,
+    themes_root: Option<PathBuf>,
+    themes: theme::user::UserThemes,
 }
 
 impl Settings {
+    pub(crate) fn with_state_root(root: Option<&Path>) -> Self {
+        Self {
+            themes_root: root
+                .and_then(|root| std::path::absolute(root).ok())
+                .map(|root| root.join("Themes")),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
+        if (self.current.user_dark_theme.is_some() || self.current.user_light_theme.is_some())
+            && let Some(path) = &self.themes_root
+        {
+            self.themes = theme::user::UserThemes::scan(path);
+        }
+        self.render_appearance(ctx);
+    }
+
+    fn render_appearance(&mut self, ctx: &Context) {
+        self.user_skin = None;
+        let prefs = self.draft.as_ref().unwrap_or(&self.current);
+        theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
+        let catalog = self
+            .appearance_editor
+            .catalog()
+            .filter(|_| self.draft.is_some())
+            .unwrap_or(&self.themes);
+        let light = prefs
+            .appearance
+            .active(ctx.system_theme())
+            .is_some_and(theme::Palette::is_light);
+        let id = if light {
+            &prefs.user_light_theme
+        } else {
+            &prefs.user_dark_theme
+        };
+        if let Some(theme) = id.as_deref().and_then(|id| catalog.find(id, light)) {
+            self.user_skin = theme::SkinPreview::wear_user(
+                ctx,
+                ndms_mcp::AppearanceLook::from_classic(prefs.classic),
+                theme,
+                prefs.appearance.accent == theme::Accent::Orange,
+            );
+        }
+    }
+
     pub fn open(&mut self) {
         self.revert_mcp_theme();
         self.draft = Some(self.current.clone());
-        self.appearance_editor = appearance::Editor::default();
+        self.appearance_editor = appearance::Editor::new(self.themes_root.as_deref());
         self.shortcut_editor = shortcuts::Editor::default();
     }
 
@@ -1447,7 +1522,7 @@ impl Settings {
         }
         self.revert_mcp_theme();
         self.current.classic = look == ndms_mcp::AppearanceLook::Classic;
-        theme::apply_appearance(ctx, self.current.classic, self.current.appearance);
+        self.render_appearance(ctx);
         true
     }
 
@@ -1473,7 +1548,7 @@ impl Settings {
         self.mcp_preview = None;
     }
 
-    pub(crate) fn sync_os_appearance(&self, ctx: &Context) {
+    pub(crate) fn sync_os_appearance(&mut self, ctx: &Context) {
         let prefs = self.preview();
         if self.mcp_preview.is_none() && prefs.appearance.color_mode == theme::ColorMode::System {
             let light = prefs
@@ -1481,7 +1556,7 @@ impl Settings {
                 .active(ctx.system_theme())
                 .is_some_and(theme::Palette::is_light);
             if light != (ctx.theme() == egui::Theme::Light) {
-                theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
+                self.render_appearance(ctx);
             }
         }
     }
@@ -1501,7 +1576,12 @@ impl Settings {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        let before = (draft.classic, draft.appearance);
+        let before = (
+            draft.classic,
+            draft.appearance,
+            draft.user_dark_theme.clone(),
+            draft.user_light_theme.clone(),
+        );
         let mut apply = false;
         let mut cancel = false;
         let modal = egui::Modal::new("ndms.settings".into()).show(ctx, |ui| {
@@ -1566,7 +1646,7 @@ impl Settings {
             ui.horizontal(|ui| {
                 if ui.button(tr("Restore defaults")).clicked() {
                     *draft = Preferences::default();
-                    self.appearance_editor = appearance::Editor::default();
+                    self.appearance_editor.reset_accent();
                     self.shortcut_editor = shortcuts::Editor::default();
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
@@ -1578,9 +1658,11 @@ impl Settings {
                     .clicked();
             });
         });
-        if before != (draft.classic, draft.appearance) {
-            theme::apply_appearance(ctx, draft.classic, draft.appearance);
-        }
+        let changed = before.0 != draft.classic
+            || before.1 != draft.appearance
+            || before.2 != draft.user_dark_theme
+            || before.3 != draft.user_light_theme;
+        let refreshed = self.appearance_editor.take_refreshed();
         if !can_change_storage {
             draft.stream_wav = self.current.stream_wav;
             draft.lookahead = self.current.lookahead;
@@ -1593,9 +1675,18 @@ impl Settings {
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()
             };
+            if let Some(catalog) = self.appearance_editor.take_catalog() {
+                self.themes = catalog;
+            }
+            if changed || refreshed {
+                self.render_appearance(ctx);
+            }
         } else if cancel || modal.should_close() {
             self.draft = None;
-            theme::apply_appearance(ctx, self.current.classic, self.current.appearance);
+            self.appearance_editor.take_catalog();
+            self.render_appearance(ctx);
+        } else if changed || refreshed {
+            self.render_appearance(ctx);
         }
     }
 }

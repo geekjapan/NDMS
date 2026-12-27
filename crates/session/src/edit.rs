@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod consolidate;
+mod lilt;
 mod note_split;
 mod note_transform;
 mod pitch_expression;
@@ -720,6 +721,7 @@ impl<'a> Candidate<'a> {
             | SetBuiltinDeviceParameters { .. }
             | SetDeviceParameter { .. }
             | SetDeviceBypass { .. }
+            | SetDeviceFolded { .. }
             | SetTrackSidechain { .. }
             | SetDeviceSidechain { .. }
             | SetInstrumentSidechain { .. }
@@ -878,6 +880,12 @@ impl<'a> Candidate<'a> {
                 },
                 *replace_bend,
             )?,
+            SetNoteLiltBypass {
+                clip,
+                notes,
+                bypassed,
+            } => lilt::edit(self, *clip, notes, Some(*bypassed))?,
+            RemoveNoteLilt { clip, notes } => lilt::edit(self, *clip, notes, None)?,
             SetNoteExpression {
                 note,
                 dimension,
@@ -1604,6 +1612,10 @@ enum NoteEdit<'a> {
         settings: pitch_expression::ManualVibrato,
         curve: &'a Value,
     },
+    Lilt {
+        index: usize,
+        bypassed: Option<bool>,
+    },
     Resize {
         index: usize,
         length: f64,
@@ -1628,6 +1640,7 @@ impl NoteEdit<'_> {
             | Self::Split { index, .. }
             | Self::Delete { index }
             | Self::Vibrato { index, .. }
+            | Self::Lilt { index, .. }
             | Self::Resize { index, .. }
             | Self::Expression { index, .. } => Some(*index),
         }
@@ -1688,6 +1701,10 @@ impl NoteEdit<'_> {
                 curve,
             } => {
                 pitch_expression::store(&mut notes[index], settings, curve)?;
+                Ok(NoteIdentityChange::Keep)
+            }
+            Self::Lilt { index, bypassed } => {
+                lilt::apply(&mut notes[index], bypassed)?;
                 Ok(NoteIdentityChange::Keep)
             }
             Self::Resize {

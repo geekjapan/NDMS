@@ -46,11 +46,11 @@ pub(crate) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn piano(session: &'a ProjectSession, edit: u64, command: &'a Command) -> Self {
+    pub(super) fn piano(session: &'a ProjectSession, edit: u64, commands: &'a [Command]) -> Self {
         Self {
             session,
             edit: Edit::Piano(edit),
-            commands: std::slice::from_ref(command),
+            commands,
         }
     }
 
@@ -263,7 +263,7 @@ mod tests {
             .update(
                 &ctx,
                 Some(&mut control),
-                Some(Request::piano(&session, 1, &command)),
+                Some(Request::piano(&session, 1, std::slice::from_ref(&command))),
             )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -284,7 +284,7 @@ mod tests {
                 .update(
                     &ctx,
                     Some(&mut control),
-                    Some(Request::piano(&session, 2, &command)),
+                    Some(Request::piano(&session, 2, std::slice::from_ref(&command))),
                 )
                 .unwrap();
             audio.process(&mut samples);

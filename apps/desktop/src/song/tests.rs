@@ -69,6 +69,10 @@ fn disk_overview_matches_eager_bins_of_large_sparse_wav() {
     assert_eq!(disk.peaks, memory.peaks);
     assert_eq!(disk.peaks(8191, 8193), [-0.75, 0.5]);
     assert_eq!(disk.peaks(frames - 1, frames), [-0.625, 0.875]);
+    let overview = disk.smooth_statistics(0.0, frames as f64);
+    assert_eq!(overview, memory.smooth_statistics(0.0, frames as f64));
+    let expected_rms = (2.046875 / (2 * frames) as f64).sqrt() as f32;
+    assert!((overview[2] - expected_rms).abs() < 1e-9);
     assert!(Waveform::from_wav(&path, &AtomicBool::new(true)).is_err());
 
     let mut manifest = ProjectDocument::new().manifest().clone();

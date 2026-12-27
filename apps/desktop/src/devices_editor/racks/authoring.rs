@@ -23,17 +23,22 @@ pub(super) struct ConfirmRackEdit {
     track: TrackId,
     subject: String,
     verb: &'static str,
-    command: Command,
+    commands: Vec<Command>,
 }
 
 impl ConfirmRackEdit {
-    pub(super) fn remove(stamp: Stamp, track: TrackId, subject: String, command: Command) -> Self {
+    pub(super) fn remove(
+        stamp: Stamp,
+        track: TrackId,
+        subject: String,
+        commands: Vec<Command>,
+    ) -> Self {
         Self {
             stamp,
             track,
             subject,
             verb: "Remove",
-            command,
+            commands,
         }
     }
 
@@ -62,7 +67,7 @@ impl ConfirmRackEdit {
         });
         let (confirm, cancel) = dialog.inner;
         if confirm {
-            commands.push(self.command);
+            commands.extend(self.commands);
         } else if !cancel && !dialog.should_close() {
             return Some(self);
         }
@@ -178,7 +183,7 @@ impl<'a> RackEditor<'a> {
             track: self.track,
             subject,
             verb,
-            command: self.command(edit),
+            commands: vec![self.command(edit)],
         });
     }
 }
