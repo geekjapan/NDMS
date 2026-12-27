@@ -7,7 +7,7 @@ use ndms_project::{NoteSpanReader, NoteStartValue, NoteStarts, ProjectDocument};
 
 use crate::edit::{source_id, validate_span};
 use crate::identity::{ClipPosition, Identities, items};
-use crate::{Command, SessionError};
+use crate::{Command, NoteId, SessionError};
 
 #[derive(Debug)]
 pub(crate) enum Saved {
@@ -143,7 +143,7 @@ pub(crate) fn plan(
     let Command::MoveNote { note, .. } = commands.first()? else {
         return None;
     };
-    let (position, mut index) = ids.note_position(*note)?;
+    let (position, index) = ids.note_position(*note)?;
     let ClipPosition {
         track,
         index: clip_index,
@@ -153,42 +153,54 @@ pub(crate) fn plan(
     if !matches!(source_id(clip), Ok(None)) {
         return None;
     }
-    let notes = items(&clip["notes"]);
-    let geometry = document.cached_arrangement_midi_notes(track, clip_index);
     let ids = &ids.clip(position).notes;
-    let mut raw_spans = NoteSpanReader::default();
-    let mut values = Vec::with_capacity(commands.len());
-    let mut unchanged = Vec::new();
-    let mut ascending = true;
-    let mut previous = index;
-    for (step, command) in commands.iter().enumerate() {
-        let Command::MoveNote { note, start } = command else {
-            return None;
-        };
-        if step != 0 {
-            if ids.get(index + 1) == Some(note) {
-                index += 1;
-            } else {
-                let Ok(found) = ids.binary_search(note) else {
-                    return None;
-                };
-                index = found;
-            }
-            ascending &= index > previous;
-            previous = index;
-        }
-        // Defer errors to the general path if the batch might contain other command kinds.
-        let (before, length) = if let Some(geometry) = geometry {
+    let values = if let Some(geometry) = document.cached_arrangement_midi_notes(track, clip_index) {
+        plan_starts(ids, index, commands, |index| {
             let row = geometry.get(index)?;
-            (row.start, row.length?)
-        } else {
+            Some((row.start, row.length?))
+        })
+    } else {
+        let notes = items(&clip["notes"]);
+        let mut raw_spans = NoteSpanReader::default();
+        plan_starts(ids, index, commands, |index| {
             let note = notes.get(index)?;
             if !note.is_object() {
                 return None;
             }
             let (start, length) = raw_spans.read(note);
-            (start, length?)
+            Some((start, length?))
+        })
+    }?;
+    Some(PlannedStarts {
+        track,
+        clip: clip_index,
+        values,
+    })
+}
+
+fn plan_starts(
+    ids: &[NoteId],
+    mut next: usize,
+    commands: &[Command],
+    mut span: impl FnMut(usize) -> Option<(Option<f64>, f64)>,
+) -> Option<Vec<(usize, f64)>> {
+    let mut values = Vec::with_capacity(commands.len());
+    let mut unchanged = Vec::new();
+    let mut ascending = true;
+    for command in commands {
+        let Command::MoveNote { note, start } = command else {
+            return None;
         };
+        let index = if ids.get(next) == Some(note) {
+            next
+        } else {
+            let found = ids.binary_search(note).ok()?;
+            ascending &= found >= next;
+            found
+        };
+        next = index + 1;
+        // Defer errors to the general path if the batch might contain other command kinds.
+        let (before, length) = span(index)?;
         if validate_span(*start, length).is_err() {
             return None;
         }
@@ -212,9 +224,5 @@ pub(crate) fn plan(
             return None;
         }
     }
-    Some(PlannedStarts {
-        track,
-        clip: clip_index,
-        values,
-    })
+    Some(values)
 }

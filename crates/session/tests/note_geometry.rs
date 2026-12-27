@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_project::ProjectDocument;
-use ndms_session::{ClipKind, Command, ProjectSession};
+use ndms_session::{ClipKind, Command, ProjectSession, SessionError};
 use serde_json::{Value, json};
 
 fn fixture(notes: Value) -> (ProjectDocument, ProjectSession, ndms_session::ClipId) {
@@ -416,6 +416,33 @@ fn repeated_raw_lengths_do_not_hide_invalid_later_notes_in_a_batch() {
         session.undo(session.stamp()).unwrap();
         assert_eq!(raw_notes(session.document()), &notes);
         assert!(!session.is_dirty());
+    }
+}
+
+#[test]
+fn overflowing_move_batch_is_atomic_with_or_without_cached_geometry() {
+    let notes = json!([
+        {"pitch": 60, "start": 0.25, "length": 0.5},
+        {"pitch": 62, "start": 0.5, "length": f64::MAX}
+    ]);
+    for cache_geometry in [false, true] {
+        let (_, mut session, clip) = fixture(notes.clone());
+        if cache_geometry {
+            let geometry = session.document().arrangement_midi_notes(0, 0).unwrap();
+            assert_eq!(geometry[1].length, Some(f64::MAX));
+        }
+        let stamp = session.stamp();
+        let commands = [(0, 1.), (1, f64::MAX)].map(|(index, start)| Command::MoveNote {
+            note: session.note_id(clip, index).unwrap(),
+            start,
+        });
+        assert!(matches!(
+            session.apply(stamp, &commands),
+            Err(SessionError::InvalidEdit(_))
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(raw_notes(session.document()), &notes);
+        assert!(!session.is_dirty() && !session.can_undo());
     }
 }
 
