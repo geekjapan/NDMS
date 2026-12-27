@@ -31,7 +31,7 @@ build() {
 for kind in vst2 vst3; do
     cargo generate-lockfile --offline --manifest-path "$output_dir/$kind/Cargo.toml"
 done
-build "$output_dir/vst2/Cargo.toml" "$output_dir/target"
+build "$output_dir/vst2/Cargo.toml" "$output_dir/target" --features "$editor"
 build "$output_dir/vst3/Cargo.toml" "$output_dir/target" --features "$editor"
 gain="$output_dir/NDMS ゲイン.vst3"
 mkdir -p "$gain/Contents/$architecture-linux"

@@ -3,10 +3,8 @@
 let
   root = ../..;
   version = (builtins.fromTOML (builtins.readFile (root + "/apps/desktop/Cargo.toml"))).package.version;
-  runtimeLibraries = with pkgs; [
-    alsa-lib libGL libxkbcommon wayland
-    xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr
-  ];
+  x11 = with pkgs; [ libx11 libxcursor libxi libxrandr libxcb libxkbcommon ];
+  runtimeLibraries = with pkgs; [ alsa-lib libGL wayland ] ++ x11;
 in
 pkgs.rustPlatform.buildRustPackage {
   pname = "ndms";
@@ -16,7 +14,7 @@ pkgs.rustPlatform.buildRustPackage {
     filter = path: type: !(type == "directory" && builtins.elem (baseNameOf path) [ "target" ".orca" ".serena" ]);
   };
   cargoLock.lockFile = root + "/Cargo.lock";
-  nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
+  nativeBuildInputs = with pkgs; [ pkg-config patchelf python3 ];
   buildInputs = runtimeLibraries;
   cargoBuildFlags = [
     "-p" "ndms-cli"
@@ -29,15 +27,19 @@ pkgs.rustPlatform.buildRustPackage {
     for executable in ndms ndms-desktop ndms-plugin-host ndms-plugin-scan ndms-script-host; do
       test -x "$out/bin/$executable"
     done
-    wrapProgram "$out/bin/ndms-desktop" --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibraries}"
     mkdir -p "$out/share/ndms"
     cp LICENSE AUTHORS Cargo.lock "$out/share/ndms/"
-    mkdir -p "$out/share/ndms/notices/signalsmith"
-    (cd crates/clip/vendor && cp --parents README.md signalsmith-linear/LICENSE.txt \
-      signalsmith-stretch/LICENSE.txt "$out/share/ndms/notices/signalsmith/")
+    python3 -B tools/package/inventory.py "${pkgs.stdenv.hostPlatform.rust.rustcTarget}" "$out/share/ndms"
     install -Dm644 packaging/linux/io.github.geekjapan.ndms.desktop \
       "$out/share/applications/io.github.geekjapan.ndms.desktop"
     install -Dm644 packaging/linux/ndms.svg "$out/share/icons/hicolor/scalable/apps/ndms.svg"
+  '';
+  # Plug-ins loaded by the isolated workers also need an inherited X11 search path.
+  postFixup = ''
+    patchelf --add-rpath "${pkgs.lib.makeLibraryPath runtimeLibraries}" "$out/bin/ndms-desktop"
+    for worker in ndms-plugin-host ndms-plugin-scan; do
+      patchelf --force-rpath --add-rpath "${pkgs.lib.makeLibraryPath x11}" "$out/bin/$worker"
+    done
   '';
   meta = {
     description = "NDMS digital audio workstation";

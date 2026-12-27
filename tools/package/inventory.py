@@ -185,3 +185,22 @@ def dependency_files(package, resources):
         "embedded_font_candidates": assets,
         "notice_review": "REVIEW REQUIRED" if files else "NO NOTICE FILE IN CARGO SOURCE",
     }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Collect notices for a local package build")
+    parser.add_argument("target")
+    parser.add_argument("resources", type=Path)
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[2]
+    manifest = {
+        "target": args.target,
+        "cargo_lock_sha256": sha256(repo / "Cargo.lock"),
+        "cargo_normal_and_build_dependencies": collect(repo, args.target, args.resources),
+        "vendored_native_notices": collect_vendored_notices(repo, args.resources),
+    }
+    (args.resources / "notices.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )

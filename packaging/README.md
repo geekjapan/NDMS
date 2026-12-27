@@ -68,12 +68,16 @@ python3 -B -m unittest discover -s tools/package -v
 
 ## Nix
 
-対象に対応する固定版の Nixpkgs を用意し、必要な Rust の版を確認する。ビルド結果には 5 本の実行ファイルとデスクトップエントリーを配置する。開発シェルは同じネイティブライブラリを使う。依存告知の全件確認と各 Linux CPU でのビルド、起動は別途記録する。[Nixpkgs の Rust パッケージ手順](https://nixos.org/manual/nixpkgs/stable/#rust)
+Linux の x86_64 または aarch64 に対応した Nixpkgs を指定する。検証に使ったリビジョンは `ff8c1669a92f2e940794464130164ea73ed8c9a6`。`bin/` に実行ファイル 5 本、`share/ndms/` にライセンス、著者、`Cargo.lock`、依存一覧 `notices.json` と取得できた告知を配置する。デスクトップエントリーとアイコンも同梱する。開発シェルは同じネイティブライブラリを使う。[Nixpkgs の Rust パッケージ手順](https://nixos.org/manual/nixpkgs/stable/#rust)
 
 ```sh
 nix-build packaging/nix/default.nix -I nixpkgs=/path/to/pinned/nixpkgs -o /path/to/local/ndms-result
 nix-shell packaging/nix/shell.nix -I nixpkgs=/path/to/pinned/nixpkgs
 ```
+
+画面の表示にはホスト側の OpenGL ドライバーも必要。NixOS では `/run/opengl-driver` を確認する。隔離した Xvfb での検証では、同じ Nixpkgs の Mesa をこの場所で参照し、ソフトウェア描画を使った。プラグインホストとスキャナーは環境変数を消去するため、X11 と XCB の検索パスを実行ファイルの RPATH に含めている。
+
+`nix-build` の出力はローカルのインストール用で、パッケージの署名、更新、切り戻し、告知の内容確認は行わない。
 
 ## 配布判定に必要な証拠
 
