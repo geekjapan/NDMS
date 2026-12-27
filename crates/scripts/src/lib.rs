@@ -14,6 +14,8 @@ mod process;
 #[doc(hidden)]
 pub use process::windows::serve_windows_worker;
 mod project_view;
+mod rack;
+mod rhythm;
 mod sections;
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
@@ -405,6 +407,9 @@ impl ScriptHost {
         }
         let mut ids = Vec::with_capacity(count);
         let mut views = Vec::with_capacity(count);
+        let mut racks = std::collections::BTreeMap::new();
+        let mut rhythms = std::collections::BTreeMap::new();
+        let mut rhythm_budget = rhythm::MAX_RHYTHM_TRACKS;
         let mut twins = std::collections::BTreeMap::new();
         let mut twin_budget = twin::MAX_TWIN_TRACKS;
         let mut device_budget = project_view::MAX_DEVICES;
@@ -442,11 +447,24 @@ impl ScriptHost {
                     twins.insert(public_id, snapshot.into());
                 }
             }
+            if let Some(rack) = rack::RackKind::capture(track) {
+                racks.insert(public_id, rack);
+            }
+            if rhythm_budget > 0
+                && track["type"].as_u64() == Some(1)
+                && track["instrument"]["kind"].as_u64() == Some(12)
+                && (track["instrument"]["pluginId"].is_null()
+                    || track["instrument"]["pluginId"].as_str() == Some(""))
+            {
+                rhythm_budget -= 1;
+                if let Ok(snapshot) = session.script_rhythm_pattern(id) {
+                    rhythms.insert(public_id, snapshot.into());
+                }
+            }
             views.push(view);
         }
         let arrangement = Arrangement::capture(
-            &session.document().manifest()["sceneCount"],
-            &session.document().manifest()["sections"],
+            session.document().manifest(),
             views
                 .iter()
                 .zip(tracks.into_iter().flatten())
@@ -485,7 +503,9 @@ impl ScriptHost {
                     tempo_automated: session.tempo_automated(),
                     key: session.document().project_key(),
                     master_devices,
+                    racks,
                     twins,
+                    rhythms,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     tempo_override_requested: false,
@@ -582,13 +602,45 @@ impl ScriptHost {
                 if validate_clip_edits {
                     arrangement.add_track(public_id, kind);
                 }
+            } else if let wire::Edit::GroupTracks { track_ids } = &edit {
+                let (public_id, reservation) = reserved
+                    .next()
+                    .ok_or(ScriptError::Input("group creation exceeds its limit"))?;
+                track_order::TrackOrder::group(
+                    &mut project,
+                    &mut arrangement,
+                    track_ids,
+                    public_id,
+                )
+                .map_err(ScriptError::Input)?;
+                let tracks = track_ids
+                    .iter()
+                    .map(|&id| track_order::resolve_track(&ids, id))
+                    .collect::<Result<_, _>>()?;
+                ids.push((public_id, reservation.id()));
+                commands.push(Command::GroupReservedTracks {
+                    reservation,
+                    tracks,
+                });
             } else if let Some(order) =
                 track_order::TrackOrder::stage(&mut project, &mut arrangement, &edit)
                     .map_err(ScriptError::Input)?
             {
                 order.append_commands(&ids, &mut commands)?;
+            } else if let Some((track_id, edit)) =
+                edit.rack_edit(&project).map_err(ScriptError::Input)?
+            {
+                commands.push(Command::EditTrackRack {
+                    track: track_order::resolve_track(&ids, track_id)?,
+                    edit,
+                });
             } else {
                 match &mut edit {
+                    wire::Edit::Rhythm { track_id, edit } => {
+                        project
+                            .stage_rhythm(*track_id, edit)
+                            .map_err(ScriptError::Input)?;
+                    }
                     wire::Edit::Twin { track_id, edit } => {
                         match project
                             .stage_twin(&mut arrangement, *track_id, edit)
@@ -615,6 +667,9 @@ impl ScriptHost {
                         }
                     }
                     wire::Edit::SetDeviceParams { device, .. } => {
+                        project
+                            .stage_rhythm_raw_parameters(*device)
+                            .map_err(ScriptError::Input)?;
                         project
                             .stage_twin_raw_parameters(*device)
                             .map_err(ScriptError::Input)?;

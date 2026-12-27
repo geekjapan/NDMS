@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getProjectKey, getTrackFlag, getSections, getAutomation}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getSections, getAutomation}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
@@ -54,6 +54,7 @@
   nota.describe_device = args => getDeviceParameters('describe_device', args);
   nota.get_device_state = args => getDeviceParameters('get_device_state', args);
   nota.get_twin_pattern = getTwinPattern;
+  nota.get_rhythm = getRhythm;
   nota.list_midi_fx = args => getDeviceList(args, true);
   nota.list_instrument_kinds = args => reference('list_instrument_kinds', args ?? {});
   nota.list_factory_presets = args => reference('list_factory_presets', args ?? {});
@@ -62,6 +63,7 @@
   nota.list_automation = args => getAutomation(args, false);
   nota.get_automation_points = args => getAutomation(args, true);
   nota.get_clip_notes = args => getClipData(args, false);
+  nota.get_session = () => getSession();
   nota.get_session_notes = getSessionNotes;
   nota.get_clip_controllers = args => getClipData(args, true);
   nota.list = () => {

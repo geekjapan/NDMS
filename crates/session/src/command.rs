@@ -426,6 +426,11 @@ pub enum Command {
     GroupTracks {
         tracks: Vec<TrackId>,
     },
+    #[serde(skip)]
+    GroupReservedTracks {
+        reservation: TrackReservation,
+        tracks: Vec<TrackId>,
+    },
     DeleteTrack {
         track: TrackId,
     },
@@ -878,7 +883,7 @@ pub enum Command {
         rack: DeviceId,
         edit: crate::RackEdit,
     },
-    EditTrackDrumRack {
+    EditTrackRack {
         track: TrackId,
         edit: crate::RackEdit,
     },

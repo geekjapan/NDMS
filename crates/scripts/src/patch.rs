@@ -254,23 +254,40 @@ impl<'a> Graph<'a> {
                         .ok_or_else(|| invalid(id, "unsupported action"))?;
                     let fields = operation_fields(operation)
                         .ok_or_else(|| invalid(id, "unknown operation"))?;
+                    let rhythm_edit = crate::rhythm::is_edit(operation);
+                    if block
+                        .params
+                        .keys()
+                        .any(|field| !fields.contains(&field.as_str()))
+                    {
+                        return Err(invalid(id, "unknown operation argument"));
+                    }
                     let destructive = DESTROY_OPERATIONS
                         .iter()
                         .any(|(name, _)| *name == operation);
                     self.destructive |= destructive;
                     if self.block(event)?.kind != "event.run" {
                         let issue = match operation {
+                            _ if rhythm_edit => Some("Rhythm edits require an On run block"),
                             _ if destructive => Some("destructive edits require an On run block"),
                             "add_audio_track"
                             | "add_instrument_track"
                             | "add_return_track"
-                            | "add_group_track" => Some("track creation requires an On run block"),
+                            | "add_group_track"
+                            | "group_tracks" => Some("track creation requires an On run block"),
                             "set_twin_pattern"
                             | "twin_pattern_to_clip"
                             | "set_twin_route"
                             | "copy_twin_side"
                             | "copy_twin_part"
                             | "set_twin_morph_side" => Some("Twin edits require an On run block"),
+                            "set_chain_mix"
+                            | "set_chain_name"
+                            | "set_chain_trigger_note"
+                            | "set_chain_zone"
+                            | "set_rack_glide"
+                            | "set_rack_mono"
+                            | "set_rack_volume" => Some("rack edits require an On run block"),
                             "set_pad_choke" | "set_pad_tune" | "set_pad_decay"
                             | "set_kit_swing" | "set_kit_humanize" => {
                                 Some("drum kit edits require an On run block")
@@ -303,11 +320,14 @@ impl<'a> Graph<'a> {
                         {
                             if matches!(
                                 (operation, *field),
-                                ("get_twin_pattern", "pattern")
+                                ("get_rhythm", "bank")
+                                    | ("set_rhythm_step", "velocity" | "accent")
+                                    | ("get_twin_pattern", "pattern")
                                     | ("set_twin_pattern", "pattern" | "play")
                                     | ("twin_pattern_to_clip", "pattern" | "startBar")
                                     | ("copy_twin_side" | "set_twin_morph_side", "part")
                                     | ("add_session_midi_clip", "lengthBeats")
+                                    | ("copy_session_slot", "move")
                                     | ("set_session_slot_take_length", "bars" | "beats")
                                     | (
                                         "set_session_slot_landing_rule",

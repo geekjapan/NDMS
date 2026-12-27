@@ -48,7 +48,7 @@ mod recording;
 mod routing;
 mod section_edit;
 pub use section_edit::slice_session_audio;
-mod session_scenes;
+pub mod session_scenes;
 mod session_slots;
 pub use session_slots::warped_audio_length;
 mod studio;
@@ -66,7 +66,7 @@ pub use command::{
 pub use device::preset;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
-    RhythmState, RhythmStep,
+    RhythmState, RhythmStep, ScriptRhythmPattern,
 };
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
@@ -391,6 +391,16 @@ impl ProjectSession {
         read_rhythm(self.document(), track)
     }
 
+    pub fn script_rhythm_pattern(
+        &self,
+        track: TrackId,
+    ) -> Result<ScriptRhythmPattern, SessionError> {
+        let track = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        device::rhythm::script_pattern(self.document(), rhythm_instrument(self.document(), track)?)
+    }
+
     /// Returns the validated authoring receipt without opening audio files.
     /// When reopened, format and content key are checked against the stored receipt.
     pub fn sample_instrument_info(
@@ -579,7 +589,8 @@ impl ProjectSession {
         let mut reserved = std::collections::HashSet::new();
         for command in commands {
             if let Command::CreateReservedTrack { reservation, .. }
-            | Command::CreateReservedInstrumentTrack { reservation, .. } = command
+            | Command::CreateReservedInstrumentTrack { reservation, .. }
+            | Command::GroupReservedTracks { reservation, .. } = command
             {
                 self.check_stamp(reservation.stamp)?;
                 if !reserved.insert(reservation.id()) {

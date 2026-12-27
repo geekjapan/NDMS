@@ -27,6 +27,8 @@ pub(crate) struct ProjectView {
     pub tempo_automated: bool,
     pub key: Option<ndms_project::ProjectKey>,
     pub master_devices: DeviceChain,
+    pub racks: std::collections::BTreeMap<u32, crate::rack::RackKind>,
+    pub rhythms: std::collections::BTreeMap<u32, crate::rhythm::RhythmTrack>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,
@@ -417,6 +419,7 @@ impl ProjectView {
         &mut self,
         device: DeviceAddress,
     ) -> Result<ndms_mcp::ScriptDeviceParameters, String> {
+        self.check_rhythm_raw_parameters(device)?;
         self.check_twin_raw_parameters(device)?;
         self.parameter_device_mut(device)?
             .parameter_view(device.chain)
@@ -427,6 +430,7 @@ impl ProjectView {
         address: DeviceAddress,
         raw: &mut Value,
     ) -> Result<Value, String> {
+        self.stage_rhythm_raw_parameters(address)?;
         self.stage_twin_raw_parameters(address)?;
         let live = self.transport.playing;
         let device = self.parameter_device_mut(address)?;
@@ -563,20 +567,27 @@ impl ProjectView {
         };
         self.automation.add_track(id);
         let instrument_node = instrument.map(|kind| serde_json::json!({"kind":kind}));
-        let mut track = Track::new(
-            id,
-            &serde_json::json!({
-                "name": name,
-                "type": kind,
-                "returnIndex": return_index,
-                "instrument": instrument_node,
-            }),
-        );
+        let row = serde_json::json!({
+            "name": name,
+            "type": kind,
+            "returnIndex": return_index,
+            "instrument": instrument_node,
+        });
+        let mut track = Track::new(id, &row);
+        if let Some(rack) = crate::rack::RackKind::capture(&row) {
+            self.racks.insert(id, rack);
+        }
         if let Some(node) = instrument_node {
             let mut instrument = Device::capture(&node, "kind");
             instrument.parameters =
                 DeviceKind::Instrument.builtin_parameter_defaults(instrument.kind);
             track.parameter_instrument = Some(instrument);
+        }
+        if instrument == Some(12) && self.rhythms.len() < crate::rhythm::MAX_RHYTHM_TRACKS {
+            self.rhythms.insert(
+                id,
+                ndms_session::ScriptRhythmPattern::for_new_instrument().into(),
+            );
         }
         if track.is_builtin_twin()
             && self.twins.len() < crate::twin::MAX_TWIN_TRACKS

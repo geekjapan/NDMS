@@ -1077,7 +1077,7 @@ pub(crate) fn read_native_state_from(
     read_native_state_with_limit(document, instrument, 128 * 1024 * 1024)
 }
 
-fn read_native_state_with_limit(
+pub(crate) fn read_native_state_with_limit(
     document: &ndms_project::ProjectDocument,
     instrument: &Value,
     max_state_bytes: u64,

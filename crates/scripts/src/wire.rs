@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ndms_session::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, BuiltinDeviceEdit, Command,
-    DeviceKind, RackEdit, SessionLandingRule, SessionNote, SessionScenePatch, SessionSlotPatch,
+    DeviceKind, SessionLandingRule, SessionNote, SessionScenePatch, SessionSlotPatch,
     SessionTakeLength, SessionTimeSignature, TrackId, TrackKind,
 };
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,10 @@ pub(crate) struct DeviceAddress {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    Rhythm {
+        track_id: u32,
+        edit: ndms_session::RhythmEdit,
+    },
     Twin {
         track_id: u32,
         edit: ndms_session::twin::TwinEdit,
@@ -95,6 +99,42 @@ pub(crate) enum Edit {
         kind: u32,
     },
     AddReturnTrack {},
+    SetChainMix {
+        track_id: u32,
+        chain: usize,
+        field: String,
+        value: f64,
+    },
+    SetChainName {
+        track_id: u32,
+        chain: usize,
+        name: String,
+    },
+    SetChainTriggerNote {
+        track_id: u32,
+        chain: usize,
+        note: u8,
+    },
+    SetChainZone {
+        track_id: u32,
+        chain: usize,
+        key_lo: u8,
+        key_hi: u8,
+        vel_lo: u8,
+        vel_hi: u8,
+    },
+    SetRackGlide {
+        track_id: u32,
+        value: f64,
+    },
+    SetRackMono {
+        track_id: u32,
+        on: bool,
+    },
+    SetRackVolume {
+        track_id: u32,
+        value: f64,
+    },
     SetPadChoke {
         track_id: u32,
         chain: usize,
@@ -119,6 +159,9 @@ pub(crate) enum Edit {
         value: f64,
     },
     AddGroupTrack {},
+    GroupTracks {
+        track_ids: Vec<u32>,
+    },
     MoveTrack {
         track_id: i64,
         to_index: i32,
@@ -300,6 +343,18 @@ pub(crate) enum Edit {
         #[serde(default = "default_slot_length")]
         length_beats: f64,
     },
+    ClearSessionSlot {
+        track_id: u32,
+        scene: usize,
+    },
+    CopySessionSlot {
+        src_track_id: u32,
+        src_scene: usize,
+        dst_track_id: u32,
+        dst_scene: usize,
+        #[serde(default, rename = "move")]
+        move_slot: bool,
+    },
     SetSessionSlotLength {
         track_id: u32,
         scene: usize,
@@ -404,12 +459,12 @@ pub(crate) struct SessionClipEdit {
 }
 
 impl SessionClipEdit {
-    fn settings(self) -> Result<SessionSlotPatch, ScriptError> {
+    pub(crate) fn settings(&self) -> Result<SessionSlotPatch, ScriptError> {
         const LAUNCH: [&str; 4] = ["trigger", "gate", "toggle", "repeat"];
         const FOLLOW: [&str; 10] = [
             "none", "stop", "again", "previous", "next", "first", "last", "any", "other", "jump",
         ];
-        let choice = |input: Option<String>, choices: &[&str], error| {
+        let choice = |input: Option<&str>, choices: &[&str], error| {
             input
                 .map(|input| {
                     choices
@@ -422,10 +477,10 @@ impl SessionClipEdit {
         };
         let chance = |value: i32| value.clamp(0, 100) as u8;
         Ok(SessionSlotPatch {
-            name: self.name,
+            name: self.name.clone(),
             color: self.color,
             launch_mode: choice(
-                self.launch_mode,
+                self.launch_mode.as_deref(),
                 &LAUNCH,
                 "invalid session clip launch mode",
             )?,
@@ -433,8 +488,16 @@ impl SessionClipEdit {
             legato: self.legato,
             loop_enabled: self.loop_enabled,
             velocity_amount: self.velocity_amount.map(|value| value.clamp(0., 1.)),
-            follow_a: choice(self.follow_a, &FOLLOW, "invalid session clip follow action")?,
-            follow_b: choice(self.follow_b, &FOLLOW, "invalid session clip follow action")?,
+            follow_a: choice(
+                self.follow_a.as_deref(),
+                &FOLLOW,
+                "invalid session clip follow action",
+            )?,
+            follow_b: choice(
+                self.follow_b.as_deref(),
+                &FOLLOW,
+                "invalid session clip follow action",
+            )?,
             chance_a: self.chance_a.map(chance),
             chance_b: self.chance_b.map(chance),
             follow_beats: self.follow_beats.map(|value| value.max(0.)),
@@ -456,15 +519,51 @@ pub(crate) struct SessionSceneEdit {
 }
 
 impl SessionSceneEdit {
-    fn settings(self) -> Result<SessionScenePatch, ScriptError> {
+    pub(crate) fn settings(&self) -> Result<SessionScenePatch, ScriptError> {
         Ok(SessionScenePatch {
-            name: self.name,
+            name: self.name.clone(),
             color: self.color,
             tempo: self.tempo.map(|tempo| tempo.max(0.)),
             signature: self.signature.as_deref().map(scene_signature).transpose()?,
             follow_next_after_beats: self.follow_next_after_beats.map(|beats| beats.max(0.)),
         })
     }
+}
+
+pub(crate) fn session_take_length(
+    mode: &str,
+    bars: i32,
+    beats: i32,
+) -> Result<SessionTakeLength, ScriptError> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "global" => Ok(SessionTakeLength::Global),
+        "open" => Ok(SessionTakeLength::Open),
+        "fixed" => Ok(SessionTakeLength::Fixed {
+            bars: u8::try_from(bars).map_err(|_| ScriptError::Input("invalid bars"))?,
+            beats: u8::try_from(beats).map_err(|_| ScriptError::Input("invalid beats"))?,
+        }),
+        _ => Err(ScriptError::Input("choose global, open or fixed")),
+    }
+}
+
+pub(crate) fn session_landing_rule(
+    action: &str,
+    target_scene: i32,
+    quant_beats: f64,
+) -> Result<SessionLandingRule, ScriptError> {
+    if !quant_beats.is_finite() || quant_beats > 32.0 {
+        return Err(ScriptError::Input("invalid landing quantization"));
+    }
+    Ok(match action.trim().to_ascii_lowercase().as_str() {
+        "off" => SessionLandingRule::Off,
+        "next_scene" => SessionLandingRule::NextScene { quant_beats },
+        "scene" => SessionLandingRule::Scene {
+            target: usize::try_from(target_scene)
+                .map_err(|_| ScriptError::Input("invalid target scene"))?,
+            quant_beats,
+        },
+        _ => return Err(ScriptError::Input("choose off, next_scene or scene")),
+    })
 }
 
 fn scene_signature(wire: &str) -> Result<SessionTimeSignature, ScriptError> {
@@ -506,6 +605,15 @@ fn negative_one() -> i64 {
 }
 
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
+    ("select_rhythm_bank", &["trackId", "bank"]),
+    ("select_rhythm_voice", &["trackId", "voice"]),
+    ("copy_rhythm_bank", &["trackId", "from", "to"]),
+    (
+        "set_rhythm_step",
+        &["trackId", "voice", "step", "on", "velocity", "accent"],
+    ),
+    ("set_rhythm_row", &["trackId", "voice", "onSteps"]),
+    ("set_rhythm_pattern", &["trackId", "rows"]),
     ("set_twin_pattern", &["trackId", "rows", "pattern", "play"]),
     ("twin_pattern_to_clip", &["trackId", "pattern", "startBar"]),
     (
@@ -530,12 +638,23 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_audio_track", &[]),
     ("add_instrument_track", &["kind"]),
     ("add_return_track", &[]),
+    ("set_chain_mix", &["trackId", "chain", "field", "value"]),
+    ("set_chain_name", &["trackId", "chain", "name"]),
+    ("set_chain_trigger_note", &["trackId", "chain", "note"]),
+    (
+        "set_chain_zone",
+        &["trackId", "chain", "keyLo", "keyHi", "velLo", "velHi"],
+    ),
+    ("set_rack_glide", &["trackId", "value"]),
+    ("set_rack_mono", &["trackId", "on"]),
+    ("set_rack_volume", &["trackId", "value"]),
     ("set_pad_choke", &["trackId", "chain", "group"]),
     ("set_pad_tune", &["trackId", "chain", "semitones"]),
     ("set_pad_decay", &["trackId", "chain", "value"]),
     ("set_kit_swing", &["trackId", "value"]),
     ("set_kit_humanize", &["trackId", "value"]),
     ("add_group_track", &[]),
+    ("group_tracks", &["trackIds"]),
     ("move_track", &["trackId", "toIndex"]),
     ("ungroup", &["groupId"]),
     ("rename_track", &["trackId", "name"]),
@@ -647,6 +766,8 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("clear_rhythm_bank", &["trackId", "bank"]),
+    ("clear_rhythm_voice", &["trackId", "voice"]),
     ("remove_track", &["trackId"]),
     ("remove_device", &["trackId", "deviceIndex"]),
     ("remove_automation_lane", &["trackId", "laneIndex"]),
@@ -655,10 +776,16 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
     ("delete_section_with_content", &["index"]),
     ("clear_notes", &["trackId", "clipIndex"]),
     ("set_session_notes", &["trackId", "scene", "notes"]),
+    ("clear_session_slot", &["trackId", "scene"]),
+    (
+        "copy_session_slot",
+        &["srcTrackId", "srcScene", "dstTrackId", "dstScene", "move"],
+    ),
     ("delete_scene", &["scene"]),
 ];
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("get_rhythm", &["trackId", "bank"]),
     ("get_twin_pattern", &["trackId", "pattern"]),
     ("get_theme_catalogue", &[]),
     ("validate_theme", &["theme"]),
@@ -699,6 +826,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_send", &["trackId", "bus"]),
     ("get_clip_notes", &["trackId", "clipIndex"]),
     ("get_session_notes", &["trackId", "scene"]),
+    ("get_session", &[]),
     ("get_clip_controllers", &["trackId", "clipIndex"]),
     ("list_automation", &["trackId"]),
     ("get_automation_points", &["trackId", "laneIndex"]),
@@ -718,8 +846,18 @@ impl Edit {
         Some(match self {
             Self::DeleteSectionWithContent { .. } => "delete_section_with_content",
             Self::ClearNotes { .. } => "clear_notes",
+            Self::Rhythm {
+                edit: ndms_session::RhythmEdit::ClearBank { .. },
+                ..
+            } => "clear_rhythm_bank",
+            Self::Rhythm {
+                edit: ndms_session::RhythmEdit::ClearVoice { .. },
+                ..
+            } => "clear_rhythm_voice",
             Self::SetClipNotes { .. } => "set_clip_notes",
             Self::SetSessionNotes { .. } => "set_session_notes",
+            Self::ClearSessionSlot { .. } => "clear_session_slot",
+            Self::CopySessionSlot { .. } => "copy_session_slot",
             Self::RemoveTrack { .. } => "remove_track",
             Self::DeleteScene { .. } => "delete_scene",
             Self::RemoveDevice { .. } => "remove_device",
@@ -733,6 +871,13 @@ impl Edit {
         matches!(
             self,
             Self::AddSessionMidiClip { .. }
+                | Self::SetChainMix { .. }
+                | Self::SetChainName { .. }
+                | Self::SetChainTriggerNote { .. }
+                | Self::SetChainZone { .. }
+                | Self::SetRackGlide { .. }
+                | Self::SetRackMono { .. }
+                | Self::SetRackVolume { .. }
                 | Self::SetPadChoke { .. }
                 | Self::SetPadTune { .. }
                 | Self::SetPadDecay { .. }
@@ -761,11 +906,13 @@ impl Edit {
                 | Self::SetMetronome { .. }
                 | Self::SetMasterVolume { .. }
                 | Self::SetMasterPan { .. }
+                | Self::GroupTracks { .. }
                 | Self::MoveTrack { .. }
                 | Self::Ungroup { .. }
                 | Self::SetTrackGroup { .. }
                 | Self::SetPianoFold { .. }
                 | Self::SetGroupLink { .. }
+                | Self::Rhythm { .. }
                 | Self::Twin { .. }
                 | Self::SetDeviceParams { .. }
                 | Self::AddDevice { .. }
@@ -905,53 +1052,6 @@ impl Edit {
         })
     }
 
-    pub(crate) fn drum_rack_edit(&self) -> Option<(u32, RackEdit)> {
-        let pad = |chain, choke, tune, decay| RackEdit::SetChainPad {
-            chain,
-            choke,
-            tune,
-            decay,
-        };
-        Some(match *self {
-            Self::SetPadChoke {
-                track_id,
-                chain,
-                group,
-            } => (
-                track_id,
-                pad(chain, Some(group.clamp(0, 8) as u8), None, None),
-            ),
-            Self::SetPadTune {
-                track_id,
-                chain,
-                semitones,
-            } => (
-                track_id,
-                pad(chain, None, Some(semitones.clamp(-48, 48) as i16), None),
-            ),
-            Self::SetPadDecay {
-                track_id,
-                chain,
-                value,
-            } => (track_id, pad(chain, None, None, Some(value.clamp(0., 1.)))),
-            Self::SetKitSwing { track_id, value } => (
-                track_id,
-                RackEdit::SetKitTiming {
-                    swing: Some(value.clamp(0., 1.)),
-                    humanize: None,
-                },
-            ),
-            Self::SetKitHumanize { track_id, value } => (
-                track_id,
-                RackEdit::SetKitTiming {
-                    swing: None,
-                    humanize: Some(value.clamp(0., 1.)),
-                },
-            ),
-            _ => return None,
-        })
-    }
-
     pub fn command(self, ids: &[(u32, TrackId)]) -> Result<Command, ScriptError> {
         let track = |id| {
             ids.iter()
@@ -959,12 +1059,6 @@ impl Edit {
                 .map(|(_, track)| *track)
                 .ok_or(ScriptError::Input("unknown trackId"))
         };
-        if let Some((track_id, edit)) = self.drum_rack_edit() {
-            return Ok(Command::EditTrackDrumRack {
-                track: track(track_id)?,
-                edit,
-            });
-        }
         if let Some((track_id, action)) = self.device_edit() {
             return Ok(Command::EditBuiltinDevice {
                 track: track(track_id)?,
@@ -983,6 +1077,10 @@ impl Edit {
             | Self::AddInstrumentParamAutomation { .. }
             | Self::RemoveAutomationLane { .. }
             | Self::SetAutomationPoints { .. } => unreachable!("handled automation edit"),
+            Self::Rhythm { track_id, edit } => Command::EditRhythm {
+                track: track(track_id)?,
+                edit,
+            },
             Self::Twin { track_id, edit } => Command::EditTwin {
                 track: track(track_id)?,
                 edit,
@@ -1006,16 +1104,24 @@ impl Edit {
             Self::AddAudioTrack {}
             | Self::AddInstrumentTrack { .. }
             | Self::AddReturnTrack {}
-            | Self::AddGroupTrack {} => {
+            | Self::AddGroupTrack {}
+            | Self::GroupTracks { .. } => {
                 return Err(ScriptError::Input(
                     "track creation requires a reserved identity",
                 ));
             }
-            Self::SetPadChoke { .. }
+            Self::SetChainMix { .. }
+            | Self::SetChainName { .. }
+            | Self::SetChainTriggerNote { .. }
+            | Self::SetChainZone { .. }
+            | Self::SetRackGlide { .. }
+            | Self::SetRackMono { .. }
+            | Self::SetRackVolume { .. }
+            | Self::SetPadChoke { .. }
             | Self::SetPadTune { .. }
             | Self::SetPadDecay { .. }
             | Self::SetKitSwing { .. }
-            | Self::SetKitHumanize { .. } => unreachable!("handled Drum Rack edit"),
+            | Self::SetKitHumanize { .. } => unreachable!("handled track rack edit"),
             Self::RenameTrack { track_id, name } => Command::RenameTrack {
                 track: track(track_id)?,
                 name,
@@ -1166,6 +1272,23 @@ impl Edit {
                 scene,
                 length_beats: length_beats.max(0.25),
             },
+            Self::ClearSessionSlot { track_id, scene } => Command::ClearSessionSlot {
+                track: track(track_id)?,
+                scene,
+            },
+            Self::CopySessionSlot {
+                src_track_id,
+                src_scene,
+                dst_track_id,
+                dst_scene,
+                move_slot,
+            } => Command::CopySessionSlot {
+                source_track: track(src_track_id)?,
+                source_scene: src_scene,
+                track: track(dst_track_id)?,
+                scene: dst_scene,
+                move_slot,
+            },
             Self::SetSessionSlotLength {
                 track_id,
                 scene,
@@ -1219,49 +1342,22 @@ impl Edit {
                 mode,
                 bars,
                 beats,
-            } => {
-                let length = match mode.trim().to_ascii_lowercase().as_str() {
-                    "global" => SessionTakeLength::Global,
-                    "open" => SessionTakeLength::Open,
-                    "fixed" => SessionTakeLength::Fixed {
-                        bars: u8::try_from(bars).map_err(|_| ScriptError::Input("invalid bars"))?,
-                        beats: u8::try_from(beats)
-                            .map_err(|_| ScriptError::Input("invalid beats"))?,
-                    },
-                    _ => return Err(ScriptError::Input("choose global, open or fixed")),
-                };
-                Command::SetSessionSlotTakeLength {
-                    track: track(track_id)?,
-                    scene,
-                    length,
-                }
-            }
+            } => Command::SetSessionSlotTakeLength {
+                track: track(track_id)?,
+                scene,
+                length: session_take_length(&mode, bars, beats)?,
+            },
             Self::SetSessionSlotLandingRule {
                 track_id,
                 scene,
                 action,
                 target_scene,
                 quant_beats,
-            } => {
-                if !quant_beats.is_finite() || quant_beats > 32.0 {
-                    return Err(ScriptError::Input("invalid landing quantization"));
-                }
-                let rule = match action.trim().to_ascii_lowercase().as_str() {
-                    "off" => SessionLandingRule::Off,
-                    "next_scene" => SessionLandingRule::NextScene { quant_beats },
-                    "scene" => SessionLandingRule::Scene {
-                        target: usize::try_from(target_scene)
-                            .map_err(|_| ScriptError::Input("invalid target scene"))?,
-                        quant_beats,
-                    },
-                    _ => return Err(ScriptError::Input("choose off, next_scene or scene")),
-                };
-                Command::SetSessionSlotLandingRule {
-                    track: track(track_id)?,
-                    scene,
-                    rule,
-                }
-            }
+            } => Command::SetSessionSlotLandingRule {
+                track: track(track_id)?,
+                scene,
+                rule: session_landing_rule(&action, target_scene, quant_beats)?,
+            },
             Self::SessionSlotToArrangement {
                 track_id,
                 scene,

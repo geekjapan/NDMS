@@ -215,6 +215,12 @@ impl<'a> Candidate<'a> {
                 crate::track_authoring::instrument(self, *kind, None)?
             }
             GroupTracks { tracks } => crate::track_authoring::group(self, tracks)?,
+            GroupReservedTracks {
+                reservation,
+                tracks,
+            } => {
+                crate::track_authoring::group_with_id(self, tracks, Some(reservation.id()))?;
+            }
             MoveTrack { track, index } => self.move_track(*track, *index)?,
             DeleteTrack { track } => self.delete_track(*track)?,
             CreateMidiClip {
@@ -581,8 +587,8 @@ impl<'a> Candidate<'a> {
             | DuplicateRackChild { .. }
             | SetRackDeviceParameter { .. } => crate::rack_edit::apply(self, command)?,
             EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, None, edit)?,
-            EditTrackDrumRack { track, edit } => {
-                crate::rack_edit::apply_track_drum_rack(self, *track, edit)?;
+            EditTrackRack { track, edit } => {
+                crate::rack_edit::apply_track_rack(self, *track, edit)?;
             }
             EditNestedDrumRack {
                 rack,

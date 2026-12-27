@@ -117,22 +117,28 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
     rack_transactions::apply(edit, rack_id, None, &operation)
 }
 
-pub(crate) fn apply_track_drum_rack(
+pub(crate) fn apply_track_rack(
     edit: &mut Candidate<'_>,
     track: TrackId,
     operation: &RackEdit,
 ) -> Result<(), SessionError> {
     let index = edit.track_index(track)?;
     let row = &edit.manifest["tracks"][index];
-    let plugin = &row["instrument"]["pluginId"];
-    if row["type"] != 1 || row["instrument"]["kind"] != 4 || (!plugin.is_null() && plugin != "") {
-        return Err(SessionError::InvalidEdit("expected a built-in Drum Rack"));
+    let instrument = &row["instrument"];
+    let plugin = &instrument["pluginId"];
+    if row["type"] != 1
+        || !matches!(instrument["kind"].as_i64(), Some(3 | 4))
+        || (!plugin.is_null() && plugin != "")
+    {
+        return Err(SessionError::InvalidEdit("expected a built-in track rack"));
     }
     let rack = edit.ids.0[index]
         .devices(DeviceKind::Instrument)
         .first()
         .copied()
-        .ok_or(SessionError::InvalidEdit("Drum Rack device is unavailable"))?;
+        .ok_or(SessionError::InvalidEdit(
+            "track rack device is unavailable",
+        ))?;
     rack_transactions::apply(edit, rack, None, operation)
 }
 

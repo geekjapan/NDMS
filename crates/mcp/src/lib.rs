@@ -75,6 +75,9 @@ pub use tools::device::{
     name_for as builtin_device_name,
 };
 pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
+pub use tools::rhythm::{
+    bind_script_rhythm_pattern, parse_script_rhythm_edit, script_rhythm_pattern_voice,
+};
 pub use tools::twin::{
     bind_script_twin_pattern, parse_script_twin_edit,
     pattern_response as script_twin_pattern_response, route_response as script_twin_route_response,

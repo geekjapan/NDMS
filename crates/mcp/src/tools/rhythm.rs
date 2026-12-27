@@ -255,9 +255,7 @@ pub(super) fn query(
     let mut voices = Vec::with_capacity(8);
     for (voice, name) in NAMES.into_iter().enumerate() {
         let row = &state.banks[bank][voice];
-        let steps=row.iter().enumerate().filter(|(_,step)|step.on).map(|(index,step)| json!({
-            "index":index,"velocity":(f64::from(step.velocity)*1000.).round_ties_even()/1000.,"accent":step.accent
-        })).collect::<Vec<_>>();
+        let steps = active_steps(row);
         let sample = sample_name(instrument, voice);
         let (sound, reverse) = voice_sound(&state, voice)?;
         let source = if state.sample_sources[voice] {
@@ -384,15 +382,8 @@ fn optional_parameters(
         .collect()
 }
 
-pub(super) fn edit(
-    name: &str,
-    args: &Value,
-    session: &mut ProjectSession,
-    stamp: Stamp,
-) -> Result<Value, String> {
-    let (track, _) = track_at(session, args)?;
+fn pattern_edit(name: &str, args: &Value) -> Result<Option<(RhythmEdit, Value)>, String> {
     let voice_index = || bounded(args, "voice", 7);
-    let text_voice = || voice_name(args["voice"].as_str().unwrap_or_default());
     let mut result = Value::Null;
     let edit = match name {
         "select_rhythm_bank" => RhythmEdit::SelectBank {
@@ -442,52 +433,126 @@ pub(super) fn edit(
             );
             RhythmEdit::ReplacePattern { rows }
         }
-        "set_rhythm_voice_source" => {
-            let sample = match args["source"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "sample" => true,
-                "synth" => false,
-                _ => return Err("Rhythm voice source must be synth or sample".into()),
-            };
-            RhythmEdit::SetVoiceSource {
-                voice: voice_index()?,
-                sample,
-            }
-        }
-        "set_rhythm_voice" => {
-            let voice = text_voice()?;
-            let prefix = format!("v{voice}_");
-            let mut values = optional_parameters(args, &VOICE_CONTROLS, &prefix)?;
-            if let Some(semitones) = args["semitones"].as_f64() {
-                let tune = parameter_index(&format!("{prefix}tune"))?;
-                values.retain(|(index, _)| *index != tune);
-                values.push((tune, unit(0.5 + semitones / 24.)?));
-            }
-            if let Some(reverse) = args["reverse"].as_bool() {
-                values.push((
-                    parameter_index(&format!("{prefix}reverse"))?,
-                    f32::from(u8::from(reverse)),
-                ));
-            }
-            RhythmEdit::SetParameters { values }
-        }
-        "set_rhythm_perform" => {
-            let mut values = optional_parameters(args, &GROOVE_CONTROLS, "")?;
-            if let Some(bank_switch) = args["bankSwitch"].as_str() {
-                let switch = match bank_switch.to_ascii_lowercase().as_str() {
-                    "step" => 0.,
-                    "pattern" => 1.,
-                    _ => return Err("Rhythm bankSwitch must be step or pattern".into()),
+        _ => return Ok(None),
+    };
+    Ok(Some((edit, result)))
+}
+
+fn bind_script_rhythm_args(name: &str, args: &mut Value) -> Result<u32, String> {
+    super::catalog(&crate::Toolsets::default())
+        .find(|tool| tool.name == name)
+        .ok_or("Unknown Rhythm script operation")?
+        .bind(args)?;
+    args["trackId"]
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|&id| id != 0)
+        .ok_or_else(|| "Invalid Rhythm trackId".into())
+}
+
+pub fn bind_script_rhythm_pattern(mut args: Value) -> Result<(u32, Option<u8>), String> {
+    let track = bind_script_rhythm_args("get_rhythm", &mut args)?;
+    let bank = if args["bank"] == -1 {
+        None
+    } else {
+        Some(bounded(&args, "bank", 3)?)
+    };
+    Ok((track, bank))
+}
+
+pub fn parse_script_rhythm_edit(
+    name: &str,
+    mut args: Value,
+) -> Result<(u32, RhythmEdit, Value), String> {
+    let track = bind_script_rhythm_args(name, &mut args)?;
+    let (edit, result) = pattern_edit(name, &args)?.ok_or("Unknown Rhythm script edit")?;
+    Ok((track, edit, result))
+}
+
+pub fn script_rhythm_pattern_voice(voice: usize, row: &[RhythmStep; 16]) -> Value {
+    json!({
+        "index": voice,
+        "name": NAMES[voice],
+        "steps": active_steps(row),
+        "pattern": pattern_text(row),
+    })
+}
+
+fn active_steps(row: &[RhythmStep; 16]) -> Vec<Value> {
+    row.iter()
+        .enumerate()
+        .filter(|(_, step)| step.on)
+        .map(|(index, step)| {
+            json!({
+                "index": index,
+                "velocity": (f64::from(step.velocity) * 1000.).round_ties_even() / 1000.,
+                "accent": step.accent
+            })
+        })
+        .collect()
+}
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let (track, _) = track_at(session, args)?;
+    let voice_index = || bounded(args, "voice", 7);
+    let text_voice = || voice_name(args["voice"].as_str().unwrap_or_default());
+    let (edit, mut result) = if let Some(parsed) = pattern_edit(name, args)? {
+        parsed
+    } else {
+        let edit = match name {
+            "set_rhythm_voice_source" => {
+                let sample = match args["source"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "sample" => true,
+                    "synth" => false,
+                    _ => return Err("Rhythm voice source must be synth or sample".into()),
                 };
-                values.push((parameter_index("bank_switch")?, switch));
+                RhythmEdit::SetVoiceSource {
+                    voice: voice_index()?,
+                    sample,
+                }
             }
-            RhythmEdit::SetParameters { values }
-        }
-        _ => return Err("Unknown Rhythm edit".into()),
+            "set_rhythm_voice" => {
+                let voice = text_voice()?;
+                let prefix = format!("v{voice}_");
+                let mut values = optional_parameters(args, &VOICE_CONTROLS, &prefix)?;
+                if let Some(semitones) = args["semitones"].as_f64() {
+                    let tune = parameter_index(&format!("{prefix}tune"))?;
+                    values.retain(|(index, _)| *index != tune);
+                    values.push((tune, unit(0.5 + semitones / 24.)?));
+                }
+                if let Some(reverse) = args["reverse"].as_bool() {
+                    values.push((
+                        parameter_index(&format!("{prefix}reverse"))?,
+                        f32::from(u8::from(reverse)),
+                    ));
+                }
+                RhythmEdit::SetParameters { values }
+            }
+            "set_rhythm_perform" => {
+                let mut values = optional_parameters(args, &GROOVE_CONTROLS, "")?;
+                if let Some(bank_switch) = args["bankSwitch"].as_str() {
+                    let switch = match bank_switch.to_ascii_lowercase().as_str() {
+                        "step" => 0.,
+                        "pattern" => 1.,
+                        _ => return Err("Rhythm bankSwitch must be step or pattern".into()),
+                    };
+                    values.push((parameter_index("bank_switch")?, switch));
+                }
+                RhythmEdit::SetParameters { values }
+            }
+            _ => return Err("Unknown Rhythm edit".into()),
+        };
+        (edit, Value::Null)
     };
     let preview = session
         .preview(stamp, &[Command::EditRhythm { track, edit }])

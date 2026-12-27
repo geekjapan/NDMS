@@ -30,6 +30,8 @@ const MAX_LOG_BYTES: usize = 16 * 1024;
 // A complete factory preset listing fits within the existing bounded reply.
 const MAX_RESULT_BYTES: usize = MAX_RESPONSE / 2;
 const MAX_OPERATION_BYTES: usize = 512;
+const MAX_GROUP_OPERATION_BYTES: usize = MAX_EDITS * 11 + 16;
+const MAX_RHYTHM_OPERATION_BYTES: usize = 4 * 1024;
 const MAX_TWIN_OPERATION_BYTES: usize = 20 * 1024;
 
 /// Run a single framed job after the executable has entered its OS sandbox.
@@ -48,6 +50,7 @@ fn evaluate(request: Request) -> Outcome {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if !request.arguments.is_object()
         || request.project.tracks.len() > MAX_TRACKS
+        || request.project.rhythms.len() > crate::rhythm::MAX_RHYTHM_TRACKS
         || request
             .new_track_ids
             .as_ref()
@@ -239,10 +242,12 @@ fn install_bridge<'js>(
                     | "copy_twin_part"
                     | "set_twin_morph_side"
             );
-            let max_bytes = if twin {
-                MAX_TWIN_OPERATION_BYTES
-            } else {
-                MAX_OPERATION_BYTES
+            let rhythm = crate::rhythm::is_edit(&operation);
+            let max_bytes = match operation.as_str() {
+                _ if twin => MAX_TWIN_OPERATION_BYTES,
+                _ if rhythm => MAX_RHYTHM_OPERATION_BYTES,
+                "group_tracks" => MAX_GROUP_OPERATION_BYTES,
+                _ => MAX_OPERATION_BYTES,
             };
             if arguments.len() > max_bytes || state.edits.len() >= MAX_EDITS {
                 return Err(state.reject(&ctx, "edit size or count limit reached"));
@@ -252,6 +257,37 @@ fn install_bridge<'js>(
             else {
                 return Err(state.reject(&ctx, "expected plain edit arguments"));
             };
+            if rhythm {
+                let access = state.declaration.as_ref().map(|tool| tool.can);
+                if state.listener
+                    || state.accepting_declarations
+                    || !matches!(access, Some(ToolAccess::Change | ToolAccess::Destroy))
+                {
+                    return Err(state.reject(&ctx, "this edit requires a change tool run"));
+                }
+                let (track_id, edit, result) = ndms_mcp::parse_script_rhythm_edit(
+                    &operation,
+                    serde_json::Value::Object(fields),
+                )
+                .map_err(|reason| {
+                    state.rejected = Some("invalid Rhythm edit");
+                    Exception::throw_type(&ctx, &reason)
+                })?;
+                if matches!(
+                    edit,
+                    ndms_session::RhythmEdit::ClearBank { .. }
+                        | ndms_session::RhythmEdit::ClearVoice { .. }
+                ) && access != Some(ToolAccess::Destroy)
+                {
+                    return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+                }
+                state
+                    .project
+                    .stage_rhythm(track_id, &edit)
+                    .map_err(|reason| state.reject(&ctx, reason))?;
+                state.edits.push(Edit::Rhythm { track_id, edit });
+                return ctx.json_parse(serialize(&result)?);
+            }
             if twin {
                 use crate::twin::TwinReply;
 
@@ -320,6 +356,20 @@ fn install_bridge<'js>(
             }
             if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
                 return Err(state.reject(&ctx, "this edit requires a change tool run"));
+            }
+            if let Edit::GroupTracks { ref track_ids } = edit {
+                let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
+                    return Err(state.reject(&ctx, "group creation exceeds its limit"));
+                };
+                let Staging {
+                    project,
+                    arrangement,
+                    ..
+                } = &mut *state;
+                TrackOrder::group(project, arrangement, track_ids, id)
+                    .map_err(|reason| state.reject(&ctx, reason))?;
+                state.edits.push(edit);
+                return id.into_js(&ctx);
             }
             if let Some((kind, name)) = edit.new_track() {
                 if state.new_track_ids.is_none() {
@@ -394,12 +444,18 @@ fn install_bridge<'js>(
                 }
                 return ctx.json_parse(serialize(&result)?);
             }
-            if let Some((id, _)) = edit.drum_rack_edit() {
-                if !state.project.tracks.iter().any(|track| track.id == id) {
-                    return Err(state.reject(&ctx, "unknown trackId"));
-                }
+            if edit
+                .rack_edit(&state.project)
+                .map_err(|reason| state.reject(&ctx, reason))?
+                .is_some()
+            {
+                let named = matches!(edit, Edit::SetChainName { .. });
                 state.edits.push(edit);
-                return Ok(Value::new_null(ctx));
+                return if named {
+                    true.into_js(&ctx)
+                } else {
+                    Ok(Value::new_null(ctx))
+                };
             }
             let result = state
                 .arrangement
@@ -567,6 +623,28 @@ fn install_bridge<'js>(
             })
         }
     })?;
+    let get_rhythm = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "Rhythm query exceeds its size limit",
+                ));
+            }
+            let args = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "invalid Rhythm query arguments"))?;
+            let (id, bank) = ndms_mcp::bind_script_rhythm_pattern(args)
+                .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+            let result = state
+                .borrow_mut()
+                .project
+                .rhythm_pattern(id, bank)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&result)?)
+        }
+    })?;
     let get_twin_pattern = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -715,6 +793,17 @@ fn install_bridge<'js>(
             ctx.json_parse(data)
         }
     })?;
+    let get_session = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>| {
+            let state = state.borrow();
+            let view = state
+                .arrangement
+                .session_snapshot(state.project.transport.position_beats)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&view)?)
+        }
+    })?;
     let get_session_notes = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -777,10 +866,19 @@ fn install_bridge<'js>(
         let mut tool = crate::wire::operation_fields(&name)
             .and_then(|_| ndms_mcp::Toolsets::default().definition(&name))
             .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
+        if name == "get_session" {
+            tool["description"] =
+                "Read the authored Session grid. Filled slots are saved clips. Live playback status is unavailable."
+                    .into();
+        }
         if name == "consolidate_clips" {
             tool["description"] =
                 "Consolidate simple MIDI clips within a beat range and keep the parts outside it."
                     .into();
+        }
+        if name == "get_rhythm" {
+            tool["description"] =
+                "Read the selected voice and saved pattern rows for a Rhythm bank.".into();
         }
         ctx.json_parse(serialize(&tool)?)
     })?;
@@ -829,6 +927,8 @@ fn install_bridge<'js>(
     commands.set("getDeviceList", get_device_list)?;
     commands.set("getDeviceParameters", get_device_parameters)?;
     commands.set("getTwinPattern", get_twin_pattern)?;
+    commands.set("getRhythm", get_rhythm)?;
+    commands.set("getSession", get_session)?;
     commands.set("getSessionNotes", get_session_notes)?;
     prepare.call((
         commands,

@@ -145,52 +145,16 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             let slot = Slot::resolve(edit, *track, *scene)?;
             slot.vacant(edit)?;
-            let value = match *length {
-                SessionTakeLength::Global => None,
-                SessionTakeLength::Open => Some(json!({"scene":scene,"mode":1,"bars":0,"beats":0})),
-                SessionTakeLength::Fixed { bars, beats }
-                    if bars <= 64
-                        && beats < 32
-                        && (bars > 0 || beats > 0)
-                        && (bars < 64 || beats == 0) =>
-                {
-                    Some(json!({"scene":scene,"mode":2,"bars":bars,"beats":beats}))
-                }
-                _ => {
-                    return Err(SessionError::InvalidEdit(
-                        "fixed Session take length must be 1 beat through 64 bars",
-                    ));
-                }
-            };
-            set_slot_rule(
-                &mut edit.manifest["tracks"][slot.track],
-                "sessionTakeLengths",
-                *scene,
-                value,
-                &["mode", "bars", "beats"],
-            )?;
+            set_take_length(&mut edit.manifest["tracks"][slot.track], *scene, *length)?;
         }
         SetSessionSlotLandingRule { track, scene, rule } => {
             let slot = Slot::resolve(edit, *track, *scene)?;
-            let value = match *rule {
-                SessionLandingRule::Off => None,
-                SessionLandingRule::NextScene { quant_beats } => {
-                    Some(landing(*scene, 1, 0, quant_beats)?)
-                }
-                SessionLandingRule::Scene {
-                    target,
-                    quant_beats,
-                } => {
-                    require_scene(scene_count(&edit.manifest)?, target)?;
-                    Some(landing(*scene, 2, target, quant_beats)?)
-                }
-            };
-            set_slot_rule(
+            let count = scene_count(&edit.manifest)?;
+            set_landing_rule(
                 &mut edit.manifest["tracks"][slot.track],
-                "sessionLandingRules",
+                count,
                 *scene,
-                value,
-                &["action", "targetScene", "quantBeats"],
+                *rule,
             )?;
         }
         SetSessionSlotStopButton {
@@ -200,18 +164,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             let slot = Slot::resolve(edit, *track, *scene)?;
             slot.vacant(edit)?;
-            let row = &mut edit.manifest["tracks"][slot.track];
-            let muted = optional_rows(row, "sessionNoStop")?
-                .iter()
-                .any(|row| row.as_u64() == Some(*scene as u64));
-            if *enabled == muted {
-                let rows = ensure_rows(row, "sessionNoStop")?;
-                if *enabled {
-                    rows.retain(|row| row.as_u64() != Some(*scene as u64));
-                } else {
-                    rows.push(json!(scene));
-                }
-            }
+            set_stop_button(&mut edit.manifest["tracks"][slot.track], *scene, *enabled)?;
         }
         _ => unreachable!(),
     }
@@ -219,7 +172,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
 }
 
 #[derive(Clone, Copy)]
-enum SceneEdit {
+pub enum SceneEdit {
     Insert(usize),
     Delete(usize),
     Duplicate(usize),
@@ -261,12 +214,9 @@ fn change_layout(
     if matches!(edit, SceneEdit::Move { from, to } if from == to) {
         return Ok(());
     }
-    let duplicate = match edit {
-        SceneEdit::Duplicate(from) => Some((from, from + 1)),
-        _ => None,
-    };
+    let duplicate = edit.duplicate();
     edit_session(manifest, |session| {
-        remap_rows(session, "scenes", Some("index"), edit, count, duplicate)
+        remap_scene_settings(session, edit, count)
     })?;
     for (index, track) in list(manifest, "tracks")?.iter_mut().enumerate() {
         let duplicate = match edit {
@@ -277,61 +227,95 @@ fn change_layout(
                 .map(|from| (from, at)),
             _ => duplicate,
         };
-        for (field, key) in [
-            ("sessionSlots", Some("scene")),
-            ("sessionNoStop", None),
-            ("sessionTakeLengths", Some("scene")),
-            ("sessionLandingRules", Some("scene")),
-        ] {
-            remap_rows(track, field, key, edit, count, duplicate)?;
-        }
-        if let Some(slots) = track.get_mut("sessionSlots").and_then(Value::as_array_mut) {
-            for slot in slots {
-                let follow_a = slot["followA"].as_u64() == Some(9);
-                let follow_b = slot["followB"].as_u64() == Some(9);
-                if follow_a || follow_b {
-                    let scene = scene_index(&slot["jumpScene"], count, "jumpScene")?;
-                    if let Some(scene) = edit.remap(scene) {
-                        set_field(slot, "jumpScene", scene, 0)?;
-                    } else {
-                        if follow_a {
-                            slot["followA"] = json!(0);
-                        }
-                        if follow_b {
-                            slot["followB"] = json!(0);
-                        }
-                        slot["jumpScene"] = json!(0);
-                    }
-                }
-            }
-        }
-        if let Some(rules) = track
-            .get_mut("sessionLandingRules")
-            .and_then(Value::as_array_mut)
-        {
-            let mut remove = Vec::new();
-            for (index, rule) in rules.iter_mut().enumerate() {
-                if rule["action"].as_u64() == Some(2) {
-                    let scene = scene_index(&rule["targetScene"], count, "targetScene")?;
-                    if let Some(scene) = edit.remap(scene) {
-                        set_field(rule, "targetScene", scene, 0)?;
-                    } else if object(rule, "sessionLandingRules")?.keys().any(|field| {
-                        !matches!(field.as_str(), "scene" | "action" | "targetScene" | "quant")
-                    }) {
-                        rule["action"] = json!(0);
-                        rule["targetScene"] = json!(0);
-                    } else {
-                        remove.push(index);
-                    }
-                }
-            }
-            for index in remove.into_iter().rev() {
-                rules.remove(index);
-            }
-        }
+        remap_track_scenes(track, edit, count, duplicate)?;
     }
     if count != next {
         manifest["sceneCount"] = json!(next);
+    }
+    Ok(())
+}
+
+impl SceneEdit {
+    pub fn duplicate(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Duplicate(from) => Some((from, from + 1)),
+            _ => None,
+        }
+    }
+}
+
+pub fn remap_scene_settings(
+    session: &mut Value,
+    edit: SceneEdit,
+    count: usize,
+) -> Result<(), SessionError> {
+    remap_rows(
+        session,
+        "scenes",
+        Some("index"),
+        edit,
+        count,
+        edit.duplicate(),
+    )
+}
+
+pub fn remap_track_scenes(
+    track: &mut Value,
+    edit: SceneEdit,
+    count: usize,
+    duplicate: Option<(usize, usize)>,
+) -> Result<(), SessionError> {
+    for (field, key) in [
+        ("sessionSlots", Some("scene")),
+        ("sessionNoStop", None),
+        ("sessionTakeLengths", Some("scene")),
+        ("sessionLandingRules", Some("scene")),
+    ] {
+        remap_rows(track, field, key, edit, count, duplicate)?;
+    }
+    if let Some(slots) = track.get_mut("sessionSlots").and_then(Value::as_array_mut) {
+        for slot in slots {
+            let follow_a = slot["followA"].as_u64() == Some(9);
+            let follow_b = slot["followB"].as_u64() == Some(9);
+            if follow_a || follow_b {
+                let scene = scene_index(&slot["jumpScene"], count, "jumpScene")?;
+                if let Some(scene) = edit.remap(scene) {
+                    set_field(slot, "jumpScene", scene, 0)?;
+                } else {
+                    if follow_a {
+                        slot["followA"] = json!(0);
+                    }
+                    if follow_b {
+                        slot["followB"] = json!(0);
+                    }
+                    slot["jumpScene"] = json!(0);
+                }
+            }
+        }
+    }
+    if let Some(rules) = track
+        .get_mut("sessionLandingRules")
+        .and_then(Value::as_array_mut)
+    {
+        let mut remove = Vec::new();
+        for (index, rule) in rules.iter_mut().enumerate() {
+            if rule["action"].as_u64() == Some(2) {
+                let scene = scene_index(&rule["targetScene"], count, "targetScene")?;
+                if let Some(scene) = edit.remap(scene) {
+                    set_field(rule, "targetScene", scene, 0)?;
+                } else if object(rule, "sessionLandingRules")?.keys().any(|field| {
+                    !matches!(field.as_str(), "scene" | "action" | "targetScene" | "quant")
+                }) {
+                    rule["action"] = json!(0);
+                    rule["targetScene"] = json!(0);
+                } else {
+                    remove.push(index);
+                }
+            }
+        }
+        for index in remove.into_iter().rev() {
+            rules.remove(index);
+        }
     }
     Ok(())
 }
@@ -436,6 +420,81 @@ fn edit_session(
     Ok(())
 }
 
+/// Numerator used by the Session fixed-take length at the given playhead position.
+pub fn recording_bar_beats(manifest: &Value, position: f64) -> Result<u32, SessionError> {
+    let meter = ndms_transport::MeterMap::from_manifest(manifest)?;
+    Ok(meter.at_bar(meter.bar_at_beat(position)).marker.numerator)
+}
+
+pub fn set_take_length(
+    track: &mut Value,
+    scene: usize,
+    length: SessionTakeLength,
+) -> Result<(), SessionError> {
+    let value = match length {
+        SessionTakeLength::Global => None,
+        SessionTakeLength::Open => Some(json!({"scene":scene,"mode":1,"bars":0,"beats":0})),
+        SessionTakeLength::Fixed { bars, beats }
+            if bars <= 64 && beats < 32 && (bars > 0 || beats > 0) && (bars < 64 || beats == 0) =>
+        {
+            Some(json!({"scene":scene,"mode":2,"bars":bars,"beats":beats}))
+        }
+        _ => {
+            return Err(SessionError::InvalidEdit(
+                "fixed Session take length must be 1 beat through 64 bars",
+            ));
+        }
+    };
+    set_slot_rule(
+        track,
+        "sessionTakeLengths",
+        scene,
+        value,
+        &["mode", "bars", "beats"],
+    )
+}
+
+pub fn set_landing_rule(
+    track: &mut Value,
+    count: usize,
+    scene: usize,
+    rule: SessionLandingRule,
+) -> Result<(), SessionError> {
+    let value = match rule {
+        SessionLandingRule::Off => None,
+        SessionLandingRule::NextScene { quant_beats } => Some(landing(scene, 1, 0, quant_beats)?),
+        SessionLandingRule::Scene {
+            target,
+            quant_beats,
+        } => {
+            require_scene(count, target)?;
+            Some(landing(scene, 2, target, quant_beats)?)
+        }
+    };
+    set_slot_rule(
+        track,
+        "sessionLandingRules",
+        scene,
+        value,
+        &["action", "targetScene", "quantBeats"],
+    )
+}
+
+pub fn set_stop_button(row: &mut Value, scene: usize, enabled: bool) -> Result<(), SessionError> {
+    let muted = optional_rows(row, "sessionNoStop")?
+        .iter()
+        .any(|row| row.as_u64() == Some(scene as u64));
+    if enabled == muted {
+        let rows = ensure_rows(row, "sessionNoStop")?;
+        if enabled {
+            rows.retain(|row| row.as_u64() != Some(scene as u64));
+        } else {
+            rows.push(json!(scene));
+        }
+    }
+    Ok(())
+}
+
 fn landing(
     scene: usize,
     action: u8,
@@ -514,7 +573,7 @@ fn optional_rows<'a>(owner: &'a Value, field: &'static str) -> Result<&'a [Value
     }
 }
 
-fn set_scene(
+pub fn set_scene(
     session: &mut Value,
     index: usize,
     patch: &SessionScenePatch,
@@ -577,7 +636,11 @@ fn set_scene(
     Ok(())
 }
 
-fn set_slot(slot: &mut Value, count: usize, patch: &SessionSlotPatch) -> Result<(), SessionError> {
+pub fn set_slot(
+    slot: &mut Value,
+    count: usize,
+    patch: &SessionSlotPatch,
+) -> Result<(), SessionError> {
     if let Some(name) = &patch.name {
         set_name(slot, name)?;
     }

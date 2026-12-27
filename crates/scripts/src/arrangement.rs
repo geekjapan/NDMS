@@ -11,6 +11,8 @@ use crate::controller::{self, ControllerPoint};
 use crate::sections::Sections;
 use crate::wire::Edit;
 
+mod launcher;
+
 const MAX_CLIPS: usize = 2048;
 const MAX_NOTES: usize = 8192;
 const MAX_NOTES_PER_CLIP: usize = 512;
@@ -29,6 +31,7 @@ type Controllers = BTreeMap<u16, Vec<ControllerPoint>>;
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
+    launcher: Option<Value>,
     pub sections: Sections,
     #[serde(skip)]
     clips_need_refresh: bool,
@@ -43,6 +46,8 @@ struct ClipTrack {
     order: usize,
     slots: Option<BTreeMap<usize, Clip>>,
     instrument: bool,
+    launchable: bool,
+    launcher: Option<Value>,
     midi_count: usize,
     clip_count: usize,
     clips: Vec<Clip>,
@@ -84,8 +89,7 @@ pub(crate) struct ControllerInfo<'a> {
 
 impl Arrangement {
     pub(crate) fn capture<'a>(
-        scene_count: &Value,
-        sections: &Value,
+        manifest: &Value,
         tracks: impl Iterator<Item = (u32, &'a Value)>,
     ) -> Self {
         let mut clip_budget = MAX_CLIPS;
@@ -94,6 +98,9 @@ impl Arrangement {
         let mut slot_budget = MAX_SLOTS;
         let mut slot_note_budget = MAX_SLOT_NOTES;
         let mut slot_controller_budget = MAX_SLOT_CONTROLLER_POINTS;
+        let scene_count = &manifest["sceneCount"];
+        let mut setting_budget = launcher::MAX_SETTING_ROWS;
+        let launcher = launcher::capture_settings(manifest, &mut setting_budget);
         let scene_count = if scene_count.is_null() {
             Some(8)
         } else {
@@ -107,7 +114,9 @@ impl Arrangement {
             .map(|(order, (id, track))| {
                 let midi = items(&track["midiClips"]);
                 let audio = items(&track["audioClips"]);
-                let instrument = track["type"].as_u64() == Some(1);
+                let kind = track["type"].as_u64().unwrap_or(0);
+                let instrument = kind == 1;
+                let launchable = matches!(kind, 0 | 1);
                 let clip_count = midi.len() + audio.len();
                 let clips: Vec<_> = midi
                     .iter()
@@ -132,6 +141,10 @@ impl Arrangement {
                         order,
                         slots,
                         instrument,
+                        launchable,
+                        launcher: launchable
+                            .then(|| launcher::capture_track(track, &mut setting_budget))
+                            .flatten(),
                         midi_count: midi.len(),
                         clip_count,
                         clips,
@@ -142,7 +155,8 @@ impl Arrangement {
         Self {
             tracks,
             scene_count,
-            sections: Sections::capture(sections),
+            launcher,
+            sections: Sections::capture(&manifest["sections"]),
             clips_need_refresh: false,
             converted_twin_clips: false,
             slots_need_refresh: false,
@@ -150,12 +164,15 @@ impl Arrangement {
     }
 
     pub(crate) fn add_track(&mut self, id: u32, kind: TrackKind) {
+        let launchable = matches!(kind, TrackKind::Audio | TrackKind::Instrument);
         self.tracks.insert(
             id,
             ClipTrack {
                 order: self.tracks.len(),
                 slots: Some(BTreeMap::new()),
                 instrument: kind == TrackKind::Instrument,
+                launchable,
+                launcher: launchable.then(|| json!({"sessionSlots":[]})),
                 ..ClipTrack::default()
             },
         );
@@ -340,11 +357,21 @@ impl Arrangement {
         ) {
             self.require_current_slots()?;
         }
+        self.stage_launcher_settings(edit)?;
         match edit {
-            Edit::SetScene(edit) => {
-                self.validate_scene(edit.scene)?;
-                Ok(EditResult::Value(Value::Null))
-            }
+            Edit::SetScene(_) => Ok(EditResult::Value(Value::Null)),
+            Edit::ClearSessionSlot { track_id, scene } => self.clear_slot(*track_id, *scene),
+            Edit::CopySessionSlot {
+                src_track_id,
+                src_scene,
+                dst_track_id,
+                dst_scene,
+                move_slot,
+            } => self.copy_slot(
+                (*src_track_id, *src_scene),
+                (*dst_track_id, *dst_scene),
+                *move_slot,
+            ),
             Edit::InsertScene { .. }
             | Edit::DuplicateScene { .. }
             | Edit::MoveScene { .. }
@@ -377,6 +404,7 @@ impl Arrangement {
                     return Err("session slot is occupied");
                 }
                 slots.insert(*scene, Clip::midi(0., length));
+                track.insert_launcher_slot(*scene, json!({"lengthBeats":length}))?;
                 Ok(EditResult::Value(Value::Null))
             }
             Edit::SetSessionSlotLength {
@@ -392,19 +420,31 @@ impl Arrangement {
                     .get_mut(scene)
                     .ok_or("session slot is empty")?;
                 slot.length_beats = Some(length);
+                if let Some(settings) = track.launcher_slot_mut(*scene) {
+                    settings["lengthBeats"] = json!(length);
+                }
                 Ok(EditResult::Value(Value::Null))
             }
             Edit::SetSessionClip(edit) => {
                 self.validate_scene(edit.scene)?;
-                let slot = self
+                let count = self.scene_count.unwrap_or(0);
+                let track = self
                     .tracks
                     .get_mut(&edit.track_id)
-                    .ok_or("unknown trackId")?
+                    .ok_or("unknown trackId")?;
+                let slot = track
                     .slots_mut()?
                     .get_mut(&edit.scene)
                     .ok_or("session slot is empty")?;
                 if let Some(name) = &edit.name {
                     slot.name = name.chars().take(256).collect();
+                }
+                if let Some(settings) = track.launcher_slot_mut(edit.scene)
+                    && !edit.settings().is_ok_and(|patch| {
+                        ndms_session::session_scenes::set_slot(settings, count, &patch).is_ok()
+                    })
+                {
+                    track.launcher = None;
                 }
                 Ok(EditResult::Value(Value::Null))
             }
@@ -597,8 +637,25 @@ impl Arrangement {
             }
             _ => unreachable!(),
         };
+        let layout = match *edit {
+            Edit::InsertScene { at } => {
+                ndms_session::session_scenes::SceneEdit::Insert(at as usize)
+            }
+            Edit::DuplicateScene { scene } => {
+                ndms_session::session_scenes::SceneEdit::Duplicate(scene as usize)
+            }
+            Edit::DeleteScene { scene } => {
+                ndms_session::session_scenes::SceneEdit::Delete(scene as usize)
+            }
+            Edit::MoveScene { from, to } => ndms_session::session_scenes::SceneEdit::Move {
+                from: from as usize,
+                to: to as usize,
+            },
+            _ => unreachable!(),
+        };
+        self.remap_launcher(layout, count)?;
         self.scene_count = Some(next);
-        // The committed Session remaps the full rows and references, beyond this snapshot.
+        // Keep the legacy Session note and clip operations limited to the original scene layout.
         self.slots_need_refresh = true;
         Ok(EditResult::Value(reply))
     }

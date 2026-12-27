@@ -213,6 +213,11 @@ fn invalid_state() -> SessionError {
 }
 
 fn read_bytes(document: &ProjectDocument, instrument: &Value) -> Result<Vec<u8>, SessionError> {
+    check_state_reference(instrument)?;
+    Ok(super::read_native_state_from(document, instrument)?.unwrap_or_else(initial_bytes))
+}
+
+fn check_state_reference(instrument: &Value) -> Result<(), SessionError> {
     if let Some(reference) = instrument["state"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -220,7 +225,7 @@ fn read_bytes(document: &ProjectDocument, instrument: &Value) -> Result<Vec<u8>,
     {
         return Err(invalid_state());
     }
-    Ok(super::read_native_state_from(document, instrument)?.unwrap_or_else(initial_bytes))
+    Ok(())
 }
 
 fn check_instrument(instrument: &Value) -> Result<(), SessionError> {
@@ -344,23 +349,63 @@ pub(crate) fn read(
         current_bank: bank(parameters[BANK_PARAM]) as u8,
         selected_voice: bytes[layout.selection + 1].min(7),
         parameters,
-        banks: std::array::from_fn(|bank| {
-            std::array::from_fn(|voice| {
-                let row = &bytes[layout.row(bank, voice)];
-                std::array::from_fn(|index| {
-                    let start = index * 3;
-                    RhythmStep {
-                        on: row[start] != 0,
-                        velocity: f32::from(row[start + 1]) / 255.,
-                        accent: row[start + 2] != 0,
-                    }
-                })
-            })
-        }),
+        banks: read_banks(&bytes, layout),
         sample_sources: std::array::from_fn(|voice| {
             source_at(&bytes, layout, voice, samples[voice])
         }),
     })
+}
+
+fn read_banks(bytes: &[u8], layout: Layout) -> [[[RhythmStep; STEPS]; VOICES]; BANKS] {
+    std::array::from_fn(|bank| {
+        std::array::from_fn(|voice| {
+            let row = &bytes[layout.row(bank, voice)];
+            std::array::from_fn(|index| {
+                let start = index * 3;
+                RhythmStep {
+                    on: row[start] != 0,
+                    velocity: f32::from(row[start + 1]) / 255.,
+                    accent: row[start + 2] != 0,
+                }
+            })
+        })
+    })
+}
+
+/// Saved pattern controls and steps only, with no audio, parameters or sample references.
+pub struct ScriptRhythmPattern {
+    pub current_bank: u8,
+    pub selected_voice: u8,
+    pub banks: [[[RhythmStep; STEPS]; VOICES]; BANKS],
+}
+
+impl ScriptRhythmPattern {
+    pub fn for_new_instrument() -> Self {
+        let bytes = initial_bytes();
+        let layout = Layout::parse(&bytes).expect("valid built-in Rhythm defaults");
+        Self::decode(&bytes, layout)
+    }
+
+    fn decode(bytes: &[u8], layout: Layout) -> Self {
+        Self {
+            current_bank: bank(params(bytes, layout)[BANK_PARAM]) as u8,
+            selected_voice: bytes[layout.selection + 1].min(7),
+            banks: read_banks(bytes, layout),
+        }
+    }
+}
+
+pub(crate) fn script_pattern(
+    document: &ProjectDocument,
+    instrument: &Value,
+) -> Result<ScriptRhythmPattern, SessionError> {
+    check_instrument(instrument)?;
+    check_state_reference(instrument)?;
+    // shortcut: larger native states have no script snapshot until bounded prefix decoding is available.
+    let bytes = super::read_native_state_with_limit(document, instrument, 256 * 1024)?
+        .unwrap_or_else(initial_bytes);
+    let layout = Layout::parse(&bytes)?;
+    Ok(ScriptRhythmPattern::decode(&bytes, layout))
 }
 
 pub(crate) fn assign_sample(

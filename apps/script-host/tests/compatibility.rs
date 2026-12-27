@@ -840,3 +840,35 @@ fn twin_patch_inputs_follow_the_script_defaults_and_listener_limits() {
         }
     }
 }
+
+#[test]
+fn tool_patches_reject_unrecognized_operation_arguments() {
+    for (kind, params, extra) in [
+        ("op.group_tracks", json!({"trackIds":[1]}), "groupId"),
+        (
+            "op.set_rack_volume",
+            json!({"trackId":1,"value":0.5}),
+            "deviceIndex",
+        ),
+        (
+            "op.copy_session_slot",
+            json!({"srcTrackId":1,"srcScene":0,"dstTrackId":1,"dstScene":1}),
+            "overwrite",
+        ),
+    ] {
+        let mut patch = json!({
+            "format":"nota.patch","formatVersion":1,"kind":"tool",
+            "blocks":[{"id":"go","type":"event.run"},{"id":"edit","type":kind,"params":params}],
+            "wires":[{"from":"go.fired","to":"edit.run"}]
+        });
+        ndms_scripts::validate_tool_patch(&patch.to_string()).unwrap();
+        patch["blocks"][1]["params"][extra] = json!(5);
+        assert!(
+            matches!(
+                ndms_scripts::validate_tool_patch(&patch.to_string()),
+                Err(ScriptError::Rejected(_))
+            ),
+            "{kind}"
+        );
+    }
+}

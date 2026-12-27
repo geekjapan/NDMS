@@ -310,3 +310,41 @@ fn rejected_edit_and_invalid_resulting_routing_preserve_redo() {
     session.redo(stamp).unwrap();
     assert_eq!(session.document().manifest()["transport"]["bpm"], 132.);
 }
+
+#[test]
+fn removing_tracks_releases_their_instrument_snapshot_slots() {
+    let host = host();
+    let tracks: Vec<_> = [12, 18]
+        .into_iter()
+        .flat_map(|kind| vec![json!({"type":1,"instrument":{"kind":kind}}); 8])
+        .collect();
+    let mut session = session(json!(tracks));
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let staged = stage(
+        &host,
+        &session,
+        r#"
+        tool({can:"destroy", run() {
+            const tracks = nota.get_overview().tracks;
+            nota.remove_track({trackId:tracks[0].id});
+            nota.remove_track({trackId:tracks[8].id});
+            const trackId = nota.add_instrument_track({kind:12});
+            const twin = nota.add_instrument_track({kind:18});
+            nota.set_rhythm_step({trackId,voice:0,step:1,on:true});
+            if (!nota.get_twin_pattern({trackId:twin})) throw Error("missing replacement");
+            return nota.get_rhythm({trackId}).voices[0].pattern;
+        }});
+    "#,
+        &cancel,
+    )
+    .unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_ne!(result.result.as_str().unwrap().as_bytes()[1], b'.');
+    let rhythm = session.track_id(14).unwrap();
+    assert!(session.rhythm_state(rhythm).unwrap().banks[0][0][1].on);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
