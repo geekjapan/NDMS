@@ -107,7 +107,26 @@ fn main() {
     }
     let args = paced::Args::read();
     let mut document = ProjectDocument::open(&args.input).expect("open synthetic bundle");
-    if !args.variant.is_empty() {
+    if let Case::P18Builtin(kind) = args.case {
+        let metadata = ndms_effects::builtin_parameters(kind).expect("P18 effect parameters");
+        let mut params: Vec<_> = metadata.iter().map(|parameter| parameter.default).collect();
+        for &(name, value) in args.case.p18_settings() {
+            let index = metadata
+                .iter()
+                .position(|parameter| parameter.name == name)
+                .unwrap_or_else(|| panic!("unknown Rust P18 parameter {name}"));
+            assert!((metadata[index].minimum..=metadata[index].maximum).contains(&value));
+            params[index] = value;
+        }
+        let mut manifest = document.manifest().clone();
+        let device = &mut manifest["tracks"][0]["devices"][0];
+        assert_eq!(device["builtinKind"], kind);
+        device["params"] = params.into();
+        device["bypassed"] = (args.variant == "bypass").into();
+        document = document
+            .with_manifest(manifest)
+            .expect("apply P18 built-in settings");
+    } else if !args.variant.is_empty() {
         let mut manifest = document.manifest().clone();
         let track = &mut manifest["tracks"][0];
         if args.variant == "bypass" {
@@ -150,7 +169,7 @@ fn main() {
         std::hint::black_box(mixer);
         println!("{{\"routing_prepare_ns\":{}}}", prepare.as_nanos());
     }
-    let renderer = if args.case == Case::P25 && args.variant.is_empty() {
+    let mut renderer = if args.case == Case::P25 && args.variant.is_empty() {
         const PROGRAM: &[u8] = include_bytes!("scope_gain.ncdp");
         assert_eq!(
             std::fs::read(args.input.join("scope_gain.ncdp")).unwrap(),
@@ -181,6 +200,12 @@ fn main() {
         Renderer::prepare(&document, paced::RATE)
     }
     .expect("prepare synthetic renderer");
+    if matches!(args.case, Case::P18Builtin(_)) {
+        let latency = renderer.main_latency();
+        println!("{{\"latency_frames\":{latency}}}");
+    }
+    let lens = (args.case == Case::P18Builtin(22) && args.variant.is_empty())
+        .then(|| renderer.observe_effects().pop().unwrap().observer.unwrap());
     let (mut control, audio) = connect(renderer, STAMP);
     control.play();
     let probe = if args.case == Case::P09 {
@@ -190,11 +215,16 @@ fn main() {
     };
     paced::run(
         &args,
-        Engine {
+        &mut Engine {
             audio,
             control,
             session: args.case == Case::P12,
         },
         probe.as_ref(),
     );
+    if let (Some(lens), Some(path)) = (lens, &args.capture) {
+        let mut wave = [0.0; 512];
+        assert_eq!(lens.read_layer_wave(3, &mut wave), wave.len());
+        paced::write_lens_capture(path, wave);
+    }
 }

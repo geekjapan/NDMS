@@ -209,7 +209,9 @@ struct Peer {
     selection: ClientSettings,
     held: BTreeMap<u8, HeldNote>,
     pedals: BTreeSet<(TrackId, u8, u8)>,
-    gestures: HashMap<Fader, Touch>,
+    // A rejected drag stays suppressed until its release. A standalone release
+    // with no prior drag is the pinned client's double-tap reset.
+    gestures: HashMap<Fader, Option<Touch>>,
     macro_gesture: Option<MacroGesture>,
     control_cursor: controls::Cursor,
     control_gesture: Option<controls::Gesture>,
@@ -419,7 +421,7 @@ impl RemoteHub {
             .flat_map(|peer| {
                 peer.gestures
                     .iter()
-                    .map(|(&fader, touch)| (fader, touch.value))
+                    .filter_map(|(&fader, touch)| touch.as_ref().map(|touch| (fader, touch.value)))
             })
             .collect()
     }
@@ -858,6 +860,7 @@ impl Core {
                 {
                     return false;
                 }
+                let Some(touch) = touch else { return !closed };
                 if closed || touch.until <= now {
                     fader.finish(session, touch.value);
                     return false;
@@ -992,23 +995,28 @@ impl Core {
         if !fader.available(session, self.capabilities.master_volume) {
             return;
         }
-        // The sender is temporarily outside connections. A late release from
-        // another phone must not end the current owner's gesture.
-        if self
+        let busy = self
             .connections
             .values()
-            .any(|other| other.gestures.contains_key(&fader))
-        {
-            return;
-        }
+            .any(|other| matches!(other.gestures.get(&fader), Some(Some(_))));
         match phase {
-            0 | 1 if peer.gestures.len() < MAX_HELD || peer.gestures.contains_key(&fader) => {
-                let until = Instant::now() + Duration::from_millis(700);
-                peer.gestures.insert(fader, Touch { value, until });
+            0 if matches!(peer.gestures.get(&fader), Some(None)) => {}
+            0 | 1 => {
+                if peer.gestures.len() >= MAX_HELD && !peer.gestures.contains_key(&fader) {
+                    peer.close("busy");
+                    return;
+                }
+                let touch = (!busy).then(|| Touch {
+                    value,
+                    until: Instant::now() + Duration::from_millis(700),
+                });
+                peer.gestures.insert(fader, touch);
             }
             2 => {
-                peer.gestures.remove(&fader);
-                fader.finish(session, value);
+                let rejected = matches!(peer.gestures.remove(&fader), Some(None));
+                if !busy && !rejected {
+                    fader.finish(session, value);
+                }
             }
             _ => {}
         }
@@ -1061,6 +1069,11 @@ impl Core {
                     && id.is_none_or(|id| track == Some(id))
                 {
                     if let Some(surface) = self.controls.on_track(track) {
+                        if peer.selection.macro_pages != 0
+                            && i as usize == peer.control_cursor.device
+                        {
+                            return None;
+                        }
                         let cursor = peer.control_cursor.choose(
                             surface,
                             "deviceAt",

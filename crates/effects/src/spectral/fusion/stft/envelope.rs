@@ -31,7 +31,7 @@ impl Path {
         }
 
         let win = 2 * bins;
-        let floor = rms * 1e-4 + FLOOR;
+        let floor = rms.mul_add(1e-4, FLOOR);
         let cep_log = &mut self.cep_log[..=bins];
         let cep_work = &mut self.cep_work[..=bins];
         let cep_env = &mut self.cep_env[..=bins];
@@ -73,7 +73,7 @@ impl Path {
                     deficit = deficit.max(diff);
                 }
                 cep_work[k] = if diff > 0.0 {
-                    cep_log[k] + 0.55 * diff
+                    0.55_f32.mul_add(diff, cep_log[k])
                 } else {
                     cep_env[k]
                 };
@@ -341,14 +341,14 @@ fn apply_gamma_shape(bins: usize, frame: &mut Analysis, rms: f32, gamma: f32) {
         frame.gamma_env[..=bins].fill(0.0);
         return;
     }
-    let exp_g = 0.25 + 1.45 * gamma.clamp(0.0, 1.0);
+    let exp_g = 1.45_f32.mul_add(gamma.clamp(0.0, 1.0), 0.25);
     let inv_rms = (rms + FLOOR).recip();
     let log_rms = (rms + FLOOR).ln();
     for k in 0..=bins {
         let norm = frame.envelope[k] * inv_rms;
         let presence = smoothstep((norm - 0.0006) / 0.004);
         let log_norm = (frame.log_env[k] - log_rms).max(-9.21034);
-        let shaped = (log_rms + exp_g * log_norm).exp();
+        let shaped = exp_g.mul_add(log_norm, log_rms).exp();
         frame.gamma_env[k] = blend(frame.envelope[k], shaped, presence);
     }
 }

@@ -41,8 +41,23 @@
         <button data-transport="play" type="button" aria-label="Play">▶ <span>Play</span></button>
         <button data-transport="stop" type="button" aria-label="Stop">■ <span>Stop</span></button>
         <button data-transport="rec" type="button" aria-label="Record">● <span>Rec</span></button>
-        <output id="tempo" aria-label="Transport tempo"></output>
+        <button type="button" id="tempo" aria-label="More transport controls" aria-controls="transport-tools" aria-expanded="false">Transport</button>
       </div>
+      <section id="transport-tools" aria-label="More transport controls" class="panel" hidden>
+        <div class="section-bar">
+          <output id="position" aria-label="Position"></output>
+          <button type="button" id="tap-tempo">Tap tempo</button>
+        </div>
+        <div class="transport-actions">
+          <button type="button" data-transport="loop">Loop</button>
+          <button type="button" data-transport="met">Click</button>
+          <button type="button" data-transport="undo">Undo</button>
+        </div>
+        <div id="song-sections" hidden>
+          <p>Tap to jump. Hold or press Shift+Enter to loop.</p>
+          <div id="sections"></div>
+        </div>
+      </section>
       <nav id="tabs" aria-label="Control pages">
         <button type="button" data-screen="Pads">Pads</button>
         <button type="button" data-screen="Keys">Keys</button>

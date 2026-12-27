@@ -6,7 +6,9 @@ mod paced;
 mod original_abi {
     include!("../reference/abi.rs");
 
-    use super::paced::{Args, BLOCK, Case, SAMPLES, SoftwareCallback};
+    use super::paced::{
+        Args, BLOCK, Case, P18_BEATS, P18_LOOP_DURATION_BEATS, SAMPLES, SoftwareCallback,
+    };
     use std::path::Path;
     use std::time::Instant;
 
@@ -36,6 +38,43 @@ mod original_abi {
     }
 
     unsafe extern "C" {
+        fn nota_clip_set_arrangement_loop(
+            engine: Handle,
+            track: i32,
+            clip: i32,
+            begin: f64,
+            end: f64,
+            offset: f64,
+            duration: f64,
+            checkpoint: i32,
+        ) -> i32;
+        fn nota_device_param_count(engine: Handle, track: i32, device: i32) -> i32;
+        fn nota_device_param_name(
+            engine: Handle,
+            track: i32,
+            device: i32,
+            param: i32,
+        ) -> *const c_char;
+        fn nota_track_set_device_bypassed(
+            engine: Handle,
+            track: i32,
+            device: i32,
+            bypass: i32,
+        ) -> i32;
+        fn nota_track_device_bypassed(engine: Handle, track: i32, device: i32) -> i32;
+        fn nota_track_latency_samples(engine: Handle, track: i32) -> i32;
+        fn nota_device_set_sidechain_source(engine: Handle, track: i32, device: i32, source: i32);
+        fn nota_device_sidechain_source(engine: Handle, track: i32, device: i32) -> i32;
+        fn nota_device_set_sidechain_tap_pre(engine: Handle, track: i32, device: i32, pre: i32);
+        fn nota_device_sidechain_tap_pre(engine: Handle, track: i32, device: i32) -> i32;
+        fn nota_device_layer_wave(
+            engine: Handle,
+            track: i32,
+            device: i32,
+            layer: i32,
+            out: *mut f32,
+            count: i32,
+        ) -> i32;
         fn nota_engine_track_count(engine: Handle) -> i32;
         fn nota_engine_add_return_track(engine: Handle) -> i32;
         fn nota_track_return_index(engine: Handle, track: i32) -> i32;
@@ -108,7 +147,7 @@ mod original_abi {
         ) -> i32;
     }
 
-    pub struct Engine(Handle, bool);
+    pub struct Engine(Handle, bool, Option<i32>);
 
     impl Engine {
         pub fn from_args(args: &Args) -> Self {
@@ -121,7 +160,7 @@ mod original_abi {
             unsafe {
                 let engine = nota_engine_create();
                 assert!(!engine.is_null());
-                let engine = Self(engine, args.case == Case::P12);
+                let mut engine = Self(engine, args.case == Case::P12, None);
                 assert_eq!(nota_engine_set_pan_law(engine.0, 0, 0), 0);
                 assert_eq!(nota_engine_set_render_threads(engine.0, 0), 0);
                 assert_eq!(nota_transport_set_bpm(engine.0, 120.0), 0);
@@ -139,7 +178,12 @@ mod original_abi {
                 match args.case {
                     Case::P11 => engine.add_mix(&args.input),
                     Case::P12 | Case::P13 | Case::P17 => engine.add_instrument(args),
-                    Case::P18 | Case::P25 => engine.add_effect(args),
+                    Case::P18 | Case::P18Builtin(_) | Case::P25 => {
+                        let track = engine.add_effect(args);
+                        if matches!(args.case, Case::P18Builtin(_)) {
+                            engine.2 = Some(track);
+                        }
+                    }
                     Case::P09 => unreachable!(),
                 }
                 if args.case != Case::P17 {
@@ -320,8 +364,14 @@ mod original_abi {
             }
         }
 
-        fn add_effect(&self, args: &Args) {
-            let wav = args.input.join("samples/p11-00.wav");
+        fn add_effect(&self, args: &Args) -> i32 {
+            let wav = args
+                .input
+                .join(if matches!(args.case, Case::P18Builtin(_)) {
+                    "samples/p18.wav"
+                } else {
+                    "samples/p11-00.wav"
+                });
             let wav = CString::new(wav.as_os_str().as_bytes()).unwrap();
             // SAFETY: self owns a live engine and the WAV and program buffers live through the ABI calls.
             unsafe {
@@ -332,10 +382,44 @@ mod original_abi {
                     0
                 );
                 assert_eq!(nota_track_set_volume(self.0, track, 0.25), 0);
-                if args.variant == "bypass" {
-                    return;
-                }
-                if args.case == Case::P18 {
+                if let Case::P18Builtin(kind) = args.case {
+                    assert_eq!(
+                        nota_clip_set_arrangement_loop(
+                            self.0,
+                            track,
+                            0,
+                            0.0,
+                            P18_BEATS as f64,
+                            0.0,
+                            P18_LOOP_DURATION_BEATS as f64,
+                            0
+                        ),
+                        0
+                    );
+                    assert_eq!(nota_track_add_builtin_device(self.0, track, kind as i32), 0);
+                    let count = nota_device_param_count(self.0, track, 0);
+                    for &(name, value) in args.case.p18_settings() {
+                        let index = (0..count)
+                            .find(|&index| {
+                                let actual = nota_device_param_name(self.0, track, 0, index);
+                                !actual.is_null()
+                                    && CStr::from_ptr(actual).to_bytes() == name.as_bytes()
+                            })
+                            .unwrap_or_else(|| panic!("unknown original P18 parameter {name}"));
+                        assert_eq!(nota_device_set_param(self.0, track, 0, index, value), 0);
+                    }
+                    if kind == 29 {
+                        nota_device_set_sidechain_tap_pre(self.0, track, 0, 1);
+                        nota_device_set_sidechain_source(self.0, track, 0, track);
+                        assert_eq!(nota_device_sidechain_source(self.0, track, 0), track);
+                        assert_eq!(nota_device_sidechain_tap_pre(self.0, track, 0), 1);
+                    }
+                    if args.variant == "bypass" {
+                        assert_eq!(nota_track_set_device_bypassed(self.0, track, 0, 1), 0);
+                    }
+                } else if args.variant == "bypass" {
+                    return track;
+                } else if args.case == Case::P18 {
                     assert_eq!(nota_track_add_builtin_device(self.0, track, 4), 0);
                     assert_eq!(nota_device_set_param(self.0, track, 0, 7, 1.0), 0);
                 } else {
@@ -354,7 +438,29 @@ mod original_abi {
                     assert!(!program.is_null());
                     assert_eq!(nota_engine_custom_set(self.0, track, 0, 0, program, 0), 0);
                 }
+                track
             }
+        }
+
+        pub fn p18_state(&self) -> (i32, i32) {
+            let track = self.2.unwrap();
+            // SAFETY: this live P18 track owns the single device.
+            unsafe {
+                (
+                    nota_track_latency_samples(self.0, track),
+                    nota_track_device_bypassed(self.0, track, 0),
+                )
+            }
+        }
+
+        pub fn lens_capture(&self, path: &Path) {
+            let mut wave = [0.0; 512];
+            // SAFETY: wave provides writable space for count floats.
+            let count = unsafe {
+                nota_device_layer_wave(self.0, self.2.unwrap(), 0, 3, wave.as_mut_ptr(), 512)
+            };
+            assert_eq!(count, 512, "Lens capture length");
+            super::paced::write_lens_capture(path, wave);
         }
 
         pub fn new(path: &Path) -> Self {
@@ -365,7 +471,7 @@ mod original_abi {
             unsafe {
                 let engine = nota_engine_create();
                 assert!(!engine.is_null());
-                let engine = Self(engine, false);
+                let engine = Self(engine, false, None);
                 let track = nota_engine_add_audio_track(engine.0);
                 assert!(track >= 0);
                 assert_eq!(
@@ -421,9 +527,27 @@ mod original_abi {
 
 fn main() {
     let args = paced::Args::read();
-    let engine = original_abi::Engine::from_args(&args);
+    let mut engine = original_abi::Engine::from_args(&args);
     let probe = (args.case != paced::Case::P09)
         .then(|| paced::Probe::extended(&args.reference))
         .flatten();
-    paced::run(&args, engine, probe.as_ref());
+    let p18_state = matches!(args.case, paced::Case::P18Builtin(_)).then(|| engine.p18_state());
+    if let Some((latency, bypassed)) = p18_state {
+        assert!(latency >= 0, "invalid original P18 latency");
+        assert_eq!(bypassed, i32::from(args.variant == "bypass"));
+        println!("{{\"latency_frames\":{latency},\"device_bypassed\":{bypassed}}}");
+    }
+    paced::run(&args, &mut engine, probe.as_ref());
+    if let Some(state) = p18_state {
+        assert_eq!(
+            engine.p18_state(),
+            state,
+            "original P18 latency or bypass changed"
+        );
+    }
+    if let Some(path) = &args.capture {
+        if args.case == paced::Case::P18Builtin(22) && args.variant.is_empty() {
+            engine.lens_capture(path);
+        }
+    }
 }

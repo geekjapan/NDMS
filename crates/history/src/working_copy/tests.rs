@@ -232,6 +232,48 @@ fn blocked_script_sidecar_keeps_the_last_working_copy_version() {
     assert_eq!(fs::read(&companion).unwrap(), b"opaque companion data");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires ACL enforcement on the macOS temporary filesystem"]
+fn a_sidecar_permission_denial_leaves_the_working_copy_openable() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc = initial(temp.path());
+    let sidecar = doc.root().join("layout.json");
+    let history = read_history(doc.root()).unwrap();
+    let manifest = fs::read(doc.root().join("project.json")).unwrap();
+    assert!(
+        Command::new("/bin/chmod")
+            .args(["+a", "everyone deny read"])
+            .arg(&sidecar)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let save = WorkingCopy::from_saved(&doc).and_then(|target| target.save(&change(&doc, 137)));
+    assert!(
+        Command::new("/bin/chmod")
+            .args(["-a#", "0"])
+            .arg(&sidecar)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(matches!(
+        save,
+        Err(HistoryError::Save(ndms_storage::SaveError::Io { path, source }))
+            if path == sidecar && source.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(fs::read(doc.root().join("project.json")).unwrap(), manifest);
+    assert_eq!(
+        ProjectDocument::open(doc.root()).unwrap().manifest(),
+        doc.manifest()
+    );
+    assert_eq!(read_history(doc.root()).unwrap(), history);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(sidecar).unwrap(), b"{}");
+}
+
 #[test]
 fn annotation_and_save_share_the_bundle_generation() {
     use crate::{VersionAnnotation, annotate_version, commit_version};

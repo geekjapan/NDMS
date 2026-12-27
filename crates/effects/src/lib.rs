@@ -41,6 +41,47 @@ pub use observation::{
     EffectObserver, LayerWaves, LfoReadback, ScopeLayout,
 };
 
+// MinGW can round the product separately, changing feedback and quantization.
+trait Fused {
+    fn fma(self, multiplier: Self, addend: Self) -> Self;
+}
+
+impl Fused for f32 {
+    #[inline]
+    fn fma(self, multiplier: Self, addend: Self) -> Self {
+        #[cfg(all(target_os = "windows", target_env = "gnu"))]
+        {
+            libm::fmaf(self, multiplier, addend)
+        }
+        #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+        {
+            self.mul_add(multiplier, addend)
+        }
+    }
+}
+
+impl Fused for f64 {
+    #[inline]
+    fn fma(self, multiplier: Self, addend: Self) -> Self {
+        #[cfg(all(target_os = "windows", target_env = "gnu"))]
+        {
+            libm::fma(self, multiplier, addend)
+        }
+        #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+        {
+            self.mul_add(multiplier, addend)
+        }
+    }
+}
+
+#[test]
+fn fused_filters_keep_the_residual_after_cancellation() {
+    let e = std::hint::black_box(f32::EPSILON);
+    assert_eq!((1.0 + e).fma(1.0 - e, -1.0), -(e * e));
+    let e = std::hint::black_box(f64::EPSILON);
+    assert_eq!((1.0 + e).fma(1.0 - e, -1.0), -(e * e));
+}
+
 pub type Frame = [f32; 2];
 
 /// Optional external key with the same frame span as the associated input.

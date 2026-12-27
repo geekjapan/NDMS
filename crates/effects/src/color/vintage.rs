@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::oversample::Oversampler;
-use super::{Biquad, Coeff, Ramp, SongClock, exp_map, parameter_index, random, tanh};
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
+use super::{Biquad, Coeff, Ramp, SongClock, exp_map, parameter_index, random, tanh_fused};
+use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
 mod observation;
@@ -46,14 +46,14 @@ struct Character {
     shape: u8,
     drive: f32,
     bias: f32,
-    tilt: f64,
+    tilt: f32,
     bump: f64,
     lowpass: f64,
     highpass: f64,
     hiss: f32,
     crackle: f32,
-    wow: f64,
-    flutter: f64,
+    wow: f32,
+    flutter: f32,
 }
 
 const CHARACTERS: [Character; 7] = [
@@ -158,26 +158,27 @@ fn curve_for(
     stage: u8,
     even: bool,
 ) -> impl Fn(f32) -> f32 + Copy {
-    let gain = 1.0 + model.drive * drive * 3.0;
+    let gain = (model.drive * drive).fma(3.0, 1.0);
     let bias = model.bias * (0.3 + drive);
     let bias_dc = bias.tanh();
-    let makeup = (0.7 + 0.5 * model.drive * drive).recip();
+    let makeup = (0.5 * model.drive).fma(drive, 0.7).recip();
+    let even_amount = drive.fma(1.3, 0.2) * 0.9 / gain.fma(0.25, 0.35);
     move |x: f32| {
         let pre = x * gain;
         let y = if even {
-            let harmonic = 0.5 * (tanh(pre + 0.6) + tanh(0.6 - pre)) - 0.537_049_6;
-            x - harmonic * ((0.2 + 1.3 * drive) * 0.9 / (0.35 + 0.25 * gain))
+            let harmonic = (tanh_fused(pre + 0.6) + tanh_fused(0.6 - pre)).fma(0.5, -0.537_049_6);
+            (-harmonic).fma(even_amount, x)
         } else {
             let y = match model.shape {
-                1 => tanh(pre + bias) - bias_dc,
+                1 => tanh_fused(pre + bias) - bias_dc,
                 2 => pre / (1.0 + pre.abs()) * 1.2,
-                _ => tanh(pre),
+                _ => tanh_fused(pre),
             };
             y * makeup
         };
         match stage {
-            1 => (tanh(1.4 * y + 0.12) - 0.11943) * 0.75,
-            2 => y / (1.0 + 0.3 * y.abs()) * 1.1,
+            1 => (tanh_fused(y.fma(1.4, 0.12)) - 0.11943) * 0.75,
+            2 => y / (y.abs().fma(0.3, 1.0)) * 1.1,
             _ => y,
         }
     }
@@ -435,7 +436,7 @@ impl Processor for Vintage {
         let tone_model = (tone_model * 2.0).round() as u8;
         let tilt = f64::from(tone) - 0.5
             + match tone_model {
-                0 => model.tilt,
+                0 => f64::from(model.tilt),
                 2 => -0.3,
                 _ => 0.0,
             };
@@ -486,12 +487,12 @@ impl Processor for Vintage {
             self.hiss_previous = [0.0; 2];
             self.hiss_high = [0.0; 2];
         }
-        let wow_depth = model.wow * f64::from(wow) * 0.0040 * rate;
-        let flutter_depth = model.flutter * f64::from(flutter) * 0.0015 * rate;
+        let wow_depth = f64::from(model.wow * wow) * 0.0040 * rate;
+        let flutter_depth = f64::from(model.flutter * flutter) * 0.0015 * rate;
         let base_delay = 0.006 * rate;
         let wander = 0.35 * wear;
         let hiss_level = noise * model.hiss * (1.0 + wear) * 0.05;
-        let crackle_level = crackle * model.crackle * (1.0 + 2.0 * wear);
+        let crackle_level = crackle * model.crackle * wear.fma(2.0, 1.0);
         let pole = (-TAU * exp_map(hiss_hp, 20.0, 2000.0) / rate).exp() as f32;
         let attack = (-1.0 / (0.005 * rate)).exp() as f32;
         let release = (-1.0 / (0.150 * rate)).exp() as f32;
@@ -546,7 +547,7 @@ impl Processor for Vintage {
                 if f64::from(random(seed)) < flutter_inc * 3.0 {
                     self.wander_target = random(seed) * 2.0 - 1.0;
                 }
-                self.wander += (self.wander_target - self.wander) * 0.002;
+                self.wander = (self.wander_target - self.wander).fma(0.002, self.wander);
             }
             self.line[self.position] = dry;
             let flutter_depth = flutter_depth * (1.0 + f64::from(wander * self.wander));
@@ -561,15 +562,17 @@ impl Processor for Vintage {
             let warped = if modulated {
                 std::array::from_fn(|c| {
                     let offset = if stereo && c == 1 { 0.25 } else { 0.0 };
-                    let tap = base_delay
-                        + wow_depth * (TAU * (self.phase[0] + offset)).sin()
-                        + flutter_depth * (TAU * (self.phase[1] + offset)).sin();
+                    let tap = flutter_depth.fma(
+                        (TAU * (self.phase[1] + offset)).sin(),
+                        wow_depth.fma((TAU * (self.phase[0] + offset)).sin(), base_delay),
+                    );
                     let read = (self.position as f64 - tap).rem_euclid(DELAY as f64);
                     let int = read.floor() as usize;
                     let frac = read - int as f64;
-                    (f64::from(self.line[int & (DELAY - 1)][c]) * (1.0 - frac)
-                        + f64::from(self.line[(int + 1) & (DELAY - 1)][c]) * frac)
-                        as f32
+                    f64::from(self.line[int & (DELAY - 1)][c]).fma(
+                        1.0 - frac,
+                        f64::from(self.line[(int + 1) & (DELAY - 1)][c]) * frac,
+                    ) as f32
                 })
             } else {
                 dry
@@ -584,7 +587,7 @@ impl Processor for Vintage {
                 for value in &mut self.click[..if stereo { 2 } else { 1 }] {
                     *value *= 0.55;
                     if random(seed) < crackle_level * 0.0012 {
-                        *value = (random(seed) * 0.7 + 0.2)
+                        *value = random(seed).fma(0.7, 0.2)
                             * if random(seed) < 0.5 { -1.0 } else { 1.0 };
                         if let Some(meter) = &mut self.meter {
                             meter.click();
@@ -597,13 +600,13 @@ impl Processor for Vintage {
             let mut wet = self.os.run(warped, |samples| samples.map(curve));
             for (c, sample) in wet.iter_mut().enumerate() {
                 for (filter, coefficient) in self.filters[c].iter_mut().zip(coefficients) {
-                    *sample = filter.run(*sample, coefficient);
+                    *sample = filter.run_fused(*sample, coefficient);
                 }
                 if hiss_level > 0.0 {
                     let noise = random(&mut self.seeds[0]) * 2.0 - 1.0;
                     self.hiss_high[c] = pole * (self.hiss_high[c] + noise - self.hiss_previous[c]);
                     self.hiss_previous[c] = noise;
-                    *sample += self.hiss_high[c] * (hiss_level * follow);
+                    *sample = self.hiss_high[c].fma(hiss_level * follow, *sample);
                 }
                 *sample += click[c];
             }

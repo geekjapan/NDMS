@@ -5,6 +5,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "p18_cases.rs"]
+pub mod p18_cases;
 #[path = "policy.rs"]
 mod policy;
 use policy::Clock;
@@ -13,6 +15,9 @@ pub const RATE: u32 = 48_000;
 pub const BLOCK: usize = 128;
 pub const SAMPLES: usize = BLOCK * 2;
 pub const FRAMES: usize = 8192;
+pub const P18_BEATS: usize = 14;
+#[allow(dead_code)] // Original ABI sets the clip arrangement length explicitly.
+pub const P18_LOOP_DURATION_BEATS: usize = 1216;
 const CYCLE_BLOCKS: usize = FRAMES / BLOCK;
 const TOLERANCE: f32 = 1e-6;
 const BLOCK_BYTES: usize = SAMPLES * size_of::<f32>();
@@ -29,7 +34,32 @@ pub enum Case {
     P13,
     P17,
     P18,
+    P18Builtin(u32),
     P25,
+}
+
+impl Case {
+    pub fn p18_settings(self) -> p18_cases::Settings {
+        let Self::P18Builtin(kind) = self else {
+            unreachable!()
+        };
+        p18_cases::CASES
+            .iter()
+            .find(|entry| entry.0 == kind)
+            .unwrap()
+            .2
+    }
+
+    fn cycle_blocks(self) -> usize {
+        match self {
+            Self::P18Builtin(_) => P18_BEATS * RATE as usize / 2 / BLOCK,
+            _ => CYCLE_BLOCKS,
+        }
+    }
+
+    fn ordered(self) -> bool {
+        matches!(self, Self::P17 | Self::P18Builtin(_))
+    }
 }
 
 pub struct Args {
@@ -41,7 +71,7 @@ pub struct Args {
     pub rows: PathBuf,
     pub seconds: u64,
     policy_receipt: Option<PathBuf>,
-    capture: Option<PathBuf>,
+    pub capture: Option<PathBuf>,
     capture_sequence: Option<PathBuf>,
     sequence_reference: Option<PathBuf>,
 }
@@ -82,6 +112,14 @@ impl Args {
                         name if name.starts_with("p17-") => Case::P17,
                         "p18-utility" => Case::P18,
                         "p25" => Case::P25,
+                        name if name.starts_with("p18-") => {
+                            let suffix = &name[4..];
+                            let kind: u32 = suffix.parse().expect("P18 effect number");
+                            assert_eq!(suffix, format!("{kind:02}"));
+                            assert!(p18_cases::CASES.iter().any(|entry| entry.0 == kind));
+                            assert_ne!(kind, 4, "use p18-utility");
+                            Case::P18Builtin(kind)
+                        }
                         _ => panic!("unknown benchmark case"),
                     }
                 }
@@ -97,8 +135,8 @@ impl Args {
         );
         assert_eq!(
             capture_sequence.is_some() || sequence_reference.is_some(),
-            case == Case::P17 && capture.is_none(),
-            "P17 timing requires an ordered reference PCM sequence"
+            case.ordered() && capture.is_none(),
+            "stateful timed cases require an ordered reference PCM sequence"
         );
         assert!(capture_sequence.is_none() || policy_receipt.is_none());
         assert!(
@@ -107,7 +145,7 @@ impl Args {
                     && match case {
                         Case::P13 => matches!(variant.as_str(), "bypass" | "fewer"),
                         Case::P12 | Case::P17 => variant == "fewer",
-                        Case::P18 | Case::P25 => variant == "bypass",
+                        Case::P18 | Case::P18Builtin(_) | Case::P25 => variant == "bypass",
                         _ => false,
                     })
         );
@@ -241,12 +279,17 @@ fn verify(
     (mismatches, max_delta)
 }
 
-fn capture_blocks(callback: &mut impl SoftwareCallback, path: &Path, blocks: usize) {
+fn capture_blocks(
+    callback: &mut impl SoftwareCallback,
+    path: &Path,
+    blocks: usize,
+    rewind_every: Option<usize>,
+) {
     let mut file = BufWriter::new(File::create_new(path).expect("create capture PCM"));
     let mut output = [f32::NAN; SAMPLES];
     let mut encoded = [0; BLOCK_BYTES];
     for block in 0..blocks {
-        if block % CYCLE_BLOCKS == 0 {
+        if rewind_every.is_some_and(|interval| block % interval == 0) {
             assert_eq!(callback.rewind(), 0);
         }
         output.fill(f32::NAN);
@@ -259,6 +302,15 @@ fn capture_blocks(callback: &mut impl SoftwareCallback, path: &Path, blocks: usi
             bytes.copy_from_slice(&sample.to_le_bytes());
         }
         file.write_all(&encoded).unwrap();
+    }
+    file.flush().unwrap();
+}
+
+pub fn write_lens_capture(path: &Path, wave: [f32; 512]) {
+    assert!(wave.iter().all(|sample| sample.is_finite()));
+    let mut file = BufWriter::new(File::create_new(path.with_extension("lens.f32le")).unwrap());
+    for sample in wave {
+        file.write_all(&sample.to_le_bytes()).unwrap();
     }
     file.flush().unwrap();
 }
@@ -294,21 +346,27 @@ fn read_sequence(path: &Path, blocks: usize) -> Vec<f32> {
     sequence
 }
 
-pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Probe>) {
+pub fn run(args: &Args, callback: &mut impl SoftwareCallback, probe: Option<&Probe>) {
+    let cycle_blocks = args.case.cycle_blocks();
+    let rewind_every = (!matches!(args.case, Case::P18Builtin(_))).then_some(cycle_blocks);
     if let Some(path) = &args.capture {
-        capture_blocks(&mut callback, path, CYCLE_BLOCKS);
-        if args.case == Case::P17 && args.variant.is_empty() {
+        if rewind_every.is_none() {
+            assert_eq!(callback.rewind(), 0);
+        }
+        capture_blocks(callback, path, cycle_blocks, rewind_every);
+        if args.case.ordered() && args.variant.is_empty() {
             capture_blocks(
-                &mut callback,
+                callback,
                 &path.with_extension("repeat.f32le"),
                 CYCLE_BLOCKS,
+                rewind_every,
             );
         }
         return;
     }
     let extended = args.case != Case::P09;
     let pcm = fs::read(&args.reference).expect("read captured reference PCM");
-    assert_eq!(pcm.len(), CYCLE_BLOCKS * SAMPLES * 4);
+    assert_eq!(pcm.len(), cycle_blocks * SAMPLES * 4);
     let expected: Vec<f32> = pcm
         .chunks_exact(4)
         .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
@@ -329,6 +387,7 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
     let mut output = [f32::NAN; SAMPLES];
     assert_eq!(callback.rewind(), 0);
     for (block, reference) in expected.chunks_exact(SAMPLES).enumerate() {
+        output.fill(f32::NAN);
         assert_eq!(callback.process(&mut output), 0);
         assert_eq!(
             verify(&output, reference, block, true, extended).0,
@@ -338,7 +397,7 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
     }
 
     if let Some(path) = &args.capture_sequence {
-        capture_blocks(&mut callback, path, blocks);
+        capture_blocks(callback, path, blocks, rewind_every);
         return;
     }
     let mut rows = Vec::with_capacity(blocks);
@@ -363,9 +422,9 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
     let mut expired_slot = false;
 
     for block in 0..blocks {
-        let cycle_block = block % CYCLE_BLOCKS;
+        let cycle_block = block % cycle_blocks;
         let mut rewind = 0;
-        if cycle_block == 0 {
+        if cycle_block == 0 && rewind_every.is_some() {
             let before = clock.read();
             rewind_errors += usize::from(callback.rewind() != 0);
             rewind = clock.read() - before;

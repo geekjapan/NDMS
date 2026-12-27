@@ -8,7 +8,7 @@ mod history;
 mod reverb;
 pub use reverb::reverb_comb_wrap_selftest;
 
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, EffectError, Frame, Fused, PrepareSpec, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
 const DEFAULTS: [f32; 25] = [
@@ -118,7 +118,7 @@ impl Ring {
         let index = delay as isize;
         let fraction = delay - index as f32;
         let a = self.tap(index);
-        fraction.mul_add(self.tap(index + 1) - a, a)
+        fraction.fma(self.tap(index + 1) - a, a)
     }
 
     fn read(&self, delay: f64) -> f32 {
@@ -132,14 +132,14 @@ impl Ring {
         let fraction = (position - i as f64) as f32;
         let a = self.data[if i < size { i } else { 0 }];
         let b = self.data[if i + 1 < size { i + 1 } else { (i + 1) - size }];
-        fraction.mul_add(b - a, a)
+        fraction.fma(b - a, a)
     }
 
     fn diffuse(&mut self, input: f32, gain: f32) -> f32 {
         let delayed = self.data[self.write];
-        let value = finite(gain.mul_add(delayed, input));
+        let value = finite(gain.fma(delayed, input));
         self.push(value);
-        (-gain).mul_add(value, delayed)
+        (-gain).fma(value, delayed)
     }
 }
 
@@ -204,11 +204,12 @@ fn one_pole(hz: f64, rate: f64) -> f32 {
 }
 
 fn sin_phase(phase: f32) -> f32 {
+    // Use the f32 values of the pinned FastMath polynomial coefficients.
     let phase = phase - phase.floor() - 0.5;
     let square = phase * phase;
     -phase
-        * square.mul_add(
-            square.mul_add((-57.13348_f32).mul_add(square, 78.33317), -41.13684),
+        * square.fma(
+            square.fma((-57.133_476_f32).fma(square, 78.333_176), -41.13684),
             6.279744,
         )
 }
@@ -218,9 +219,9 @@ fn tanh_precise(x: f32) -> f32 {
         return x.signum();
     }
     let square = x * x;
-    let numerator = x * square.mul_add(square.mul_add(square + 378.0, 17_325.0), 135_135.0);
-    let denominator = square.mul_add(
-        square.mul_add(28.0_f32.mul_add(square, 3150.0), 62_370.0),
+    let numerator = x * square.fma(square.fma(square + 378.0, 17_325.0), 135_135.0);
+    let denominator = square.fma(
+        square.fma(28.0_f32.fma(square, 3150.0), 62_370.0),
         135_135.0,
     );
     numerator / denominator
@@ -569,7 +570,7 @@ impl Processor for Delay {
                     current
                 } else {
                     let blend = self.fade_position as f32 / self.fade_frames as f32;
-                    (1.0 - blend).mul_add(read(self.previous[channel]), current * blend)
+                    (1.0 - blend).fma(read(self.previous[channel]), current * blend)
                 }
             });
             let input = frame.map(finite);
@@ -578,20 +579,20 @@ impl Processor for Delay {
                 let mut feed = if freeze {
                     feedback_taps[channel]
                 } else {
-                    feedback_taps[channel].mul_add(feedback, input[channel])
+                    input[channel] + feedback_taps[channel] * feedback
                 };
                 if !freeze {
                     if p[16] > 0.001 {
-                        self.hp[channel] = hp.mul_add(feed - self.hp[channel], self.hp[channel]);
+                        self.hp[channel] = hp.fma(feed - self.hp[channel], self.hp[channel]);
                         feed -= self.hp[channel];
                     }
                     if p[17] < 0.999 {
-                        self.lp[channel] = lp.mul_add(feed - self.lp[channel], self.lp[channel]);
+                        self.lp[channel] = lp.fma(feed - self.lp[channel], self.lp[channel]);
                         feed = self.lp[channel];
                     }
                     if tape {
                         self.tape[channel] =
-                            tape_coefficient.mul_add(feed - self.tape[channel], self.tape[channel]);
+                            tape_coefficient.fma(feed - self.tape[channel], self.tape[channel]);
                         feed = tanh_precise(self.tape[channel] * drive) * inverse_drive;
                     }
                 }
@@ -606,7 +607,7 @@ impl Processor for Delay {
                 let mid = (taps[0] + taps[1]) * 0.5;
                 let mut side = (taps[0] - taps[1]) * 0.5 * width;
                 if p[21] > 0.001 {
-                    self.mono = mono_coefficient.mul_add(side - self.mono, self.mono);
+                    self.mono = mono_coefficient.fma(side - self.mono, self.mono);
                     side -= self.mono;
                 }
                 [mid + side, mid - side]
@@ -614,7 +615,7 @@ impl Processor for Delay {
                 taps
             };
             for channel in 0..2 {
-                frame[channel] = finite(dry.mul_add(input[channel], mix * wet[channel]) * output);
+                frame[channel] = finite(dry.fma(input[channel], mix * wet[channel]) * output);
                 output_peak = output_peak.max(frame[channel].abs());
             }
             if let Some(meter) = &mut self.meter {
@@ -633,5 +634,68 @@ impl Processor for Delay {
             frames.len(),
             flight,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(id: &str, frames: &mut [Frame], overrides: &[(u32, f32)]) {
+        let mut effect = prepare(
+            id,
+            &DeviceState {
+                params: &[],
+                bytes: None,
+            },
+            PrepareSpec {
+                sample_rate: 48_000,
+                max_block: 128,
+            },
+        )
+        .unwrap();
+        for &(index, value) in overrides {
+            effect.set_parameter(index, value);
+        }
+        for (index, block) in frames.chunks_mut(128).enumerate() {
+            let start = index * 128;
+            effect.process(
+                block,
+                ProcessContext {
+                    start_frame: start as u64,
+                    beat: start as f64 / 24_000.0,
+                    bpm: 120.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn wow_keeps_the_reference_fractional_echo_position() {
+        let mut frames = vec![[0.0; 2]; 18_577];
+        frames[6_576][0] = 1.0;
+        render("delay", &mut frames, &[(12, 1.0)]);
+        // The original LFO selects a fractional tap of 531/1024 at frame 18,576.
+        assert_eq!(frames[18_576], [493.0 / 1024.0, 0.0]);
+    }
+
+    #[test]
+    fn echo_feedback_rounds_before_mixing_with_new_input() {
+        let mut frames = vec![[0.0; 2]; 24_001];
+        frames[0][0] = 0.31;
+        frames[12_000][0] = 0.21;
+        render("delay", &mut frames, &[(10, 0.0), (12, 1.0)]);
+        assert_eq!(frames[24_000], [0.327_799_98, 0.0]);
+    }
+
+    #[test]
+    fn reverb_width_preserves_the_early_reflection_gain() {
+        let mut frames = [[0.0; 2]; 344];
+        frames[0][0] = 1.0;
+        render("reverb", &mut frames, &[(2, 0.0), (12, 1.0)]);
+        assert_eq!(frames[343], [0.085_934_64, 0.020_400_617]);
     }
 }

@@ -188,9 +188,9 @@ impl View {
             delay,
             wow as f32,
             flutter as f32,
-            cents(model.wow * f64::from(p[3]) * 0.004, wow),
+            cents(f64::from(model.wow * p[3]) * 0.004, wow),
             cents(
-                model.flutter * f64::from(p[4]) * 0.0015 * (1.0 + 0.35 * f64::from(p[7])),
+                f64::from(model.flutter * p[4]) * 0.0015 * (1.0 + 0.35 * f64::from(p[7])),
                 flutter,
             ),
             band,

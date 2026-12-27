@@ -113,7 +113,7 @@ pub(super) struct Controls {
 
 fn smoothstep(value: f32) -> f32 {
     let t = value.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    t * t * (-2.0_f32).mul_add(t, 3.0)
 }
 
 fn carrier_stage(m: f32) -> f32 {
@@ -126,7 +126,9 @@ fn envelope_guide_stage(m: f32) -> f32 {
 
 fn directional_weight(m: f32) -> f32 {
     let t = m.clamp(0.0, 1.0);
-    (1.0 - smoothstep(t) + 0.14 * (PI * t).sin()).clamp(0.0, 1.0)
+    0.14_f32
+        .mul_add((PI * t).sin(), 1.0 - smoothstep(t))
+        .clamp(0.0, 1.0)
 }
 
 fn deterministic_phase(seed: u64, bin: usize, channel: usize) -> f32 {

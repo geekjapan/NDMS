@@ -462,6 +462,78 @@ fn reads_nota_recovery_and_keeps_its_files_after_dismissal() {
 }
 
 #[test]
+fn restores_the_legacy_recovery_bundle_and_its_historical_assets() {
+    let temp = tempfile::tempdir().unwrap();
+    let recovery = RecoveryStore::new(temp.path());
+    let bundle = temp.path().join("project.nota");
+    let legacy = fixture(&bundle, 33);
+    const VERSION: &str = "v-20261225-123456-102f";
+    let mut objects = serde_json::Map::new();
+    let mut added_bytes = 0;
+    // Seed the pinned Nota v1 layout independently of commit_version.
+    for name in ["project.json", "window-layout.json"] {
+        let bytes = fs::read(bundle.join(name)).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let (prefix, suffix) = hash[..32].split_at(2);
+        let dir = bundle.join(".history/objects").join(prefix);
+        fs::create_dir_all(&dir).unwrap();
+        let mut compressed = Vec::new();
+        brotli::BrotliCompress(&mut bytes.as_slice(), &mut compressed, &Default::default())
+            .unwrap();
+        fs::write(dir.join(format!("{suffix}.br")), &compressed).unwrap();
+        objects.insert(name.to_owned(), json!(&hash[..32]));
+        added_bytes += compressed.len();
+    }
+    added_bytes += [SAMPLE_A, STATE]
+        .iter()
+        .map(|path| fs::metadata(bundle.join(path)).unwrap().len() as usize)
+        .sum::<usize>();
+    let index = json!({"historyFormat": 1, "head": VERSION, "versions": [{
+        "id": VERSION, "createdAt": "2026-12-25T12:34:56.0000000+00:00",
+        "appVersion": "Nota fixture", "projectFormat": 33, "starred": false,
+        "addedBytes": added_bytes, "files": objects, "binaries": [STATE, SAMPLE_A]
+    }]});
+    fs::write(bundle.join(".history/versions.json"), index.to_string()).unwrap();
+    let current = changed(&legacy, "unsaved B", SAMPLE_B);
+    put_manifest(&bundle, current.manifest());
+    fs::write(bundle.join("window-layout.json"), r#"{"layout":"B"}"#).unwrap();
+    fs::write(temp.path().join("session.active"), "active").unwrap();
+    let pending = recovery.discover().unwrap().unwrap();
+    let restored = pending.restore(&temp.path().join("restored.nota")).unwrap();
+    let historic = checkout_version(
+        restored.root(),
+        VERSION,
+        &temp.path().join("historical.nota"),
+    )
+    .unwrap();
+    assert_eq!(historic.original_version(), 33);
+    for (doc, sample, frame, layout) in [
+        (&restored, SAMPLE_B, [0.5, -0.5], r#"{"layout":"B"}"#),
+        (&historic, SAMPLE_A, [0.25, -0.25], r#"{"layout":"A"}"#),
+    ] {
+        let reference = doc.manifest()["tracks"][0]["audioClips"][0]["sample"]
+            .as_str()
+            .unwrap();
+        assert_eq!(reference, sample);
+        let resolved = doc.resolve_sample(reference).unwrap();
+        assert!(resolved.starts_with(doc.root()));
+        assert_eq!(Audio::read(&resolved).unwrap().frames[0], frame);
+        assert_eq!(
+            fs::read_to_string(doc.root().join("window-layout.json")).unwrap(),
+            layout
+        );
+        assert_eq!(
+            fs::read(doc.root().join(STATE)).unwrap(),
+            [0x4e, 0x44, 0x4d, 0x53]
+        );
+        assert_eq!(
+            doc.manifest()["fixtureDevice"]["unknown"],
+            9007199254740993_u64
+        );
+    }
+}
+
+#[test]
 fn corrupt_recovery_pointer_keeps_the_snapshot_available_on_disk() {
     let temp = tempfile::tempdir().unwrap();
     let store = RecoveryStore::new(temp.path());

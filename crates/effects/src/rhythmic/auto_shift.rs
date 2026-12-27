@@ -322,8 +322,9 @@ impl Detector {
                 for (k, (a, b)) in even.iter_mut().zip(odd).enumerate() {
                     let [wr, wi] = self.twiddle[k * twiddle_step];
                     let wi = if inverse { -wi } else { wi };
-                    let xr = b[0] * wr - b[1] * wi;
-                    let xi = b[0] * wi + b[1] * wr;
+                    // Match the reference's fused FFT to preserve the interpolated period.
+                    let xr = b[0].mul_add(wr, -(b[1] * wi));
+                    let xi = b[0].mul_add(wi, b[1] * wr);
                     *b = [a[0] - xr, a[1] - xi];
                     a[0] += xr;
                     a[1] += xi;
@@ -372,7 +373,7 @@ impl Detector {
             self.spectrum[window..nfft].fill([0.0; 2]);
             self.fft(nfft, false);
             for value in &mut self.spectrum[..nfft] {
-                *value = [value[0] * value[0] + value[1] * value[1], 0.0];
+                *value = [value[0].mul_add(value[0], value[1] * value[1]), 0.0];
             }
             self.fft(nfft, true);
             for lag in min_lag - 1..=max_lag + 1 {
@@ -1074,6 +1075,47 @@ impl Processor for AutoShift {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_shift_matches_reference_after_detector_hops() {
+        const RATE: f64 = 48_000.0;
+        let params = [0.0, 0.25, 1.0, 0.15, 0.625];
+        let mut effect = prepare(
+            &DeviceState {
+                params: &params,
+                bytes: None,
+            },
+            RATE,
+        )
+        .unwrap();
+        let mut seed = 0x79f5_a63d_u32;
+        let mut audio: [Frame; 1536] = std::array::from_fn(|frame| {
+            let time = frame as f64 / RATE;
+            let phase = std::f64::consts::TAU * 220.0 * time;
+            let tone = (0.45 * phase.sin() + 0.10 * (phase * 2.0).sin()) as f32;
+            let envelope = (0.67 + 0.32 * (std::f64::consts::TAU * 2.7 * time).sin()) as f32;
+            [tone, tone * 0.75].map(|sample| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 16) as f32 / 32_768.0 - 1.0;
+                (sample + 0.16 * noise) * envelope
+            })
+        });
+        effect.process(
+            &mut audio,
+            ProcessContext {
+                start_frame: 0,
+                beat: 0.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+        // Nota ea4778c PCM at frame 1507, channel 0, on the same synthetic input.
+        let actual = audio[1507][0];
+        let expected = 0.011_465_328;
+        assert!((actual - expected).abs() <= 1e-6, "{actual} vs {expected}");
+    }
 
     #[test]
     fn midi_target_respects_octave_lock_scale_selection_and_latch() {

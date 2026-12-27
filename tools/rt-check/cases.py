@@ -24,7 +24,14 @@ P17 = {
     "p17-mosaic": (17, "synthetic MOSC v1"),
     "p17-twin": (18, "twin/twin.bin"),
 }
-CASES = ("p09", "p11", "p12", "p13", "p18-utility", "p25", *P17)
+P18 = {f"p18-{kind:02}": kind for kind in range(31) if kind not in (4, 5, 28)}
+CASES = ("p09", "p11", "p12", "p13", "p18-utility", *P18, "p25", *P17)
+ORDERED = P17.keys() | P18.keys()
+P18_WARMUP = 512
+P18_DRY_ONSET_FRAME = 1
+P18_BEATS = 14
+P18_LOOP_DURATION_BEATS = 1216
+P18_BLOCKS = P18_BEATS * 24_000 // 128
 FRAMES = 8192
 TRACKS = 32
 RETURNS = 4
@@ -38,6 +45,8 @@ def prepare(case, work, fixed_synth, manifest):
     bundle = work / "source.nota"
     if case == "p11":
         return prepare_mix(bundle, manifest)
+    if case in P18:
+        return prepare_p18(bundle, P18[case])
     if case in {"p18-utility", "p25"}:
         track = prepare_mix_track(bundle, manifest, 0)
         track["sends"] = [0, 0, 0, 0]
@@ -141,9 +150,101 @@ def prepare_mix(bundle, manifest):
     return tracks
 
 
-def read_pcm(path):
+def prepare_p18(bundle, kind):
+    frames = P18_BLOCKS * 128
+    size = frames * 8
+    header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + size, b"WAVE", b"fmt ",
+                         16, 3, 2, 48_000, 48_000 * 8, 8, 32, b"data", size)
+    seed = 0x79F5A63D
+    pcm = bytearray(size)
+    for frame in range(frames):
+        time = frame / 48_000
+        phase = math.tau * 220 * time
+        tone = 0.45 * math.sin(phase) + 0.1 * math.sin(2 * phase)
+        envelope = 0.67 + 0.32 * math.sin(math.tau * 2.7 * time)
+        for channel in range(2):
+            seed = (seed * 1_664_525 + 1_013_904_223) & 0xFFFFFFFF
+            noise = (seed >> 16) / 32768 - 1
+            sample = (tone * (1 if channel == 0 else 0.75) + 0.16 * noise) * envelope
+            struct.pack_into("<f", pcm, (frame * 2 + channel) * 4, sample)
+    (bundle / "samples/p18.wav").write_bytes(header + pcm)
+    device = {"builtinKind": kind}
+    if kind == 29:
+        device.update(sidechainSource=0, sidechainTapPre=True)
+    return [{"type": 0, "volume": 0.25, "devices": [device],
+             "audioClips": [{"sample": "samples/p18.wav", "startBeat": 0,
+                             "loop": {"begin": 0, "end": P18_BEATS, "offset": 0,
+                                      "duration": P18_LOOP_DURATION_BEATS}}]}]
+
+
+def rms(samples):
+    total = 0.0
+    count = 0
+    for sample in samples:
+        total += sample * sample
+        count += 1
+    return math.sqrt(total / count)
+
+
+def compare_p18(case, pcm, latency):
+    frames = P18_BLOCKS * 128
+    wet = {side: read_pcm(pcm[f"{side}-full"], frames) for side in ("original", "rust")}
+    dry = {side: read_pcm(pcm[f"{side}-bypass"], frames) for side in wet}
+    repeat = {side: read_pcm(pcm[f"{side}-full"].with_suffix(".repeat.f32le")) for side in wet}
+    analyzer = P18[case] == 22
+    measured = P18_WARMUP * 128 * 2
+    evidence = {}
+    for side in wet:
+        wet_latency = latency[f"{side}-full"]
+        bypass_latency = latency[f"{side}-bypass"]
+        delay = wet_latency * 2
+        # Nota sums configured device delays. Rust reports effective Main delay.
+        expected_bypass_latency = wet_latency if side == "original" else 0
+        dry_onset = next(index // 2 for index, sample in enumerate(dry[side]) if sample != 0)
+        dry_latency = dry_onset - P18_DRY_ONSET_FRAME
+        wet_latency_ok = 0 <= delay <= measured
+        latency_ok = wet_latency_ok and bypass_latency == expected_bypass_latency and dry_latency == 0
+        result = {"latency_frames": wet_latency, "bypass_latency_frames": bypass_latency,
+                  "bypass_onset_frame": dry_onset, "bypass_effective_latency_frames": dry_latency,
+                  "latency_status": "PASS" if latency_ok else "FAIL",
+                  "repeat_vs_first_cycle_max_abs_delta": max(
+                      abs(a - b) for a, b in zip(wet[side], repeat[side]))}
+        if wet_latency_ok:
+            aligned = dry[side][measured - delay:len(dry[side]) - delay]
+            active = wet[side][measured:]
+            result["wet_rms"] = rms(active)
+            result["dry_rms"] = rms(aligned)
+            result["aligned_delta_rms"] = rms(a - b for a, b in zip(active, aligned))
+            responds = (delay == 0 and wet[side] == dry[side] if analyzer else
+                        result["aligned_delta_rms"] > 1e-5)
+            result["status"] = ("PASS" if latency_ok and responds and result["wet_rms"] > 1e-3
+                                and result["dry_rms"] > 1e-3 else "FAIL")
+        else:
+            result["status"] = "FAIL"
+        evidence[side] = result
+    deltas = {
+        "wet_max_abs_delta": max(abs(a - b) for a, b in zip(wet["original"], wet["rust"])),
+        "dry_max_abs_delta": max(abs(a - b) for a, b in zip(dry["original"], dry["rust"])),
+        "second_cycle_max_abs_delta": max(abs(a - b) for a, b in zip(repeat["original"], repeat["rust"])),
+    }
+    lens_ok = True
+    if analyzer:
+        lens = {side: read_pcm(pcm[f"{side}-full"].with_suffix(".lens.f32le"), 256) for side in wet}
+        deltas["lens_max_abs_delta"] = max(abs(a - b) for a, b in zip(lens["original"], lens["rust"]))
+        for side in lens:
+            evidence[side]["lens_rms"] = rms(lens[side])
+        lens_ok = all(side["lens_rms"] > 1e-3 for side in evidence.values())
+    passed = (all(delta <= TOLERANCE for delta in deltas.values())
+              and all(side["status"] == "PASS" for side in evidence.values())
+              and latency["original-full"] == latency["rust-full"] and lens_ok)
+    return {**evidence, **deltas, "status": "PASS" if passed else "FAIL",
+            "tolerance": TOLERANCE, "cycle_blocks": P18_BLOCKS, "activity_warmup_blocks": P18_WARMUP,
+            "builtin_kind": P18[case]}
+
+
+def read_pcm(path, frames=FRAMES):
     data = path.read_bytes()
-    if len(data) != FRAMES * 2 * 4:
+    if len(data) != frames * 2 * 4:
         raise ValueError(f"{path}: PCM capture length differs")
     samples = [sample for (sample,) in struct.iter_unpack("<f", data)]
     if not all(math.isfinite(sample) and abs(sample) < 1 for sample in samples):

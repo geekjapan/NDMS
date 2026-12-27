@@ -154,7 +154,7 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None, 
     )
     rust_project = work / "rust-build"
     rust_project.mkdir()
-    for source in ("assignment.rs", "native.rs", "paced.rs", "policy.rs", "utility.rs", "velocity.rs"):
+    for source in ("assignment.rs", "native.rs", "paced.rs", "p18_cases.rs", "policy.rs", "utility.rs", "velocity.rs"):
         shutil.copyfile(HERE / source, rust_project / source)
     shutil.copyfile(REPO / "tools/abi/groups/custom/scope_gain.ncdp", rust_project / "scope_gain.ncdp")
     dependencies = "\n".join(
@@ -194,9 +194,10 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None, 
         variants = ("", "bypass", "fewer") if case == "p13" else (
             ("", "fewer") if case == "p12" or case in cases.P17 else ("",)
         )
-        if case in {"p18-utility", "p25"}:
+        if case in {"p18-utility", "p25"} or case in cases.P18:
             variants = ("", "bypass")
         pcm = {}
+        latency = {}
         for variant in variants:
             for side in ("original", "rust"):
                 key = f"{side}-{variant or 'full'}"
@@ -213,11 +214,16 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None, 
                 with (captures / f"{key}.log").open("xb") as log:
                     subprocess.run(command, cwd=captures, env=env, stdout=log, stderr=subprocess.STDOUT,
                                    timeout=45, check=True)
-        case_receipt = cases.compare_capture(
-            case, pcm["original-full"], pcm["rust-full"],
-            pcm.get("original-bypass"), pcm.get("rust-bypass"),
-            pcm.get("original-fewer"), pcm.get("rust-fewer"),
-        )
+                if case in cases.P18:
+                    latency[key] = json.loads((captures / f"{key}.log").read_text().splitlines()[-1])["latency_frames"]
+        if case in cases.P18:
+            case_receipt = cases.compare_p18(case, pcm, latency)
+        else:
+            case_receipt = cases.compare_capture(
+                case, pcm["original-full"], pcm["rust-full"],
+                pcm.get("original-bypass"), pcm.get("rust-bypass"),
+                pcm.get("original-fewer"), pcm.get("rust-fewer"),
+            )
         write_json(captures / "validation.json", case_receipt)
 
     original_modules = {
@@ -301,7 +307,11 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None, 
         },
     )
     lock.rmdir()
+    if case in cases.P18 and case_receipt["status"] != "PASS":
+        print(f"P18 preflight failed: {work / 'captures/validation.json'}", flush=True)
+        return False
     print(f"prepared {work}", flush=True)
+    return True
 
 
 def percentile99(values):
@@ -335,7 +345,8 @@ def summarize(rows, summary, seconds, traced, case_receipt=None, ordered_referen
     late = [int(row["finished_late_ns"]) for row in rows]
     started_late = [int(row["started_after_deadline"]) != 0 for row in rows]
     entered_wait_late = [int(row["ready_after_deadline"]) != 0 for row in rows]
-    rewind = [int(row["rewind_ns"]) for row in rows[::CYCLE_BLOCKS]]
+    cycle_blocks = (case_receipt or {}).get("cycle_blocks", CYCLE_BLOCKS)
+    rewind = [int(row["rewind_ns"]) for row in rows[::cycle_blocks]]
     stats = {
         **summary,
         "process_p99_ns": percentile99(render),
@@ -469,6 +480,13 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", cas
             result.update(summarize(list(csv.DictReader(stream)), summary, seconds, trace is not None,
                                     case_receipt, sequence_reference is not None))
         keys = ["pcm_status", "process_status", "trace_status" if trace is not None else "schedule_status"]
+        if case in cases.P18:
+            receipt = json.loads(output[0])
+            latency = receipt["latency_frames"]
+            result.update(latency_frames=latency, latency_status=(
+                "PASS" if latency == case_receipt[side]["latency_frames"] else "FAIL"
+            ))
+            keys.append("latency_status")
         if case != "p09" and trace is not None:
             probe = json.loads(output[-2])
             allocations, frees = probe["callback_allocations"], probe["callback_frees"]
@@ -521,7 +539,7 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", cas
     return result
 
 
-def capture_sequence(work, dest, case, seconds):
+def capture_sequence(work, dest, case, seconds, case_receipt):
     stage = dest / "ordered-reference"
     stage.mkdir()
     data = stage / "nota-data"
@@ -538,13 +556,18 @@ def capture_sequence(work, dest, case, seconds):
     blocks = seconds * RATE // BLOCK
     size = blocks * BLOCK * 2 * 4
     prefix = (work / "captures/original-full.repeat.f32le").read_bytes()
+    if case in cases.P18:
+        latency = json.loads((stage / "stdout.log").read_text().splitlines()[0])["latency_frames"]
+        if latency != case_receipt["original"]["latency_frames"]:
+            raise ValueError("original latency changed for the ordered PCM sequence")
     with output.open("rb") as stream:
         if output.stat().st_size != size or stream.read(len(prefix)) != prefix:
-            raise ValueError("P17 ordered PCM size or independently captured second cycle differs")
+            raise ValueError("ordered PCM size or independently captured second cycle differs")
+    cycle_blocks = cases.P18_BLOCKS if case in cases.P18 else CYCLE_BLOCKS
     return output, {
         "path": str(output.relative_to(dest)), "sha256": digest(output), "bytes": size,
-        "seconds": seconds, "blocks": blocks, "discarded_warmup_blocks": CYCLE_BLOCKS,
-        "rewind_every_blocks": CYCLE_BLOCKS, "independent_second_cycle_exact": True,
+        "seconds": seconds, "blocks": blocks, "discarded_warmup_blocks": cycle_blocks,
+        "rewind_every_blocks": None if case in cases.P18 else cycle_blocks, "independent_second_cycle_exact": True,
     }
 
 
@@ -581,10 +604,18 @@ def run(work, seconds, trace_seconds, scheduler=None):
         report.update(case=case, case_pcm_validation=case_receipt)
     if case == "p12":
         report["isolated_assignment_comparison_status"] = "NOT RUN"
+    if case in cases.P18:
+        report["isolated_increment_status"] = "NOT RUN"
     if case == "p25":
         report["editor_cancellation_status"] = "NOT RUN"
     if scheduler is not None:
         report["scheduler_profile"] = scheduler
+    if case in cases.P18 and (case_receipt or {}).get("status") != "PASS":
+        report.update(status="FAIL", blocked_before_timing="P18 callback PCM, activity or latency differs",
+                      allocation_status="NOT RUN")
+        write_json(report_file, report)
+        print(f"report {report_file}", flush=True)
+        return False
     if case in cases.P17 and case_receipt["repeated_cycle"]["cross_engine_status"] != "PASS":
         report.update(status="FAIL", blocked_before_timing="original and Rust disagree on second-cycle PCM",
                       allocation_status="NOT RUN")
@@ -594,10 +625,10 @@ def run(work, seconds, trace_seconds, scheduler=None):
     write_json(report_file, report)
     print(f"report {report_file}", flush=True)
     sequence_reference = None
-    if case in cases.P17:
+    if case in cases.ORDERED:
         try:
             sequence_reference, report["ordered_pcm_reference"] = capture_sequence(
-                work, dest, case, max(seconds, trace_seconds or 0)
+                work, dest, case, max(seconds, trace_seconds or 0), case_receipt
             )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report.update(status="FAIL", blocked_before_timing=str(error), allocation_status="NOT RUN")
@@ -690,9 +721,8 @@ def main():
     compare.add_argument("--scheduler", choices=(MACH_POLICY,), help="opt in to per-thread Mach scheduling")
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.capture, args.work.absolute(), args.case, args.ndms_archive_revision,
-                args.nota_source, args.ndms_archive_tree)
-        return 0
+        return 0 if prepare(args.capture, args.work.absolute(), args.case, args.ndms_archive_revision,
+                            args.nota_source, args.ndms_archive_tree) else 1
     return 0 if run(args.work.resolve(), args.seconds, args.trace_seconds, args.scheduler) else 1
 
 

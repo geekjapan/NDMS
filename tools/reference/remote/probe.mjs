@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const require = createRequire(import.meta.url);
 const [pinnedFixture, embeddedFixture] = process.argv.slice(2);
 const track = 'Synthetic Browser Track';
+const alternate = 'Synthetic Alternate Track';
 
 function check(value) {
   if (!value) throw new Error('Remote compatibility check failed');
@@ -56,6 +57,7 @@ function startFixture(executable) {
     undo: () => response('undo', 'level'),
     measure: () => response('measure', 'measuring'),
     end: () => response('end', 'ended'),
+    selectHostTrack: secondary => response(secondary ? 'host-alternate' : 'host-primary', 'selection'),
     owner: (action, connection) => response(`${action} ${connection}`, 'owner'),
     async pairInto(fill) {
       const pending = once(privateLines, 'line');
@@ -80,6 +82,17 @@ async function makeClient(browser, origin, pinned) {
   });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
+  await page.addInitScript(() => {
+    // Close the real socket without an owner kick, so the client's automatic retry runs.
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) {
+        super(...args);
+        const interrupt = () => this.close();
+        window.addEventListener('fixture-interrupt', interrupt);
+        this.addEventListener('close', () => window.removeEventListener('fixture-interrupt', interrupt));
+      }
+    };
+  });
   let fault = false;
   let sockets = 0;
   let welcomes = 0;
@@ -115,6 +128,7 @@ async function makeClient(browser, origin, pinned) {
   const keys = page.locator(pinned ? '[data-t^="n"]' : '[data-pitch]');
   const player = page.locator(pinned ? 'button.play' : '[data-transport="play"]');
   const stop = page.getByRole('button', { name: 'Stop', exact: true });
+  const trackPicker = page.locator('#tracks');
 
   async function available() {
     if (pinned) {
@@ -178,6 +192,78 @@ async function makeClient(browser, origin, pinned) {
     async select(name) {
       await page.getByRole('button', { name, exact: true }).click();
     },
+    async selectTrack(name) {
+      if (pinned) {
+        await page.getByRole('button', { name: 'Choose the track to play' }).click();
+        await page.getByRole('dialog', { name: 'Play on track' }).getByText(name, { exact: true }).click();
+      } else {
+        await trackPicker.selectOption({ label: name });
+      }
+    },
+    async followHost() {
+      if (pinned) {
+        await page.getByRole('button', { name: 'Choose the track to play' }).click();
+        const follow = page.getByRole('dialog', { name: 'Play on track' }).locator('.toggle');
+        if (!await follow.locator('.switch.on').count()) await follow.click();
+        await page.getByRole('button', { name: 'Close', exact: true }).click({ position: { x: 10, y: 10 } });
+      } else {
+        await page.locator('#follow').check();
+      }
+    },
+    async selectedTrack(name, follow) {
+      await page.waitForFunction(({ pinned, name, follow }) => {
+        if (pinned) {
+          const picker = document.querySelector('header .picker');
+          return picker?.querySelector('.name')?.textContent === name &&
+            picker.querySelector('.sub')?.textContent.includes('following Nota') === follow;
+        }
+        return document.querySelector('#tracks')?.selectedOptions[0]?.text === name &&
+          document.querySelector('#follow')?.checked === follow;
+      }, { pinned, name, follow });
+    },
+    async theme(dark, accent) {
+      await page.waitForFunction(({ dark, accent }) => {
+        const root = document.documentElement;
+        return root.dataset.theme === (dark ? 'dark' : 'light') &&
+          getComputedStyle(root).getPropertyValue('--accent').trim().toLowerCase() === accent;
+      }, { dark, accent });
+    },
+    async scenes(updated) {
+      await this.select('Scenes');
+      if (pinned) {
+        await page.getByRole('button', { name: `Launch scene ${updated ? 2 : 1} — queued, hold to cancel`, exact: true }).waitFor();
+        await page.getByRole('button', { name: `Launch scene ${updated ? 1 : 2}`, exact: true }).waitFor();
+        await page.getByRole('button', { name: `${track} · scene 1: ${updated ? 'playing' : 'queued, hold to cancel'}`, exact: true }).waitFor();
+        await page.getByRole('button', { name: `${alternate} · scene 2: ${updated ? 'queued, hold to cancel' : 'stopped'}`, exact: true }).waitFor();
+        for (const number of [1, 2]) {
+          await page.locator('button.scene').filter({ hasText: new RegExp(`^Scene ${number}$`) }).waitFor();
+        }
+      } else {
+        for (const number of [1, 2]) {
+          const scene = page.getByRole('button', { name: `Scene ${number}`, exact: true });
+          await scene.waitFor();
+          check(await scene.getAttribute('aria-pressed') === String(number === (updated ? 2 : 1)));
+        }
+        await page.getByRole('button', { name: `${track} · ${updated ? 'Playing' : 'Queued'}`, exact: true }).waitFor();
+        await page.getByRole('button', { name: `${alternate} · ${updated ? 'Queued' : 'Ready'}`, exact: true }).waitFor();
+      }
+    },
+    async macro(name, percent) {
+      const slider = page.getByRole('slider', { name, exact: true });
+      await slider.waitFor();
+      if (pinned) {
+        await until(async () => await slider.getAttribute('aria-valuenow') === String(percent));
+        await slider.getByText(`${percent}%`, { exact: true }).waitFor();
+      } else {
+        await until(async () => Number(await slider.inputValue()) === percent / 100);
+        const row = page.locator('.macro-row').filter({ has: slider });
+        await row.locator('output').filter({ hasText: new RegExp(`^${percent}%$`) }).waitFor();
+      }
+    },
+    async volumeHeld(held) {
+      const label = page.locator(pinned ? '.mixer .strips .held' : '[data-mix] .held');
+      await label.filter({ hasText: /.+ has it$/ }).waitFor({ state: held ? 'visible' : 'hidden' });
+    },
     async dragVolume() {
       const volume = page.locator(pinned ? '.mixer .strips .fader' : '[data-mix] [data-kind="vol"]').first();
       await volume.scrollIntoViewIfNeeded();
@@ -239,6 +325,15 @@ async function makeClient(browser, origin, pinned) {
       await available();
       check(sent.filter(type => type === 'pair').length === 1);
     },
+    async retryAfterInterrupt(reload = false) {
+      const before = welcomes;
+      const hellos = sent.filter(type => type === 'hello').length;
+      if (reload) await page.reload();
+      else await page.evaluate(() => window.dispatchEvent(new Event('fixture-interrupt')));
+      await until(() => welcomes > before);
+      check(welcomes === before + 1 && sent.filter(type => type === 'hello').length === hellos + 1);
+      check(sent.filter(type => type === 'pair').length === 1);
+    },
     close: () => context.close(),
   };
 }
@@ -262,9 +357,10 @@ try {
     let first;
     let second;
     const actions = () => server.records.filter(record => record.type === 'action');
-    const expect = async (action, connection, mark) => {
+    const expect = async (action, connection, mark, target) => {
       const row = await until(() => actions().slice(mark)
         .find(event => event.action === action && event.connection === connection));
+      if (target !== undefined) check(row.track === target);
       return row.pitch;
     };
     try {
@@ -343,17 +439,19 @@ try {
       check(changed.canUndo && !changed.previews);
       const restored = await server.undo();
       check(restored.volume === original.volume && !restored.canUndo);
-      await first.select('Keys');
-
       stage = `${kind}: revoke access while a fader is held`;
       await server.owner('grant', b);
       await until(() => second.policies.at(-1) === 'control');
       await second.select('Mixer');
       await second.dragVolume();
       await until(async () => (await server.level()).previews === 1);
+      await first.volumeHeld(true);
+      await second.volumeHeld(false);
       await server.owner('restrict', b);
       await until(() => second.policies.at(-1) === 'play');
       await second.up();
+      await first.volumeHeld(false);
+      await first.select('Keys');
       const afterRevocation = await server.level();
       check(!afterRevocation.previews && !afterRevocation.canUndo && afterRevocation.volume === original.volume);
       await second.select('Keys');
@@ -430,9 +528,81 @@ try {
       await first.blocked('play');
       check(first.sent.filter(type => type === 'play').length === playPackets);
       check(actions().slice(mark).map(event => event.action).join(',') === 'stop');
+
+      const noteOnTrack = async (connection, target) => {
+        const from = server.actionCount();
+        await first.down();
+        const played = await expect('on', connection, from, target);
+        await first.up();
+        check(await expect('off', connection, from, target) === played);
+        check(actions().slice(from).map(event => event.action).join(',') === 'on,off');
+      };
+      stage = `${kind}: follow host selection and route notes to it`;
+      await first.followHost();
+      await first.selectedTrack(track, true);
+      await server.selectHostTrack(true);
+      await first.selectedTrack(alternate, true);
+      await noteOnTrack(rebound.connection, 1);
+
+      stage = `${kind}: manually select the other track and verify note routing`;
+      await first.selectTrack(track);
+      await first.selectedTrack(track, false);
+      await noteOnTrack(rebound.connection, 0);
+      await first.selectTrack(alternate);
+      await first.selectedTrack(alternate, false);
+      await server.selectHostTrack(false);
+      await noteOnTrack(rebound.connection, 1);
+
+      stage = `${kind}: original theme and scenes before the interruption`;
+      await first.theme(true, '#ffb775');
+      stage = `${kind}: queued scenes before the interruption`;
+      await first.scenes(false);
+      stage = `${kind}: distinct macro values before the interruption`;
+      await first.select('Macros');
+      await first.macro('Alternate tone', 61);
+      await first.selectTrack(track);
+      await first.macro('Primary tone', 23);
+      await first.selectTrack(alternate);
+      await first.macro('Alternate tone', 61);
+
+      stage = `${kind}: automatic retry after a transient socket interruption`;
+      const policyCount = first.policies.length;
+      await server.owner('refresh-on-drop', rebound.connection);
+      await first.retryAfterInterrupt();
+      check(server.records.some(record => record.type === 'presentation-refreshed'));
+      await until(() => first.policies.length > policyCount && first.policies.at(-1) === 'play');
+      const restoredPeer = await server.clients();
+      check(restoredPeer.total === 2 && restoredPeer.clients.length === 2);
+      const rejoined = restoredPeer.clients.find(client => client.connection !== b);
+      check(rejoined.connection !== rebound.connection && !rejoined.control);
+
+      stage = `${kind}: restored track, follow preference and refreshed macro after retry`;
+      await first.selectedTrack(alternate, false);
+      await first.macro('Alternate tone', 73);
+      stage = `${kind}: refreshed light theme and scene labels and state after retry`;
+      await first.theme(false, '#2457ba');
+      stage = `${kind}: refreshed scenes on reconnect`;
+      await first.scenes(true);
+      stage = `${kind}: restored play-only controls and note target after retry`;
+      await first.select('Keys');
+      await first.blocked('play');
+      check(first.sent.filter(type => type === 'play').length === playPackets);
+      await noteOnTrack(rejoined.connection, 1);
+
+      stage = `${kind}: reload the second tab and check the host grant`;
+      await server.owner('grant', b);
+      await until(() => second.policies.at(-1) === 'control');
+      const subscriptions = second.policies.length;
+      await second.retryAfterInterrupt(true);
+      await until(() => second.policies.length > subscriptions && second.policies.at(-1) === 'control');
+      const afterReload = (await server.clients()).clients;
+      check(afterReload.length === 2);
+      check(afterReload.some(peer => peer.connection === rejoined.connection && !peer.control));
+      check(afterReload.some(peer => peer.connection !== b && peer.control));
       check(!first.fault() && !second.fault());
       const release = kind === 'pinned Svelte' ? 'visibility release' : 'panic packet';
-      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, mixer undo and revoke, shared transport, rotation and touch cancellation, peer-isolated disconnect, reconnect`);
+      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, mixer undo, peer touch and revoke, shared transport, rotation and touch cancellation, peer-isolated disconnect, manual reconnect, same-tab reload, track selection and follow, automatic reconnect with refreshed theme, scenes and macros`);
+      console.log(`UNSUPPORTED ${kind}: custom scene titles are absent from the pinned session packet; numbered scene labels were checked`);
     } finally {
       await Promise.all([first?.close(), second?.close()]);
       await server.close();

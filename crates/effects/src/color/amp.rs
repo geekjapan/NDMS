@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::oversample::Oversampler;
-use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, tanh};
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
+use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, tanh_fused};
+use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
 mod observation;
@@ -115,23 +115,24 @@ const MODELS: [Model; 7] = [
 
 fn shaper(p: [f32; 24], model: &'static Model) -> (impl Fn(f32) -> f32 + Copy, f32, f32) {
     let gain = p[1] / 10.0;
-    let drive = model.drive * (0.35 + gain * gain * 3.0);
+    let drive = model.drive * (gain * gain).fma(3.0, 0.35);
     let even = p[19] >= 0.5;
     let makeup = if even {
         1.0
     } else {
         (1.6 / drive.max(0.001).sqrt()).clamp(0.2, 2.5)
     };
+    let even_amount = gain.fma(1.4, 0.4);
     let bias_dc = model.bias.tanh();
     let shape = move |input| {
         if even {
             let pre = input * drive * 0.5;
-            let harmonic = 0.5 * (tanh(pre + 0.6) + tanh(0.6 - pre)) - 0.537_049_6;
-            input - harmonic * (0.4 + 1.4 * gain)
+            let harmonic = (tanh_fused(pre + 0.6) + tanh_fused(0.6 - pre)).fma(0.5, -0.537_049_6);
+            (-harmonic).fma(even_amount, input)
         } else {
-            let mut sample = tanh(input * drive + model.bias);
+            let mut sample = tanh_fused(input.fma(drive, model.bias));
             for _ in 1..model.stages {
-                sample = tanh(sample * 2.0);
+                sample = tanh_fused(sample * 2.0);
             }
             sample - bias_dc
         }
@@ -448,15 +449,19 @@ impl Processor for Amp {
         for frame in frames.iter_mut() {
             let dry = *frame;
             let pre = std::array::from_fn(|c| {
-                let high = self.filters[c][0].run(dry[c], coefficients[0]);
-                self.filters[c][1].run(high, coefficients[1])
+                let high = self.filters[c][0].run_fused(dry[c], coefficients[0]);
+                self.filters[c][1].run_fused(high, coefficients[1])
             });
             let mut wet = self.os.run(pre, |samples| samples.map(shape));
             for (c, sample) in wet.iter_mut().enumerate() {
-                *sample = self.dc[c].run(*sample, pole);
+                let dc = &mut self.dc[c];
+                let input = *sample;
+                *sample = pole.fma(dc.output, input - dc.input);
+                dc.input = input;
+                dc.output = *sample;
                 for (i, coefficient) in coefficients.iter().copied().enumerate().skip(2) {
                     if p[8] >= 0.5 || !(7..14).contains(&i) {
-                        *sample = self.filters[c][i].run(*sample, coefficient);
+                        *sample = self.filters[c][i].run_fused(*sample, coefficient);
                     }
                 }
                 *sample *= makeup;

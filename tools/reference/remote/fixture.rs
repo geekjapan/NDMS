@@ -14,8 +14,11 @@ use std::{
 use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
-use ndms_remote::{Access, HostAction, HostCapabilities, RemoteHub};
-use ndms_session::ProjectSession;
+use ndms_remote::{
+    Access, ControlBinding, ControlDevice, ControlKnob, ControlPage, HostAction, HostCapabilities,
+    RemoteHub, TrackControls,
+};
+use ndms_session::{Command, DeviceKind, ProjectSession};
 use ndms_transport::Transport;
 use serde_json::json;
 
@@ -25,6 +28,63 @@ fn stamp(session: &ProjectSession) -> GraphStamp {
         generation: current.generation,
         revision: current.revision,
     }
+}
+
+fn present(hub: &RemoteHub, session: &ProjectSession, resumed: bool) {
+    let primary = session.track_id(0).unwrap();
+    let alternate = session.track_id(1).unwrap();
+    let accent = if resumed { "#2457ba" } else { "#ffb775" };
+    let background = if resumed { "#f3f1ea" } else { "#232b31" };
+    hub.set_presentation(
+        session.stamp().generation,
+        &[
+            json!({"t":"theme","on":"fixture","dark":"fixture","light":"fixture",
+                "ink":["#232b31","#f3f1ea"],"th":{"fixture":{
+                    "name":"Synthetic Browser Theme","dark":!resumed,
+                    "c":{"BgApp":background,"Accent":accent}}}}),
+            json!({"t":"ses","n":2,"sel":null,"q":[usize::from(resumed)],"tr":[
+                {"id":primary,"c":[[if resumed { 3 } else { 2 },4,0],[0,0,0]]},
+                {"id":alternate,"c":[[0,0,0],[if resumed { 2 } else { 1 },4,0]]}
+            ]}),
+        ],
+    );
+}
+
+fn controls(session: &ProjectSession) -> Vec<TrackControls> {
+    ["Primary tone", "Alternate tone"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let track = session.track_id(index).unwrap();
+            let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            let normalized = session.document().manifest()["tracks"][index]["devices"][0]["params"]
+                [0]
+            .as_f64()
+            .unwrap();
+            TrackControls {
+                track,
+                devices: vec![ControlDevice {
+                    name: "Synthetic Filter".into(),
+                    pages: vec![ControlPage {
+                        name: "Main".into(),
+                        knobs: vec![ControlKnob {
+                            name: name.into(),
+                            normalized,
+                            text: format!("{:.0}%", normalized * 100.0),
+                            automated: false,
+                            binding: ControlBinding::DeviceParameter {
+                                device,
+                                parameter: 0,
+                                min: 0.0,
+                                max: 1.0,
+                            },
+                        }],
+                    }],
+                }],
+                xy: None,
+            }
+        })
+        .collect()
 }
 
 struct Output {
@@ -83,7 +143,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut private = unsafe { File::from_raw_fd(3) };
     let document = ProjectDocument::new().with_manifest(json!({
         "formatVersion": 39,
-        "tracks": [{"type": 1, "name": "Synthetic Browser Track", "instrument":{"kind":0}, "volume": 1.0}],
+        "sceneCount": 2,
+        "tracks": [
+            {"type":1,"name":"Synthetic Browser Track","instrument":{"kind":0},"volume":1.0,
+                "devices":[{"builtinKind":7,"bypassed":true,"params":[0.23]}]},
+            {"type":1,"name":"Synthetic Alternate Track","instrument":{"kind":0},"volume":1.0,
+                "devices":[{"builtinKind":7,"bypassed":true,"params":[0.61]}]}
+        ],
         "transport": {"bpm": 128}
     }))?;
     let mut session = ProjectSession::new(document);
@@ -91,8 +157,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut hub = RemoteHub::new();
     hub.set_host_capabilities(HostCapabilities {
         notes: true,
+        macros: true,
         ..HostCapabilities::default()
     });
+    hub.set_selected_track(session.track_id(0));
+    present(&hub, &session, false);
     let addr = hub.start(0)?;
     assert!(addr.ip().is_loopback());
     println!("{}", json!({"type": "ready", "port": addr.port()}));
@@ -107,6 +176,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let mut output: Option<Output> = None;
     let mut events = Vec::new();
+    let mut controls_stamp = None;
+    let mut refresh_on_drop = None;
     let mut poll_at = Instant::now();
     loop {
         if let Some(out) = &mut output {
@@ -126,6 +197,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(command) if command == "quit" => break,
             Ok(command) if command == "pair" => {
                 writeln!(private, "{}", hub.pairing_code()?.as_str())?;
+            }
+            Ok(command) if command == "host-primary" || command == "host-alternate" => {
+                hub.set_selected_track(session.track_id(usize::from(command == "host-alternate")));
+                println!(r#"{{"type":"selection"}}"#);
             }
             Ok(command) if command == "level" || command == "undo" => {
                 if command == "undo" {
@@ -162,6 +237,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "grant" => hub.set_access(&client.device.id, Access::Control),
                     "restrict" => hub.set_access(&client.device.id, Access::PlayNotes),
                     "drop" => hub.disconnect(connection),
+                    "refresh-on-drop" => {
+                        assert!(refresh_on_drop.replace(connection).is_none());
+                        true
+                    }
                     _ => return Err("unknown operation".into()),
                 };
                 assert!(changed);
@@ -175,26 +254,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         poll_at = Instant::now() + Duration::from_millis(4);
+        if controls_stamp != Some(session.stamp()) {
+            hub.set_controls(session.stamp(), controls(&session));
+            controls_stamp = Some(session.stamp());
+        }
         hub.tick(&mut session, &mut transport, |event| events.push(event));
+        if refresh_on_drop.is_some_and(|connection| {
+            !hub.active_clients()
+                .iter()
+                .any(|client| client.connection == connection)
+        }) {
+            refresh_on_drop = None;
+            let device = session
+                .device_id(session.track_id(1).unwrap(), DeviceKind::Audio, 0)
+                .unwrap();
+            session.apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: 0.73,
+                }],
+            )?;
+            present(&hub, &session, true);
+            println!(r#"{{"type":"presentation-refreshed"}}"#);
+        }
         for event in events.drain(..) {
             if let Some(out) = &mut output {
                 input::enqueue(&mut out.control, &session, &event).unwrap();
             }
-            let (action, pitch) = match event.action {
+            let (action, pitch, track) = match event.action {
                 HostAction::NoteOn {
-                    pitch, velocity, ..
+                    pitch,
+                    velocity,
+                    track,
                 } => {
                     assert!(velocity > 0.0 && velocity <= 1.0);
-                    ("on", Some(pitch))
+                    ("on", Some(pitch), session.track_index(track))
                 }
-                HostAction::NoteOff { pitch, .. } => ("off", Some(pitch)),
-                HostAction::Play => ("play", None),
-                HostAction::Stop => ("stop", None),
+                HostAction::NoteOff { pitch, track } => {
+                    ("off", Some(pitch), session.track_index(track))
+                }
+                HostAction::Play => ("play", None, None),
+                HostAction::Stop => ("stop", None, None),
                 _ => continue,
             };
             println!(
                 "{}",
-                json!({"type": "action", "action": action, "pitch": pitch, "connection": event.connection})
+                json!({"type": "action", "action": action, "pitch": pitch, "track": track, "connection": event.connection})
             );
         }
         io::stdout().flush()?;

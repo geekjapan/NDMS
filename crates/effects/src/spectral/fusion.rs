@@ -849,3 +849,74 @@ impl Processor for Fusion {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use crate::{Effect, ProcessContext, Sidechain};
+    use serde_json::json;
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn spectral_partial_transport_preserves_phase_with_a_delayed_key() {
+        const RATE: u32 = 48_000;
+        const BLOCK: usize = 128;
+        const LAST_BLOCK: usize = 112_768;
+        let mut params = super::DEFAULTS;
+        params[2] = 0.65;
+        params[3] = 0.35;
+        let mut effect = Effect::prepare(
+            &json!({"builtinKind": 29, "params": params.as_slice()}),
+            RATE,
+            BLOCK,
+        )
+        .unwrap();
+        let mut seed = 0x79f5_a63d_u32;
+        let mut key = [[0.0; 2]; BLOCK];
+        let mut block = key;
+        for start in (0..=LAST_BLOCK).step_by(BLOCK) {
+            let src = std::array::from_fn(|i| {
+                let time = (start + i) as f64 / f64::from(RATE);
+                let phase = TAU * 220.0 * time;
+                let tone = (0.45 * phase.sin() + 0.10 * (phase * 2.0).sin()) as f32;
+                let envelope = (0.67 + 0.32 * (TAU * 2.7 * time).sin()) as f32;
+                std::array::from_fn(|channel| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = (seed >> 16) as f32 / 32_768.0 - 1.0;
+                    let tone = if channel == 0 { tone } else { tone * 0.75 };
+                    (tone + 0.16 * noise) * envelope
+                })
+            });
+            block = src;
+            effect.process(
+                &mut block,
+                ProcessContext {
+                    start_frame: start as u64,
+                    beat: start as f64 / 24_000.0,
+                    bpm: 120.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: Some(Sidechain {
+                        frames: &key,
+                        gain_db: 0.0,
+                        mix: 1.0,
+                    }),
+                },
+            );
+            key = src;
+        }
+
+        // The pinned native P18 replay contains a split partial at this hop.
+        let expected = [0.000_874_451_25, 0.095_210_65];
+        let frame = 112_794;
+        for (channel, (sample, expected)) in block[frame - LAST_BLOCK]
+            .into_iter()
+            .zip(expected)
+            .enumerate()
+        {
+            assert!(
+                (sample - expected).abs() <= 1e-6,
+                "frame {frame}, channel {channel}: {sample} vs {expected}"
+            );
+        }
+    }
+}

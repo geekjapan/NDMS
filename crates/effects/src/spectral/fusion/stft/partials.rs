@@ -10,7 +10,7 @@ const FLOOR: f32 = 1.0e-10;
 const MIN_MASS: f32 = 1.0e-9;
 
 fn sqrt_hann_kernel(distance: f32) -> f32 {
-    let divisor = 1.0 - 4.0 * distance * distance;
+    let divisor = (-4.0 * distance).mul_add(distance, 1.0);
     if divisor.abs() < 1.0e-4 {
         PI * 0.25
     } else {
@@ -172,7 +172,7 @@ impl Path {
         let mut total = 0.0;
         for peak in peaks {
             let mag = frame.mag[peak.bin as usize];
-            total += mag * mag;
+            total = mag.mul_add(mag, total);
             if mag > strongest {
                 strongest = mag;
                 anchor = peak.frequency;
@@ -199,9 +199,10 @@ impl Path {
                 if !(1.0..=32.0).contains(&order) {
                     continue;
                 }
-                let error = (peak.frequency - order * pitch) / (0.32 + 0.008 * peak.frequency);
+                let error = (-order).mul_add(pitch, peak.frequency)
+                    / 0.008_f32.mul_add(peak.frequency, 0.32);
                 let mag = frame.mag[peak.bin as usize];
-                let weight = mag * mag / (1.0 + error * error);
+                let weight = mag * mag / error.mul_add(error, 1.0);
                 score += weight;
                 weighted_pitch += weight * peak.frequency / order;
             }
@@ -213,6 +214,7 @@ impl Path {
         best
     }
 
+    // Preserve reference rounding before choosing harmonic matches and destination bins.
     pub(super) fn move_partials(
         &mut self,
         direction: usize,
@@ -297,8 +299,8 @@ impl Path {
             };
             let harmonic = both_harmonic
                 && (1.0..=32.0).contains(&order)
-                && (order * carrier.fundamental - peak.frequency).abs()
-                    < 0.45 + 0.012 * peak.frequency;
+                && order.mul_add(carrier.fundamental, -peak.frequency).abs()
+                    < 0.012_f32.mul_add(peak.frequency, 0.45);
 
             let peak = &mut carrier.peaks[index];
             let mut remaining_carrier = peak.mass;
@@ -347,10 +349,10 @@ impl Path {
                     let share = (mass * inverse_mass).clamp(0.0, 1.0).sqrt();
                     let raw_target =
                         peak.frequency * (destination / peak.frequency).powf(move_to_guide);
-                    let max_glide = 12.0 + 0.55 * peak.frequency;
+                    let max_glide = 0.55_f32.mul_add(peak.frequency, 12.0);
                     let desired_shift = (raw_target - peak.frequency).clamp(-max_glide, max_glide);
                     let final_frequency = (peak.frequency + desired_shift).clamp(1.0, max_bin);
-                    average_shift += desired_shift * mass;
+                    average_shift = desired_shift.mul_add(mass, average_shift);
                     weights += mass;
                     let dst = (final_frequency.round() as usize).clamp(1, bins - 1);
                     let gain = (glide_env[dst] / (carrier.envelope[center] + floor))
@@ -502,6 +504,8 @@ fn move_mass(
 fn advance_rotation(peak: &mut Partial, shift: f32, motion: f32) {
     peak.shift = if peak.shift == 0.0 || motion == 0.0 {
         shift
+    } else if (peak.shift <= 0.0 && shift >= 0.0) || (peak.shift >= 0.0 && shift <= 0.0) {
+        0.62_f32.mul_add(shift, (1.0 - 0.62) * peak.shift)
     } else {
         blend(peak.shift, shift, 0.62)
     };

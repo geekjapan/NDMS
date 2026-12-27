@@ -510,6 +510,66 @@ fn native_waveforms_latency_partitioning_and_reset() {
     }
 }
 
+// Synthetic noise at 48 kHz rendered with the same pinned Nota component as CASES.
+#[test]
+fn amp_matches_native_stereo_pcm_at_48_khz() {
+    check_native_pcm_at_48_khz(
+        6,
+        6.0,
+        [
+            [-0.188_390_3, 0.267_717_2],
+            [0.385_272_06, 0.101_654_74],
+            [-0.045_050_677, -0.166_467_6],
+            [-0.150_112_27, 0.348_761_14],
+        ],
+    );
+}
+
+#[test]
+fn vintage_matches_native_stereo_pcm_at_48_khz() {
+    check_native_pcm_at_48_khz(
+        8,
+        0.55,
+        [
+            [-0.387_52, 0.229_830_18],
+            [0.155_967_71, 0.188_710_82],
+            [-0.572_710_93, -0.235_687_3],
+            [0.082_158_74, 0.058_196_27],
+        ],
+    );
+}
+
+fn check_native_pcm_at_48_khz(kind: u32, drive: f32, expected: [Frame; 4]) {
+    const RATE: u32 = 48_000;
+    const TOLERANCE: f32 = 1e-6;
+    let mut effect = prepare(kind, &[(1, drive)], RATE, 128);
+    let mut result = signal(RATE, false);
+    render(&mut effect, &mut result, RATE, 128);
+    assert!(result.iter().flatten().all(|sample| sample.is_finite()));
+    let actual = [827, 1733, 6981, 7519].map(|offset| result[offset]);
+    let error = peak_difference(&actual, &expected);
+    assert!(error <= TOLERANCE, "kind {kind}: peak sample error {error}");
+}
+
+#[test]
+fn crush_rounds_dithered_drive_at_the_native_quantization_boundary() {
+    // Nota ea4778c2 lands on a half step on the first frame.
+    let expected = [
+        [0.005_524_917_5, 0.0],
+        [0.007_012_516_3, 0.0],
+        [0.007_413_056, 0.0],
+        [0.007_520_903, 0.0],
+    ];
+    for block in [1, 2, 4] {
+        let mut effect = prepare(12, &[(0, 0.35), (1, 0.25)], 48_000, block);
+        let mut frames = [[0.0; 2]; 4];
+        frames[0][0] = 0.006_701_917;
+        render(&mut effect, &mut frames, 48_000, block);
+        let error = peak_difference(&frames, &expected);
+        assert!(error <= 1e-6, "block {block}: peak sample error {error}");
+    }
+}
+
 #[test]
 fn persisted_parameter_prefixes_and_invalid_states() {
     for (kind, name, legacy_count, parameter) in [

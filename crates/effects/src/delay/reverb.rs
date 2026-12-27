@@ -7,7 +7,7 @@ use super::{
     history::{EchoMeter, LENGTHS},
     index, normalized, one_pole, silent, sin_phase,
 };
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, EffectError, Frame, Fused, PrepareSpec, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
 const DEFAULTS: [f32; 22] = [
@@ -98,9 +98,9 @@ impl Comb {
         let fraction = position - i as f32;
         let a = self.ring.data[if i < size { i } else { 0 }];
         let b = self.ring.data[if i + 1 < size { i + 1 } else { i + 1 - size }];
-        let output = fraction.mul_add(b - a, a);
-        self.store = finite(self.store.mul_add(damping, output * (1.0 - damping)));
-        self.ring.push(finite(self.store.mul_add(feedback, input)));
+        let output = fraction.fma(b - a, a);
+        self.store = finite(output.fma(1.0 - damping, self.store * damping));
+        self.ring.push(finite(self.store.fma(feedback, input)));
         finite(output)
     }
 }
@@ -207,7 +207,7 @@ impl Control {
             mix,
             dry: (1.0 - mix) * (2.0 * p[14] * p[14]),
             output: p[13] * 2.0,
-            width: 0.2 + p[7] * 1.8,
+            width: p[7].fma(1.8, 0.2),
         }
     }
 }
@@ -405,7 +405,7 @@ impl Processor for Reverb {
         }
         for frame in frames.iter_mut() {
             let dry = frame.map(finite);
-            self.span = (c.span_target - self.span).mul_add(0.002, self.span);
+            self.span = (c.span_target - self.span).fma(0.002, self.span);
             for (ring, sample) in self.pre.iter_mut().zip(dry) {
                 ring.data[ring.write] = sample;
             }
@@ -417,15 +417,12 @@ impl Processor for Reverb {
             let (comb_mod, pre_mod) = if c.mod_tail {
                 (lfo * c.mod_depth, 0.0)
             } else {
-                (0.0, f64::from(lfo.mul_add(0.5, 0.5) * c.mod_depth))
+                (0.0, f64::from(lfo.fma(0.5, 0.5) * c.mod_depth))
             };
             let pre_delay = c.effective_pre + pre_mod;
             let mut feed = (self.pre[0].read(pre_delay) + self.pre[1].read(pre_delay)) * input_gain;
             if c.vintage {
-                self.vintage_lp = finite(
-                    c.vintage_lp
-                        .mul_add(feed - self.vintage_lp, self.vintage_lp),
-                );
+                self.vintage_lp = finite(c.vintage_lp.fma(feed - self.vintage_lp, self.vintage_lp));
                 feed = self.vintage_lp;
             }
             for line in &mut self.diffusion {
@@ -443,7 +440,7 @@ impl Processor for Reverb {
                 for allpass in &mut self.allpasses[channel] {
                     let delayed = finite(allpass.data[allpass.write]);
                     let input = finite(*sample);
-                    allpass.push(finite(delayed.mul_add(c.allpass_gain, input)));
+                    allpass.push(finite(delayed.fma(c.allpass_gain, input)));
                     *sample = finite(delayed - input);
                 }
             }
@@ -457,7 +454,7 @@ impl Processor for Reverb {
                         * EARLY_GAIN[k]
                         * 0.32;
                     reflections[k & 1] += reflection;
-                    reflections[1 - (k & 1)] = reflection.mul_add(0.35, reflections[1 - (k & 1)]);
+                    reflections[1 - (k & 1)] = reflection.fma(0.35, reflections[1 - (k & 1)]);
                 }
                 wet[0] += reflections[0];
                 wet[1] += reflections[1];
@@ -468,13 +465,13 @@ impl Processor for Reverb {
                     finite(c.hp * (self.hp[channel] + wet[channel] - self.previous[channel]));
                 self.previous[channel] = finite(wet[channel]);
                 self.lp[channel] =
-                    finite(c.lp.mul_add(self.hp[channel] - self.lp[channel], self.lp[channel]));
+                    finite(c.lp.fma(self.hp[channel] - self.lp[channel], self.lp[channel]));
             }
 
             let mid = (self.lp[0] + self.lp[1]) * 0.5;
             let mut side = (self.lp[0] - self.lp[1]) * 0.5 * c.width;
             if c.mono_on {
-                self.mono = finite(c.mono.mul_add(side - self.mono, self.mono));
+                self.mono = finite(c.mono.fma(side - self.mono, self.mono));
                 side -= self.mono;
             }
             let mut wet_frame = [mid + side, mid - side];
@@ -486,7 +483,7 @@ impl Processor for Reverb {
                 if c.vintage {
                     *wet = (*wet * 2048.0).round() / 2048.0;
                 }
-                frame[channel] = finite(dry[channel].mul_add(c.dry, *wet) * c.output);
+                frame[channel] = finite(dry[channel].fma(c.dry, *wet) * c.output);
                 output_peak = output_peak.max(frame[channel].abs());
             }
             if let Some(meter) = &mut self.meter {
@@ -506,5 +503,20 @@ impl Processor for Reverb {
             frames.len(),
             flight.ceil() as u64,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comb_damping_rounds_the_stored_contribution_first() {
+        let mut comb = Comb {
+            ring: Ring::new(4),
+            store: 0.0,
+        };
+        let echoes = [0.125, 0.0625, 0.0, 0.0].map(|input| comb.process(input, 1.0, 1.0, 0.2));
+        assert_eq!(echoes, [0.0, 0.125, 0.1625, 0.15]);
     }
 }

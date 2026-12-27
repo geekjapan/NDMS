@@ -301,6 +301,7 @@ pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport,
         };
         let name = short_name(&device.name);
         for (&target, touch) in &peer.gestures {
+            let Some(touch) = touch else { continue };
             match target {
                 Fader::Volume(id) | Fader::Pan(id) => {
                     let Some(row) = session.track_index(id).and_then(|i| mixer_rows.get_mut(i))

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::ProjectDocument;
 
@@ -163,10 +163,36 @@ fn timing_fields(note: &Value) -> (Option<&Value>, Option<&Value>) {
 }
 
 #[inline]
+fn compact_note_fields(note: &Map<String, Value>) -> Option<[&Value; 4]> {
+    if note.len() != 4 {
+        return None;
+    }
+    let mut fields = note.iter();
+    let (length_key, length) = fields.next()?;
+    let (pitch_key, pitch) = fields.next()?;
+    let (start_key, start) = fields.next()?;
+    let (velocity_key, velocity) = fields.next()?;
+    (length_key == "length"
+        && pitch_key == "pitch"
+        && start_key == "start"
+        && velocity_key == "velocity")
+        .then_some([start, length, pitch, velocity])
+}
+
+#[inline]
 fn decode_note(note: &Value) -> (MidiNoteGeometry, NotePerformance) {
     let (mut start, mut length, mut pitch, mut velocity) = (None, None, None, None);
     if let Some(note) = note.as_object() {
-        if note.len() <= MAX_LINEAR_NOTE_FIELDS {
+        if let Some([start_field, length_field, pitch_field, velocity_field]) =
+            compact_note_fields(note)
+        {
+            (start, length, pitch, velocity) = (
+                Some(start_field),
+                Some(length_field),
+                Some(pitch_field),
+                Some(velocity_field),
+            );
+        } else if note.len() <= MAX_LINEAR_NOTE_FIELDS {
             for (key, value) in note {
                 match key.as_str() {
                     "start" => start = Some(value),
@@ -183,14 +209,15 @@ fn decode_note(note: &Value) -> (MidiNoteGeometry, NotePerformance) {
             velocity = note.get("velocity");
         }
     }
-    let integer_pitch = pitch.and_then(Value::as_i64);
+    let pitch = pitch.and_then(Value::as_number);
+    let integer_pitch = pitch.and_then(Number::as_i64);
     let geometry = MidiNoteGeometry {
         start: MidiNoteGeometry::start(start),
         length: length.and_then(read_beat),
         // A JSON -0 needs the raw spelling to retain its sign in the geometry.
         pitch: match integer_pitch {
             Some(value) if value != 0 => Some(value as f64),
-            _ => pitch.and_then(read_beat),
+            _ => pitch.and_then(read_number),
         },
     };
     let performance = NotePerformance {
@@ -347,6 +374,10 @@ mod tests {
                 {"pitch":9223372036854775808,"start":1e309,"length":1.234567890123456789,
                  "velocity":1e-500,"a":1,"b":2,"c":3,"d":4,"e":5},
                 {"pitch":-9223372036854775808,"start":-0,"length":1e2,"velocity":-1e-500},
+                {"pitch":12,"start":0.125,"lengtx":10,"velocity":0.99},
+                {"pitcH":13,"start":0.25,"length":0.3,"velocity":0.98},
+                {"pitch":14,"starT":1.2,"length":0.6,"velocity":0.97},
+                {"pitch":15,"start":0.5,"length":0.9,"velocitY":0.96},
                 {}, ["opaque"], null, 2026]"#,
         )
         .unwrap();

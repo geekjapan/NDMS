@@ -183,6 +183,55 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
 }
 
 #[test]
+fn rejected_fader_gestures_cannot_finish_after_the_owner_releases() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        master_volume: true,
+        ..Default::default()
+    });
+    let mut owner = Socket::open(addr);
+    let mut other = Socket::open(addr);
+    for socket in [&mut owner, &mut other] {
+        let welcome = socket.pair(&hub);
+        assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    }
+    hub.tick(&mut session, &mut transport, |_| {});
+    for kind in ["vol", "pan", "mvol"] {
+        let packet = |ph: u8, v: f64| json!({"t": kind, "id":track, "ph":ph, "v":v});
+        owner.send(packet(1, 0.4));
+        owner.received();
+        other.send(packet(1, 0.2));
+        other.received();
+        owner.send(packet(2, 0.5));
+        owner.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        let committed = session.stamp();
+        assert!(session.can_undo());
+        other.send(packet(0, 0.8));
+        other.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        assert!(hub.mix_previews().is_empty(), "{kind}");
+        other.send(packet(2, 0.9));
+        other.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        assert_eq!(session.stamp(), committed);
+        // A pinned double tap is a new standalone finish, with no begin.
+        other.send(packet(2, if kind == "pan" { 0.0 } else { 1.0 }));
+        other.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        assert_ne!(session.stamp(), committed);
+        session.undo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
 fn two_phones_see_live_faders_until_release_timeout_or_revocation() {
     let bundle = Bundle::new();
     let mut session = ProjectSession::new(bundle.open());
@@ -896,6 +945,14 @@ fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
     first.received();
     hub.tick(&mut session, &mut transport, |_| {});
     first.until(|p| p["t"] == "mac" && p["pg"] == 1 && p["k"][0]["n"] == "Resonance");
+    first.send(json!({"t":"sub","s":"Mixer"}));
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    first.until(|p| p["t"] == "mix");
+    first.send(json!({"t":"sub","s":"Macros","id":track,"i":0}));
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(first.until(|p| p["t"] == "mac")["pg"], 1);
     first.send(json!({"t":"mac","id":track,"di":0,"pg":0,"i":0,"v":0.1,"ph":1}));
     first.send(json!({"t":"mac","i":0,"v":0.2,"ph":2}));
     first.received();

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, random, tanh};
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
+use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
 mod observation;
@@ -259,7 +259,8 @@ impl Processor for Crush {
         let rms = 1.0 - (-1.0 / (0.300 * self.rate)).exp();
         let slew = (1.0 - (-1.0 / (0.050 * self.rate)).exp()) as f32;
         let output_gain = db_gain((output - 0.5) * 24.0);
-        let drive_gain = db_gain(-12.0 + drive * 36.0);
+        // Match Nota's fused drive mapping at half-step quantization boundaries.
+        let drive_gain = 10.0_f32.powf(drive.fma(36.0, -12.0) / 20.0);
         let mode = (mode * 2.0).round() as u8;
         let aa_coefficients = [0.541_196_10, 1.306_562_96]
             .map(|q| Coeff::pass(self.rate, (target * 0.45).min(self.rate * 0.45), q, false));

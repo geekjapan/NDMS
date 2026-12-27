@@ -15,6 +15,10 @@ use serde_json::json;
 
 use super::COUNTS;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "p18_component.rs"]
+mod component;
+
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 const WARMUP: usize = 512;
@@ -25,91 +29,12 @@ const TOTAL_TARGET: Duration = Duration::from_micros(2_130);
 const INCREMENT_TARGET: Duration = Duration::from_micros(1_500);
 
 type Frame = [f32; 2];
-type Settings = &'static [(&'static str, f32)];
+#[path = "../../../../tools/rt-check/p18_cases.rs"]
+mod p18_cases;
 
-const CASES: &[(u32, &str, Settings)] = &[
-    (0, "bell boost", &[("3 Gain", 8.0)]),
-    (
-        1,
-        "peak compression",
-        &[("Thresh", -28.0), ("Ratio", 4.0), ("Attack", 2.0)],
-    ),
-    (2, "modulated reverb", &[("Dry/Wet", 0.65)]),
-    (
-        3,
-        "synced stereo feedback",
-        &[("Div R", 3.0 / 7.0), ("Dry/Wet", 0.6)],
-    ),
-    (4, "left polarity inversion", &[("Invert L", 1.0)]),
-    (6, "amp and cabinet", &[("Gain", 6.0)]),
-    (7, "modulated low-pass", &[("Freq", 0.38), ("LFO Amt", 0.4)]),
-    (8, "tape color", &[("Drive", 0.55)]),
-    (9, "tempo-synced pan", &[("Amount", 0.8), ("Sync", 1.0)]),
-    (10, "pitch shift", &[("Shift", 0.625)]),
-    (
-        11,
-        "tempo repeat",
-        &[("Interval", 0.4), ("Gate", 0.75), ("Pitch", 0.6)],
-    ),
-    (
-        12,
-        "bit and rate reduction",
-        &[("Bits", 0.35), ("Rate", 0.25)],
-    ),
-    (
-        13,
-        "dynamic bell",
-        &[("3 Mode", 1.0), ("3 Thr", -35.0), ("3 Rng", -9.0)],
-    ),
-    (
-        14,
-        "true-peak limiting",
-        &[("Gain", 15.0), ("True Peak", 1.0)],
-    ),
-    (15, "input trim, empty looper", &[("InputGain", -6.0)]),
-    (16, "mid attenuation", &[("Mid", 0.5)]),
-    (
-        17,
-        "dual-stage saturation",
-        &[("Amount", 0.55), ("S2 On", 1.0)],
-    ),
-    (
-        18,
-        "manual gain with safety",
-        &[("Auto", 0.0), ("Gain", 0.65)],
-    ),
-    (19, "synced pattern gate", &[("Pattern Target", 0.5)]),
-    (
-        20,
-        "live room IR and algorithm",
-        &[("IR", 5.0 / 16.0), ("Dry/Wet", 0.65)],
-    ),
-    (
-        21,
-        "multiband dynamics",
-        &[
-            ("Low Above Thresh", 0.45),
-            ("Mid Above Thresh", 0.45),
-            ("High Above Thresh", 0.45),
-        ],
-    ),
-    (22, "scope capture", &[("Graph", 0.5)]),
-    (23, "feedback flanger", &[("Depth", 0.65)]),
-    (24, "feedback phaser", &[("Stages", 0.5)]),
-    (25, "widened chorus", &[("Amount", 0.65), ("Width", 0.75)]),
-    (26, "internal saw carrier", &[("Bands", 0.5)]),
-    (27, "spectral resonance", &[("Resonance", 0.55)]),
-    (
-        29,
-        "medium spectral with pre-insert self-key",
-        &[("Morph", 0.65), ("X-fade", 0.35)],
-    ),
-    (30, "frequency shift", &[("Mode", 0.5), ("Frequency", 0.65)]),
-];
+use p18_cases::{CASES, Settings};
 
-#[test]
-#[ignore = "run explicitly in release mode for the unpaced P18 built-in sweep"]
-fn p18_builtin_effect_processing_sweep() {
+fn assert_case_coverage() {
     let supported: Vec<_> = (0..)
         .map_while(|kind| builtin_id(kind).map(|_| kind))
         .filter(|&kind| builtin_is_supported(kind))
@@ -119,12 +44,11 @@ fn p18_builtin_effect_processing_sweep() {
         CASES.iter().map(|case| case.0).collect::<Vec<_>>(),
         supported
     );
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("synthetic.nota");
-    fs::create_dir_all(root.join("samples")).unwrap();
+fn signal() -> impl ExactSizeIterator<Item = Frame> {
     let mut seed = 0x79f5_a63d_u32;
-    let frames = (0..FRAMES).map(|frame| {
+    (0..FRAMES).map(move |frame| {
         // The shared fundamental drives pitch detection. Independent noise excites both channels.
         let time = frame as f64 / f64::from(RATE);
         let phase = TAU * 220.0 * time;
@@ -136,8 +60,35 @@ fn p18_builtin_effect_processing_sweep() {
             let tone = if channel == 0 { tone } else { tone * 0.75 };
             (tone + 0.16 * noise) * envelope
         })
-    });
-    Audio::write_wav_frames(&root.join("samples/signal.wav"), RATE, FRAMES, frames).unwrap();
+    })
+}
+
+fn case_params(kind: u32, settings: Settings, label: &str) -> Vec<f32> {
+    let metadata = builtin_parameters(kind).unwrap();
+    let mut params: Vec<_> = metadata.iter().map(|parameter| parameter.default).collect();
+    for &(name, value) in settings {
+        let index = metadata
+            .iter()
+            .position(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{label}: unknown parameter {name}"));
+        assert!(
+            (metadata[index].minimum..=metadata[index].maximum).contains(&value),
+            "{label}: out-of-range {name}={value}"
+        );
+        params[index] = value;
+    }
+    params
+}
+
+#[test]
+#[ignore = "run explicitly in release mode for the unpaced P18 built-in sweep"]
+fn p18_builtin_effect_processing_sweep() {
+    assert_case_coverage();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("synthetic.nota");
+    fs::create_dir_all(root.join("samples")).unwrap();
+    Audio::write_wav_frames(&root.join("samples/signal.wav"), RATE, FRAMES, signal()).unwrap();
     let manifest = json!({
         "formatVersion": 39,
         "transport": {"bpm": 120},
@@ -153,19 +104,7 @@ fn p18_builtin_effect_processing_sweep() {
     );
     for &(kind, mode, settings) in CASES {
         let label = format!("{kind:02} {} [{mode}]", builtin_id(kind).unwrap());
-        let metadata = builtin_parameters(kind).unwrap();
-        let mut params: Vec<_> = metadata.iter().map(|parameter| parameter.default).collect();
-        for &(name, value) in settings {
-            let index = metadata
-                .iter()
-                .position(|p| p.name == name)
-                .unwrap_or_else(|| panic!("{label}: unknown parameter {name}"));
-            assert!(
-                (metadata[index].minimum..=metadata[index].maximum).contains(&value),
-                "{label}: out-of-range {name}={value}"
-            );
-            params[index] = value;
-        }
+        let params = case_params(kind, settings, &label);
         let [mut dry, mut wet] = [true, false].map(|bypassed| {
             let mut device = json!({"builtinKind": kind, "params": params, "bypassed": bypassed});
             // Fusion passes through without a key. Its pre-insert self-key uses the previous block.

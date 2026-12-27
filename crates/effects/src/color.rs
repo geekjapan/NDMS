@@ -13,7 +13,7 @@ mod notes;
 pub(crate) mod oversample;
 mod vintage;
 
-use crate::{DeviceState, EffectError, PrepareSpec, Processor};
+use crate::{DeviceState, EffectError, Fused, PrepareSpec, Processor};
 use std::f64::consts::TAU;
 
 pub(crate) fn prepare(
@@ -38,12 +38,20 @@ fn exp_map(value: f32, lo: f64, hi: f64) -> f64 {
 }
 
 fn tanh(value: f32) -> f32 {
+    tanh_with(value, |a, b, c| a * b + c)
+}
+
+fn tanh_fused(value: f32) -> f32 {
+    tanh_with(value, f32::fma)
+}
+
+fn tanh_with(value: f32, mul_add: impl Fn(f32, f32, f32) -> f32) -> f32 {
     if value.abs() >= 4.2 {
         return value.signum();
     }
     let x = value * value;
-    let num = value * (135_135.0 + x * (17_325.0 + x * (378.0 + x)));
-    let den = 135_135.0 + x * (62_370.0 + x * (3150.0 + 28.0 * x));
+    let num = value * mul_add(x, mul_add(x, 378.0 + x, 17_325.0), 135_135.0);
+    let den = mul_add(x, mul_add(x, mul_add(28.0, x, 3150.0), 62_370.0), 135_135.0);
     num / den
 }
 
@@ -179,6 +187,14 @@ impl Biquad {
         let [b0, b1, b2, a1, a2] = coef.0;
         let y = b0 * x + self.0[0];
         self.0 = [b1 * x - a1 * y + self.0[1], b2 * x - a2 * y];
+        y
+    }
+
+    // Amp and Vintage's reference filters round the feedforward products with their sums.
+    fn run_fused(&mut self, x: f32, coef: Coeff) -> f32 {
+        let [b0, b1, b2, a1, a2] = coef.0;
+        let y = b0.fma(x, self.0[0]);
+        self.0 = [b1.fma(x, -(a1 * y)) + self.0[1], b2.fma(x, -(a2 * y))];
         y
     }
 }
