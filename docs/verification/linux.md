@@ -1,11 +1,17 @@
 # Linux のリリース検証
 
-[Linux 配布物の前提と組み立て](../../packaging/README.md)に沿って、Rust 1.95.0、Debian 12 (Bookworm) でリリース実行ファイルをビルドした。arm64 はネイティブ、x86_64 はエミュレーションで実行する。固定ソースは Git tree `1e1a7d3a9bdc4b0b9e666a3532ca528b07f5e4fc`。
+[Linux 配布物の前提と組み立て](../../packaging/README.md)に沿って、Rust 1.95.0、Debian 12 (Bookworm) でリリース実行ファイルをビルドした。arm64 はネイティブ、x86_64 はエミュレーションで実行する。初回検証のソースは Git tree `1e1a7d3a9bdc4b0b9e666a3532ca528b07f5e4fc`。
+
+## arm64 の編集・再生試験
+
+[cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f) で PCM、プラグイン、画面など 16 グループを再試験した。通信と物理サウンドデバイスを切り離した Debian 12 arm64 で、一般ユーザーによるスクリプトの編集・照会は 65 件通過。隔離ワーカー 19 件、Linux 固有 2 件、スクリプトライブラリ 3 件も個別に実行した。試験の重複があるため、グループ数と合算しない。
+
+ノート編集の `p05`、`note_geometry`、`note_journal`、`note_starts` は計 37 件通過。別枠の `p05_commit_and_undo_one_thousand_note_moves` はリリースビルドで初回と 20 回の計測を行い、全ウォーム測定が確定 20 ms、Undo 後の取得まで 100 ms の上限内だった。固定版との時間比較は Mac の記録を参照。
 
 ## 依存関係
 
 - ビルドには OS 側の C/C++ ツールチェーンと `pkg-config libasound2-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev` を使う。公式の `rust:1.95.0-bookworm` コンテナで、依存をキャッシュした後は `cargo build --release --offline --locked -p ndms-cli -p ndms-desktop -p ndms-plugin-host -p ndms-script-host` を実行する。
-- 実行には glibc、`libstdc++6`、`libgcc-s1` と ALSA の共有ライブラリが必要。ALSA のパッケージは Debian 12 で `libasound2`、Ubuntu 24.04 で `libasound2t64`。X11 でデスクトップを開くには `libx11-6 libxcb1 libxkbcommon-x11-0 libgl1 libegl1` も必要。XKB は起動時に動的に読み込まれるため、`ldd` や `--version` だけでは不足を検出できない。
+- 実行には glibc、`libstdc++6`、`libgcc-s1` と ALSA の共有ライブラリが必要。ALSA のパッケージは Debian 12 で `libasound2`、Ubuntu 24.04 で `libasound2t64`。X11 でデスクトップを開くには `libx11-6 libxcb1 libxkbcommon-x11-0 libxcursor1 libxfixes3 libxi6 libxrandr2 libgl1 libegl1` も必要。XKB は起動時に動的に読み込まれるため、`ldd` や `--version` だけでは不足を検出できない。
 - ソフトウェア描画での検証には `libgl1-mesa-dri libglx-mesa0 libegl-mesa0 xvfb xauth x11-utils xdotool` を追加する。AppImage を作成・展開する場合は `appimagetool`、対象アーキテクチャの type-2 runtime、`squashfs-tools`、`desktop-file-utils` と Python 3.11 以降を使う。
 
 ## PCM と X11
@@ -54,8 +60,19 @@ python3 tools/package/package.py verify "$triple" "$scratch/unpacked" --smoke
 
 FUSE を使わない起動は `APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version` で確認できる。実行ファイルが要求する最大の GLIBC、GLIBCXX、CXXABI シンボル版は展開した `usr/share/ndms/package.json` の `dependencies` に記録される。
 
+## 仮想入出力と画面
 
-## 実測結果
+[5352d7b](https://github.com/geekjapan/NDMS/commit/5352d7b396c9a421802b267e0d9f711c1a4a4870) の arm64 版で、既定出力がない状態から PulseAudio の仮想出力を接続し、アプリを再起動せずに再試行した。切替前後とも位置は 0.256 拍で、切替後に 48 kHz で再生が進んだ。[録音試験](../../tools/abi/virtual_audio/README.md)では 730 Hz から 1,130 Hz に切り替えた信号を取り込み、87,599 フレームの生のテイクに余分な無音や位相の飛びを検出しなかった。通知のない入力欠損の長さは特定できない。
+
+X11 と Wayland（Weston 10）で、ミキサーの分離と復帰、ファイル選択の取消、最大化、全画面、終了を確認した。Weston ではタイトルバーを操作した後に作業領域をクリックしてから F11 を押した。最大化と全画面の切替をそれぞれ 7 回確認した。Xvfb では C と固定版の .NET クライアントからプラグインの編集窓も開閉した。[ABI の測定範囲](README.md#元版クライアントの検証)も参照。
+
+## 配布形式ごとの再試験
+
+- [5352d7b](https://github.com/geekjapan/NDMS/commit/5352d7b396c9a421802b267e0d9f711c1a4a4870) の AppImage を arm64 と x86_64 で展開、照合し、一般ユーザーで `--appimage-extract-and-run` を使った。x86_64 の起動部には QEMU を使った。両方で 64、128、512 フレーム処理の基準 PCM が一致し、WAV の取込、保存、再読込と Xvfb での表示、終了を確認した。
+- [7aafff1](https://github.com/geekjapan/NDMS/commit/7aafff168433ffdb34b327153f730bbd51092c2e) の Nix パッケージを Nixpkgs `ff8c1669a92f` でビルド。分離したプラグインホストが XCB の間接依存を解決できるようにした。両構成で同じ PCM、WAV、表示の試験に加え、自作 VST2 と VST3 のゲインを 0.25 から 0.75 に変え、再起動後に値が戻ることを確認した。同梱の告知には Cargo の依存先が arm64 で 380 件、x86_64 で 381 件あり、両方に Signalsmith 関連 3 件も収録した。
+- [実行条件と制約](https://github.com/geekjapan/NDMS/issues/31#issuecomment-8111715989)として、Nix ではコンテナ内の `/run/opengl-driver` に対応する Mesa を用意した。物理機での FUSE マウント、署名、インストールと更新の一巡は未実施。
+
+## 初回の実測結果
 
 | 環境 | 確認できた操作 |
 | --- | --- |
@@ -64,3 +81,5 @@ FUSE を使わない起動は `APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version`
 | Ubuntu 24.04 x86_64、エミュレーション、glibc 2.39 | 同じ x86_64 AppImage を展開し、CLI の基準 PCM と Xvfb で同じ GUI 操作 |
 
 両アーキテクチャで CLI とデスクトップは最大 `GLIBC_2.35`、同梱する 3 本の補助実行ファイルは最大 `GLIBC_2.34` を要求した。検証環境の x86_64 エミュレーターは静的 PIE の type-2 ランタイムを `Exec format error` で拒否した。x86_64 の AppImage 直接起動は実機での確認が残る。
+
+[1c32b17](https://github.com/geekjapan/NDMS/commit/1c32b17e478c9f1c045ad14ed4db708c83dee936) の Ubuntu 24.04 x86_64 試験では、最初の実行で 12 項目中 11 項目が通過した。残りはデスクトップの画面表示で、実行環境に `libXcursor.so.1` がなかった。X11 の共有ライブラリを追加した環境で同じバイナリを再実行し、表示と終了を含む 12 項目が通過した。[04ce385](https://github.com/geekjapan/NDMS/commit/04ce3853c2199aa6b78daf704ac8e1b4cd4b62e6) の Linux arm64 でも、合成音源と自作プラグインを使う 14 項目が通過した。
