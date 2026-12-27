@@ -242,7 +242,7 @@ impl Editor {
 
     pub fn close(&mut self, backend: &mut dyn PluginBackend) {
         if self.has_window() {
-            #[cfg(windows)]
+            // Unmap before the worker goes back to waiting for IPC, also on X11.
             if let Some(parent) = &self.view.parent {
                 parent.window.set_visible(false);
             }
@@ -251,9 +251,7 @@ impl Editor {
             self.view.parent = None;
             self.view.closed = false;
             self.view.modifiers = ModifiersState::empty();
-            // On Windows winit posts destruction to this thread. Drain it before the
-            // worker blocks on IPC with no window left to schedule another pump.
-            #[cfg(windows)]
+            // Drain any destruction posted to this thread before the last pump.
             self.poll();
         }
     }

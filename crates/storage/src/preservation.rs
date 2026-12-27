@@ -10,18 +10,26 @@ use crate::SaveError;
 mod schema;
 use schema::{Shape, field};
 
-pub(crate) fn validate(before: &Value, after: &Value, bundle: &Path) -> Result<(), SaveError> {
+pub(crate) fn validate(
+    before: &Value,
+    after: &Value,
+    bundle: &Path,
+    managed_pattern: bool,
+) -> Result<(), SaveError> {
     preserve(before, after, Shape::Object("ProjectDocument"), "")?;
     let sidecar = [
         "controlleroverrides.json",
         "freeze-links.json",
         "midimap.json",
         "modular-layout.json",
-        "pattern-rows.json",
+        ndms_project::PATTERN_ROWS_SIDECAR,
         "track-view.json",
     ]
     .into_iter()
-    .find(|name| bundle.join(name).exists());
+    .find(|name| {
+        (!managed_pattern || *name != ndms_project::PATTERN_ROWS_SIDECAR)
+            && bundle.join(name).exists()
+    });
     if let Some(sidecar) = sidecar
         && let (Some(old), Some(new)) = (before["tracks"].as_array(), after["tracks"].as_array())
         && old != new

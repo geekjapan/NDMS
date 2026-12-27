@@ -12,6 +12,7 @@ mod settings;
 mod velocity;
 
 pub use observation::MidiEffectObserver;
+pub use scale::SCALE_MASKS;
 pub use settings::{MidiEffectKind, Parameter};
 
 use ndms_midi::{MidiEvent, MidiEventKind};

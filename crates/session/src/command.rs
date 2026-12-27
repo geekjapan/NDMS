@@ -338,6 +338,11 @@ pub enum SampleInstrumentKind {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     #[serde(skip)]
+    EditPatternRows {
+        track: TrackId,
+        edit: crate::PatternRowEdit,
+    },
+    #[serde(skip)]
     EditMosaic {
         track: TrackId,
         edit: crate::MosaicEdit,

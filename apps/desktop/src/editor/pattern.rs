@@ -9,7 +9,10 @@ use eframe::egui::{
     WidgetType, pos2, vec2,
 };
 use ndms_project::MidiNoteGeometry;
-use ndms_session::{Command, NoteId, Stamp};
+use ndms_session::{Command, NoteId, PatternRow, PatternRowEdit, Stamp};
+
+mod rows;
+use rows::Rows;
 
 use super::{SelectedClip, array, note_name, number, numeric_edit, source_cursor, source_length};
 use crate::theme::{AMBER, MUTED, SUBTLE, digits, secondary};
@@ -18,7 +21,6 @@ const EPS: f64 = 1e-9;
 const TOLERANCE: f64 = 1.0 / 64.0;
 const DEFAULT_VELOCITY: f64 = 0.78;
 const MIN_VELOCITY: f64 = 1.0 / 127.0;
-const ROW_HEIGHT: f32 = 26.0;
 const ROW_HEADER: f32 = 224.0;
 const MIN_STEP_WIDTH: f32 = 21.0;
 
@@ -67,6 +69,10 @@ const RESOLUTIONS: [Resolution; 8] = [
 const DEFAULT_RESOLUTION: Resolution = RESOLUTIONS[4];
 
 impl Resolution {
+    fn parse(id: &str) -> Option<Self> {
+        RESOLUTIONS.into_iter().find(|r| r.label == id)
+    }
+
     fn beats(self) -> f64 {
         self.ticks as f64 / TICKS_PER_BEAT as f64
     }
@@ -82,10 +88,11 @@ impl Resolution {
 
 #[derive(Default)]
 pub(super) struct Pattern {
-    rows: BTreeMap<u8, Resolution>,
+    rows: BTreeMap<u8, (Option<Resolution>, Resolution)>,
     pitch: Option<u8>,
     page_beat: Option<usize>,
     stroke: Option<Stroke>,
+    pub(super) audition: Option<(usize, u8)>,
     solo_restore: BTreeSet<NoteId>,
 }
 
@@ -188,6 +195,7 @@ fn velocity_at(rect: Rect, point: Pos2) -> f64 {
 impl Pattern {
     pub(super) fn cancel(&mut self) {
         self.stroke = None;
+        self.audition = None;
     }
 
     pub(super) fn show(
@@ -199,6 +207,7 @@ impl Pattern {
         pads: Option<&[(u8, String)]>,
         out: &mut Vec<Command>,
     ) {
+        self.audition = None;
         let length = source_length(target);
         let mut hits: BTreeMap<u8, Vec<Hit>> = BTreeMap::new();
         let ids = target.session.note_ids(target.id).unwrap_or_default();
@@ -214,38 +223,44 @@ impl Pattern {
                 });
             }
         }
-        if self.rows.is_empty() && pads.is_none() {
-            let low = hits
-                .first_key_value()
-                .map_or(36, |(&pitch, _)| pitch / 12 * 12);
-            let high = hits
-                .last_key_value()
-                .map_or(47, |(&pitch, _)| (pitch / 12 * 12 + 11).min(127));
-            self.rows.extend(
-                (low..=high)
-                    .map(|pitch| (pitch, detect(hits.get(&pitch).map(Vec::as_slice), length))),
-            );
-        }
-        if let Some(pads) = pads {
-            self.rows
-                .retain(|pitch, _| pads.iter().any(|(pad, _)| pad == pitch));
-            for (pitch, _) in pads {
-                self.rows
-                    .entry(*pitch)
-                    .or_insert_with(|| detect(hits.get(pitch).map(Vec::as_slice), length));
-            }
-        } else {
-            for (&pitch, notes) in &hits {
-                self.rows
-                    .entry(pitch)
-                    .or_insert_with(|| detect(Some(notes), length));
-            }
-        }
-        if self.rows.is_empty() {
-            ui.label(secondary("Load a Drum Rack pad to add Pattern steps."));
+        let Ok(mut meta) = target.session.pattern_rows(target.track.id) else {
             self.cancel();
+            ui.label(secondary("Pattern rows are unavailable for this track."));
+            return;
+        };
+        let layout = Rows::new(target.track.id, &mut meta, pads, &hits);
+        if pads.is_some() && layout.all.is_empty() {
+            self.cancel();
+            ui.label(secondary("Load a Drum Rack pad to add Pattern steps."));
             return;
         }
+        let last = target
+            .session
+            .pattern_last_picked()
+            .and_then(Resolution::parse);
+        self.rows
+            .retain(|pitch, _| layout.all.iter().any(|row| row.pitch == *pitch));
+        for row in &layout.all {
+            let pitch = row.pitch;
+            let saved = meta
+                .resolutions
+                .get(&pitch)
+                .and_then(|id| Resolution::parse(id));
+            if self
+                .rows
+                .get(&pitch)
+                .is_none_or(|(previous, _)| *previous != saved)
+            {
+                let notes = hits.get(&pitch).map_or(&[][..], Vec::as_slice);
+                self.rows
+                    .insert(pitch, (saved, rows::choose(notes, length, saved, last)));
+            }
+        }
+        let rows: Vec<_> = layout
+            .all
+            .iter()
+            .filter(|row| layout.visible(row.pitch))
+            .collect();
 
         let primary = PointerButton::Primary;
         let (press, point, down, released, shift, cancelled) = ui.input(|input| {
@@ -282,32 +297,50 @@ impl Pattern {
         let mut page_beats = 1;
         let mut first = 0;
         let mut beat_width = 0.0;
+        let height_id = egui::Id::new("pattern-compact-rows");
+        let mut compact = ui
+            .data_mut(|d| d.get_persisted::<bool>(height_id))
+            .unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
+            layout.header(ui, &hits, out);
+            if ui.checkbox(&mut compact, "Compact").changed() {
+                ui.data_mut(|d| d.insert_persisted(height_id, compact));
+            }
             let pitch = self
                 .pitch
-                .unwrap_or_else(|| *self.rows.first_key_value().unwrap().0);
+                .or_else(|| rows.first().map(|row| row.pitch))
+                .unwrap_or(36);
             if pads.is_none()
                 && let Some(value) = numeric_edit(ui, "Pitch", f64::from(pitch), 0.0..=127.0, 1.0)
             {
                 let pitch = value.round() as u8;
                 self.pitch = Some(pitch);
-                self.rows.entry(pitch).or_insert(DEFAULT_RESOLUTION);
+                if !self.rows.contains_key(&pitch) {
+                    layout.edit(
+                        PatternRowEdit::AddRow(PatternRow { pitch, name: None }),
+                        out,
+                    );
+                }
                 scroll_to_pitch = Some(pitch);
             }
             ui.label(secondary("All rows"));
-            let common = self
-                .rows
-                .values()
-                .next()
-                .copied()
-                .filter(|r| self.rows.values().all(|v| v == r));
-            if let Some(res) = resolution_picker(ui, "all-rows", "All rows", common) {
-                self.rows.values_mut().for_each(|row| *row = res);
+            let common = rows
+                .first()
+                .map(|row| self.rows[&row.pitch].1)
+                .filter(|&res| rows.iter().all(|r| self.rows[&r.pitch].1 == res));
+            if !layout.all.is_empty()
+                && let Some(res) = resolution_picker(ui, "all-rows", "All rows", common)
+            {
+                for (&pitch, choice) in &mut self.rows {
+                    if *choice != (Some(res), res) {
+                        layout.set_step(pitch, res, out);
+                        *choice = (Some(res), res);
+                    }
+                }
             }
-            let finest = self
-                .rows
-                .values()
-                .map(|res| res.ticks)
+            let finest = rows
+                .iter()
+                .map(|r| self.rows[&r.pitch].1.ticks)
                 .min()
                 .unwrap_or(DEFAULT_RESOLUTION.ticks);
             page_beats = ((width / MIN_STEP_WIDTH) as usize * finest / TICKS_PER_BEAT).clamp(1, 4);
@@ -333,41 +366,76 @@ impl Pattern {
             )));
         });
 
-        let rows: Vec<_> = self.rows.keys().copied().collect();
+        if rows.is_empty() {
+            self.cancel();
+            ui.label(secondary("No visible rows. Add a row or turn off Scale."));
+            return;
+        }
+        let height = if compact { 18.0 } else { 34.0 };
         let row_spacing = ui.spacing().item_spacing.y;
         let mut scroll = ScrollArea::both()
             .id_salt("pattern-rows")
-            .max_height(ui.available_height().max(ROW_HEIGHT))
+            // Dragging paints steps, including when a taller row makes the grid scrollable.
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: false,
+                ..Default::default()
+            })
+            .max_height(ui.available_height().max(height))
             .auto_shrink([false, true]);
-        if let Some(index) = scroll_to_pitch.and_then(|pitch| rows.binary_search(&pitch).ok()) {
-            scroll = scroll.vertical_scroll_offset(index as f32 * (ROW_HEIGHT + row_spacing));
+        if let Some(index) =
+            scroll_to_pitch.and_then(|pitch| rows.iter().position(|r| r.pitch == pitch))
+        {
+            scroll = scroll.vertical_scroll_offset(index as f32 * (height + row_spacing));
         }
-        scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, visible| {
-            for &pitch in &rows[visible] {
+        scroll.show_rows(ui, height, rows.len(), |ui, visible| {
+            ui.spacing_mut().interact_size.y = height.min(ui.spacing().interact_size.y);
+            ui.spacing_mut().button_padding = vec2(3.0, 1.0);
+            for &row in &rows[visible] {
+                let pitch = row.pitch;
                 ui.push_id(pitch, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        let resolution = self.rows.get_mut(&pitch).unwrap();
+                        let (remembered, resolution) = self.rows.get_mut(&pitch).unwrap();
                         ui.allocate_ui_with_layout(
-                            vec2(ROW_HEADER, ROW_HEIGHT),
+                            vec2(ROW_HEADER, height),
                             Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                let pad =
-                                    pads.and_then(|pads| pads.iter().find(|(p, _)| *p == pitch));
-                                let name =
-                                    pad.map_or_else(|| note_name(pitch), |(_, name)| name.clone());
-                                ui.add_sized(
-                                    vec2(74.0, ROW_HEIGHT),
-                                    egui::Label::new(secondary(&name)).truncate(),
-                                )
-                                .on_hover_text(format!("{name} · MIDI {pitch}"));
+                                let name = row.name.clone().unwrap_or_else(|| note_name(pitch));
+                                let button = ui
+                                    .add_sized(
+                                        vec2(74.0, height),
+                                        Button::new(secondary(&name)).frame(false).truncate(),
+                                    )
+                                    .on_hover_text(format!("{name} · MIDI {pitch} · Hold to audition · Right-click to edit"));
+                                if !cancelled && down && button.is_pointer_button_down_on() {
+                                    self.audition = Some((target.track.number - 1, pitch));
+                                }
+                                let draft = button.id.with("row-label");
+                                let edit = button.secondary_clicked() || button.double_clicked() || (button.clicked() && !button.clicked_by(primary));
+                                if edit {
+                                    ui.data_mut(|d| d.remove::<String>(draft));
+                                }
+                                egui::Popup::menu(&button)
+                                    .open_memory(edit.then_some(egui::SetOpenCommand::Bool(true)))
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                    layout.menu(
+                                        ui,
+                                        draft,
+                                        row,
+                                        hits.get(&pitch).map_or(&[][..], Vec::as_slice),
+                                        out,
+                                    );
+                                });
                                 row_buttons(ui, pitch, &hits, &mut self.solo_restore, out);
                                 if let Some(res) = resolution_picker(
                                     ui,
                                     "row-resolution",
                                     &format!("{name} step size"),
                                     Some(*resolution),
-                                ) {
+                                ) && (*remembered, *resolution) != (Some(res), res) {
+                                    layout.set_step(pitch, res, out);
+                                    *remembered = Some(res);
                                     *resolution = res;
                                 }
                             },
@@ -435,7 +503,7 @@ impl Pattern {
                                     pitch,
                                     index,
                                     start,
-                                    width,
+                                    vec2(width, height),
                                     cursor.is_some_and(|beat| {
                                         (start..start + duration).contains(&beat)
                                     }),
@@ -519,24 +587,6 @@ impl Pattern {
     }
 }
 
-fn detect(notes: Option<&[Hit]>, length: f64) -> Resolution {
-    notes
-        .filter(|notes| {
-            notes
-                .iter()
-                .any(|note| (-TOLERANCE..length).contains(&note.beat))
-        })
-        .and_then(|notes| {
-            RESOLUTIONS.into_iter().find(|resolution| {
-                notes
-                    .iter()
-                    .filter(|note| (-TOLERANCE..length).contains(&note.beat))
-                    .all(|note| resolution.step(note.beat).1)
-            })
-        })
-        .unwrap_or(DEFAULT_RESOLUTION)
-}
-
 fn resolution_picker(
     ui: &mut Ui,
     id: &str,
@@ -588,7 +638,7 @@ fn row_buttons(
             muted: mute,
         })
     };
-    let label = |text| Button::new(text).min_size(vec2(24.0, ROW_HEIGHT - 2.0));
+    let label = |text| Button::new(text).min_size(vec2(24.0, 0.0));
     if ui
         .add_enabled(!row.is_empty(), label("M").selected(muted))
         .on_hover_text(format!("Mute {}", note_name(pitch)))
@@ -644,7 +694,7 @@ impl Cell {
         pitch: u8,
         index: usize,
         start: f64,
-        width: f32,
+        size: egui::Vec2,
         active: bool,
         preview: Option<(Gesture, f64)>,
     ) -> egui::Response {
@@ -685,7 +735,7 @@ impl Cell {
         }
         let response = ui
             .add_sized(
-                vec2(width, ROW_HEIGHT),
+                size,
                 Button::new(digits(format!("{:02}", index + 1), 10.0))
                     .sense(Sense::click_and_drag())
                     .selected(on_grid)

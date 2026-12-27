@@ -36,7 +36,8 @@ impl Saved {
             Self::Document(saved) => {
                 !Arc::ptr_eq(document, saved)
                     && (document.manifest() != saved.manifest()
-                        || !document.same_script_edits(saved))
+                        || !document.same_script_edits(saved)
+                        || !document.same_pattern_rows(saved))
             }
         }
     }

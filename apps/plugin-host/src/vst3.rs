@@ -167,6 +167,7 @@ impl Vst3Unit {
                 descriptor: descriptor(&info)?,
                 sample_rate,
                 latency_frames,
+                supports_offline_info: true,
                 parameter_timing: ParameterTiming::SampleOffset,
                 instrument,
                 parameters,
@@ -452,7 +453,9 @@ impl PluginBackend for Vst3Unit {
         if mode != self.config.mode {
             let config = self.config.with_mode(mode);
             self.plugin.prepare(&config).map_err(native_error)?;
+            let latency_frames = Process::<f32>::latency(&self.plugin).map_err(native_error)?;
             self.config = config;
+            self.info.latency_frames = latency_frames;
             self.wake_processing();
         }
         Ok(())

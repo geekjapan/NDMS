@@ -3,7 +3,7 @@
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::fs::{self, File, Metadata};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use tempfile::{Builder, TempDir};
@@ -249,11 +249,11 @@ impl<'a> Stage<'a> {
     }
 
     pub(crate) fn replace_script_asset(&self, from: &Path, to: &Path) -> Result<(), SaveError> {
-        self.remove_script_asset(to)?;
+        self.remove_bundle_entry(to)?;
         self.copy_asset(from, to)
     }
 
-    pub(crate) fn remove_script_asset(&self, to: &Path) -> Result<(), SaveError> {
+    pub(crate) fn remove_bundle_entry(&self, to: &Path) -> Result<(), SaveError> {
         match fs::symlink_metadata(to) {
             Ok(info) if info.is_file() => {
                 fs::remove_file(to).map_err(|error| SaveError::io(to, error))
@@ -264,8 +264,21 @@ impl<'a> Stage<'a> {
         }
     }
 
-    pub(crate) fn write_manifest(
+    pub(crate) fn write_bundle_json(
         &self,
+        name: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), SaveError> {
+        self.write_bundle_entry(name, |file| {
+            serde_json::to_writer_pretty(&mut *file, value)?;
+            file.write_all(b"\n")
+                .map_err(|error| SaveError::io(self.path(), error))
+        })
+    }
+
+    fn write_bundle_entry(
+        &self,
+        name: &str,
         write: impl FnOnce(&mut File) -> Result<(), SaveError>,
     ) -> Result<(), SaveError> {
         let mut temporary = Builder::new()
@@ -275,10 +288,18 @@ impl<'a> Stage<'a> {
         write(temporary.as_file_mut())?;
         (self.sync_file)(temporary.as_file())
             .map_err(|error| SaveError::io(temporary.path(), error))?;
-        let manifest = self.path().join(MANIFEST);
+        let target = self.path().join(name);
         temporary
-            .persist(&manifest)
-            .map_err(|error| SaveError::io(&manifest, error.error))?;
+            .persist(&target)
+            .map_err(|error| SaveError::io(&target, error.error))?;
+        Ok(())
+    }
+
+    pub(crate) fn write_manifest(
+        &self,
+        write: impl FnOnce(&mut File) -> Result<(), SaveError>,
+    ) -> Result<(), SaveError> {
+        self.write_bundle_entry(MANIFEST, write)?;
 
         #[cfg(unix)]
         for path in [

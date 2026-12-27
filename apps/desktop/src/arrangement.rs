@@ -112,11 +112,28 @@ struct ClipClipboard {
     beat_offset: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SelectionDetail {
+    Follow,
+    Open,
+}
+
+impl SelectionDetail {
+    fn from_click(response: &egui::Response) -> Self {
+        if crate::workspace_ui::pointer_double_click(response) {
+            Self::Open
+        } else {
+            Self::Follow
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ArrangementInput {
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
     pub consolidate: bool,
+    pub(crate) selection_detail: Option<SelectionDetail>,
     pub(crate) add_track: Option<AddTrack>,
     pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
 }
@@ -796,6 +813,9 @@ impl Arrangement {
                         let in_range = self.range_contains(session, index, self.paste_cursor);
                         if !empty.secondary_clicked() || !in_range {
                             self.select(track.id);
+                            if empty.clicked() {
+                                result.selection_detail = Some(SelectionDetail::Follow);
+                            }
                         }
                     }
                     if empty.has_focus() && self.time_range.is_some() && delete_pressed(ui) {
@@ -1058,6 +1078,7 @@ impl Arrangement {
         });
         if response.clicked() {
             self.select(track.id);
+            result.selection_detail = Some(SelectionDetail::from_click(&response));
         }
         response.context_menu(|ui| track_menu.button(ui, Some(track.id), &mut result.add_track));
         let fill = if selected || response.hovered() {
@@ -1240,6 +1261,9 @@ impl Arrangement {
                     clip: Some(index),
                 });
                 self.time_range = None;
+                if response.clicked() {
+                    input.selection_detail = Some(SelectionDetail::from_click(&response));
+                }
             }
         }
         let authored = clip_document(session, track, index);

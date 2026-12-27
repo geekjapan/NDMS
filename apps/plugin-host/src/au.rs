@@ -419,6 +419,7 @@ impl Unit {
                 descriptor,
                 sample_rate,
                 latency_frames: latency_frames as u32,
+                supports_offline_info: false,
                 parameter_timing: ParameterTiming::BlockStart,
                 parameters,
             },

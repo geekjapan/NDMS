@@ -164,7 +164,7 @@ pub(crate) fn apply_script_removals(
         };
         let reference = format!("scripting/{id}.{extension}");
         if item["file"].as_str() == Some(&reference) {
-            stage.remove_script_asset(&stage.path().join(reference))?;
+            stage.remove_bundle_entry(&stage.path().join(reference))?;
         }
         items.remove(index);
     }

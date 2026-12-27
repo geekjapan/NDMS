@@ -24,9 +24,12 @@ impl Desktop {
         self.top(ctx, actions);
         self.footer(ctx, actions);
         let mut mixer_visible = false;
-        if let Some(workspace) = &self.workspace
+        if let Some(workspace) = &mut self.workspace
             && !self.show_welcome
         {
+            workspace.editor.single_click_adds_note =
+                self.settings.current.piano_roll_single_click_adds_note;
+            workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
             let clip_docked = self.editor_visible && !workspace.editor.is_floating();
             self.transport(ctx, actions);
             if self.browser_visible {
@@ -789,6 +792,9 @@ impl Desktop {
                 );
                 if let Some(add) = input.add_track {
                     actions.push(Action::AddTrack(stamp, add));
+                }
+                if let Some(detail) = input.selection_detail {
+                    actions.push(Action::ShowSelectionDetail(detail));
                 }
                 if let Some(beat) = input.seek {
                     actions.push(Action::Seek(beat));
@@ -1876,6 +1882,34 @@ fn detached_shortcuts(ctx: &Context, prefs: Option<&Preferences>, actions: &mut 
             }
         }
     });
+}
+
+pub(crate) fn pointer_double_click(response: &egui::Response) -> bool {
+    if !response.clicked_by(egui::PointerButton::Primary) {
+        return false;
+    }
+    let Some(position) = response.interact_pointer_pos() else {
+        return false;
+    };
+    let ctx = &response.ctx;
+    let time = ctx.input(|input| input.time);
+    let (delay, distance) = ctx.options(|options| {
+        (
+            options.input_options.max_double_click_delay,
+            options.input_options.max_click_dist,
+        )
+    });
+    let key = egui::Id::new("ndms.selection-click");
+    // egui counts clicks by time across the window, so also require the same widget and position.
+    ctx.data_mut(|data| {
+        let previous = data.get_temp::<(egui::Id, egui::Pos2, f64)>(key);
+        data.insert_temp(key, (response.id, position, time));
+        previous.is_some_and(|(widget, origin, timestamp)| {
+            widget == response.id
+                && time - timestamp < delay
+                && position.distance(origin) <= distance
+        })
+    })
 }
 
 fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mut Vec<Action>) {

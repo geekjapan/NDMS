@@ -266,3 +266,119 @@ fn reorder_keeps_the_open_clip_and_output_destination() {
     );
     assert!(paints_text(&reordered, "Lead / Phrase", SCREEN));
 }
+
+#[test]
+fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_labels() {
+    #[derive(Default)]
+    struct Profile(std::collections::BTreeMap<String, String>);
+
+    impl eframe::Storage for Profile {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    fn click(ui: &mut Harness, point: Pos2) {
+        ui.frame(vec![Event::PointerMoved(point), pointer(point, true)]);
+        ui.frame(vec![pointer(point, false)]);
+    }
+
+    fn activate(ui: &mut Harness, label: &str) {
+        let frame = ui.frame(vec![]);
+        ui.frame(vec![Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                target: control(&frame, label).0,
+                action: egui::accesskit::Action::Click,
+                data: None,
+            },
+        )]);
+    }
+
+    let mut profile = Profile::default();
+    eframe::Storage::set_string(&mut profile, "preferences", "(classic:false)".into());
+    let mut ui = Harness::new(48.);
+    ui.app.settings.current = crate::settings::Preferences::load(Some(&profile));
+    assert!(ui.app.settings.current.fade_audio_on_split);
+    ui.app.show_inspector = false;
+
+    let stamp = ui.workspace().session.stamp();
+    let initial = ui.frame(vec![]);
+    let track = bounds(control(&initial, "Bus").1).center();
+    click(&mut ui, track);
+    assert!(!ui.app.show_inspector);
+    click(&mut ui, track);
+    let track_details = ui.frame(vec![]);
+    assert!(ui.app.show_inspector);
+    assert!(paints_text(&track_details, "Add audio effect", SCREEN));
+    let clip = bounds(control(&track_details, "Phrase").1).center();
+    click(&mut ui, clip);
+    assert!(!ui.app.editor_visible);
+    click(&mut ui, clip);
+    let clip_details = ui.frame(vec![]);
+    assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
+    assert!(paints_text(&clip_details, "C4", SCREEN));
+    assert!(!paints_text(&clip_details, "C♯4", SCREEN));
+    assert!(!paints_text(&clip_details, "D4", SCREEN));
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+
+    ui.app.settings.open();
+    for label in [
+        "Single click",
+        "Label every note in the piano roll",
+        "Open the detail panel when you select a track or clip",
+        "Apply",
+    ] {
+        activate(&mut ui, label);
+    }
+    assert!(!ui.app.settings.is_open());
+    eframe::App::save(&mut ui.app, &mut profile);
+
+    let mut restarted = Harness::new(48.);
+    restarted.app.settings.current = crate::settings::Preferences::load(Some(&profile));
+    restarted.app.show_inspector = false;
+    assert!(restarted.app.settings.current.fade_audio_on_split);
+    let initial = restarted.frame(vec![]);
+    let track = bounds(control(&initial, "Bus").1).center();
+    click(&mut restarted, track);
+    let track_details = restarted.frame(vec![]);
+    assert!(paints_text(&track_details, "Add audio effect", SCREEN));
+    let clip = bounds(control(&track_details, "Phrase").1).center();
+    click(&mut restarted, clip);
+    let clip_details = restarted.frame(vec![]);
+    assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
+    assert!(paints_text(&clip_details, "C4", SCREEN));
+    assert!(paints_text(&clip_details, "C♯4", SCREEN));
+    assert!(paints_text(&clip_details, "D4", SCREEN));
+    assert!(
+        restarted
+            .app
+            .settings
+            .current
+            .piano_roll_single_click_adds_note
+    );
+    let grid = clip_details
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Piano roll"))
+        .map(|(_, node)| bounds(node))
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap();
+    let input = pos2(grid.left() + grid.width() * 0.65, grid.top() + 24.);
+    click(&mut restarted, input);
+    assert_eq!(
+        restarted.workspace().session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

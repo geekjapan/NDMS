@@ -283,3 +283,96 @@ fn scope_reports_loaded_slots_and_the_playing_voice() {
     assert_eq!(values[..2], [-1.0, -1.0]);
     assert_eq!(values[4], 0.0);
 }
+
+#[test]
+fn macro_and_matrix_pitch_modulation_agree_under_live_controls() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc = open(temp.path(), FACTORY, Value::Null, 39);
+    let parameters = REGISTRATIONS
+        .iter()
+        .find(|row| row.kind == 5)
+        .unwrap()
+        .parameters;
+    let index = |id: &str| parameters.iter().position(|param| param.id == id).unwrap();
+    let make = |settings: &[(&str, f32)]| {
+        let mut state = FACTORY.to_vec();
+        for &(id, value) in [("osc2on", 1.0), ("osc2level", 0.5)].iter().chain(settings) {
+            let offset = index(id) * 4;
+            state[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        Instrument::prepare_with_state(
+            &doc,
+            &doc.manifest()["tracks"][0]["instrument"],
+            Some(&state),
+            RATE,
+        )
+        .unwrap()
+    };
+    let mut macros = make(&[
+        ("mac0val", 1.0),
+        ("mac0amt", 0.75),
+        ("mac1val", 1.0),
+        ("mac1dest", 2.0 / 11.0),
+        ("mac1amt", 0.25),
+    ]);
+    let mut matrix = make(&[("modwheel", 1.0), ("mtx6_0", 0.75), ("mtx6_1", 0.25)]);
+    let controls = [
+        on(0, 1, 57),
+        event(
+            0,
+            MidiEventKind::Expression {
+                note_id: 1,
+                pitch: 57,
+                dimension: ExpressionDimension::Pitch,
+                value: 2.5,
+            },
+        ),
+        on(0, 2, 62),
+        event(43, MidiEventKind::PitchBend { value: 12_345 }),
+        event(
+            191,
+            MidiEventKind::Expression {
+                note_id: 1,
+                pitch: 57,
+                dimension: ExpressionDimension::Pitch,
+                value: -3.5,
+            },
+        ),
+    ];
+    let mut expected = [[0.0; 2]; 256];
+    let mut actual = [[0.0; 2]; 256];
+    macros.process(&mut expected, &controls);
+    matrix.process(&mut actual, &controls);
+    assert!(expected.iter().flatten().any(|sample| sample.abs() > 1e-3));
+    assert_eq!(
+        expected.map(|frame| frame.map(f32::to_bits)),
+        actual.map(|frame| frame.map(f32::to_bits))
+    );
+    for instrument in [&mut macros, &mut matrix] {
+        instrument.set_automated_parameter(index("bend"), 0.65);
+        instrument.set_automated_parameter(index("cutoff"), 0.3);
+    }
+    expected.fill([0.0; 2]);
+    actual.fill([0.0; 2]);
+    macros.process(&mut expected, &[]);
+    matrix.process(&mut actual, &[]);
+    assert_eq!(
+        expected.map(|frame| frame.map(f32::to_bits)),
+        actual.map(|frame| frame.map(f32::to_bits))
+    );
+    expected.fill([0.0; 2]);
+    actual.fill([0.0; 2]);
+    macros.process(&mut expected, &[]);
+    matrix.process(
+        &mut actual,
+        &[event(
+            19,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value: 0,
+            },
+        )],
+    );
+    assert_eq!(expected[..19], actual[..19]);
+    assert_ne!(expected[19..], actual[19..]);
+}

@@ -384,6 +384,7 @@ struct Offline {
     renderer: HostedOfflineRenderer,
     revision: u64,
     rate: u32,
+    offline_mode: bool,
 }
 
 #[derive(Default)]
@@ -1073,6 +1074,7 @@ impl Runtime {
         document: &ProjectDocument,
         rate: u32,
         revision: u64,
+        offline_mode: bool,
         custom: &CustomPrograms,
         routing: &RoutingIdentities,
         tracks: &[i32],
@@ -1115,11 +1117,9 @@ impl Runtime {
             self.invalidate();
             return Err(NotaResult::InvalidArg);
         }
-        if self
-            .offline
-            .as_ref()
-            .is_none_or(|cache| cache.revision != revision || cache.rate != rate)
-        {
+        if self.offline.as_ref().is_none_or(|cache| {
+            cache.revision != revision || cache.rate != rate || cache.offline_mode != offline_mode
+        }) {
             let mut manifest = document.manifest().clone();
             let mut inserts = Vec::new();
             for (id, node, index) in managed {
@@ -1181,7 +1181,7 @@ impl Runtime {
                 },
             )?;
             let frozen = freeze.for_mix(&document, rate, tracks)?;
-            let renderer = HostedOfflineRenderer::prepare_with_frozen(
+            let renderer = HostedOfflineRenderer::prepare_with_frozen_in_mode(
                 &document,
                 rate,
                 inserts,
@@ -1189,12 +1189,14 @@ impl Runtime {
                 custom,
                 StreamingPolicy::Memory,
                 frozen,
+                offline_mode,
             )
             .map_err(|_| NotaResult::InvalidArg)?;
             self.offline = Some(Offline {
                 renderer,
                 revision,
                 rate,
+                offline_mode,
             });
         }
         Ok(self.offline.as_mut().map(|cache| &mut cache.renderer))

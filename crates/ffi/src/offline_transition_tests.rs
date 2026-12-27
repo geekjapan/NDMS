@@ -121,3 +121,107 @@ fn offline_transition_with_silent_output() {
 
     nota_engine_destroy(engine);
 }
+
+#[test]
+fn mode_switch_preserves_last_published_beat_until_the_next_render() {
+    let e = nota_engine_create();
+    let mut stereo = [0.0; 8];
+    assert_eq!(nota_transport_set_bpm(e, 120.0), NotaResult::Ok);
+    assert_eq!(nota_transport_play(e), NotaResult::Ok);
+    assert_eq!(
+        unsafe { nota_engine_render_offline_at(e, stereo.as_mut_ptr(), 4, 48_000.0) },
+        NotaResult::Ok
+    );
+    let before = nota_transport_position_beats(e);
+    assert!((before - 8.0 / 48_000.0).abs() < 1e-12);
+    for rate in [44_100.0, 96_000.0, -0.0] {
+        assert_eq!(nota_engine_set_offline_render(e, 1, rate), NotaResult::Ok);
+        assert_eq!(nota_transport_position_beats(e), before);
+    }
+    assert_eq!(
+        unsafe { nota_engine_render_offline(e, stereo.as_mut_ptr(), 4) },
+        NotaResult::Ok
+    );
+    assert!((nota_transport_position_beats(e) - 16.0 / 96_000.0).abs() < 1e-12);
+    assert_eq!(
+        nota_engine_set_offline_render(e, 0, 48_000.0),
+        NotaResult::Ok
+    );
+    assert_eq!(
+        unsafe { nota_engine_render_device_block(e, stereo.as_mut_ptr(), 4) },
+        NotaResult::Ok
+    );
+    assert!((nota_transport_position_beats(e) - 24.0 / 48_000.0).abs() < 1e-12);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn mode_switch_waits_for_armed_capture_to_finish() {
+    const RATE: f64 = 48_000.0;
+    let engine = nota_engine_create();
+    let track = nota_engine_add_audio_track(engine);
+    assert!(track > 0);
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 0, RATE),
+        NotaResult::Ok
+    );
+    assert!(nota_track_bounce_begin(engine, track, 1.0) > 0);
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 0, RATE),
+        NotaResult::Ok
+    );
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 1, RATE),
+        NotaResult::AlreadyRunning
+    );
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 1, 96_000.0),
+        NotaResult::AlreadyRunning
+    );
+    assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 0, 96_000.0),
+        NotaResult::AlreadyRunning
+    );
+    let mut samples = [1.0; 8];
+    assert_eq!(
+        unsafe { nota_engine_render_offline_at(engine, samples.as_mut_ptr(), 4, 96_000.0) },
+        NotaResult::AlreadyRunning
+    );
+    assert_eq!(samples, [1.0; 8]);
+    assert_eq!(
+        unsafe { nota_engine_render_offline(engine, samples.as_mut_ptr(), 4) },
+        NotaResult::Ok
+    );
+    assert_eq!(
+        unsafe { nota_track_freeze_take(engine, samples.as_mut_ptr(), 4) },
+        4
+    );
+
+    assert_eq!(nota_transport_stop(engine), NotaResult::Ok);
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 1, RATE),
+        NotaResult::Ok
+    );
+    assert!(nota_track_freeze_begin(engine, track, 1.0) > 0);
+    assert_eq!(
+        change(engine, |engine| engine
+            .start_negotiated(ndms_io::Output::negotiate_silent())),
+        NotaResult::AlreadyRunning
+    );
+    assert_eq!(nota_engine_is_running(engine), 0);
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 1, 0.0),
+        NotaResult::Ok
+    );
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 0, RATE),
+        NotaResult::AlreadyRunning
+    );
+    nota_track_freeze_cancel(engine);
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 0, RATE),
+        NotaResult::Ok
+    );
+    nota_engine_destroy(engine);
+}

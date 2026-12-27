@@ -202,6 +202,13 @@ impl Language {
             "Settings…" => "設定…",
             "Settings" => "設定",
             "Editing" => "編集",
+            "Add a note with" => "ノートを追加する操作",
+            "Double click" => "ダブルクリック",
+            "Single click" => "シングルクリック",
+            "Label every note in the piano roll" => "ピアノロールのすべての鍵盤に音名を表示",
+            "Open the detail panel when you select a track or clip" => {
+                "トラックやクリップを選択したときに詳細パネルを開く"
+            }
             "Fade audio clips when splitting" => "音声クリップの分割位置にフェードを追加",
             "Lookahead for eligible audio tracks" => "対応する音声トラックを先読みする",
             "Lookahead uses background workers for audio clips in memory. Other tracks use live processing." => {
@@ -521,7 +528,10 @@ pub struct Preferences {
     pub classic: bool,
     pub stream_wav: bool,
     pub lookahead: bool,
+    pub piano_roll_single_click_adds_note: bool,
+    pub piano_roll_label_all_notes: bool,
     pub fade_audio_on_split: bool,
+    pub open_detail_on_select: bool,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
@@ -534,7 +544,10 @@ impl Default for Preferences {
             classic: false,
             stream_wav: false,
             lookahead: false,
+            piano_roll_single_click_adds_note: false,
+            piano_roll_label_all_notes: false,
             fade_audio_on_split: true,
+            open_detail_on_select: false,
             mcp_listener: None,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
@@ -869,9 +882,30 @@ impl Settings {
             ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
             ui.separator();
             ui.strong(tr("Editing"));
+            ui.horizontal(|ui| {
+                ui.label(tr("Add a note with"));
+                ui.selectable_value(
+                    &mut draft.piano_roll_single_click_adds_note,
+                    false,
+                    tr("Double click"),
+                );
+                ui.selectable_value(
+                    &mut draft.piano_roll_single_click_adds_note,
+                    true,
+                    tr("Single click"),
+                );
+            });
+            ui.checkbox(
+                &mut draft.piano_roll_label_all_notes,
+                tr("Label every note in the piano roll"),
+            );
             ui.checkbox(
                 &mut draft.fade_audio_on_split,
                 tr("Fade audio clips when splitting"),
+            );
+            ui.checkbox(
+                &mut draft.open_detail_on_select,
+                tr("Open the detail panel when you select a track or clip"),
             );
             ui.separator();
             ui.strong(tr("Keyboard shortcuts"));

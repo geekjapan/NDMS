@@ -220,6 +220,7 @@ pub(super) fn bind(
     rate: u32,
     effects: Vec<PreparedOfflineRackEffect>,
     instruments: Vec<PreparedOfflineRackInstrument>,
+    offline_mode: bool,
 ) -> Result<Option<RackFault>, RenderError> {
     if effects.is_empty() && instruments.is_empty() {
         return Ok(None);
@@ -236,7 +237,14 @@ pub(super) fn bind(
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };
-        binding.insert(Box::new(make_processor(owner, rate, host, &clock, &error)?));
+        binding.insert(Box::new(make_processor(
+            owner,
+            rate,
+            host,
+            &clock,
+            &error,
+            offline_mode,
+        )?));
     }
     for PreparedOfflineRackInstrument {
         track,
@@ -252,7 +260,14 @@ pub(super) fn bind(
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };
-        binding.insert(Box::new(make_processor(owner, rate, host, &clock, &error)?));
+        binding.insert(Box::new(make_processor(
+            owner,
+            rate,
+            host,
+            &clock,
+            &error,
+            offline_mode,
+        )?));
     }
     Ok(Some(error))
 }
@@ -263,6 +278,7 @@ fn make_processor(
     mut host: PluginHost,
     clock: &Arc<HostedClock>,
     error: &RackFault,
+    offline_mode: bool,
 ) -> Result<RackPlugin, HostedInsertError> {
     let info = host.info();
     if rate != info.sample_rate {
@@ -276,15 +292,7 @@ fn make_processor(
     let automation =
         automation::AutomationLanes::bind(&serde_json::Value::Null, None, info, &clock.tempo)
             .ok_or(HostedInsertError::InvalidBinding(owner))?;
-    let latency = (info.latency_frames as usize)
-        .checked_add(BLOCK_FRAMES)
-        .ok_or(HostedInsertError::Latency)?;
-    match host.set_offline(true) {
-        Ok(()) => {}
-        Err(PluginError::Rejected(message))
-            if message == "Audio Unit does not expose an offline-mode switch" => {}
-        Err(error) => return Err(HostedInsertError::Plugin(error)),
-    }
+    let latency = synchronous_latency(&mut host, offline_mode)?;
     let processor = HostedProcessor::new(
         Host::Offline(Box::new(OfflineHost {
             host,

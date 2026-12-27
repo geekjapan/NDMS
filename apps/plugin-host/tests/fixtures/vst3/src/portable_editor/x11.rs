@@ -16,6 +16,7 @@ use super::{Controls, LABEL};
 
 pub(super) const PLATFORM: &std::ffi::CStr = c"X11EmbedWindowID";
 
+const KEY_PRESS: u8 = 2;
 const BUTTON_PRESS: u8 = 4;
 const EXPOSE: u8 = 12;
 const WHITE: u32 = 0xffffff;
@@ -109,7 +110,10 @@ impl Window {
                 return None;
             }
             let id = xcb_generate_id(c);
-            let attributes = [NAVY, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_EXPOSURE];
+            let attributes = [
+                NAVY,
+                XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_EXPOSURE,
+            ];
             let create = xcb_create_window_checked(
                 c,
                 0,
@@ -138,17 +142,24 @@ impl Window {
                 XCB_GC_FOREGROUND | XCB_GC_BACKGROUND,
                 [WHITE, NAVY].as_ptr(),
             );
+            let window = Self { connection, id, gc };
+            window.set_title(LABEL);
+            Some(window)
+        }
+    }
+
+    fn set_title(&self, title: &std::ffi::CStr) {
+        unsafe {
             xcb_change_property(
-                c,
+                self.connection.0.as_ptr(),
                 XCB_PROP_MODE_REPLACE,
-                id,
+                self.id,
                 XCB_ATOM_WM_NAME,
                 XCB_ATOM_STRING,
                 8,
-                LABEL.to_bytes().len() as u32,
-                LABEL.as_ptr(),
+                title.to_bytes().len() as u32,
+                title.as_ptr(),
             );
-            Some(Self { connection, id, gc })
         }
     }
 
@@ -188,6 +199,7 @@ impl IEventHandlerTrait for Events {
             unsafe { free(event.as_ptr().cast()) };
             match kind {
                 EXPOSE => self.window.draw(),
+                KEY_PRESS => self.window.set_title(c"NDMS editor fixture - Key received"),
                 BUTTON_PRESS if detail == 1 => self.controls.toggle_gain(),
                 _ => {}
             }
@@ -199,6 +211,7 @@ impl IEventHandlerTrait for Events {
 const XCB_WINDOW_CLASS_INPUT_OUTPUT: u16 = 1;
 const XCB_CW_BACK_PIXEL: u32 = 1 << 1;
 const XCB_CW_EVENT_MASK: u32 = 1 << 11;
+const XCB_EVENT_MASK_KEY_PRESS: u32 = 1;
 const XCB_EVENT_MASK_BUTTON_PRESS: u32 = 1 << 2;
 const XCB_EVENT_MASK_EXPOSURE: u32 = 1 << 15;
 const XCB_GC_FOREGROUND: u32 = 1 << 2;

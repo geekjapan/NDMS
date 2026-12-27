@@ -328,7 +328,16 @@ mod hosted {
                     result.map(|()| Reply::Done)
                 }
                 Request::Reset => unit.reset().map(|()| Reply::Done),
-                Request::SetOffline { offline } => unit.set_offline(offline).map(|()| Reply::Done),
+                Request::SetOffline {
+                    offline,
+                    return_info,
+                } => unit.set_offline(offline).map(|()| {
+                    if return_info {
+                        Reply::Info(unit.info().clone())
+                    } else {
+                        Reply::Done
+                    }
+                }),
                 Request::OpenEditor => {
                     #[cfg(target_os = "macos")]
                     let opened = objc2::rc::autoreleasepool(|_| editor.open(unit));

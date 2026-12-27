@@ -194,11 +194,12 @@ fn root(p: &[f32]) -> i32 {
     (p[0].round() as i32).rem_euclid(12)
 }
 
+pub const SCALE_MASKS: [u16; 10] = [2741, 1453, 2477, 1709, 1451, 2773, 1717, 661, 1193, 4095];
+
 fn mask(p: &[f32]) -> u16 {
-    const PRESETS: [u16; 10] = [2741, 1453, 2477, 1709, 1451, 2773, 1717, 661, 1193, 4095];
     let scale = p[1].round() as i32;
     if scale < 10 {
-        return PRESETS[scale.max(0) as usize];
+        return SCALE_MASKS[scale.max(0) as usize];
     }
     p[3..15]
         .iter()

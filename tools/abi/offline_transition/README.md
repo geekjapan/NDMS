@@ -36,11 +36,43 @@ The fixed ABI accepts positive fractional rates and treats a NaN argument to
 `render_offline_at` as retaining the current rate. NDMS keeps its finite,
 whole-number rate validation. The probe records the observed results separately.
 
-After an inactive mode switch to a different rate, the original direct playhead
-getter retains the beat last published by a callback. Rust immediately exposes
-the frame position at the new rate. The two getters agree after the next render
-in the probe. While a backend runs, the original explicit offline render
+After an inactive mode switch to a different rate, both playhead getters retain
+the beat last published by a callback. The next successful render publishes
+the frame position at the new rate. While a backend runs, the original explicit offline render
 changes the transport clock before returning silence, so the test sees the new
 rate after the backend stops. Rust keeps the live clock and the rate after stop
 at the device rate. The original header requires stopping the backend before
 that explicit call.
+
+## 同じレートで VST3 の処理モードを切り替える
+
+macOS で自作の試験プラグインだけを使う。既定の Note と ModeNote は同じクラス ID を使うので、実行中のアプリや既存のカタログに登録しない。プラグインの編集窓と音声機器は使用しない。
+
+```sh
+set -eu
+dir=$(mktemp -d)
+dir=$(cd "$dir" && pwd -P)
+export CARGO_NET_OFFLINE=true
+for option in --mode --mode-instrument --instrument; do
+    sh apps/plugin-host/tests/fixtures/build-macos.sh "$dir" "$option"
+done
+cargo build --release --locked -p ndms-plugin-host --bin ndms-plugin-host
+export NDMS_TEST_HOSTED_WORKER="$(pwd)/target/release/ndms-plugin-host"
+export NDMS_TEST_RACK_EFFECT_WORKER="$NDMS_TEST_HOSTED_WORKER"
+export NDMS_TEST_VST3_INSTRUMENT="$dir/NDMS Note.vst3"
+export NDMS_TEST_VST3_MODE="$dir/NDMS Mode.vst3"
+export NDMS_TEST_VST3_MODE_NOTE="$dir/NDMS ModeNote.vst3"
+export NOTA_DATA_DIR="$dir/data"
+mkdir "$NOTA_DATA_DIR"
+cargo test --release --locked -p ndms-plugin-host --test vst3_mode_latency -- vst3_processing_mode_updates_reported_latency --ignored
+cargo test --release --locked -p ndms-engine --test hosted_processing_mode -- --ignored
+cargo test --release --locked -p ndms-ffi --lib -- plugin_host::runtime::track_effect::tests::mode:: --ignored --test-threads=1
+```
+
+既定の Cargo 出力先を前提とする。試験の実行件数は順に 1 件、1 件、2 件。先頭の試験ではホストが報告する遅延が 0 → 16 → 16 → 0 → 0 フレームになる。次の試験では処理単位 64 フレームを含め、キャプチャの遅延とインパルスの位置が通常時 64、書き出し時 80 で一致する。最後の試験では 48 kHz のままトラック、マスター、ラックを個別に検査する。通常時の出力は正、書き出し時は負、通常モードに戻すと元の正の値になる。フリーズ開始後に処理モードを変更しようとすると `AlreadyRunning` が返り、保存した FRT1 の補正値と実際のインパルス位置が一致する。
+
+旧 v3 ワーカーでは切替後の遅延を取得できない。旧版が認識できる形式で切り替え、読込時の遅延を保持する。上記の環境で [c0c06c3](https://github.com/geekjapan/NDMS/commit/c0c06c3d7225fdf2fc5d135fbde5ca1224d48820) からビルドした `ndms-plugin-host` の絶対パスを `NDMS_TEST_LEGACY_V3_WORKER` に指定し、次の試験で新クライアントとの通信を確認できる。
+
+```sh
+cargo test --release --locked -p ndms-plugin-host --test vst3_mode_latency -- legacy_v3_worker_accepts_mode_changes_without_latency_reports --ignored
+```

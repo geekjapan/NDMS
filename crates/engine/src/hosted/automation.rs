@@ -129,6 +129,7 @@ mod tests {
             },
             sample_rate: 48_000,
             latency_frames: 0,
+            supports_offline_info: false,
             parameter_timing: ParameterTiming::SampleOffset,
             instrument: false,
             parameters: vec![

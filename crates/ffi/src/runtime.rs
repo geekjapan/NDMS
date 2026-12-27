@@ -1103,6 +1103,7 @@ impl Engine {
         &mut self,
         negotiation: OutputNegotiation,
     ) -> Result<(), NotaResult> {
+        self.check_capture_format(false, Some(negotiation.config().sample_rate))?;
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;
         let beat = self.position();

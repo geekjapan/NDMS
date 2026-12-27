@@ -202,6 +202,7 @@ enum Action {
         beat: f64,
     },
     OpenClipEditor,
+    ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
     ConsolidateClips,
     HostedApproval(devices_editor::HostedApproval),
@@ -1346,6 +1347,26 @@ impl Desktop {
         }
     }
 
+    fn show_selection_detail(&mut self, detail: arrangement::SelectionDetail, ctx: &Context) {
+        let explicit = matches!(detail, arrangement::SelectionDetail::Open);
+        if !explicit && !self.settings.current.open_detail_on_select {
+            return;
+        }
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let Some(selection) = workspace.arrangement.selection else {
+            return;
+        };
+        if selection.clip.is_some() {
+            self.editor_visible = true;
+        } else if explicit || !self.editor_visible && !workspace.editor.is_floating() {
+            self.show_inspector = true;
+            self.inspector = Inspector::Devices;
+        }
+        ctx.request_repaint();
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
         if self.recording.slot_indicator().is_some()
             && matches!(action, Action::Stop | Action::PlayStop)
@@ -1474,6 +1495,7 @@ impl Desktop {
                 self.browser.request_insert(path, stamp, track, beat);
             }
             Action::OpenClipEditor => self.editor_visible = true,
+            Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
             Action::ClipClipboard(action) => {
                 let Some(workspace) = &mut self.workspace else {
                     return;
@@ -1703,6 +1725,7 @@ impl Desktop {
                     && workspace.session.track_index(track).is_some()
                 {
                     workspace.arrangement.select(track);
+                    self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                 }
             }
             Action::Rename => {

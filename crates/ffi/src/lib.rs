@@ -23,7 +23,14 @@ mod instruments;
 mod live_midi;
 mod midi_rack;
 mod mixer;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    )
+))]
 mod offline_transition_tests;
 mod plugin_editor;
 mod plugin_host;
@@ -537,7 +544,7 @@ pub extern "C" fn nota_transport_is_playing(handle: *const NotaEngine) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_transport_position_beats(handle: *const NotaEngine) -> f64 {
-    access(handle, 0.0, 0.0, |engine| engine.position())
+    access(handle, 0.0, 0.0, |engine| engine.published_position())
 }
 
 #[unsafe(no_mangle)]
@@ -595,10 +602,7 @@ pub extern "C" fn nota_engine_set_offline_render(
         }
     };
     change(handle, |engine| {
-        if engine.runtime.running() {
-            return Err(NotaResult::AlreadyRunning);
-        }
-        engine.set_mode(offline != 0, rate)
+        engine.set_offline_render(offline != 0, rate)
     })
 }
 

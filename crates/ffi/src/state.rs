@@ -299,6 +299,7 @@ pub(crate) struct Engine {
     rewind_at_render: bool,
     playing: bool,
     offline_mode: bool,
+    beat_before_rate_change: Option<f64>,
     pub(crate) history: History<Snapshot>,
     pub(crate) render_workers: ndms_engine::RenderWorkers,
     pub(crate) meters: Meters,
@@ -368,6 +369,7 @@ impl Engine {
             rewind_at_render: false,
             playing: false,
             offline_mode: false,
+            beat_before_rate_change: None,
             history: History::default(),
             render_workers: Default::default(),
             meters: Meters::default(),
@@ -2736,6 +2738,12 @@ impl Engine {
         result
     }
 
+    // The C playhead mirror changes on a block, not when the renderer is reconfigured.
+    pub(crate) fn published_position(&self) -> f64 {
+        self.beat_before_rate_change
+            .unwrap_or_else(|| self.position())
+    }
+
     pub(crate) fn position(&self) -> f64 {
         if let Some(beat) = self.runtime.transport_beat() {
             return beat;
@@ -2790,6 +2798,7 @@ impl Engine {
         crate::transport::cancel_device_count_in(self);
         crate::recording::routed::clear_presses(&mut self.recording, true);
         self.move_playhead(position);
+        self.beat_before_rate_change = None;
         self.stop_anchor = self.position;
         self.pending_seek = true;
         self.rewind_at_render = false;
@@ -2812,9 +2821,42 @@ impl Engine {
         self.transport_runtime.discontinuity();
     }
 
+    pub(crate) fn check_capture_format(
+        &self,
+        offline: bool,
+        rate: Option<u32>,
+    ) -> Result<(), NotaResult> {
+        // The capture's mapping and routing latency are fixed at BeginFreeze or BeginBounce.
+        if (offline != self.offline_mode || rate.is_some_and(|rate| rate != self.rate))
+            && self.freeze.capture_track().is_some()
+        {
+            return Err(NotaResult::AlreadyRunning);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_offline_render(
+        &mut self,
+        offline: bool,
+        rate: Option<u32>,
+    ) -> Result<(), NotaResult> {
+        if self.runtime.running() {
+            return Err(NotaResult::AlreadyRunning);
+        }
+        self.check_capture_format(offline, rate)?;
+        self.set_mode(offline, rate)
+    }
+
     pub(crate) fn set_mode(&mut self, offline: bool, rate: Option<u32>) -> Result<(), NotaResult> {
-        if let Some(rate) = rate {
+        if let Some(rate) = rate
+            && rate != self.rate
+        {
+            let published = self.published_position();
             self.change_rate(rate)?;
+            self.beat_before_rate_change = Some(published);
+        }
+        if self.runtime.running() {
+            self.beat_before_rate_change = None;
         }
         self.offline_mode = offline;
         Ok(())
@@ -3292,6 +3334,7 @@ impl Engine {
         rate: Option<u32>,
     ) -> Result<(f64, usize), NotaResult> {
         if let Some(rate) = rate {
+            self.check_capture_format(self.offline_mode, Some(rate))?;
             self.change_rate(rate)?;
         }
         if !out.is_empty() {
@@ -3325,6 +3368,9 @@ impl Engine {
             }
         }
         let result = crate::transport::render(self, out, cue);
+        if result.is_ok() && !out.is_empty() {
+            self.beat_before_rate_change = None;
+        }
         self.runtime.external_midi.synthetic.pump();
         result
     }
@@ -3421,6 +3467,7 @@ impl Engine {
             &document,
             self.rate,
             self.revision,
+            self.offline_mode,
             &self.custom.programs,
             &self.routing_identities,
             &tracks,

@@ -4,8 +4,9 @@ set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ] ||
     { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ] && [ "$2" != "--editor" ] &&
-        [ "$2" != "--vst2-editor" ] && [ "$2" != "--transport" ]; }; then
-    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor | --vst2-editor | --transport]" >&2
+        [ "$2" != "--vst2-editor" ] && [ "$2" != "--transport" ] &&
+        [ "$2" != "--mode" ] && [ "$2" != "--mode-instrument" ]; }; then
+    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor | --vst2-editor | --transport | --mode | --mode-instrument]" >&2
     exit 2
 fi
 
@@ -29,6 +30,12 @@ if [ "$#" -eq 2 ]; then
     if [ "$2" = "--editor" ]; then
         features=instrument,editor
         label=Editor
+    elif [ "$2" = "--mode" ]; then
+        features=mode
+        label=Mode
+    elif [ "$2" = "--mode-instrument" ]; then
+        features=instrument,mode
+        label=ModeNote
     elif [ "$2" = "--transport" ]; then
         features=transport
         label=Transport

@@ -152,7 +152,7 @@ impl Recording {
         let input = self.place_midi(array(&mut manifest["tracks"])?, selected, &timeline)?;
         if self.config.session_slots {
             // Retained audio follows the final render clock. Only Undo uses the opening clock.
-            let base = document.with_manifest(manifest.clone())?;
+            let base = document.with_session_manifest(manifest.clone())?;
             self.place_session(&mut pass, selected, &timeline, &base, &input)?;
             pass.apply_to(&mut manifest)?;
         }
@@ -166,7 +166,10 @@ impl Recording {
             .map(Path::to_owned)
             .chain([self.assets.clone()])
             .collect::<Vec<_>>();
-        let candidate = document.with_asset_roots(&roots)?.with_manifest(manifest)?;
+        // Recording places clips and takes without changing the session's track order.
+        let candidate = document
+            .with_asset_roots(&roots)?
+            .with_session_manifest(manifest)?;
         Ok((ndms_storage::save_as(&candidate, destination)?, pass))
     }
 

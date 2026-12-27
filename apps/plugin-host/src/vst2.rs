@@ -362,6 +362,7 @@ impl Vst2Unit {
                 descriptor,
                 sample_rate,
                 latency_frames,
+                supports_offline_info: false,
                 parameter_timing: ParameterTiming::BlockStart,
                 parameters,
             },

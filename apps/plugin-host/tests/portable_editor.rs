@@ -230,7 +230,16 @@ fn click_child(number: i64) {
 fn play_key(number: i64) {
     assert!(
         std::process::Command::new("xdotool")
-            .args(["windowfocus", "--sync", &number.to_string(), "key", "a"])
+            .args([
+                "mousemove",
+                "0",
+                "0",
+                "windowfocus",
+                "--sync",
+                &number.to_string(),
+                "key",
+                "a"
+            ])
             .status()
             .unwrap()
             .success()

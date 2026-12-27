@@ -86,6 +86,10 @@ struct Gain {
     processor_gain: AtomicU64,
     controller_gain: ControllerGain,
     mode: AtomicI32,
+    #[cfg(feature = "mode")]
+    delay: [[std::sync::atomic::AtomicU32; 2]; 16],
+    #[cfg(feature = "mode")]
+    cursor: std::sync::atomic::AtomicUsize,
     key: AtomicI32,
     #[cfg(all(feature = "editor", target_os = "macos"))]
     editor: editor::Controller,
@@ -99,6 +103,10 @@ impl Gain {
             processor_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
             controller_gain: ControllerGain::new(DEFAULT_GAIN.to_bits().into()),
             mode: AtomicI32::new(ProcessModes_::kRealtime as i32),
+            #[cfg(feature = "mode")]
+            delay: Default::default(),
+            #[cfg(feature = "mode")]
+            cursor: Default::default(),
             key: AtomicI32::new(-1),
             #[cfg(all(feature = "editor", target_os = "macos"))]
             editor: editor::Controller::default(),
@@ -250,6 +258,10 @@ impl IAudioProcessorTrait for Gain {
         }
     }
     unsafe fn getLatencySamples(&self) -> u32 {
+        #[cfg(feature = "mode")]
+        if self.mode.load(Ordering::Relaxed) == ProcessModes_::kOffline as i32 {
+            return self.delay.len() as u32;
+        }
         0
     }
     unsafe fn getTailSamples(&self) -> u32 {
@@ -265,6 +277,10 @@ impl IAudioProcessorTrait for Gain {
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
         if state == 0 {
             self.key.store(-1, Ordering::Relaxed);
+            #[cfg(feature = "mode")]
+            for sample in self.delay.iter().flatten() {
+                sample.store(0, Ordering::Relaxed);
+            }
         }
         kResultOk
     }
@@ -333,6 +349,11 @@ impl IAudioProcessorTrait for Gain {
         let events = unsafe { ComRef::from_raw(data.inputEvents) };
         let mut next = 0;
         let mut key = self.key.load(Ordering::Relaxed);
+        #[cfg(feature = "mode")]
+        let delay = (data.processMode == ProcessModes_::kOffline as i32).then(|| {
+            self.cursor
+                .fetch_add(data.numSamples as usize, Ordering::Relaxed)
+        });
         for (frame, edit) in edits.iter().enumerate().take(data.numSamples as usize) {
             if let Some(value) = edit {
                 gain = *value;
@@ -365,7 +386,16 @@ impl IAudioProcessorTrait for Gain {
                     || if key == -1 { 0.0 } else { 1.0 },
                     |input| unsafe { *(*input.add(channel)).add(frame) },
                 );
-                unsafe { *(*output_channels.add(channel)).add(frame) = sample * gain as f32 };
+                let value = sample * gain as f32;
+                // Sign distinguishes the requested process mode even when PDC aligns the output.
+                #[cfg(feature = "mode")]
+                let value = delay.map_or(value, |start| {
+                    let slot = start.wrapping_add(frame) % self.delay.len();
+                    f32::from_bits(
+                        self.delay[slot][channel].swap((-value).to_bits(), Ordering::Relaxed),
+                    )
+                });
+                unsafe { *(*output_channels.add(channel)).add(frame) = value };
             }
         }
         self.key.store(key, Ordering::Relaxed);

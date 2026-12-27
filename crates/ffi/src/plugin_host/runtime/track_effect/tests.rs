@@ -18,6 +18,7 @@ use crate::{
 use super::*;
 
 mod atomicity;
+mod mode;
 
 struct Handle(*mut NotaEngine);
 

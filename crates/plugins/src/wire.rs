@@ -74,6 +74,9 @@ pub enum Request {
     Reset,
     SetOffline {
         offline: bool,
+        // Existing v3 requests expect Done. Opt in to Info for mode-dependent latency.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        return_info: bool,
     },
     OpenEditor,
     EditorStatus,

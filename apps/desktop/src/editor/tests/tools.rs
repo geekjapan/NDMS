@@ -467,3 +467,67 @@ fn select_lasso_uses_the_path_instead_of_its_bounding_box() {
     assert_eq!(roll.editor.selected_notes, BTreeSet::from([roll.ids(0)[0]]));
     assert!(!roll.session.can_undo());
 }
+
+#[test]
+fn select_note_placement_respects_click_preference_and_keeps_selection_gestures() {
+    for single in [false, true] {
+        for lasso in [false, true] {
+            let mut roll = Roll::new();
+            if lasso {
+                roll.options(&["Lasso"]);
+            }
+            roll.editor.single_click_adds_note = single;
+            let anchor = roll.at(1.75, 59);
+            let edits = roll.click(anchor, Modifiers::SHIFT);
+            assert!(edits.is_empty());
+            for _ in 0..32 {
+                assert!(roll.frame(vec![]).1.is_empty());
+            }
+
+            let first = roll.click(anchor, Modifiers::NONE);
+            if single {
+                roll.apply(&first);
+            } else {
+                assert!(first.is_empty());
+                assert_eq!(roll.notes(0).len(), 3);
+            }
+            let second = roll.click(anchor, Modifiers::NONE);
+            if single {
+                assert!(second.is_empty());
+            } else {
+                roll.apply(&second);
+            }
+            assert_eq!(roll.notes(0).len(), 4);
+            let note = &roll.notes(0)[3];
+            assert_eq!(note["pitch"], 59);
+            close(&note["start"], 1.75);
+            assert_eq!(&roll.notes(1)[3..], &roll.notes(0)[3..]);
+            roll.undo();
+
+            let edits = roll.stroke(&[roll.at(0.125, 61), roll.at(0.125, 58), roll.at(1.125, 58)]);
+            assert!(edits.is_empty());
+            assert_eq!(roll.notes(0).len(), 3);
+        }
+    }
+
+    for single in [false, true] {
+        let mut roll = Roll::new();
+        roll.editor.single_click_adds_note = single;
+        for point in [roll.at(1.75, 59), roll.at(2.25, 57)] {
+            let edits = roll.click(point, Modifiers::NONE);
+            if single {
+                roll.apply(&edits);
+            } else {
+                assert!(edits.is_empty());
+            }
+        }
+        assert_eq!(roll.notes(0).len(), if single { 5 } else { 3 });
+    }
+
+    let mut roll = Roll::new();
+    roll.focus();
+    roll.choose(Key::Num2);
+    let edits = roll.click(roll.at(1.75, 59), Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), 4);
+}

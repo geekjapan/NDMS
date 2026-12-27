@@ -442,7 +442,30 @@ impl PluginHost {
     }
 
     pub fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
-        self.process.expect_done(&Request::SetOffline { offline })
+        let return_info = self.info.supports_offline_info;
+        let request = Request::SetOffline {
+            offline,
+            return_info,
+        };
+        if !return_info {
+            return self.process.expect_done(&request);
+        }
+        match self.process.request(&request)? {
+            Reply::Info(info)
+                if info.descriptor.id == self.info.descriptor.id
+                    && info.sample_rate == self.info.sample_rate
+                    && info.supports_offline_info =>
+            {
+                self.info = info;
+                Ok(())
+            }
+            _ => {
+                self.process.terminate();
+                Err(PluginError::Protocol(
+                    "expected updated information for the same plugin and sample rate",
+                ))
+            }
+        }
     }
 
     pub fn open_editor(&mut self) -> Result<EditorInfo, PluginError> {

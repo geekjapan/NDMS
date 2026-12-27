@@ -4,6 +4,10 @@ mod json;
 mod midi_geometry;
 pub use midi_geometry::{MidiNoteGeometry, MidiNoteValues, NoteSpanReader};
 mod note_starts;
+mod pattern_rows;
+pub use pattern_rows::{
+    PATTERN_ROWS_SIDECAR, PatternRow, PatternRowEdit, PatternRowsWrite, PatternScale, PatternTrack,
+};
 mod paths;
 pub use paths::{plugin_state_reference, sample_reference};
 mod prepared_audio;
@@ -47,6 +51,8 @@ pub enum ProjectError {
     InvalidManifest(String),
     #[error("unsupported project format v{0} (supported versions are v1 through v39)")]
     UnsupportedVersion(u64),
+    #[error("cannot edit Pattern metadata: {0}")]
+    InvalidPatternRows(String),
     #[error("reference leaves its permitted directory or is invalid: {0}")]
     UnsafeReference(PathBuf),
     #[error("expected a directory: {0}")]
@@ -105,6 +111,9 @@ pub struct ProjectDocument {
     staged_scripts: BTreeMap<String, StagedState>,
     removed_script_items: BTreeSet<String>,
     manifest: note_starts::NoteManifest,
+    pattern_rows: pattern_rows::PatternRows,
+    // Holding another Arc to the original manifest would force a full copy on note edits.
+    source_digest: Option<[u8; 32]>,
     midi_geometry: midi_geometry::MidiGeometry,
     rack_grain_sources: Arc<BTreeMap<RackGrainAddress, RackGrainSource>>,
     original_version: u32,
@@ -120,7 +129,8 @@ impl ProjectDocument {
     /// Opens a bundle with an ordered list of explicitly approved sample directories.
     pub fn open_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Self, ProjectError> {
         let bundle = SearchRoot::new(path)?;
-        let mut manifest = json::read(&bundle.resolve(Path::new("project.json"))?)?;
+        let (mut manifest, source_digest) =
+            json::read(&bundle.resolve(Path::new("project.json"))?)?;
         let root = manifest_object(&mut manifest)?;
         let original_version = version(root)?;
         let mut import_warnings = Vec::new();
@@ -147,6 +157,8 @@ impl ProjectDocument {
         root.insert("formatVersion".into(), json!(CURRENT_VERSION));
         projection::add_defaults(root);
         let sample_roots = search_roots(roots)?;
+        let pattern_rows = pattern_rows::PatternRows::open(&bundle);
+        let manifest = note_starts::NoteManifest::new(manifest);
         let mut document = Self {
             bundle: Some(bundle),
             sample_roots,
@@ -157,7 +169,9 @@ impl ProjectDocument {
             state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
-            manifest: note_starts::NoteManifest::new(manifest),
+            pattern_rows,
+            source_digest: Some(source_digest),
+            manifest,
             original_version,
             import_warnings,
             rack_grain_sources: Arc::default(),
@@ -538,8 +552,82 @@ impl ProjectDocument {
         Err(ProjectError::MissingSample(path))
     }
 
+    pub fn pattern_rows(&self, track_index: usize) -> PatternTrack {
+        self.pattern_rows.track(track_index)
+    }
+
+    pub fn pattern_last_picked(&self) -> Option<&str> {
+        self.pattern_rows.last_picked()
+    }
+
+    pub fn has_pattern_rows_sidecar(&self) -> bool {
+        self.pattern_rows.present()
+    }
+
+    pub fn same_pattern_rows(&self, other: &Self) -> bool {
+        self.pattern_rows.same_value(&other.pattern_rows)
+    }
+
+    /// Edits the currently mapped track slot in a session candidate.
+    pub fn edit_pattern_rows(
+        &mut self,
+        index: usize,
+        edit: &PatternRowEdit,
+    ) -> Result<(), ProjectError> {
+        self.pattern_rows.edit(index, edit)
+    }
+
+    /// Remap by the session's stable track IDs before accepting its replacement manifest.
+    pub fn remap_pattern_rows(
+        &mut self,
+        positions: &[Option<usize>],
+        new_count: usize,
+    ) -> Result<(), ProjectError> {
+        self.pattern_rows.remap(positions, new_count)
+    }
+
+    /// Keep this bundle's source metadata and use the historical snapshot's desired rows.
+    pub fn rebase_pattern_rows(&mut self, historical: &Self) {
+        self.pattern_rows.rebase(&historical.pattern_rows);
+    }
+
+    /// The staged source must still match the pattern data and tracks we loaded.
+    /// Only a session-mapped layout can replace positional metadata.
+    pub fn pattern_rows_save_plan(
+        &self,
+        staged_source: Option<&Self>,
+    ) -> Result<(bool, PatternRowsWrite<'_>), ProjectError> {
+        let managed = self.pattern_rows.manages_layout();
+        let updated = self.pattern_rows.write_plan();
+        if updated != PatternRowsWrite::Keep && !managed {
+            return Err(ProjectError::InvalidPatternRows(
+                "track layout is unverified".into(),
+            ));
+        }
+        if let Some(source) = staged_source
+            && (!self.pattern_rows.same_source(&source.pattern_rows)
+                || (managed && self.source_digest != source.source_digest))
+        {
+            return Err(ProjectError::InvalidPatternRows(
+                "source sidecar or track layout changed".into(),
+            ));
+        }
+        Ok((managed, updated))
+    }
+
     /// Validates a v39 replacement in the same bundle and sample directories.
-    pub fn with_manifest(&self, mut manifest: Value) -> Result<Self, ProjectError> {
+    pub fn with_manifest(&self, manifest: Value) -> Result<Self, ProjectError> {
+        let mut document = self.with_session_manifest(manifest)?;
+        if document.has_pattern_rows_sidecar()
+            && self.manifest().get("tracks") != document.manifest().get("tracks")
+        {
+            document.pattern_rows.unverified_layout = true;
+        }
+        Ok(document)
+    }
+
+    /// Replacement from a session candidate that already mapped Pattern track slots.
+    pub fn with_session_manifest(&self, mut manifest: Value) -> Result<Self, ProjectError> {
         let root = manifest_object(&mut manifest)?;
         if version(root)? != CURRENT_VERSION {
             return Err(ProjectError::InvalidManifest(
@@ -558,6 +646,8 @@ impl ProjectDocument {
             staged_scripts: self.staged_scripts.clone(),
             removed_script_items: self.removed_script_items.clone(),
             manifest: note_starts::NoteManifest::new(manifest),
+            pattern_rows: self.pattern_rows.clone(),
+            source_digest: self.source_digest,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
             rack_grain_sources: self.rack_grain_sources.clone(),
@@ -579,6 +669,8 @@ impl ProjectDocument {
             state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
+            pattern_rows: Default::default(),
+            source_digest: None,
             manifest: note_starts::NoteManifest::new(json!({
                 "formatVersion": CURRENT_VERSION,
                 "app": "Nota",
@@ -680,7 +772,7 @@ fn legacy_sections(bundle: &SearchRoot) -> Result<Option<Value>, ProjectError> {
         Err(error) if is_missing(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut sections = json::read(&path)?;
+    let (mut sections, _) = json::read(&path)?;
     if sections.is_null() {
         return Ok(None);
     }

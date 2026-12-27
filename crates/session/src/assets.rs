@@ -103,7 +103,10 @@ impl Rebase {
             .remove("uid");
         let old_paths = take_paths(&mut before);
         let new_paths = take_paths(&mut after);
-        if before != after || old_paths.len() != new_paths.len() {
+        if before != after
+            || old_paths.len() != new_paths.len()
+            || !current.same_pattern_rows(&saved)
+        {
             return Err(SessionError::SavedDocumentMismatch);
         }
         let mut paths = HashMap::new();
@@ -136,7 +139,7 @@ impl Rebase {
             saved
         } else {
             let reopened = ProjectDocument::open_with_roots(saved.root(), &roots)?;
-            if reopened.manifest() != saved.manifest() {
+            if reopened.manifest() != saved.manifest() || !reopened.same_pattern_rows(&saved) {
                 return Err(SessionError::SavedDocumentMismatch);
             }
             reopened
@@ -164,7 +167,9 @@ impl Rebase {
                 .with_ephemeral_assets_from_previous_bundle(document, previous)?,
             _ => self.base.with_ephemeral_assets_from(document)?,
         };
-        Ok(rebased.with_manifest(manifest)?)
+        let mut rebased = rebased.with_session_manifest(manifest)?;
+        rebased.rebase_pattern_rows(document);
+        Ok(rebased)
     }
 
     pub fn finish(self) -> ProjectDocument {

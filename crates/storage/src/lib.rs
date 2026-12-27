@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ndms_project::{ProjectDocument, ProjectError};
+use ndms_project::{PATTERN_ROWS_SIDECAR, PatternRowsWrite, ProjectDocument, ProjectError};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -104,22 +104,35 @@ fn save_as_with(
     let stage = Stage::new(&destination, &sync)?;
     let mut manifest = document.manifest().clone();
     let edited_uid = uid_of(&manifest)?;
-    if !document.root().as_os_str().is_empty() {
+    let pattern_update = if !document.root().as_os_str().is_empty() {
         stage.copy_bundle(document.root())?;
         let source = ProjectDocument::open(stage.path())?;
         let mut original = source.manifest().clone();
         assets::apply_script_removals(document, &stage, &mut original, &manifest)?;
-        preservation::validate(&original, &manifest, stage.path())?;
+        let (managed_pattern, pattern_update) = document.pattern_rows_save_plan(Some(&source))?;
+        preservation::validate(&original, &manifest, stage.path(), managed_pattern)?;
         let uid = uid_of(source.manifest())?;
         if uid.is_some() && uid != edited_uid {
             return Err(SaveError::Uid("the source UID changed".into()));
         }
-    }
+        pattern_update
+    } else {
+        document.pattern_rows_save_plan(None)?.1
+    };
     if edited_uid.is_none() {
         manifest["uid"] = Uuid::new_v4().hyphenated().to_string().into();
     }
 
     assets::prepare(document, &stage, &mut manifest)?;
+    match pattern_update {
+        PatternRowsWrite::Keep => {}
+        PatternRowsWrite::Replace(pattern_rows) => {
+            stage.write_bundle_json(PATTERN_ROWS_SIDECAR, pattern_rows)?;
+        }
+        PatternRowsWrite::Remove => {
+            stage.remove_bundle_entry(&stage.path().join(PATTERN_ROWS_SIDECAR))?;
+        }
+    }
     #[cfg(test)]
     tests::pause_save("before-manifest", stage.path());
     stage.write_manifest(|file| {
@@ -132,7 +145,10 @@ fn save_as_with(
     })?;
     #[cfg(test)]
     tests::pause_save("after-manifest", stage.path());
-    ProjectDocument::open(stage.path())?;
+    let staged = ProjectDocument::open(stage.path())?;
+    if !document.same_pattern_rows(&staged) {
+        return Err(SaveError::Metadata(PATTERN_ROWS_SIDECAR.to_owned()));
+    }
     stage.publish(&destination)?;
     let committed = |source| SaveError::Committed {
         path: destination.path().to_owned(),

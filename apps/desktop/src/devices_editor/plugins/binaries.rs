@@ -14,6 +14,10 @@ use super::{POLL, WORKER_TIMEOUT, worker};
 use crate::devices_editor::BinarySelection;
 use crate::theme;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "native_focus_test.rs"]
+mod native_focus_test;
+
 type ScanResult = Result<(ApprovedBinary, Vec<PluginDescriptor>), String>;
 
 #[derive(Default)]

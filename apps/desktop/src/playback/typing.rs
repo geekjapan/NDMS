@@ -55,6 +55,7 @@ impl TypingInput {
 pub(super) struct Typing {
     stamp: Option<GraphStamp>,
     armed: Vec<usize>,
+    audition: Option<(usize, u8)>,
     keys: Option<[Key; 17]>,
     holds: [[Option<u8>; 17]; 3],
     octave: i8,
@@ -66,6 +67,7 @@ impl Default for Typing {
         Self {
             stamp: None,
             armed: Vec::new(),
+            audition: None,
             keys: None,
             holds: [[None; 17]; 3],
             octave: 0,
@@ -86,6 +88,7 @@ impl Typing {
             for hand in [LOCAL, EDITOR, DETACHED] {
                 self.release(control.as_deref_mut(), hand);
             }
+            let _ = self.audition(control, None);
             self.keys = Some(keys);
             self.stamp = target;
             self.armed.clear();
@@ -111,19 +114,25 @@ impl Typing {
     fn send(
         &self,
         control: Option<&mut Control>,
+        row_track: Option<usize>,
         pitch: u8,
         down: bool,
     ) -> Result<(), LiveMidiSubmitError> {
         let (Some(control), Some(graph)) = (control, self.stamp) else {
             return Ok(());
         };
-        // Namespace 110 separates physical typing from controller and remote voices.
-        let note_id = 0xc000_0000_0000_0000 | u64::from(pitch);
+        // A Pattern row and the typing keyboard can hold the same pitch independently.
+        let note_id =
+            0xc000_0000_0000_0000 | (u64::from(row_track.is_some()) << 7) | u64::from(pitch);
         let kind = if down {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
-                velocity: ndms_midi::normalized_velocity(self.velocity),
+                velocity: ndms_midi::normalized_velocity(if row_track.is_some() {
+                    127
+                } else {
+                    self.velocity
+                }),
             }
         } else {
             MidiEventKind::NoteOff {
@@ -132,8 +141,10 @@ impl Typing {
                 velocity: 0,
             }
         };
-        let batch = self
-            .armed
+        let tracks = row_track
+            .as_ref()
+            .map_or(self.armed.as_slice(), std::slice::from_ref);
+        let batch = tracks
             .iter()
             .map(|&track| {
                 LiveMidiEvent::new(MidiEvent {
@@ -152,6 +163,24 @@ impl Typing {
         result
     }
 
+    fn audition(
+        &mut self,
+        mut control: Option<&mut Control>,
+        pressed: Option<(usize, u8)>,
+    ) -> Result<(), LiveMidiSubmitError> {
+        if self.audition == pressed {
+            return Ok(());
+        }
+        if let Some((track, pitch)) = self.audition.take() {
+            self.send(control.as_deref_mut(), Some(track), pitch, false)?;
+        }
+        if let Some((track, pitch)) = pressed {
+            self.send(control, Some(track), pitch, true)?;
+            self.audition = pressed;
+        }
+        Ok(())
+    }
+
     fn key(
         &mut self,
         control: Option<&mut Control>,
@@ -164,7 +193,7 @@ impl Typing {
                 && pitch != CONTROL
                 && !self.holds.iter().flatten().any(|&p| p == Some(pitch))
             {
-                self.send(control, pitch, false)?;
+                self.send(control, None, pitch, false)?;
             }
             return Ok(());
         }
@@ -191,7 +220,7 @@ impl Typing {
             _ => {
                 let pitch = (60 + self.octave * 12 + step as i8) as u8;
                 if !self.holds.iter().flatten().any(|&p| p == Some(pitch)) {
-                    self.send(control, pitch, true)?;
+                    self.send(control, None, pitch, true)?;
                 }
                 pitch
             }
@@ -240,6 +269,10 @@ impl Desktop {
             .workspace
             .as_mut()
             .and_then(|w| w.editor.take_typing_input());
+        let audition = self
+            .workspace
+            .as_mut()
+            .and_then(|w| w.editor.take_pattern_audition());
         let available = self.workspace.is_some()
             && !self.exit_approved
             && !self.show_welcome
@@ -254,6 +287,9 @@ impl Desktop {
         let typing = &mut self.playback.typing;
         let mut control = self.playback.output.as_mut().map(|output| output.control());
         typing.bind(control.as_deref_mut(), ready.map(|w| &w.session), keys);
+        if let Err(error) = typing.audition(control.as_deref_mut(), ready.and(audition)) {
+            self.playback.error = Some(format!("Pattern audition was dropped. {error}"));
+        }
         let editor = self
             .device_editor
             .editor_input(ctx, (!typing.armed.is_empty()).then_some(&keys));
@@ -343,6 +379,30 @@ mod tests {
             audio.process(&mut frames);
         }
         frames.iter().flatten().map(|x| x.abs()).fold(0., f32::max)
+    }
+
+    #[test]
+    fn pattern_auditions_one_unarmed_track_and_releases_independently() {
+        let (mut typing, session, mut control, mut audio) = setup();
+        let graph = stamp(&session);
+        typing.audition(Some(&mut control), Some((0, 60))).unwrap();
+        assert!(peak(&mut audio, 5) > 1e-3);
+        assert_eq!(control.pressed_pitches(graph, 0), 1 << 60);
+        assert_eq!(control.pressed_pitches(graph, 1), 0);
+        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
+        typing.audition(Some(&mut control), Some((1, 60))).unwrap();
+        peak(&mut audio, 5);
+        assert_eq!(control.pressed_pitches(graph, 0), 0);
+        typing.audition(Some(&mut control), None).unwrap();
+        assert!(peak(&mut audio, 1300) > 1e-3);
+        assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
+        typing.release(Some(&mut control), LOCAL);
+        typing.audition(Some(&mut control), Some((0, 72))).unwrap();
+        let keys = typing.keys.unwrap();
+        typing.bind(Some(&mut control), None, keys);
+        assert!(peak(&mut audio, 1300) < 1e-6);
+        assert!(!control.snapshot().playing);
+        assert_eq!(control.snapshot().position, 0);
     }
 
     #[test]

@@ -317,9 +317,39 @@ impl HostedOfflineRenderer {
         policy: StreamingPolicy,
         frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
     ) -> Result<Self, RenderError> {
+        Self::prepare_with_frozen_in_mode(
+            document, rate, inserts, racks, custom, policy, frozen, true,
+        )
+    }
+
+    /// Prepare a blocking graph with the requested plug-in processing mode.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes the offline mix inputs and the requested plug-in processing mode"
+    )]
+    pub fn prepare_with_frozen_in_mode(
+        document: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedOfflineHostedInsert>,
+        racks: (
+            Vec<PreparedOfflineRackEffect>,
+            Vec<PreparedOfflineRackInstrument>,
+        ),
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        offline_mode: bool,
+    ) -> Result<Self, RenderError> {
         let (rack_effects, rack_instruments) = racks;
-        let mut hosted = HostedInserts::bind_offline(document, rate, inserts)?;
-        let rack_faults = rack::bind(&mut hosted, document, rate, rack_effects, rack_instruments)?;
+        let mut hosted = HostedInserts::bind_offline(document, rate, inserts, offline_mode)?;
+        let rack_faults = rack::bind(
+            &mut hosted,
+            document,
+            rate,
+            rack_effects,
+            rack_instruments,
+            offline_mode,
+        )?;
         Ok(Self {
             renderer: Renderer::prepare_hosted(
                 document,
@@ -563,7 +593,7 @@ impl HostedInserts {
             if let Some(target) = rack {
                 rack::bind_realtime(&mut bindings, document, rate, &clock, binding, target, host)?;
             } else {
-                bindings.insert(document, rate, &clock, binding, host)?;
+                bindings.insert(document, rate, &clock, binding, host, false)?;
             }
         }
         Ok(bindings)
@@ -573,6 +603,7 @@ impl HostedInserts {
         document: &ProjectDocument,
         rate: u32,
         inserts: Vec<PreparedOfflineHostedInsert>,
+        offline_mode: bool,
     ) -> Result<Self, RenderError> {
         let mut bindings = Self::default();
         if inserts.is_empty() {
@@ -591,6 +622,7 @@ impl HostedInserts {
                     error: None,
                     failed: false,
                 })),
+                offline_mode,
             )?;
         }
         Ok(bindings)
@@ -603,6 +635,7 @@ impl HostedInserts {
         clock: &Arc<HostedClock>,
         binding: Binding,
         mut host: Host,
+        offline_mode: bool,
     ) -> Result<(), HostedInsertError> {
         let insert = binding.insert;
         if binding.rate != rate {
@@ -646,18 +679,13 @@ impl HostedInserts {
         let Entry::Vacant(entry) = self.processors.entry(insert) else {
             return Err(HostedInsertError::Duplicate(insert));
         };
-        if let Host::Offline(offline) = &mut host {
-            match offline.host.set_offline(true) {
-                Ok(()) => {}
-                // Some AUs omit the optional hint while their synchronous process path remains available.
-                Err(PluginError::Rejected(message))
-                    if message == "Audio Unit does not expose an offline-mode switch" => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let latency = match &mut host {
+            Host::Offline(offline) => synchronous_latency(&mut offline.host, offline_mode)?,
+            _ => binding.latency,
+        };
         entry.insert(HostedProcessor::new(
             host,
-            binding.latency,
+            latency,
             clock.clone(),
             automation,
         )?);
@@ -702,6 +730,22 @@ impl HostedInserts {
     pub(crate) fn is_empty(&self) -> bool {
         self.processors.is_empty()
     }
+}
+
+fn synchronous_latency(
+    host: &mut PluginHost,
+    offline_mode: bool,
+) -> Result<usize, HostedInsertError> {
+    match host.set_offline(offline_mode) {
+        Ok(()) => {}
+        // The offline hint is optional for Audio Units.
+        Err(PluginError::Rejected(message))
+            if message == "Audio Unit does not expose an offline-mode switch" => {}
+        Err(error) => return Err(error.into()),
+    }
+    (host.info().latency_frames as usize)
+        .checked_add(BLOCK_FRAMES)
+        .ok_or(HostedInsertError::Latency)
 }
 
 struct RealtimeHost {

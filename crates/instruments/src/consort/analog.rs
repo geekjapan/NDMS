@@ -151,8 +151,15 @@ impl Oscillator {
         } else {
             0.0
         };
+        let next_phase = self.phase + step;
         let wrap = if sync < 0.0 {
-            self.advance(step, 0.0, step, duty, wave, pulse)
+            if wave == 1 && next_phase < 1.0 {
+                self.phase = next_phase;
+                self.high = next_phase < f64::from(duty);
+                -1.0
+            } else {
+                self.advance(step, 0.0, step, duty, wave, pulse)
+            }
         } else {
             self.advance(
                 step * (1.0 - f64::from(sync)),
@@ -340,4 +347,32 @@ fn halfband(
     memory[coefficients.len()] = samples[branch];
     memory[coefficients.len() + 1] = samples[branch ^ 1];
     std::array::from_fn(|ch| (samples[0][ch] + samples[1][ch]) * 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Oscillator;
+
+    #[test]
+    fn saw_renders_ramp_and_reports_wrap_despite_duty_changes() {
+        let mut oscillator = Oscillator {
+            phase: 0.125,
+            ..Oscillator::default()
+        };
+        let samples = [0.02, 0.98, 0.02, 0.98, 0.02, 0.98, 0.02]
+            .map(|duty| oscillator.tick(0.125, 1, duty, -1.0));
+
+        assert_eq!(
+            samples,
+            [
+                (0.0, -1.0),
+                (0.0, -1.0),
+                (-0.5, -1.0),
+                (-0.25, -1.0),
+                (0.0, -1.0),
+                (0.25, -1.0),
+                (0.5, 0.0),
+            ]
+        );
+    }
 }

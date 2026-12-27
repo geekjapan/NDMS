@@ -490,3 +490,28 @@ fn reading_after_dropping_the_inverse_does_not_retain_overwritten_values() {
             .is_none()
     );
 }
+
+#[test]
+fn opened_pattern_metadata_does_not_force_a_whole_manifest_copy_on_a_warm_move() {
+    let bundle = tempfile::tempdir().unwrap();
+    let path = bundle.path();
+    std::fs::write(path.join("project.json"),br#"{"formatVersion":39,"tracks":[{"type":1,"midiClips":[{"lengthBeats":4,"notes":[{"start":0,"length":1,"pitch":60}]}]}]}"#).unwrap();
+    for sidecar in [false, true] {
+        if sidecar {
+            std::fs::write(
+                path.join(crate::PATTERN_ROWS_SIDECAR),
+                br#"{"version":1,"tracks":[{"index":0,"rows":[{"pitch":60}]}]}"#,
+            )
+            .unwrap();
+        }
+        let mut document = crate::ProjectDocument::open(path).unwrap();
+        document.arrangement_midi_notes(0, 0).unwrap();
+        let mut edit = document.move_note_starts(0, 0, vec![(0, 1.5)]).unwrap();
+        assert!(edit.deferred.is_some());
+        document.exchange_note_starts(&mut edit).unwrap();
+        assert_eq!(
+            document.manifest()["tracks"][0]["midiClips"][0]["notes"][0]["start"],
+            0
+        );
+    }
+}

@@ -68,3 +68,36 @@ timeout 95s wine64 'C:\ndms-test\rt\dotnet.exe' 'C:\ndms-test\portable_editor_pr
 ```
 
 終了コード 0 と8行の `call` を確認する。C と共通の6関数に加え、通常トラックの編集窓を開閉し、閉じた後もプラグインがロード済みであることを確認する。ほかの OS や別のバイナリの未実行件数には合算しない。
+
+## Linux で編集後のフォーカスを検査する
+
+ネットワークと既存の画面を渡さない検証環境で、上の Linux 用の自作 VST3 を使う。Xvfb、Openbox、xdotool、wmctrl、Mesa のソフトウェア描画が必要。Cargo の既定の出力先を前提とする。
+
+```sh
+set -eu
+run=$(mktemp -d)
+run=$(cd "$run" && pwd -P)
+cargo build --release --offline --locked -p ndms-plugin-host --bin ndms-plugin-host
+cp target/release/ndms-plugin-host "$run/"
+cargo test --release --offline --locked -p ndms-desktop --bin ndms-desktop \
+    --no-run --message-format=json >"$run/build.jsonl"
+python3 - "$run" <<'PY'
+import json, pathlib, shutil, sys
+out = pathlib.Path(sys.argv[1])
+items = [json.loads(line) for line in (out / "build.jsonl").read_text().splitlines()]
+binary, = [item['executable'] for item in items if item.get('executable')
+           and item['profile']['test'] and item['target']['name'] == 'ndms-desktop']
+shutil.copy2(binary, out / 'test-desktop')
+PY
+export NDMS_TEST_XVFB=1 NDMS_TEST_VST3_EDITOR="$fixtures/NDMS ゲイン.vst3"
+export LIBGL_ALWAYS_SOFTWARE=1
+timeout -k 5 60 xvfb-run -a -s '-screen 0 1520x1000x24 -nolisten tcp' sh -ec '
+    openbox >/dev/null 2>&1 &
+    wm=$!
+    trap "kill $wm 2>/dev/null || true" EXIT
+    until wmctrl -m >/dev/null 2>&1; do sleep 0.1; done
+    "$1/test-desktop" native_editor_routes_keys_and_restores_parent_focus --ignored --test-threads=1
+' sh "$run"
+```
+
+1 件の成功を確認する。別の窓をアクティブにしてから編集窓を開き、子窓への A の入力でタイトルが変わり、Alt+F4 で閉じた後に親窓が B を受け取るところまでを 2 回繰り返す。

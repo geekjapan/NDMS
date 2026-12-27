@@ -7,19 +7,24 @@ use std::path::Path;
 
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::ProjectError;
 
-pub(crate) fn read(path: &Path) -> Result<Value, ProjectError> {
+pub(crate) fn read(path: &Path) -> Result<(Value, [u8; 32]), ProjectError> {
     let bytes = fs::read(path).map_err(|source| ProjectError::io(path, source))?;
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let error = |source| ProjectError::Json {
+    let value = parse(&bytes).map_err(|source| ProjectError::Json {
         path: path.to_path_buf(),
         source,
-    };
+    })?;
+    Ok((value, Sha256::digest(&bytes).into()))
+}
+
+pub(crate) fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     // JSON's value representation cannot retain two members with the same name.
-    serde_json::from_slice::<UniqueFields>(bytes).map_err(error)?;
-    serde_json::from_slice(bytes).map_err(error)
+    serde_json::from_slice::<UniqueFields>(bytes)?;
+    serde_json::from_slice(bytes)
 }
 
 struct UniqueFields;

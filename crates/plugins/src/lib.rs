@@ -256,6 +256,9 @@ pub struct PluginInfo {
     /// The native plugin delay. The future realtime bridge must add its own buffering delay.
     pub latency_frames: u32,
     pub parameter_timing: ParameterTiming,
+    /// Older v3 workers accept SetOffline but cannot report mode-dependent latency.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_offline_info: bool,
     #[serde(default)]
     pub instrument: bool,
     pub parameters: Vec<ParameterInfo>,

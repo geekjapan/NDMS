@@ -195,6 +195,6 @@ impl RecordedPass {
             *old = next;
         }
         self.apply_to(&mut manifest)?;
-        Ok(before.with_manifest(manifest)?)
+        Ok(before.with_session_manifest(manifest)?)
     }
 }

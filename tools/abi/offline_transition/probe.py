@@ -80,7 +80,9 @@ def exercise(lib, native, null_drivers):
             assert playing(engine) == 1 and running(engine) == 0
             check_position(FRAMES, 44_100)
             check("select render rate", lambda: set_mode(engine, 1, 48_000), OK)
+            check_position(FRAMES, 44_100)
             check("keep current rate", lambda: set_mode(engine, 0, -0.0), OK)
+            check_position(FRAMES, 44_100)
             check("offline current", lambda: offline(engine, main, FRAMES), OK, True)
             check_position(2 * FRAMES, 48_000)
             check("offline explicit", lambda: offline_at(engine, main, FRAMES, 96_000), OK, True)

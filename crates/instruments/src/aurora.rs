@@ -323,6 +323,7 @@ struct Transport {
 
 struct Patch {
     sample_rate: f64,
+    inverse_sample_rate: f64,
     oscillator: [Oscillator; 2],
     sub_level: f32,
     sub_ratio: f64,
@@ -338,6 +339,7 @@ struct Patch {
     series: bool,
     envelope: [Adsr; 2],
     macro_bus: [f64; 7],
+    static_pitch: [Option<f64>; 2],
     matrix: Vec<(usize, usize, f64)>,
     bend: f64,
     bend_range: f32,
@@ -437,8 +439,13 @@ impl Aurora {
             lfo: (f64::from(p[lfo]) - 0.5) * 2.0,
             key: f64::from(p[key]),
         };
+        let macro_bus = [0, 2, 4, 6, 7, 9, 11].map(|i| macros[i]);
+        let static_pitch = [0, 1].map(|dest| {
+            (!matrix.iter().any(|&(_, to, _)| to == dest)).then(|| (macro_bus[dest] * 2.0).exp2())
+        });
         let patch = Patch {
             sample_rate,
+            inverse_sample_rate: 1.0 / sample_rate,
             oscillator: [
                 Oscillator {
                     level: if p[Osc1On] > 0.5 { p[Osc1Level] } else { 0.0 },
@@ -494,7 +501,8 @@ impl Aurora {
                     E2EnvExp,
                 ]),
             ],
-            macro_bus: [0, 2, 4, 6, 7, 9, 11].map(|i| macros[i]),
+            macro_bus,
+            static_pitch,
             matrix,
             bend: pitch_ratio((f64::from(p[Bend]) - 0.5) * 2.0 * f64::from(bend_range)),
             bend_range,
@@ -695,6 +703,9 @@ impl Patch {
 
     fn modulation_bus(&self, voice: &Voice, lfo: [f64; 2], mod_wheel: f32) -> [f64; 7] {
         let mut bus = self.macro_bus;
+        if self.matrix.is_empty() {
+            return bus;
+        }
         let sources = [
             f64::from(voice.envelope[0].level),
             f64::from(voice.envelope[1].level),
@@ -735,14 +746,19 @@ impl Patch {
 
         voice.expression.tick(global, self.expression_coefficient);
         let pressure = voice.expression.pressure();
-        let base = voice.frequency
-            * (1.0 / self.sample_rate)
-            * (bus[0] * 2.0).exp2()
-            * self.bend
-            * pitch_ratio(voice.expression.bend());
+        let pitch =
+            |dest: usize| self.static_pitch[dest].unwrap_or_else(|| (bus[dest] * 2.0).exp2());
+        let expression_bend = voice.expression.bend();
+        let expression_ratio = if expression_bend == 0.0 {
+            1.0
+        } else {
+            pitch_ratio(expression_bend)
+        };
+        let base =
+            voice.frequency * self.inverse_sample_rate * pitch(0) * self.bend * expression_ratio;
         let inc = [
             base * self.oscillator[0].ratio,
-            base * self.oscillator[1].ratio * (bus[1] * 2.0).exp2(),
+            base * self.oscillator[1].ratio * pitch(1),
         ];
         let positions = self.positions(bus[2], voice.expression.slide());
         let mut oscillators = [[0.0; 2]; 2];

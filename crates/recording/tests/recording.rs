@@ -1319,3 +1319,46 @@ fn armed_notes_and_controller_moves_join_the_slot_only_during_its_played_span() 
     session.undo(stamp).unwrap();
     assert_eq!(session.document().manifest()["tracks"], before["tracks"]);
 }
+
+#[test]
+fn recording_adopts_edited_pattern_rows_and_undo_keeps_the_original_layout() {
+    use ndms_session::{PatternRow, PatternRowEdit};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let mut source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let track = source.track_id(1).unwrap();
+    let row = PatternRow {
+        pitch: 60,
+        name: Some("Lead".into()),
+    };
+    source
+        .apply(
+            source.stamp(),
+            &[Command::EditPatternRows {
+                track,
+                edit: PatternRowEdit::AddRow(row.clone()),
+            }],
+        )
+        .unwrap();
+    let (mut stream, recorder) = open(scratch.path(), config()).unwrap();
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.25, -0.25]; 3]), 3);
+    let recording = recorder.finish(3).unwrap();
+    let path = scratch.path().join("pattern-take.nota");
+    let saved = recording.commit(&source, source.stamp(), &path).unwrap();
+    assert_eq!(
+        ProjectDocument::open(&path).unwrap().pattern_rows(1).rows,
+        Some(vec![row.clone()])
+    );
+    source
+        .commit_recorded_bundle(source.stamp(), saved)
+        .unwrap();
+    source.undo(source.stamp()).unwrap();
+    assert_eq!(source.pattern_rows(track).unwrap().rows, Some(vec![row]));
+    assert!(
+        source.document().manifest()["tracks"][0]["audioClips"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    source.undo(source.stamp()).unwrap();
+    assert!(source.pattern_rows(track).unwrap().rows.is_none());
+}

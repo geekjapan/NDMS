@@ -122,6 +122,22 @@ impl PatternUi {
         self.pointer(point, false, modifiers)
     }
 
+    fn row_menu(&mut self, pos: Pos2) {
+        for pressed in [true, false] {
+            let events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            assert!(self.draw(events, Modifiers::NONE).1.is_empty());
+            assert_eq!(self.editor.take_pattern_audition(), None);
+        }
+    }
+
     fn apply(&mut self, commands: &[Command]) {
         assert!(!commands.is_empty());
         self.session.apply(self.session.stamp(), commands).unwrap();
@@ -135,9 +151,27 @@ fn pattern_rows_edit_straight_and_triplet_notes_through_undo_and_reload() {
     let resolution = editor.text("1/4", Some("E4"));
     assert!(editor.click(resolution, Modifiers::NONE).is_empty());
     let triplets = editor.text("1/8T", None);
-    assert!(editor.click(triplets, Modifiers::NONE).is_empty());
+    let picked = editor.click(triplets, Modifiers::NONE);
+    editor.apply(&picked);
     assert_eq!(editor.notes(), &before);
+    assert!(editor.session.is_dirty());
+    let track = editor.selection.track;
+    assert_eq!(
+        editor.session.pattern_rows(track).unwrap().resolutions[&64],
+        "1/8T"
+    );
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert!(
+        editor
+            .session
+            .pattern_rows(track)
+            .unwrap()
+            .resolutions
+            .is_empty()
+    );
     assert!(!editor.session.can_undo());
+    editor.text("1/4", Some("E4"));
+    editor.session.redo(editor.session.stamp()).unwrap();
 
     let straight = editor.text("02", Some("C4"));
     let commands = editor.click(straight, Modifiers::NONE);
@@ -193,6 +227,8 @@ fn pattern_rows_edit_straight_and_triplet_notes_through_undo_and_reload() {
     let bundle = directory.path().join("pattern.nota");
     ndms_storage::save_as(editor.session.document(), &bundle).unwrap();
     let reloaded = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(reloaded.pattern_rows(0).resolutions[&64], "1/8T");
+    assert_eq!(reloaded.pattern_last_picked(), Some("1/8T"));
     assert_eq!(
         &reloaded.manifest()["tracks"][0]["midiClips"][0]["notes"],
         editor.notes()
@@ -370,4 +406,139 @@ fn pattern_highlights_the_source_step_at_the_repeated_clip_cursor() {
     assert!(indicated(editor.draw(Vec::new(), Modifiers::NONE).0));
     editor.position = 11.5;
     assert!(!indicated(editor.draw(Vec::new(), Modifiers::NONE).0));
+}
+
+#[test]
+fn pattern_row_octave_and_remove_follow_the_notes_in_one_undo_each() {
+    let mut editor = PatternUi::new();
+    let track = editor.selection.track;
+    let before = editor.notes().clone();
+    let row = editor.text("C4", None);
+    editor.row_menu(row);
+    let up = editor.text("Octave up", None);
+    let commands = editor.click(up, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_eq!(editor.notes()[0]["pitch"], 72);
+    assert_eq!(editor.notes()[1]["pitch"], 72);
+    assert_eq!(editor.notes()[2], before[2]);
+    assert_eq!(editor.notes()[0]["mpe"], before[0]["mpe"]);
+    let saved = editor.session.pattern_rows(track).unwrap();
+    assert_eq!(saved.rows.as_ref().unwrap()[0].pitch, 72);
+    let row = editor.text("C5", None);
+    editor.row_menu(row);
+    let remove = editor.text("Remove row (2 notes)", None);
+    let commands = editor.click(remove, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_eq!(editor.notes(), &json!([before[2]]));
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.session.pattern_rows(track).unwrap(), saved);
+    assert_eq!(editor.notes()[0]["pitch"], 72);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    assert!(editor.session.pattern_rows(track).unwrap().rows.is_none());
+}
+
+#[test]
+fn pattern_scale_folds_without_removing_notes_and_new_rows_follow_the_key() {
+    let mut editor = PatternUi::new();
+    let original = editor.notes().clone();
+    let scale = editor.text("Scale", None);
+    let commands = editor.click(scale, Modifiers::NONE);
+    editor.apply(&commands);
+    let track = editor.selection.track;
+    let data = editor.session.pattern_rows(track).unwrap();
+    assert_eq!(
+        data.scale,
+        Some(ndms_session::PatternScale { root: 0, mode: 0 })
+    );
+    let output = editor.draw(vec![], Modifiers::NONE).0;
+    assert!(
+        !output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape,Shape::Text(t) if t.galley.text()=="C♯4"))
+    );
+    editor.text("D4", None);
+    for pitch in [72, 74] {
+        let add = editor.text("+ Row", None);
+        let commands = editor.click(add, Modifiers::NONE);
+        editor.apply(&commands);
+        let data = editor.session.pattern_rows(track).unwrap();
+        let rows = data.rows.as_ref().unwrap();
+        assert_eq!(rows.last().unwrap().pitch, pitch);
+        assert!(rows.iter().any(|r| r.pitch == 61));
+    }
+    let root = tempfile::tempdir().unwrap();
+    let saved =
+        ndms_storage::save_as(editor.session.document(), &root.path().join("scale.nota")).unwrap();
+    let loaded = ProjectDocument::open(saved.root()).unwrap();
+    assert_eq!(
+        loaded.pattern_rows(0),
+        editor.session.pattern_rows(track).unwrap()
+    );
+    assert_eq!(editor.notes(), &original);
+    let scale = editor.text("Scale", None);
+    let commands = editor.click(scale, Modifiers::NONE);
+    editor.apply(&commands);
+    editor.text("C♯4", None);
+    assert_eq!(editor.notes(), &original);
+}
+
+#[test]
+fn pattern_compact_rows_and_rename_are_independent_of_clip_notes() {
+    let mut editor = PatternUi::new();
+    let notes = editor.notes().clone();
+    let gap = |e: &mut PatternUi| e.text("D4", None).y - e.text("C4", None).y;
+    let tall = gap(&mut editor);
+    let compact = editor.text("Compact", None);
+    assert!(editor.click(compact, Modifiers::NONE).is_empty());
+    let small = gap(&mut editor);
+    assert!(
+        (tall - small - 32.0).abs() < 1.0,
+        "tall {tall} compact {small}"
+    );
+    assert!(!editor.session.can_undo());
+
+    for (name, apply) in [("Cancel", false), ("キック", true)] {
+        let label = editor.text("C4", None);
+        editor.row_menu(label);
+        let field = editor.text("New name", None);
+        assert!(editor.click(field, Modifiers::NONE).is_empty());
+        let (_, edits) = editor.draw(vec![Event::Text(name.to_owned())], Modifiers::NONE);
+        assert!(edits.is_empty());
+        editor.text(name, None);
+        if apply {
+            let rename = editor.text("Rename", None);
+            let commands = editor.click(rename, Modifiers::NONE);
+            editor.apply(&commands);
+        } else {
+            assert!(editor.click(pos2(910.0, 410.0), Modifiers::NONE).is_empty());
+        }
+    }
+    editor.text("キック", None);
+    assert_eq!(editor.notes(), &notes);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    editor.text("C4", None);
+    assert!(!editor.session.can_undo());
+}
+
+#[test]
+fn pattern_press_previews_until_release_without_opening_the_row_menu() {
+    let mut editor = PatternUi::new();
+    let point = editor.text("C4", None);
+    assert!(editor.pointer(point, true, Modifiers::NONE).is_empty());
+    assert_eq!(editor.editor.take_pattern_audition(), Some((0, 60)));
+    editor.draw(Vec::new(), Modifiers::NONE);
+    assert_eq!(editor.editor.take_pattern_audition(), Some((0, 60)));
+    assert!(editor.pointer(point, false, Modifiers::NONE).is_empty());
+    assert_eq!(editor.editor.take_pattern_audition(), None);
+    let (output, commands) = editor.draw(Vec::new(), Modifiers::NONE);
+    assert!(
+        !output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()=="Rename"))
+    );
+    assert!(commands.is_empty());
+    assert!(!editor.session.can_undo());
 }

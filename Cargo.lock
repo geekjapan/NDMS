@@ -3009,6 +3009,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+ "winit",
 ]
 
 [[package]]

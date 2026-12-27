@@ -77,6 +77,7 @@ pub use device::{preset, replace_instrument_row};
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
+pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
@@ -365,6 +366,17 @@ impl ProjectSession {
 
     pub fn track_index(&self, track: TrackId) -> Option<usize> {
         self.current.ids.track_index(track)
+    }
+
+    pub fn pattern_rows(&self, track: TrackId) -> Result<PatternTrack, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(self.document().pattern_rows(index))
+    }
+
+    pub fn pattern_last_picked(&self) -> Option<&str> {
+        self.document().pattern_last_picked()
     }
 
     pub fn clip_id(&self, track: TrackId, kind: ClipKind, index: usize) -> Option<ClipId> {
@@ -975,6 +987,7 @@ impl ProjectSession {
     fn changes_beyond_piano_fold(&self, preview: &EditPreview) -> bool {
         if self.current.ids != preview.snapshot.ids
             || !self.document().same_script_edits(preview.document())
+            || !self.document().same_pattern_rows(preview.document())
         {
             return true;
         }
@@ -1012,7 +1025,7 @@ impl ProjectSession {
             }
         }
         if let Some(manifest) = manifest {
-            snapshot.document = Arc::new(snapshot.document.with_manifest(manifest)?);
+            snapshot.document = Arc::new(snapshot.document.with_session_manifest(manifest)?);
         }
         Ok(snapshot)
     }
@@ -1055,11 +1068,12 @@ impl Snapshot {
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
                 && self.document.same_script_edits(&base)
+                && self.document.same_pattern_rows(&base)
             {
                 self.clone()
             } else {
                 Snapshot {
-                    document: Arc::new(base.with_manifest(manifest)?),
+                    document: Arc::new(base.with_session_manifest(manifest)?),
                     ids,
                 }
             }

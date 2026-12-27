@@ -65,6 +65,8 @@ pub(crate) struct Editor {
     floating: bool,
     typing_input: Option<TypingInput>,
     pub(crate) pressed_pitches: u128,
+    pub(crate) single_click_adds_note: bool,
+    pub(crate) label_all_notes: bool,
     page: Page,
     lanes: lanes::Lanes,
     fold_pads: FoldPads,
@@ -149,6 +151,10 @@ impl Editor {
 
     pub(crate) fn is_floating(&self) -> bool {
         self.floating
+    }
+
+    pub(crate) fn take_pattern_audition(&mut self) -> Option<(usize, u8)> {
+        self.pattern.audition.take()
     }
 
     pub(crate) fn take_typing_input(&mut self) -> Option<TypingInput> {
@@ -586,9 +592,11 @@ impl Editor {
         } else {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
-                ui.label(secondary(
-                    "Double-click to add a note. Drag its right edge to resize.",
-                ));
+                ui.label(secondary(if self.single_click_adds_note {
+                    "Click to add a note. Drag its right edge to resize."
+                } else {
+                    "Double-click to add a note. Drag its right edge to resize."
+                }));
             });
         }
         if let Some(message) = self.duplicate_feedback {
@@ -734,7 +742,12 @@ impl Editor {
                 SELECTED
             };
             painter.rect_filled(key, 0.0, key_fill);
-            if held || pitches.compact || !black {
+            if held
+                || pitches.compact
+                || pitch.is_multiple_of(12)
+                || self.label_all_notes
+                || self.scale_highlight && !black
+            {
                 let name = pad
                     .filter(|(_, name)| !name.is_empty())
                     .map_or_else(|| note_name(pitch), |(_, name)| name.clone());
@@ -1001,9 +1014,7 @@ impl Editor {
                 self.pick_note(target, index, shift);
             } else if !shift {
                 self.clear_notes();
-                if response.double_clicked_by(button) && grid.contains_row(pointer.y) {
-                    out.push(self.create_note(target, self.anchor, grid.pitch(pointer.y)));
-                }
+                out.extend(self.select_grid_note(&response, target, grid, pointer));
             }
             response.request_focus();
             ui.ctx().request_repaint();
@@ -1274,6 +1285,25 @@ impl Editor {
                 self.zoom.max(4.0),
             ) - target.clip.start
         }
+    }
+
+    fn select_grid_note(
+        &self,
+        response: &egui::Response,
+        target: SelectedClip<'_>,
+        grid: RollGeometry<'_>,
+        pointer: Pos2,
+    ) -> Option<Command> {
+        if !response.clicked_by(egui::PointerButton::Primary) || !grid.contains_row(pointer.y) {
+            return None;
+        }
+        let double = crate::workspace_ui::pointer_double_click(response);
+        let add = if self.single_click_adds_note {
+            !double
+        } else {
+            double
+        };
+        add.then(|| self.create_note(target, grid.beat(pointer.x), grid.pitch(pointer.y)))
     }
 
     fn create_note(&self, target: SelectedClip<'_>, start: f64, pitch: u8) -> Command {
@@ -1964,10 +1994,11 @@ fn draw_time_grid(
     painter.vline(grid.x(length), area.y_range(), Stroke::new(1.0, SUBTLE));
 }
 
+const NOTES: [&str; 12] = [
+    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+];
+
 fn note_name(pitch: u8) -> String {
-    const NOTES: [&str; 12] = [
-        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
-    ];
     format!(
         "{}{}",
         NOTES[usize::from(pitch % 12)],

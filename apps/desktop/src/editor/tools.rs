@@ -462,6 +462,8 @@ impl Editor {
                                 lasso_takes(path, rect).then_some(id)
                             },
                         ));
+                    } else if !stroke.modifiers.shift {
+                        out.extend(self.select_grid_note(response, target, grid, stroke.anchor));
                     }
                     self.update_note_index(target);
                 }

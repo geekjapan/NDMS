@@ -4,7 +4,7 @@
 use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::iter::Peekable;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -44,6 +44,7 @@ pub(crate) struct Candidate<'a> {
     pub(crate) manifest: Value,
     pub(crate) ids: CandidateIds,
     pub(crate) original_ids: &'a Identities,
+    pattern_track_ids: Option<Vec<TrackId>>,
     pub(crate) prepared_samples: Vec<PreparedAudio>,
     introduced_mosaic_states: BTreeSet<String>,
     pub(crate) validate_audio_routes: bool,
@@ -61,6 +62,7 @@ impl<'a> Candidate<'a> {
                 shared: ids.clone(),
             },
             original_ids: ids,
+            pattern_track_ids: None,
             prepared_samples: Vec::new(),
             introduced_mosaic_states: BTreeSet::new(),
             validate_audio_routes: false,
@@ -87,12 +89,48 @@ impl<'a> Candidate<'a> {
         if self.validate_midi_routes {
             routing::validate_midi(&self.manifest)?;
         }
+        self.sync_pattern_tracks()?;
         if !self.introduced_mosaic_states.is_empty() {
             self.document
                 .to_mut()
                 .prune_staged_plugin_states(&self.manifest, self.introduced_mosaic_states);
         }
         Ok((self.document, self.manifest, self.ids.shared))
+    }
+
+    fn sync_pattern_tracks(&mut self) -> Result<(), SessionError> {
+        if !self.document.has_pattern_rows_sidecar() {
+            return Ok(());
+        }
+        let before = self.pattern_track_ids.as_deref();
+        let old_count = before.map_or(self.original_ids.0.len(), <[TrackId]>::len);
+        let old_id =
+            |index: usize| before.map_or_else(|| self.original_ids.0[index].id, |ids| ids[index]);
+        if old_count == self.ids.0.len()
+            && self
+                .ids
+                .0
+                .iter()
+                .enumerate()
+                .all(|(index, track)| track.id == old_id(index))
+        {
+            return Ok(());
+        }
+        let new_indices: HashMap<_, _> = self
+            .ids
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (track.id, index))
+            .collect();
+        let positions: Vec<_> = (0..old_count)
+            .map(|index| new_indices.get(&old_id(index)).copied())
+            .collect();
+        self.document
+            .to_mut()
+            .remap_pattern_rows(&positions, self.ids.0.len())?;
+        self.pattern_track_ids = Some(self.ids.0.iter().map(|track| track.id).collect());
+        Ok(())
     }
 
     pub fn apply_all(&mut self, mut commands: &[Command]) -> Result<(), SessionError> {
@@ -164,6 +202,18 @@ impl<'a> Candidate<'a> {
     fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
         use Command::*;
         match command {
+            EditPatternRows { track, edit } => {
+                let index = self.track_index(*track)?;
+                if self.tracks()[index]["type"].as_u64() != Some(1) {
+                    return Err(SessionError::InvalidEdit("expected an instrument track"));
+                }
+                self.sync_pattern_tracks()?;
+                self.document.to_mut().edit_pattern_rows(index, edit)?;
+                if self.pattern_track_ids.is_none() {
+                    self.pattern_track_ids =
+                        Some(self.ids.0.iter().map(|track| track.id).collect());
+                }
+            }
             EditMosaic { track, edit } => {
                 crate::mosaic_authoring::apply(self, *track, edit)?;
             }
