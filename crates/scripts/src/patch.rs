@@ -265,6 +265,16 @@ impl<'a> Graph<'a> {
                             | "add_instrument_track"
                             | "add_return_track"
                             | "add_group_track" => Some("track creation requires an On run block"),
+                            "set_twin_pattern"
+                            | "twin_pattern_to_clip"
+                            | "set_twin_route"
+                            | "copy_twin_side"
+                            | "copy_twin_part"
+                            | "set_twin_morph_side" => Some("Twin edits require an On run block"),
+                            "set_pad_choke" | "set_pad_tune" | "set_pad_decay"
+                            | "set_kit_swing" | "set_kit_humanize" => {
+                                Some("drum kit edits require an On run block")
+                            }
                             "set_session_clip" => {
                                 Some("session clip edits require an On run block")
                             }
@@ -293,14 +303,19 @@ impl<'a> Graph<'a> {
                         {
                             if matches!(
                                 (operation, *field),
-                                ("add_session_midi_clip", "lengthBeats")
+                                ("get_twin_pattern", "pattern")
+                                    | ("set_twin_pattern", "pattern" | "play")
+                                    | ("twin_pattern_to_clip", "pattern" | "startBar")
+                                    | ("copy_twin_side" | "set_twin_morph_side", "part")
+                                    | ("add_session_midi_clip", "lengthBeats")
                                     | ("set_session_slot_take_length", "bars" | "beats")
                                     | (
                                         "set_session_slot_landing_rule",
                                         "targetScene" | "quantBeats"
                                     )
-                            ) || (operation == "set_session_clip"
-                                && !matches!(*field, "trackId" | "scene"))
+                            ) || (operation == "set_twin_route" && *field != "trackId")
+                                || (operation == "set_session_clip"
+                                    && !matches!(*field, "trackId" | "scene"))
                                 || (operation == "set_scene" && *field != "scene")
                             {
                                 continue;

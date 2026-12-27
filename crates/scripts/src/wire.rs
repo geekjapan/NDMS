@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ndms_session::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, BuiltinDeviceEdit, Command,
-    DeviceKind, SessionLandingRule, SessionNote, SessionScenePatch, SessionSlotPatch,
+    DeviceKind, RackEdit, SessionLandingRule, SessionNote, SessionScenePatch, SessionSlotPatch,
     SessionTakeLength, SessionTimeSignature, TrackId, TrackKind,
 };
 use serde::{Deserialize, Serialize};
@@ -85,12 +85,39 @@ pub(crate) struct DeviceAddress {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    Twin {
+        track_id: u32,
+        edit: ndms_session::twin::TwinEdit,
+    },
     AddAudioTrack {},
     AddInstrumentTrack {
         #[serde(deserialize_with = "builtin_instrument_kind")]
         kind: u32,
     },
     AddReturnTrack {},
+    SetPadChoke {
+        track_id: u32,
+        chain: usize,
+        group: i32,
+    },
+    SetPadTune {
+        track_id: u32,
+        chain: usize,
+        semitones: i32,
+    },
+    SetPadDecay {
+        track_id: u32,
+        chain: usize,
+        value: f64,
+    },
+    SetKitSwing {
+        track_id: u32,
+        value: f64,
+    },
+    SetKitHumanize {
+        track_id: u32,
+        value: f64,
+    },
     AddGroupTrack {},
     MoveTrack {
         track_id: i64,
@@ -479,9 +506,35 @@ fn negative_one() -> i64 {
 }
 
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
+    ("set_twin_pattern", &["trackId", "rows", "pattern", "play"]),
+    ("twin_pattern_to_clip", &["trackId", "pattern", "startBar"]),
+    (
+        "set_twin_route",
+        &[
+            "trackId",
+            "source",
+            "destination",
+            "depthA",
+            "depthB",
+            "slot",
+            "remove",
+            "part",
+        ],
+    ),
+    ("copy_twin_side", &["trackId", "edit", "part"]),
+    ("copy_twin_part", &["trackId", "edit"]),
+    (
+        "set_twin_morph_side",
+        &["trackId", "side", "values", "part"],
+    ),
     ("add_audio_track", &[]),
     ("add_instrument_track", &["kind"]),
     ("add_return_track", &[]),
+    ("set_pad_choke", &["trackId", "chain", "group"]),
+    ("set_pad_tune", &["trackId", "chain", "semitones"]),
+    ("set_pad_decay", &["trackId", "chain", "value"]),
+    ("set_kit_swing", &["trackId", "value"]),
+    ("set_kit_humanize", &["trackId", "value"]),
     ("add_group_track", &[]),
     ("move_track", &["trackId", "toIndex"]),
     ("ungroup", &["groupId"]),
@@ -606,6 +659,7 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("get_twin_pattern", &["trackId", "pattern"]),
     ("get_theme_catalogue", &[]),
     ("validate_theme", &["theme"]),
     ("list_dsp_library", &[]),
@@ -634,6 +688,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("list_midi_fx", &["trackId"]),
     ("list_instrument_kinds", &[]),
     ("list_factory_presets", &[]),
+    ("list_drum_kits", &[]),
     ("get_overview", &[]),
     ("get_transport", &[]),
     ("list_sections", &[]),
@@ -678,6 +733,11 @@ impl Edit {
         matches!(
             self,
             Self::AddSessionMidiClip { .. }
+                | Self::SetPadChoke { .. }
+                | Self::SetPadTune { .. }
+                | Self::SetPadDecay { .. }
+                | Self::SetKitSwing { .. }
+                | Self::SetKitHumanize { .. }
                 | Self::SetClipNotes { .. }
                 | Self::ClearNotes { .. }
                 | Self::SetSessionNotes { .. }
@@ -706,6 +766,7 @@ impl Edit {
                 | Self::SetTrackGroup { .. }
                 | Self::SetPianoFold { .. }
                 | Self::SetGroupLink { .. }
+                | Self::Twin { .. }
                 | Self::SetDeviceParams { .. }
                 | Self::AddDevice { .. }
                 | Self::SetDeviceBypass { .. }
@@ -844,6 +905,53 @@ impl Edit {
         })
     }
 
+    pub(crate) fn drum_rack_edit(&self) -> Option<(u32, RackEdit)> {
+        let pad = |chain, choke, tune, decay| RackEdit::SetChainPad {
+            chain,
+            choke,
+            tune,
+            decay,
+        };
+        Some(match *self {
+            Self::SetPadChoke {
+                track_id,
+                chain,
+                group,
+            } => (
+                track_id,
+                pad(chain, Some(group.clamp(0, 8) as u8), None, None),
+            ),
+            Self::SetPadTune {
+                track_id,
+                chain,
+                semitones,
+            } => (
+                track_id,
+                pad(chain, None, Some(semitones.clamp(-48, 48) as i16), None),
+            ),
+            Self::SetPadDecay {
+                track_id,
+                chain,
+                value,
+            } => (track_id, pad(chain, None, None, Some(value.clamp(0., 1.)))),
+            Self::SetKitSwing { track_id, value } => (
+                track_id,
+                RackEdit::SetKitTiming {
+                    swing: Some(value.clamp(0., 1.)),
+                    humanize: None,
+                },
+            ),
+            Self::SetKitHumanize { track_id, value } => (
+                track_id,
+                RackEdit::SetKitTiming {
+                    swing: None,
+                    humanize: Some(value.clamp(0., 1.)),
+                },
+            ),
+            _ => return None,
+        })
+    }
+
     pub fn command(self, ids: &[(u32, TrackId)]) -> Result<Command, ScriptError> {
         let track = |id| {
             ids.iter()
@@ -851,6 +959,12 @@ impl Edit {
                 .map(|(_, track)| *track)
                 .ok_or(ScriptError::Input("unknown trackId"))
         };
+        if let Some((track_id, edit)) = self.drum_rack_edit() {
+            return Ok(Command::EditTrackDrumRack {
+                track: track(track_id)?,
+                edit,
+            });
+        }
         if let Some((track_id, action)) = self.device_edit() {
             return Ok(Command::EditBuiltinDevice {
                 track: track(track_id)?,
@@ -869,6 +983,10 @@ impl Edit {
             | Self::AddInstrumentParamAutomation { .. }
             | Self::RemoveAutomationLane { .. }
             | Self::SetAutomationPoints { .. } => unreachable!("handled automation edit"),
+            Self::Twin { track_id, edit } => Command::EditTwin {
+                track: track(track_id)?,
+                edit,
+            },
             Self::SetDeviceParams { device, raw } => Command::SetBuiltinDeviceParameters {
                 track: track(device.track)?,
                 chain: device.chain,
@@ -893,6 +1011,11 @@ impl Edit {
                     "track creation requires a reserved identity",
                 ));
             }
+            Self::SetPadChoke { .. }
+            | Self::SetPadTune { .. }
+            | Self::SetPadDecay { .. }
+            | Self::SetKitSwing { .. }
+            | Self::SetKitHumanize { .. } => unreachable!("handled Drum Rack edit"),
             Self::RenameTrack { track_id, name } => Command::RenameTrack {
                 track: track(track_id)?,
                 name,

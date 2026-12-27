@@ -34,6 +34,10 @@ impl AutomationView {
         self.owners.insert(id, Some(Owner::default()));
     }
 
+    pub(crate) fn invalidate(&mut self, id: u32) {
+        self.owners.insert(id, None);
+    }
+
     pub(crate) fn invalidate_tracks(&mut self) {
         for (&id, owner) in &mut self.owners {
             if id != 0 {
@@ -122,10 +126,6 @@ mod worker {
     use super::*;
 
     impl AutomationView {
-        pub(crate) fn invalidate(&mut self, id: u32) {
-            self.owners.insert(id, None);
-        }
-
         fn owner(&self, id: u32) -> Result<&Owner, &'static str> {
             self.owners.get(&id).ok_or("unknown trackId")?.as_ref()
                 .ok_or("automation lanes are unavailable after structural edits or exceed the snapshot limit")

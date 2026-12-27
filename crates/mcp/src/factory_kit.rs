@@ -4,7 +4,7 @@
 use ndms_instruments::factory_kits::factory_kits;
 use ndms_session::{
     FactoryKitDestination, FactoryKitPreview, FactoryKitWork, ProjectSession, Stamp,
-    rendered_factory_kit,
+    factory_kit_catalog,
 };
 use serde_json::{Value, json};
 
@@ -28,19 +28,7 @@ pub struct PreparedFactoryKitLoad {
 }
 
 pub(crate) fn listing() -> Value {
-    let cached = rendered_factory_kit();
-    json!(
-        factory_kits()
-            .iter()
-            .map(|kit| json!({
-                "id":kit.id,
-                "name":kit.name,
-                "description":kit.blurb,
-                "pads":kit.pads.len(),
-                "rendered":cached == Some(kit.id.as_str()),
-            }))
-            .collect::<Vec<_>>()
-    )
+    json!(factory_kit_catalog())
 }
 
 pub(crate) fn is_edit(name: &str) -> bool {

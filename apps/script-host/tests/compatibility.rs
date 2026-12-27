@@ -800,3 +800,43 @@ fn destructive_patch_is_local_and_needs_confirmation_for_each_batch() {
     patch["wires"] = json!([{"from":"start.fired","to":"remove.run"}]);
     assert!(ndms_scripts::validate_tool_patch(&patch.to_string()).is_err());
 }
+
+#[test]
+fn twin_patch_inputs_follow_the_script_defaults_and_listener_limits() {
+    for (operation, params) in [
+        ("get_twin_pattern", json!({})),
+        ("set_twin_pattern", json!({"rows":"C4 | ."})),
+        ("twin_pattern_to_clip", json!({})),
+        (
+            "set_twin_route",
+            json!({"source":"Key","destination":"Pitch"}),
+        ),
+        ("set_twin_route", json!({"slot":2,"remove":true})),
+        ("copy_twin_side", json!({"edit":"a_to_b"})),
+        ("copy_twin_part", json!({"edit":"lower_to_upper"})),
+        (
+            "set_twin_morph_side",
+            json!({"side":"a","values":"ldcut=.25"}),
+        ),
+    ] {
+        let mut patch = json!({
+            "format":"nota.patch", "formatVersion":1, "kind":"tool",
+            "blocks":[
+                {"id":"start","type":"event.run"},
+                {"id":"twin","type":format!("op.{operation}"),"params":params}
+            ],
+            "wires":[{"from":"start.fired","to":"twin.run"}]
+        });
+        let check = |p: &Value| ndms_scripts::validate_tool_patch(&p.to_string());
+        assert!(check(&patch).is_err(), "{operation} requires a track");
+        patch["blocks"][1]["params"]["trackId"] = json!(1);
+        check(&patch).unwrap_or_else(|err| panic!("{operation}: {err}"));
+        patch["blocks"][0]["type"] = json!("event.bar");
+        if operation != "get_twin_pattern" {
+            assert!(
+                matches!(check(&patch), Err(ScriptError::Rejected(reason)) if reason.contains("Twin edits require an On run block")),
+                "{operation}"
+            );
+        }
+    }
+}

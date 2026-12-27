@@ -33,6 +33,8 @@ pub(crate) struct Arrangement {
     #[serde(skip)]
     clips_need_refresh: bool,
     #[serde(skip)]
+    converted_twin_clips: bool,
+    #[serde(skip)]
     slots_need_refresh: bool,
 }
 
@@ -142,6 +144,7 @@ impl Arrangement {
             scene_count,
             sections: Sections::capture(sections),
             clips_need_refresh: false,
+            converted_twin_clips: false,
             slots_need_refresh: false,
         }
     }
@@ -270,7 +273,25 @@ impl Arrangement {
             .collect())
     }
 
+    pub(crate) fn stage_twin_clip(&mut self, track_id: u32) -> Result<usize, &'static str> {
+        self.require_current_clip_indices()?;
+        let track = self.tracks.get_mut(&track_id).ok_or("unknown trackId")?;
+        let index = track.midi_count;
+        track.midi_count += 1;
+        track.clip_count += 1;
+        self.converted_twin_clips = true;
+        Ok(index)
+    }
+
     fn require_current_clips(&self) -> Result<(), &'static str> {
+        self.require_current_clip_indices()?;
+        if self.converted_twin_clips {
+            return Err("Arrangement clip readback needs a new script run after Twin conversion");
+        }
+        Ok(())
+    }
+
+    fn require_current_clip_indices(&self) -> Result<(), &'static str> {
         if self.clips_need_refresh {
             return Err(
                 "run Arrangement clip operations before rearranging sections or in a new script run",

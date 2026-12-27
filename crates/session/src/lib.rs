@@ -18,7 +18,8 @@ mod edit;
 pub use edit::track_move_order;
 mod factory_kit;
 pub use factory_kit::{
-    FactoryKitDestination, FactoryKitPreview, FactoryKitWork, rendered_factory_kit,
+    FactoryKitDestination, FactoryKitPreview, FactoryKitRow, FactoryKitWork, factory_kit_catalog,
+    rendered_factory_kit,
 };
 mod hosted;
 mod identity;

@@ -22,6 +22,7 @@ pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter}
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
 mod track_order;
+mod twin;
 mod wire;
 #[cfg(feature = "worker")]
 pub mod worker;
@@ -404,6 +405,8 @@ impl ScriptHost {
         }
         let mut ids = Vec::with_capacity(count);
         let mut views = Vec::with_capacity(count);
+        let mut twins = std::collections::BTreeMap::new();
+        let mut twin_budget = twin::MAX_TWIN_TRACKS;
         let mut device_budget = project_view::MAX_DEVICES;
         let mut parameter_budget = project_view::MAX_DEVICE_PARAMETERS;
         let master_devices = DeviceChain::capture(
@@ -433,6 +436,12 @@ impl ScriptHost {
                 session.document(),
                 &mut parameter_budget,
             );
+            if twin_budget > 0 && view.is_builtin_twin() {
+                twin_budget -= 1;
+                if let Ok(snapshot) = session.script_twin_snapshot(id) {
+                    twins.insert(public_id, snapshot.into());
+                }
+            }
             views.push(view);
         }
         let arrangement = Arrangement::capture(
@@ -476,6 +485,8 @@ impl ScriptHost {
                     tempo_automated: session.tempo_automated(),
                     key: session.document().project_key(),
                     master_devices,
+                    twins,
+                    factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     tempo_override_requested: false,
                     initial_tempo_curve: session.tempo_automated() || session.tempo_overridden(),
@@ -542,13 +553,15 @@ impl ScriptHost {
         let mut ids = run.ids;
         let mut reserved = run.reserved.into_iter();
         let mut commands = Vec::with_capacity(output.edits.len());
-        for edit in output.edits {
+        for mut edit in output.edits {
             if let Some((kind, name)) = edit.new_track() {
                 let (public_id, reservation) = reserved
                     .next()
                     .ok_or(ScriptError::Input("track creation exceeds its limit"))?;
+                let mut instrument = None;
                 commands.push(match edit {
                     wire::Edit::AddInstrumentTrack { kind } => {
+                        instrument = Some(kind);
                         let access = match &run.request.mode {
                             RunMode::Published { expected } => Some(expected.can),
                             _ => output.declaration.as_ref().map(|tool| tool.can),
@@ -565,7 +578,7 @@ impl ScriptHost {
                     },
                 });
                 ids.push((public_id, reservation.id()));
-                project.add_track(public_id, kind, name, None);
+                project.add_track(public_id, kind, name, instrument);
                 if validate_clip_edits {
                     arrangement.add_track(public_id, kind);
                 }
@@ -575,6 +588,39 @@ impl ScriptHost {
             {
                 order.append_commands(&ids, &mut commands)?;
             } else {
+                match &mut edit {
+                    wire::Edit::Twin { track_id, edit } => {
+                        match project
+                            .stage_twin(&mut arrangement, *track_id, edit)
+                            .map_err(ScriptError::Input)?
+                        {
+                            twin::TwinReply::Unchanged | twin::TwinReply::FullMatrix => {
+                                return Err(ScriptError::Input("unexpected no-op Twin edit"));
+                            }
+                            twin::TwinReply::Route(resolved) => {
+                                let ndms_session::twin::TwinEdit::SetRoute { slot, .. } = edit
+                                else {
+                                    unreachable!()
+                                };
+                                *slot = Some(resolved);
+                            }
+                            twin::TwinReply::Clip(index) => {
+                                let _ = i32::try_from(index).map_err(|_| {
+                                    ScriptError::Input(
+                                        "Twin clip index exceeds the supported integer range",
+                                    )
+                                })?;
+                            }
+                            twin::TwinReply::Changed => {}
+                        }
+                    }
+                    wire::Edit::SetDeviceParams { device, .. } => {
+                        project
+                            .stage_twin_raw_parameters(*device)
+                            .map_err(ScriptError::Input)?;
+                    }
+                    _ => {}
+                }
                 if let wire::Edit::SetTrackGroup { track_id, group_id } = edit {
                     project.set_track_group(track_id, group_id);
                 }

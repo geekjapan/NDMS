@@ -75,6 +75,10 @@ pub use tools::device::{
     name_for as builtin_device_name,
 };
 pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
+pub use tools::twin::{
+    bind_script_twin_pattern, parse_script_twin_edit,
+    pattern_response as script_twin_pattern_response, route_response as script_twin_route_response,
+};
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,
     SessionSlotView, Toolsets,

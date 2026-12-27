@@ -27,6 +27,8 @@ pub(crate) struct ProjectView {
     pub tempo_automated: bool,
     pub key: Option<ndms_project::ProjectKey>,
     pub master_devices: DeviceChain,
+    pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
+    pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,
     pub(crate) tempo_override_requested: bool,
     pub(crate) initial_tempo_curve: bool,
@@ -114,6 +116,20 @@ impl Track {
                 .and_then(|value| usize::try_from(value).ok()),
             sends: std::array::from_fn(|bus| track["sends"][bus].as_f64().unwrap_or(0.)),
         }
+    }
+
+    pub(crate) fn is_builtin_twin(&self) -> bool {
+        self.editable_instrument && self.instrument_kind == 18
+    }
+
+    pub(crate) fn copy_twin_part_parameters(
+        &mut self,
+        operation: ndms_session::twin::TwinCopy,
+    ) -> bool {
+        self.parameter_instrument
+            .as_mut()
+            .and_then(|device| device.parameters.as_deref_mut())
+            .is_some_and(|values| ndms_session::twin::copy_twin_part_parameters(values, operation))
     }
 
     pub(crate) fn capture_devices(
@@ -401,6 +417,7 @@ impl ProjectView {
         &mut self,
         device: DeviceAddress,
     ) -> Result<ndms_mcp::ScriptDeviceParameters, String> {
+        self.check_twin_raw_parameters(device)?;
         self.parameter_device_mut(device)?
             .parameter_view(device.chain)
     }
@@ -410,6 +427,7 @@ impl ProjectView {
         address: DeviceAddress,
         raw: &mut Value,
     ) -> Result<Value, String> {
+        self.stage_twin_raw_parameters(address)?;
         let live = self.transport.playing;
         let device = self.parameter_device_mut(address)?;
         let changes = device.parameter_view(address.chain)?.parse(raw)?;
@@ -559,6 +577,12 @@ impl ProjectView {
             instrument.parameters =
                 DeviceKind::Instrument.builtin_parameter_defaults(instrument.kind);
             track.parameter_instrument = Some(instrument);
+        }
+        if track.is_builtin_twin()
+            && self.twins.len() < crate::twin::MAX_TWIN_TRACKS
+            && let Ok(snapshot) = ndms_session::twin::ScriptTwinSnapshot::for_new_instrument()
+        {
+            self.twins.insert(id, snapshot.into());
         }
         self.tracks.push(track);
     }

@@ -42,6 +42,15 @@ impl TwinSide {
     }
 }
 
+pub fn twin_side_value_text(
+    part: TwinPart,
+    side: TwinSide,
+    id: &str,
+    value: f32,
+) -> Option<String> {
+    native::side_value_text(part.native(), side.native(), id, value)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TwinCopy {
@@ -58,6 +67,24 @@ impl TwinCopy {
             Self::Swap => native::TwinCopy::Swap,
         }
     }
+}
+
+/// Mirror native Part copy on an existing detached raw parameter snapshot.
+pub fn copy_twin_part_parameters(values: &mut [f64], operation: TwinCopy) -> bool {
+    let lower = native::part_parameter_range(native::TwinPart::Lower);
+    let upper = native::part_parameter_range(native::TwinPart::Upper);
+    let Some((first, second)) = values.split_at_mut_checked(upper.start) else {
+        return false;
+    };
+    let (Some(lower), Some(upper)) = (first.get_mut(lower), second.get_mut(..upper.len())) else {
+        return false;
+    };
+    match operation {
+        TwinCopy::FirstToSecond => upper.copy_from_slice(lower),
+        TwinCopy::SecondToFirst => lower.copy_from_slice(upper),
+        TwinCopy::Swap => lower.swap_with_slice(upper),
+    }
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -150,7 +177,62 @@ pub enum TwinEdit {
     },
 }
 
+/// The bounded parts of a top-level Twin needed by the script host.
+pub struct ScriptTwinSnapshot {
+    pub patterns: [TwinPattern; 8],
+    pub convertible_patterns: u8,
+    pub clip_pitch_range: Option<std::ops::Range<u8>>,
+    pub occupied_routes: [u64; 2],
+}
+
+impl ScriptTwinSnapshot {
+    pub fn for_new_instrument() -> Result<Self, SessionError> {
+        Self::capture(&TwinProgram::read(None)?)
+    }
+
+    fn capture(program: &TwinProgram) -> Result<Self, SessionError> {
+        let mut patterns = Vec::with_capacity(8);
+        let mut convertible_patterns = 0;
+        for pattern in 0..8 {
+            patterns.push(program.pattern(pattern)?.into());
+            if program.can_convert_pattern(pattern) {
+                convertible_patterns |= 1 << pattern;
+            }
+        }
+        let mut occupied_routes = [0; 2];
+        for (slots, part) in occupied_routes
+            .iter_mut()
+            .zip([TwinPart::Lower, TwinPart::Upper])
+        {
+            for route in program.routes(part.native())? {
+                *slots |= 1 << (route.slot - 1);
+            }
+        }
+        Ok(ScriptTwinSnapshot {
+            patterns: patterns.try_into().expect("captured eight Twin patterns"),
+            convertible_patterns,
+            clip_pitch_range: program.clip_pitch_range()?,
+            occupied_routes,
+        })
+    }
+}
+
 impl ProjectSession {
+    pub fn script_twin_snapshot(&self, track: TrackId) -> Result<ScriptTwinSnapshot, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let document = self.document();
+        let node = &document.manifest()["tracks"][index];
+        if !node["instrument"]["pluginId"].is_null() {
+            return Err(SessionError::InvalidEdit(
+                "scripting requires a built-in Twin",
+            ));
+        }
+        let program = read_program(document, node)?;
+        ScriptTwinSnapshot::capture(&program)
+    }
+
     pub fn twin_parameters(&self, track: TrackId) -> Result<Vec<f32>, SessionError> {
         let index = self
             .track_index(track)

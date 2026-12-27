@@ -581,6 +581,9 @@ impl<'a> Candidate<'a> {
             | DuplicateRackChild { .. }
             | SetRackDeviceParameter { .. } => crate::rack_edit::apply(self, command)?,
             EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, None, edit)?,
+            EditTrackDrumRack { track, edit } => {
+                crate::rack_edit::apply_track_drum_rack(self, *track, edit)?;
+            }
             EditNestedDrumRack {
                 rack,
                 outer_chain,

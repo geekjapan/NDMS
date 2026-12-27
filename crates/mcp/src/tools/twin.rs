@@ -3,13 +3,13 @@
 
 use ndms_instruments::REGISTRATIONS;
 use ndms_session::twin::{
-    TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinCopy, TwinEdit, TwinPart, TwinRoute, TwinSide,
-    TwinStep,
+    TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinCopy, TwinEdit, TwinPart, TwinPattern,
+    TwinRoute, TwinSide, TwinStep, twin_side_value_text,
 };
 use ndms_session::{Command, ProjectSession, Stamp};
 use serde_json::{Value, json};
 
-use super::{items, session_error, track_at};
+use super::{Toolsets, catalog, items, session_error, track_at};
 
 const NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -145,8 +145,30 @@ pub(super) fn query(args: &Value, session: &ProjectSession) -> Result<Value, Str
     let reading = session
         .twin_pattern(track, pattern - 1)
         .map_err(session_error)?;
-    let rows = reading.steps.iter().map(step_text).collect::<Vec<_>>();
-    let motion = reading
+    Ok(pattern_response(
+        pattern,
+        &reading.steps,
+        &twin_motion_summary(&reading),
+        reading.sequencer_on,
+        reading.arpeggiator,
+    ))
+}
+
+/// Format the canonical Twin read-back without a project or host capability.
+pub fn pattern_response(
+    pattern: u8,
+    steps: &[TwinStep],
+    motion: &[String],
+    sequencer_on: bool,
+    arpeggiator: bool,
+) -> Value {
+    let rows = steps.iter().map(step_text).collect::<Vec<_>>();
+    json!({"pattern":pattern,"length":rows.len(),"rows":rows,"motionLanes":motion,
+        "sequencerOn":sequencer_on,"kind":if arpeggiator {"arpeggiator"} else {"sequencer"}})
+}
+
+fn twin_motion_summary(reading: &TwinPattern) -> Vec<String> {
+    reading
         .motion
         .iter()
         .map(|lane| {
@@ -157,11 +179,7 @@ pub(super) fn query(args: &Value, session: &ProjectSession) -> Result<Value, Str
                 if lane.smooth { ", smooth" } else { "" }
             )
         })
-        .collect::<Vec<_>>();
-    Ok(
-        json!({"pattern":pattern,"length":rows.len(),"rows":rows,"motionLanes":motion,
-        "sequencerOn":reading.sequencer_on,"kind":if reading.arpeggiator {"arpeggiator"} else {"sequencer"}}),
-    )
+        .collect()
 }
 
 pub(super) fn profile_part(options: &Value) -> Result<TwinPart, String> {
@@ -352,15 +370,8 @@ fn route_id(args: &Value, key: &str, choices: &[&str]) -> Result<u8, String> {
         .ok_or_else(|| format!("Unknown Twin route {key} '{name}'"))
 }
 
-pub(super) fn edit(
-    name: &str,
-    args: &Value,
-    session: &mut ProjectSession,
-    expected: Stamp,
-) -> Result<Value, String> {
-    let (track, node) = track_at(session, args)?;
-    let mut created_route = None;
-    let (edit, result) = match name {
+fn parse_edit(name: &str, args: &Value) -> Result<(TwinEdit, Value), String> {
+    Ok(match name {
         "set_twin_pattern" => {
             let pattern = pattern_number(args)?;
             let steps = read_rows(args["rows"].as_str().unwrap_or_default())?;
@@ -391,7 +402,7 @@ pub(super) fn edit(
                     pattern,
                     start_beat,
                 },
-                json!(items(&node["midiClips"]).len()),
+                Value::Null,
             )
         }
         "set_twin_morph_side" => {
@@ -465,7 +476,6 @@ pub(super) fn edit(
                 let b = args["depthB"].as_f64().unwrap_or(a);
                 let depth_a = (a / 100.).clamp(-1., 1.) as f32;
                 let depth_b = (b / 100.).clamp(-1., 1.) as f32;
-                created_route = Some((part, slot, source, destination, depth_a, depth_b));
                 (
                     TwinEdit::SetRoute {
                         part,
@@ -480,32 +490,113 @@ pub(super) fn edit(
             }
         }
         _ => return Err("Unknown Twin edit".into()),
+    })
+}
+
+pub fn bind_script_twin_pattern(mut args: Value) -> Result<(u32, Option<u8>), String> {
+    let id = bind_script_twin_args("get_twin_pattern", &mut args)?;
+    Ok((id, pattern_number(&args).ok()))
+}
+
+pub fn parse_script_twin_edit(
+    name: &str,
+    mut args: Value,
+) -> Result<Option<(u32, TwinEdit, Value)>, String> {
+    if !matches!(
+        name,
+        "set_twin_pattern"
+            | "twin_pattern_to_clip"
+            | "set_twin_route"
+            | "copy_twin_side"
+            | "copy_twin_part"
+            | "set_twin_morph_side"
+    ) {
+        return Err("Unknown Twin script edit".into());
+    }
+    let id = bind_script_twin_args(name, &mut args)?;
+    if name == "twin_pattern_to_clip" && pattern_number(&args).is_err() {
+        return Ok(None);
+    }
+    let (edit, mut result) = parse_edit(name, &args)?;
+    if let TwinEdit::SetMorphSide { part, side, values } = &edit {
+        let summary = values
+            .iter()
+            .map(|(id, value)| {
+                let text = twin_side_value_text(*part, *side, id, *value)
+                    .ok_or_else(|| format!("Unknown Twin side parameter '{id}'"))?;
+                Ok(format!("{id}={text}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let label = if *side == TwinSide::A { "A" } else { "B" };
+        result = json!(format!("side {label}: {}", summary.join(", ")));
+    }
+    Ok(Some((id, edit, result)))
+}
+
+fn bind_script_twin_args(name: &str, args: &mut Value) -> Result<u32, String> {
+    catalog(&Toolsets::default())
+        .find(|tool| tool.name == name)
+        .ok_or("Unknown Twin script operation")?
+        .bind(args)?;
+    args["trackId"]
+        .as_i64()
+        .and_then(|id| u32::try_from(id.max(0)).ok())
+        .ok_or_else(|| "Invalid trackId".into())
+}
+
+pub fn route_response(edit: &TwinEdit, slot: u8) -> Option<Value> {
+    let TwinEdit::SetRoute {
+        source,
+        destination,
+        depth_a,
+        depth_b,
+        ..
+    } = *edit
+    else {
+        return None;
     };
+    let source = TWIN_ROUTE_SOURCES.get(usize::from(source))?;
+    let destination = TWIN_ROUTE_DESTINATIONS.get(usize::from(destination))?;
+    Some(json!(format!(
+        "slot {slot}: {source} → {destination} (A {:.0}%, B {:.0}%)",
+        depth_a * 100.,
+        depth_b * 100.
+    )))
+}
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    expected: Stamp,
+) -> Result<Value, String> {
+    let (track, node) = track_at(session, args)?;
+    let (edit, result) = parse_edit(name, args)?;
+    let command = Command::EditTwin { track, edit };
     let preview = session
-        .preview(expected, &[Command::EditTwin { track, edit }])
+        .preview(expected, std::slice::from_ref(&command))
         .map_err(session_error)?;
-    let result = if let Some((part, slot, source, destination, depth_a, depth_b)) = created_route {
-        let slot = match slot {
-            Some(slot) => slot,
-            None => {
-                let current = session.twin_routes(track, part).map_err(session_error)?;
-                let revised = preview.twin_routes(track, part).map_err(session_error)?;
-                revised
-                    .iter()
-                    .find(|route| current.iter().all(|old| old.slot != route.slot))
-                    .ok_or("The Twin edit did not add a route")?
-                    .slot
-            }
-        };
-        let source = TWIN_ROUTE_SOURCES[usize::from(source)];
-        let destination = TWIN_ROUTE_DESTINATIONS[usize::from(destination)];
-        json!(format!(
-            "slot {slot}: {source} → {destination} (A {:.0}%, B {:.0}%)",
-            depth_a * 100.,
-            depth_b * 100.
-        ))
-    } else {
-        result
+    let Command::EditTwin { edit, .. } = command else {
+        unreachable!()
+    };
+    let result = match edit {
+        TwinEdit::SetRoute { part, slot, .. } => {
+            let slot = match slot {
+                Some(slot) => slot,
+                None => {
+                    let current = session.twin_routes(track, part).map_err(session_error)?;
+                    let revised = preview.twin_routes(track, part).map_err(session_error)?;
+                    revised
+                        .iter()
+                        .find(|route| current.iter().all(|old| old.slot != route.slot))
+                        .ok_or("The Twin edit did not add a route")?
+                        .slot
+                }
+            };
+            route_response(&edit, slot).ok_or("Unknown Twin route")?
+        }
+        TwinEdit::PatternToClip { .. } => json!(items(&node["midiClips"]).len()),
+        _ => result,
     };
     session.commit_preview(preview).map_err(session_error)?;
     Ok(result)

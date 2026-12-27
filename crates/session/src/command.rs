@@ -878,6 +878,10 @@ pub enum Command {
         rack: DeviceId,
         edit: crate::RackEdit,
     },
+    EditTrackDrumRack {
+        track: TrackId,
+        edit: crate::RackEdit,
+    },
     EditNestedDrumRack {
         rack: DeviceId,
         outer_chain: usize,

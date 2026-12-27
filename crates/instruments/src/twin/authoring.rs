@@ -5,8 +5,9 @@
 use std::ops::Range;
 
 use super::parameters::{
-    COUNT, GLOBALS, Global, LEGACY_COUNT, REGISTRATION, ROUTE_START, ROUTES, SIDE, SIDE_HEAD,
+    COUNT, Global, LEGACY_COUNT, REGISTRATION, ROUTE_START, ROUTES, SIDE, SIDE_HEAD,
     apply_parameters, default_values, from_legacy, layout, part_index, read_state, side_index,
+    stepped,
 };
 use super::sequence::{
     LANES, Lane, MOTION_BYTES, NOTES, PATTERN_BYTES, Pattern, Patterns, STEP_BYTES, STEPS, TIE,
@@ -109,6 +110,37 @@ pub struct TwinClip {
 
 pub fn twin_parameter_index(id: &str) -> Option<usize> {
     PARAMETERS.iter().position(|parameter| parameter.id == id)
+}
+
+pub fn part_parameter_range(part: TwinPart) -> Range<usize> {
+    part_index(part.index())..part_index(part.index() + 1)
+}
+
+fn side_parameter(part: TwinPart, side: TwinSide, id: &str) -> Option<(usize, usize)> {
+    let side = usize::from(matches!(side, TwinSide::B));
+    let start = side_index(part.index(), side);
+    let relative = PARAMETERS[start..start + SIDE]
+        .iter()
+        .position(|param| param.id.get(5..) == Some(id))?;
+    Some((start + relative, relative))
+}
+
+/// Format a side control using Nota Twin's pinned percentage and stepped readouts.
+pub fn side_value_text(part: TwinPart, side: TwinSide, id: &str, value: f32) -> Option<String> {
+    let (_, relative) = side_parameter(part, side, id)?;
+    if !stepped(relative) {
+        return Some(format!("{:.0}%", value * 100.0));
+    }
+    let steps = match id {
+        "o1coarse" | "o2coarse" => 49.,
+        "lfo1shape" | "lfo2shape" | "lfo3shape" => 6.,
+        "lfo1div" | "lfo2div" | "lfo3div" => 14.,
+        "dlydiv" => 8.,
+        "spreadmode" => 3.,
+        "modfxtype" => 4.,
+        _ => 2.,
+    };
+    Some(((value * (steps - 1.)).round() as u8 + 1).to_string())
 }
 
 /// A native TWN1 program with byte-preserving edits to its known fields.
@@ -443,17 +475,9 @@ impl TwinProgram {
         side: TwinSide,
         values: &[(String, f32)],
     ) -> Result<(), InstrumentError> {
-        let prefix = match (part, side) {
-            (TwinPart::Lower, TwinSide::A) => "lo.a.",
-            (TwinPart::Lower, TwinSide::B) => "lo.b.",
-            (TwinPart::Upper, TwinSide::A) => "up.a.",
-            (TwinPart::Upper, TwinSide::B) => "up.b.",
-        };
         let mut writes = Vec::with_capacity(values.len());
         for (id, value) in values {
-            let index = PARAMETERS
-                .iter()
-                .position(|param| param.id.strip_prefix(prefix) == Some(id.as_str()))
+            let (index, _) = side_parameter(part, side, id)
                 .ok_or(InstrumentError::Invalid("unknown Twin side parameter"))?;
             if !(0.0..=1.0).contains(value) || writes.iter().any(|(seen, _)| *seen == index) {
                 return Err(InstrumentError::Invalid(
@@ -479,12 +503,9 @@ impl TwinProgram {
     }
 
     pub fn copy_part(&mut self, operation: TwinCopy) -> Result<(), InstrumentError> {
-        self.copy_range(
-            part_index(0),
-            part_index(1),
-            part_index(1) - GLOBALS,
-            operation,
-        )
+        let lower = part_parameter_range(TwinPart::Lower);
+        let upper = part_parameter_range(TwinPart::Upper);
+        self.copy_range(lower.start, upper.start, lower.len(), operation)
     }
 
     pub fn routes(&self, part: TwinPart) -> Result<Vec<TwinRoute>, InstrumentError> {
@@ -560,21 +581,32 @@ impl TwinProgram {
 
     /// Convert the pattern's notes and playable motion, then turn off the sequencer.
     pub fn pattern_to_clip(&mut self, index: u8) -> Result<TwinClip, InstrumentError> {
+        let clip = self.clip_for_pattern(index)?;
+        self.write_parameters(&[(Global::GSeqOn as usize, 0.0)])?;
+        Ok(clip)
+    }
+
+    pub fn can_convert_pattern(&self, index: u8) -> bool {
+        self.clip_for_pattern(index).is_ok()
+    }
+
+    pub fn clip_pitch_range(&self) -> Result<Option<Range<u8>>, InstrumentError> {
+        let (values, _) = read_state(Some(&self.bytes))?;
+        Ok(clip_pitch_range(&values))
+    }
+
+    fn clip_for_pattern(&self, index: u8) -> Result<TwinClip, InstrumentError> {
         let pattern = self.pattern(index)?;
         let (values, patterns) = read_state(Some(&self.bytes))?;
         let value = |param: Global| values[param as usize];
-        let mode = steps(value(Global::GMode), 2.0);
-        let target = steps(value(Global::GSeqTarget), 2.0);
-        let split = steps(value(Global::GSplitKey), 127.0) as u8;
-        if (mode == 1 && target != 2)
-            || (mode == 2
-                && (target == 2
-                    || pattern
-                        .steps
-                        .iter()
-                        .flat_map(|step| &step.notes)
-                        .any(|&pitch| (pitch < split) != (target == 0))))
-        {
+        let can_use_notes = clip_pitch_range(&values).is_some_and(|range| {
+            pattern
+                .steps
+                .iter()
+                .flat_map(|step| &step.notes)
+                .all(|pitch| range.contains(pitch))
+        });
+        if !can_use_notes {
             return Err(InstrumentError::Invalid(
                 "Twin clip would play different parts from the sequencer",
             ));
@@ -648,7 +680,6 @@ impl TwinProgram {
                 motion.push(baked);
             }
         }
-        self.write_parameters(&[(Global::GSeqOn as usize, 0.0)])?;
         Ok(TwinClip {
             length,
             notes,
@@ -795,6 +826,18 @@ fn motion_points(
         points.push((length, first));
     }
     points
+}
+
+fn clip_pitch_range(values: &[f32]) -> Option<Range<u8>> {
+    let mode = steps(values[Global::GMode as usize], 2.0);
+    let target = steps(values[Global::GSeqTarget as usize], 2.0);
+    let split = steps(values[Global::GSplitKey as usize], 127.0) as u8;
+    match (mode, target) {
+        (1, 0 | 1) | (2, 2) => None,
+        (2, 0) => Some(0..split),
+        (2, 1) => Some(split..128),
+        _ => Some(0..128),
+    }
 }
 
 fn pattern_index(pattern: u8) -> Result<usize, InstrumentError> {

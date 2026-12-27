@@ -30,6 +30,7 @@ const MAX_LOG_BYTES: usize = 16 * 1024;
 // A complete factory preset listing fits within the existing bounded reply.
 const MAX_RESULT_BYTES: usize = MAX_RESPONSE / 2;
 const MAX_OPERATION_BYTES: usize = 512;
+const MAX_TWIN_OPERATION_BYTES: usize = 20 * 1024;
 
 /// Run a single framed job after the executable has entered its OS sandbox.
 pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
@@ -229,7 +230,21 @@ fn install_bridge<'js>(
             if !state.allow_edits {
                 return Err(state.reject(&ctx, "edit needs change capability"));
             }
-            if arguments.len() > MAX_OPERATION_BYTES || state.edits.len() >= MAX_EDITS {
+            let twin = matches!(
+                operation.as_str(),
+                "set_twin_pattern"
+                    | "twin_pattern_to_clip"
+                    | "set_twin_route"
+                    | "copy_twin_side"
+                    | "copy_twin_part"
+                    | "set_twin_morph_side"
+            );
+            let max_bytes = if twin {
+                MAX_TWIN_OPERATION_BYTES
+            } else {
+                MAX_OPERATION_BYTES
+            };
+            if arguments.len() > max_bytes || state.edits.len() >= MAX_EDITS {
                 return Err(state.reject(&ctx, "edit size or count limit reached"));
             }
             let Ok(mut fields) =
@@ -237,6 +252,48 @@ fn install_bridge<'js>(
             else {
                 return Err(state.reject(&ctx, "expected plain edit arguments"));
             };
+            if twin {
+                use crate::twin::TwinReply;
+
+                if state.listener
+                    || state.accepting_declarations
+                    || !matches!(
+                        state.declaration.as_ref().map(|tool| tool.can),
+                        Some(ToolAccess::Change | ToolAccess::Destroy)
+                    )
+                {
+                    return Err(state.reject(&ctx, "this edit requires a change tool run"));
+                }
+                let Some((track_id, edit, result)) =
+                    ndms_mcp::parse_script_twin_edit(&operation, serde_json::Value::Object(fields))
+                        .map_err(|reason| {
+                            state.rejected = Some("invalid Twin edit");
+                            Exception::throw_type(&ctx, &reason)
+                        })?
+                else {
+                    return (-1_i32).into_js(&ctx);
+                };
+                let Staging {
+                    project,
+                    arrangement,
+                    ..
+                } = &mut *state;
+                let result = match project
+                    .stage_twin(arrangement, track_id, &edit)
+                    .map_err(|reason| state.reject(&ctx, reason))?
+                {
+                    TwinReply::Unchanged => return (-1_i32).into_js(&ctx),
+                    TwinReply::FullMatrix => {
+                        return "error: matrix full (64 routes) — remove one first".into_js(&ctx);
+                    }
+                    TwinReply::Changed => result,
+                    TwinReply::Route(slot) => ndms_mcp::script_twin_route_response(&edit, slot)
+                        .ok_or_else(|| state.reject(&ctx, "invalid Twin route response"))?,
+                    TwinReply::Clip(index) => serde_json::json!(index),
+                };
+                state.edits.push(Edit::Twin { track_id, edit });
+                return ctx.json_parse(serialize(&result)?);
+            }
             if operation == "set_device_params"
                 && ["values", "part", "partIndex"]
                     .into_iter()
@@ -336,6 +393,13 @@ fn install_bridge<'js>(
                     state.edits.push(edit);
                 }
                 return ctx.json_parse(serialize(&result)?);
+            }
+            if let Some((id, _)) = edit.drum_rack_edit() {
+                if !state.project.tracks.iter().any(|track| track.id == id) {
+                    return Err(state.reject(&ctx, "unknown trackId"));
+                }
+                state.edits.push(edit);
+                return Ok(Value::new_null(ctx));
             }
             let result = state
                 .arrangement
@@ -501,6 +565,28 @@ fn install_bridge<'js>(
             } else {
                 track.piano_fold
             })
+        }
+    })?;
+    let get_twin_pattern = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "Twin query exceeds its size limit",
+                ));
+            }
+            let args = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "invalid Twin query arguments"))?;
+            let (id, pattern) = ndms_mcp::bind_script_twin_pattern(args)
+                .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+            let result = state
+                .borrow()
+                .project
+                .twin_pattern(id, pattern)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&result)?)
         }
     })?;
     let get_device_parameters = Function::new(ctx.clone(), {
@@ -698,9 +784,9 @@ fn install_bridge<'js>(
         }
         ctx.json_parse(serialize(&tool)?)
     })?;
-    let reference = Function::new(
-        ctx.clone(),
-        |ctx: Ctx<'js>, name: String, value: Value<'js>| {
+    let reference = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
             // Internal reference calls also carry theme JSON or DSP source.
             // A tool's external invocation arguments retain their smaller wire limit.
@@ -712,12 +798,21 @@ fn install_bridge<'js>(
             }
             let args = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid reference arguments"))?;
+            if name == "list_drum_kits" {
+                if !matches!(&args, serde_json::Value::Object(fields) if fields.is_empty()) {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "expected empty drum kit arguments",
+                    ));
+                }
+                return ctx.json_parse(serialize(&state.borrow().project.factory_drum_kits)?);
+            }
             let result = ndms_mcp::Toolsets::default()
                 .bundled_reference(&name, args)
                 .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
             ctx.json_parse(serialize(&result)?)
-        },
-    )?;
+        }
+    })?;
     let commands = Object::new(ctx.clone())?;
     commands.set("reference", reference)?;
     commands.set("definition", definition)?;
@@ -733,6 +828,7 @@ fn install_bridge<'js>(
     commands.set("getTrackFlag", get_track_flag)?;
     commands.set("getDeviceList", get_device_list)?;
     commands.set("getDeviceParameters", get_device_parameters)?;
+    commands.set("getTwinPattern", get_twin_pattern)?;
     commands.set("getSessionNotes", get_session_notes)?;
     prepare.call((
         commands,

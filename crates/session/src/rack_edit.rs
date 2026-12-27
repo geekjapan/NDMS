@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::device;
 use crate::edit::{Candidate, object, validate_number};
 use crate::identity::{DevicePosition, Identities};
-use crate::{Command, DeviceId, DeviceKind, RackEdit, SessionError, rack_transactions};
+use crate::{Command, DeviceId, DeviceKind, RackEdit, SessionError, TrackId, rack_transactions};
 
 pub(crate) fn read(
     document: &ProjectDocument,
@@ -115,6 +115,25 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         _ => unreachable!(),
     };
     rack_transactions::apply(edit, rack_id, None, &operation)
+}
+
+pub(crate) fn apply_track_drum_rack(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    operation: &RackEdit,
+) -> Result<(), SessionError> {
+    let index = edit.track_index(track)?;
+    let row = &edit.manifest["tracks"][index];
+    let plugin = &row["instrument"]["pluginId"];
+    if row["type"] != 1 || row["instrument"]["kind"] != 4 || (!plugin.is_null() && plugin != "") {
+        return Err(SessionError::InvalidEdit("expected a built-in Drum Rack"));
+    }
+    let rack = edit.ids.0[index]
+        .devices(DeviceKind::Instrument)
+        .first()
+        .copied()
+        .ok_or(SessionError::InvalidEdit("Drum Rack device is unavailable"))?;
+    rack_transactions::apply(edit, rack, None, operation)
 }
 
 pub(super) fn apply_operation(

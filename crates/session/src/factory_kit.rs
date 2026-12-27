@@ -10,6 +10,7 @@ use ndms_racks::{
     Chain, Child, EmbeddedSample, MacroMapping, RackKind,
     links::{self, LinkOwner},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::edit::Candidate;
 use crate::{
@@ -63,6 +64,31 @@ pub fn rendered_factory_kit() -> Option<&'static str> {
         .as_ref()
         .filter(|kit| kit.pads.iter().all(|pad| pad.check_backing().is_ok()))
         .map(|kit| kit.id)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactoryKitRow {
+    id: String,
+    name: String,
+    description: String,
+    pads: usize,
+    rendered: bool,
+}
+
+/// Catalog metadata only. The render status reflects the owner's current cache.
+pub fn factory_kit_catalog() -> Vec<FactoryKitRow> {
+    let rendered = rendered_factory_kit();
+    factory_kits()
+        .iter()
+        .map(|kit| FactoryKitRow {
+            id: kit.id.clone(),
+            name: kit.name.clone(),
+            description: kit.blurb.clone(),
+            pads: kit.pads.len(),
+            rendered: rendered == Some(kit.id.as_str()),
+        })
+        .collect()
 }
 
 fn prepare_samples(
