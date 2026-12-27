@@ -331,6 +331,391 @@ def restricted_core(session):
     equal(session.call("undo"), False)
 
 
+def instrument_parameters(session):
+    track = session.call("add_instrument_track", kind=16)
+    device = {"track": track, "chain": "instrument", "index": -1}
+
+    def state():
+        return session.call("get_device_state", device=device, raw=True)
+
+    description = session.call("describe_device", device=device, offset=1, limit=2)
+    equal(description["identity"]["kind"], 16)
+    equal([parameter["id"] for parameter in description["parameters"]], ["hard", "velhard"])
+    before = state()
+    equal(before["identity"]["family"], "instrument")
+    equal(before["live"], False)
+    hard = before["parameters"][1]
+    noise = before["parameters"][3]
+    equal((hard["id"], hard["value"], noise["id"], noise["value"]), ("hard", 0.5, "noise", 0.25))
+
+    stale = session.stamp
+    edits = [{"id": "hard", "value": 0.75}, {"index": 3, "value": 0.125}]
+    changed = session.call("set_device_params", device=device, raw=edits)
+    after = state()
+    equal(after["parameters"], changed["parameters"])
+    parameters = before["parameters"].copy()
+    parameters[1] = {**hard, "value": 0.75}
+    parameters[3] = {**noise, "value": 0.125}
+    equal(after, {**before, "parameters": parameters})
+
+    current = session.stamp
+    session.refuse("set_device_params", {"device": device, "raw": [
+        {"id": "hard", "value": 0.25}, {"id": "noise", "value": 1.5},
+    ]}, "raw[1].value", stamp=current)
+    equal(state(), after)
+    equal(session.stamp, current)
+    session.refuse("set_device_params", {"device": device, "raw": [
+        {"id": "hard", "value": 0.25},
+    ]}, "stale", stamp=stale)
+    equal(state(), after)
+    equal(session.stamp, current)
+    equal(session.call("undo"), True)
+    equal(state(), before)
+    equal(session.call("redo"), True)
+    equal(state(), after)
+
+
+def audio_mixer_routing(session):
+    source = session.tracks()[0]
+    track = session.call("add_audio_track")
+    args = {"trackId": track}
+
+    def inputs():
+        return session.call("get_input_channels", **args), session.call("get_record_input", **args)
+
+    initial = inputs()
+    equal(session.call("set_input_channels", **args, channels=2), None)
+    equal(inputs(), (2, initial[1]))
+    equal(session.call("set_track_input", **args, first=3, width=2), None)
+    equal(inputs(), (-1, initial[1]))
+    session.refuse("set_track_input", {**args, "first": 2, "width": 2}, "odd-numbered")
+    equal(inputs(), (-1, initial[1]))
+    equal(session.call("set_record_input", **args, source=source["id"]), None)
+    equal(inputs(), (-1, source["id"]))
+    equal(session.call("get_track_monitor", **args), False)
+    equal(session.call("set_track_monitor", **args, on=True), None)
+    equal(session.call("get_track_monitor", **args), True)
+    equal(session.call("undo"), True)
+    equal(session.call("get_track_monitor", **args), False)
+    equal(inputs(), (-1, source["id"]))
+    equal(session.call("undo"), True)
+    equal(inputs(), (-1, initial[1]))
+    equal(session.call("undo"), True)
+    equal(inputs(), (2, initial[1]))
+
+    sidechain = {"trackId": track, "deviceIndex": session.call("add_device", **args, kind=1)}
+    before = session.call("get_device_sidechain", **sidechain)
+    equal(before["accepts"], True)
+    sources = session.call("list_sidechain_sources")
+    offered = next(row for row in sources["sources"] if row["trackId"] == source["id"])
+    equal((offered["name"], offered["routeInUse"]), (source["name"], False))
+    equal(session.call("set_device_sidechain", **sidechain, sourceTrackId=source["id"]), None)
+    equal(session.call("get_device_sidechain", **sidechain),
+          {**before, "sourceTrackId": source["id"], "sourceName": source["name"]})
+    equal(session.call("undo"), True)
+    equal(session.call("get_device_sidechain", **sidechain), before)
+
+
+def midi_routes(session):
+    track = session.call("add_instrument_track", kind=19)
+    name = "Synthetic MIDI follower"
+    session.call("rename_track", trackId=track, name=name)
+    args = {"trackId": track}
+
+    def inputs():
+        return session.call("get_track_midi_input", **args)
+
+    def output():
+        return session.call("get_external_midi", **args)
+
+    def roles():
+        return session.call("list_midi_output_roles")
+
+    before = inputs()
+    equal(before, {"uid": None, "channel": 0, "connected": True, "inputs": [], "selectedInput": None})
+    equal(session.call("set_track_midi_input", **args, channel=7), None)
+    equal(inputs(), {**before, "channel": 7})
+    session.refuse("set_track_midi_input", {**args, "uid": "unapproved"}, "unapproved",
+                   stamp=session.stamp)
+    equal(inputs(), {**before, "channel": 7})
+    equal(session.call("undo"), True)
+    equal(inputs(), before)
+
+    ports = session.call("list_midi_outputs")
+    equal(len(ports), 1)
+    port = ports[0]
+    equal(session.call("set_external_midi", **args, outputUid=port["uid"], channel="4"), None)
+    direct = {"outputUid": port["uid"], "outputName": port["name"], "role": None,
+              "channel": "4", "availability": "available", "dropped": None}
+    equal(output(), direct)
+    equal(roles(), [])
+    role = session.call("create_midi_output_role", name="Synthetic destination")
+    unbound = {"id": role, "name": "Synthetic destination", "outputUid": None, "outputName": None,
+               "availability": "unbound", "usedBy": []}
+    equal(roles(), [unbound])
+    equal(session.call("rebind_midi_output_role", role=role, outputUid=port["uid"]), [])
+    bound = {**unbound, "outputUid": port["uid"], "outputName": port["name"], "availability": "available"}
+    equal(roles(), [bound])
+    equal(session.call("set_external_midi_role", **args, role=role), None)
+    equal(output(), {**direct, "outputUid": None, "role": bound["name"]})
+    equal(roles(), [{**bound, "usedBy": [name]}])
+    routes = session.call("get_midi_routes", destination=port["uid"])
+    equal([row["trackId"] for row in routes], [track])
+    equal(routes[0]["destination"], {"key": f"role:{role}", "name": bound["name"],
+                                     "detail": "4", "availability": "available"})
+    session.refuse("delete_midi_output_role", {"role": role}, "follows", stamp=session.stamp)
+    equal(session.call("rename_midi_output_role", role=role, name="Synthetic renamed"), None)
+    equal(output()["role"], "Synthetic renamed")
+    equal(session.call("undo"), True)
+    equal(output()["role"], bound["name"])
+    equal(session.call("set_external_midi", **args, outputUid=port["uid"], channel="4"), None)
+    equal(roles(), [bound])
+    equal(session.call("delete_midi_output_role", role=role), None)
+    equal(roles(), [])
+    equal(session.call("undo"), True)
+    equal(roles(), [bound])
+    equal(output(), direct)
+
+
+def session_scene_notes(session):
+    track = session.call("add_instrument_track", kind=6)
+    args = {"trackId": track, "scene": 0}
+    source = {"srcTrackId": track, "srcScene": 0, "dstTrackId": track, "dstScene": 1}
+    note = {"pitch": 63, "start": 0.5, "length": 0.5, "velocity": 0.75}
+
+    def notes(scene):
+        return session.call("get_session_notes", trackId=track, scene=scene)
+
+    equal(session.call("insert_scene", at=0), 0)
+    equal(session.call("add_session_midi_clip", **args, lengthBeats=4), None)
+    equal(session.call("set_session_notes", **args, notes=[note]), None)
+    expected = [{**note, "articulation": 0}]
+    equal(notes(0), expected)
+    equal(session.call("set_session_slot_length", **args, lengthBeats=6), None)
+    equal(session.call("copy_session_slot", **source), True)
+    equal(notes(1), expected)
+    session.refuse("copy_session_slot", source, "occupied", stamp=session.stamp)
+    equal(notes(1), expected)
+    equal(session.call("duplicate_scene", scene=0), 1)
+    equal((notes(0), notes(1), notes(2), notes(3)), (expected, expected, expected, []))
+    equal(session.call("move_scene", **{"from": 1, "to": 3}), True)
+    equal((notes(0), notes(1), notes(2), notes(3)), (expected, expected, [], expected))
+    equal(session.call("delete_scene", scene=3), True)
+    equal(notes(3), [])
+    equal(session.call("undo"), True)
+    equal(notes(3), expected)
+    equal(session.call("clear_session_slot", trackId=track, scene=3), True)
+    equal(notes(3), [])
+    before = session.stamp
+    equal(session.call("clear_session_slot", trackId=track, scene=3), False)
+    equal(session.stamp, before)
+    equal(session.call("undo"), True)
+    equal(notes(3), expected)
+
+    clip = session.call("session_slot_to_arrangement", **args, startBeat=8)
+    equal(clip, 0)
+    row = session.track(track)["clips"][clip]
+    equal((row["startBeat"], row["lengthBeats"]), (8, 6))
+    equal(session.call("get_clip_notes", trackId=track, clipIndex=clip), expected)
+    equal(session.call("arrangement_clip_to_session", trackId=track, clipIndex=clip, scene=2), True)
+    equal(notes(2), expected)
+    equal(session.call("undo"), True)
+    equal(notes(2), [])
+    equal(notes(0), expected)
+
+
+def midi_clip_editing(session):
+    track = session.call("add_instrument_track", kind=6)
+    clip = session.call("add_midi_clip", trackId=track, startBeat=0, lengthBeats=8)
+    args = {"trackId": track, "clipIndex": clip}
+
+    def controllers():
+        return session.call("get_clip_controllers", **args)
+
+    note = {"pitch": 61, "start": 1, "length": 0.5, "velocity": 0.75, "articulation": 0}
+    equal(session.call("set_clip_notes", **args, notes=[note]), None)
+    equal(session.call("get_clip_notes", **args), [note])
+    equal(controllers(), [])
+    points = [{"beat": 0, "value": 0.25}, {"beat": 3, "value": 0.5}]
+    equal(session.call("set_clip_controller", **args, ctl="mod_wheel", points=points[::-1]), None)
+    after = controllers()
+    equal(len(after), 1)
+    equal(after[0]["points"], points)
+    current = session.stamp
+    session.refuse("set_clip_controller", {**args, "ctl": "1", "points": [
+        {"beat": 0, "value": 0.75}, {"beat": 3, "value": 1.5},
+    ]}, "invalid", stamp=current)
+    equal(controllers(), after)
+    equal(session.stamp, current)
+    equal(session.call("undo"), True)
+    equal(controllers(), [])
+    equal(session.call("get_clip_notes", **args), [note])
+    equal(session.call("undo"), True)
+    equal(session.call("get_clip_notes", **args), [])
+
+
+def automation_lanes(session):
+    track = session.call("add_instrument_track", kind=16)
+    args = {"trackId": track}
+
+    def lanes():
+        return session.call("list_automation", **args)
+
+    equal(lanes(), [])
+    lane = session.call("add_automation_lane", **args, target="midi_cc", ctl="Expression")
+    equal(lane, 0)
+    stamp = session.stamp
+    equal(session.call("add_automation_lane", **args, target="midi_cc", ctl="Expression"), lane)
+    equal(session.stamp, stamp)
+    equal(session.call("add_instrument_param_automation", **args, paramId="hard"), 1)
+    equal([(row["target"], row["deviceIndex"], row["paramIndex"]) for row in lanes()],
+          [("midi_cc", -1, 11), ("device_param", -1, 1)])
+    address = {**args, "laneIndex": lane}
+
+    def points():
+        return session.call("get_automation_points", **address)
+
+    equal(points(), [])
+    before = session.stamp
+    expected = [{"beat": 0, "value": 0.25, "curve": 0}, {"beat": 2, "value": 0.75, "curve": 0.5}]
+    equal(session.call("set_automation_points", **address, points=expected[::-1]), None)
+    equal(points(), expected)
+    equal(lanes()[0]["pointCount"], 2)
+    session.refuse("set_automation_points", {**address, "points": [expected[0]]},
+                   "stale", stamp=before)
+    session.refuse("set_automation_points", {**address, "points": [expected[0], {**expected[1], "beat": 0}]},
+                   "unique", stamp=session.stamp)
+    equal(points(), expected)
+    saved = lanes()
+    equal(session.call("remove_automation_lane", **address), None)
+    equal(lanes(), [{**saved[1], "index": 0}])
+    equal(session.call("undo"), True)
+    equal(lanes(), saved)
+    equal(points(), expected)
+    equal(session.call("undo"), True)
+    equal(points(), [])
+    equal(lanes()[0]["pointCount"], 0)
+
+
+def published_project_readbacks(session):
+    audio = session.tracks()[0]["id"]
+    silence = {"peakL": 0, "peakR": 0, "rmsL": 0, "rmsR": 0}
+    equal(session.call("get_master_meter"), silence)
+    equal(session.call("get_track_meter", trackId=audio), silence)
+    equal(session.call("list_audio_inputs"), [])
+    equal(session.call("get_track_input", trackId=audio), {"first": 1, "width": 2, "available": False})
+    equal(session.call("get_cpu_load"), {"dspLoad": 0, "processCpu": None, "logicalCpus": 1})
+    grid = session.call("get_session")
+    equal(grid["sceneCount"], 8)
+    equal([row["index"] for row in grid["scenes"]], list(range(8)))
+    equal(grid["filledSlots"], [])
+    equal(grid["playing"], [])
+    equal(session.call("get_engine_info"), {"sampleRate": 48000, "xruns": 0, "sceneCount": 8})
+
+
+def grouped_effects(session):
+    track = session.call("add_audio_track")
+    target = session.call("add_audio_track")
+
+    def devices(track_id):
+        return [row["builtinKind"] for row in session.call("list_devices", trackId=track_id)]
+
+    equal(session.call("add_device", trackId=track, kind=4), 0)
+    equal(session.call("add_device", trackId=track, kind=1), 1)
+    equal(session.call("move_device_to_track", trackId=track, chain="audio", index=1,
+                       targetTrackId=target, copy=True),
+          {"index": 0, "linksDropped": False, "sidechainCleared": False, "sourceTrackRemoved": False})
+    equal((devices(track), devices(target)), ([4, 1], [1]))
+    equal(session.call("undo"), True)
+    equal((devices(track), devices(target)), ([4, 1], []))
+
+    equal(session.call("group_devices", trackId=track, fxFirst=0, fxCount=2),
+          {"rackType": "audio", "index": 0})
+    equal(devices(track), [5])
+    rack = {"trackId": track, "deviceIndex": 0}
+
+    def settings():
+        return session.call("get_effect_rack", **rack)
+
+    equal([row["deviceCount"] for row in settings()["chains"]], [2])
+    equal(session.call("set_effect_rack_mode", **rack, mode=1), None)
+    equal(settings()["modeName"], "series")
+    equal(session.call("set_effect_rack_drywet", **rack, value=0.75), None)
+    equal(settings()["dryWet"], 0.75)
+    equal(session.call("set_effect_rack_volume", **rack, value=0.5), None)
+    equal(settings()["volume"], 0.5)
+    equal(session.call("set_effect_rack_chain_mix", **rack, chain=0, field="pan", value=-0.25), None)
+    equal(settings()["chains"][0]["pan"], -0.25)
+
+    def mappings():
+        return session.call("list_effect_rack_mappings", **rack)
+
+    def macro():
+        return session.call("get_effect_rack_macros", **rack)[0]
+
+    equal(mappings(), [])
+    equal(session.call("add_effect_rack_mapping", **rack, macro=0, chain=0, targetDevice=0,
+                       paramIndex=0, rangeMin=0.25, rangeMax=0.75), 0)
+    mapping = {"index": 0, "macro": 0, "chain": 0, "deviceIndex": 0, "paramIndex": 0,
+               "rangeMin": 0.25, "rangeMax": 0.75, "curve": "lin"}
+    equal(mappings(), [mapping])
+    equal(session.call("set_effect_rack_macro", **rack, macro=0, value=0.5), None)
+    equal((macro()["targets"], macro()["value"]), (1, 0.5))
+    equal(session.call("duplicate_effect_rack_chain", **rack, chain=0), 1)
+    equal([row["deviceCount"] for row in settings()["chains"]], [2, 2])
+    equal(mappings(), [mapping, {**mapping, "index": 1, "chain": 1}])
+    equal(session.call("remove_effect_rack_mapping", **rack, index=0), True)
+    equal(mappings(), [{**mapping, "chain": 1}])
+    equal(session.call("remove_effect_rack_chain", **rack, chain=1), True)
+    equal([row["deviceCount"] for row in settings()["chains"]], [2])
+    equal(mappings(), [])
+    equal(session.call("add_effect_rack_chain", **rack), 1)
+    equal([row["deviceCount"] for row in settings()["chains"]], [2, 0])
+    equal(session.call("undo"), True)
+    equal([row["deviceCount"] for row in settings()["chains"]], [2])
+    result = session.call("ungroup_rack", trackId=track, chain="audio")
+    equal(result["restored"], 2)
+    equal(devices(track), [4, 1])
+    equal(session.call("undo"), True)
+    equal(devices(track), [5])
+    equal(settings()["chains"][0]["pan"], -0.25)
+
+
+def factory_preset_editing(session):
+    warm = "synth/Warm Pad"
+    glass = "synth/Glass Pad"
+    found = [row for row in session.call("list_factory_presets") if row["id"] == warm]
+    equal(found, [{"id": warm, "displayName": "Warm Pad", "isInstrument": True, "builtinKind": 0,
+                   "isMidiEffect": False, "category": "Pads"}])
+    tracks = {row["id"] for row in session.tracks()}
+    equal(session.call("apply_factory_preset", id=warm, targetTrackId=0), "")
+    created = [row for row in session.tracks() if row["id"] not in tracks]
+    equal([(row["type"], row["instrumentKind"]) for row in created], [("instrument", 0)])
+    track = created[0]["id"]
+    args = {"trackId": track, "deviceIndex": -1}
+
+    def preset():
+        return session.call("read_preset_state", **args)
+
+    def parameters():
+        return session.call("get_device_state", device={"track": track, "chain": "instrument"},
+                            raw=True)["parameters"]
+
+    before = preset()
+    warm_parameters = parameters()
+    equal(session.call("apply_factory_preset_in_place", **args, id=glass), "")
+    selected = {"id": glass, "name": "Glass Pad", "modified": False}
+    equal(preset(), selected)
+    glass_parameters = parameters()
+    equal(glass_parameters == warm_parameters, False)
+    equal(session.call("undo"), True)
+    equal(preset(), before)
+    equal(parameters(), warm_parameters)
+    equal(session.call("redo"), True)
+    equal(preset(), selected)
+    equal(parameters(), glass_parameters)
+
+
 CASES = (
     (editing_history, "all", "baseline"),
     (return_sends, "all", "baseline"),
@@ -343,6 +728,15 @@ CASES = (
     (midi_device_chain, "all", "baseline"),
     (section_moves, "all", "baseline"),
     (published_download_metadata, "all", "approved"),
+    (instrument_parameters, "all", "baseline"),
+    (audio_mixer_routing, "all", "approved"),
+    (midi_routes, "all", "approved"),
+    (session_scene_notes, "all", "baseline"),
+    (midi_clip_editing, "all", "baseline"),
+    (automation_lanes, "all", "baseline"),
+    (published_project_readbacks, "all", "approved"),
+    (grouped_effects, "all", "baseline"),
+    (factory_preset_editing, "all", "baseline"),
     (restricted_core, "core", "baseline"),
 )
 
