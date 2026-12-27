@@ -11,12 +11,52 @@ use crate::{Desktop, focused_text};
 const CONTROL: u8 = 255;
 const LOCAL: usize = 0;
 const EDITOR: usize = 1;
+const DETACHED: usize = 2;
+
+pub(crate) struct TypingInput(Vec<(Key, bool)>);
+
+impl TypingInput {
+    pub(crate) fn read(ctx: &Context) -> Option<Self> {
+        if focused_text(ctx).is_some() || eframe::egui::Popup::is_any_open(ctx) {
+            return None;
+        }
+        ctx.input(|input| {
+            if !input.focused
+                || input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::WindowFocused(false) | Event::Ime(_)))
+            {
+                return None;
+            }
+            Some(Self(
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| {
+                        let Event::Key {
+                            key,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } = event
+                        else {
+                            return None;
+                        };
+                        (!pressed || *modifiers == Modifiers::NONE).then_some((*key, *pressed))
+                    })
+                    .collect(),
+            ))
+        })
+    }
+}
 
 pub(super) struct Typing {
     stamp: Option<GraphStamp>,
     armed: Vec<usize>,
     keys: Option<[Key; 17]>,
-    holds: [[Option<u8>; 17]; 2],
+    holds: [[Option<u8>; 17]; 3],
     octave: i8,
     velocity: u8,
 }
@@ -27,7 +67,7 @@ impl Default for Typing {
             stamp: None,
             armed: Vec::new(),
             keys: None,
-            holds: [[None; 17]; 2],
+            holds: [[None; 17]; 3],
             octave: 0,
             velocity: 100,
         }
@@ -37,14 +77,15 @@ impl Default for Typing {
 impl Typing {
     fn bind(
         &mut self,
-        control: &mut Control,
+        mut control: Option<&mut Control>,
         ready: Option<&ndms_session::ProjectSession>,
         keys: [Key; 17],
     ) {
         let target = ready.map(stamp);
         if target != self.stamp || self.keys != Some(keys) {
-            self.release(control, LOCAL);
-            self.release(control, EDITOR);
+            for hand in [LOCAL, EDITOR, DETACHED] {
+                self.release(control.as_deref_mut(), hand);
+            }
             self.keys = Some(keys);
             self.stamp = target;
             self.armed.clear();
@@ -69,11 +110,11 @@ impl Typing {
 
     fn send(
         &self,
-        control: &mut Control,
+        control: Option<&mut Control>,
         pitch: u8,
         down: bool,
     ) -> Result<(), LiveMidiSubmitError> {
-        let Some(graph) = self.stamp else {
+        let (Some(control), Some(graph)) = (control, self.stamp) else {
             return Ok(());
         };
         // Namespace 110 separates physical typing from controller and remote voices.
@@ -113,7 +154,7 @@ impl Typing {
 
     fn key(
         &mut self,
-        control: &mut Control,
+        control: Option<&mut Control>,
         hand: usize,
         step: usize,
         down: bool,
@@ -159,14 +200,24 @@ impl Typing {
         Ok(())
     }
 
-    fn release(&mut self, control: &mut Control, hand: usize) {
+    fn release(&mut self, mut control: Option<&mut Control>, hand: usize) {
         for step in 0..self.holds[hand].len() {
-            let _ = self.key(control, hand, step, false);
+            let _ = self.key(control.as_deref_mut(), hand, step, false);
         }
     }
 }
 
 impl super::Playback {
+    pub(crate) fn keyboard_pitches(&self) -> u128 {
+        self.typing
+            .holds
+            .iter()
+            .flatten()
+            .filter_map(|&pitch| pitch)
+            .filter(|&pitch| pitch != CONTROL)
+            .fold(0, |mask, pitch| mask | (1 << pitch))
+    }
+
     pub(crate) fn keyboard_status(&self) -> Option<String> {
         let keys = self.typing.keys?;
         (!self.typing.armed.is_empty()).then(|| {
@@ -183,39 +234,59 @@ impl super::Playback {
 
 impl Desktop {
     pub(crate) fn typing_input(&mut self, ctx: &Context) {
+        let previous = self.playback.keyboard_pitches();
         let keys = self.settings.current.piano_keys();
-        let ws = self.workspace.as_ref();
-        let available = !self.exit_approved
+        let detached = self
+            .workspace
+            .as_mut()
+            .and_then(|w| w.editor.take_typing_input());
+        let available = self.workspace.is_some()
+            && !self.exit_approved
+            && !self.show_welcome
             && self.modal.is_none()
             && !self.settings.is_open()
             && !self.recording.busy()
-            && self.after_export.is_none()
-            && !self.ime_active
-            && !self.ime_input
-            && focused_text(ctx).is_none()
-            && !eframe::egui::Popup::is_any_open(ctx);
-        let ready = ws.filter(|w| available && self.playback.studio_ready(&w.session));
+            && self.after_export.is_none();
+        let ready = self
+            .workspace
+            .as_ref()
+            .filter(|w| available && self.playback.studio_ready(&w.session));
         let typing = &mut self.playback.typing;
-        let output = self.playback.output.as_mut().map(|output| output.control());
-        let Some(control) = output else {
-            self.playback.typing = Typing::default();
-            self.device_editor.editor_input(ctx, None);
-            return;
-        };
-        typing.bind(control, ready.map(|w| &w.session), keys);
-        let enabled = !typing.armed.is_empty();
+        let mut control = self.playback.output.as_mut().map(|output| output.control());
+        typing.bind(control.as_deref_mut(), ready.map(|w| &w.session), keys);
         let editor = self
             .device_editor
-            .editor_input(ctx, enabled.then_some(&keys));
-        if !enabled {
-            return;
+            .editor_input(ctx, (!typing.armed.is_empty()).then_some(&keys));
+        let local = if available && !self.ime_active && !self.ime_input {
+            TypingInput::read(ctx)
+        } else {
+            None
+        };
+        let detached = detached.filter(|_| available);
+        for (hand, active) in [
+            (LOCAL, local.is_some()),
+            (DETACHED, detached.is_some()),
+            (EDITOR, editor.is_some()),
+        ] {
+            if !active {
+                typing.release(control.as_deref_mut(), hand);
+            }
         }
         let mut submit = |hand, step, down| {
-            if let Err(e) = typing.key(control, hand, step, down) {
+            if let Err(e) = typing.key(control.as_deref_mut(), hand, step, down) {
                 self.playback.error = Some(format!("Keyboard note was dropped. {e}"));
             }
         };
-        if let Some(events) = &editor {
+        for (hand, input) in [(LOCAL, local), (DETACHED, detached)] {
+            if let Some(input) = input {
+                for (key, down) in input.0 {
+                    if let Some(step) = keys.iter().position(|&k| k == key) {
+                        submit(hand, step, down);
+                    }
+                }
+            }
+        }
+        if let Some(events) = editor {
             for event in events {
                 if let Some(step) = keys
                     .iter()
@@ -225,30 +296,8 @@ impl Desktop {
                 }
             }
         }
-        let focused = ctx.input(|input| {
-            if input.focused {
-                for event in &input.events {
-                    if let Event::Key {
-                        key,
-                        pressed,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } = event
-                        && (!pressed || *modifiers == Modifiers::NONE)
-                        && let Some(step) = keys.iter().position(|k| k == key)
-                    {
-                        submit(LOCAL, step, *pressed);
-                    }
-                }
-            }
-            input.focused
-        });
-        if editor.is_none() {
-            typing.release(control, EDITOR);
-        }
-        if !focused {
-            typing.release(control, LOCAL);
+        if previous != self.playback.keyboard_pitches() {
+            ctx.request_repaint();
         }
     }
 }
@@ -281,7 +330,7 @@ mod tests {
         );
         let mut typing = Typing::default();
         typing.bind(
-            &mut control,
+            Some(&mut control),
             Some(&session),
             Preferences::default().piano_keys(),
         );
@@ -300,16 +349,16 @@ mod tests {
     fn local_and_editor_holds_share_pitch_and_do_not_move_the_playhead() {
         let (mut typing, _session, mut control, mut audio) = setup();
         assert_eq!(typing.armed, [1]);
-        typing.key(&mut control, LOCAL, 0, true).unwrap();
-        typing.key(&mut control, EDITOR, 0, true).unwrap();
+        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
+        typing.key(Some(&mut control), EDITOR, 0, true).unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
-        typing.key(&mut control, LOCAL, 14, true).unwrap();
-        typing.key(&mut control, LOCAL, 14, true).unwrap();
+        typing.key(Some(&mut control), LOCAL, 14, true).unwrap();
+        typing.key(Some(&mut control), LOCAL, 14, true).unwrap();
         assert_eq!(typing.octave, 1);
         assert_eq!(typing.holds[LOCAL][0], Some(60));
-        typing.release(&mut control, LOCAL);
+        typing.release(Some(&mut control), LOCAL);
         assert!(peak(&mut audio, 1300) > 1e-3);
-        typing.release(&mut control, EDITOR);
+        typing.release(Some(&mut control), EDITOR);
         assert!(peak(&mut audio, 1300) < 1e-6);
         assert!(!control.snapshot().playing);
         assert_eq!(control.snapshot().position, 0);
@@ -319,26 +368,26 @@ mod tests {
     fn rebind_focus_loss_and_full_release_queue_cannot_strand_notes() {
         let (mut typing, session, mut control, mut audio) = setup();
         let mut keys = typing.keys.unwrap();
-        typing.key(&mut control, EDITOR, 12, true).unwrap();
+        typing.key(Some(&mut control), EDITOR, 12, true).unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
         keys[12] = Key::R;
-        typing.bind(&mut control, Some(&session), keys);
+        typing.bind(Some(&mut control), Some(&session), keys);
         assert!(peak(&mut audio, 1300) < 1e-6);
         for _ in 0..20 {
             for step in [13, 15] {
-                typing.key(&mut control, LOCAL, step, true).unwrap();
-                typing.key(&mut control, LOCAL, step, false).unwrap();
+                typing.key(Some(&mut control), LOCAL, step, true).unwrap();
+                typing.key(Some(&mut control), LOCAL, step, false).unwrap();
             }
         }
         assert_eq!((typing.octave, typing.velocity), (-4, 1));
         for _ in 0..20 {
             for step in [14, 16] {
-                typing.key(&mut control, LOCAL, step, true).unwrap();
-                typing.key(&mut control, LOCAL, step, false).unwrap();
+                typing.key(Some(&mut control), LOCAL, step, true).unwrap();
+                typing.key(Some(&mut control), LOCAL, step, false).unwrap();
             }
         }
         assert_eq!((typing.octave, typing.velocity), (4, 127));
-        typing.key(&mut control, LOCAL, 3, true).unwrap();
+        typing.key(Some(&mut control), LOCAL, 3, true).unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
         let filler = LiveMidiEvent::new(MidiEvent {
             frame_offset: 0,
@@ -353,7 +402,7 @@ mod tests {
         control
             .enqueue_live_midi(stamp(&session), &vec![filler; LIVE_MIDI_CAPACITY])
             .unwrap();
-        typing.bind(&mut control, None, keys);
+        typing.bind(Some(&mut control), None, keys);
         assert!(typing.armed.is_empty());
         assert_eq!(peak(&mut audio, 1), 0.);
         assert_eq!(control.live_midi_stats().stale_batches, 1);

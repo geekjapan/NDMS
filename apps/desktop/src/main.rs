@@ -34,7 +34,7 @@ use ndms_history::{HistoryIndex, RecoveryInfo, RecoverySession, RecoveryStore};
 use ndms_mcp::{McpServer, Toolsets, TransportCommand, TransportView};
 use ndms_project::ProjectDocument;
 use ndms_scripts::ScriptTransport;
-use ndms_session::{Command, ProjectSession, TrackId, TrackKind};
+use ndms_session::{Command, ProjectSession, TrackId};
 
 use arrangement::Arrangement;
 use playback::{Devices, GraphChange, Playback, RoutingEdit};
@@ -75,6 +75,8 @@ struct Workspace {
     assets: Assets,
     arrangement: Arrangement,
     editor: editor::Editor,
+    known_instruments:
+        std::collections::HashSet<(ndms_session::DeviceId, arrangement::add_track::Instrument)>,
 }
 
 impl Workspace {
@@ -86,8 +88,10 @@ impl Workspace {
         if let Some(track) = song.tracks.first() {
             arrangement.select(track.id);
         }
+        let known_instruments = arrangement::add_track::instrument_devices(&session).collect();
         Self {
             session,
+            known_instruments,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             working_copy: None,
             song,
@@ -222,7 +226,7 @@ enum Action {
     Seek(f64),
     Undo,
     Redo,
-    AddTrack,
+    AddTrack(ndms_session::Stamp, arrangement::add_track::AddTrack),
     Commands(Vec<Command>),
     PanelCommands(ndms_session::Stamp, Vec<Command>),
     ReenableAutomation,
@@ -881,6 +885,13 @@ impl Desktop {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
+        let generation = workspace.session.stamp().generation;
+        arrangement::add_track::remember(
+            &mut self.settings.current.recent_instruments,
+            &mut workspace.known_instruments,
+            &workspace.session,
+            |id| self.device_editor.approved_instrument_name(generation, id),
+        );
         workspace.assets.refresh(workspace.session.document(), ctx);
         workspace.refresh();
         self.device_editor.prune_compare(&workspace.session);
@@ -1334,7 +1345,7 @@ impl Desktop {
                     | Action::Seek(_)
                     | Action::Undo
                     | Action::Redo
-                    | Action::AddTrack
+                    | Action::AddTrack(..)
                     | Action::ImportAudio
                     | Action::ImportMosaic
                     | Action::ImportAt { .. }
@@ -1564,20 +1575,30 @@ impl Desktop {
                     self.edit(ctx, |session| session.redo(session.stamp()));
                 }
             }
-            Action::AddTrack => {
+            Action::AddTrack(stamp, add) => {
                 let Some(workspace) = &self.workspace else {
                     return;
                 };
-                let position = workspace.song.tracks.len();
-                let command = Command::CreateTrack {
-                    kind: TrackKind::Audio,
-                    name: format!("Audio {}", position + 1),
+                if workspace.session.stamp() != stamp {
+                    self.status("The project changed before the track could be added.");
+                    return;
+                }
+                let result = arrangement::add_track::commands(&workspace.session, add, |id| {
+                    self.device_editor
+                        .approved_instrument_name(stamp.generation, id)
+                });
+                let (track, commands) = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.error("Could not add track", error);
+                        return;
+                    }
                 };
-                self.edit(ctx, |session| session.apply(session.stamp(), &[command]));
+                self.edit(ctx, |session| session.apply(stamp, &commands));
                 if let Some(workspace) = &mut self.workspace
-                    && let Some(track) = workspace.session.track_id(position)
+                    && workspace.session.track_index(track).is_some()
                 {
-                    workspace.arrangement.select(track);
+                    workspace.arrangement.select_added_track(track);
                 }
             }
             Action::Commands(commands) => {

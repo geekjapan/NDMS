@@ -1,23 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{cpal_audio, silent, *};
+use super::{silent, *};
 
-pub(crate) use cpal_audio::enumerate;
+#[cfg(target_os = "macos")]
+use super::core_audio as native;
+#[cfg(target_os = "linux")]
+use super::cpal_audio as native;
+pub(crate) use native::enumerate;
 
 pub(crate) enum Device {
-    Native(Box<cpal_audio::Device>),
+    Native(Box<native::Device>),
     Silent,
 }
 
 pub(crate) enum Stream {
-    Native(cpal_audio::Stream),
+    Native(native::Stream),
     Silent(silent::Clock),
 }
 
 impl Device {
     pub(crate) fn prepare(settings: &OutputSettings) -> Result<(Self, OutputConfig), IoError> {
-        let (device, config) = cpal_audio::Device::prepare(settings)?;
+        let (device, config) = native::Device::prepare(settings)?;
         Ok((Self::Native(Box::new(device)), config))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn validate_prepared(&self, config: &OutputConfig) -> Result<(), IoError> {
+        match self {
+            Self::Native(device) => device.validate_prepared(config),
+            Self::Silent => Ok(()),
+        }
     }
 
     pub(crate) fn start(
@@ -49,6 +61,7 @@ impl Stream {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn fallback(
     settings: &OutputSettings,
     negotiated: Result<OutputNegotiation, IoError>,
@@ -61,7 +74,7 @@ pub(super) fn fallback(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn only_a_missing_automatic_output_gets_a_silent_clock() {
     let automatic = OutputSettings::default();

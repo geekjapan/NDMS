@@ -160,6 +160,85 @@ fn tails_reproducible_at_reset_and_resume_after_silence() {
     }
 }
 
+const TAIL_DELAY: Overrides<'static> =
+    &[(4, 2.0 / 7.0), (6, 0.75), (10, 0.0), (12, 1.0), (23, 1.0)];
+const TAIL_REVERB: Overrides<'static> = &[(0, 0.63), (2, 1.0), (9, 0.0), (12, 1.0), (17, 0.0)];
+const TAIL_CAPTURE_FRAMES: usize = 196_608;
+
+#[test]
+fn short_impulse_keeps_delay_and_reverb_tails_until_native_silence() {
+    const WINDOW: usize = 8_000;
+    // Nota ea4778c2, delay/native_oracle.cpp, 16 kHz, 196608 frames, scenario 0.
+    let cases: [(u32, Overrides<'_>, &[f64], usize); 2] = [
+        (
+            3,
+            TAIL_DELAY,
+            &[
+                4.0745015e-3,
+                3.8198452e-3,
+                2.1486629e-3,
+                1.2086229e-3,
+                6.7985037e-4,
+                3.8241583e-4,
+                2.1510891e-4,
+                1.2099876e-4,
+                6.8061802e-5,
+                3.8284763e-5,
+                2.1535180e-5,
+                1.2113539e-5,
+                6.8138659e-6,
+                3.8327995e-6,
+                2.1559498e-6,
+                1.2127218e-6,
+                6.8215602e-7,
+                3.8371274e-7,
+                2.1583842e-7,
+                1.2140910e-7,
+                6.8292619e-8,
+                3.8414596e-8,
+            ],
+            172_473,
+        ),
+        (
+            2,
+            TAIL_REVERB,
+            &[
+                1.7453308e-3,
+                5.7702403e-4,
+                1.2166447e-4,
+                2.8757547e-5,
+                7.0517961e-6,
+                1.8876601e-6,
+                4.7793350e-7,
+                1.3144688e-7,
+                1.2215683e-8,
+            ],
+            64_383,
+        ),
+    ];
+    for (kind, changes, native_rms, last_nonzero) in cases {
+        let output = render(&mut effect(kind, 16_000, changes), TAIL_CAPTURE_FRAMES, 0);
+        for (window, &expected) in native_rms.iter().enumerate() {
+            let start = window * WINDOW;
+            let energy = output[start..start + WINDOW]
+                .iter()
+                .flatten()
+                .map(|&sample| f64::from(sample).powi(2))
+                .sum::<f64>();
+            let actual = (energy / (2 * WINDOW) as f64).sqrt();
+            assert!(
+                (actual / expected - 1.0).abs() < 0.0002,
+                "kind {kind}, tail window {start}: RMS {actual:e} vs {expected:e}"
+            );
+        }
+        assert_eq!(
+            output.iter().rposition(|&frame| frame != [0.0; 2]),
+            Some(last_nonzero),
+            "kind {kind}, last nonzero decay frame"
+        );
+    }
+}
+
 #[test]
 fn legacy_short_parameter_states_keep_appended_defaults() {
     for kind in [2, 3] {
@@ -288,6 +367,8 @@ fn compares_to_pinned_native_device() {
         std::env::var_os("NDMS_DELAY_ORACLE").expect("set path to the native Nota oracle");
     type OracleCase<'a> = (u32, u32, usize, u8, Overrides<'a>);
     let cases: &[OracleCase<'_>] = &[
+        (3, 16_000, TAIL_CAPTURE_FRAMES, 0, TAIL_DELAY),
+        (2, 16_000, TAIL_CAPTURE_FRAMES, 0, TAIL_REVERB),
         (3, 48_000, 131_072, 2, &[]),
         (
             3,

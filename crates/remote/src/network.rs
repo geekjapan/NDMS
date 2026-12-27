@@ -177,6 +177,8 @@ async fn connect(service: Service, mut socket: WebSocket) {
     let (state, mut snapshot) = watch::channel(Arc::new(crate::snapshot::Wire::default()));
     let (close, mut closed) = watch::channel(None);
     let mut sent_clips = None;
+    let mut sent_macro_frame = None;
+    let mut macro_seq = 0;
     let connection = {
         let mut core = lock(&service.core);
         if core.connections.len() >= MAX_CONNECTIONS {
@@ -232,6 +234,16 @@ async fn connect(service: Service, mut socket: WebSocket) {
                         close_connection(&service, connection);
                         return;
                     }
+                }
+                if packets.macro_frame != sent_macro_frame {
+                    if let Some(frame) = &packets.macro_frame {
+                        if !send_json(&mut socket, frame.packet(macro_seq)).await {
+                            close_connection(&service, connection);
+                            return;
+                        }
+                        macro_seq += 1;
+                    }
+                    sent_macro_frame.clone_from(&packets.macro_frame);
                 }
                 if packets.clips != sent_clips {
                     if let Some(clips) = &packets.clips {

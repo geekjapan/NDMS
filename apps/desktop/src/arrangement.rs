@@ -14,6 +14,10 @@ use crate::song::{Assets, Clip, ClipContent, Song, Track};
 use crate::theme::*;
 use serde_json::Value;
 
+pub(crate) mod add_track;
+
+use add_track::{AddTrack, TrackMenu};
+
 const HEADER: f32 = 204.0;
 const OVERVIEW: f32 = 31.0;
 const RULER: f32 = 28.0;
@@ -41,6 +45,7 @@ pub struct Arrangement {
     pub follow: bool,
     pub selection: Option<Selection>,
     removed_track_selection: Option<TrackId>,
+    reveal_track: Option<TrackId>,
     initial_view: bool,
     selected_clip: Option<ClipId>,
     drag: Option<ClipDrag>,
@@ -65,6 +70,7 @@ impl Default for Arrangement {
             follow: false,
             selection: None,
             removed_track_selection: None,
+            reveal_track: None,
             initial_view: true,
             selected_clip: None,
             drag: None,
@@ -111,6 +117,7 @@ pub struct ArrangementInput {
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
     pub consolidate: bool,
+    pub(crate) add_track: Option<AddTrack>,
     pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
 }
 
@@ -130,6 +137,11 @@ impl Arrangement {
         self.additional.clear();
         self.time_range = None;
         self.pending_unique = None;
+    }
+
+    pub(crate) fn select_added_track(&mut self, track: TrackId) {
+        self.select(track);
+        self.reveal_track = Some(track);
     }
 
     fn selected_scope<'a>(&self, session: &ProjectSession, song: &'a Song) -> Vec<ClipTarget<'a>> {
@@ -557,9 +569,10 @@ impl Arrangement {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        position: f64,
-        playing: bool,
+        transport: (f64, bool),
+        track_menu: TrackMenu<'_>,
     ) -> ArrangementInput {
+        let (position, playing) = transport;
         let mut result = ArrangementInput::default();
         self.playhead = position;
         self.sync_selection(session, song);
@@ -690,13 +703,20 @@ impl Arrangement {
             .id_salt("arrangement-tracks")
             .auto_shrink([false, false])
             .show_rows(ui, ROW, song.tracks.len(), |ui, range| {
+                if let Some(track) = self.reveal_track.take()
+                    && let Some(index) = song.tracks.iter().position(|row| row.id == track)
+                {
+                    let top = ui.cursor().top() + (index as f32 - range.start as f32) * ROW;
+                    let row = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(1.0, ROW));
+                    ui.scroll_to_rect(row, None);
+                }
                 for index in range {
                     let track = &song.tracks[index];
                     let (row, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
                     let header = Rect::from_min_max(row.min, pos2(origin, row.bottom()));
                     let lane = Rect::from_min_max(pos2(origin, row.top()), row.max);
-                    self.track_header(ui, header, track, session, &mut result.commands);
+                    self.track_header(ui, header, track, session, track_menu, &mut result);
                     let painter = ui.painter().with_clip_rect(lane);
                     painter.hline(lane.x_range(), lane.bottom() - 0.5, Stroke::new(1.0, LINE));
                     if index % 2 == 1 {
@@ -876,6 +896,19 @@ impl Arrangement {
                     }
                 }
             });
+        let last_row =
+            scroll.inner_rect.top() + ROW * song.tracks.len() as f32 - scroll.state.offset.y;
+        let below_tracks = Rect::from_min_max(
+            pos2(
+                scroll.inner_rect.left(),
+                last_row.max(scroll.inner_rect.top()),
+            ),
+            scroll.inner_rect.max,
+        );
+        if below_tracks.is_positive() {
+            ui.interact(below_tracks, ui.id().with("empty-tracks"), Sense::click())
+                .context_menu(|ui| track_menu.items(ui, None, &mut result.add_track));
+        }
         if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
             self.drag = None;
         }
@@ -1007,15 +1040,17 @@ impl Arrangement {
         rect: Rect,
         track: &Track,
         session: &ProjectSession,
-        commands: &mut Vec<Command>,
+        track_menu: TrackMenu<'_>,
+        result: &mut ArrangementInput,
     ) {
+        let commands = &mut result.commands;
         let selected = self
             .selection
             .is_some_and(|selection| selection.track == track.id);
         let target = Rect::from_min_max(rect.min, pos2(rect.right() - 62.0, rect.bottom()));
         let response = ui.interact(
             target,
-            ui.id().with(("track-header", track.number)),
+            ui.id().with(("track-header", track.id)),
             Sense::click(),
         );
         response.widget_info(|| {
@@ -1024,6 +1059,7 @@ impl Arrangement {
         if response.clicked() {
             self.select(track.id);
         }
+        response.context_menu(|ui| track_menu.button(ui, Some(track.id), &mut result.add_track));
         let fill = if selected || response.hovered() {
             SELECTED
         } else {
@@ -2503,7 +2539,17 @@ mod tests {
                         }
                         assert!(
                             arrangement
-                                .show(ui, &session, &song, &assets, 2.0, true)
+                                .show(
+                                    ui,
+                                    &session,
+                                    &song,
+                                    &assets,
+                                    (2.0, true),
+                                    crate::arrangement::add_track::TrackMenu {
+                                        language: crate::settings::Language::English,
+                                        recent: &[],
+                                    },
+                                )
                                 .commands
                                 .is_empty()
                         );

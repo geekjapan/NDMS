@@ -3,17 +3,21 @@
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub mod asio;
 pub mod asio_format;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod audio_with_silent;
 mod audition;
 #[cfg(target_os = "macos")]
 mod core_audio;
 #[cfg(not(target_os = "macos"))]
 mod cpal_audio;
 mod input;
-#[cfg(target_os = "linux")]
-mod linux_audio;
 mod midi;
 mod monitor;
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
 mod silent;
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod wasapi;
@@ -28,19 +32,17 @@ use monitor::{MonitorControl, MonitorEndpoint};
 
 #[cfg(all(windows, target_pointer_width = "64"))]
 use asio as audio;
-#[cfg(target_os = "macos")]
-use core_audio as audio;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use audio_with_silent as audio;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 )))]
 use cpal_audio as audio;
-#[cfg(target_os = "linux")]
-use linux_audio as audio;
 pub use midi::*;
 
-use ndms_engine::{RenderError, Renderer};
+use ndms_engine::{RenderError, Renderer, StereoMaster};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp};
 use serde::{Deserialize, Serialize};
@@ -392,7 +394,17 @@ impl OutputNegotiation {
         mix: Option<OutputMix>,
     ) -> Result<Output, IoError> {
         self.validate_prepared(&renderer)?;
-        self.start(renderer, stamp, mix)
+        self.start(renderer, stamp, mix, None)
+    }
+
+    pub fn open_prepared_with_stereo(
+        self,
+        renderer: Renderer,
+        stamp: GraphStamp,
+        stereo: StereoMaster,
+    ) -> Result<Output, IoError> {
+        self.validate_prepared(&renderer)?;
+        self.start(renderer, stamp, None, Some(stereo))
     }
 
     fn validate_prepared(&self, renderer: &Renderer) -> Result<(), IoError> {
@@ -407,11 +419,13 @@ impl OutputNegotiation {
         renderer: Renderer,
         stamp: GraphStamp,
         mix: Option<OutputMix>,
+        stereo: Option<StereoMaster>,
     ) -> Result<Output, IoError> {
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());
         let (monitor, audition, mut monitor_endpoint) = monitor::connect();
         monitor_endpoint.mix = mix;
+        monitor_endpoint.stereo = stereo;
         let (stream, config) = self.device.start(
             self.config,
             endpoint,
@@ -444,7 +458,7 @@ impl Output {
     pub fn negotiate_playback(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
         let negotiated = Self::negotiate(settings);
         #[cfg(target_os = "linux")]
-        return linux_audio::fallback(settings, negotiated);
+        return audio::fallback(settings, negotiated);
         #[cfg(not(target_os = "linux"))]
         negotiated
     }
@@ -484,10 +498,20 @@ impl Output {
         renderer: Renderer,
         stamp: GraphStamp,
     ) -> Result<OutputConfig, IoError> {
+        self.reconnect_prepared_with_stereo(negotiation, renderer, stamp, None)
+    }
+
+    pub fn reconnect_prepared_with_stereo(
+        &mut self,
+        negotiation: OutputNegotiation,
+        renderer: Renderer,
+        stamp: GraphStamp,
+        stereo: Option<StereoMaster>,
+    ) -> Result<OutputConfig, IoError> {
         negotiation.validate_prepared(&renderer)?;
         self.control.stop();
         drop(self.stream.take());
-        match negotiation.start(renderer, stamp, None) {
+        match negotiation.start(renderer, stamp, None, stereo) {
             Ok(replacement) => {
                 *self = replacement;
                 Ok(self.config.clone())
@@ -673,7 +697,13 @@ fn write_output<T: Copy>(
     monitor.refresh();
     let audition = monitor.audition.refresh();
     let convert = |sample| convert(normalized(sample));
-    if config.cue_pair.is_some() || audition || monitor.active.is_some() || monitor.mix.is_some() {
+    let stereo = monitor.stereo.as_ref().filter(|stereo| stereo.is_enabled());
+    if config.cue_pair.is_some()
+        || audition
+        || monitor.active.is_some()
+        || monitor.mix.is_some()
+        || stereo.is_some()
+    {
         let mix_main = |_, _, _, frames: &mut [[f32; 2]]| {
             if let Some(active) = &mut monitor.active {
                 active.sink.mix(active.generation, frames, active.gain);
@@ -683,6 +713,9 @@ fn write_output<T: Copy>(
             }
             if let Some(mix) = &mut monitor.mix {
                 mix(frames);
+            }
+            if let Some(stereo) = stereo {
+                stereo.observe(frames, config.sample_rate);
             }
         };
         if let Some(cue) = config.cue_pair {
@@ -819,6 +852,67 @@ mod tests {
         assert_eq!(&output[6 * 641..], &[0.0, 0.0]);
         assert_eq!(control.snapshot().position, 641);
         assert_eq!(control.snapshot().peak, [0.0; 2]);
+    }
+
+    #[test]
+    fn stereo_master_reads_the_final_main_mix_and_waits_for_fresh_audio_when_reopened() {
+        let mut renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+        let gate = ndms_engine::StereoMeasureGate::default();
+        let master = StereoMaster::with_gate(gate.clone());
+        let stereo = renderer
+            .observe_stereo_with_gate(Some(master.clone()), Some(gate.clone()))
+            .unwrap();
+        let (_control, mut endpoint) = ndms_realtime::connect(
+            renderer,
+            GraphStamp {
+                generation: 1,
+                revision: 0,
+            },
+        );
+        let (_, _, mut monitor) = monitor::connect();
+        monitor.mix = Some(Box::new(|main| main.fill([0.75, -0.25])));
+        monitor.stereo = Some(master);
+        let counters = Counters::default();
+        let config = OutputConfig {
+            device_id: "test".into(),
+            device_name: "test".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            pair: ChannelPair::default(),
+            cue_pair: None,
+            buffer_frames: None,
+            latency_frames: None,
+            sample_format: "f32".into(),
+        };
+        let mut process = || {
+            let mut output = [0.0; 1024];
+            write_output(
+                &mut endpoint,
+                &mut output,
+                &config,
+                &counters,
+                &mut monitor,
+                |v| v,
+            );
+            assert_eq!(&output[..2], &[0.75, -0.25]);
+        };
+        process();
+        assert!(stereo.measure(ndms_engine::NodeId::Master).is_none());
+        gate.set_enabled(true);
+        process();
+        let measurement = stereo.measure(ndms_engine::NodeId::Master).unwrap();
+        assert!(measurement.correlation < -0.999);
+        assert!(measurement.balance < -0.5);
+        assert!(measurement.level_db > -30.0);
+        gate.set_enabled(false);
+        process();
+        gate.set_enabled(true);
+        assert!(stereo.measure(ndms_engine::NodeId::Master).is_none());
+        process();
+        assert_eq!(
+            stereo.measure(ndms_engine::NodeId::Master),
+            Some(measurement)
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+base64 = "0.22"
 eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "x11", "wayland"] }
 ndms-assistant = { path = "../../crates/assistant" }
 ndms-analysis = { path = "../../crates/analysis", features = ["onnx"] }

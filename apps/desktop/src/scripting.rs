@@ -49,6 +49,7 @@ pub(crate) struct ScriptAction {
 enum Intent {
     New,
     Edit(usize),
+    Import(PathBuf),
     ReviewMcpDraft,
     DiscardMcpDraft,
     DiscardDraft,
@@ -456,6 +457,16 @@ impl ScriptPanel {
                 .clicked()
             {
                 intent = Some(Intent::New);
+            }
+            if ui
+                .add_enabled(!busy, theme::quiet_button("Import .notatool…"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import a Nota tool")
+                    .add_filter("Nota tool", &["notatool"])
+                    .pick_file()
+            {
+                intent = Some(Intent::Import(path));
             }
             if let Some(notice) = self.authoring_notice {
                 ui.colored_label(theme::GREEN, notice);
@@ -906,6 +917,7 @@ impl ScriptPanel {
         match intent {
             Intent::New
             | Intent::Edit(_)
+            | Intent::Import(_)
             | Intent::ReviewMcpDraft
             | Intent::DiscardMcpDraft
             | Intent::DiscardDraft

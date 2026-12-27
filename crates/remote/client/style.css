@@ -96,6 +96,7 @@ button.note.lit:not(.held) { opacity: .74; }
 .keys-chord span { font-size: .8rem; }
 .keys-play button.held, .keys-play button:not(:disabled):active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .keys-hint { margin-top: .45rem; font-size: .8rem; color: var(--muted); }
+.macro-display { display: block; width: 100%; height: auto; margin: .65rem 0; padding: .4rem; background: #101410; border: 1px solid var(--border); border-radius: var(--radius-field); }
 .mix-row, .macro-row, .scene-row { display: grid; align-items: center; grid-template-columns: minmax(6rem, 1fr) minmax(6rem, 1fr); column-gap: .5rem; row-gap: .2rem; border-top: 1px solid var(--border); padding: .5rem 0; }
 .mix-row strong { grid-column: 1 / -1; overflow-wrap: anywhere; }
 .mix-row label, .macro-row label { display: flex; gap: .5rem; align-items: center; }

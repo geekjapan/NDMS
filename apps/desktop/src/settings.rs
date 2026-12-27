@@ -314,6 +314,13 @@ impl Language {
             "Re-enable automation" => "オートメーションを再有効化",
             "Beat" => "拍",
             "Add track" => "トラックを追加",
+            "+ Instrument" => "+ 楽器",
+            "+ Audio" => "+ オーディオ",
+            "+ Return" => "+ リターン",
+            "Instrument" => "楽器",
+            "Audio" => "オーディオ",
+            "Return" => "リターン",
+            "Recent" => "最近追加した楽器",
             "Follow" => "追従",
             "Fit" => "全体表示",
             "Fit project to timeline" => "タイムラインにプロジェクト全体を表示",
@@ -495,6 +502,7 @@ pub struct Preferences {
     pub stream_wav: bool,
     pub lookahead: bool,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
+    pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
 }
 
@@ -880,6 +888,7 @@ impl Settings {
         if apply {
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
+                recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()
             };
         } else if cancel || modal.should_close() {

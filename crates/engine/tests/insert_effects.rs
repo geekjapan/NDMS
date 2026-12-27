@@ -439,3 +439,127 @@ fn rack_child_automation_changes_the_pcm_and_reports_the_applied_value() {
     engine.seek(0);
     assert_eq!(engine.applied_rack_parameter(effect, (0, 1), 8), None);
 }
+
+#[test]
+fn fft_inserts_keep_native_peaks_and_compensation_at_64_128_and_512_frames() {
+    const FRAMES: usize = 8192;
+    const PULSE: usize = 2051;
+    const CENTER_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut source = vec![[0.0; 2]; FRAMES];
+    let mut key = source.clone();
+    let mut dry = source.clone();
+    // The silent preroll covers the arrangement clip's automatic edge fade.
+    for i in 256..4096 {
+        source[i] = [
+            ((i * 17 % 73) as f32 - 36.0) / 2048.0,
+            ((i * 13 % 51) as f32 - 25.0) / 2048.0,
+        ];
+        if i == PULSE {
+            source[i] = [0.5, -0.375];
+        }
+        key[i] = [
+            source[i][0] + ((i * 15 % 61) as f32 - 30.0) / 4096.0,
+            source[i][1] + ((i * 9 % 47) as f32 - 23.0) / 4096.0,
+        ];
+    }
+    dry[PULSE][1] = -0.75;
+    let oracle = std::env::var_os("NDMS_P18_NATIVE_PCM").map(std::path::PathBuf::from);
+    // Nota ea4778c2, acceptance/native.cpp, plus the dry route delayed by the device latency.
+    for (kind, latency, left_peak, expected_left, native_right_at_dry, tolerance) in [
+        (27, 1024, 3076, -0.259_214_04, -0.097_505_29, 2e-6),
+        (29, 2048, 4099, 0.387_958_2, -0.3046377, 4e-5),
+    ] {
+        let mut device = json!({"builtinKind":kind});
+        if kind == 29 {
+            device["sidechainSource"] = json!(1);
+            device["sidechainTapPre"] = json!(true);
+        }
+        let (_dir, doc) = bundle(
+            json!({
+                "formatVersion":39,
+                "mixer":{"panLaw":"balance","panLawLegacy":true},
+                "tracks":[
+                    {"audioClips":[{"sample":"samples/program.wav"}],"devices":[device]},
+                    {"audioClips":[{"sample":"samples/key.wav"}],"mainOutput":-1},
+                    {"audioClips":[{"sample":"samples/dry.wav"}]}
+                ]
+            }),
+            &[
+                ("program.wav", &source),
+                ("key.wav", &key),
+                ("dry.wav", &dry),
+            ],
+        );
+        let right_peak = PULSE + latency;
+        let native = oracle.as_ref().map(|dir| {
+            let bytes = fs::read(dir.join(format!("{kind}.pcm"))).unwrap();
+            assert_eq!(bytes.len(), 8 * FRAMES);
+            bytes
+                .chunks_exact(4)
+                .enumerate()
+                .map(|(i, raw)| {
+                    let sample = f32::from_le_bytes(raw.try_into().unwrap());
+                    assert!(sample.is_finite(), "kind {kind}, native sample {i}");
+                    if i == 2 * right_peak + 1 {
+                        sample * CENTER_GAIN + dry[PULSE][1] * CENTER_GAIN
+                    } else {
+                        sample * CENTER_GAIN
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut expected = None;
+        for size in [64, 128, 512] {
+            let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+            assert_eq!(renderer.main_latency(), latency, "kind {kind}");
+            let mut pcm = vec![[f32::NAN; 2]; FRAMES];
+            for block in pcm.chunks_mut(size) {
+                renderer.process(block);
+            }
+            assert!(!renderer.faulted(), "kind {kind}, block {size}");
+            assert!(
+                pcm.iter().flatten().all(|sample| sample.is_finite()),
+                "kind {kind}, block {size}"
+            );
+            let peaks = [0, 1].map(|channel| {
+                (0..FRAMES)
+                    .max_by(|&a, &b| pcm[a][channel].abs().total_cmp(&pcm[b][channel].abs()))
+                    .unwrap()
+            });
+            assert_eq!(peaks, [left_peak, right_peak], "kind {kind}, block {size}");
+            for (actual, reference) in [
+                (pcm[left_peak][0], expected_left * CENTER_GAIN),
+                (
+                    pcm[right_peak][1],
+                    native_right_at_dry * CENTER_GAIN + dry[PULSE][1] * CENTER_GAIN,
+                ),
+            ] {
+                assert!(
+                    (actual - reference).abs() <= tolerance,
+                    "kind {kind}, block {size}: peak {actual} vs {reference}"
+                );
+            }
+            if let Some(native) = &native {
+                let error = pcm
+                    .iter()
+                    .flatten()
+                    .zip(native)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                eprintln!("kind {kind}, block {size}: native max absolute error {error:e}");
+                assert!(
+                    error <= tolerance,
+                    "kind {kind}, block {size}: native PCM error {error:e}"
+                );
+            }
+            if let Some(reference) = &expected {
+                assert!(
+                    &pcm == reference,
+                    "kind {kind}, block {size}: PCM changed with partitioning"
+                );
+            } else {
+                expected = Some(pcm);
+            }
+        }
+    }
+}

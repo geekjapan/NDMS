@@ -5,6 +5,9 @@
 use ndms_session::{Command, DeviceId, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::{Value, json};
 
+mod display;
+pub(crate) use display::MacroFrame;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlBinding {
     DeviceParameter {
@@ -167,7 +170,7 @@ impl Cursor {
 
     pub(crate) fn macros(self, tracks: &Catalog, track: Option<TrackId>, paged: bool) -> Value {
         let Some(controls) = tracks.on_track(track) else {
-            return json!({"t":"mac","id":track,"di":0,"devs":[],"pg":0,"pgs":[],"k":[]});
+            return json!({"t":"mac","id":track.map_or(json!(0), |id| json!(id)),"di":0,"devs":[],"pg":0,"pgs":[],"k":[]});
         };
         let current = self.valid(controls);
         let page = current.page(controls);
@@ -210,6 +213,21 @@ impl Cursor {
             );
         }
         packet
+    }
+
+    pub(crate) fn display(
+        self,
+        tracks: &Catalog,
+        track: Option<TrackId>,
+        generation: u64,
+    ) -> MacroFrame {
+        let controls = tracks.on_track(track);
+        let current = controls.map_or(Self::default(), |controls| self.valid(controls));
+        let page = controls.and_then(|controls| {
+            let device = controls.devices.get(current.device)?;
+            Some((device.name.as_str(), device.pages.get(current.page)?))
+        });
+        MacroFrame::new(track, generation, current, page)
     }
 
     pub(crate) fn knob(

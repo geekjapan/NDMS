@@ -320,6 +320,52 @@ fn p05_07_project_replacement_rejects_stale_commands_and_previews() {
 }
 
 #[test]
+fn reserved_creation_places_a_row_without_normalizing_existing_returns() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "tracks":[
+            {"type":0,"name":"A","mainOutput":2},
+            {"type":2,"name":"R","returnIndex":0},
+            {"type":0,"name":"B","midiFromTracks":[0]}
+        ]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let before = get(&session).clone();
+    let reservation = session.reserve_track();
+    let position = Command::PlaceReservedTrack {
+        reservation,
+        index: 1,
+    };
+    assert!(
+        session
+            .apply(session.stamp(), std::slice::from_ref(&position))
+            .is_err()
+    );
+    assert!(serde_json::to_value(&position).is_err());
+    apply(
+        &mut session,
+        &[
+            Command::CreateReservedTrack {
+                reservation,
+                kind: TrackKind::Audio,
+                name: "New".into(),
+            },
+            position.clone(),
+        ],
+    );
+    let rows = &get(&session)["tracks"];
+    assert_eq!(session.track_id(1), Some(reservation.id()));
+    assert_eq!(rows[2]["name"], "R");
+    assert_eq!(rows[0]["mainOutput"], 3);
+    assert_eq!(rows[3]["midiFromTracks"], json!([0]));
+    assert!(matches!(
+        session.apply(session.stamp(), &[position]),
+        Err(SessionError::Stale { .. })
+    ));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &before);
+}
+
+#[test]
 fn move_track_indexes_regular_tracks_and_keeps_return_order_and_routing() {
     let document = ProjectDocument::new()
         .with_manifest(json!({

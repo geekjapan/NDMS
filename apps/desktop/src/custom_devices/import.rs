@@ -2,7 +2,26 @@
 
 use std::path::Path;
 
+use ndms_custom::Kind;
+
 use super::bundle::{SOURCE_LIMIT, open_regular, read_bounded};
+
+mod package;
+pub(crate) use package::DraftFile;
+
+pub(crate) fn draft(path: &Path, expected: Kind) -> Result<DraftFile, String> {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("notadevice"))
+    {
+        return package::read(path, expected);
+    }
+    Ok(DraftFile {
+        source: source(path)?,
+        samples: Vec::new(),
+    })
+}
 
 pub(crate) fn source(path: &Path) -> Result<String, String> {
     if !path

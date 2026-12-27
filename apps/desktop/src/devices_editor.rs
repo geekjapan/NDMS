@@ -909,7 +909,24 @@ fn track_name(track: &Value, index: usize) -> String {
         .unwrap_or_else(|| format!("Track {}", index + 1))
 }
 
-fn device_name(slug: &str) -> String {
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+impl DeviceEditor {
+    pub(crate) fn approved_instrument_name(
+        &self,
+        _generation: u64,
+        _id: ndms_session::PluginId,
+    ) -> Option<String> {
+        None
+    }
+}
+
+pub(crate) fn device_name(slug: &str) -> String {
     slug.split('-')
         .map(|part| match part {
             "eq" => "EQ".to_owned(),

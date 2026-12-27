@@ -645,6 +645,115 @@ fn persisted_parameter_prefixes_and_invalid_states() {
 }
 
 #[test]
+fn overloaded_saturation_matches_pinned_native_response() {
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 128;
+    const OFFSETS: [usize; 8] = [127, 128, 513, 2047, 4096, 6143, 6144, 7019];
+    type Case = (u32, &'static [(usize, f32)], f32, [Frame; OFFSETS.len()]);
+    // Nota ea4778c2, acceptance/native.cpp. Input reaches +14/-14 and +12/-12.
+    let cases: [Case; 4] = [
+        (
+            6,
+            &[(1, 6.0)],
+            2e-4,
+            [
+                [4.541_597_7e-1, 3.876_614_3e-1],
+                [1.705_119_5e-1, 1.699_611_5e-1],
+                [1.370_526_6e-1, -1.593_698e-1],
+                [4.408_423_6e-1, -2.121_421_2e-1],
+                [1.606_157e-1, 4.634_876_3e-1],
+                [1.363_601_7e-1, -1.791_796_7e-1],
+                [-1.022_418_8e-1, -3.343_824_4e-1],
+                [-3.531_602_5e-5, 1.467_316_8e-4],
+            ],
+        ),
+        (
+            8,
+            &[(1, 0.55)],
+            2e-4,
+            [
+                [-8.181_105e-3, -4.164_952_3e-3],
+                [8.404_909e-3, -4.973_025e-3],
+                [2.855_811_7e-1, -2.845_174e-1],
+                [-3.197_763_6e-1, 6.442_014_6e-1],
+                [6.471_528e-1, -3.448_726_2e-1],
+                [2.901_790_4e-1, 6.736_676_7e-1],
+                [6.575_01e-1, 3.120_592_5e-1],
+                [-6.118_948e-4, 8.472_768e-3],
+            ],
+        ),
+        (
+            12,
+            &[],
+            2e-6,
+            [
+                [8.318_818, 6.075_658_3],
+                [8.625_075, 6.196_736_3],
+                [7.489_722e-1, -5.242_718_7],
+                [-1.398_064_1e1, 2.496_570_8],
+                [1.131_470_3e1, 4.328_078_3],
+                [-1.223_311_9e1, -1.997_256_6],
+                [-1.223_311_9e1, -1.997_256_6],
+                [0.000000000e+00, 0.000000000e+00],
+            ],
+        ),
+        (
+            17,
+            &[],
+            2e-6,
+            [
+                [-4.879_500_3e-1, -4.879_500_3e-1],
+                [-4.879_5e-1, -4.879_5e-1],
+                [-4.879_5e-1, 4.879_5e-1],
+                [4.879_5e-1, -4.879_5e-1],
+                [-4.879_5e-1, 4.879_5e-1],
+                [-4.879_5e-1, -4.879_5e-1],
+                [0.000000000e+00, 0.000000000e+00],
+                [0.000000000e+00, 0.000000000e+00],
+            ],
+        ),
+    ];
+    let oracle = std::env::var_os("NDMS_P18_NATIVE_PCM").map(std::path::PathBuf::from);
+    for (kind, params, tolerance, expected) in cases {
+        let mut effect = prepare(kind, params, RATE, BLOCK);
+        let mut audio = vec![[0.0; 2]; FRAMES];
+        for (i, frame) in audio[..6144].iter_mut().enumerate() {
+            *frame = [
+                ((i * 17 % 113) as f32 - 56.0) / 4.0,
+                ((i * 13 % 97) as f32 - 48.0) / 4.0,
+            ];
+        }
+        render(&mut effect, &mut audio, RATE, BLOCK);
+        assert!(
+            audio.iter().flatten().all(|sample| sample.is_finite()),
+            "kind {kind}"
+        );
+        let actual = OFFSETS.map(|i| audio[i]);
+        let error = peak_difference(&actual, &expected);
+        assert!(error <= tolerance, "kind {kind}: sample error {error:e}");
+        if let Some(dir) = &oracle {
+            let native = std::fs::read(dir.join(format!("{kind}.pcm"))).unwrap();
+            assert_eq!(native.len(), FRAMES * 8);
+            let error = audio
+                .iter()
+                .flatten()
+                .zip(native.chunks_exact(4))
+                .map(|(a, b)| {
+                    let sample = f32::from_le_bytes(b.try_into().unwrap());
+                    assert!(sample.is_finite(), "kind {kind}, nonfinite native sample");
+                    (a - sample).abs()
+                })
+                .fold(0.0, f32::max);
+            eprintln!("kind {kind}: native max absolute error {error:e}");
+            assert!(
+                error <= tolerance,
+                "kind {kind}: full native PCM error {error:e}"
+            );
+        }
+    }
+}
+
+#[test]
 fn maximum_parameters_automation_and_wake_remain_finite() {
     for (kind, quiet_controls) in [
         (6, &[][..]),

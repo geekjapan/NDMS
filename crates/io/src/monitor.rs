@@ -21,6 +21,7 @@ pub(crate) struct MonitorEndpoint {
     pub(crate) active: Option<OutputMonitor>,
     pub(crate) audition: crate::audition::Mix,
     pub(crate) mix: Option<crate::OutputMix>,
+    pub(crate) stereo: Option<ndms_engine::StereoMaster>,
 }
 
 pub(crate) fn connect() -> (MonitorControl, crate::audition::Control, MonitorEndpoint) {
@@ -39,6 +40,7 @@ pub(crate) fn connect() -> (MonitorControl, crate::audition::Control, MonitorEnd
             active: None,
             audition,
             mix: None,
+            stereo: None,
         },
     )
 }

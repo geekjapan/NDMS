@@ -680,6 +680,13 @@ impl ProjectSession {
                 if !reserved.insert(reservation.id()) {
                     return Err(SessionError::InvalidEdit("duplicate track reservation"));
                 }
+            } else if let Command::PlaceReservedTrack { reservation, .. } = command {
+                self.check_stamp(reservation.stamp)?;
+                if !reserved.contains(&reservation.id()) {
+                    return Err(SessionError::InvalidEdit(
+                        "track must be created in this edit",
+                    ));
+                }
             }
         }
         let mut preview = self.build_preview(

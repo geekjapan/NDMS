@@ -22,6 +22,13 @@ impl crate::devices_editor::DeviceEditor {
             .map(|binary| Some(binary.clone()))
     }
 
+    pub(crate) fn approved_instrument_name(&self, generation: u64, id: PluginId) -> Option<String> {
+        self.plugins
+            .binaries
+            .approved_instrument_name(generation, id)
+            .map(str::to_owned)
+    }
+
     pub(crate) fn mcp_plugin_catalog(&self, generation: u64) -> Vec<ApprovedPlugin> {
         self.plugins.mcp_catalog(generation)
     }

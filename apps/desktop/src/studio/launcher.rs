@@ -6,6 +6,7 @@ use eframe::egui::{self, Button, Key, Label, Response, RichText, Stroke, Ui};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
+use crate::arrangement::add_track::TrackMenu;
 use crate::settings::Language;
 use crate::song::array;
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
@@ -180,14 +181,18 @@ impl SessionGrid {
         stamp: Stamp,
         held: &mut Option<HeldSlot>,
         edit: &mut Option<Target>,
-        language: Language,
+        track_menu: TrackMenu<'_>,
     ) -> StudioInput {
+        let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
         let mut input = StudioInput::default();
         let launch = runtime.launch.as_ref().ok();
         theme::panel(PANEL, 10, 7).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::strong(tr("Session"), 16.0));
+                ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                    track_menu.button(ui, None, &mut input.add_track);
+                });
                 ui.add_space(5.0);
                 ui.label(theme::secondary(if self.launch_quant == 0.0 {
                     tr("Launch · immediate").to_owned()
@@ -321,7 +326,7 @@ impl SessionGrid {
                     );
                     for track in &self.tracks {
                         ui.push_id(track.id, |ui| {
-                            show_track(ui, track, launch, &mut input, language)
+                            show_track(ui, track, launch, &mut input, track_menu)
                         });
                     }
                 });
@@ -643,20 +648,21 @@ fn show_track(
     track: &TrackColumn,
     launch: Option<&StudioLaunch>,
     input: &mut StudioInput,
-    language: Language,
+    track_menu: TrackMenu<'_>,
 ) {
+    let language = track_menu.language;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if ui
+        let header = ui
             .add_sized(
                 [TRACK_WIDTH - 49.0, 28.0],
                 Button::new(theme::strong(&track.name, 13.0)).truncate(),
             )
-            .on_hover_text(format!("Select {}", track.name))
-            .clicked()
-        {
+            .on_hover_text(format!("Select {}", track.name));
+        if header.clicked() {
             input.select_track = Some(track.id);
         }
+        header.context_menu(|ui| track_menu.button(ui, Some(track.id), &mut input.add_track));
         let stop = ui
             .add_enabled_ui(
                 launch.is_some_and(|runtime| {

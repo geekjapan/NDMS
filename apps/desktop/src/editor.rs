@@ -22,6 +22,7 @@ use crate::arrangement::{
     Selection, audio_trim_supported, clip_document, clip_id, delete_pressed, grid_step, midi_loop,
     nudge_beat, snap_beat,
 };
+use crate::playback::TypingInput;
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::*;
 
@@ -61,6 +62,8 @@ pub(crate) struct Editor {
     scale_highlight: bool,
     pattern: pattern::Pattern,
     floating: bool,
+    typing_input: Option<TypingInput>,
+    pub(crate) typing_pitches: u128,
     page: Page,
     lanes: lanes::Lanes,
     fold_pads: FoldPads,
@@ -145,6 +148,10 @@ impl Editor {
         self.floating
     }
 
+    pub(crate) fn take_typing_input(&mut self) -> Option<TypingInput> {
+        self.typing_input.take()
+    }
+
     pub(crate) fn reject_duplicate(&mut self) {
         if self.note_copy.take().is_some() {
             self.duplicate_feedback = Some(DUPLICATE_UNCONFIRMED);
@@ -155,6 +162,7 @@ impl Editor {
         self.note_press = None;
         self.drag = None;
         self.warp_drag = None;
+        self.lanes.cancel_range_gesture();
     }
 
     pub(crate) fn show(
@@ -213,6 +221,9 @@ impl Editor {
                     open = false;
                 } else {
                     egui::CentralPanel::default().show(ctx, content);
+                    if !dock {
+                        self.typing_input = TypingInput::read(ctx);
+                    }
                 }
             },
         );
@@ -339,6 +350,9 @@ impl Editor {
             if self.page != Page::Clip || !midi {
                 self.note_press = None;
                 self.drag = None;
+            }
+            if self.page != Page::Automation {
+                self.lanes.cancel_range_gesture();
             }
             match self.page {
                 Page::Clip if midi => {
@@ -664,8 +678,16 @@ impl Editor {
             let pad = pad_rows.and_then(|pads| pads.iter().find(|(note, _)| *note == pitch));
             let key =
                 Rect::from_min_size(pos2(area.left(), top), vec2(gutter - 1.0, PITCH_ROW - 1.0));
-            painter.rect_filled(key, 0.0, if black { CONTROL } else { SELECTED });
-            if pitches.compact || !black {
+            let held = self.typing_pitches & (1 << pitch) != 0;
+            let key_fill = if held {
+                AMBER
+            } else if black {
+                CONTROL
+            } else {
+                SELECTED
+            };
+            painter.rect_filled(key, 0.0, key_fill);
+            if held || pitches.compact || !black {
                 let name = pad
                     .filter(|(_, name)| !name.is_empty())
                     .map_or_else(|| note_name(pitch), |(_, name)| name.clone());
@@ -674,7 +696,7 @@ impl Editor {
                     Align2::LEFT_CENTER,
                     name,
                     numeric(9.0),
-                    MUTED,
+                    if held { BASE } else { MUTED },
                 );
             }
             let tone = if black {
@@ -690,7 +712,7 @@ impl Editor {
                     vec2(canvas.width(), PITCH_ROW - 1.0),
                 ),
                 0.0,
-                tone,
+                if held { mix(tone, AMBER, 0.19) } else { tone },
             );
             if pitch.is_multiple_of(12) {
                 body.hline(canvas.x_range(), top, Stroke::new(1.0, SUBTLE));
@@ -3216,7 +3238,17 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         edits = arrangement
-                            .show(ui, &session, &song, &assets, 0.0, false)
+                            .show(
+                                ui,
+                                &session,
+                                &song,
+                                &assets,
+                                (0.0, false),
+                                crate::arrangement::add_track::TrackMenu {
+                                    language: crate::settings::Language::English,
+                                    recent: &[],
+                                },
+                            )
                             .commands;
                     });
                 },
@@ -3303,7 +3335,17 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         commands = arrangement
-                            .show(ui, &session, &song, &assets, 0.0, false)
+                            .show(
+                                ui,
+                                &session,
+                                &song,
+                                &assets,
+                                (0.0, false),
+                                crate::arrangement::add_track::TrackMenu {
+                                    language: crate::settings::Language::English,
+                                    recent: &[],
+                                },
+                            )
                             .commands;
                     });
                 },

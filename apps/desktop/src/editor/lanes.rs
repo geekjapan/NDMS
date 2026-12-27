@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{
-    Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{
     AutomationPoint, AutomationTarget, Command, ExpressionDimension, NoteId, Stamp,
@@ -11,11 +11,23 @@ use serde_json::Value;
 use super::{SelectedClip, array, numeric_edit, source_length};
 use crate::theme::*;
 
+mod range_move;
+use range_move::{AutomationLane, Interaction, RangeGesture};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AutomationControl {
+    #[default]
+    Volume,
+    Pan,
+    Switch(u16),
+}
+
 #[derive(Default)]
 pub(super) struct Lanes {
     expression: usize,
     controller: Option<u16>,
-    pan: bool,
+    automation_control: AutomationControl,
+    range_gesture: Option<RangeGesture>,
     automation_range: Option<[f64; 2]>,
     shift: f64,
     graph_drag: Option<(Graph, Stamp, Point)>,
@@ -42,6 +54,10 @@ enum PointEdit {
 }
 
 impl Lanes {
+    pub(super) fn cancel_range_gesture(&mut self) {
+        self.range_gesture = None;
+    }
+
     pub(super) fn expression(
         &mut self,
         ui: &mut Ui,
@@ -206,34 +222,93 @@ impl Lanes {
         let start = target.clip.start;
         let end = start + length;
         let mut range = self.automation_range.unwrap_or([start, end]);
+        let control = self.automation_control;
         ui.horizontal_wrapped(|ui| {
-            let volume = ui
-                .selectable_value(&mut self.pan, false, "Volume")
-                .changed();
-            let pan = ui.selectable_value(&mut self.pan, true, "Pan").changed();
-            if volume || pan {
+            ui.selectable_value(
+                &mut self.automation_control,
+                AutomationControl::Volume,
+                "Volume",
+            );
+            ui.selectable_value(&mut self.automation_control, AutomationControl::Pan, "Pan");
+            if target.track_data["type"] == 1 {
+                let selected = match self.automation_control {
+                    AutomationControl::Switch(controller) => format!("CC{controller}"),
+                    _ => "MIDI switches".into(),
+                };
+                eframe::egui::ComboBox::from_id_salt("automation-switch")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (controller, label) in [
+                            (64, "CC64 Sustain"),
+                            (65, "CC65 Portamento"),
+                            (66, "CC66 Sostenuto"),
+                            (67, "CC67 Soft pedal"),
+                            (68, "CC68 Legato"),
+                            (69, "CC69 Hold 2"),
+                        ] {
+                            ui.selectable_value(
+                                &mut self.automation_control,
+                                AutomationControl::Switch(controller),
+                                label,
+                            );
+                        }
+                    });
+            }
+            if control != self.automation_control {
                 self.graph_drag = None;
+                self.cancel_range_gesture();
             }
             if let Some(value) = numeric_edit(ui, "From", range[0], 0.0..=range[1], 0.125) {
                 range[0] = value;
+                self.automation_range = Some(range);
             }
             if let Some(value) = numeric_edit(ui, "To", range[1], range[0]..=1e6, 0.125) {
                 range[1] = value;
+                self.automation_range = Some(range);
             }
             if let Some(value) = numeric_edit(ui, "Move by", self.shift, -range[0]..=1e6, 0.125) {
                 self.shift = value;
             }
         });
-        self.automation_range = Some(range);
         let track = target.track.id;
-        let target_id = if self.pan {
-            AutomationTarget::Pan { track }
-        } else {
-            AutomationTarget::Volume { track }
+        let (target_id, key, value_range, current, levels) = match self.automation_control {
+            AutomationControl::Volume => (
+                AutomationTarget::Volume { track },
+                (0, -1),
+                [0.0, 2.0],
+                target.track.volume,
+                0,
+            ),
+            AutomationControl::Pan => (
+                AutomationTarget::Pan { track },
+                (1, -1),
+                [-1.0, 1.0],
+                target.track.pan,
+                0,
+            ),
+            AutomationControl::Switch(controller) => (
+                AutomationTarget::MidiController { track, controller },
+                (7, i64::from(controller)),
+                [0.0, 1.0],
+                0.0,
+                2,
+            ),
+        };
+        let automation = AutomationLane {
+            target: target_id,
+            range: value_range,
+            current: current.clamp(value_range[0], value_range[1]),
+            levels,
         };
         let mut points = array(&target.track_data["automation"])
             .iter()
-            .find(|lane| lane["target"].as_i64().unwrap_or(0) == i64::from(self.pan))
+            .find(|lane| {
+                lane["target"].as_i64().unwrap_or(0) == key.0
+                    && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
+                    && lane["paramIndex"].as_i64().unwrap_or(-1) == key.1
+                    && lane["chain"].is_null()
+                    && lane["slot"].is_null()
+            })
             .map_or_else(Vec::new, |lane| {
                 array(&lane["points"])
                     .iter()
@@ -261,29 +336,7 @@ impl Lanes {
             let shifted = shift_automation(&points, range, self.shift);
             self.collision = shifted.is_none();
             if let Some(shifted) = shifted {
-                for point in &points {
-                    if shifted
-                        .binary_search_by(|p| p.time.total_cmp(&point.time))
-                        .is_err()
-                    {
-                        out.push(set(point.time, None));
-                    }
-                }
-                for point in shifted {
-                    let same = points
-                        .binary_search_by(|p| p.time.total_cmp(&point.time))
-                        .ok()
-                        .is_some_and(|index| points[index] == point);
-                    if !same {
-                        out.push(set(
-                            point.time,
-                            Some(AutomationPoint {
-                                value: point.value,
-                                curve: point.curve,
-                            }),
-                        ));
-                    }
-                }
+                append_changes(target_id, &points, &shifted, out);
                 self.automation_range = Some([range[0] + self.shift, range[1] + self.shift]);
                 self.shift = 0.0;
             }
@@ -295,7 +348,6 @@ impl Lanes {
             );
         }
         let time = [start.min(range[0]), end.max(range[1])];
-        let value_range = if self.pan { [-1.0, 1.0] } else { [0.0, 1.5] };
         let geometry = Plot {
             time,
             range: value_range,
@@ -309,7 +361,7 @@ impl Lanes {
             "Track automation",
             geometry,
             &points,
-            Some(range),
+            Some((automation, out)),
         ) {
             match edit {
                 PointEdit::Delete(old) => out.push(set(old.time, None)),
@@ -341,16 +393,19 @@ impl Lanes {
         label: &str,
         plot: Plot,
         points: &[Point],
-        selection: Option<[f64; 2]>,
+        automation: Option<(AutomationLane, &mut Vec<Command>)>,
     ) -> Option<PointEdit> {
         let (area, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), plot.height),
             Sense::click_and_drag(),
         );
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, label));
-        let response = response.on_hover_text(format!(
-            "{label} · Click to add, drag a breakpoint to move, right-click to delete"
-        ));
+        let hint = if automation.is_some() {
+            "Shift-drag to select a range, then drag inside to move its values. Hold Shift while moving for fine adjustment."
+        } else {
+            "Click to add, drag a breakpoint to move, right-click to delete"
+        };
+        let response = response.on_hover_text(format!("{label} · {hint}"));
         let rect = area.shrink2(vec2(6.0, 4.0));
         let painter = ui.painter().with_clip_rect(area);
         painter.rect_filled(area, 3.0, WELL);
@@ -372,44 +427,131 @@ impl Lanes {
                 curve,
             }
         };
-        if let Some([from, to]) = selection {
-            let x = |time| {
-                screen(Point {
-                    time,
-                    value: 0.0,
-                    curve: 0.0,
-                })
-                .x
+        let x_at = |time| {
+            screen(Point {
+                time,
+                value: 0.0,
+                curve: 0.0,
+            })
+            .x
+        };
+        let band = |from, to| {
+            Rect::from_min_max(pos2(x_at(from), rect.top()), pos2(x_at(to), rect.bottom()))
+        };
+        let selection = self.automation_range;
+        let current = automation.as_ref().map(|(lane, _)| lane.current);
+        let held = automation
+            .as_ref()
+            .is_some_and(|(lane, _)| lane.holds_between_points());
+        let interaction = if let Some((lane, out)) = automation {
+            let hot = |pos: Pos2| {
+                selection.is_some_and(|[from, to]| from < to && band(from, to).contains(pos))
             };
-            painter.rect_filled(
-                Rect::from_min_max(pos2(x(from), rect.top()), pos2(x(to), rect.bottom())),
-                0.0,
-                AMBER_WELL,
+            if response.hover_pos().is_some_and(hot) && !ui.input(|i| i.modifiers.shift) {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            let interaction = self.range_interaction(
+                ui,
+                &response,
+                target.session.stamp(),
+                lane,
+                points,
+                rect.height(),
+                |pos| location(pos, 0.0).time,
+                hot,
+                out,
             );
-        }
-        painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
-        for pair in points.windows(2) {
-            let a = screen(pair[0]);
-            let b = screen(pair[1]);
-            let steps = if pair[0].curve.abs() < 1e-9 {
-                1
-            } else {
-                ((b.x - a.x).abs() / 8.0).ceil().clamp(2.0, 64.0) as u32
+            let visible = match interaction {
+                Interaction::Selecting(range) => Some(range),
+                _ => self.automation_range,
             };
-            let path = (0..=steps)
-                .map(|index| {
-                    let t = f64::from(index) / f64::from(steps);
+            if let Some([from, to]) = visible {
+                painter.rect_filled(band(from, to), 0.0, AMBER_WELL);
+            }
+            interaction
+        } else {
+            Interaction::Inactive
+        };
+        painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+        let draw = |painter: &eframe::egui::Painter, points: &[Point], color: Color32| {
+            if let Some(current) = current {
+                let at = |time, value| {
                     screen(Point {
-                        time: pair[0].time + (pair[1].time - pair[0].time) * t,
-                        value: interpolate(pair[0], pair[1], t),
+                        time,
+                        value,
                         curve: 0.0,
                     })
-                })
-                .collect();
-            painter.add(eframe::egui::Shape::line(path, Stroke::new(1.5, plot.tone)));
-        }
-        for point in points {
-            painter.circle_filled(screen(*point), 3.0, plot.tone);
+                };
+                for [time, edge, value] in [
+                    [
+                        plot.time[0],
+                        points.first().map_or(plot.time[1], |p| p.time),
+                        points.first().map_or(current, |p| p.value),
+                    ],
+                    [
+                        points.last().map_or(plot.time[1], |p| p.time),
+                        plot.time[1],
+                        points.last().map_or(current, |p| p.value),
+                    ],
+                ] {
+                    if time < edge {
+                        painter.line_segment(
+                            [at(time, value), at(edge, value)],
+                            Stroke::new(1.5, color),
+                        );
+                    }
+                }
+            }
+            for pair in points.windows(2) {
+                let a = screen(pair[0]);
+                let b = screen(pair[1]);
+                if held {
+                    painter.add(eframe::egui::Shape::line(
+                        vec![a, pos2(b.x, a.y), b],
+                        Stroke::new(1.5, color),
+                    ));
+                    continue;
+                }
+                let steps = if pair[0].curve.abs() < 1e-9 {
+                    1
+                } else {
+                    ((b.x - a.x).abs() / 8.0).ceil().clamp(2.0, 64.0) as u32
+                };
+                let path = (0..=steps)
+                    .map(|index| {
+                        let t = f64::from(index) / f64::from(steps);
+                        screen(Point {
+                            time: pair[0].time + (pair[1].time - pair[0].time) * t,
+                            value: interpolate(pair[0], pair[1], t),
+                            curve: 0.0,
+                        })
+                    })
+                    .collect();
+                painter.add(eframe::egui::Shape::line(path, Stroke::new(1.5, color)));
+            }
+            for point in points {
+                painter.circle_filled(screen(*point), 3.0, color);
+            }
+        };
+        if let Interaction::Preview {
+            points: shifted,
+            label,
+        } = &interaction
+        {
+            draw(&painter, shifted, plot.tone);
+            if let Some([from, to]) = selection {
+                let band = band(from, to);
+                draw(&painter.with_clip_rect(band), points, MUTED);
+                painter.text(
+                    band.center_top() + vec2(0.0, 6.0),
+                    Align2::CENTER_TOP,
+                    label,
+                    readable(10.0),
+                    INK,
+                );
+            }
+        } else {
+            draw(&painter, points, plot.tone);
         }
         painter.text(
             area.right_top() - vec2(6.0, -2.0),
@@ -418,6 +560,9 @@ impl Lanes {
             readable(10.0),
             MUTED,
         );
+        if !matches!(interaction, Interaction::Inactive) {
+            return None;
+        }
         let nearby = |pointer: Pos2| {
             points
                 .iter()
@@ -463,6 +608,42 @@ impl Lanes {
             });
         }
         None
+    }
+}
+
+fn append_changes(
+    target: AutomationTarget,
+    before: &[Point],
+    after: &[Point],
+    out: &mut Vec<Command>,
+) {
+    for point in before {
+        if after
+            .binary_search_by(|p| p.time.total_cmp(&point.time))
+            .is_err()
+        {
+            out.push(Command::SetAutomationPoint {
+                target,
+                beat: point.time,
+                point: None,
+            });
+        }
+    }
+    for point in after {
+        let same = before
+            .binary_search_by(|p| p.time.total_cmp(&point.time))
+            .ok()
+            .is_some_and(|index| before[index] == *point);
+        if !same {
+            out.push(Command::SetAutomationPoint {
+                target,
+                beat: point.time,
+                point: Some(AutomationPoint {
+                    value: point.value,
+                    curve: point.curve,
+                }),
+            });
+        }
     }
 }
 
@@ -589,6 +770,9 @@ fn point(time: f64, value: f64, curve: f64) -> Option<Point> {
         curve,
     })
 }
+
+#[cfg(test)]
+mod range_move_tests;
 
 #[cfg(test)]
 mod tests {

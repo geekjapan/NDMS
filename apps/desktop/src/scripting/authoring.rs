@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
+use std::path::Path;
+
 use eframe::egui::{self, ScrollArea, Ui};
-use ndms_scripts::{BundleScript, CheckedJavaScript, new_script_id, review_session_script};
+use ndms_scripts::{
+    BundleScript, BundleScriptKind, CheckedJavaScript, ImportedTool, new_script_id,
+    review_session_script,
+};
 use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind, Stamp};
 use serde_json::Value;
 
@@ -92,6 +98,43 @@ impl Draft {
             original: Some(original),
             confirming_removal: false,
         })
+    }
+
+    fn import(session: &ProjectSession, path: &Path) -> Result<Self, String> {
+        let tool = ImportedTool::open(path).map_err(|error| error.to_string())?;
+        let items = entries(session.document());
+        let mut draft = Self::new();
+        let asset = &mut draft.asset;
+        asset.kind = match tool.kind() {
+            BundleScriptKind::JavaScript => ScriptAssetKind::Script,
+            BundleScriptKind::ToolPatch => ScriptAssetKind::ToolPatch,
+        };
+        let id = tool.id().to_ascii_lowercase();
+        if !script_slot_occupied(session.document(), &id, &asset.kind) {
+            asset.id = id;
+        }
+        let mut base = tool.name().trim_end().to_owned();
+        asset.name = base.clone();
+        let names: HashSet<_> = items
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .map(str::to_lowercase)
+            .collect();
+        for number in 2..=names.len() + 1 {
+            if !names.contains(&asset.name.to_lowercase()) {
+                break;
+            }
+            let suffix = format!(" {number}");
+            while base.encode_utf16().count() + suffix.len() > 48 {
+                base.pop();
+            }
+            asset.name = format!("{}{suffix}", base.trim_end());
+        }
+        asset.source = tool.source().to_owned();
+        asset.version = tool.version();
+        asset.author = Some(tool.author().to_owned());
+        asset.description = Some(tool.description().to_owned());
+        Ok(draft)
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) -> Option<Intent> {
@@ -213,10 +256,37 @@ impl Draft {
                 id: self.asset.id.clone(),
             });
         }
+        if self.original.is_none()
+            && script_slot_occupied(session.document(), &self.asset.id, &self.asset.kind)
+        {
+            return Err("This script ID is already in use. Close and reopen this draft.".into());
+        }
         Ok(Command::PutScript {
             asset: self.asset.clone(),
         })
     }
+}
+
+fn script_slot_occupied(
+    document: &ndms_project::ProjectDocument,
+    id: &str,
+    kind: &ScriptAssetKind,
+) -> bool {
+    let extension = match kind {
+        ScriptAssetKind::Script | ScriptAssetKind::Tool => "js",
+        ScriptAssetKind::ToolPatch => "patch.json",
+    };
+    let reference = format!("scripting/{id}.{extension}");
+    entries(document).iter().any(|entry| {
+        entry["id"]
+            .as_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case(id))
+            || entry["file"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(&reference))
+    }) || document.staged_script_sidecar(&reference).is_some()
+        || (document.root().is_absolute()
+            && document.root().join(reference).symlink_metadata().is_ok())
 }
 
 fn optional_text(ui: &mut Ui, label: &str, value: &mut Option<String>) {
@@ -402,6 +472,15 @@ impl ScriptPanel {
                     Intent::Edit(index) => Draft::open(session, index)?,
                     _ => Draft::new(),
                 };
+                self.open_draft(draft, false);
+            }
+            Intent::Import(path) => {
+                if self.draft.is_some() {
+                    return Err("Close the active editor before importing a tool.".into());
+                }
+                let draft = Draft::import(session, &path)?;
+                self.revoke_review();
+                self.review = None;
                 self.open_draft(draft, false);
             }
             Intent::ReviewMcpDraft => {

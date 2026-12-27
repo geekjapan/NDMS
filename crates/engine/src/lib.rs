@@ -55,7 +55,7 @@ pub use routing_activity::{
 };
 mod session_playback;
 mod stereo_measure;
-pub use stereo_measure::{StereoMaster, StereoMeasure, StereoReadback};
+pub use stereo_measure::{StereoMaster, StereoMeasure, StereoMeasureGate, StereoReadback};
 mod streaming;
 
 #[cfg(any(
@@ -1081,7 +1081,16 @@ impl Renderer {
         &mut self,
         external_master: Option<StereoMaster>,
     ) -> Result<Arc<StereoReadback>, RenderError> {
-        let readback = StereoReadback::new(self.tracks.len(), external_master)
+        self.observe_stereo_with_gate(external_master, None)
+    }
+
+    /// Attach optional live visibility control before rendering.
+    pub fn observe_stereo_with_gate(
+        &mut self,
+        external_master: Option<StereoMaster>,
+        gate: Option<StereoMeasureGate>,
+    ) -> Result<Arc<StereoReadback>, RenderError> {
+        let readback = StereoReadback::new(self.tracks.len(), external_master, gate)
             .map_err(RenderError::OutputAllocation)?;
         let readback = Arc::new(readback);
         self.stereo = Some(Arc::clone(&readback));

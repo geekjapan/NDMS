@@ -22,6 +22,7 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.top(ctx, actions);
         self.footer(ctx, actions);
+        let mut mixer_visible = false;
         if let Some(workspace) = &self.workspace
             && !self.show_welcome
         {
@@ -34,6 +35,7 @@ impl Desktop {
                 self.clip_dock(ctx, actions);
             } else if self.show_mixer && !self.detached {
                 self.mixer_dock(ctx, actions);
+                mixer_visible = true;
             }
             if self.show_inspector {
                 self.inspect(ctx, actions);
@@ -48,11 +50,16 @@ impl Desktop {
             self.floating_clip_editor(ctx, actions);
             self.floating_device_editor(ctx, actions);
             if self.show_mixer && self.detached {
-                self.mixer_window(ctx, actions);
+                mixer_visible |= self.mixer_window(ctx, actions);
             }
         } else {
             self.device_editor.close_window();
             self.welcome(ctx, actions);
+        }
+        self.playback
+            .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
+        if !mixer_visible {
+            mixer::cancel_map_gesture(ctx);
         }
         if self.modal.is_none()
             && let Some(action) = self.devices.show(
@@ -616,6 +623,18 @@ impl Desktop {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
+        let stamp = workspace.session.stamp();
+        let recent = crate::arrangement::add_track::visible(
+            &self.settings.current.recent_instruments,
+            |id| {
+                self.device_editor
+                    .approved_instrument_name(stamp.generation, id)
+            },
+        );
+        let track_menu = crate::arrangement::add_track::TrackMenu {
+            language,
+            recent: &recent,
+        };
         egui::CentralPanel::default()
             .frame(panel(
                 surface(CANVAS, self.settings.preview().classic),
@@ -642,7 +661,7 @@ impl Desktop {
                         }
                         runtime.connectable &= session_can_start;
                         self.studio
-                            .show_session(ui, &workspace.session, &runtime, language)
+                            .show_session(ui, &workspace.session, &runtime, track_menu)
                     } else {
                         self.studio.show_modular(
                             ui,
@@ -652,6 +671,9 @@ impl Desktop {
                             language,
                         )
                     };
+                    if let Some(add) = input.add_track {
+                        actions.push(Action::AddTrack(stamp, add));
+                    }
                     if let Some(track) = input.select_track {
                         actions.push(Action::SelectTrack(track));
                     }
@@ -693,15 +715,21 @@ impl Desktop {
                     ui.horizontal(|ui| {
                         ui.label(strong(tr("Tracks"), 15.0));
                         ui.add_space(8.0);
-                        if ui
-                            .add(quiet_button(if compact {
-                                tr("Add track")
-                            } else {
-                                tr("Add audio track")
-                            }))
-                            .clicked()
-                        {
-                            actions.push(Action::AddTrack);
+                        let mut add = None;
+                        if compact {
+                            track_menu.button(ui, None, &mut add);
+                        } else {
+                            for (kind, _, label) in crate::arrangement::add_track::KINDS {
+                                if ui.add(quiet_button(tr(label))).clicked() {
+                                    add = Some(crate::arrangement::add_track::AddTrack {
+                                        kind,
+                                        after: None,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(add) = add {
+                            actions.push(Action::AddTrack(stamp, add));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.toggle_value(&mut workspace.arrangement.follow, tr("Follow"));
@@ -744,9 +772,12 @@ impl Desktop {
                     &workspace.session,
                     &workspace.song,
                     &workspace.assets,
-                    self.playback.beat,
-                    self.playback.playing,
+                    (self.playback.beat, self.playback.playing),
+                    track_menu,
                 );
+                if let Some(add) = input.add_track {
+                    actions.push(Action::AddTrack(stamp, add));
+                }
                 if let Some(beat) = input.seek {
                     actions.push(Action::Seek(beat));
                 }
@@ -776,7 +807,13 @@ impl Desktop {
                         ui.label(strong(tr("No tracks in this project"), 21.0));
                         ui.add_space(6.0);
                         if ui.add(primary_button(tr("Add audio track"))).clicked() {
-                            actions.push(Action::AddTrack);
+                            actions.push(Action::AddTrack(
+                                stamp,
+                                crate::arrangement::add_track::AddTrack {
+                                    kind: crate::arrangement::add_track::NewTrack::Audio,
+                                    after: None,
+                                },
+                            ));
                         }
                     });
                 }
@@ -813,6 +850,7 @@ impl Desktop {
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
+        workspace.editor.typing_pitches = self.playback.keyboard_pitches();
         let height = (ctx.content_rect().height() * 0.34).clamp(178.0, 310.0);
         egui::TopBottomPanel::bottom("clip-editor-dock")
             .exact_height(height)
@@ -848,6 +886,7 @@ impl Desktop {
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
+        workspace.editor.typing_pitches = self.playback.keyboard_pitches();
         let commands = workspace.editor.detached(
             ctx,
             &workspace.session,
@@ -905,6 +944,7 @@ impl Desktop {
                     .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
                 ui.horizontal(|ui| {
                     ui.label(strong(tr("Mixer"), 16.0));
+                    mixer::view_selector(ui);
                     self.playback.show_master_hosted(
                         ui,
                         &self.device_editor,
@@ -917,6 +957,7 @@ impl Desktop {
                             .on_hover_text(tr("Open mixer in a separate window"))
                             .clicked()
                         {
+                            mixer::cancel_map_gesture(ctx);
                             self.detached = true;
                         }
                     });
@@ -925,19 +966,20 @@ impl Desktop {
                     .arrangement
                     .selection
                     .map(|selection| selection.track);
-                let result = mixer::show(
+                let result = mixer::show_with_stereo(
                     ui,
                     &workspace.song,
                     &workspace.session,
                     selected,
                     self.playback.mixer_meters(&workspace.session),
                     self.playback.playing,
+                    self.playback.mixer_stereo(&workspace.session),
                 );
                 take_mixer(result, workspace.session.stamp(), actions);
             });
     }
 
-    fn mixer_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    fn mixer_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) -> bool {
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         let workspace = self
@@ -951,7 +993,15 @@ impl Desktop {
         let mut dock = false;
         let mut content = |ui: &mut Ui| {
             ui.horizontal(|ui| {
-                ui.label(strong(workspace.title(), 16.0));
+                ui.add_sized(
+                    [
+                        ui.available_width().min(112.0),
+                        ui.spacing().interact_size.y,
+                    ],
+                    egui::Label::new(strong(workspace.title(), 16.0)).truncate(),
+                )
+                .on_hover_text(workspace.title());
+                mixer::view_selector(ui);
                 self.playback.show_master_hosted(
                     ui,
                     &self.device_editor,
@@ -966,13 +1016,14 @@ impl Desktop {
                 });
             });
             take_mixer(
-                mixer::show(
+                mixer::show_with_stereo(
                     ui,
                     &workspace.song,
                     &workspace.session,
                     selected,
                     self.playback.mixer_meters(&workspace.session),
                     self.playback.playing,
+                    self.playback.mixer_stereo(&workspace.session),
                 ),
                 workspace.session.stamp(),
                 actions,
@@ -1001,12 +1052,25 @@ impl Desktop {
                 }
             },
         );
-        if dock || ctx.input_for(id, |input| input.viewport().close_requested()) {
+        let (close_requested, minimized) = ctx.input_for(id, |input| {
+            (
+                input.viewport().close_requested(),
+                input.viewport().minimized == Some(true),
+            )
+        });
+        if dock || close_requested {
+            mixer::cancel_map_gesture(ctx);
             self.detached = false;
         }
-        if self.playback.playing {
+        let visible = self.detached && !minimized;
+        if visible
+            && (self.playback.playing
+                || (mixer::map_selected(ctx)
+                    && self.playback.mixer_stereo(&workspace.session).is_some()))
+        {
             ctx.request_repaint_after_for(std::time::Duration::from_millis(32), id);
         }
+        visible
     }
 
     fn device_editing_blocked(&self) -> bool {
@@ -2412,3 +2476,6 @@ mod ime_tests;
 
 #[cfg(test)]
 mod project_keyboard_tests;
+
+#[cfg(test)]
+mod piano_typing_tests;

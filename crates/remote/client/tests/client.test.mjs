@@ -36,7 +36,7 @@ test('remote gestures follow one connection and one project generation', { timeo
   const code = String(1000 + Math.floor(Math.random() * 9000));
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
   const tracks = [
-    { id: 5, name: 'Test Synth', kind: 'inst', color: '#416600' },
+    { id: 5, name: 'Test Synth', kind: 'inst', color: '#416600', mpe: true },
     { id: 8, name: 'Test Drums', kind: 'drum', color: '#952e1c' },
     { id: 12, name: 'Test Group', kind: 'group' },
   ];
@@ -390,9 +390,66 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Stop clips', exact: true }).tap();
     await expectEdits({ t: 'stopSlot', id: 5 }, { t: 'stopSlot', id: 8 }, { t: 'stopAll' });
 
+    await page.getByRole('button', { name: 'Keys', exact: true }).click();
+    await page.getByRole('button', { name: 'Keyboard', exact: true }).click();
+    const white = page.locator('.keys-white');
+    const keyTouch = async (type, index) => {
+      const touchPoints = [];
+      if (index !== undefined) {
+        const { x, y, width, height } = await white.nth(index).boundingBox();
+        touchPoints.push({ x: x + width / 2, y: y + height * .8, id: 3 });
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type, touchPoints });
+    };
+    const pitchAt = async index => Number(await white.nth(index).getAttribute('data-pitch'));
+    const firstPitch = await pitchAt(0);
+    const secondPitch = await pitchAt(1);
+    await keyTouch('touchStart', 0);
+    await until(() => held.has(firstPitch), 'touch starts on a white key');
+    await keyTouch('touchMove', 1);
+    await until(() => !held.has(firstPitch) && held.has(secondPitch), 'sliding retriggers the next key');
+    await keyTouch('touchEnd');
+    await until(() => held.size === 0, 'sliding releases the final key');
+    await page.getByRole('button', { name: 'Expressive', exact: true }).click();
+    await keyTouch('touchStart', 0);
+    await until(() => held.has(firstPitch), 'expressive key held');
+    await keyTouch('touchMove', 1);
+    await until(() => seen.some(m => m.t === 'x' && m.p === firstPitch && m.d === 0 && m.v > 0), 'slide bends the held note');
+    assert.deepEqual([...held], [firstPitch]);
+    await keyTouch('touchEnd');
+    await until(() => held.size === 0, 'expressive key released');
+    await page.getByRole('button', { name: 'Chords', exact: true }).click();
+    const chord = page.locator('.keys-chord').first();
+    const triad = (await chord.getAttribute('data-chord')).split(',').map(Number);
+    assert.equal(triad.length, 3);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...await point(chord), id: 4 }] });
+    await until(() => triad.every(p => held.has(p)), 'one touch plays the chord');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+    await until(() => held.size === 0, 'touch cancellation releases the whole chord');
+
     await page.getByRole('button', { name: 'Macros', exact: true }).click();
     await page.getByText('40%', { exact: true }).waitFor();
     const knob = page.locator('[data-macro="0"]');
+    const display = page.locator('.macro-display');
+    assert.ok(await display.isHidden());
+    const dots = Buffer.alloc(128 * 48 / 16, 0xf0);
+    dots[0] = 0xff;
+    const led = { id: 5, di: 0, pg: 0, w: 128, h: 48, bpp: 4, enc: 'rle4', seq: 1, f: dots.toString('base64') };
+    const knobBeforeFrame = await knob.elementHandle();
+    publish(peer, 'led', led);
+    await display.waitFor();
+    assert.ok(await display.evaluate(canvas => {
+      const ctx = canvas.getContext('2d');
+      const alpha = x => ctx.getImageData(x, 2, 1, 1).data[3];
+      return canvas.width === 512 && canvas.height === 192 && alpha(2) > alpha(66);
+    }));
+    publish(peer, 'led', { ...led, id: 8, seq: 2, f: 'AA==' });
+    publish(peer, 'tp', { bpm: 123 });
+    await page.getByText('123.0 BPM').waitFor();
+    assert.ok(await display.isVisible());
+    publish(peer, 'led', { ...led, seq: 3, f: 'AA==' });
+    await display.waitFor({ state: 'hidden' });
+    assert.ok(await knobBeforeFrame.evaluate(input => input.isConnected));
     await pointer(knob, 'pointerdown', 5);
     await pointer(knob, 'pointerup', 5);
     await until(() => seen.some(({ t, ph, di, pg }) => t === 'mac' && ph === 2 && di === 0 && pg === 0), 'macro release includes device and page');
@@ -811,7 +868,10 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.reload();
     await until(() => resumed, 'reload in the same tab re-authenticates');
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
-    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage)), ['ndms-remote-cc-sliders']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), ['ndms-remote-cc-sliders', 'ndms-remote-keys']);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-keys'))), {
+      mode: 'Chords', octave: 3, expressive: true, key: null,
+    });
     project(peer);
     await ccTab.click();
     await sustain.waitFor();

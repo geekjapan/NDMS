@@ -2973,6 +2973,7 @@ dependencies = [
 name = "ndms-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "eframe",
  "ndms-analysis",
  "ndms-assistant",

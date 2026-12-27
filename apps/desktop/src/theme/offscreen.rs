@@ -230,6 +230,7 @@ fn sample_desktop(classic: bool, surface: ThemePreviewSurface) -> Desktop {
         clip: Some(0),
     });
     desktop.workspace = Some(Workspace {
+        known_instruments: crate::arrangement::add_track::instrument_devices(&session).collect(),
         session,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         working_copy: None,

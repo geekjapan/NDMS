@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+const BLOCK: usize = 2048;
+
+impl Harness {
+    fn start_software_clock(&mut self, start_at: Option<f64>) -> egui::FullOutput {
+        self.app
+            .playback
+            .prepare_test_output(
+                &self.ctx,
+                &self.app.workspace.as_ref().unwrap().session,
+                start_at,
+            )
+            .unwrap();
+        self.await_frame("the current audio graph", |ui| {
+            ui.app.playback.studio_ready(ui.session())
+        })
+    }
+
+    fn await_frame(&mut self, expected: &str, ready: impl Fn(&Self) -> bool) -> egui::FullOutput {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (frame, _) = self.frame(None);
+            assert_eq!(self.app.playback.error, None);
+            if ready(self) {
+                return frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn capture_master(&mut self) -> [[f32; 2]; BLOCK] {
+        let mut capture = self
+            .app
+            .playback
+            .capture_test_master(&self.app.workspace.as_ref().unwrap().session);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while capture.available_frames() < BLOCK {
+            assert_eq!(capture.fault(), None);
+            assert!(
+                Instant::now() < deadline,
+                "timed out capturing the live master"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        capture.seal();
+        assert_eq!(capture.fault(), None);
+        let mut block = [[0.0; 2]; BLOCK];
+        assert_eq!(capture.read(&mut block), BLOCK);
+        block
+    }
+
+    fn choose(
+        &mut self,
+        frame: &egui::FullOutput,
+        caption: &str,
+        option: &str,
+    ) -> egui::FullOutput {
+        let picker = frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == accesskit::Role::ComboBox && node.value() == Some(caption)
+            })
+            .unwrap_or_else(|| panic!("combo box with value {caption:?}"));
+        self.frame(Some(node_action(picker.0, None)));
+        let (popup, _) = self.frame(None);
+        let (option, _) = popup
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some(option)
+                    && node.bounds().is_some_and(|bounds| bounds.y1 < 600.0)
+            })
+            .unwrap_or_else(|| {
+                let choices: Vec<_> = popup
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| Some((node.label()?, node.role(), node.bounds()?.y0)))
+                    .filter(|(_, role, y)| {
+                        *role == accesskit::Role::Button && *y > 175.0 && *y < 600.0
+                    })
+                    .collect();
+                panic!("popup option {option:?}; visible buttons {choices:?}");
+            });
+        self.frame(Some(node_action(*option, None)));
+        self.frame(None).0
+    }
+
+    fn select_mixer_track(
+        &mut self,
+        frame: &egui::FullOutput,
+        title: &str,
+        index: usize,
+    ) -> egui::FullOutput {
+        let label = format!("Mixer · {title}");
+        let (control, _) = frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == accesskit::Role::Button && node.label() == Some(label.as_str())
+            })
+            .unwrap_or_else(|| panic!("Mixer track button {title:?}"));
+        self.frame(Some(node_action(*control, None)));
+        assert_eq!(
+            self.app.workspace.as_ref().unwrap().selected_track(),
+            self.session().track_id(index),
+        );
+        let (frame, _) = self.frame(None);
+        assert!(
+            combo_displays(&frame, title),
+            "Modular selection should follow the Mixer"
+        );
+        frame
+    }
+
+    fn routed_mixer_frame(&mut self, channel: usize) -> egui::FullOutput {
+        let frame = self.await_frame("the new return meter", |ui| {
+            let (levels, main) = ui.app.playback.mixer_meters(ui.session());
+            levels.len() == 3 && levels[1 + channel][channel] > 0.01 && main[channel] > 0.01
+        });
+        let (levels, main) = self.app.playback.mixer_meters(self.session());
+        assert!(levels[1 + channel][channel] > 0.01);
+        assert!(main[1 - channel] < 0.0001);
+        assert_eq!(levels[2 - channel], [0.0; 2]);
+        let rails = mixer_rects(&frame, &[theme::WELL]);
+        let fills = mixer_rects(&frame, &[theme::GREEN, theme::WARNING, theme::DANGER]);
+        assert_eq!(rails.len(), 3);
+        for (rail, peak) in rails.iter().zip(levels) {
+            let fill = fills.iter().find(|fill| fill.min == rail.min);
+            let fraction = (1.0 + 20.0 * peak[0].max(peak[1]).log10() / 60.0).clamp(0.0, 1.0);
+            if fraction == 0.0 {
+                assert!(fill.is_none(), "a silent strip painted a meter fill");
+            } else {
+                let width = fill.expect("sounding strip meter fill").width();
+                assert!((width - rail.width() * fraction).abs() < 0.01);
+            }
+        }
+        let launch = self
+            .app
+            .playback
+            .studio_runtime(self.session(), false)
+            .launch
+            .unwrap();
+        assert_eq!(launch.active_scene, Some(0));
+        frame
+    }
+
+    fn assert_mixer_sends(&mut self, frame: &egui::FullOutput, room: f64, echo: f64) {
+        self.frame(Some(widget_action(frame, "Sends for Lead", None)));
+        let (mixer, _) = self.frame(None);
+        assert_number(&mixer, MIXER_SEND, room, &format!("{room:.2}"));
+        assert_number(
+            &mixer,
+            "Lead to Echo send gain",
+            echo,
+            &format!("{echo:.2}"),
+        );
+        self.frame(Some(widget_action(&mixer, "Sends for Lead", None)));
+    }
+}
+
+fn combo_displays(frame: &egui::FullOutput, value: &str) -> bool {
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.role() == accesskit::Role::ComboBox && node.value() == Some(value))
+}
+
+fn mixer_rects(frame: &egui::FullOutput, colors: &[egui::Color32]) -> Vec<egui::Rect> {
+    let mut rects: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(bar)
+                if bar.rect.height() == 5.0
+                    && bar.rect.top() > 730.0
+                    && colors.contains(&bar.fill)
+                    && shape.clip_rect.contains_rect(bar.rect) =>
+            {
+                Some(bar.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    rects
+}
+
+#[test]
+fn modular_send_moves_the_docked_mixer_meters_and_live_pcm_through_undo() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 1,
+            "transport": {"bpm": 120},
+            "session": {"launchQuant": 0.0625},
+            "tracks": [
+                {"type": 1, "name": "Lead", "mainOutput": -1, "volume": 0.25,
+                 "instrument": {"kind": 0}, "sends": [0.75, 0, 0, 0],
+                 "sendPre": [true, false, false, false],
+                 "sessionSlots": [{"scene": 0, "lengthBeats": 32, "launchMode": 1,
+                                   "notes": [{"pitch": 60, "start": 0, "length": 30, "velocity": 0.8}]}]},
+                {"type": 2, "name": "Room", "returnIndex": 0, "pan": -1},
+                {"type": 2, "name": "Echo", "returnIndex": 1, "pan": 1}
+            ]
+        }))
+        .unwrap();
+    let mut ui = Harness::from_document(document);
+    let initial = ui.session().stamp();
+    let arrangement = ui.start_software_clock(None);
+    ui.app.dispatch(
+        Action::Studio(studio::StudioPlayback::LaunchScene(0)),
+        &ui.ctx,
+    );
+    ui.frame(Some(widget_action(&arrangement, "Modular", None)));
+
+    let frame = ui.routed_mixer_frame(0);
+    assert!(combo_displays(&frame, "A · Room"));
+    let before = ui.capture_master();
+    assert!(before.iter().any(|sample| sample[0].abs() > 0.01));
+    assert!(before.iter().all(|sample| sample[1].abs() < 0.0001));
+    let frame = ui.select_mixer_track(&frame, "Echo", 2);
+    let frame = ui.select_mixer_track(&frame, "Lead", 0);
+    assert_eq!(ui.session().stamp(), initial);
+
+    ui.choose(&frame, "A · Room", "Echo");
+    assert_eq!(ui.session().stamp().revision, initial.revision + 1);
+    let frame = ui.routed_mixer_frame(1);
+    assert!(combo_displays(&frame, "B · Echo"));
+    assert_number(&frame, MODULAR_SEND, 0.0, "0.00");
+    assert_number(&frame, "Echo send gain", 0.75, "0.75");
+    ui.assert_mixer_sends(&frame, 0.0, 0.75);
+    let moved = ui.capture_master();
+    assert!(moved.iter().all(|sample| sample[0].abs() < 0.0001));
+    assert!(moved.iter().any(|sample| sample[1].abs() > 0.01));
+
+    let (mixer, _) = ui.frame(None);
+    ui.frame(Some(widget_action(&mixer, "Undo", None)));
+    assert_eq!(ui.session().stamp().revision, initial.revision + 2);
+    assert!(!ui.session().can_undo());
+    let frame = ui.routed_mixer_frame(0);
+    assert!(combo_displays(&frame, "A · Room"));
+    assert_number(&frame, MODULAR_SEND, 0.75, "0.75");
+    assert_number(&frame, "Echo send gain", 0.0, "0.00");
+    ui.assert_mixer_sends(&frame, 0.75, 0.0);
+    let restored = ui.capture_master();
+    assert!(restored.iter().any(|sample| sample[0].abs() > 0.01));
+    assert!(restored.iter().all(|sample| sample[1].abs() < 0.0001));
+}
+
+#[test]
+fn modular_compressor_key_changes_live_pcm_through_detach_and_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("sidechain.nota");
+    std::fs::create_dir_all(root.join("samples")).unwrap();
+    for (name, level) in [("program", 0.05), ("detector", 0.8)] {
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[level; 2]; 48_000 * 12],
+        }
+        .write_wav(&root.join(format!("samples/{name}.wav")))
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type": 0, "name": "Program",
+                 "audioClips": [{"sample": "samples/program.wav", "startBeat": 0}],
+                 "devices": [{"builtinKind": 1, "params": [-20, 8, 0.1, 20, 0, 0, 100, 1]}]},
+                {"type": 0, "name": "Detector", "mainOutput": -1,
+                 "audioClips": [{"sample": "samples/detector.wav", "startBeat": 0}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut ui = Harness::from_document(ProjectDocument::open(&root).unwrap());
+    let initial = ui.session().stamp();
+    let arrangement = ui.start_software_clock(Some(0.0));
+    ui.frame(Some(widget_action(&arrangement, "Modular", None)));
+    let internal = ui.capture_master();
+    let peak = |block: &[[f32; 2]; BLOCK]| {
+        block[BLOCK / 2..]
+            .iter()
+            .flatten()
+            .map(|sample| sample.abs())
+            .fold(0.0, f32::max)
+    };
+    let dry = peak(&internal);
+    assert!(dry > 0.03);
+
+    let ready = |ui: &Harness| ui.app.playback.studio_ready(ui.session());
+    let (modular, _) = ui.frame(None);
+    assert!(combo_displays(&modular, "Off"));
+    ui.choose(&modular, "Off", "Detector");
+    assert_eq!(ui.session().stamp().revision, initial.revision + 1);
+    let keyed = ui.await_frame("the keyed compressor graph", ready);
+    assert!(combo_displays(&keyed, "Detector"));
+    let compressed = peak(&ui.capture_master());
+    assert!(
+        compressed > 0.0 && compressed < dry / 2.0,
+        "{compressed} vs {dry}"
+    );
+
+    ui.choose(&keyed, "Detector", "Off");
+    assert_eq!(ui.session().stamp().revision, initial.revision + 2);
+    let detached = ui.await_frame("the unkeyed compressor graph", ready);
+    assert!(combo_displays(&detached, "Off"));
+    assert!((peak(&ui.capture_master()) - dry).abs() < 0.0001);
+
+    ui.frame(Some(widget_action(&detached, "Undo", None)));
+    let restored = ui.await_frame("the restored compressor key", ready);
+    assert_eq!(ui.session().stamp().revision, initial.revision + 3);
+    assert!(combo_displays(&restored, "Detector"));
+    assert!((peak(&ui.capture_master()) - compressed).abs() < 0.0001);
+
+    ui.frame(Some(widget_action(&restored, "Undo", None)));
+    let restored = ui.await_frame("the restored internal detector", ready);
+    assert_eq!(ui.session().stamp().revision, initial.revision + 4);
+    assert!(combo_displays(&restored, "Off"));
+    assert!((peak(&ui.capture_master()) - dry).abs() < 0.0001);
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
+fn modular_exposes_a_sidechain_picker_for_a_builtin_eq() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type": 0, "name": "Program",
+                 "devices": [{"builtinKind": 0, "name": "Detector EQ"}]},
+                {"type": 0, "name": "Detector"}
+            ]
+        }))
+        .unwrap();
+    let mut ui = Harness::from_document(document);
+    let (arrangement, _) = ui.frame(None);
+    ui.frame(Some(widget_action(&arrangement, "Modular", None)));
+    let (modular, _) = ui.frame(None);
+    let nodes = &modular
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    let (label, _) = nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == accesskit::Role::Label && node.value() == Some("1 · Detector EQ")
+        })
+        .expect("the EQ detector label");
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.role() == accesskit::Role::ComboBox
+                && node.labelled_by().contains(label))
+    );
+
+    let keyed = ui.choose(&modular, "Off", "Detector");
+    assert!(combo_displays(&keyed, "Detector"));
+    ui.frame(Some(widget_action(&keyed, "Undo", None)));
+    assert!(!ui.session().can_undo());
+}

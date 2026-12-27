@@ -440,6 +440,12 @@ pub enum Command {
         reservation: TrackReservation,
         kind: u32,
     },
+    /// Place a newly authored track in a manifest slot without reordering other rows.
+    #[serde(skip)]
+    PlaceReservedTrack {
+        reservation: TrackReservation,
+        index: usize,
+    },
     /// Destination counts regular tracks only. Returns keep their order.
     MoveTrack {
         track: TrackId,

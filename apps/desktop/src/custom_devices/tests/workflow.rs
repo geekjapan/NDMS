@@ -30,6 +30,7 @@ const CASES: [(DeviceKind, &str, &str, &str); 3] = [
 struct Editor {
     ctx: Context,
     app: Desktop,
+    picked_file: Option<std::path::PathBuf>,
 }
 
 impl Editor {
@@ -40,7 +41,11 @@ impl Editor {
         let mut app = Desktop::empty(None, vec![]);
         app.perform(Transition::Open(path.to_path_buf()), &ctx);
         assert_eq!(app.path(), Some(path));
-        Self { ctx, app }
+        Self {
+            ctx,
+            app,
+            picked_file: None,
+        }
     }
 
     fn session(&self) -> &ProjectSession {
@@ -50,7 +55,11 @@ impl Editor {
     fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
         let session = &self.app.workspace.as_ref().unwrap().session;
         let editor = &mut self.app.device_editor;
-        if let Some(action) = editor.poll_custom_action() {
+        let action = match self.picked_file.take() {
+            Some(path) => editor.poll_custom_action_with_file(path),
+            None => editor.poll_custom_action(),
+        };
+        if let Some(action) = action {
             let notice = self
                 .app
                 .playback
@@ -186,15 +195,7 @@ impl Editor {
             }
         }
 
-        let session = self.session();
-        let plan = self.app.playback.hosted_plan(session).unwrap();
-        let mut renderer = plan
-            .prepare_custom_offline(session.document(), RATE)
-            .unwrap();
-        let mut pcm = [[0.0; 2]; 128];
-        renderer
-            .process_with_cue(&mut pcm, &mut [[0.0; 2]; 128])
-            .unwrap();
+        let pcm = self.render();
         if approved && !head {
             let expected = (65.0 / 127.0) * std::f32::consts::FRAC_1_SQRT_2 * 0.25 * 0.25;
             assert!(
@@ -207,6 +208,19 @@ impl Editor {
         } else {
             assert_eq!(pcm, [[0.0; 2]; 128]);
         }
+    }
+
+    fn render(&self) -> [[f32; 2]; 128] {
+        let session = self.session();
+        let plan = self.app.playback.hosted_plan(session).unwrap();
+        let mut renderer = plan
+            .prepare_custom_offline(session.document(), RATE)
+            .unwrap();
+        let mut pcm = [[0.0; 2]; 128];
+        renderer
+            .process_with_cue(&mut pcm, &mut [[0.0; 2]; 128])
+            .unwrap();
+        pcm
     }
 }
 
@@ -316,4 +330,111 @@ fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants
     drop(editor);
 
     Editor::open(&restored).verify(false, false);
+}
+
+#[test]
+fn invalid_saved_dsp_card_shows_reason_and_leaves_the_audio_bypassed() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("Invalid.nota");
+    let (_, source_file) = project(&path);
+    let invalid =
+        "export default device({\n  process(l, r) {\n    return [invalidDsp(l), r];\n  },\n});";
+    std::fs::write(path.join(source_file), invalid).unwrap();
+    let mut editor = Editor::open(&path);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let baseline = editor.render();
+    let dry = (60.0 / 127.0) * std::f32::consts::FRAC_1_SQRT_2;
+    assert!((baseline[32][0] - dry).abs() < 1e-6);
+
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    let shapes = editor.frame(vec![]);
+    let diagnostic = "line 3, column 13: unknown DSP function \"invalidDsp\"";
+    assert!(text_positions(&shapes, diagnostic).next().is_some());
+    editor.click("Approve this version");
+    let shapes = editor.frame(vec![]);
+    assert!(text_positions(&shapes, diagnostic).next().is_some());
+    assert_eq!(editor.render(), baseline);
+}
+
+#[test]
+fn legacy_device_packages_load_as_drafts_and_need_separate_playback_approval() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let project_path = root.join("Package.nota");
+    project(&project_path);
+
+    let mut wav = mono_wav();
+    for frame in wav[44..].chunks_exact_mut(4) {
+        frame.copy_from_slice(&0.5_f32.to_le_bytes());
+    }
+    let fingerprint = ProgramDigest::of(&wav).to_string();
+    let mut editor = Editor::open(&project_path);
+
+    for (stage, label, _, source) in CASES {
+        let kind = match stage {
+            DeviceKind::Audio => "audioEffect",
+            DeviceKind::Midi => "midiEffect",
+            DeviceKind::Instrument => "instrument",
+        };
+        let mut package = serde_json::json!({
+            "format": "nota.device",
+            "formatVersion": 1,
+            "id": "a54f18bd-b780-4821-b4d9-e3aba36ae954",
+            "kind": kind,
+            "name": "Synthetic device package",
+            "source": source,
+        });
+        if stage == DeviceKind::Instrument {
+            package["samples"] = serde_json::json!([fingerprint]);
+            package["sampleData"] = serde_json::json!({
+                (&fingerprint): "UklGRiwAAABXQVZFZm10IBAAAAADAAEAgLsAAADuAgAEACAAZGF0YQgAAAAAAAA/AAAAPw=="
+            });
+        }
+        let path = root.join(format!("{kind}.notadevice"));
+        std::fs::write(&path, serde_json::to_vec(&package).unwrap()).unwrap();
+
+        let before = editor.session().stamp();
+        editor.click(label);
+        editor.click("Inspect saved source");
+        editor.click("Edit source");
+        editor.click("Load DSP file into draft…");
+        editor.picked_file = Some(path);
+        let shapes = editor.frame(vec![]);
+        assert!(text_positions(&shapes, source).next().is_some());
+        editor.click("Save source");
+        assert_eq!(editor.session().stamp(), before);
+        editor.click("Validate draft");
+        editor.click("Save source");
+        assert_eq!(editor.session().stamp().revision, before.revision + 1);
+        editor.frame(vec![]);
+        let shapes = editor.frame(vec![]);
+        assert!(text_positions(&shapes, source).next().is_some());
+        assert!(
+            text_positions(&shapes, "Approve this version")
+                .next()
+                .is_some()
+        );
+        assert_eq!(editor.render(), [[0.0; 2]; 128]);
+    }
+
+    editor.approve_all();
+    let expected = (70.0 / 127.0) * std::f32::consts::FRAC_1_SQRT_2 * 0.5 * 0.5 * 0.5;
+    let frames = editor.render();
+    assert!(
+        frames[32]
+            .iter()
+            .all(|sample| (*sample - expected).abs() < 1e-6),
+        "{:?}",
+        frames[32]
+    );
+    let path = editor
+        .session()
+        .document()
+        .resolve_bundle_file(&format!("custom/samples/{fingerprint}.wav"))
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), wav);
 }

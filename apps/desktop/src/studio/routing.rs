@@ -296,19 +296,14 @@ fn sidechain_routes(
 ) {
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
         ui.label(theme::strong("Sidechain", 13.0));
-        let Some(track_index) = session.track_index(strip.id) else {
-            return;
-        };
         let mut found = false;
         for (slot, device) in array(&strip.data["devices"]).iter().enumerate() {
-            let kind = index(&device["builtinKind"])
-                .and_then(|kind| u32::try_from(kind).ok())
-                .and_then(ndms_effects::builtin_id);
-            let Some(
-                kind @ ("compressor" | "dynamic-eq" | "ceiling" | "auto-gain" | "auto-filter"
-                | "shutter" | "prism" | "vocoder"),
-            ) = kind
-            else {
+            let kind = device["builtinKind"]
+                .as_i64()
+                .and_then(|kind| i32::try_from(kind).ok())
+                .filter(|kind| device["pluginId"].is_null() && DeviceKind::builtin_sidechain(*kind))
+                .and_then(|kind| ndms_effects::builtin_id(kind as u32));
+            let Some(kind) = kind else {
                 continue;
             };
             let Some(device_id) = session.device_id(strip.id, DeviceKind::Audio, slot) else {
@@ -318,7 +313,7 @@ fn sidechain_routes(
             let raw_source = device["sidechainSource"].as_i64().unwrap_or(-1);
             let source = track_for_index(session, raw_source);
             let title = label(&device["name"]).unwrap_or(kind);
-            ui.push_id((track_index, slot), |ui| {
+            ui.push_id(device_id, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let caption = ui.label(format!("{} · {}", slot + 1, title));
                     let selected =
@@ -341,6 +336,7 @@ fn sidechain_routes(
                                     device: device_id,
                                     source: None,
                                 });
+                                ui.close();
                             }
                             for track in strips.iter().filter(|track| track.id != strip.id) {
                                 let selected = source == Some(track.id);
@@ -350,6 +346,7 @@ fn sidechain_routes(
                                         device: device_id,
                                         source: Some(track.id),
                                     });
+                                    ui.close();
                                 }
                             }
                         })

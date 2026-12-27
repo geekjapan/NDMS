@@ -2231,8 +2231,11 @@ mod tests {
                             &workspace.session,
                             &workspace.song,
                             &workspace.assets,
-                            0.,
-                            false,
+                            (0., false),
+                            crate::arrangement::add_track::TrackMenu {
+                                language: crate::settings::Language::English,
+                                recent: &[],
+                            },
                         );
                     });
                 },

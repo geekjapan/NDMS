@@ -28,6 +28,7 @@ const model = {
   scene: null,
   clips: new Map(),
   macros: null,
+  macroFrame: null,
   xy: null,
   art: null,
   lit: new Set(),
@@ -161,6 +162,7 @@ function clearSnapshots() {
   model.scene = null;
   model.clips.clear();
   model.macros = null;
+  model.macroFrame = null;
   model.art = null;
   ccSelection = undefined;
   xySelection = undefined;
@@ -370,6 +372,7 @@ function receive(message) {
       if (trackChanged) {
         clearXy();
         model.macros = null;
+        model.macroFrame = null;
         model.lit.clear();
       }
       if (changed) {
@@ -415,10 +418,16 @@ function receive(message) {
       const previous = macros();
       if (model.screen === 'Macros' && previous && (previous.di !== message.di || previous.pg !== message.pg)) {
         finishGestures(false);
+        model.macroFrame = null;
       }
       model.macros = Array.isArray(message.k) ? message : null;
       break;
     }
+    case 'led':
+      if (model.screen !== 'Macros' || !matchesMacroPage(message)) return;
+      model.macroFrame = readMacroFrame(message);
+      updateMacroDisplay();
+      return;
     case 'art':
       if (model.screen !== 'CC' || !canControl() || ccSelection || message.id !== model.project.you) return;
       model.art = readArt(message);
@@ -1718,11 +1727,80 @@ function buildScenes() {
   surface.append(stops);
 }
 
+const macroWidth = 128;
+const macroHeight = 48;
+const macroPitch = 4;
+let paintedMacro;
+
+function matchesMacroPage(frame) {
+  const macro = macros();
+  return frame && macro && frame.id === macro.id && frame.di === macro.di && frame.pg === macro.pg;
+}
+
+function readMacroFrame(packet) {
+  const size = macroWidth * macroHeight;
+  if (packet.w !== macroWidth || packet.h !== macroHeight || packet.bpp !== 4 ||
+      packet.enc !== 'rle4' || typeof packet.f !== 'string' || packet.f.length > size / 3 * 4) return null;
+  let runs;
+  try {
+    runs = atob(packet.f);
+  } catch {
+    return null;
+  }
+  const dots = new Uint8Array(size);
+  let offset = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const byte = runs.charCodeAt(i);
+    const end = offset + (byte >> 4) + 1;
+    if (end > size) return null;
+    dots.fill(byte & 15, offset, end);
+    offset = end;
+  }
+  return offset === size ? { id: packet.id, di: packet.di, pg: packet.pg, dots } : null;
+}
+
+function updateMacroDisplay() {
+  const canvas = surface.querySelector('.macro-display');
+  if (!canvas) return;
+  const frame = model.macroFrame;
+  canvas.hidden = !matchesMacroPage(frame);
+  if (canvas.hidden) return;
+  const trackColor = track()?.color;
+  const color = validColor(trackColor) ? trackColor : getComputedStyle(canvas).getPropertyValue('--accent').trim();
+  if (paintedMacro?.canvas === canvas && paintedMacro.frame === frame && paintedMacro.color === color) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    canvas.hidden = true;
+    return;
+  }
+  const paths = Array.from({ length: 16 }, () => new Path2D());
+  for (const [index, level] of frame.dots.entries()) {
+    const x = (index % macroWidth + 0.5) * macroPitch;
+    const y = (Math.floor(index / macroWidth) + 0.5) * macroPitch;
+    const radius = macroPitch * 0.38;
+    paths[level].moveTo(x + radius, y);
+    paths[level].arc(x, y, radius, 0, 2 * Math.PI);
+  }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = color;
+  for (const [level, path] of paths.entries()) {
+    ctx.globalAlpha = level === 0 ? 0.08 : 0.16 + 0.84 * level / 15;
+    ctx.fill(path);
+  }
+  paintedMacro = { canvas, frame, color };
+}
+
 function buildMacros() {
   surface.append(node('h2', 'Macros'));
+  const display = node('canvas', undefined, 'macro-display');
+  display.width = macroWidth * macroPitch;
+  display.height = macroHeight * macroPitch;
+  display.setAttribute('role', 'img');
+  display.setAttribute('aria-label', 'Device display');
+  display.hidden = true;
   const macro = macros();
   if (!macro || !macro.k.length) {
-    surface.append(node('p', 'No macro controls on this track.', 'empty'));
+    surface.append(display, node('p', 'No macro controls on this track.', 'empty'));
     return;
   }
   const row = node('div', undefined, 'section-bar');
@@ -1746,7 +1824,7 @@ function buildMacros() {
     });
     row.append(page);
   }
-  surface.append(row);
+  surface.append(row, display);
   for (const [i, knob] of macro.k.entries()) {
     if (!knob.n) continue;
     const row = node('div', undefined, 'macro-row');
@@ -1789,6 +1867,7 @@ function updateSurface() {
   } else if (model.screen === 'XY') {
     updateXy();
   } else if (model.screen === 'Macros') {
+    updateMacroDisplay();
     const macro = macros();
     for (const control of surface.querySelectorAll('[data-macro]')) {
       const knob = macro.k[Number(control.dataset.macro)];

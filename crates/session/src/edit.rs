@@ -251,6 +251,9 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::track_authoring::group_with_id(self, tracks, Some(reservation.id()))?;
             }
+            PlaceReservedTrack { reservation, index } => {
+                self.insert_track_at(reservation.id(), *index)?
+            }
             MoveTrack { track, index } => self.move_track(*track, *index)?,
             DeleteTrack { track } => self.delete_track(*track)?,
             CreateMidiClip {

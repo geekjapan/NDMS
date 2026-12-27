@@ -14,7 +14,7 @@ use super::BundleIdentity;
 pub(super) const SOURCE_LIMIT: usize = 262_144;
 const STATE_LIMIT: usize = 1024;
 pub(super) const SAMPLE_BYTES: usize = 16 << 20;
-const WAV_HEADER: usize = 44;
+pub(super) const WAV_HEADER: usize = 44;
 
 pub(super) struct Stored {
     pub(super) identity: BundleIdentity,
@@ -150,7 +150,7 @@ pub(super) fn samples(
     Ok(result)
 }
 
-fn pcm(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
+pub(super) fn pcm(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
     let header = bytes.get(..WAV_HEADER)?;
     let data = &bytes[WAV_HEADER..];
     let u32_at = |n| u32::from_le_bytes(header[n..n + 4].try_into().unwrap());

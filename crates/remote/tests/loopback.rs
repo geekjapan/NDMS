@@ -17,6 +17,9 @@ use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
+#[path = "loopback/macro_display.rs"]
+mod macro_display;
+
 struct Bundle(PathBuf);
 
 impl Bundle {

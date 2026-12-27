@@ -11,6 +11,7 @@ mod remote;
 mod routing_edit;
 mod scene_capture;
 mod typing;
+pub(crate) use typing::TypingInput;
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod wasapi;
 
@@ -37,7 +38,10 @@ use eframe::egui::{self, Context, RichText, Ui};
 use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
 };
-use ndms_engine::{HybridCounters, HybridObserver, Renderer, StreamingObserver, StreamingPolicy};
+use ndms_engine::{
+    HybridCounters, HybridObserver, Renderer, StereoMaster, StereoMeasureGate, StereoReadback,
+    StreamingObserver, StreamingPolicy,
+};
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
 };
@@ -238,6 +242,9 @@ pub struct Playback {
     lookahead: Option<HybridCounters>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    stereo_gate: StereoMeasureGate,
+    stereo_master: Option<StereoMaster>,
+    stereo: Option<(GraphStamp, Arc<StereoReadback>)>,
     mixer_levels: Vec<[f32; 2]>,
     unpublished_non_routing_edit: bool,
     routing_release: Option<RoutingRelease>,
@@ -803,16 +810,40 @@ impl Playback {
         }
 
         let document = Playback::live_recording_document(session)?;
+        let master = StereoMaster::with_gate(self.stereo_gate.clone());
         let prepared = negotiation.and_then(|negotiation| {
-            let renderer = Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
-            Ok((negotiation, renderer))
+            let mut renderer =
+                Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
+            let peaks = renderer.observe_track_peaks();
+            let stereo = renderer
+                .observe_stereo_with_gate(Some(master.clone()), Some(self.stereo_gate.clone()))?;
+            Ok((negotiation, renderer, peaks, stereo))
         });
-        if let Some(output) = &mut self.output {
-            let connected = prepared.and_then(|(negotiation, renderer)| {
-                output.reconnect_prepared(negotiation, renderer, target)
-            });
-            if let Err(error) = connected {
-                if output.status().needs_reconnect {
+        let connected = prepared.and_then(|(negotiation, renderer, peaks, stereo)| {
+            if let Some(output) = &mut self.output {
+                output.reconnect_prepared_with_stereo(
+                    negotiation,
+                    renderer,
+                    target,
+                    Some(master.clone()),
+                )?;
+            } else {
+                self.output = Some(negotiation.open_prepared_with_stereo(
+                    renderer,
+                    target,
+                    master.clone(),
+                )?);
+            }
+            Ok((peaks, stereo))
+        });
+        let (peaks, stereo) = match connected {
+            Ok(readback) => readback,
+            Err(error) => {
+                if self
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.status().needs_reconnect)
+                {
                     self.playing = false;
                     self.peak = [0.0; 2];
                 }
@@ -820,14 +851,11 @@ impl Playback {
                 self.error = Some(error.clone());
                 return Err(error);
             }
-        } else {
-            self.output = Some(
-                prepared
-                    .and_then(|(negotiation, renderer)| negotiation.open_prepared(renderer, target))
-                    .map_err(|error| error.to_string())?,
-            );
-        }
+        };
         self.install_stream_state(target, route, Vec::new());
+        self.track_peaks = Some((target, peaks));
+        self.stereo_master = Some(master);
+        self.stereo = Some((target, stereo));
         Ok(())
     }
 
@@ -866,6 +894,50 @@ impl Playback {
         self.preparing = true;
         self.error = None;
         Ok(())
+    }
+
+    #[cfg(all(
+        test,
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            all(windows, target_pointer_width = "64")
+        )
+    ))]
+    pub(crate) fn prepare_test_output(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        self.prepare_open(
+            ctx,
+            session,
+            self.hosted_plan(session)?,
+            Output::negotiate_silent(),
+            OutputRoute::default(),
+            start_at,
+        )
+    }
+
+    #[cfg(all(
+        test,
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            all(windows, target_pointer_width = "64")
+        )
+    ))]
+    pub(crate) fn capture_test_master(
+        &mut self,
+        session: &ProjectSession,
+    ) -> ndms_realtime::BusCapture {
+        let control = self.output.as_mut().unwrap().control();
+        let target = stamp(session);
+        assert_eq!(control.snapshot().stamp, target);
+        control
+            .start_bus_capture(target, ndms_engine::NodeId::Master, 32_768)
+            .unwrap()
     }
 
     fn install_stream_state(
@@ -1043,6 +1115,9 @@ impl Playback {
         self.disk_observer = None;
         self.hybrid_observer = None;
         self.track_peaks = None;
+        self.stereo = None;
+        self.stereo_master = None;
+        self.stereo_gate.set_enabled(false);
         self.mixer_levels.clear();
         self.unpublished_non_routing_edit = false;
         self.hosted_workers.clear();
@@ -1206,6 +1281,20 @@ impl Playback {
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
         let track_peaks = Some((target, renderer.observe_track_peaks()));
+        let stereo_master = if matches!(destination, GraphDestination::Open { .. }) {
+            Some(StereoMaster::with_gate(self.stereo_gate.clone()))
+        } else {
+            self.stereo_master.clone()
+        };
+        let stereo = match renderer
+            .observe_stereo_with_gate(stereo_master.clone(), Some(self.stereo_gate.clone()))
+        {
+            Ok(stereo) => Some((target, stereo)),
+            Err(error) => {
+                self.setup_failed(error.to_string());
+                return;
+            }
+        };
         let duration = renderer.duration_frames();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
@@ -1236,6 +1325,7 @@ impl Playback {
                             }
                             self.hybrid_observer = hybrid_observer;
                             self.track_peaks = track_peaks;
+                            self.stereo = stereo;
                             self.unpublished_non_routing_edit = false;
                             self.error = None;
                         }
@@ -1252,13 +1342,19 @@ impl Playback {
                 #[cfg(all(windows, target_pointer_width = "64"))]
                 let asio_driver =
                     asio_id(&route.settings).map(|_| negotiation.config().device_name.clone());
+                let master = stereo_master.expect("new output has a Master stereo meter");
                 let result = if let Some(output) = &mut self.output {
                     output
-                        .reconnect_prepared(negotiation, renderer, target)
+                        .reconnect_prepared_with_stereo(
+                            negotiation,
+                            renderer,
+                            target,
+                            Some(master.clone()),
+                        )
                         .map(|_| ())
                 } else {
                     negotiation
-                        .open_prepared(renderer, target)
+                        .open_prepared_with_stereo(renderer, target, master.clone())
                         .map(|output| self.output = Some(output))
                 };
                 match result {
@@ -1268,6 +1364,8 @@ impl Playback {
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
+                        self.stereo = stereo;
+                        self.stereo_master = Some(master);
                         self.unpublished_non_routing_edit = false;
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
@@ -1550,6 +1648,21 @@ impl Playback {
         } else {
             (&[], [0.0; 2])
         }
+    }
+
+    pub(crate) fn show_stereo_meter(&self, enabled: bool) {
+        self.stereo_gate.set_enabled(enabled);
+    }
+
+    pub(crate) fn mixer_stereo(&self, session: &ProjectSession) -> Option<&StereoReadback> {
+        let (graph, stereo) = self.stereo.as_ref()?;
+        (*graph == stamp(session)
+            && self.studio_ready(session)
+            && self
+                .output
+                .as_ref()
+                .is_some_and(|output| !output.status().needs_reconnect))
+        .then_some(stereo)
     }
 
     pub fn hosted_graph_ready(&self, session: &ProjectSession) -> bool {

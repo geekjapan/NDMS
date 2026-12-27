@@ -9,6 +9,13 @@ use serde_json::json;
 
 use super::*;
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+mod live_routing;
+
 const SCREEN: egui::Vec2 = egui::vec2(1440.0, 1000.0);
 const TRACKS: usize = 64;
 const SCENES: usize = 8;

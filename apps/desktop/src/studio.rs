@@ -4,6 +4,7 @@ use eframe::egui;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
+use crate::arrangement::add_track::{AddTrack, TrackMenu};
 use crate::settings::Language;
 use crate::song::array;
 
@@ -26,6 +27,7 @@ pub(crate) struct StudioState {
 pub(crate) struct StudioInput {
     pub(crate) commands: Vec<Command>,
     pub(crate) select_track: Option<TrackId>,
+    pub(crate) add_track: Option<AddTrack>,
     pub(crate) playback: Option<StudioPlayback>,
     pub(crate) record_slot: Option<(TrackId, usize)>,
     pub(crate) stop_slot_recording: bool,
@@ -119,8 +121,9 @@ impl StudioState {
         ui: &mut egui::Ui,
         session: &ProjectSession,
         runtime: &StudioRuntime,
-        language: Language,
+        track_menu: TrackMenu<'_>,
     ) -> StudioInput {
+        let language = track_menu.language;
         let stamp = session.stamp();
         if self
             .grid
@@ -139,7 +142,7 @@ impl StudioState {
         let mut edit = None;
         let mut input = ui
             .push_id(("session", stamp.generation), |ui| {
-                grid.show(ui, runtime, stamp, &mut self.held, &mut edit, language)
+                grid.show(ui, runtime, stamp, &mut self.held, &mut edit, track_menu)
             })
             .inner;
         if let Some(target) = input

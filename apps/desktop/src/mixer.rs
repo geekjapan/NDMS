@@ -16,6 +16,40 @@ use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+mod stereo_map;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MixerView {
+    #[default]
+    Strips,
+    StereoMap,
+}
+
+const VIEW: &str = "mixer-view";
+
+pub(crate) fn map_selected(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<MixerView>(Id::new(VIEW))) == Some(MixerView::StereoMap)
+}
+
+pub(crate) use stereo_map::cancel_gesture as cancel_map_gesture;
+
+pub(crate) fn view_selector(ui: &mut Ui) {
+    let map_selected = map_selected(ui.ctx());
+    for (view, label) in [
+        (MixerView::Strips, "Strips"),
+        (MixerView::StereoMap, "Stereo Map"),
+    ] {
+        let selected = map_selected == (view == MixerView::StereoMap);
+        let response = ui.selectable_label(selected, label);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+        });
+        if project_focus(ui, response).clicked() {
+            ui.data_mut(|data| data.insert_temp(Id::new(VIEW), view));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StripLayout {
     #[default]
@@ -38,6 +72,7 @@ pub struct MixerInput {
     pub commands: Vec<Command>,
 }
 
+#[cfg(test)]
 pub fn show(
     ui: &mut Ui,
     song: &Song,
@@ -45,6 +80,18 @@ pub fn show(
     selected: Option<TrackId>,
     meters: (&[[f32; 2]], [f32; 2]),
     playing: bool,
+) -> MixerInput {
+    show_with_stereo(ui, song, session, selected, meters, playing, None)
+}
+
+pub(crate) fn show_with_stereo(
+    ui: &mut Ui,
+    song: &Song,
+    session: &ProjectSession,
+    selected: Option<TrackId>,
+    meters: (&[[f32; 2]], [f32; 2]),
+    playing: bool,
+    stereo: Option<&ndms_engine::StereoReadback>,
 ) -> MixerInput {
     let mut input = MixerInput::default();
     let manifest = session.document().manifest();
@@ -61,7 +108,7 @@ pub fn show(
             .and_then(|index| session.track_id(index))
             .and_then(|id| song.track(id))
     });
-    ui.horizontal_top(|ui| {
+    let show_strips = |ui: &mut Ui, input: &mut MixerInput| {
         let master_room = match layout {
             StripLayout::Full => 126.0,
             StripLayout::Compact => 100.0,
@@ -94,7 +141,7 @@ pub fn show(
                                             &returns,
                                             meters.0.get(index).copied().unwrap_or_default(),
                                             selected == Some(track.id),
-                                            &mut input,
+                                            input,
                                         );
                                     });
                                 }
@@ -105,7 +152,33 @@ pub fn show(
         );
         ui.separator();
         master(ui, layout, meters.1, playing);
-    });
+    };
+    if map_selected(ui.ctx()) {
+        let width = ui.available_width();
+        let strip_width = (width * 0.40).clamp(230.0, 440.0);
+        let map_width = (width - strip_width - ui.spacing().item_spacing.x).max(170.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(map_width, 155.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    stereo_map::show(
+                        ui, song, session, selected, stereo, meters.0, playing, &mut input,
+                    );
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(strip_width, 155.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.horizontal_top(|ui| show_strips(ui, &mut input));
+                },
+            );
+        });
+    } else {
+        stereo_map::cancel_gesture(ui.ctx());
+        ui.horizontal_top(|ui| show_strips(ui, &mut input));
+    }
     ui.horizontal(|ui| {
         let mut compact = layout == StripLayout::Compact;
         let toggle = ui

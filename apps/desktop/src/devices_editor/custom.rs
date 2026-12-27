@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
@@ -22,8 +23,9 @@ pub(super) struct Inspector {
     mcp_draft: Option<(Device, Draft, String)>,
 }
 
+#[derive(Clone, Copy)]
 enum Asset {
-    Source,
+    Source(Kind),
     Sample(u8),
 }
 
@@ -40,6 +42,7 @@ struct Selection {
 struct Draft {
     stamp: Stamp,
     source: String,
+    samples: Vec<(u8, Vec<u8>)>,
     validation: Option<Result<(), String>>,
     submitted: bool,
 }
@@ -85,6 +88,7 @@ impl Inspector {
             Draft {
                 stamp,
                 source: source.to_owned(),
+                samples: Vec::new(),
                 validation: None,
                 submitted: false,
             },
@@ -94,57 +98,61 @@ impl Inspector {
     }
 
     pub(super) fn take_action(&mut self) -> Option<Action> {
+        self.take_action_with_picker(|asset| {
+            let picker = rfd::FileDialog::new();
+            match asset {
+                Asset::Source(_) => picker
+                    .set_title("Load a custom DSP file into the draft")
+                    .add_filter("Custom DSP", &["js", "notadevice"]),
+                Asset::Sample(_) => picker
+                    .set_title("Load a WAV into the custom instrument")
+                    .add_filter("WAV", &["wav"]),
+            }
+            .pick_file()
+        })
+    }
+
+    fn take_action_with_picker(
+        &mut self,
+        pick: impl FnOnce(Asset) -> Option<PathBuf>,
+    ) -> Option<Action> {
         if let Some((stamp, device, asset)) = self.import.take()
             && let Some(selection) = self
                 .current
                 .as_mut()
                 .filter(|state| state.stamp == stamp && state.device == device)
+            && (!matches!(asset, Asset::Source(_)) || selection.draft.is_some())
+            && let Some(path) = pick(asset)
         {
             match asset {
-                Asset::Source if selection.draft.is_some() => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Load custom DSP source into the draft")
-                        .add_filter("JavaScript", &["js"])
-                        .pick_file()
-                    {
-                        match crate::custom_devices::import::source(&path) {
-                            Ok(source) => {
-                                selection.draft = Some(Draft {
-                                    stamp,
-                                    source,
-                                    validation: None,
-                                    submitted: false,
-                                });
-                                selection.feedback = Some(Ok(
-                                    "Source loaded into the draft. Validate and save it to the project.",
-                                ));
-                            }
-                            Err(error) => selection.feedback = Some(Err(error)),
-                        }
+                Asset::Source(kind) => match crate::custom_devices::import::draft(&path, kind) {
+                    Ok(file) => {
+                        selection.draft = Some(Draft {
+                            stamp,
+                            source: file.source,
+                            samples: file.samples,
+                            validation: None,
+                            submitted: false,
+                        });
+                        selection.feedback = Some(Ok(
+                            "File loaded into the draft. Validate and save it to the project.",
+                        ));
                     }
-                }
-                Asset::Sample(slot) => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Load a WAV into the custom instrument")
-                        .add_filter("WAV", &["wav"])
-                        .pick_file()
-                    {
-                        match crate::custom_devices::import::sample(&path) {
-                            Ok(wav) => {
-                                self.imported_sample = Some((
-                                    stamp,
-                                    Command::SetCustomDeviceSample {
-                                        device: device.id,
-                                        slot,
-                                        wav: Some(wav),
-                                    },
-                                ));
-                            }
-                            Err(error) => selection.feedback = Some(Err(error)),
-                        }
+                    Err(error) => selection.feedback = Some(Err(error)),
+                },
+                Asset::Sample(slot) => match crate::custom_devices::import::sample(&path) {
+                    Ok(wav) => {
+                        self.imported_sample = Some((
+                            stamp,
+                            Command::SetCustomDeviceSample {
+                                device: device.id,
+                                slot,
+                                wav: Some(wav),
+                            },
+                        ));
                     }
-                }
-                Asset::Source => {}
+                    Err(error) => selection.feedback = Some(Err(error)),
+                },
             }
         }
         self.request.take()
@@ -277,6 +285,7 @@ impl Inspector {
                     stamp,
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
+                    samples: Vec::new(),
                     validation: None,
                     submitted: false,
                 });
@@ -321,8 +330,8 @@ impl Inspector {
             };
         }
         if selection.draft.is_some() {
-            if ui.button("Load JS into draft…").clicked() {
-                self.import = Some((stamp, device, Asset::Source));
+            if ui.button("Load DSP file into draft…").clicked() {
+                self.import = Some((stamp, device, Asset::Source(kind)));
             }
             edit_source(ui, selection, kind, commands);
             return;
@@ -483,6 +492,9 @@ fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mu
         draft.validation = None;
         draft.submitted = false;
     }
+    if !draft.samples.is_empty() {
+        ui.label(format!("Imported sample slots: {}", draft.samples.len()));
+    }
     if let Some(result) = &draft.validation {
         match result {
             Ok(()) => ui.label(theme::secondary(
@@ -507,6 +519,21 @@ fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mu
                     device: selection.device.id,
                     source: draft.source.clone(),
                 });
+                // Release the old sample space before applying the replacement slots.
+                for (slot, _) in &draft.samples {
+                    commands.push(Command::SetCustomDeviceSample {
+                        device: selection.device.id,
+                        slot: *slot,
+                        wav: None,
+                    });
+                }
+                for (slot, wav) in &draft.samples {
+                    commands.push(Command::SetCustomDeviceSample {
+                        device: selection.device.id,
+                        slot: *slot,
+                        wav: Some(wav.clone()),
+                    });
+                }
                 draft.submitted = true;
             }
             ui.button("Discard draft").clicked()
@@ -566,5 +593,12 @@ fn starter(kind: Kind) -> &'static str {
   voice: { process() { return [0, 0]; } },
 });"
         }
+    }
+}
+
+#[cfg(test)]
+impl super::DeviceEditor {
+    pub(crate) fn poll_custom_action_with_file(&mut self, path: PathBuf) -> Option<Action> {
+        self.custom.take_action_with_picker(|_| Some(path))
     }
 }

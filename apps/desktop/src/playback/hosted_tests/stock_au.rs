@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::{Desktop, Transition, devices_editor::HostedApproval, files};
+use crate::{
+    Action, Desktop, Transition,
+    devices_editor::{DeviceEditorEdit, HostedApproval},
+    files,
+};
 use ndms_session::{AutomationPoint, AutomationTarget, read_hosted_plugin_state};
 use serde_json::json;
 
@@ -10,7 +14,9 @@ const RATE: u32 = 48_000;
 const BLOCK: usize = 64;
 const FRAMES: usize = 1024;
 const FIRST_IMPULSE: usize = 128;
+const DRY_IMPULSE: usize = 384;
 const SECOND_IMPULSE: usize = 512;
+const FRAMES_PER_BEAT: f64 = 24_000.0;
 const CUTOFF: u32 = 0;
 
 fn approval(session: &ProjectSession) -> HostedApproval {
@@ -41,6 +47,104 @@ fn process_live(graph: &mut PreparedGraph, output: &mut [[f32; 2]]) {
     assert!(output.iter().flatten().all(|sample| sample.is_finite()));
 }
 
+fn prepare(
+    app: &Desktop,
+    ctx: &Context,
+    callback: usize,
+) -> Result<PreparedGraph, Box<dyn std::error::Error>> {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let request = prepare_graph(
+        ctx,
+        session,
+        app.playback.hosted_plan(session)?,
+        RATE,
+        Some(callback as u32),
+        Vec::new(),
+        GraphDestination::Publish {
+            beat: 0.0,
+            keep_session: false,
+        },
+    )?;
+    let (prepared, result) = request.result.recv_timeout(HOST_WAIT * 2)?;
+    assert_eq!(prepared, stamp(session));
+    Ok(result?.0)
+}
+
+fn verify_looped_callbacks(
+    app: &mut Desktop,
+    ctx: &Context,
+    unlooped: &[[f32; 2]],
+    dry_impulse: f32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const LOOP_FRAMES: usize = 768;
+    app.dispatch(
+        Action::Commands(vec![Command::SetLoop {
+            enabled: true,
+            start_beat: 0.0,
+            end_beat: LOOP_FRAMES as f64 / FRAMES_PER_BEAT,
+        }]),
+        ctx,
+    );
+    let stamp = stamp(&app.workspace.as_ref().unwrap().session);
+    let mut reference: Option<Vec<f32>> = None;
+    for callback in [64, 128, 512] {
+        let PreparedGraph {
+            renderer,
+            workers: _workers,
+        } = prepare(app, ctx, callback)?;
+        assert_eq!(renderer.main_latency(), callback);
+        let (mut control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
+        control.play();
+        let mut output = vec![0.0; FRAMES * 4];
+        let mut wraps = 0;
+        let mut previous = 0;
+        for (index, block) in output.chunks_mut(callback * 2).enumerate() {
+            endpoint.process_interleaved(block, 2);
+            let snapshot = control.snapshot_for(stamp).unwrap();
+            let position = ((index + 1) * callback) % LOOP_FRAMES;
+            assert_eq!(snapshot.position, position as u64, "callback {callback}");
+            assert_eq!(snapshot.session_bpm, 120.0);
+            assert!((snapshot.session_beat - position as f64 / FRAMES_PER_BEAT).abs() < 1e-12);
+            assert!(snapshot.playing && !snapshot.faulted && !snapshot.render_faulted);
+            assert_eq!(snapshot.hosted_insert_count, 1);
+            assert_eq!(snapshot.hosted_pipeline_frames, callback as u64);
+            assert_eq!(snapshot.hosted_unavailable, 0);
+            assert_eq!(snapshot.hosted_underruns, 0);
+            assert_eq!(snapshot.hosted_late_blocks, 0);
+            assert!(!snapshot.hosted_callback_exceeds_pipeline);
+            wraps += usize::from(position < previous);
+            previous = position;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(wraps, 2);
+        assert!(
+            output[..(FIRST_IMPULSE + callback) * 2]
+                .iter()
+                .all(|&sample| sample == 0.0)
+        );
+        assert_eq!(output[(DRY_IMPULSE + callback) * 2 + 1], dry_impulse);
+        let aligned = &output[callback * 2..(callback + LOOP_FRAMES * 2) * 2];
+        assert!(
+            aligned[..LOOP_FRAMES * 2]
+                .iter()
+                .eq(unlooped[BLOCK..BLOCK + LOOP_FRAMES].iter().flatten()),
+            "callback {callback} changed first-pass AU render"
+        );
+        if let Some(reference) = &reference {
+            assert!(
+                aligned == reference,
+                "callback {callback} changed looped AU render"
+            );
+        } else {
+            reference = Some(aligned.to_vec());
+        }
+        eprintln!(
+            "Apple AU {callback}-frame callback: compensated audio and two transport wraps verified"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the self-built sibling ndms-plugin-host on macOS"]
 fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_live_audio()
@@ -56,6 +160,13 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
         frames: input,
     }
     .write_wav(&root.join("samples/impulses.wav"))?;
+    let mut input = vec![[0.0; 2]; FRAMES];
+    input[DRY_IMPULSE][1] = 0.25;
+    ndms_media::Audio {
+        sample_rate: RATE,
+        frames: input,
+    }
+    .write_wav(&root.join("samples/reference.wav"))?;
     std::fs::write(
         root.join("project.json"),
         json!({
@@ -64,6 +175,9 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
             "tracks": [{
                 "type": 0, "volume": 1.0, "pan": 0.0,
                 "audioClips": [{"sample": "samples/impulses.wav", "startBeat": 0}],
+            }, {
+                "type": 0, "volume": 1.0, "pan": 0.0,
+                "audioClips": [{"sample": "samples/reference.wav", "startBeat": 0}],
             }]
         })
         .to_string(),
@@ -83,34 +197,38 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
     )?;
     let allowed = approval(session);
     let device = allowed.device;
-    let worker = installed_worker("ndms-plugin-host")?;
-    let mut control = PluginHost::open(&worker, STOCK, RATE, HOST_WAIT)?;
-    control.set_parameter(CUTOFF, 350.0)?;
-    let state = control.save_state()?;
-    control.close()?;
     app.playback.approve_hosted(session, allowed.clone())?;
     session.apply(
         session.stamp(),
-        &[
-            Command::SetHostedPluginState {
+        &[Command::SetDeviceBypass {
+            device,
+            bypassed: false,
+        }],
+    )?;
+    let graph = prepare(&app, &ctx, BLOCK)?;
+    let control = &graph.workers[0].control;
+    control
+        .lock()
+        .unwrap()
+        .try_command(PluginCommand::SetParameter {
+            id: CUTOFF,
+            value: 350.0,
+        })?;
+    let cancel = AtomicBool::new(false);
+    let state = capture_host_state(control, &cancel)?;
+    app.dispatch(
+        Action::DeviceEditorEdit(DeviceEditorEdit::HostedState {
+            command: Command::SetHostedPluginState {
                 device,
                 expected_state: None,
                 bytes: state.as_bytes().to_vec(),
             },
-            Command::SetDeviceBypass {
-                device,
-                bypassed: false,
-            },
-        ],
-    )?;
-    let cancel = AtomicBool::new(false);
-    let initial = render_live(app.playback.hosted_plan(session)?.prepare_live(
-        session.document(),
-        RATE,
-        Some(BLOCK as u32),
-        Vec::new(),
-        &cancel,
-    )?);
+            plugin: STOCK,
+            changed: vec![CUTOFF],
+        }),
+        &ctx,
+    );
+    let initial = render_live(graph);
     assert!(
         initial[..FIRST_IMPULSE + BLOCK]
             .iter()
@@ -134,21 +252,33 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
         parameter: CUTOFF,
     };
     let points = [(0.0, 0.015, 0.5), (0.016, 0.4, 0.0)];
-    session.apply(
-        session.stamp(),
-        &points.map(|(beat, value, curve)| Command::SetAutomationPoint {
+    app.dispatch(
+        Action::Commands(
+            points
+                .map(|(beat, value, _)| Command::SetAutomationPoint {
+                    target,
+                    beat,
+                    point: Some(AutomationPoint { value, curve: 0.0 }),
+                })
+                .to_vec(),
+        ),
+        &ctx,
+    );
+    let linear = render_live(prepare(&app, &ctx, BLOCK)?);
+    let (beat, value, curve) = points[0];
+    app.dispatch(
+        Action::Commands(vec![Command::SetAutomationPoint {
             target,
             beat,
             point: Some(AutomationPoint { value, curve }),
-        }),
-    )?;
-    let automated = render_live(app.playback.hosted_plan(session)?.prepare_live(
-        session.document(),
-        RATE,
-        Some(BLOCK as u32),
-        Vec::new(),
-        &cancel,
-    )?);
+        }]),
+        &ctx,
+    );
+    let automated = render_live(prepare(&app, &ctx, BLOCK)?);
+    assert!(
+        (linear[FIRST_IMPULSE + BLOCK][0] - automated[FIRST_IMPULSE + BLOCK][0]).abs() > 0.01,
+        "editing only the curve must change interpolation at the first impulse"
+    );
     assert!(
         (initial[SECOND_IMPULSE + BLOCK][1] - automated[SECOND_IMPULSE + BLOCK][1]).abs() > 0.01
     );
@@ -156,7 +286,9 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
     let saved = scratch.path().join("Saved.nota");
     assert!(app.save_to(&ctx, &saved, false));
     assert!(ProjectDocument::open(&root)?.manifest()["tracks"][0]["devices"].is_null());
-    app.perform(Transition::Open(saved.clone()), &ctx);
+    app.perform(Transition::New, &ctx);
+    drop(app);
+    let mut app = Desktop::initialize(&ctx, vec![], Some(saved.clone()), None, Default::default());
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().root(), saved.canonicalize()?);
     assert!(!app.dirty());
@@ -170,11 +302,6 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
     assert!(saved.join(reference).is_file());
     let restored = read_hosted_plugin_state(session.document(), STOCK, reference)?;
     assert_eq!(restored.as_bytes(), state.as_bytes());
-    let mut control = PluginHost::open(&worker, STOCK, RATE, HOST_WAIT)?;
-    assert_ne!(control.parameter(CUTOFF)?, 350.0);
-    control.restore_state(&restored)?;
-    assert_eq!(control.parameter(CUTOFF)?, 350.0);
-    control.close()?;
     let lane = &session.document().manifest()["tracks"][0]["automation"][0];
     assert_eq!(lane["pluginParamId"], STOCK.automation_parameter_id(CUTOFF));
     assert_eq!(
@@ -186,19 +313,19 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
     );
     app.playback.approve_hosted(session, reopened)?;
     let plan = app.playback.hosted_plan(session)?;
-    let prepare_live = || {
-        plan.clone().prepare_live(
-            session.document(),
-            RATE,
-            Some(BLOCK as u32),
-            Vec::new(),
-            &cancel,
-        )
-    };
-    assert!(render_live(prepare_live()?) == automated);
-    eprintln!("Apple AU Save As and reopened parameter/automation DSP verified");
+    let mut live = prepare(&app, &ctx, BLOCK)?;
+    let live_state = capture_host_state(&live.workers[0].control, &cancel)?;
+    let worker = installed_worker("ndms-plugin-host")?;
+    let mut control = PluginHost::open(&worker, STOCK, RATE, HOST_WAIT)?;
+    assert_ne!(control.parameter(CUTOFF)?, 350.0);
+    for state in [&state, &live_state] {
+        control.restore_state(state)?;
+        assert_eq!(control.parameter(CUTOFF)?, 350.0);
+    }
+    control.close()?;
+    assert!(render_live(prepare(&app, &ctx, BLOCK)?) == automated);
+    eprintln!("Apple AU Save As and fresh Desktop parameter/automation DSP verified");
 
-    let mut live = prepare_live()?;
     let mut resumed = vec![[0.0; 2]; FRAMES];
     let (before_export, after_export) = resumed.split_at_mut(3 * BLOCK);
     process_live(&mut live, before_export);
@@ -237,5 +364,7 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
         resumed == automated,
         "the existing realtime graph changed across export"
     );
+    drop(live);
+    verify_looped_callbacks(&mut app, &ctx, &automated, dry.frames[DRY_IMPULSE][1])?;
     Ok(())
 }

@@ -17,6 +17,7 @@ use crate::{Access, Core, Fader};
 pub(crate) struct Wire {
     pub(crate) packets: Vec<Value>,
     pub(crate) clips: Option<crate::previews::Previews>,
+    pub(crate) macro_frame: Option<crate::controls::MacroFrame>,
 }
 
 const MAX_TRACKS: usize = 128;
@@ -460,18 +461,31 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                 .iter()
                 .filter(|extra| match extra["t"].as_str() {
                     Some("mac" | "xy") => core.controls.stamp.is_none(),
+                    Some("led") => {
+                        core.controls.stamp.is_none()
+                            && peer.selection.screen == "Macros"
+                            && peer.selection.macro_pages != 0
+                            && extra["id"].as_u64() == Some(track.map_or(0, u64::from))
+                    }
                     Some("clips") => peer.selection.screen == "Scenes",
                     _ => true,
                 })
                 .cloned(),
         );
+        let mut macro_frame = None;
         if core.controls.stamp == Some(stamp) {
             match peer.selection.screen.as_str() {
-                "Macros" => packets.push(peer.control_cursor.macros(
-                    &core.controls,
-                    track,
-                    peer.selection.macro_pages != 0,
-                )),
+                "Macros" => {
+                    let paged = peer.selection.macro_pages != 0;
+                    packets.push(peer.control_cursor.macros(&core.controls, track, paged));
+                    if paged {
+                        macro_frame = Some(peer.control_cursor.display(
+                            &core.controls,
+                            track,
+                            stamp.generation,
+                        ));
+                    }
+                }
                 "XY" => packets.push(crate::controls::xy(&core.controls, track)),
                 _ => {}
             }
@@ -487,7 +501,11 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             .as_ref()
             .filter(|clips| peer.selection.screen == "Scenes" && clips.stamp == stamp)
             .cloned();
-        let wire = Wire { packets, clips };
+        let wire = Wire {
+            packets,
+            clips,
+            macro_frame,
+        };
         peer.snapshot.send_if_modified(|snapshot| {
             if **snapshot == wire {
                 return false;

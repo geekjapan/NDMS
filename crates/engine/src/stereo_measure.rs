@@ -54,31 +54,57 @@ impl StereoMeasure {
     }
 }
 
+/// Shared visibility switch for a live stereo monitor. Reopening starts a fresh measurement.
+#[derive(Clone, Default)]
+pub struct StereoMeasureGate(Arc<AtomicU32>);
+
+impl StereoMeasureGate {
+    pub fn set_enabled(&self, enabled: bool) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
+                (epoch & 1 != u32::from(enabled)).then(|| epoch.wrapping_add(1))
+            });
+    }
+
+    fn epoch(&self) -> Option<u32> {
+        let epoch = self.0.load(Ordering::Relaxed);
+        (epoch & 1 != 0).then_some(epoch)
+    }
+}
+
+fn active_epoch(gate: Option<&StereoMeasureGate>) -> Option<u32> {
+    gate.map_or(Some(0), StereoMeasureGate::epoch)
+}
+
 #[derive(Default)]
 struct Energy {
     sequence: AtomicU32,
+    epoch: AtomicU32,
     values: [AtomicU32; 3],
 }
 
 impl Energy {
-    fn read(&self) -> Option<StereoMeasure> {
+    fn read(&self, epoch: u32) -> Option<StereoMeasure> {
         for _ in 0..4 {
             let before = self.sequence.load(Ordering::Acquire);
             if before & 1 == 0 {
+                let measurement_epoch = self.epoch.load(Ordering::Relaxed);
                 let values = self
                     .values
                     .each_ref()
                     .map(|value| f32::from_bits(value.load(Ordering::Relaxed)));
                 fence(Ordering::Acquire);
                 if self.sequence.load(Ordering::Relaxed) == before {
-                    return Some(StereoMeasure::from_energy(values));
+                    return (measurement_epoch == epoch)
+                        .then(|| StereoMeasure::from_energy(values));
                 }
             }
         }
         None
     }
 
-    fn fold(&self, frames: &[[f32; 2]], sample_rate: u32, clamp: bool) {
+    fn fold(&self, frames: &[[f32; 2]], sample_rate: u32, clamp: bool, epoch: u32) {
         if frames.is_empty() || sample_rate == 0 {
             return;
         }
@@ -90,8 +116,16 @@ impl Energy {
         let count = frames.len() as f64;
         let step = (1.0 - (-count / (0.3 * f64::from(sample_rate))).exp()) as f32;
         self.sequence.fetch_add(1, Ordering::AcqRel);
+        let same_epoch = self.epoch.load(Ordering::Relaxed) == epoch;
+        if !same_epoch {
+            self.epoch.store(epoch, Ordering::Relaxed);
+        }
         for (slot, sum) in self.values.iter().zip(sums) {
-            let old = f32::from_bits(slot.load(Ordering::Relaxed));
+            let old = if same_epoch {
+                f32::from_bits(slot.load(Ordering::Relaxed))
+            } else {
+                0.0
+            };
             let mean = (sum / count) as f32;
             let value = old + step * (mean - old);
             slot.store(value.to_bits(), Ordering::Relaxed);
@@ -197,12 +231,32 @@ mod tests {
 
 /// The final audible Master meter. Supply one writer per audio output.
 #[derive(Clone, Default)]
-pub struct StereoMaster(Arc<Energy>);
+pub struct StereoMaster {
+    energy: Arc<Energy>,
+    gate: Option<StereoMeasureGate>,
+}
 
 impl StereoMaster {
+    pub fn with_gate(gate: StereoMeasureGate) -> Self {
+        Self {
+            gate: Some(gate),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        active_epoch(self.gate.as_ref()).is_some()
+    }
+
+    pub fn measure(&self) -> Option<StereoMeasure> {
+        self.energy.read(active_epoch(self.gate.as_ref())?)
+    }
+
     /// Fold a post-mix output block after any monitors and preview voices are mixed.
     pub fn observe(&self, output: &[[f32; 2]], sample_rate: u32) {
-        self.0.fold(output, sample_rate, true);
+        if let Some(epoch) = active_epoch(self.gate.as_ref()) {
+            self.energy.fold(output, sample_rate, true, epoch);
+        }
     }
 }
 
@@ -211,34 +265,46 @@ pub struct StereoReadback {
     tracks: Box<[Energy]>,
     master: StereoMaster,
     external_master: bool,
+    gate: Option<StereoMeasureGate>,
 }
 
 impl StereoReadback {
     pub(crate) fn new(
         count: usize,
         external_master: Option<StereoMaster>,
+        gate: Option<StereoMeasureGate>,
     ) -> Result<Self, TryReserveError> {
         let mut tracks = Vec::new();
         tracks.try_reserve_exact(count)?;
         tracks.resize_with(count, Energy::default);
         let supplied = external_master.is_some();
+        let master = external_master.unwrap_or_else(|| {
+            gate.clone()
+                .map_or_else(StereoMaster::default, StereoMaster::with_gate)
+        });
         Ok(Self {
             tracks: tracks.into_boxed_slice(),
-            master: external_master.unwrap_or_default(),
+            master,
+            gate,
             external_master: supplied,
         })
     }
 
     pub fn measure(&self, node: NodeId) -> Option<StereoMeasure> {
         match node {
-            NodeId::Track(index) => self.tracks.get(index)?.read(),
-            NodeId::Master => self.master.0.read(),
+            NodeId::Track(index) => self
+                .tracks
+                .get(index)?
+                .read(active_epoch(self.gate.as_ref())?),
+            NodeId::Master => self.master.measure(),
         }
     }
 
     pub(crate) fn observe_track(&self, track: usize, frames: &[[f32; 2]], rate: u32) {
-        if let Some(energy) = self.tracks.get(track) {
-            energy.fold(frames, rate, false);
+        if let Some(epoch) = active_epoch(self.gate.as_ref())
+            && let Some(energy) = self.tracks.get(track)
+        {
+            energy.fold(frames, rate, false, epoch);
         }
     }
 
