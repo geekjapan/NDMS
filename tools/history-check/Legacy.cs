@@ -99,14 +99,17 @@ object Execute(JsonElement request)
             try { clip.SetNotes(0, moved); }
             finally { engine.History.EndGroup(); }
             var commit_ns = Ns(t);
-            ValidateNotes(clip.GetNotes(0), 1);
+            t = Stopwatch.GetTimestamp();
+            var after = clip.GetNotes(0);
+            var moved_state_ns = Ns(t);
+            ValidateNotes(after, 1);
             t = Stopwatch.GetTimestamp();
             Require(engine.History.Undo(), "Expected one undo entry");
             var restored = clip.GetNotes(0);
             var undo_state_ns = Ns(t);
             ValidateNotes(restored, 0);
             Require(!engine.History.CanUndo && engine.History.CanRedo, "Undo did not restore baseline in one operation");
-            return new { prepare_ns, commit_ns, undo_state_ns, verified = notes };
+            return new { prepare_ns, commit_ns, moved_state_ns, undo_state_ns, verified = notes };
         }
         case "prepare_save":
             Load(Get("base"));

@@ -418,3 +418,96 @@ fn repeated_raw_lengths_do_not_hide_invalid_later_notes_in_a_batch() {
         assert!(!session.is_dirty());
     }
 }
+
+#[test]
+fn typed_move_and_immediate_undo_restore_exact_unread_raw_starts() {
+    let notes: Value = serde_json::from_str(
+        r#"[{"pitch":60,"length":0.5,"velocity":0.725},
+            {"pitch":61,"length":0.5,"start":null,"velocity":1},
+            {"pitch":62,"length":0.25,"start":2.500e-1,"velocity":0.5}]"#,
+    )
+    .unwrap();
+    let (base, mut session, clip) = fixture(notes.clone());
+    drop(base);
+    let view = |session: &ProjectSession| {
+        session
+            .document()
+            .arrangement_midi_note_values(0, 0)
+            .unwrap()
+            .map(|row| (row.pitch, row.start, row.length, row.velocity))
+            .collect::<Vec<_>>()
+    };
+    // Only geometry is warm. The first pitch and velocity read follows the edit.
+    let geometry = session.document().arrangement_midi_notes(0, 0).unwrap();
+    assert_eq!(geometry.len(), 3);
+    let original = vec![
+        (Some(60), Some(0.), Some(0.5), Some(0.725)),
+        (Some(61), None, Some(0.5), Some(1.)),
+        (Some(62), Some(0.25), Some(0.25), Some(0.5)),
+    ];
+    let commands = [0, 1, 2].map(|index| Command::MoveNote {
+        note: session.note_id(clip, index).unwrap(),
+        start: (index + 1) as f64,
+    });
+    let mut moved = original.clone();
+    for (index, row) in moved.iter_mut().enumerate() {
+        row.1 = Some((index + 1) as f64);
+    }
+
+    let stamp = session.stamp();
+    session.apply(stamp, &commands).unwrap();
+    assert_eq!(view(&session), moved);
+    assert!(session.undo(stamp).is_err());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(view(&session), original);
+    assert_eq!(raw_notes(session.document()), &notes);
+    assert!(!session.is_dirty());
+
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(view(&session), moved);
+    let raw = raw_notes(session.document());
+    assert_eq!(
+        [&raw[0]["start"], &raw[1]["start"], &raw[2]["start"]],
+        [&json!(1.), &json!(2.), &json!(3.)]
+    );
+    assert!(session.is_dirty());
+}
+
+#[test]
+fn successive_typed_moves_keep_an_unread_snapshot_and_saved_postimage() {
+    let notes: Value =
+        serde_json::from_str(r#"[{"pitch":64,"length":0.5,"start":1.00e-1,"velocity":0.8}]"#)
+            .unwrap();
+    let (base, mut session, clip) = fixture(notes.clone());
+    drop(base);
+    let view = |session: &ProjectSession| {
+        session.document().arrangement_midi_notes(0, 0).unwrap()[0].start
+    };
+    assert_eq!(view(&session), Some(0.1));
+    let note = session.note_id(clip, 0).unwrap();
+    let move_to = |session: &mut ProjectSession, start| {
+        session
+            .apply(session.stamp(), &[Command::MoveNote { note, start }])
+            .unwrap();
+    };
+    move_to(&mut session, 1.);
+    assert_eq!(view(&session), Some(1.));
+    let held = session.document().clone();
+    session.mark_saved();
+    move_to(&mut session, 2.);
+    assert_eq!(view(&session), Some(2.));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(view(&session), Some(1.));
+    assert!(!session.is_dirty());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(view(&session), Some(0.1));
+    assert_eq!(raw_notes(session.document()), &notes);
+    assert!(session.is_dirty());
+    assert_eq!(raw_notes(&held)[0]["start"], json!(1.));
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(raw_notes(session.document()), raw_notes(&held));
+    assert!(!session.is_dirty());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(raw_notes(session.document())[0]["start"], json!(2.));
+    assert!(session.is_dirty());
+}

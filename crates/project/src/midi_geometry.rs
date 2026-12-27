@@ -63,8 +63,12 @@ impl MidiGeometry {
         index.get(track)?.get(clip)
     }
 
+    fn cached_grid(&self, track: usize, clip: usize) -> Option<&Grid> {
+        self.0.get()?.get(track)?.get(clip)
+    }
+
     pub(crate) fn cached(&self, track: usize, clip: usize) -> Option<&[MidiNoteGeometry]> {
-        Some(self.0.get()?.get(track)?.get(clip)?.geometry.get()?)
+        Some(self.cached_grid(track, clip)?.geometry.get()?)
     }
 
     pub(crate) fn cached_mut(
@@ -159,6 +163,39 @@ fn timing_fields(note: &Value) -> (Option<&Value>, Option<&Value>) {
 }
 
 #[inline]
+fn decode_note(note: &Value) -> (MidiNoteGeometry, NotePerformance) {
+    let (mut start, mut length, mut pitch, mut velocity) = (None, None, None, None);
+    if let Some(note) = note.as_object() {
+        if note.len() <= MAX_LINEAR_NOTE_FIELDS {
+            for (key, value) in note {
+                match key.as_str() {
+                    "start" => start = Some(value),
+                    "length" => length = Some(value),
+                    "pitch" => pitch = Some(value),
+                    "velocity" => velocity = Some(value),
+                    _ => {}
+                }
+            }
+        } else {
+            start = note.get("start");
+            length = note.get("length");
+            pitch = note.get("pitch");
+            velocity = note.get("velocity");
+        }
+    }
+    let geometry = MidiNoteGeometry {
+        start: MidiNoteGeometry::start(start),
+        length: length.and_then(read_beat),
+        pitch: pitch.and_then(read_beat),
+    };
+    let performance = NotePerformance {
+        pitch: pitch.and_then(Value::as_i64),
+        velocity: velocity.and_then(read_beat),
+    };
+    (geometry, performance)
+}
+
+#[inline]
 fn read_number(number: &Number) -> Option<f64> {
     short_decimal(number.as_str().as_bytes()).or_else(|| number.as_f64())
 }
@@ -223,7 +260,10 @@ impl MidiNoteValues {
 impl ProjectDocument {
     /// Get the borrowed note geometry of a stable arrangement clip.
     pub fn arrangement_midi_notes(&self, track: usize, clip: usize) -> Option<&[MidiNoteGeometry]> {
-        let notes = self.manifest["tracks"][track]["midiClips"][clip]["notes"].as_array()?;
+        if let Some(geometry) = self.midi_geometry.cached(track, clip) {
+            return Some(geometry);
+        }
+        let notes = self.manifest()["tracks"][track]["midiClips"][clip]["notes"].as_array()?;
         let grid = self.midi_geometry.grid(self.manifest(), track, clip)?;
         Some(
             grid.geometry
@@ -237,12 +277,39 @@ impl ProjectDocument {
         track: usize,
         clip: usize,
     ) -> Option<impl ExactSizeIterator<Item = MidiNoteValues> + '_> {
-        let notes = self.manifest["tracks"][track]["midiClips"][clip]["notes"].as_array()?;
-        let geometry = self.arrangement_midi_notes(track, clip)?;
-        let grid = self.midi_geometry.grid(self.manifest(), track, clip)?;
-        let performance = grid
-            .performance
-            .get_or_init(|| notes.iter().map(NotePerformance::new).collect());
+        let grid = match self.midi_geometry.cached_grid(track, clip) {
+            Some(grid) if grid.geometry.get().is_some() => grid,
+            _ => {
+                let notes =
+                    self.manifest()["tracks"][track]["midiClips"][clip]["notes"].as_array()?;
+                let grid = self.midi_geometry.grid(self.manifest(), track, clip)?;
+                grid.geometry.get_or_init(|| {
+                    let mut performance = Vec::with_capacity(notes.len());
+                    let geometry = notes
+                        .iter()
+                        .map(|note| {
+                            let (row, values) = decode_note(note);
+                            performance.push(values);
+                            row
+                        })
+                        .collect();
+                    grid.performance.get_or_init(|| performance.into());
+                    geometry
+                });
+                grid
+            }
+        };
+        let geometry = grid.geometry.get()?;
+        let performance = grid.performance.get_or_init(|| {
+            self.manifest.with_structure(|raw| {
+                raw["tracks"][track]["midiClips"][clip]["notes"]
+                    .as_array()
+                    .expect("the geometry cache has the same clip shape as the manifest")
+                    .iter()
+                    .map(NotePerformance::new)
+                    .collect()
+            })
+        });
         Some(
             geometry
                 .iter()
@@ -264,6 +331,64 @@ impl ProjectDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_view_matches_raw_fields_across_cache_orders() {
+        let notes: Value = serde_json::from_str(
+            r#"[{"pitch":9007199254740993,"start":-0.000,"length":1e-500,"velocity":1e309},
+                {"pitch":-0.0,"start":null,"length":"bad","velocity":-0.0},
+                {"pitch":-1,"velocity":0.50000},
+                {"pitch":9223372036854775808,"start":1e309,"length":1.234567890123456789,
+                 "velocity":1e-500,"a":1,"b":2,"c":3,"d":4,"e":5},
+                {"pitch":-9223372036854775808,"start":-0,"length":1e2,"velocity":-1e-500},
+                {}, ["opaque"], null, 2026]"#,
+        )
+        .unwrap();
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] =
+            serde_json::json!([{"type":1,"midiClips":[{"lengthBeats":4,"notes":notes}]}]);
+        let document = document.with_manifest(manifest).unwrap();
+
+        for geometry_first in [false, true] {
+            let mut document = document.clone();
+            let moved = geometry_first.then(|| {
+                document.arrangement_midi_notes(0, 0).unwrap();
+                document.move_note_starts(0, 0, vec![(0, 2.0)]).unwrap()
+            });
+            let values = document.arrangement_midi_note_values(0, 0).unwrap();
+            assert_eq!(values.len(), notes.as_array().unwrap().len());
+            let geometry = document.arrangement_midi_notes(0, 0).unwrap();
+            for (index, (row, values)) in notes.as_array().unwrap().iter().zip(values).enumerate() {
+                let start = if index == 0 && geometry_first {
+                    Some(2.0)
+                } else {
+                    row.get("start").map_or(Some(0.0), Value::as_f64)
+                };
+                assert_eq!(values.start.map(f64::to_bits), start.map(f64::to_bits));
+                assert_eq!(
+                    values.length.map(f64::to_bits),
+                    row["length"].as_f64().map(f64::to_bits)
+                );
+                assert_eq!(values.pitch, row["pitch"].as_i64());
+                assert_eq!(
+                    values.velocity.map(f64::to_bits),
+                    row["velocity"].as_f64().map(f64::to_bits)
+                );
+                assert_eq!(
+                    geometry[index].pitch.map(f64::to_bits),
+                    row["pitch"].as_f64().map(f64::to_bits)
+                );
+            }
+            if let Some(mut inverse) = moved {
+                document.exchange_note_starts(&mut inverse).unwrap();
+            }
+            assert_eq!(
+                document.manifest()["tracks"][0]["midiClips"][0]["notes"],
+                notes
+            );
+        }
+    }
 
     #[test]
     fn exact_decimal_geometry_matches_raw_json() {

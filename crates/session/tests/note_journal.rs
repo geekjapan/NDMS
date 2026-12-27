@@ -136,6 +136,7 @@ fn journal_restores_the_exact_old_asset_warning_snapshot() {
     }
     .write_wav_with_channels(&audio_path, 1)
     .unwrap();
+    assert!(session.document().arrangement_midi_notes(0, 0).is_some());
     move_note(&mut session, note, 1.);
     let new = session.document().warnings().to_vec();
     assert_ne!(old, new);

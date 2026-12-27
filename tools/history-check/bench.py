@@ -146,7 +146,8 @@ def build(args):
         "original_probe_sha256": digest(original_dll),
         "rust": frozen,
         "rust_probe_sha256": digest(rust_binary),
-        "rust_note_readback": "manifest" if args.raw_note_view else "arrangement_midi_note_values",
+        "rust_note_preparation": "manifest" if args.raw_note_view else "arrangement_midi_note_values",
+        "rust_note_readback": "manifest" if args.raw_note_view or args.raw_after_edit else "arrangement_midi_note_values",
         "rust_probe_cargo_lock_sha256": digest(rust / "Cargo.lock"),
         "host": {"platform": platform.platform(), "architecture": platform.machine(),
                  "cores": os.cpu_count(), "load_average": os.getloadavg()},
@@ -168,7 +169,7 @@ class Worker:
         self.label = label
 
     def rpc(self, op, **fields):
-        request = json.dumps({"op": op, **{name: str(value) for name, value in fields.items()}})
+        request = json.dumps({"op": op, **fields}, default=os.fspath)
         start = time.perf_counter_ns()
         self.proc.stdin.write(request.encode() + b"\n")
         self.proc.stdin.flush()
@@ -258,12 +259,13 @@ def verify_bundle(path, uid, pcm, history=None):
 def measure(case, worker, reopener, fixture, out):
     if case == "P05":
         setup = worker.rpc("prepare_edit", base=fixture["base"])
-        edit = worker.rpc("edit")
+        edit = worker.rpc("edit", raw_after_edit=fixture["raw_after_edit"])
+        total = sum(edit[key] for key in ("prepare_ns", "commit_ns", "moved_state_ns", "undo_state_ns"))
         return {**edit, "setup_rpc_ns": setup["rpc_ns"],
                 "prepare_to_commit_ns": edit["prepare_ns"] + edit["commit_ns"],
                 "commit_and_undo_state_ns": edit["commit_ns"] + edit["undo_state_ns"],
-                "rpc_residual_ns": edit["rpc_ns"] - sum(
-                    edit[key] for key in ("prepare_ns", "commit_ns", "undo_state_ns"))}
+                "prepare_through_undo_ns": total,
+                "rpc_residual_ns": edit["rpc_ns"] - total}
     if case == "P06":
         setup = worker.rpc("prepare_save", base=fixture["base"], wav=fixture["wav"])
         start = time.perf_counter_ns()
@@ -315,6 +317,7 @@ def run(args):
     wavdir = work / "external"
     wavdir.mkdir()
     fixture = {"wav": wavdir / "synthetic.wav", "base": work / "base.nota", "history": work / "history.nota"}
+    fixture["raw_after_edit"] = args.raw_after_edit
     fixture["pcm"] = generate_wave(fixture["wav"])
     with Worker(binaries["original"], env, "seed", work) as worker:
         seed = worker.rpc("seed", **{key: fixture[key] for key in ("wav", "base", "history")})
@@ -379,8 +382,11 @@ def main():
     parser.add_argument("capture", type=Path, help="P01 capture.json")
     parser.add_argument("work", type=Path, help="existing empty directory outside the repository")
     parser.add_argument("--revision", default="HEAD", help="committed NDMS input (default HEAD)")
-    parser.add_argument("--raw-note-view", action="store_true",
-                        help="read P05 notes directly from the manifest, including on older revisions")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--raw-note-view", action="store_true",
+                       help="read P05 notes directly from the manifest, including on older revisions")
+    views.add_argument("--raw-after-edit", action="store_true",
+                       help="prepare typed moves, then read their JSON representation after commit and Undo")
     parser.add_argument("--working-tree", action="store_true", help="freeze the current Rust crates for comparison")
     parser.add_argument("--pairs", type=int, default=20, help="alternating warm pairs per case (default 20)")
     args = parser.parse_args()

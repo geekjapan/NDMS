@@ -104,7 +104,7 @@ pub struct ProjectDocument {
     state_directory: Option<Arc<tempfile::TempDir>>,
     staged_scripts: BTreeMap<String, StagedState>,
     removed_script_items: BTreeSet<String>,
-    manifest: Arc<Value>,
+    manifest: note_starts::NoteManifest,
     midi_geometry: midi_geometry::MidiGeometry,
     rack_grain_sources: Arc<BTreeMap<RackGrainAddress, RackGrainSource>>,
     original_version: u32,
@@ -157,7 +157,7 @@ impl ProjectDocument {
             state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
-            manifest: Arc::new(manifest),
+            manifest: note_starts::NoteManifest::new(manifest),
             original_version,
             import_warnings,
             rack_grain_sources: Arc::default(),
@@ -421,11 +421,11 @@ impl ProjectDocument {
     }
 
     pub fn manifest(&self) -> &Value {
-        &self.manifest
+        self.manifest.raw()
     }
 
     pub fn project_key(&self) -> Option<ProjectKey> {
-        self.manifest["transport"]["key"]
+        self.manifest()["transport"]["key"]
             .as_str()
             .and_then(ProjectKey::parse)
     }
@@ -513,7 +513,7 @@ impl ProjectDocument {
             state_directory: self.state_directory.clone(),
             staged_scripts: self.staged_scripts.clone(),
             removed_script_items: self.removed_script_items.clone(),
-            manifest: Arc::new(manifest),
+            manifest: note_starts::NoteManifest::new(manifest),
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
             rack_grain_sources: self.rack_grain_sources.clone(),
@@ -535,7 +535,7 @@ impl ProjectDocument {
             state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
-            manifest: Arc::new(json!({
+            manifest: note_starts::NoteManifest::new(json!({
                 "formatVersion": CURRENT_VERSION,
                 "app": "Nota",
                 "transport": transport_defaults(),

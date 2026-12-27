@@ -101,14 +101,24 @@ fn main() -> Result<()> {
                 let t = Instant::now();
                 session.apply(session.stamp(), &commands)?;
                 let commit_ns = t.elapsed().as_nanos();
-                verify_notes(&read_notes(&session), 1.0);
+                let read_back: fn(&ProjectSession) -> NoteRows =
+                    if request["raw_after_edit"] == true {
+                        raw_note_view
+                    } else {
+                        read_notes
+                    };
+                let t = Instant::now();
+                let moved = read_back(&session);
+                let moved_state_ns = t.elapsed().as_nanos();
+                verify_notes(&moved, 1.0);
+                drop(moved);
                 let t = Instant::now();
                 session.undo(session.stamp())?;
-                let restored = read_notes(&session);
+                let restored = read_back(&session);
                 let undo_state_ns = t.elapsed().as_nanos();
                 verify_notes(&restored, 0.0);
                 assert!(!session.can_undo() && session.can_redo());
-                json!({"prepare_ns":prepare_ns,"commit_ns":commit_ns,"undo_state_ns":undo_state_ns,"verified":NOTES})
+                json!({"prepare_ns":prepare_ns,"commit_ns":commit_ns,"moved_state_ns":moved_state_ns,"undo_state_ns":undo_state_ns,"verified":NOTES})
             }
             "prepare_save" => {
                 let file = path("wav");

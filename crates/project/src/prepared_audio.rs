@@ -320,7 +320,7 @@ impl ProjectDocument {
             ));
         }
         let mut result = self.clone();
-        let track = Arc::make_mut(&mut result.manifest)["tracks"]
+        let track = Arc::make_mut(result.manifest.ready())["tracks"]
             .get_mut(track_index)
             .filter(|track| track["type"].as_i64() == Some(0))
             .ok_or_else(|| ProjectError::InvalidManifest("expected an audio track".into()))?;
