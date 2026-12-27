@@ -1011,6 +1011,22 @@ impl HostedProcessor {
         self.invalid_tile = false;
     }
 
+    pub(crate) fn wait_for_pending_wet(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        if let Host::Realtime(host) = &mut self.host {
+            if self.tile_offset != 0 {
+                return Err(format!(
+                    "hosted insert has a partial tile at frame {}",
+                    self.tile_offset
+                ));
+            }
+            host.endpoint.wait_for_pending_wet(deadline)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn telemetry(&self) -> HostedTelemetry {
         match &self.host {
             Host::Realtime(host) => HostedTelemetry {

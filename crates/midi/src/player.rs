@@ -63,6 +63,13 @@ struct SceneBoundary {
     apply_clock: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingBoundary {
+    Immediate,
+    Next,
+    Reserved(u64),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchOrigin {
     Scene,
@@ -566,11 +573,36 @@ impl MidiPlayer {
         scene: usize,
         immediate: bool,
     ) -> Result<u64, MidiError> {
+        let boundary = if immediate {
+            RecordingBoundary::Immediate
+        } else {
+            RecordingBoundary::Next
+        };
+        self.queue_recording(timeline, track, scene, boundary)
+    }
+
+    pub fn queue_recording(
+        &mut self,
+        timeline: &MidiTimeline,
+        track: usize,
+        scene: usize,
+        boundary: RecordingBoundary,
+    ) -> Result<u64, MidiError> {
         self.launchable_track(timeline, track)?;
         if scene >= self.scene_count {
             return Err(MidiError::Scene(scene));
         }
-        let quantum = if immediate { 0.0 } else { self.quant };
+        let quantum = if boundary == RecordingBoundary::Immediate {
+            0.0
+        } else {
+            self.quant
+        };
+        if let RecordingBoundary::Reserved(frame) = boundary {
+            let beat = self.launch_beat(self.beat(), quantum);
+            if self.clock().frame(beat, 0.0).max(self.position) != frame {
+                return Err(MidiError::RecordingBoundaryMissed);
+            }
+        }
         Ok(self.schedule_empty_slot(track, scene, quantum, LaunchOrigin::Recording))
     }
 

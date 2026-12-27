@@ -51,6 +51,7 @@ fn descriptor(info: &plughost_core::PluginInfo) -> Result<PluginDescriptor, Plug
         id: format!("vst3:{}", info.id.class_id()).parse()?,
         name: info.name.clone(),
         vendor: (!vendor.is_empty()).then(|| vendor.to_owned()),
+        category: (!info.categories.is_empty()).then(|| info.categories.join("|")),
         version: info.version.parse().unwrap_or_default(),
     })
 }

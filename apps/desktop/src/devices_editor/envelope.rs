@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Time scale, curve shape and gestures follow Nota's VoltEnv.cs.
+
+use eframe::egui::{self, Align2, ComboBox, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
+use ndms_session::{Command, DeviceKind, Stamp};
+
+use super::{Card, builtin_kind, parameters::Parameter};
+use crate::theme;
+
+const HOLD: f32 = 0.18;
+const MIN_SPAN: f64 = 0.05;
+const VOLT: [(f64, f64); 3] = [(0.001, 2.0), (0.002, 4.0), (0.002, 5.0)];
+const SAMPLER: [(f64, f64); 3] = [(0.0005, 4.0), (0.002, 6.0), (0.002, 6.0)];
+const FULL_IDS: [&str; 7] = [
+    "attack", "decay", "sustain", "release", "dcurve", "rcurve", "envexp",
+];
+const OP_IDS: [&str; 7] = ["atk", "dec", "sus", "rel", "dcurve", "rcurve", "envexp"];
+const TWIN_IDS: [&str; 7] = ["a", "d", "s", "r", "dcurve", "rcurve", "exp"];
+
+#[derive(Clone, Copy)]
+struct Spec {
+    title: &'static str,
+    prefix: &'static str,
+    ids: [&'static str; 7],
+    times: [(f64, f64); 3],
+    scope: Option<usize>,
+}
+
+impl Spec {
+    const fn new(
+        title: &'static str,
+        prefix: &'static str,
+        times: [(f64, f64); 3],
+        scope: Option<usize>,
+    ) -> Self {
+        Self {
+            title,
+            prefix,
+            ids: FULL_IDS,
+            times,
+            scope,
+        }
+    }
+}
+
+fn specs(kind: i32, selection: usize) -> Vec<Spec> {
+    let spec = Spec::new;
+    match kind {
+        1 => vec![spec("Amplitude envelope", "", SAMPLER, Some(8))],
+        2 => {
+            let mut noise = spec("Noise envelope", "", VOLT, Some(100));
+            noise.ids = [
+                "noisea",
+                "noised",
+                "noises",
+                "noiser",
+                "noisedcurve",
+                "noisercurve",
+                "noiseenvexp",
+            ];
+            vec![noise]
+        }
+        5 => {
+            let times = [(0.001, 2.0), (0.002, 3.0), (0.002, 4.0)];
+            let mut second = spec("Envelope 2", "env2", times, Some(8));
+            second.ids[6] = "exp";
+            vec![spec("Envelope 1", "", times, Some(6)), second]
+        }
+        6 | 7 => {
+            let offset = (kind == 6).then_some(0);
+            vec![
+                spec("Amplitude envelope", "", VOLT, offset),
+                spec(
+                    "Filter envelope",
+                    "f",
+                    VOLT,
+                    offset.map(|offset| offset + 2),
+                ),
+            ]
+        }
+        9 => {
+            let times = [(0.001, 4.0), (0.002, 6.0), (0.002, 8.0)];
+            let mut operator = spec(
+                "Operator envelope",
+                ["a", "b", "c", "d"][selection],
+                times,
+                Some(32 + selection * 2),
+            );
+            operator.ids = OP_IDS;
+            vec![operator]
+        }
+        13 => {
+            let times = [(0.001, 10.0), (0.004, 20.0), (0.004, 20.0)];
+            let mut filter = spec("Filter contour", "f", times, None);
+            filter.ids[3] = "decay";
+            let amp = Spec {
+                title: "Loudness contour",
+                prefix: "a",
+                ..filter
+            };
+            vec![filter, amp]
+        }
+        14 | 15 => {
+            let (times, offset) = if kind == 14 {
+                ([(0.0005, 10.0), (0.002, 15.0), (0.002, 15.0)], 24)
+            } else {
+                ([(0.001, 10.0), (0.003, 15.0), (0.003, 15.0)], 25)
+            };
+            vec![
+                spec("Filter envelope", "f", times, Some(offset)),
+                spec("Amplitude envelope", "a", times, Some(offset + 2)),
+            ]
+        }
+        17 => vec![spec("Amplitude envelope", "", SAMPLER, Some(136))],
+        18 => {
+            let times = [(0.0005, 10.0), (0.003, 15.0), (0.003, 15.0)];
+            [
+                "Filter envelope",
+                "Amplitude envelope",
+                "Modulation envelope",
+            ]
+            .into_iter()
+            .zip(["fenv", "aenv", "menv"])
+            .enumerate()
+            .map(|(i, (title, prefix))| Spec {
+                ids: TWIN_IDS,
+                ..spec(title, prefix, times, Some(26 + (selection / 2) * 6 + i * 2))
+            })
+            .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Envelope {
+    spec: Spec,
+    indices: [usize; 7],
+    defaults: [f64; 7],
+    values: [f64; 7],
+    release_locked: bool,
+    fixed_release: bool,
+    sustain_db: bool,
+}
+
+impl Envelope {
+    fn bind(
+        spec: Spec,
+        kind: i32,
+        selection: usize,
+        registry: &[ndms_instruments::Parameter],
+        params: &[Parameter],
+    ) -> Option<Self> {
+        let bank = if kind == 18 {
+            ["lo.a.", "lo.b.", "up.a.", "up.b."][selection]
+        } else {
+            ""
+        };
+        let lookup = |prefix, id| {
+            let index = registry.iter().position(|entry| {
+                entry
+                    .id
+                    .strip_prefix(bank)
+                    .and_then(|id| id.strip_prefix(prefix))
+                    == Some(id)
+            })?;
+            let value = params
+                .iter()
+                .find_map(|param| {
+                    param
+                        .snapshot()
+                        .filter(|(param_index, value)| *param_index == index && value.is_finite())
+                })?
+                .1;
+            Some((
+                index,
+                value.clamp(0.0, 1.0),
+                f64::from(registry[index].default),
+            ))
+        };
+        let mut envelope = Self {
+            spec,
+            indices: [0; 7],
+            defaults: [0.0; 7],
+            values: [0.0; 7],
+            release_locked: kind == 13,
+            fixed_release: match kind {
+                13 => lookup("", "decayon")?.1 <= 0.5,
+                14 => lookup("", "releaseon")?.1 <= 0.5,
+                _ => false,
+            },
+            sustain_db: matches!(kind, 1 | 17),
+        };
+        for (slot, id) in spec.ids.into_iter().enumerate() {
+            let (index, value, default) = lookup(spec.prefix, id)?;
+            envelope.indices[slot] = index;
+            envelope.values[slot] = value;
+            envelope.defaults[slot] = default;
+        }
+        Some(envelope)
+    }
+
+    fn seconds(self, stage: usize) -> f64 {
+        if stage == 2 && self.fixed_release {
+            return 0.004;
+        }
+        let (min, max) = self.spec.times[stage];
+        let value = self.values[[0, 1, 3][stage]];
+        min * (max / min).powf(value)
+    }
+
+    fn time_drag(self, stage: usize, seconds: f64) -> f64 {
+        let (min, max) = self.spec.times[stage];
+        (seconds.clamp(min, max) / min).ln() / (max / min).ln()
+    }
+
+    fn total(self) -> f64 {
+        (0..3).map(|stage| self.seconds(stage)).sum()
+    }
+
+    fn progress(self, scope: &[f32]) -> Option<(usize, f32)> {
+        let start = self.spec.scope?;
+        let &[stage, progress] = scope.get(start..start + 2)? else {
+            return None;
+        };
+        if !matches!(stage, 0.0 | 1.0 | 2.0 | 3.0) || !progress.is_finite() {
+            return None;
+        }
+        Some((
+            stage as usize,
+            if stage == 2.0 {
+                0.5
+            } else {
+                progress.clamp(0.0, 1.0)
+            },
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Plot {
+    bounds: Rect,
+    x: [f32; 5],
+    sustain: f32,
+    bend: [f64; 4],
+}
+
+impl Plot {
+    fn new(bounds: Rect, envelope: Envelope, pixels_per_second: f64) -> Self {
+        let width = bounds.width();
+        let left = bounds.left();
+        let right = bounds.right();
+        let width_for = |stage| ((envelope.seconds(stage) * pixels_per_second) as f32).max(2.0);
+        let attack = (left + width_for(0)).min(right);
+        let decay = (attack + width_for(1)).min(right);
+        let hold = (decay + HOLD * width).min(right);
+        let release = (hold + width_for(2)).min(right);
+        let analog = if envelope.values[6] >= 0.5 { 0.6 } else { 0.0 };
+        let curve = |index: usize| (2.0 * (envelope.values[index] - 0.5) + analog).clamp(-1.0, 1.0);
+        Self {
+            bounds,
+            x: [left, attack, decay, hold, release],
+            sustain: envelope.values[2] as f32,
+            bend: [analog, curve(4), 0.0, curve(5)],
+        }
+    }
+
+    fn point(self, stage: usize, progress: f32) -> Pos2 {
+        let bend = self.bend[stage] as f32;
+        let exponent = 1.0 + 4.0 * bend.abs();
+        let shaped = if bend > 0.0 {
+            1.0 - (1.0 - progress).powf(exponent)
+        } else {
+            progress.powf(exponent)
+        };
+        let [from, to] = match stage {
+            0 => [0.0, 1.0],
+            1 => [1.0, self.sustain],
+            2 => [self.sustain; 2],
+            _ => [self.sustain, 0.0],
+        };
+        egui::pos2(
+            egui::lerp(self.x[stage]..=self.x[stage + 1], progress),
+            self.bounds.bottom() - egui::lerp(from..=to, shaped) * self.bounds.height(),
+        )
+    }
+
+    fn handles(self, envelope: Envelope) -> [(Handle, Pos2, bool); 5] {
+        [
+            (Handle::Attack, self.point(0, 1.0), true),
+            (Handle::DecaySustain, self.point(1, 1.0), true),
+            (
+                Handle::Release,
+                self.point(3, 1.0),
+                !envelope.release_locked && !envelope.fixed_release,
+            ),
+            (Handle::DecayCurve, self.point(1, 0.5), true),
+            (Handle::ReleaseCurve, self.point(3, 0.5), true),
+        ]
+    }
+
+    fn hit(self, envelope: Envelope, point: Pos2) -> Option<Handle> {
+        self.handles(envelope)
+            .into_iter()
+            .filter(|(_, _, enabled)| *enabled)
+            .map(|(handle, pos, _)| (handle, pos.distance(point)))
+            .filter(|(_, distance)| *distance <= 8.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(handle, _)| handle)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Handle {
+    Attack,
+    DecaySustain,
+    Release,
+    DecayCurve,
+    ReleaseCurve,
+}
+
+impl Handle {
+    fn slots(self) -> &'static [usize] {
+        match self {
+            Self::Attack => &[0],
+            Self::DecaySustain => &[1, 2],
+            Self::Release => &[3],
+            Self::DecayCurve => &[4],
+            Self::ReleaseCurve => &[5],
+        }
+    }
+
+    fn curve(self) -> bool {
+        matches!(self, Self::DecayCurve | Self::ReleaseCurve)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    stamp: Stamp,
+    handle: Handle,
+    origin: Pos2,
+    pps: f64,
+    height: f32,
+}
+
+impl Drag {
+    fn values(self, mut envelope: Envelope, delta: Vec2) -> Envelope {
+        let time = |stage| {
+            if delta.x == 0.0 {
+                envelope.values[[0, 1, 3][stage]]
+            } else {
+                envelope.time_drag(
+                    stage,
+                    envelope.seconds(stage) + f64::from(delta.x) / self.pps,
+                )
+            }
+        };
+        match self.handle {
+            Handle::Attack => envelope.values[0] = time(0),
+            Handle::DecaySustain => {
+                envelope.values[1] = time(1);
+                envelope.values[2] =
+                    (envelope.values[2] - f64::from(delta.y / self.height)).clamp(0.0, 1.0);
+            }
+            Handle::Release => envelope.values[3] = time(2),
+            Handle::DecayCurve | Handle::ReleaseCurve => {
+                let slot = self.handle.slots()[0];
+                envelope.values[slot] =
+                    (envelope.values[slot] - f64::from(delta.y) / 160.0).clamp(0.0, 1.0);
+            }
+        }
+        envelope
+    }
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    card: Card<'_>,
+    stamp: Stamp,
+    params: &[Parameter],
+    commands: &mut Vec<Command>,
+    scope: &[f32],
+) {
+    if card.stage != DeviceKind::Instrument {
+        return;
+    }
+    let Some(kind) = builtin_kind(card.stage, card.value) else {
+        return;
+    };
+    let Some(reg) = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|reg| reg.kind == kind)
+    else {
+        return;
+    };
+    ui.push_id(("instrument-envelope", card.id, stamp.generation), |ui| {
+        let mut selection = 0;
+        let options: &[&str] = match kind {
+            9 => &["Operator A", "Operator B", "Operator C", "Operator D"],
+            18 => &["Lower A", "Lower B", "Upper A", "Upper B"],
+            _ => &[],
+        };
+        if !options.is_empty() {
+            let key = ui.id().with("envelope-target");
+            selection = ui.data_mut(|data| data.get_temp(key)).unwrap_or_default();
+            ComboBox::from_id_salt("envelope-target").show_index(
+                ui,
+                &mut selection,
+                options.len(),
+                |index| options[index],
+            );
+            ui.data_mut(|data| data.insert_temp(key, selection));
+        }
+        let envelopes = specs(kind, selection)
+            .into_iter()
+            .filter_map(|spec| Envelope::bind(spec, kind, selection, reg.parameters, params))
+            .collect::<Vec<_>>();
+        let span = envelopes
+            .iter()
+            .map(|envelope| envelope.total())
+            .fold(MIN_SPAN, f64::max);
+        for envelope in envelopes {
+            ui.push_id((selection, envelope.spec.title), |ui| {
+                draw(ui, envelope, span, stamp, scope, |index, value| {
+                    commands.push(Command::SetDeviceParameter {
+                        device: card.id,
+                        index,
+                        value,
+                    });
+                });
+            });
+        }
+    });
+}
+
+fn draw(
+    ui: &mut Ui,
+    envelope: Envelope,
+    span: f64,
+    stamp: Stamp,
+    scope: &[f32],
+    mut edit: impl FnMut(usize, f64),
+) {
+    ui.label(envelope.spec.title);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(32.0), 100.0),
+        Sense::click_and_drag(),
+    );
+    let bounds = Rect::from_min_max(
+        rect.min + egui::vec2(8.0, 8.0),
+        rect.max - egui::vec2(8.0, 24.0),
+    );
+    let key = response.id.with("envelope-gesture");
+    let pps = f64::from(bounds.width() * (1.0 - HOLD)) / span;
+    let plot = Plot::new(bounds, envelope, pps);
+    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape) || !input.focused);
+    let mut drag = ui
+        .data_mut(|data| data.get_temp::<Drag>(key))
+        .filter(|drag| drag.stamp == stamp);
+    let pointer = response.interact_pointer_pos();
+    let mut preview = envelope;
+    if escape {
+        drag = None;
+    } else if response.double_clicked_by(egui::PointerButton::Primary) {
+        if let Some(handle) = pointer.and_then(|pos| plot.hit(envelope, pos)) {
+            for &slot in handle.slots() {
+                preview.values[slot] = envelope.defaults[slot];
+                if preview.values[slot] != envelope.values[slot] {
+                    edit(envelope.indices[slot], preview.values[slot]);
+                }
+            }
+        }
+    } else {
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+            && let Some(handle) = plot.hit(envelope, origin)
+        {
+            drag = Some(Drag {
+                stamp,
+                handle,
+                origin,
+                pps,
+                height: bounds.height(),
+            });
+        }
+        if let Some(active) = drag {
+            if let Some(pos) = pointer {
+                preview = active.values(envelope, pos - active.origin);
+                if response.drag_stopped_by(egui::PointerButton::Primary) {
+                    for &slot in active.handle.slots() {
+                        if preview.values[slot] != envelope.values[slot] {
+                            edit(envelope.indices[slot], preview.values[slot]);
+                        }
+                    }
+                }
+            }
+            if !response.dragged_by(egui::PointerButton::Primary) {
+                drag = None;
+            }
+        }
+    }
+    ui.data_mut(|data| {
+        if let Some(drag) = drag {
+            data.insert_temp(key, drag);
+        } else {
+            data.remove::<Drag>(key);
+        }
+    });
+    paint(
+        ui,
+        rect,
+        Plot::new(bounds, preview, drag.map_or(pps, |drag| drag.pps)),
+        preview,
+        scope,
+        drag.map_or(pps, |drag| drag.pps),
+    );
+    let sustain = preview.values[2];
+    let sustain = if preview.sustain_db {
+        if sustain < 0.0001 {
+            "−∞ dB".to_owned()
+        } else {
+            format!("{:.1} dB", 20.0 * sustain.log10())
+        }
+    } else {
+        format!("{:.1}%", sustain * 100.0)
+    };
+    ui.label(theme::secondary(format!(
+        "A {}  ·  D {}  ·  S {}  ·  R {}",
+        time_text(preview.seconds(0)),
+        time_text(preview.seconds(1)),
+        sustain,
+        time_text(preview.seconds(2))
+    )));
+}
+
+fn time_text(seconds: f64) -> String {
+    if seconds < 1.0 {
+        format!("{:.1} ms", seconds * 1000.0)
+    } else {
+        format!("{seconds:.2} s")
+    }
+}
+
+fn paint(ui: &Ui, rect: Rect, plot: Plot, envelope: Envelope, scope: &[f32], pps: f64) {
+    let painter = ui.painter_at(rect);
+    let panel = ui.visuals().extreme_bg_color;
+    let grid = ui.visuals().widgets.noninteractive.bg_stroke;
+    let ink = ui.visuals().selection.stroke.color;
+    let axis = ui.visuals().weak_text_color();
+    let font = FontId::monospace(9.0);
+    painter.rect_filled(rect, 4.0, panel);
+    for level in [0.25, 0.5, 0.75] {
+        let y = egui::lerp(plot.bounds.y_range(), level);
+        painter.hline(plot.bounds.x_range(), y, grid);
+    }
+    painter.rect_filled(
+        Rect::from_x_y_ranges(plot.x[2]..=plot.x[3], plot.bounds.y_range()),
+        0.0,
+        axis.gamma_multiply(0.13),
+    );
+    let mut line = vec![plot.point(0, 0.0)];
+    for stage in 0..4 {
+        for step in 1..=24 {
+            line.push(plot.point(stage, step as f32 / 24.0));
+        }
+        if plot.x[stage + 1] - plot.x[stage] > 10.0 {
+            painter.text(
+                egui::pos2(
+                    (plot.x[stage + 1] + plot.x[stage]) * 0.5,
+                    plot.bounds.bottom() + 3.0,
+                ),
+                Align2::CENTER_TOP,
+                ["A", "D", "S", "R"][stage],
+                font.clone(),
+                axis,
+            );
+        }
+    }
+    painter.add(Shape::line(line, Stroke::new(1.5, ink)));
+    for (handle, pos, enabled) in plot.handles(envelope) {
+        if handle.curve() {
+            let corners = [
+                egui::vec2(0.0, -3.5),
+                egui::vec2(3.5, 0.0),
+                egui::vec2(0.0, 3.5),
+                egui::vec2(-3.5, 0.0),
+            ];
+            painter.add(Shape::convex_polygon(
+                corners.map(|offset| pos + offset).to_vec(),
+                panel,
+                Stroke::new(1.0, ink),
+            ));
+        } else if enabled {
+            painter.circle(pos, 3.5, panel, Stroke::new(1.3, ink));
+        } else {
+            painter.circle_filled(pos, 2.0, ink);
+        }
+    }
+    if plot.x[3] - plot.x[2] > 26.0 {
+        painter.text(
+            egui::pos2((plot.x[3] + plot.x[2]) / 2.0, plot.bounds.top()),
+            Align2::CENTER_TOP,
+            "Held",
+            font.clone(),
+            axis,
+        );
+    }
+    if let Some((stage, progress)) = envelope.progress(scope) {
+        painter.circle(
+            plot.point(stage, progress),
+            3.2,
+            ui.visuals().text_color(),
+            Stroke::new(1.2, panel),
+        );
+    }
+    let step = f64::from(plot.bounds.width() * (1.0 - HOLD)) / pps / 3.0;
+    let order = 10_f64.powf(step.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|multiple| multiple * order)
+        .min_by(|a, b| (a - step).abs().total_cmp(&(b - step).abs()))
+        .unwrap();
+    let mut label_end = rect.left();
+    for [from, to] in [[plot.x[0], plot.x[2]], [plot.x[3], plot.x[4]]] {
+        for tick in 0..7 {
+            let seconds = f64::from(tick) * step;
+            let x = from + (seconds * pps) as f32;
+            if x > to {
+                break;
+            }
+            painter.vline(x, plot.bounds.y_range(), grid);
+            let caption = if tick == 0 {
+                "0".into()
+            } else {
+                time_text(seconds)
+            };
+            let galley = painter.layout_no_wrap(caption, font.clone(), axis);
+            let x = x.min(rect.right() - galley.size().x);
+            if x >= label_end {
+                label_end = x + galley.size().x + 5.0;
+                painter.galley(egui::pos2(x, rect.bottom() - 10.0), galley, axis);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

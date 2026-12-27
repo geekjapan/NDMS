@@ -20,7 +20,7 @@ const MIN_HEIGHT: f32 = 48.0;
 const DEFAULT_HEIGHT: f32 = 112.0;
 const MAX_HEIGHT: f32 = 480.0;
 const FOLD_BELOW: f32 = MIN_HEIGHT - 30.0;
-const COMMON: [u16; 6] = [64, 1, 128, 129, 11, 2];
+pub(super) const COMMON: [u16; 6] = [64, 1, 128, 129, 11, 2];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -384,11 +384,11 @@ fn controller_automated(target: SelectedClip<'_>, cc: u16) -> bool {
     })
 }
 
-fn valid(cc: u16) -> bool {
+pub(super) fn valid(cc: u16) -> bool {
     !matches!(cc, 6 | 38 | 96..=101 | 120..=127 | 130..)
 }
 
-fn label(cc: u16) -> String {
+pub(super) fn label(cc: u16) -> String {
     let name = match cc {
         0 => "Bank select",
         1 => "Mod wheel",

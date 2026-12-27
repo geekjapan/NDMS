@@ -1,11 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::Context;
+use ndms_mcp::{HostOutcome, HostRequest, TakeRetryResult};
+use ndms_realtime::{SessionOutcome, SessionRequestId};
 use ndms_session::{SessionTakeFollow, SessionTakePlan, Stamp, TrackId};
 
-use super::{Capture, Finished, Origin, Phase, RecordingState};
+use super::{
+    Capture, Finished, Origin, Phase, RecordingState,
+    capture::{Settings, Target},
+};
+
+pub(super) type OpenSlotCapture = fn(
+    &Path,
+    Origin,
+    &ndms_session::ProjectSession,
+    &Settings,
+    Option<u32>,
+    Target,
+) -> Result<(Capture, Option<ndms_io::OutputMonitor>), String>;
 use crate::{
     Desktop,
     playback::{Playback, SlotCountIn},
@@ -14,10 +31,24 @@ use crate::{
 pub(super) struct Active {
     pub(super) plan: SessionTakePlan,
     pub(super) cancelled: bool,
-    pub(super) boundary_queued: bool,
+    boundary_queued: bool,
+    pub(super) retry_boundary: Option<RetryBoundary>,
     pub(super) count_in_clock: Option<ndms_io::RecordingClock>,
     suppress_landing: bool,
     frame: u64,
+}
+
+pub(super) struct RetryBoundary {
+    request: SessionRequestId,
+    pub(super) host: Option<HostRequest>,
+}
+
+impl RetryBoundary {
+    fn finish(self, stamp: Stamp, result: TakeRetryResult) {
+        if let Some(host) = self.host {
+            host.finish(Ok(HostOutcome::TakeRetried(result)), stamp);
+        }
+    }
 }
 
 impl Active {
@@ -25,11 +56,14 @@ impl Active {
         if self.count_in_clock.is_some() && playback.slot_count_pending() {
             self.cancelled = true;
             playback.cancel_slot_count_in(self.plan);
-        } else if capture.before_start() {
+        } else if capture.before_start() || self.retry_boundary.is_some() {
             self.cancelled = true;
             if self.boundary_queued {
                 playback.cancel_recording_boundary(self.plan);
             }
+        }
+        if let Some(boundary) = self.retry_boundary.take() {
+            boundary.finish(self.plan.stamp, TakeRetryResult::Failed);
         }
     }
 }
@@ -100,6 +134,52 @@ impl Desktop {
         scene: usize,
     ) -> Result<(), String> {
         let (plan, count_in) = self.plan_slot(track, scene)?;
+        self.start_slot_plan(expected, plan, count_in, None, Capture::start)
+    }
+
+    pub(super) fn start_slot_retry(
+        &mut self,
+        mut plan: SessionTakePlan,
+        open: OpenSlotCapture,
+    ) -> Result<(), String> {
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("Open a project first.")?
+            .session;
+        let clock = self
+            .playback
+            .slot_recording_clock(session)
+            .filter(|clock| {
+                clock.device_rate() == Some(plan.rate) && clock.position >= plan.capture_frame
+            })
+            .ok_or("Playback changed before the Session recording restarted.")?;
+        let quantized = session.document().manifest()["session"]["launchQuant"]
+            .as_f64()
+            .unwrap_or(4.0)
+            > 0.0;
+        if quantized {
+            if clock.position > plan.start_frame {
+                return Err(
+                    "The Session recording boundary passed while stopping the input.".into(),
+                );
+            }
+            plan.capture_frame = clock.position;
+        } else {
+            plan = SessionTakePlan::new(session, plan.track, plan.scene, plan.rate, clock.position)
+                .map_err(|error| error.to_string())?;
+        }
+        self.start_slot_plan(plan.stamp, plan, None, Some(quantized), open)
+    }
+
+    pub(super) fn start_slot_plan(
+        &mut self,
+        expected: Stamp,
+        plan: SessionTakePlan,
+        count_in: Option<SlotCountIn>,
+        retry: Option<bool>,
+        open: OpenSlotCapture,
+    ) -> Result<(), String> {
         if plan.stamp != expected {
             return Err("The recording target changed. Choose the slot again.".into());
         }
@@ -111,20 +191,35 @@ impl Desktop {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
         let clock = count_in.map(|_| ndms_io::RecordingClock::default());
-        let (mut capture, monitor) = Capture::start(
+        let (mut capture, monitor) = open(
             &root,
             origin,
             session,
             &self.recording.settings,
             self.playback.record_monitor_rate(),
-            super::capture::Target::Slot(plan, clock.clone()),
+            Target::Slot(plan, clock.clone()),
         )?;
-        let boundary_queued = match count_in.zip(clock.clone()) {
-            Some((count, clock)) => self
+        let (boundary_queued, retry_boundary) = match (count_in.zip(clock.clone()), retry) {
+            (Some((count, clock)), _) => self
                 .playback
                 .start_slot_count_in(session, plan, count, clock)
-                .map(|()| false),
-            None => self.playback.queue_recording_boundary(session, plan),
+                .map(|()| (false, None)),
+            (None, Some(quantized)) => self
+                .playback
+                .queue_retry_recording_boundary(session, plan, quantized)
+                .map(|request| {
+                    (
+                        true,
+                        Some(RetryBoundary {
+                            request,
+                            host: None,
+                        }),
+                    )
+                }),
+            (None, None) => self
+                .playback
+                .queue_recording_boundary(session, plan)
+                .map(|queued| (queued, None)),
         }
         .map_err(|error| {
             format!(
@@ -139,6 +234,7 @@ impl Desktop {
             plan,
             cancelled: false,
             boundary_queued,
+            retry_boundary,
             count_in_clock: clock,
             suppress_landing: false,
             frame: plan.capture_frame,
@@ -156,6 +252,16 @@ impl Desktop {
             return;
         };
         if capture.stopping() {
+            return;
+        }
+        let retry_cancelled = active
+            .retry_boundary
+            .as_ref()
+            .and_then(|boundary| boundary.host.as_ref())
+            .is_some_and(HostRequest::is_cancelled);
+        if retry_cancelled {
+            active.cancel_waiting(&mut self.playback, capture);
+            capture.request_stop();
             return;
         }
         let pending = active.count_in_clock.is_some() && self.playback.slot_count_pending();
@@ -181,6 +287,24 @@ impl Desktop {
             {
                 active.count_in_clock = None;
                 active.frame = clock.position;
+                if let Some(boundary) = &active.retry_boundary
+                    && let Some(outcome) = self
+                        .playback
+                        .retry_recording_boundary_outcome(boundary.request)
+                {
+                    let boundary = active
+                        .retry_boundary
+                        .take()
+                        .expect("matching retry boundary");
+                    if !matches!(outcome, SessionOutcome::SlotQueued { .. }) {
+                        boundary.finish(active.plan.stamp, TakeRetryResult::Failed);
+                        active.suppress_landing = true;
+                        capture
+                            .fail_slot("Playback did not accept the Session recording boundary.");
+                        return;
+                    }
+                    boundary.finish(active.plan.stamp, TakeRetryResult::Session);
+                }
                 return;
             }
             if pending && clock.position == active.plan.start_frame {
@@ -189,6 +313,13 @@ impl Desktop {
         }
         if active.count_in_clock.is_some() {
             self.playback.cancel_slot_count_in(active.plan);
+        }
+        if let Some(boundary) = active.retry_boundary.take() {
+            let stamp = self
+                .workspace
+                .as_ref()
+                .map_or(active.plan.stamp, |workspace| workspace.session.stamp());
+            boundary.finish(stamp, TakeRetryResult::Failed);
         }
         active.suppress_landing = true;
         capture.fail_slot("Playback changed before the Session take finished.");

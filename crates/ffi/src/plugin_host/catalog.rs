@@ -290,6 +290,7 @@ fn scanned_vendor_round_trips_as_an_xml_attribute_without_changing_identity() {
             id: PluginId::Vst2(42),
             name: "Gain".into(),
             vendor: vendor.map(str::to_owned),
+            category: None,
             version: 1,
         };
         let entry = Entry::scanned(descriptor, None);

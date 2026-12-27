@@ -483,6 +483,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             count_in: count_in_control,
             click: click_control,
             device_action_request: None,
+            recording_boundary: None,
             live: live_control,
             midi_preview: preview_control,
             mix,
@@ -520,6 +521,7 @@ pub struct Control {
     count_in: count_in::Control,
     click: click::Control,
     device_action_request: Option<SessionRequestId>,
+    recording_boundary: Option<(SessionRequestId, Option<SessionOutcome>)>,
     live: live_midi::LiveControl,
     midi_preview: midi_preview::Control,
     mix: mix::Writer,
@@ -544,7 +546,44 @@ impl Control {
         if stamp != self.intent.stamp {
             return Err(BusCaptureStartError::Stale);
         }
-        self.bus.start(&self.shared, stamp, node, capacity_frames)
+        self.bus
+            .start(&self.shared, stamp, Some((node, capacity_frames)), None)
+            .map(|capture| capture.expect("requested a bus"))
+    }
+
+    /// Arm the first rendered sample on this running graph. A retake may seek on that boundary.
+    /// The acknowledgement runs on the audio thread. Return false to cancel the bus tap.
+    pub fn arm_rolling_capture(
+        &mut self,
+        stamp: GraphStamp,
+        source: Option<(NodeId, usize)>,
+        retake_frame: Option<u64>,
+        acknowledge: Box<dyn Fn(Option<u64>) -> bool + Send>,
+    ) -> Result<Option<BusCapture>, BusCaptureStartError> {
+        if !self.shared.accepting_graphs.load(Acquire) {
+            return Err(BusCaptureStartError::Closed);
+        }
+        if stamp != self.intent.stamp || !self.intent.playing || self.count_in_pending() {
+            return Err(BusCaptureStartError::Stale);
+        }
+        let seek_version = self
+            .intent
+            .seek_version
+            .wrapping_add(u64::from(retake_frame.is_some()));
+        let capture = self.bus.start(
+            &self.shared,
+            stamp,
+            source,
+            Some(bus_capture::RollingStart {
+                seek_version,
+                acknowledge,
+                state: bus_capture::RollingState::Pending,
+            }),
+        )?;
+        if let Some(frame) = retake_frame {
+            self.seek(frame);
+        }
+        Ok(capture)
     }
 
     /// Replace the active touches for this exact graph. Missing faders return to their
@@ -958,6 +997,32 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueSlotImmediate { track, scene })
     }
 
+    /// Queue the empty recording slot at the reserved frame, or at the next callback
+    /// when launching is unquantized. The callback rejects a missed reservation.
+    pub fn queue_recording_boundary(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+        scene: usize,
+        frame: Option<u64>,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        let id = self.submit_session(
+            stamp,
+            SessionCommand::QueueRecordingBoundary {
+                track,
+                scene,
+                frame,
+            },
+        )?;
+        self.recording_boundary = Some((id, None));
+        Ok(id)
+    }
+
+    pub fn recording_boundary_outcome(&self, id: SessionRequestId) -> Option<SessionOutcome> {
+        let (request, outcome) = self.recording_boundary?;
+        (id == request).then_some(outcome).flatten()
+    }
+
     pub fn cancel_scene(
         &mut self,
         stamp: GraphStamp,
@@ -1183,6 +1248,11 @@ impl Control {
         if self.device_action_request == Some(receipt.id) {
             self.device_action_request = None;
         }
+        if let Some((id, outcome)) = &mut self.recording_boundary
+            && *id == receipt.id
+        {
+            *outcome = Some(receipt.outcome);
+        }
         Some(receipt)
     }
 
@@ -1276,6 +1346,24 @@ pub struct AudioEndpoint {
 }
 
 impl AudioEndpoint {
+    /// Wait for direct hosted effects in the active graph between whole-tile simulated callbacks.
+    #[doc(hidden)]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn wait_for_pending_hosted_insert_wet(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        if let Some(graph) = &mut self.active {
+            graph
+                .renderer
+                .wait_for_pending_hosted_insert_wet(deadline)?;
+        }
+        Ok(())
+    }
+
     pub fn process(&mut self, output: &mut [[f32; 2]]) {
         self.begin_block();
         let mut peak = [0.0; 2];
@@ -1549,8 +1637,6 @@ impl AudioEndpoint {
         }
         let intent = self.shared.intent.read().map(Intent::from_words);
         let active = self.active.as_ref().expect("active graph").stamp;
-        // A start command published before Play must be visible in the first playing block.
-        self.bus.refresh(active);
         let Some(intent) = intent else { return };
         let arrangement_running = self.playing && self.stop_version == intent.stop_version;
         if intent.stamp.generation == active.generation {
@@ -1587,6 +1673,7 @@ impl AudioEndpoint {
             self.playing = false;
         }
 
+        self.bus.refresh(active, intent, self.playing);
         self.click.sync(
             active.generation,
             !self.playing && !self.count_in.is_active(),
@@ -1816,7 +1903,9 @@ impl AudioEndpoint {
                 let faulted = renderer.faulted();
                 if playing {
                     let emit = session.performance(stamp);
-                    if let Some(writer) = bus.writer(stamp) {
+                    if !frames.is_empty()
+                        && let Some(writer) = bus.writer(stamp, position, faulted)
+                    {
                         if !writer.render(renderer, frames, cue.as_deref_mut(), emit) {
                             frames.fill([0.0; 2]);
                             if let Some(cue) = cue.as_deref_mut() {

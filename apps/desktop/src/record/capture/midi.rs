@@ -74,7 +74,12 @@ impl Source {
 
     fn clock(&self) -> Option<InputClock> {
         let host_time = match &self.output_clock {
-            Some(clock) => clock.host_time()?,
+            Some(clock) => {
+                if let Some(anchor) = clock.rolling_anchor() {
+                    return Some(anchor);
+                }
+                clock.host_time()?
+            }
             None => self.started.host_time,
         };
         Some(InputClock {
@@ -103,7 +108,13 @@ impl Source {
         generation: u64,
         stop: Option<u64>,
     ) -> Result<(), String> {
-        let clock = if let Some(status) = status.filter(|_| self.arrangement_lead_in.is_none()) {
+        let rolling = self
+            .output_clock
+            .as_ref()
+            .is_some_and(|clock| clock.rolling_anchor().is_some());
+        let clock = if let Some(status) =
+            status.filter(|_| self.arrangement_lead_in.is_none() && !rolling)
+        {
             let Some(clock) = status.clock else {
                 return Ok(());
             };
@@ -128,8 +139,12 @@ impl Source {
             let Some((channel, kind)) = decode(packet.words()[0]) else {
                 continue;
             };
-            let offset = ndms_io::midi_host_delta_frames(clock.host_time, packet.host_time, rate)
-                .map_err(|error| error.to_string())?;
+            let Some(offset) =
+                capture_midi_offset(clock.host_time, packet.host_time, rate, rolling)
+                    .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
             if let Some(lead_in) = self.arrangement_lead_in {
                 if let Some((frame, pickup)) =
                     arrangement_midi_time(clock.frame, lead_in, offset, stop)
@@ -185,6 +200,18 @@ impl Source {
             },
         );
     }
+}
+
+fn capture_midi_offset(
+    origin: u64,
+    event: u64,
+    rate: u32,
+    rolling: bool,
+) -> Result<Option<i64>, IoError> {
+    if rolling && event < origin {
+        return Ok(None);
+    }
+    ndms_io::midi_host_delta_frames(origin, event, rate).map(Some)
 }
 
 fn arrangement_midi_time(
@@ -295,6 +322,18 @@ fn decode(word: u32) -> Option<(u8, MidiEventKind)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_midi_drops_a_subframe_pre_arm_packet() {
+        assert_eq!(
+            capture_midi_offset(20_000, 19_999, 48_000, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            capture_midi_offset(20_000, 20_000, 48_000, true).unwrap(),
+            Some(0)
+        );
+    }
 
     #[test]
     fn session_count_in_midi_commits_held_pickup_on_the_first_sample() {

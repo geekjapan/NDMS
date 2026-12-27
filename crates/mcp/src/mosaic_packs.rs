@@ -407,7 +407,7 @@ fn case_matches(a: &str, b: &str) -> bool {
     a == b || a.to_lowercase() == b.to_lowercase()
 }
 
-fn factory_rows() -> impl Iterator<Item = MosaicPresetRow> {
+pub(crate) fn factory_rows() -> impl Iterator<Item = MosaicPresetRow> {
     ndms_instruments::factory_mosaic::factory_mosaic_presets()
         .iter()
         .map(|preset| MosaicPresetRow {

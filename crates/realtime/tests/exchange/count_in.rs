@@ -48,6 +48,84 @@ fn synth() -> Renderer {
 }
 
 #[test]
+fn rolling_capture_arms_without_restarting_audio_or_capturing_the_prefix() {
+    let (mut control, mut audio) = connect(synth(), FIRST);
+    let (mut reference_control, mut reference) = connect(synth(), FIRST);
+    control.play();
+    reference_control.play();
+    let mut frames = [[0.0; 2]; 128];
+    let mut expected = frames;
+    audio.process(&mut frames);
+    reference.process(&mut expected);
+
+    let boundary = Arc::new(AtomicUsize::new(usize::MAX));
+    let received = Arc::clone(&boundary);
+    let mut capture = control
+        .arm_rolling_capture(
+            FIRST,
+            Some((NodeId::Master, 160)),
+            None,
+            Box::new(move |frame| {
+                received.store(frame.unwrap() as usize, Relaxed);
+                true
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert_eq!(boundary.load(Relaxed), usize::MAX);
+    assert_eq!(capture.available_frames(), 0);
+
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    reference.process(&mut expected);
+    assert!(expected.iter().flatten().any(|sample| *sample != 0.0));
+    assert_eq!(frames, expected);
+    assert_eq!(boundary.load(Relaxed), 128);
+    capture.seal();
+    assert_eq!(capture.read(&mut frames), 128);
+    assert_eq!(frames, expected);
+
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    reference.process(&mut expected);
+    assert_eq!(frames, expected);
+    assert_eq!(control.snapshot().position, 384);
+    assert!(control.snapshot().playing);
+}
+
+#[test]
+fn rolling_capture_discards_requests_superseded_before_audio_acknowledges() {
+    for change in [0, 1, 2] {
+        let (mut control, mut audio) = connect(synth(), FIRST);
+        control.play();
+        let mut block = [[0.0; 2]; 64];
+        audio.process(&mut block);
+        let result = Arc::new(AtomicUsize::new(0));
+        let received = Arc::clone(&result);
+        let capture = control
+            .arm_rolling_capture(
+                FIRST,
+                Some((NodeId::Master, 128)),
+                None,
+                Box::new(move |frame| {
+                    received.store(if frame.is_some() { 1 } else { 2 }, Relaxed);
+                    frame.is_some()
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        match change {
+            0 => control.seek(200),
+            1 => control.publish(revision(1), synth()).unwrap(),
+            _ => control.stop(),
+        }
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+        assert_eq!(result.load(Relaxed), 2);
+        assert_eq!(capture.available_frames(), 0);
+        assert_eq!(control.snapshot().playing, change != 2);
+    }
+}
+
+#[test]
 fn count_in_splits_a_device_block_and_only_captures_playback() {
     let drops = Arc::new(AtomicUsize::new(0));
     let (mut control, mut audio) = connect(synth(), FIRST);

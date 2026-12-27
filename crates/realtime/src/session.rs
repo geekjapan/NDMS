@@ -198,6 +198,11 @@ pub(crate) enum Command {
         track: usize,
         scene: usize,
     },
+    QueueRecordingBoundary {
+        track: usize,
+        scene: usize,
+        frame: Option<u64>,
+    },
     CancelScene,
     CancelSceneIfPending(usize),
     ReturnToArrangement,
@@ -242,6 +247,7 @@ impl Command {
             Self::QueueScene(_)
                 | Self::QueueLandingScene { .. }
                 | Self::QueueSlotImmediate { .. }
+                | Self::QueueRecordingBoundary { .. }
                 | Self::QueueSlot { .. }
                 | Self::QueueSlotGroup { .. }
                 | Self::QueueSlotWithVelocity { .. }
@@ -588,6 +594,29 @@ impl SessionAudio {
             }
             Command::QueueSlotImmediate { track, scene } => {
                 match renderer.queue_slot_immediate(track, scene) {
+                    Ok(frame) => SessionOutcome::SlotQueued {
+                        track,
+                        scene,
+                        frame,
+                    },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
+            Command::QueueRecordingBoundary {
+                track,
+                scene,
+                frame,
+            } => {
+                if !playing {
+                    return SessionOutcome::Rejected(SceneError::IncompatibleClock);
+                }
+                let queued = match frame {
+                    Some(frame) => {
+                        renderer.queue_reserved_recording(track, scene, frame, arrangement_running)
+                    }
+                    None => renderer.queue_empty_recording(track, scene, true, arrangement_running),
+                };
+                match queued {
                     Ok(frame) => SessionOutcome::SlotQueued {
                         track,
                         scene,

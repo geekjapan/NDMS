@@ -546,6 +546,19 @@ impl Renderer {
         telemetry
     }
 
+    /// Wait for direct hosted effects between whole-tile simulated callbacks.
+    #[doc(hidden)]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn wait_for_pending_hosted_insert_wet(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        self.effects.wait_for_pending_hosted_insert_wet(deadline)
+    }
+
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))

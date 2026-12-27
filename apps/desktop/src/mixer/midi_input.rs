@@ -4,13 +4,13 @@
 
 use super::*;
 
-pub(super) fn show(
+pub(crate) fn show(
     ui: &mut Ui,
     track: &Track,
     routing: &Value,
     session: &ProjectSession,
     song: &Song,
-    input: &mut MixerInput,
+    commands: &mut Vec<Command>,
 ) {
     let legacy_source = &routing["midiFrom"];
     let source_indices = match routing["midiFromTracks"].as_array() {
@@ -34,8 +34,54 @@ pub(super) fn show(
         (false, [source]) => source.title.clone(),
         (false, _) => format!("{} MIDI sources", sources.len()),
     };
-    let response = ui
-        .scope(|ui| {
+    let choices = |ui: &mut Ui| {
+        if missing && ui.button("Clear MIDI track sources").clicked() {
+            commands.push(Command::SetTrackMidiSources {
+                track: track.id,
+                sources: Vec::new(),
+            });
+            ui.close();
+        }
+        ui.add_enabled_ui(!missing, |ui| {
+            for source in song
+                .tracks
+                .iter()
+                .filter(|source| source.id != track.id && source.kind == "MIDI")
+            {
+                let mut selected = sources.iter().any(|current| current.id == source.id);
+                let choice = ui.checkbox(&mut selected, &source.title);
+                choice.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Checkbox,
+                        choice.enabled(),
+                        selected,
+                        format!("{} as MIDI source for {}", source.title, track.title),
+                    )
+                });
+                if choice.changed() {
+                    if selected {
+                        sources.push(source);
+                    } else {
+                        sources.retain(|current| current.id != source.id);
+                    }
+                    commands.push(Command::SetTrackMidiSources {
+                        track: track.id,
+                        sources: sources.iter().map(|source| source.id).collect(),
+                    });
+                }
+            }
+        });
+    };
+    let response = if egui::containers::menu::is_in_menu(ui) {
+        let height = ui.spacing().combo_height;
+        ui.menu_button(format!("MIDI from · {summary}"), |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .show(ui, choices);
+        })
+        .response
+    } else {
+        ui.scope(|ui| {
             let spacing = ui.spacing_mut();
             spacing.interact_size.y = 14.0;
             spacing.button_padding.y = 0.0;
@@ -44,49 +90,12 @@ pub(super) fn show(
                 .width(ui.available_width())
                 .truncate()
                 .selected_text(secondary(&summary))
-                .show_ui(ui, |ui| {
-                    if missing && ui.button("Clear MIDI track sources").clicked() {
-                        input.commands.push(Command::SetTrackMidiSources {
-                            track: track.id,
-                            sources: Vec::new(),
-                        });
-                        ui.close();
-                    }
-                    ui.add_enabled_ui(!missing, |ui| {
-                        for source in song
-                            .tracks
-                            .iter()
-                            .filter(|source| source.id != track.id && source.kind == "MIDI")
-                        {
-                            let mut selected =
-                                sources.iter().any(|current| current.id == source.id);
-                            let choice = ui.checkbox(&mut selected, &source.title);
-                            choice.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::Checkbox,
-                                    choice.enabled(),
-                                    selected,
-                                    format!("{} as MIDI source for {}", source.title, track.title),
-                                )
-                            });
-                            if choice.changed() {
-                                if selected {
-                                    sources.push(source);
-                                } else {
-                                    sources.retain(|current| current.id != source.id);
-                                }
-                                input.commands.push(Command::SetTrackMidiSources {
-                                    track: track.id,
-                                    sources: sources.iter().map(|source| source.id).collect(),
-                                });
-                            }
-                        }
-                    });
-                })
+                .show_ui(ui, choices)
                 .response
-                .on_hover_text(format!("MIDI from: {summary}"))
         })
-        .inner;
+        .inner
+    }
+    .on_hover_text(format!("MIDI from: {summary}"));
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(
             egui::WidgetType::ComboBox,

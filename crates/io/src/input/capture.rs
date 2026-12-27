@@ -188,6 +188,10 @@ impl Capture {
                 self.state.callbacks.fetch_add(1, Relaxed);
                 return;
             };
+            if let Some(anchor) = clock.rolling_anchor() {
+                self.timeline_start = anchor.frame;
+                self.state.next_frame.store(anchor.frame, Relaxed);
+            }
             let offset = host_time
                 .filter(|host| *host != 0)
                 .and_then(|host| crate::midi_host_delta_frames(output_host, host, *rate).ok());
@@ -454,6 +458,95 @@ mod tests {
         let recording = recorder.finish(102).unwrap();
         let take = &recording.takes()[0];
         assert_eq!(take.start_frame, 100);
+        assert_eq!(take.audio[0].missing_frames, 0);
+        assert_eq!(
+            Audio::read(&take.audio[0].path).unwrap().frames,
+            [[-0.25; 2], [0.125; 2]]
+        );
+    }
+
+    #[test]
+    fn rolling_audio_uses_the_callback_anchor_for_punch_latency_and_recovery() {
+        use ndms_recording::{RecordingSpan, open_rolling, recover};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = crate::RecordingClock::default();
+        let resolver = clock.clone();
+        let (stream, recorder) = open_rolling(
+            tmp.path(),
+            RecordingConfig {
+                generation: 1,
+                sample_rate: 48_000,
+                start_frame: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+                audio: vec![AudioRoute {
+                    track: 0,
+                    channels: 1,
+                    source: Source::Physical {
+                        input_frames: 1,
+                        output_frames: 1,
+                    },
+                }],
+                midi: vec![],
+                session_slots: false,
+                audio_queue_frames: 16,
+                event_queue_capacity: 16,
+            },
+            None,
+            move || {
+                resolver.rolling_anchor().map(|anchor| {
+                    Ok(RecordingSpan {
+                        start: anchor.frame,
+                        punch_in: Some(anchor.frame + 1),
+                        punch_out: Some(anchor.frame + 3),
+                        loop_frames: None,
+                        project_loop: None,
+                    })
+                })
+            },
+        )
+        .unwrap();
+        let routes = stream
+            .audio
+            .into_iter()
+            .map(|sink| InputRoute {
+                channels: InputChannels::Mono(0),
+                sink,
+            })
+            .collect();
+        let mut capture = Capture::new(1, 1, 0, routes, None).unwrap();
+        capture.sync_to_output(clock.clone(), 48_000);
+        capture.process(Some(40), Some(10_000), 4, Ok(&[1.0; 4]));
+        assert_eq!(capture.state.status().next_frame, 0);
+        assert!(clock.start_rolling(20_000, 10_000));
+        let pcm = [0.75, 0.75, 0.5, -0.25, 0.125, 0.75];
+        CAPTURE_HEAP_OPS.set(Some(0));
+        capture.process(Some(44), Some(20_000), pcm.len(), Ok(&pcm));
+        assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
+        let status = capture.state.status();
+        assert_eq!(status.next_frame, 10_006);
+        assert_eq!(status.clock.unwrap().frame, 10_000);
+        assert_eq!(status.device_lost_frames, 0);
+        let path = recorder.directory().to_owned();
+        drop(capture);
+        drop(recorder);
+
+        let until = Instant::now() + Duration::from_secs(2);
+        let recording = loop {
+            match recover(&path) {
+                Ok(recording) => break recording,
+                Err(error) => assert!(Instant::now() < until, "{error}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let take = &recording.takes()[0];
+        assert!(recording.interrupted());
+        assert_eq!(take.start_frame, 10_001);
+        assert_eq!(take.frame_count, 2);
         assert_eq!(take.audio[0].missing_frames, 0);
         assert_eq!(
             Audio::read(&take.audio[0].path).unwrap().frames,

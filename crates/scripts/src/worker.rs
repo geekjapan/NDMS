@@ -165,6 +165,7 @@ struct Staging {
     allow_edits: bool,
     staged_kit_pads: usize,
     sample_frames: usize,
+    staged_mosaic_programs: usize,
     local_run: bool,
     accepting_declarations: bool,
     listener: bool,
@@ -277,6 +278,9 @@ fn stage_edit<'js>(
         Edit::ApplyFactoryPreset { .. } | Edit::ApplyFactoryPresetInPlace { .. }
     ) {
         return stage_factory_preset(ctx, state, edit);
+    }
+    if matches!(edit, Edit::LoadMosaicPreset { .. }) {
+        return stage_factory_mosaic(ctx, state, edit);
     }
     if let Some(assignment) = crate::sample_info::import::Assignment::parse(&edit)
         .map_err(|reason| state.reject(&ctx, reason))?
@@ -435,6 +439,38 @@ fn stage_edit<'js>(
         Some(value) => ctx.json_parse(serialize(&value)?),
         None => Ok(Value::new_undefined(ctx)),
     }
+}
+
+#[inline(never)]
+fn stage_factory_mosaic<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    edit: Edit,
+) -> rquickjs::Result<Value<'js>> {
+    if !state.local_run
+        || !matches!(
+            state.declaration.as_ref().map(|tool| tool.can),
+            Some(ToolAccess::Change | ToolAccess::Destroy)
+        )
+    {
+        return Err(state.reject(
+            &ctx,
+            "factory Mosaic presets require a local change tool run",
+        ));
+    }
+    let staged = crate::mosaic::FactoryLoad::stage(
+        &mut state.project,
+        &mut state.arrangement,
+        &edit,
+        || state.new_track_ids.as_mut().and_then(Iterator::next),
+        &mut state.staged_mosaic_programs,
+    )
+    .map_err(|reason| state.reject(&ctx, reason))?;
+    let Some(staged) = staged else {
+        return (-1_i32).into_js(&ctx);
+    };
+    state.edits.push(edit);
+    staged.track.into_js(&ctx)
 }
 
 // Keep the preset staging frame off other operations' QuickJS call paths.
@@ -783,6 +819,7 @@ fn install_bridge<'js>(
                         | "set_device_params"
                         | "set_instrument_sidechain"
                         | "move_device_to_track"
+                        | "load_mosaic_preset"
                         | "apply_factory_preset"
                         | "apply_factory_preset_in_place"
                 ) {
@@ -941,7 +978,8 @@ fn install_bridge<'js>(
         .chain(sample_operations)
         .chain(samples_shared.then_some(&project_samples::SIMILAR))
         .collect();
-    let local_kits = if state.borrow().local_run {
+    let local_run = state.borrow().local_run;
+    let local_kits = if local_run {
         crate::factory_kits::OPERATIONS
     } else {
         &[]
@@ -954,6 +992,7 @@ fn install_bridge<'js>(
     let edits: Vec<_> = EDIT_OPERATIONS
         .iter()
         .chain(local_kits)
+        .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
         .chain(imports)
         .collect();
     let operations = serialize(&(edits, reads, DESTROY_OPERATIONS))?;
@@ -1385,7 +1424,8 @@ fn install_bridge<'js>(
         }
     })?;
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
-        if (!history_shared && name == "list_versions")
+        if (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
+            || (!history_shared && name == "list_versions")
             || (selection.is_none() && name == "get_session_selection")
             || (!theme_list_available && name == "list_themes")
             || (!theme_file_available && name == "get_theme")
@@ -1573,6 +1613,13 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         tool["description"] = "Add an instrument track from a bundled factory kit in an approved local change tool. Returns its track ID, loaded pad or voice count, and warning.".into();
         return Some(tool);
     }
+    if name == crate::mosaic::LOAD_OPERATION.0 {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = "Load a bundled Mosaic factory preset by name in an approved local change tool. A missing or non-Mosaic top-level target creates a Mosaic track. A chain must already contain Mosaic. Returns the track ID, or -1 if the name or chain does not match.".into();
+        tool["inputSchema"]["properties"]["folder"]["description"] =
+            "Factory names are matched without using this argument.".into();
+        return Some(tool);
+    }
     crate::wire::operation_fields(name)?;
     let mut tool = catalog.definition(name)?;
     if name == "get_session" {
@@ -1598,6 +1645,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     if name == "set_rhythm_voice_source" {
         tool["description"] = "Switch a saved Rhythm voice to its built-in synth source.".into();
         tool["inputSchema"]["properties"]["source"]["enum"] = serde_json::json!(["synth"]);
+    }
+    if name == "list_mosaic_presets" {
+        tool["description"] = "List the bundled Mosaic factory presets.".into();
     }
     if name == "set_mosaic_zone" {
         tool["description"] =

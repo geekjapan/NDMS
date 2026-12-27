@@ -684,13 +684,13 @@ impl MidiRender {
         frame: u64,
         track: usize,
         scene: usize,
-        immediate: bool,
+        boundary: ndms_midi::RecordingBoundary,
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
         self.ensure_clock(frame, arrangement_running);
         let scheduled = self
             .player
-            .queue_empty_recording(&self.timeline, track, scene, immediate)
+            .queue_recording(&self.timeline, track, scene, boundary)
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
         Ok(scheduled)

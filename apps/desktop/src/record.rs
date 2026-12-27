@@ -42,6 +42,7 @@ pub(crate) struct RecordingState {
     mcp_authorization: Option<mcp::Authorization>,
     mcp_active: bool,
     retry: Option<retry::Retry>,
+    retired_slot_takes: Vec<retry::RetiredSlotTake>,
 }
 
 #[derive(Default)]
@@ -109,6 +110,7 @@ struct Saved {
 #[derive(Clone, Copy)]
 enum Intent {
     Existing,
+    Rolling,
     Slot { track: TrackId, scene: usize },
 }
 
@@ -193,11 +195,17 @@ impl RecordingState {
 
     pub(crate) fn can_retry_take(&self) -> bool {
         matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping()
-            && (self.active_slot.is_some() || capture.arrangement_beat().is_some()))
+            && (self.active_slot.as_ref().is_some_and(|active| active.retry_boundary.is_none())
+                || capture.arrangement_beat().is_some()))
     }
 
     pub(crate) fn arrangement_count_in_transport(&self) -> bool {
         matches!(&self.phase, Phase::Capturing(capture) if capture.owns_count_in_transport())
+    }
+
+    pub(crate) fn arrangement_rolling_transport(&self) -> bool {
+        matches!(&self.phase, Phase::Capturing(capture) if capture.rolling())
+            || matches!(self.phase, Phase::Authorizing(.., Intent::Rolling))
     }
 
     pub(crate) fn session_capture(&self) -> bool {
@@ -413,8 +421,16 @@ impl Desktop {
             .as_ref()
             .ok_or("Open or create a project first.")?;
         let stamp = workspace.session.stamp();
+        let intent = if matches!(intent, Intent::Existing)
+            && !self.recording.settings.session_slots
+            && self.playback.playing
+        {
+            Intent::Rolling
+        } else {
+            intent
+        };
         let hardware = match intent {
-            Intent::Existing => {
+            Intent::Existing | Intent::Rolling => {
                 if self.recording.settings.session_slots {
                     false
                 } else {
@@ -432,11 +448,6 @@ impl Desktop {
         };
         if !hardware {
             return self.start_intent(stamp, intent);
-        }
-        if matches!(intent, Intent::Existing)
-            && (self.playback.playing || self.recording.settings.audio_device.is_none())
-        {
-            return Err("Stop playback and select an audio input before recording.".into());
         }
         let id = self
             .recording
@@ -457,12 +468,22 @@ impl Desktop {
 
     fn start_intent(&mut self, expected: Stamp, intent: Intent) -> Result<(), String> {
         match intent {
-            Intent::Existing => self.start_recording(expected, self.playback.beat),
+            Intent::Rolling if !self.playback.playing => {
+                Err("Playback stopped before recording started. Press Record again.".into())
+            }
+            Intent::Existing | Intent::Rolling => {
+                self.start_recording(expected, self.playback.beat, false)
+            }
             Intent::Slot { track, scene } => self.start_slot_recording(expected, track, scene),
         }
     }
 
-    fn start_recording(&mut self, expected: Stamp, beat: f64) -> Result<(), String> {
+    fn start_recording(
+        &mut self,
+        expected: Stamp,
+        beat: f64,
+        rolling_retake: bool,
+    ) -> Result<(), String> {
         let workspace = self
             .workspace
             .as_ref()
@@ -497,10 +518,35 @@ impl Desktop {
             let mut capture = Capture::start_session(&root, origin, rate, frame, loss)?;
             capture.expect_session_snapshot(self.playback.capture_active_session_slots()?);
             capture
-        } else {
-            if self.playback.playing {
-                return Err("Stop playback before starting recording from the playhead.".into());
+        } else if self.playback.playing {
+            let plan = self
+                .playback
+                .plan_arrangement_rolling(&workspace.session, rolling_retake.then_some(beat))?;
+            let bus = capture::arrangement_bus(&workspace.session, &self.recording.settings, beat)?;
+            let (mut capture, monitor) = Capture::start(
+                &root,
+                origin,
+                &workspace.session,
+                &self.recording.settings,
+                self.playback.record_monitor_rate(),
+                capture::Target::Rolling {
+                    plan,
+                    bus: bus.is_some(),
+                },
+            )?;
+            capture
+                .arm_rolling(&mut self.playback, bus)
+                .map_err(|error| {
+                    format!(
+                        "{error} Recovery journal: {}",
+                        capture.directory().display()
+                    )
+                })?;
+            if let Some(monitor) = monitor {
+                capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
             }
+            capture
+        } else {
             let bars = self.recording.settings.count_in_bars;
             let count_in = (bars != 0)
                 .then(|| {
@@ -571,6 +617,24 @@ impl Desktop {
     }
 
     pub(crate) fn recording_tick(&mut self, ctx: &Context) {
+        self.recording_tick_with(ctx, Capture::start, |finalize, ctx| {
+            let (send, receive) = mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(finalize.finish());
+                ctx.request_repaint();
+            });
+            receive
+        });
+    }
+
+    fn recording_tick_with(
+        &mut self,
+        ctx: &Context,
+        open_slot: slot::OpenSlotCapture,
+        finalize: impl FnOnce(capture::Finalize, &Context) -> mpsc::Receiver<Finished>,
+    ) {
+        self.recording.poll_retired_slot_takes();
         self.tick_slot_landing();
         self.check_mcp_recording_authorization();
         if let Phase::Authorizing(receiver, expected, intent) = &self.recording.phase {
@@ -601,6 +665,7 @@ impl Desktop {
         self.poll_slot_recording();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
+            capture.poll_rolling(&mut self.playback);
             if !self.playback.playing {
                 capture.arrangement_output_stopped(self.playback.error.as_deref());
             }
@@ -620,20 +685,27 @@ impl Desktop {
                 {
                     capture.monitor_result(Err(error));
                 }
+                if capture.rolling() {
+                    self.playback.finish_arrangement_rolling();
+                }
                 if let Some((frame, beat)) = capture.arrangement_bus_start() {
                     self.playback.stop_arrangement_bus(frame, beat);
                     if let Some(retry) = &mut self.recording.retry {
                         retry.await_output_stop();
                     }
                 }
-                let finalize = capture.stop_streams();
-                let (send, receive) = mpsc::channel();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let _ = send.send(finalize.finish());
-                    ctx.request_repaint();
-                });
-                self.recording.phase = Phase::Finishing(receive, journal);
+                let receive = finalize(capture.stop_streams(), ctx);
+                if self
+                    .recording
+                    .retry
+                    .as_ref()
+                    .is_some_and(retry::Retry::live_slot)
+                {
+                    let retry = self.recording.retry.take().expect("live Session retry");
+                    self.restart_live_slot(retry, receive, journal, open_slot);
+                } else {
+                    self.recording.phase = Phase::Finishing(receive, journal);
+                }
             }
             ctx.request_repaint_after(Duration::from_millis(12));
         }
@@ -668,11 +740,16 @@ impl Desktop {
                     self.recording.phase = match finished.recording {
                         Ok(recording)
                             if finished.report.count_in_cancelled
+                                || finished.report.rolling_cancelled
                                 || recording.takes().is_empty()
                                     && finished.report.problem.is_some() =>
                         {
                             let outcome = if finished.report.count_in_cancelled {
                                 "Arrangement recording canceled during the count-in."
+                            } else if finished.report.rolling_cancelled
+                                && finished.report.problem.is_none()
+                            {
+                                "Arrangement recording canceled before the playback boundary."
                             } else {
                                 finished
                                     .report
@@ -832,6 +909,8 @@ impl RecordingState {
                         "Stopping"
                     } else if capture.count_in_waiting() {
                         "Counting in"
+                    } else if capture.rolling_waiting() {
+                        "Waiting for playback"
                     } else if capture.awaiting_punch() {
                         "Waiting for punch in"
                     } else {
@@ -1036,9 +1115,7 @@ impl RecordingState {
             ui.label(secondary("Punch offsets are measured from the playhead."));
         });
 
-        let blocked = if playing {
-            Some("Stop playback before recording from the playhead.")
-        } else if !audio_armed && !midi_armed {
+        let blocked = if !audio_armed && !midi_armed {
             Some("Arm an audio or MIDI track.")
         } else if physical_armed && available.is_none() {
             Some("Select an audio input device.")

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// MIDI controller target selection adapted from Nota DAW Team and contributors (2026).
 
 use eframe::egui::{
     Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
@@ -20,7 +21,7 @@ enum AutomationControl {
     #[default]
     Volume,
     Pan,
-    Switch(u16),
+    MidiController(u16),
 }
 
 #[derive(Default)]
@@ -163,6 +164,7 @@ impl Lanes {
         let end = start + length;
         let mut range = self.automation_range.unwrap_or([start, end]);
         let control = self.automation_control;
+        let track_lanes = array(&target.track_data["automation"]);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut self.automation_control,
@@ -172,25 +174,52 @@ impl Lanes {
             ui.selectable_value(&mut self.automation_control, AutomationControl::Pan, "Pan");
             if target.track_data["type"] == 1 {
                 let selected = match self.automation_control {
-                    AutomationControl::Switch(controller) => format!("CC{controller}"),
-                    _ => "MIDI switches".into(),
+                    AutomationControl::MidiController(cc) => controller::label(cc),
+                    _ => "MIDI controllers".into(),
                 };
-                eframe::egui::ComboBox::from_id_salt("automation-switch")
+                eframe::egui::ComboBox::from_id_salt("automation-controller")
                     .selected_text(selected)
+                    .height(210.0)
                     .show_ui(ui, |ui| {
-                        for (controller, label) in [
-                            (64, "CC64 Sustain"),
-                            (65, "CC65 Portamento"),
-                            (66, "CC66 Sostenuto"),
-                            (67, "CC67 Soft pedal"),
-                            (68, "CC68 Legato"),
-                            (69, "CC69 Hold 2"),
-                        ] {
+                        let existing: std::collections::BTreeSet<_> = track_lanes
+                            .iter()
+                            .filter(|lane| {
+                                lane["target"] == 7
+                                    && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
+                                    && lane["chain"].is_null()
+                                    && lane["slot"].is_null()
+                                    && !array(&lane["points"]).is_empty()
+                            })
+                            .filter_map(|lane| u16::try_from(lane["paramIndex"].as_u64()?).ok())
+                            .filter(|&cc| controller::valid(cc))
+                            .collect();
+                        let mut choice = |ui: &mut Ui, cc| {
                             ui.selectable_value(
                                 &mut self.automation_control,
-                                AutomationControl::Switch(controller),
-                                label,
+                                AutomationControl::MidiController(cc),
+                                controller::label(cc),
                             );
+                        };
+                        for &cc in &existing {
+                            choice(ui, cc);
+                        }
+                        if !existing.is_empty() {
+                            ui.separator();
+                        }
+                        for cc in controller::COMMON {
+                            if !existing.contains(&cc) {
+                                choice(ui, cc);
+                            }
+                        }
+                        ui.separator();
+                        ui.label("Other CC");
+                        for cc in 0..128 {
+                            if controller::valid(cc)
+                                && !existing.contains(&cc)
+                                && !controller::COMMON.contains(&cc)
+                            {
+                                choice(ui, cc);
+                            }
                         }
                     });
             }
@@ -226,12 +255,16 @@ impl Lanes {
                 target.track.pan,
                 0,
             ),
-            AutomationControl::Switch(controller) => (
+            AutomationControl::MidiController(controller) => (
                 AutomationTarget::MidiController { track, controller },
                 (7, i64::from(controller)),
-                [0.0, 1.0],
+                [if controller == 128 { -1.0 } else { 0.0 }, 1.0],
                 0.0,
-                2,
+                if controller::gesture::pedal(controller) {
+                    2
+                } else {
+                    0
+                },
             ),
         };
         let automation = AutomationLane {
@@ -240,7 +273,7 @@ impl Lanes {
             current: current.clamp(value_range[0], value_range[1]),
             levels,
         };
-        let mut points = array(&target.track_data["automation"])
+        let mut points = track_lanes
             .iter()
             .find(|lane| {
                 lane["target"].as_i64().unwrap_or(0) == key.0

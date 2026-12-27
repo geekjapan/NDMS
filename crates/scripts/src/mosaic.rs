@@ -183,3 +183,125 @@ pub(crate) fn parse(
         },
     ))
 }
+
+#[cfg(feature = "worker")]
+pub(crate) const LOAD_OPERATION: (&str, &[&str]) = (
+    "load_mosaic_preset",
+    &["name", "trackId", "folder", "chain"],
+);
+
+// Match the bounded off-thread factory kit preparation: at most two multisample renders.
+const MAX_FACTORY_PROGRAMS: usize = 2;
+
+pub(crate) struct FactoryLoad {
+    pub preset: &'static ndms_session::FactoryMosaicPreset,
+    pub track: u32,
+    pub chain: Option<usize>,
+}
+
+impl FactoryLoad {
+    pub(crate) fn stage(
+        project: &mut ProjectView,
+        arrangement: &mut crate::arrangement::Arrangement,
+        edit: &crate::wire::Edit,
+        next_track: impl FnOnce() -> Option<u32>,
+        staged_programs: &mut usize,
+    ) -> Result<Option<Self>, &'static str> {
+        use crate::rack::RackKind;
+        use ndms_session::TrackKind;
+
+        let crate::wire::Edit::LoadMosaicPreset {
+            name,
+            track_id,
+            chain,
+            ..
+        } = edit
+        else {
+            unreachable!("expected a factory Mosaic load");
+        };
+        let Some(preset) = ndms_session::factory_mosaic_presets()
+            .iter()
+            .find(|preset| preset.name.eq_ignore_ascii_case(name))
+        else {
+            return Ok(None);
+        };
+
+        let track = u32::try_from(*track_id).ok().filter(|&id| id > 0);
+        let chain = usize::try_from(*chain).ok();
+        let existing = if let Some(chain) = chain {
+            let Some(track) =
+                track.filter(|id| project.racks.get(id) == Some(&RackKind::Instrument))
+            else {
+                return Ok(None);
+            };
+            let layout = project
+                .rack_layouts
+                .get(&track)
+                .ok_or("Mosaic rack layout is unavailable")?;
+            if layout
+                .chains
+                .get(chain)
+                .is_none_or(|row| row.instrument_kind != 17)
+            {
+                return Ok(None);
+            }
+            Some(track)
+        } else {
+            track.filter(|&id| project.native_instrument_kind(id) == Some(17))
+        };
+        let program = preset.program();
+        if program.is_some() {
+            *staged_programs += 1;
+            if *staged_programs > MAX_FACTORY_PROGRAMS {
+                return Err("factory Mosaic sample preparation exceeds its limit");
+            }
+        }
+
+        let track = if let Some(track) = existing {
+            track
+        } else {
+            let track = next_track().ok_or("track creation exceeds its limit")?;
+            project.add_track(
+                track,
+                TrackKind::Instrument,
+                TrackKind::DEFAULT_INSTRUMENT_NAME,
+                Some(17),
+            );
+            arrangement.add_track(track, TrackKind::Instrument);
+            track
+        };
+        if chain.is_none() {
+            let row = project
+                .tracks
+                .iter_mut()
+                .find(|row| row.id == track)
+                .expect("Mosaic target");
+            if let Some(values) = row
+                .parameter_instrument
+                .as_mut()
+                .and_then(|device| device.parameters.as_mut())
+            {
+                for ((id, value), slot) in preset.parameters().into_iter().zip(values) {
+                    if id != "view" {
+                        *slot = f64::from(value);
+                    }
+                }
+            }
+            if let Some(program) = program {
+                project.mosaics.remove(&track);
+                let used_bytes: usize = project.mosaics.values().map(String::len).sum();
+                if project.mosaics.len() < MAX_TRACKS
+                    && used_bytes + program.text.len() <= MAX_SNAPSHOT_BYTES
+                {
+                    project.mosaics.insert(track, program.text);
+                }
+            }
+        }
+
+        Ok(Some(Self {
+            preset,
+            track,
+            chain,
+        }))
+    }
+}

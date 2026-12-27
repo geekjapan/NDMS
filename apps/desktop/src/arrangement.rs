@@ -12,7 +12,7 @@ use ndms_transport::{MeterMap, TempoMap};
 use crate::browser::BrowserAudio;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::editor::{audio_view, warp};
-use crate::mixer::group_link::GroupLinks;
+use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
 use crate::theme::{color as themed, *};
 use serde_json::Value;
@@ -701,6 +701,10 @@ impl Arrangement {
         self.first_beat = 0.0;
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The arrangement renders project, transport and routing state"
+    )]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -709,9 +713,12 @@ impl Arrangement {
         assets: &Assets,
         transport: (f64, bool),
         track_menu: TrackMenu<'_>,
+        cue_output: &CueOutput,
     ) -> ArrangementInput {
         let (position, playing) = transport;
         let links = GroupLinks::read(session);
+        let show_cue = cue_output
+            .show_track_keys(crate::song::array(&session.document().manifest()["tracks"]));
         let mut result = ArrangementInput::default();
         let mut tempo_mapping = std::mem::take(&mut self.tempo_mapping);
         tempo_mapping.restore_viewport(self, &song.tempo, session.stamp());
@@ -939,6 +946,7 @@ impl Arrangement {
                         &outline,
                         &links,
                         track_menu,
+                        show_cue,
                         &mut result,
                     );
                     self.row_resize_handle(ui, header, track, song, &outline, top);
@@ -1402,6 +1410,7 @@ impl Arrangement {
         outline: &Outline,
         links: &GroupLinks,
         track_menu: TrackMenu<'_>,
+        show_cue: bool,
         result: &mut ArrangementInput,
     ) {
         let selected = self
@@ -1409,7 +1418,7 @@ impl Arrangement {
             .is_some_and(|selection| selection.track == track.id)
             || self.headers.selected(track.id);
         let recordable = matches!(track.kind, "Audio" | "MIDI");
-        let controls = if recordable { 89.0 } else { 62.0 };
+        let controls = if recordable { 89.0 } else { 62.0 } + if show_cue { 27.0 } else { 0.0 };
         let content_bottom = rect.bottom() - sizing::SEAM;
         let target = Rect::from_min_max(
             rect.min,
@@ -1417,8 +1426,8 @@ impl Arrangement {
         );
         let compact = rect.height() < 68.0;
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
-        let frozen = crate::freeze::Edit::of(&tracks[track.number - 1])
-            == Some(crate::freeze::Edit::Unfreeze);
+        let route = &tracks[track.number - 1];
+        let frozen = crate::freeze::Edit::of(route) == Some(crate::freeze::Edit::Unfreeze);
         let response = ui.interact(
             target,
             ui.id().with(("track-header", track.id)),
@@ -1497,6 +1506,9 @@ impl Arrangement {
                     ui.close();
                 }
             }
+            if compact && track.kind == "MIDI" {
+                midi_source_picker(ui, track, route, session, song, &mut result.commands);
+            }
             track_menu.button(ui, Some(track.id), &mut result.add_track);
         });
         let commands = &mut result.commands;
@@ -1535,7 +1547,8 @@ impl Arrangement {
             23.0
         };
         let compact_link = compact && group_link.is_some();
-        if !(compact && frozen || compact_link) {
+        let short_title = compact && frozen || compact_link || target.width() < 66.0;
+        if !short_title {
             painter.text(
                 rect.left_top() + vec2(12.0, title_y),
                 Align2::LEFT_CENTER,
@@ -1544,11 +1557,7 @@ impl Arrangement {
                 themed(SUBTLE),
             );
         }
-        let title_x = if compact && frozen || compact_link {
-            6.0
-        } else {
-            38.0
-        };
+        let title_x = if short_title { 6.0 } else { 38.0 };
         let link_size = if compact { 36.0 } else { 45.0 };
         let link_left = (rect.left() + 84.0).min(target.right() - link_size - 3.0);
         let title_right = if compact_link {
@@ -1574,9 +1583,9 @@ impl Arrangement {
         if !compact {
             title(
                 painter.with_clip_rect(target),
-                rect.left_top() + vec2(38.0, 43.0),
+                rect.left_top() + vec2(title_x, 43.0),
                 &track_kind,
-                target.width() - 39.0,
+                target.width() - title_x - 1.0,
                 11.0,
                 themed(MUTED),
             );
@@ -1585,7 +1594,7 @@ impl Arrangement {
             let (x, y, height, size) = if compact {
                 (6.0, 12.0, 12.0, 10.0)
             } else {
-                (38.0, 50.0, 16.0, 11.0)
+                (title_x, 50.0, 16.0, 11.0)
             };
             let label = Rect::from_min_size(
                 rect.left_top() + vec2(x, y),
@@ -1665,8 +1674,38 @@ impl Arrangement {
                 value: !track.solo,
             });
         }
+        let after_solo = solo.translate(vec2(27.0, 0.0));
+        if show_cue {
+            let mut ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("header-cue", stamp.generation, track.id))
+                    .max_rect(after_solo)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            cue_key(
+                &mut ui,
+                [after_solo.width(), after_solo.height()],
+                track.id,
+                &track.title,
+                route["cue"] == true,
+                commands,
+            );
+        }
+        if !compact && track.kind == "MIDI" {
+            let picker = Rect::from_min_max(
+                pos2(mute.left(), rect.top() + 38.0),
+                pos2(rect.right() - 8.0, content_bottom),
+            );
+            let mut ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("header-midi-source", stamp.generation, track.id))
+                    .max_rect(picker)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            midi_source_picker(&mut ui, track, route, session, song, commands);
+        }
         if recordable {
-            let arm = solo.translate(vec2(27.0, 0.0));
+            let arm = after_solo.translate(vec2(if show_cue { 27.0 } else { 0.0 }, 0.0));
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("header-arm", track.id))
@@ -3279,6 +3318,7 @@ mod tests {
                                         language: crate::settings::Language::English,
                                         recent: &[],
                                     },
+                                    &crate::mixer::CueOutput::Disabled,
                                 )
                                 .commands
                                 .is_empty()

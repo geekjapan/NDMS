@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{Event, Modifiers, PointerButton};
+use ndms_project::ProjectDocument;
+use ndms_session::{ProjectSession, TrackKind};
+
+use super::*;
+use crate::devices_editor::{DeviceEditor, device_name, tests as editor};
+
+fn filter(slug: &str, selected: usize, changes: &[(&str, f64)]) -> Filter {
+    let registration = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.slug == slug)
+        .unwrap();
+    Filter::new(slug, selected, |id| {
+        let (index, definition) = registration
+            .parameters
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.id == id)?;
+        let value = changes
+            .iter()
+            .find(|entry| entry.0 == id)
+            .map_or(f64::from(definition.default), |entry| entry.1);
+        Some((index, value))
+    })
+    .unwrap_or_else(|| panic!("no {slug} graph for filter {selected}"))
+}
+
+#[test]
+fn filter_graph_response_uses_actual_cutoff_ranges_modes_and_slopes() {
+    for (slug, span) in [
+        ("volt", [20.0, 18_000.0]),
+        ("aurora", [20.0, 18_000.0]),
+        ("operator", [60.0, 18_000.0]),
+        ("bass", [30.0, 18_000.0]),
+        ("sampler", [20.0, 20_000.0]),
+        ("mosaic", [20.0, 20_000.0]),
+        ("consort", [20.0, 20_000.0]),
+        ("pentad", [20.0, 20_000.0]),
+        ("monolith", [16.0, 20_000.0]),
+        ("twin", [20.0, 20_000.0]),
+    ] {
+        for selected in 0..response::choices(slug).len() {
+            let filter = filter(slug, selected, &[]);
+            assert_eq!([filter.hz(0.0), filter.hz(1.0)], span, "{slug}");
+            assert!(
+                filter
+                    .response(filter.hz(filter.cutoff.1))
+                    .gain_db
+                    .is_finite(),
+                "{slug}"
+            );
+        }
+    }
+
+    let changes = [("filfreq", 0.5), ("filreso", 0.0)];
+    let low = filter("bass", 0, &changes);
+    let fc = 540_000.0_f64.sqrt();
+    assert!((low.hz(low.cutoff.1) - fc).abs() < 1e-9);
+    assert!((low.response(fc).gain_db - 20.0 * 0.25_f64.log10()).abs() < 1e-9);
+    assert!(low.response(30.0).gain_db > -0.1);
+    assert!(low.response(18_000.0).gain_db < -90.0);
+    let high = filter(
+        "bass",
+        0,
+        &[("filtype", 1.0 / 3.0), ("filfreq", 0.5), ("filreso", 0.0)],
+    );
+    assert!(high.response(30.0).gain_db < -90.0);
+    assert!(high.response(18_000.0).gain_db > -0.1);
+
+    let dry = filter("sampler", 0, &[("filtertype", 0.0)]);
+    assert_eq!(
+        [dry.response(20.0).gain_db, dry.response(20_000.0).gain_db],
+        [0.0, 0.0]
+    );
+    let notch = filter("sampler", 0, &[("filtertype", 0.0), ("filternotch", 1.0)]);
+    assert!(notch.response(notch.hz(notch.cutoff.1)).gain_db < -90.0);
+}
+
+#[test]
+fn filter_graph_spectrum_displays_measured_post_filter_frequency_and_level() {
+    let count = spectrum::SPECTRUM_SAMPLES;
+    let rate = 48_000.0;
+    let filter = filter("volt", 0, &[]);
+    let mut samples = vec![0.0; count];
+    assert!(spectrum::bands(rate, &samples, &filter).is_none());
+    assert!(spectrum::bands(rate, &samples[1..], &filter).is_none());
+
+    for (i, sample) in samples.iter_mut().enumerate() {
+        *sample = 0.5 * (std::f32::consts::TAU * 32.0 * i as f32 / count as f32).sin();
+    }
+    let bands = spectrum::bands(rate, &samples, &filter).unwrap();
+    let (band, db) = bands
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+    let hz = filter.hz((band as f64 + 0.5) / bands.len() as f64);
+    assert!((hz - 750.0).abs() < 50.0, "{hz}");
+    assert!((db - (-6.0206)).abs() < 0.1, "{db}");
+    assert!(bands[100] < -85.0);
+}
+
+#[test]
+fn filter_graph_card_drags_cutoff_and_resonance_with_one_undo() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut editor = DeviceEditor::default();
+    let ctx = editor::test_context();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Filter interaction".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let stage = DeviceKind::Instrument;
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::RemoveDevice {
+                    device: session.device_id(track, stage, 0).unwrap(),
+                },
+                Command::InsertDevice {
+                    track,
+                    kind: stage,
+                    builtin_kind: 6,
+                    index: 0,
+                },
+            ],
+        )
+        .unwrap();
+    let device = session.device_id(track, stage, 0).unwrap();
+    let (closed, _) = editor::frame(&ctx, &mut editor, &session, track, None);
+    let title = editor::text_position(&closed, &device_name("volt"));
+    editor::frame(&ctx, &mut editor, &session, track, Some(title));
+
+    let (open, _) = editor::frame(&ctx, &mut editor, &session, track, None);
+    assert!(editor::find_text_position(&open, "Filter 1").is_some());
+    assert!(editor::find_text_position(&open, "Filter 2").is_some());
+    let plot = open
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Rect(rect) if rect.fill == WELL && (rect.rect.height() - HEIGHT).abs() < 0.1 => {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .expect("missing filter plot");
+    let filter = filter("volt", 0, &[]);
+    let at = |x: f64, y: f32| {
+        egui::pos2(
+            plot.left() + x as f32 * plot.width(),
+            plot.bottom() - y * plot.height(),
+        )
+    };
+    let a4 = at(filter.fraction(440.0), 0.5);
+    let (hover, _) = editor::frame_with_events(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![Event::PointerMoved(a4)],
+    );
+    let label = format!("440 Hz · A4\n{:+.1} dB", filter.response(440.0).gain_db);
+    assert!(
+        editor::find_text_position(&hover, &label).is_some(),
+        "{label}"
+    );
+
+    let end = at(0.31, 0.75);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    for events in [vec![button(a4, true)], vec![Event::PointerMoved(end)]] {
+        let (_, edits) = editor::frame_with_events(&ctx, &mut editor, &session, track, events);
+        assert!(edits.is_empty());
+    }
+    let (_, edits) =
+        editor::frame_with_events(&ctx, &mut editor, &session, track, vec![button(end, false)]);
+    assert!(
+        matches!(&edits[..], [
+        Command::SetDeviceParameter { device: first, index: 16, value: cutoff },
+        Command::SetDeviceParameter { device: second, index: 17, value: resonance },
+    ] if *first == device && *second == device
+        && (*cutoff - 0.31).abs() < 0.001 && (*resonance - 0.75).abs() < 0.001),
+        "{edits:?}"
+    );
+    let original = session.document().manifest().clone();
+    session.apply(session.stamp(), &edits).unwrap();
+    let manifest = session.document().manifest();
+    let values = ndms_instruments::read_parameter_values(
+        session.document(),
+        &manifest["tracks"][0]["instrument"],
+    )
+    .unwrap();
+    assert!((values[16] - 0.31).abs() < 0.001);
+    assert!((values[17] - 0.75).abs() < 0.001);
+
+    let (updated, _) = editor::frame(&ctx, &mut editor, &session, track, None);
+    let label = format!("{:.0} Hz", 20.0 * 900.0_f64.powf(0.31));
+    assert!(editor::find_text_position(&updated, &label).is_some());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(*session.document().manifest(), original);
+}

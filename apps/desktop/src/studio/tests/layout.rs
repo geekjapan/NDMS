@@ -15,6 +15,7 @@ struct SessionView {
     preferences: Preferences,
     runtime: StudioRuntime,
     width: f32,
+    cue_output: crate::mixer::CueOutput,
 }
 
 impl SessionView {
@@ -35,6 +36,7 @@ impl SessionView {
                 connectable: false,
             },
             width,
+            cue_output: crate::mixer::CueOutput::Disabled,
         }
     }
 
@@ -60,6 +62,7 @@ impl SessionView {
                             self.preferences.session_grid,
                             self.preferences.session_inspector,
                         ),
+                        &self.cue_output,
                     );
                 });
             },
@@ -293,4 +296,47 @@ fn across_group_summary_still_targets_folded_nested_tracks() {
         view.click("Stop Band").playback,
         Some(StudioPlayback::StopSlot(group))
     );
+}
+
+#[test]
+fn f0418_session_cue_fits_both_orientations_and_works_with_an_unavailable_pair() {
+    let mut view = SessionView::new(480.0, session());
+    let cue = "Cue Bass";
+    let (input, tree) = view.frame(vec![]);
+    assert!(input.commands.is_empty());
+    assert!(tree.nodes.iter().all(|(_, node)| node.label() != Some(cue)));
+
+    let track = view.session.track_id(0).unwrap();
+    let pair = ndms_io::ChannelPair { left: 2, right: 3 };
+    for (orientation, output) in [
+        (Down, crate::mixer::CueOutput::Unavailable(pair)),
+        (
+            Across,
+            crate::mixer::CueOutput::Active("Outputs 3/4".into()),
+        ),
+    ] {
+        view.preferences.session_grid = orientation;
+        view.cue_output = output;
+        let (_, tree) = view.frame(vec![]);
+        let (_, cue_button) = control(&tree, cue);
+        let stop = control(&tree, "Stop Bass").1.bounds().unwrap();
+        let bounds = cue_button.bounds().unwrap();
+        assert!(bounds.x0 >= 0.0 && bounds.x1 <= view.width.into());
+        assert!(bounds.x1 <= stop.x0 || stop.x1 <= bounds.x0);
+        assert_eq!(cue_button.toggled(), Some(accesskit::Toggled::False));
+
+        let input = view.click(cue);
+        assert_eq!(input.commands, [Command::SetCue { track, value: true }]);
+        assert_eq!(input.playback, None);
+        assert_eq!(input.select_track, None);
+        view.session
+            .apply(view.session.stamp(), &input.commands)
+            .unwrap();
+        let (_, tree) = view.frame(vec![]);
+        assert_eq!(
+            control(&tree, cue).1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        view.session.undo(view.session.stamp()).unwrap();
+    }
 }

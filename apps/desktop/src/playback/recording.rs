@@ -25,6 +25,15 @@ pub(crate) struct ArrangementCountIn {
     count: SlotCountIn,
 }
 
+#[derive(Clone)]
+pub(crate) struct ArrangementRolling {
+    pub(crate) rate: u32,
+    pub(crate) retry_beat: f64,
+    retake_frame: Option<u64>,
+    pub(crate) clock: ndms_io::RecordingClock,
+    stamp: ndms_realtime::GraphStamp,
+}
+
 impl SlotCountIn {
     pub(crate) fn new(
         session: &ndms_session::ProjectSession,
@@ -128,6 +137,65 @@ impl Playback {
         Ok((output.sample_rate(), capture))
     }
 
+    pub(crate) fn plan_arrangement_rolling(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        retake_beat: Option<f64>,
+    ) -> Result<ArrangementRolling, String> {
+        let stamp = super::stamp(session);
+        let snapshot = self
+            .arrangement_count_in_snapshot(stamp)
+            .filter(|snapshot| self.playing && snapshot.playing)
+            .ok_or("Wait for the current Arrangement playback before recording.")?;
+        let rate = snapshot
+            .device_rate()
+            .ok_or("Recording requires an integral device sample rate.")?;
+        let retake_frame = retake_beat
+            .map(|beat| {
+                session
+                    .playback_tempo()
+                    .map(|tempo| tempo.beat_to_frame(beat, rate))
+            })
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        Ok(ArrangementRolling {
+            rate,
+            stamp,
+            retry_beat: self.arrangement_play_anchor,
+            retake_frame,
+            clock: ndms_io::RecordingClock::default(),
+        })
+    }
+
+    pub(crate) fn arm_arrangement_rolling(
+        &mut self,
+        plan: &ArrangementRolling,
+        bus: Option<ndms_engine::NodeId>,
+    ) -> Result<Option<ndms_realtime::BusCapture>, String> {
+        let tap = self
+            .output
+            .as_mut()
+            .ok_or("The playback recording clock is unavailable.")?
+            .arm_rolling_capture(
+                plan.stamp,
+                bus.map(|node| (node, 32_768)),
+                plan.clock.clone(),
+                plan.retake_frame,
+            )
+            .map_err(|error| error.to_string())?;
+        self.arrangement_bus_recording = true;
+        Ok(tap)
+    }
+
+    pub(crate) fn arrangement_rolling_playing(&mut self, plan: &ArrangementRolling) -> bool {
+        self.arrangement_count_in_snapshot(plan.stamp)
+            .is_some_and(|snapshot| self.playing && snapshot.playing)
+    }
+
+    pub(crate) fn finish_arrangement_rolling(&mut self) {
+        self.arrangement_bus_recording = false;
+    }
+
     pub(crate) fn plan_arrangement_count_in(
         &mut self,
         session: &ndms_session::ProjectSession,
@@ -168,6 +236,18 @@ impl Playback {
         self.graph_target = Some(stamp);
     }
 
+    #[cfg(test)]
+    pub(crate) fn play_recording_test_clock(&mut self) {
+        self.output.as_mut().unwrap().control().play();
+        self.playing = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_recording_test_receipts(&mut self) {
+        let control = self.output.as_mut().unwrap().control();
+        while control.poll_session_receipt().is_some() {}
+    }
+
     fn arrangement_count_in_snapshot(
         &mut self,
         stamp: ndms_realtime::GraphStamp,
@@ -202,6 +282,7 @@ impl Playback {
         self.arrangement_bus_recording = true;
         self.playing = true;
         self.beat = plan.beat;
+        self.arrangement_play_anchor = plan.beat;
         self.error = None;
         Ok(())
     }
@@ -229,6 +310,7 @@ impl Playback {
         self.arrangement_bus_recording = true;
         self.playing = true;
         self.beat = beat;
+        self.arrangement_play_anchor = beat;
         self.error = None;
     }
 
@@ -375,14 +457,54 @@ impl Playback {
         Ok(true)
     }
 
+    pub(crate) fn queue_retry_recording_boundary(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        plan: ndms_session::SessionTakePlan,
+        quantized: bool,
+    ) -> Result<ndms_realtime::SessionRequestId, String> {
+        let snapshot = self
+            .slot_recording_clock(session)
+            .filter(|snapshot| snapshot.device_rate() == Some(plan.rate))
+            .ok_or("Playback changed before the Session recording restarted.")?;
+        if quantized && snapshot.position > plan.start_frame {
+            return Err("The Session recording boundary passed while opening the input.".into());
+        }
+        let request = self
+            .output
+            .as_mut()
+            .expect("clock has output")
+            .control()
+            .queue_recording_boundary(
+                snapshot.stamp,
+                plan.track_index,
+                plan.scene,
+                quantized.then_some(plan.start_frame),
+            )
+            .map_err(|error| error.to_string())?;
+        self.studio_requests.insert(request, None);
+        Ok(request)
+    }
+
+    pub(crate) fn retry_recording_boundary_outcome(
+        &mut self,
+        request: ndms_realtime::SessionRequestId,
+    ) -> Option<ndms_realtime::SessionOutcome> {
+        self.output
+            .as_mut()?
+            .control()
+            .recording_boundary_outcome(request)
+    }
+
     pub(crate) fn cancel_recording_boundary(&mut self, plan: ndms_session::SessionTakePlan) {
         if let Some(output) = &mut self.output {
             let control = output.control();
             let snapshot = control.snapshot();
-            if snapshot.position < plan.start_frame
+            if snapshot.position <= plan.start_frame
                 && snapshot.stamp.generation == plan.stamp.generation
                 && snapshot.stamp.revision == plan.stamp.revision
-                && let Ok(request) = control.cancel_slot(snapshot.stamp, plan.track_index)
+                && let Ok(request) =
+                    control.cancel_slot_if_pending(snapshot.stamp, plan.track_index, plan.scene)
             {
                 self.studio_requests.insert(request, None);
             }

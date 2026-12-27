@@ -583,7 +583,11 @@ impl IPluginFactory2Trait for Factory {
         ascii(&mut info.name, NAME);
         ascii(
             &mut info.subCategories,
-            if INSTRUMENT { "Instrument" } else { "Fx" },
+            if INSTRUMENT {
+                "Instrument|Synth"
+            } else {
+                "Fx|Dynamics|EQ"
+            },
         );
         kResultOk
     }

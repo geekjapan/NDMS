@@ -63,3 +63,82 @@ fn newly_recorded_slot_relaunches_now_and_follows_at_its_own_quantum() {
     assert_eq!(control.snapshot().active_scene, Some(1));
     assert_eq!(control.snapshot().pending_scene, None);
 }
+
+#[test]
+fn retake_boundary_stops_only_at_the_reserved_quantum() {
+    use ndms_engine::SceneError;
+    use ndms_realtime::SessionEventKind;
+
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 2,
+            "transport": {"bpm":120},
+            "session": {"launchQuant":4},
+            "tracks": [{
+                "type":1,"armed":true,"instrument":{"kind":0},
+                "sessionSlots":[{"scene":0,"lengthBeats":4,"notes":[]}]
+            }]
+        }))
+        .unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let boundary = 96_000;
+    for (name, callback_frame) in [("on time", 95_992), ("cancel", 95_992), ("late", 96_008)] {
+        let (mut control, mut callback) =
+            connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+        control.seek(callback_frame - 8);
+        control.play();
+        callback.process(&mut []);
+        control.queue_slot_immediate(stamp, 0, 0).unwrap();
+        callback.process(&mut [[0.0; 2]; 8]);
+        assert_eq!(control.snapshot().position, callback_frame);
+        assert!(control.snapshot().session_slots_active);
+        while control.poll_session_receipt().is_some() {}
+        while control.poll_session_event().is_some() {}
+
+        let request = control
+            .queue_recording_boundary(stamp, 0, 1, Some(boundary))
+            .unwrap();
+        if name == "cancel" {
+            control.cancel_slot_if_pending(stamp, 0, 1).unwrap();
+        }
+        assert!(control.recording_boundary_outcome(request).is_none());
+        callback.process(&mut [[0.0; 2]; 16]);
+        assert_eq!(control.poll_session_receipt().unwrap().id, request);
+        let outcome = if name == "late" {
+            SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed)
+        } else {
+            SessionOutcome::SlotQueued {
+                track: 0,
+                scene: 1,
+                frame: boundary,
+            }
+        };
+        assert_eq!(
+            control.recording_boundary_outcome(request),
+            Some(outcome),
+            "{name}"
+        );
+        let audible_stop = std::iter::from_fn(|| control.poll_session_event()).find_map(|event| {
+            match event.kind {
+                SessionEventKind::Transition(change) if !change.started && change.scene == 0 => {
+                    Some(change.frame)
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(
+            audible_stop,
+            (name == "on time").then_some(boundary),
+            "{name}"
+        );
+        assert_eq!(
+            control.snapshot().session_slots_active,
+            name != "on time",
+            "{name}"
+        );
+    }
+}

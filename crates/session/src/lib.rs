@@ -34,7 +34,10 @@ pub use midi_output_role::{
     external_midi_role, external_midi_route,
 };
 mod mosaic_authoring;
-pub use mosaic_authoring::PreparedMosaicPresetProgram;
+pub use mosaic_authoring::{
+    FactoryMosaicPreset, PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram,
+    factory_mosaic_presets,
+};
 pub use mosaic_authoring::{
     MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicZoneEdit,
     PreparedMosaicProgram,

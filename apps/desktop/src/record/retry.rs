@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use ndms_mcp::{HostOutcome, HostRequest, HostRequestError, TakeRetryResult};
-use ndms_session::{Stamp, TrackId};
+use ndms_session::{SessionTakePlan, Stamp, TrackId};
 
-use super::{Finished, Phase, RECORDING_STOP_GRACE, RecordingState, Review};
+use super::{Finished, Phase, RECORDING_STOP_GRACE, RecordingState, Review, slot::OpenSlotCapture};
 use crate::Desktop;
 
 #[derive(Clone, Copy)]
 enum Destination {
-    Arrangement { beat: f64 },
+    Arrangement { beat: f64, rolling: bool },
     Slot { track: TrackId, scene: usize },
+    LiveSlot(SessionTakePlan),
 }
 
 pub(super) struct Retry {
@@ -24,6 +26,14 @@ pub(super) struct Retry {
 }
 
 impl Retry {
+    pub(super) fn live_slot(&self) -> bool {
+        matches!(self.target, Destination::LiveSlot(_))
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled || self.request.as_ref().is_some_and(HostRequest::is_cancelled)
+    }
+
     pub(super) fn await_output_stop(&mut self) {
         self.output_stop_deadline = Some(Instant::now() + RECORDING_STOP_GRACE);
     }
@@ -35,8 +45,7 @@ impl Retry {
     ) -> bool {
         self.output_stop_deadline
             .is_some_and(|deadline| now < deadline)
-            && !self.cancelled
-            && !self.request.as_ref().is_some_and(HostRequest::is_cancelled)
+            && !self.cancelled()
             && callback_playing()
     }
 
@@ -52,7 +61,45 @@ impl Retry {
     }
 }
 
+pub(super) struct RetiredSlotTake {
+    journal: PathBuf,
+    receiver: mpsc::Receiver<Finished>,
+}
+
+fn previous_issue(finished: &Finished) -> String {
+    [
+        finished.report.problem.clone(),
+        finished.recording.as_ref().err().map(ToString::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(". ")
+}
+
 impl RecordingState {
+    pub(super) fn poll_retired_slot_takes(&mut self) {
+        self.retired_slot_takes.retain(|take| {
+            let problem = match take.receiver.try_recv() {
+                Ok(finished) => previous_issue(&finished),
+                Err(mpsc::TryRecvError::Disconnected) => "The recording worker stopped.".into(),
+                Err(mpsc::TryRecvError::Empty) => return true,
+            };
+            if !problem.is_empty()
+                && let Some(message) = &mut self.message
+                && message.ends_with(&format!(
+                    "Previous recovery journal: {}",
+                    take.journal.display()
+                ))
+            {
+                message.push_str(&format!(
+                    " Previous take could not be finalized cleanly. {problem}"
+                ));
+            }
+            false
+        });
+    }
+
     pub(crate) fn active_take_journal(&self) -> Option<&Path> {
         match &self.phase {
             Phase::Capturing(capture) if !capture.stopping() => Some(capture.directory()),
@@ -103,7 +150,13 @@ impl Desktop {
             }
             return;
         };
-        if capture.stopping() {
+        if capture.stopping()
+            || self
+                .recording
+                .active_slot
+                .as_ref()
+                .is_some_and(|active| active.retry_boundary.is_some())
+        {
             if let Some(request) = request {
                 let stamp = request.expected_stamp();
                 request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -111,14 +164,31 @@ impl Desktop {
             return;
         }
         let target = if let Some(active) = &self.recording.active_slot {
-            Some(Destination::Slot {
-                track: active.plan.track,
-                scene: active.plan.scene,
-            })
+            let (track, scene) = (active.plan.track, active.plan.scene);
+            if active.count_in_clock.is_some() && self.playback.slot_count_pending() {
+                Some(Destination::Slot { track, scene })
+            } else {
+                match self.plan_slot(track, scene) {
+                    Ok((plan, None)) => Some(Destination::LiveSlot(plan)),
+                    Ok((_, Some(_))) => {
+                        self.recording.message = Some(
+                            "Playback stopped before the Session recording could restart.".into(),
+                        );
+                        None
+                    }
+                    Err(error) => {
+                        self.recording.message = Some(error);
+                        None
+                    }
+                }
+            }
         } else {
             capture
-                .arrangement_beat()
-                .map(|beat| Destination::Arrangement { beat })
+                .arrangement_retry_beat()
+                .map(|beat| Destination::Arrangement {
+                    beat,
+                    rolling: capture.rolling(),
+                })
         };
         let Some(target) = target else {
             if let Some(request) = request {
@@ -137,12 +207,12 @@ impl Desktop {
             cancelled: false,
             output_stop_deadline: None,
         });
-        if let Some(active) = &mut self.recording.active_slot {
-            active.cancel_waiting(&mut self.playback, capture);
-        }
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             unreachable!("take is still capturing");
         };
+        if let Some(active) = &mut self.recording.active_slot {
+            active.cancel_waiting(&mut self.playback, capture);
+        }
         capture.poll_arrangement_count_in(&mut self.playback);
         capture.cancel_arrangement_count_in(&mut self.playback);
         capture.request_stop();
@@ -152,6 +222,53 @@ impl Desktop {
     pub(super) fn cancel_retry(&mut self) {
         if let Some(retry) = &mut self.recording.retry {
             retry.cancelled = true;
+        }
+    }
+
+    pub(super) fn restart_live_slot(
+        &mut self,
+        retry: Retry,
+        receiver: mpsc::Receiver<Finished>,
+        journal: PathBuf,
+        open_slot: OpenSlotCapture,
+    ) {
+        let Destination::LiveSlot(plan) = retry.target else {
+            unreachable!("only live Session retries start before journal finalization");
+        };
+        self.recording.active_slot = None;
+        let stamp = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.session.stamp());
+        let outcome = if retry.cancelled() {
+            Err("The restart was canceled.".into())
+        } else if stamp != Some(retry.stamp) {
+            Err("The recording's project changed before the restart.".into())
+        } else {
+            self.start_slot_retry(plan, open_slot)
+        };
+        let status = format!("Previous recovery journal: {}", journal.display());
+        self.recording
+            .retired_slot_takes
+            .push(RetiredSlotTake { journal, receiver });
+        match outcome {
+            Ok(()) => {
+                self.recording.message = Some(format!("Take restarted. {status}"));
+                if let Some(boundary) = self
+                    .recording
+                    .active_slot
+                    .as_mut()
+                    .and_then(|active| active.retry_boundary.as_mut())
+                {
+                    boundary.host = retry.request;
+                }
+            }
+            Err(error) => {
+                self.recording.mcp_active = false;
+                self.recording.message = Some(format!("Take could not restart. {error} {status}"));
+                let stamp = stamp.unwrap_or(retry.stamp);
+                retry.finish(TakeRetryResult::Failed, stamp);
+            }
         }
     }
 
@@ -167,13 +284,31 @@ impl Desktop {
                 {
                     Err("The audio output did not acknowledge the transport stop.".into())
                 }
-                Destination::Arrangement { beat } => app.start_recording(stamp, beat).map(|()| {
+                Destination::Arrangement {
+                    beat,
+                    rolling: true,
+                } => {
+                    if !app.playback.playing {
+                        return Err(
+                            "Playback stopped before retrying the Arrangement recording.".into(),
+                        );
+                    }
+                    app.start_recording(stamp, beat, true)?;
+                    Ok(TakeRetryResult::Arrangement)
+                }
+                Destination::Arrangement {
+                    beat,
+                    rolling: false,
+                } => app.start_recording(stamp, beat, false).map(|()| {
                     app.playback.beat = beat;
                     TakeRetryResult::Arrangement
                 }),
                 Destination::Slot { track, scene } => app
                     .start_slot_recording(stamp, track, scene)
                     .map(|()| TakeRetryResult::Session),
+                Destination::LiveSlot(_) => {
+                    unreachable!("live slot retries restart before finalization")
+                }
             },
         );
     }
@@ -192,20 +327,8 @@ impl Desktop {
             .workspace
             .as_ref()
             .map(|workspace| workspace.session.stamp());
-        let previous_issue = [
-            finished.report.problem.clone(),
-            finished.recording.as_ref().err().map(ToString::to_string),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(". ");
-        let outcome = if retry.cancelled
-            || retry
-                .request
-                .as_ref()
-                .is_some_and(HostRequest::is_cancelled)
-        {
+        let previous_issue = previous_issue(&finished);
+        let outcome = if retry.cancelled() {
             Err("The restart was canceled.".into())
         } else if stamp != Some(retry.stamp) || finished.origin.stamp != retry.stamp {
             Err("The recording's project changed before the restart.".into())
@@ -254,6 +377,148 @@ mod tests {
     use ndms_recording::{MidiMode, MidiRoute, RecordingConfig, RecordingError};
 
     #[test]
+    fn session_retake_crosses_the_first_quantum_while_the_old_journal_is_finalizing() {
+        use crate::{
+            Action, Workspace,
+            record::{Capture, RecordingAction},
+        };
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+        use std::time::Duration;
+
+        let ctx = Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm":120},
+                "session": {"launchQuant":1},
+                "sceneCount": 2,
+                "tracks": [{
+                    "type":1, "armed":true, "instrument":{"kind":0},
+                    "sessionSlots":[{"scene":1,"lengthBeats":4,"notes":[]}]
+                }]
+            }))
+            .unwrap();
+        let original_slot = document.manifest()["tracks"][0]["sessionSlots"][0].clone();
+        for mode in ["restart", "stop", "project change", "no input"] {
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            app.recording.recovery_root = Some(root.path().to_owned());
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let track = session.track_id(0).unwrap();
+            let plan = SessionTakePlan::new(session, track, 0, 48_000, 0).unwrap();
+            app.playback.connect_recording_test_clock(session);
+            app.playback.play_recording_test_clock();
+            let until = Instant::now() + Duration::from_secs(2);
+            let wait_for_callback = |app: &mut Desktop, frame| {
+                loop {
+                    let session = &app.workspace.as_ref().unwrap().session;
+                    if app
+                        .playback
+                        .slot_recording_clock(session)
+                        .is_some_and(|clock| clock.position > frame)
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "software callback did not reach {frame}"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            wait_for_callback(&mut app, 0);
+            app.start_slot_plan(stamp, plan, None, None, Capture::synthetic_slot)
+                .unwrap();
+            let old_journal = app.recording.active_take_journal().unwrap().to_owned();
+            app.dispatch(Action::Recording(RecordingAction::RetryTake), &ctx);
+            if mode == "stop" {
+                app.dispatch(Action::Stop, &ctx);
+            } else if mode == "project change" {
+                app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            }
+
+            let (sender, receiver) = mpsc::channel();
+            let mut old_finalizer = None;
+            let open_slot = if mode == "no input" {
+                Capture::start
+            } else {
+                Capture::synthetic_slot
+            };
+            app.recording_tick_with(&ctx, open_slot, |finalize, _| {
+                old_finalizer = Some(finalize);
+                receiver
+            });
+            let old_finalizer = old_finalizer.expect("the old capture should begin finalization");
+            assert!(!old_journal.join("stop.json").exists());
+            if mode == "restart" {
+                assert_ne!(
+                    app.recording.active_take_journal(),
+                    Some(old_journal.as_path())
+                );
+                wait_for_callback(&mut app, 24_000);
+                app.playback.poll_recording_test_receipts();
+                app.recording_tick(&ctx);
+                assert!(app.recording.can_retry_take());
+                assert_eq!(
+                    app.recording.active_slot.as_ref().unwrap().plan.start_frame,
+                    24_000
+                );
+                assert!(!old_journal.join("stop.json").exists());
+
+                app.stop_slot_capture(Some(track));
+                while app.recording.capturing() && Instant::now() < until {
+                    app.recording_tick(&ctx);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(!app.recording.capturing());
+            } else {
+                assert!(!app.recording.capturing());
+                assert!(
+                    app.recording
+                        .message
+                        .as_deref()
+                        .unwrap()
+                        .contains(match mode {
+                            "stop" => "canceled",
+                            "project change" => "project changed",
+                            "no input" => "MIDI source",
+                            _ => unreachable!(),
+                        })
+                );
+            }
+            let finished = old_finalizer.finish();
+            assert_eq!(
+                finished.recording.as_ref().unwrap().takes()[0].start_frame,
+                0
+            );
+            assert!(old_journal.join("stop.json").is_file());
+            sender
+                .send(finished)
+                .unwrap_or_else(|_| panic!("discarded journal receipt was lost"));
+            app.recording_tick(&ctx);
+            let current = app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest();
+            let slots = current["tracks"][0]["sessionSlots"].as_array().unwrap();
+            assert!(slots.contains(&original_slot));
+            if mode == "restart" {
+                let recorded = slots.iter().find(|slot| slot["scene"] == 0).unwrap();
+                assert_eq!(recorded["notes"][0]["pitch"], 73);
+                assert_eq!(slots.len(), 2);
+            } else {
+                assert_eq!(slots.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn arrangement_bus_retry_waits_for_delayed_output_stop_with_a_deadline() {
         use ndms_engine::Renderer;
         use ndms_project::ProjectDocument;
@@ -270,7 +535,10 @@ mod tests {
             },
         );
         let mut retry = Retry {
-            target: Destination::Arrangement { beat: 0.0 },
+            target: Destination::Arrangement {
+                beat: 0.0,
+                rolling: false,
+            },
             stamp,
             request: None,
             cancelled: false,
@@ -357,7 +625,10 @@ mod tests {
             },
         };
         let retry = Retry {
-            target: Destination::Arrangement { beat: 0.0 },
+            target: Destination::Arrangement {
+                beat: 0.0,
+                rolling: false,
+            },
             stamp,
             request: None,
             cancelled: false,
@@ -365,7 +636,13 @@ mod tests {
         };
         app.finish_retry_with(retry, finished, &journal, |app, seen, target| {
             assert_eq!(seen, stamp);
-            assert!(matches!(target, Destination::Arrangement { beat: 0.0 }));
+            assert!(matches!(
+                target,
+                Destination::Arrangement {
+                    beat: 0.0,
+                    rolling: false
+                }
+            ));
             let replacement = super::super::Capture::start_session(
                 root.path(),
                 replacement_origin,

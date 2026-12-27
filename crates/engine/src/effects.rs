@@ -623,6 +623,28 @@ impl Effects {
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
+    pub(crate) fn wait_for_pending_hosted_insert_wet(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        for insert in self
+            .tracks
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.master)
+            .flatten()
+        {
+            if let Insert::Hosted(hosted) = insert {
+                hosted.wait_for_pending_wet(deadline)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub(crate) fn has_realtime_hosted(&self) -> bool {
         self.hosted_telemetry().inserts != 0
     }

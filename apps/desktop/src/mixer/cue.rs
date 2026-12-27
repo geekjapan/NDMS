@@ -22,6 +22,60 @@ impl Output {
             Self::Disabled
         }
     }
+
+    pub(crate) fn show_track_keys(&self, tracks: &[Value]) -> bool {
+        !matches!(self, Self::Disabled) || tracks.iter().any(|track| track["cue"] == true)
+    }
+}
+
+pub(crate) fn track_key(
+    ui: &mut Ui,
+    size: [f32; 2],
+    track: TrackId,
+    name: &str,
+    cued: bool,
+    commands: &mut Vec<Command>,
+) {
+    let key = ui
+        .add_sized(size, state_button("", cued, GREEN))
+        .on_hover_text("Route to Cue");
+    key.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            key.enabled(),
+            cued,
+            format!("Cue {name}"),
+        )
+    });
+    let color = crate::theme::color(if cued { GREEN } else { MUTED });
+    let center = key.rect.center();
+    let band = [
+        (-4.0, 2.0),
+        (-4.0, -1.0),
+        (-3.0, -3.5),
+        (-1.0, -4.5),
+        (1.0, -4.5),
+        (3.0, -3.5),
+        (4.0, -1.0),
+        (4.0, 2.0),
+    ];
+    ui.painter().add(egui::Shape::line(
+        band.into_iter().map(|(x, y)| center + vec2(x, y)).collect(),
+        Stroke::new(1.0, color),
+    ));
+    for x in [-3.5, 3.5] {
+        ui.painter().rect_filled(
+            Rect::from_center_size(center + vec2(x, 2.0), vec2(2.5, 4.5)),
+            1.0,
+            color,
+        );
+    }
+    if project_focus(ui, key).clicked() {
+        commands.push(Command::SetCue {
+            track,
+            value: !cued,
+        });
+    }
 }
 
 pub(super) fn strip(

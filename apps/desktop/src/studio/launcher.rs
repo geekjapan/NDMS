@@ -7,6 +7,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::add_track::TrackMenu;
+use crate::mixer::cue_key;
 use crate::mixer::group_link::{self, GroupLinks};
 use crate::settings::{Language, SessionGridOrientation};
 use crate::song::array;
@@ -21,6 +22,7 @@ use super::authoring::Target;
 
 const EDIT_WIDTH: f32 = 27.0;
 const EDIT_GAP: f32 = 4.0;
+const CUE_WIDTH: f32 = 22.0;
 const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
 const ROW_HEIGHT: f32 = 34.0;
@@ -49,6 +51,7 @@ struct TrackColumn {
     kind: TrackKind,
     ancestors: Vec<TrackId>,
     armed: bool,
+    cued: bool,
     edit_link: bool,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
@@ -152,9 +155,6 @@ impl SessionGrid {
                     _ => TrackKind::Return,
                 };
                 let source_slots = array(&track["sessionSlots"]);
-                if track["type"] == 2 && source_slots.is_empty() {
-                    return None;
-                }
                 let slots = source_slots
                     .iter()
                     .filter(|_| kind != TrackKind::Group)
@@ -194,6 +194,7 @@ impl SessionGrid {
                     kind,
                     ancestors: ancestors(session, source, track_index),
                     armed: track["armed"] == true,
+                    cued: track["cue"] == true,
                     edit_link: track["editLink"] == true,
                     slots,
                     no_stop: array(&track["sessionNoStop"])
@@ -257,7 +258,11 @@ impl SessionGrid {
         (stamp, held): (Stamp, &mut Option<HeldSlot>),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
-        ((orientation, inspector), selected): ((SessionGridOrientation, bool), Option<Target>),
+        ((orientation, inspector), selected, show_cue): (
+            (SessionGridOrientation, bool),
+            Option<Target>,
+            bool,
+        ),
     ) -> StudioInput {
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
@@ -479,6 +484,7 @@ impl SessionGrid {
         let visible: Vec<_> = self
             .tracks
             .iter()
+            .filter(|track| show_cue || track.kind != TrackKind::Return || !track.slots.is_empty())
             .filter(|track| track.ancestors.iter().all(|id| !folded.contains(id)))
             .collect();
         let navigation = GridNavigation::begin(ui, stamp, orientation, &visible, self.scene_count);
@@ -501,6 +507,7 @@ impl SessionGrid {
             folded: &folded,
             selected,
             navigation,
+            show_cue,
         };
         match orientation {
             SessionGridOrientation::Down => self.show_down(ui, &visible, &mut controls),
@@ -510,6 +517,7 @@ impl SessionGrid {
     }
 
     fn show_down(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
+        let track_width = TRACK_WIDTH + controls.cue_room();
         egui::ScrollArea::horizontal()
             .id_salt("session-tracks")
             .auto_shrink([false, false])
@@ -524,7 +532,7 @@ impl SessionGrid {
                     );
                     for &track in tracks {
                         ui.push_id(track.id, |ui| {
-                            controls.track_header(self, ui, track, TRACK_WIDTH, true);
+                            controls.track_header(self, ui, track, track_width, true);
                         });
                     }
                 });
@@ -547,7 +555,7 @@ impl SessionGrid {
                                     controls.scene(self, ui, scene);
                                     for &track in tracks {
                                         ui.push_id(track.id, |ui| {
-                                            controls.slot(self, ui, track, scene, TRACK_WIDTH);
+                                            controls.slot(self, ui, track, scene, track_width);
                                         });
                                     }
                                 });
@@ -560,7 +568,7 @@ impl SessionGrid {
     fn show_across(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
         let language = controls.track_menu.language;
         let track_width = (ui.available_width() * 0.26).clamp(74.0, TRACK_WIDTH);
-        let end_width = 98.0;
+        let end_width = 98.0 + controls.cue_room();
         egui::ScrollArea::vertical()
             .id_salt("session-lanes")
             .animated(false)
@@ -662,7 +670,9 @@ impl SessionGrid {
                                     return;
                                 };
                                 ui.push_id((track.id, controls.stamp.revision), |ui| {
+                                    ui.spacing_mut().item_spacing.x = EDIT_GAP;
                                     controls.stop_track(self, ui, track);
+                                    controls.cue_track(ui, track);
                                     let mixer = ui.add_sized(
                                         [49.0, 28.0],
                                         Button::new(language.text("Mixer")).truncate(),
@@ -875,6 +885,7 @@ struct GridControls<'a> {
     folded: &'a BTreeSet<TrackId>,
     selected: Option<Target>,
     navigation: GridNavigation,
+    show_cue: bool,
 }
 
 impl GridControls<'_> {
@@ -1047,7 +1058,11 @@ impl GridControls<'_> {
         ui.push_id(revision, |ui| {
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                let width = if with_stop { width - 49.0 } else { width };
+                let width = if with_stop {
+                    width - 49.0 - self.cue_room()
+                } else {
+                    width
+                };
                 show_track(
                     ui,
                     track,
@@ -1058,10 +1073,32 @@ impl GridControls<'_> {
                     (&grid.group_links, self.stamp),
                 );
                 if with_stop {
+                    self.cue_track(ui, track);
                     self.stop_track(grid, ui, track);
                 }
             });
         });
+    }
+
+    fn cue_room(&self) -> f32 {
+        if self.show_cue {
+            CUE_WIDTH + EDIT_GAP
+        } else {
+            0.0
+        }
+    }
+
+    fn cue_track(&mut self, ui: &mut Ui, track: &TrackColumn) {
+        if self.show_cue {
+            cue_key(
+                ui,
+                [CUE_WIDTH, 28.0],
+                track.id,
+                &track.name,
+                track.cued,
+                &mut self.input.commands,
+            );
+        }
     }
 
     fn stop_track(&mut self, grid: &SessionGrid, ui: &mut Ui, track: &TrackColumn) {

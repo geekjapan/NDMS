@@ -12,6 +12,8 @@ mod compare;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller_focus;
 mod custom;
+mod envelope;
+mod filter_graph;
 mod parameters;
 #[cfg(any(
     target_os = "macos",
@@ -70,6 +72,7 @@ pub(crate) struct DeviceEditor {
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
     instrument_transfer: Option<transfer::InstrumentTransfer>,
     instrument_values: Option<InstrumentValues>,
+    pub(crate) instrument_meters: Option<crate::playback::InstrumentMeters>,
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
     racks: RackInspector,
@@ -798,6 +801,30 @@ impl DeviceEditor {
                 match parameters(card.stage, card.value, instrument) {
                     Ok(params) if !params.is_empty() => {
                         ui.separator();
+                        if card.stage == DeviceKind::Instrument {
+                            let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
+                            let mut audio = [0.0; filter_graph::SPECTRUM_SAMPLES];
+                            let live = self.instrument_meters.as_ref().and_then(|meters| {
+                                meters.read(chain.session, chain.track, &mut scope, &mut audio)
+                            });
+                            let stamp = chain.session.stamp();
+                            envelope::show(
+                                ui,
+                                card,
+                                stamp,
+                                &params,
+                                commands,
+                                live.map_or(&[][..], |(values, _, _)| values),
+                            );
+                            filter_graph::show(
+                                ui,
+                                card,
+                                stamp,
+                                &params,
+                                commands,
+                                live.map(|(_, rate, audio)| (rate, audio)),
+                            );
+                        }
                         if let Some(support) = self.automation_support.as_ref().filter(|cached| {
                             cached.stamp == chain.session.stamp() && cached.device == card.id
                         }) {

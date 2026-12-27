@@ -122,7 +122,7 @@ extern "C" fn dispatch(
     let gain = unsafe { &mut *(*effect).object.cast::<Gain>() };
     match OpCode::try_from(opcode) {
         Ok(OpCode::GetApiVersion) => 2400,
-        Ok(OpCode::GetCategory) => Category::Effect as isize,
+        Ok(OpCode::GetCategory) => Category::Mastering as isize,
         Ok(OpCode::GetProductName) => text(data, b"NDMS Gain\0"),
         Ok(OpCode::GetVendorName) => text(data, b"NDMS\0"),
         Ok(OpCode::GetParameterName) if index == 0 => text(data, b"Gain\0"),

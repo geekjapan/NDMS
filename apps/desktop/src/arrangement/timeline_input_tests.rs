@@ -398,3 +398,6 @@ mod track_order_tests;
 
 #[path = "sizing_tests.rs"]
 mod sizing_tests;
+
+#[path = "header_routing_tests.rs"]
+mod header_routing_tests;

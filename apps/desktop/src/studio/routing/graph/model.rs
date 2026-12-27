@@ -2,7 +2,7 @@
 // Global routing addresses follow Nota ModularGlobalGraph.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::Color32;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
@@ -11,11 +11,16 @@ use super::super::{Strip, index, label, send_gain, track_for_index};
 use crate::song::array;
 use crate::theme;
 
+mod cv;
+pub(super) use cv::CvLink;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum NodeId {
     Input(TrackId),
     Output(TrackId),
     Device(DeviceId),
+    MasterDevice(usize),
+    Modulator(Option<TrackId>, i32),
     Master,
 }
 
@@ -26,6 +31,9 @@ pub(super) enum Jack {
     Send,
     Midi,
     Sidechain,
+    Cv,
+    CvA,
+    CvB,
 }
 
 impl Jack {
@@ -36,6 +44,9 @@ impl Jack {
             Self::Send => "Send",
             Self::Midi => "MIDI",
             Self::Sidechain => "Sidechain",
+            Self::Cv => "CV",
+            Self::CvA => "CV A",
+            Self::CvB => "CV B",
         }
     }
 
@@ -46,7 +57,41 @@ impl Jack {
             Self::Send => theme::AMBER,
             Self::Midi => theme::SOLO,
             Self::Sidechain => theme::DANGER,
+            Self::Cv | Self::CvA | Self::CvB => Color32::from_rgb(201, 168, 255),
         }
+    }
+}
+
+pub(super) struct Signals {
+    pub(super) audio: bool,
+    pub(super) midi: bool,
+    pub(super) cv: bool,
+}
+
+impl Default for Signals {
+    fn default() -> Self {
+        Self {
+            audio: true,
+            midi: true,
+            cv: true,
+        }
+    }
+}
+
+impl Signals {
+    pub(super) fn shows(&self, jack: Jack) -> bool {
+        match jack {
+            Jack::Audio | Jack::Main | Jack::Send | Jack::Sidechain => self.audio,
+            Jack::Midi => self.midi,
+            Jack::Cv | Jack::CvA | Jack::CvB => self.cv,
+        }
+    }
+
+    pub(super) fn shows_node(&self, node: &Node) -> bool {
+        node.inputs
+            .iter()
+            .chain(&node.outputs)
+            .any(|&jack| self.shows(jack))
     }
 }
 
@@ -59,8 +104,8 @@ pub(super) struct Node {
     pub(super) row: usize,
     pub(super) column: usize,
     pub(super) owner: Option<TrackId>,
-    pub(super) inputs: &'static [Jack],
-    pub(super) outputs: &'static [Jack],
+    pub(super) inputs: Vec<Jack>,
+    pub(super) outputs: Vec<Jack>,
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +113,7 @@ pub(super) struct Wire {
     pub(super) from: Port,
     pub(super) to: Port,
     pub(super) editable: bool,
+    pub(super) cv: Option<CvLink>,
 }
 
 #[derive(Default)]
@@ -95,8 +141,12 @@ impl Graph {
                 row,
                 column: 0,
                 owner: Some(strip.id),
-                inputs: &[Audio],
-                outputs: if is_midi { &[Audio, Midi] } else { &[Audio] },
+                inputs: vec![Audio],
+                outputs: if is_midi {
+                    vec![Audio, Midi]
+                } else {
+                    vec![Audio]
+                },
             });
 
             let mut column = 1;
@@ -117,8 +167,8 @@ impl Graph {
                         row,
                         column,
                         owner: Some(strip.id),
-                        inputs: &[Midi],
-                        outputs: &[Midi],
+                        inputs: vec![Midi],
+                        outputs: vec![Midi],
                     });
                     graph.link((midi, Midi), (next, Midi), false);
                     midi = next;
@@ -135,8 +185,8 @@ impl Graph {
                         row,
                         column,
                         owner: Some(strip.id),
-                        inputs: &[Midi],
-                        outputs: &[Audio],
+                        inputs: vec![Midi],
+                        outputs: vec![Audio],
                     });
                     graph.link((midi, Midi), (next, Midi), false);
                     instruments.push((strip, next));
@@ -160,19 +210,16 @@ impl Graph {
                 graph.nodes.push(Node {
                     id: next,
                     key: format!("{row}/-1/-1/1/{slot}"),
-                    title: label(&device["name"])
-                        .or_else(|| kind.and_then(|kind| ndms_effects::builtin_id(kind as u32)))
-                        .unwrap_or("Audio effect")
-                        .to_owned(),
+                    title: effect_title(device),
                     row,
                     column,
                     owner: Some(strip.id),
                     inputs: if has_key {
-                        &[Audio, Sidechain]
+                        vec![Audio, Sidechain]
                     } else {
-                        &[Audio]
+                        vec![Audio]
                     },
-                    outputs: &[Audio],
+                    outputs: vec![Audio],
                 });
                 graph.link((audio, Audio), (next, Audio), false);
                 first_audio_input.get_or_insert(next);
@@ -194,8 +241,8 @@ impl Graph {
                 row,
                 column,
                 owner: Some(strip.id),
-                inputs: &[Audio],
-                outputs: &[Main, Send, Sidechain],
+                inputs: vec![Audio],
+                outputs: vec![Main, Send, Sidechain],
             });
             graph.link((audio, Audio), (output, Audio), false);
             if instrument.is_some() {
@@ -213,9 +260,36 @@ impl Graph {
             row: strips.len(),
             column: 0,
             owner: None,
-            inputs: &[Audio],
-            outputs: &[],
+            inputs: vec![Audio],
+            outputs: vec![],
         });
+
+        let master = &session.document().manifest()["master"];
+        let mut previous = NodeId::Master;
+        for (slot, device) in array(&master["devices"]).iter().enumerate() {
+            let id = NodeId::MasterDevice(slot);
+            graph.nodes.push(Node {
+                id,
+                key: format!("master/-1/-1/1/{slot}"),
+                title: effect_title(device),
+                row: strips.len(),
+                column: slot + 1,
+                owner: None,
+                inputs: vec![Audio],
+                outputs: vec![Audio],
+            });
+            graph.link((previous, Audio), (id, Audio), false);
+            previous = id;
+        }
+        if !array(&master["devices"]).is_empty() {
+            graph
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == NodeId::Master)
+                .unwrap()
+                .outputs
+                .push(Audio);
+        }
 
         for strip in strips {
             let from = NodeId::Output(strip.id);
@@ -252,16 +326,71 @@ impl Graph {
                 graph.link((NodeId::Output(source), Sidechain), (to, Sidechain), true);
             }
         }
+        graph.read_cv(session, strips, master);
         graph
     }
 
+    pub(super) fn search(
+        &self,
+        strips: &[Strip<'_>],
+        query: &str,
+        signals: &Signals,
+    ) -> Option<&Node> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return None;
+        }
+        let owners: BTreeMap<_, _> = strips
+            .iter()
+            .map(|strip| (strip.id, strip.name.to_lowercase()))
+            .collect();
+        self.nodes.iter().find(|node| {
+            signals.shows_node(node)
+                && (node.title.to_lowercase().contains(&query)
+                    || node
+                        .owner
+                        .and_then(|id| owners.get(&id))
+                        .is_some_and(|name| name.contains(&query))
+                    || (node.owner.is_none() && "master".contains(&query)))
+        })
+    }
+
+    pub(super) fn paths(&self, selected: NodeId) -> BTreeSet<NodeId> {
+        let mut path = BTreeSet::new();
+        for upstream in [true, false] {
+            let mut edges = BTreeMap::<_, Vec<_>>::new();
+            for wire in &self.wires {
+                let (from, to) = if upstream {
+                    (wire.to.0, wire.from.0)
+                } else {
+                    (wire.from.0, wire.to.0)
+                };
+                edges.entry(from).or_default().push(to);
+            }
+            let mut seen = BTreeSet::from([selected]);
+            let mut pending = vec![selected];
+            while let Some(node) = pending.pop() {
+                if let Some(others) = edges.get(&node) {
+                    pending.extend(others.iter().copied().filter(|&other| seen.insert(other)));
+                }
+            }
+            path.append(&mut seen);
+        }
+        path
+    }
+
     fn link(&mut self, from: Port, to: Port, editable: bool) {
-        self.wires.push(Wire { from, to, editable });
+        self.wires.push(Wire {
+            from,
+            to,
+            editable,
+            cv: None,
+        });
     }
 
     pub(super) fn can_patch(&self, node: &Node, jack: Jack) -> bool {
         match jack {
-            Jack::Audio => false,
+            Jack::Audio | Jack::Cv | Jack::CvA | Jack::CvB => false,
             Jack::Main | Jack::Send | Jack::Sidechain => true,
             Jack::Midi => {
                 node.owner
@@ -352,6 +481,13 @@ impl Graph {
     fn is_instrument(session: &ProjectSession, node: NodeId, track: TrackId) -> bool {
         matches!(node, NodeId::Device(id) if session.device_id(track, DeviceKind::Instrument, 0) == Some(id))
     }
+}
+
+fn effect_title(device: &serde_json::Value) -> String {
+    label(&device["name"])
+        .or_else(|| ndms_effects::builtin_id(u32::try_from(device["builtinKind"].as_u64()?).ok()?))
+        .unwrap_or("Audio effect")
+        .to_owned()
 }
 
 fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> + 'a {

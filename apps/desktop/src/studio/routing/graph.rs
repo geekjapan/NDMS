@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::io;
 
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use ndms_session::{ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use super::{Strip, StudioInput};
-use crate::theme;
+use crate::{settings::Language, theme};
 
 mod layout;
 mod model;
@@ -15,7 +15,7 @@ mod model;
 mod tests;
 
 use layout::{COORDINATE_LIMIT, Layout, MAX_SIZE, MIN_SIZE, Placement};
-use model::{Graph, Jack, Node, NodeId, Port};
+use model::{Graph, Jack, Node, NodeId, Port, Signals};
 
 const HEADER: f32 = 26.0;
 const JACK_RADIUS: f32 = 8.0;
@@ -27,6 +27,11 @@ pub(in crate::studio) struct Editor {
     projection: Option<(Stamp, Graph)>,
     patch: Option<(Stamp, Port)>,
     front: Option<NodeId>,
+    focused: Option<NodeId>,
+    search: String,
+    no_match: bool,
+    signals: Signals,
+    selected_paths: bool,
 }
 
 impl Editor {
@@ -65,15 +70,15 @@ impl Editor {
         ui: &mut Ui,
         session: &ProjectSession,
         strips: &[Strip<'_>],
-        selected: Option<TrackId>,
+        (selected, language): (Option<TrackId>, Language),
         input: &mut StudioInput,
     ) {
         let stamp = session.stamp();
-        if self
+        let graph_changed = self
             .projection
             .as_ref()
-            .is_none_or(|(old, _)| *old != stamp)
-        {
+            .is_none_or(|(old, _)| *old != stamp);
+        if graph_changed {
             if self
                 .projection
                 .as_ref()
@@ -81,6 +86,9 @@ impl Editor {
             {
                 self.layout = None;
                 self.front = None;
+                self.focused = None;
+                self.search.clear();
+                self.no_match = false;
             }
             self.patch = None;
             self.projection = Some((stamp, Graph::read(session, strips)));
@@ -92,6 +100,60 @@ impl Editor {
             .projection
             .as_ref()
             .expect("current routing projection");
+        let [find, audio, midi, cv, paths, no_match] = match language {
+            Language::English => [
+                "Find device or track",
+                "Audio",
+                "MIDI",
+                "CV",
+                "Selected paths",
+                "No matching nodes",
+            ],
+            Language::Japanese => [
+                "デバイス・トラックを検索",
+                "オーディオ",
+                "MIDI",
+                "CV",
+                "選択した経路",
+                "一致するノードなし",
+            ],
+        };
+        let mut scroll_to = None;
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(find);
+            let search = ui
+                .add(egui::TextEdit::singleline(&mut self.search).desired_width(155.0))
+                .labelled_by(label.id);
+            let filters_changed = [
+                ui.checkbox(&mut self.signals.audio, audio).changed(),
+                ui.checkbox(&mut self.signals.midi, midi).changed(),
+                ui.checkbox(&mut self.signals.cv, cv).changed(),
+                ui.checkbox(&mut self.selected_paths, paths).changed(),
+            ]
+            .into_iter()
+            .any(|changed| changed);
+            if search.changed() || filters_changed || graph_changed {
+                self.patch = None;
+                let found = graph.search(strips, &self.search, &self.signals);
+                self.no_match = !self.search.trim().is_empty() && found.is_none();
+                if search.changed()
+                    && let Some(node) = found
+                {
+                    self.focused = Some(node.id);
+                    scroll_to = Some(node.id);
+                    input.select_track = node.owner;
+                }
+            }
+            if self.no_match {
+                ui.label(theme::secondary(no_match));
+            }
+        });
+        let focused = self
+            .focused
+            .filter(|id| graph.nodes.iter().any(|node| node.id == *id));
+        let paths = focused
+            .filter(|_| self.selected_paths)
+            .map(|id| graph.paths(id));
         let layout = self.layout.as_mut().expect("current routing layout");
         let mut nodes: Vec<_> = graph
             .nodes
@@ -118,10 +180,21 @@ impl Editor {
                     )
                 });
         let available = ui.available_size();
+        let scroll_offset = scroll_to
+            .and_then(|id| nodes.iter().find(|(node, _)| node.id == id))
+            .map_or(layout.scroll, |(_, placement)| {
+                (placement.position.to_vec2() - min + (placement.size - available) * 0.5)
+                    .max(Vec2::ZERO)
+            });
+        // Measure the full layout before filtering so hidden nodes keep their positions.
+        nodes.retain(|(node, _)| {
+            self.signals.shows_node(node)
+                && paths.as_ref().is_none_or(|paths| paths.contains(&node.id))
+        });
         let viewport = egui::ScrollArea::both()
             .id_salt("routing-graph-scroll")
             .auto_shrink([false, false])
-            .scroll_offset(layout.scroll)
+            .scroll_offset(scroll_offset)
             .show(ui, |ui| {
                 let size = (max - min + Vec2::splat(16.0)).max(available);
                 let (_, canvas) = ui.allocate_space(size);
@@ -145,6 +218,9 @@ impl Editor {
                     })
                     .collect();
                 let anchor = |port: Port, output: bool| {
+                    if !self.signals.shows(port.1) {
+                        return None;
+                    }
                     let (node, rect) = positioned.get(&port.0)?;
                     port_anchor(node, *rect, port.1, output)
                 };
@@ -153,7 +229,7 @@ impl Editor {
                     if let (Some(from), Some(to)) =
                         (anchor(wire.from, true), anchor(wire.to, false))
                     {
-                        let color = if wire.editable {
+                        let color = if wire.editable || wire.from.1 == Jack::Cv {
                             wire.from.1.color()
                         } else {
                             theme::LINE
@@ -189,7 +265,10 @@ impl Editor {
                     });
 
                     let painter = ui.painter();
-                    let active = selected.is_some() && node.owner == selected;
+                    let active = focused.map_or_else(
+                        || selected.is_some() && node.owner == selected,
+                        |id| id == node.id,
+                    );
                     painter.rect_filled(rect, 6.0, theme::PANEL);
                     painter.rect_filled(
                         header,
@@ -225,6 +304,7 @@ impl Editor {
                     }
 
                     if header_response.clicked() {
+                        self.focused = Some(node.id);
                         input.select_track = node.owner;
                     }
                     let moved = header_response.drag_delta();
@@ -246,10 +326,12 @@ impl Editor {
                         ui.ctx().request_repaint();
                     }
 
-                    for (outputs, jacks) in [(false, node.inputs), (true, node.outputs)] {
+                    for (outputs, jacks) in [(false, &node.inputs), (true, &node.outputs)] {
                         for &jack in jacks {
                             let port = (node.id, jack);
-                            let center = anchor(port, outputs).expect("jack has a node");
+                            let Some(center) = anchor(port, outputs) else {
+                                continue;
+                            };
                             let hit =
                                 Rect::from_center_size(center, Vec2::splat(2.0 * JACK_RADIUS));
                             let compatible = !outputs
@@ -313,9 +395,63 @@ impl Editor {
                                         ui.label("No connection");
                                     }
                                 });
-                            } else if !outputs {
-                                let title = format!("{} · {} in", node.title, jack.name());
-                                ui.interact(hit, ui.id().with((port, "input")), Sense::hover())
+                            } else if !outputs && jack == Jack::Cv {
+                                let response = ui
+                                    .interact(
+                                        hit,
+                                        ui.id().with((port, "cv-inspector", stamp.revision)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text("Inspect CV routes");
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("{} · CV in", node.title),
+                                    )
+                                });
+                                egui::Popup::menu(&response)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        for wire in
+                                            graph.wires.iter().filter(|wire| wire.to == port)
+                                        {
+                                            let (Some(link), Some((source, _))) =
+                                                (wire.cv, positioned.get(&wire.from.0))
+                                            else {
+                                                continue;
+                                            };
+                                            let name = match link.source {
+                                                Some(parameter) => {
+                                                    format!("{} · {parameter}", source.title)
+                                                }
+                                                None => source.title.clone(),
+                                            };
+                                            ui.push_id((wire.from, link.index), |ui| {
+                                                let caption = format!("{name} → {}", link.target);
+                                                ui.label(&caption);
+                                                if let Some(depth) = crate::mixer::number(
+                                                    ui,
+                                                    link.depth,
+                                                    -1.0..=1.0,
+                                                    0.01,
+                                                    2,
+                                                    &format!("CV depth · {caption}"),
+                                                ) {
+                                                    input.commands.push(Command::SetCvDepth {
+                                                        owner: link.owner,
+                                                        index: link.index,
+                                                        expected: link.identity,
+                                                        depth,
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    });
+                            } else {
+                                let direction = if outputs { "out" } else { "in" };
+                                let title = format!("{} · {} {direction}", node.title, jack.name());
+                                ui.interact(hit, ui.id().with((port, direction)), Sense::hover())
                                     .widget_info(|| {
                                         egui::WidgetInfo::labeled(
                                             egui::WidgetType::Other,
@@ -328,6 +464,12 @@ impl Editor {
                     }
                 }
 
+                if self
+                    .patch
+                    .is_some_and(|(_, from)| anchor(from, true).is_none())
+                {
+                    self.patch = None;
+                }
                 if let Some((_, from)) = self.patch {
                     let (position, released, held) = ui.input(|i| {
                         (
@@ -370,7 +512,7 @@ impl Editor {
 }
 
 fn port_anchor(node: &Node, rect: Rect, jack: Jack, output: bool) -> Option<Pos2> {
-    let jacks = if output { node.outputs } else { node.inputs };
+    let jacks = if output { &node.outputs } else { &node.inputs };
     let row = jacks.iter().position(|item| *item == jack)?;
     Some(egui::pos2(
         if output { rect.right() } else { rect.left() },

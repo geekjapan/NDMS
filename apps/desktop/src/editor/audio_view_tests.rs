@@ -184,6 +184,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
                         language: Language::English,
                         recent: &[],
                     },
+                    &crate::mixer::CueOutput::Disabled,
                 )
                 .commands
         })

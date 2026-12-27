@@ -3737,6 +3737,7 @@ mod tests {
                                     language: crate::settings::Language::English,
                                     recent: &[],
                                 },
+                                &crate::mixer::CueOutput::Disabled,
                             )
                             .commands;
                     });
@@ -3834,6 +3835,7 @@ mod tests {
                                     language: crate::settings::Language::English,
                                     recent: &[],
                                 },
+                                &crate::mixer::CueOutput::Disabled,
                             )
                             .commands;
                     });

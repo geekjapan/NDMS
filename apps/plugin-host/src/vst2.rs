@@ -19,7 +19,7 @@ use vst::{
         ProcessProc, SetParameterProc, TimeInfo, TimeInfoFlags, consts::VST_MAGIC,
     },
     host::OpCode as HostOp,
-    plugin::OpCode,
+    plugin::{Category, OpCode},
 };
 
 mod editor;
@@ -216,8 +216,30 @@ impl Effect {
                 name
             },
             vendor,
+            category: self.category().map(str::to_owned),
             version: unsafe { addr_of!((*raw).version).read() } as u32,
         })
+    }
+
+    fn category(&self) -> Option<&'static str> {
+        use Category::*;
+        let category =
+            Category::try_from(self.dispatch(OpCode::GetCategory, 0, 0, ptr::null_mut(), 0.0))
+                .ok()?;
+        match category {
+            Unknown => None,
+            Effect => Some("Effect"),
+            Synth => Some("Synth"),
+            Analysis => Some("Analysis"),
+            Mastering => Some("Mastering"),
+            Spacializer => Some("Spacializer"),
+            RoomFx => Some("RoomFx"),
+            SurroundFx => Some("SurroundFx"),
+            Restoration => Some("Restoration"),
+            OfflineProcess => Some("OfflineProcess"),
+            Shell => Some("Shell"),
+            Generator => Some("Generator"),
+        }
     }
 
     fn start(&mut self) {

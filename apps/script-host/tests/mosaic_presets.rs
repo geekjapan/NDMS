@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+
+use std::{fs, path::Path};
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{
+    Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun, review_bundle_script,
+};
+use ndms_session::{Command, ProjectSession, SessionError, TrackKind};
+use serde_json::json;
+
+fn host() -> ScriptHost {
+    ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap()
+}
+
+fn stage(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    source: &str,
+    cancel: &Cancellation,
+) -> Result<StagedRun, ScriptError> {
+    host.approve(Fingerprint::of(source).unwrap());
+    host.execute(host.prepare(session, source, json!({})).unwrap(), cancel)
+}
+
+#[test]
+fn mosaic_catalog_is_builtin_only_and_matches_the_nota_order_and_shape() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let start = session.stamp();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'read', run() {
+            const names = ['list_mosaic_presets', 'load_mosaic_preset', 'scan_sample_packs',
+                'set_loop_record_mode', 'import_sfz', 'import_sf2'];
+            const catalog = nota.list();
+            let badArgument;
+            try { nota.list_mosaic_presets({path: 'synthetic.wav'}); }
+            catch (error) { badArgument = [error.name, error.tool]; }
+            return {
+                rows: nota.list_mosaic_presets(),
+                safety: names.map(name => catalog.find(row => row.name === name)?.safety ?? typeof nota[name]),
+                ids: Object.keys(nota.describe('load_mosaic_preset').properties).sort(),
+                badArgument,
+            };
+        }});
+    "#;
+    assert!(matches!(
+        host.prepare(&session, source, json!({})),
+        Err(ScriptError::Unapproved(_))
+    ));
+    let run = stage(&host, &session, source, &cancel).unwrap();
+    let result = host.commit(&mut session, run, &cancel).unwrap();
+    assert_eq!(result.stamp, start);
+    assert!(!session.can_undo());
+    let rows = [
+        ("Init", ""),
+        ("Felt Piano", "Keys"),
+        ("Felt Piano Soft", "Keys"),
+        ("Felt Piano Bright", "Keys"),
+        ("Music Box", "Keys"),
+        ("Glass Mallets", "Mallets & Plucks"),
+        ("Nylon Guitar", "Mallets & Plucks"),
+        ("Brass Pluck", "Mallets & Plucks"),
+        ("Brass Lead", "Mallets & Plucks"),
+        ("Warm Pad", "Pads"),
+        ("Warm Pad Filtered", "Pads"),
+    ]
+    .map(|(name, folder)| json!({"name":name,"kind":"factory","folder":folder}));
+    assert_eq!(
+        result.result,
+        json!({
+            "rows": rows,
+            "safety": ["read", "change", "undefined", "undefined", "undefined", "undefined"],
+            "ids": ["chain", "folder", "name", "trackId"],
+            "badArgument": ["NotaError", "list_mosaic_presets"],
+        }),
+    );
+}
+
+#[test]
+fn mosaic_factory_loads_top_level_and_rack_targets_in_one_undo_step() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change', run() {
+            const audio = nota.add_audio_track();
+            const track = nota.load_mosaic_preset({
+                name: 'mUsIc BoX', trackId: audio, folder: 'ignored for factory',
+            });
+            const device = {track, chain: 'instrument'};
+            const release = () => Math.round(100 * nota.get_device_state({device, raw:true})
+                .parameters.find(row => row.id === 'release').value);
+            const before = release();
+            const init = nota.load_mosaic_preset({name: 'Init', trackId: track});
+            const summary = nota.set_mosaic_group({trackId:track, group:0, name:'Synthetic edit'});
+            const rack = nota.add_instrument_track({kind:3});
+            const empty = nota.load_mosaic_preset({name:'Warm Pad', trackId:rack, chain:0});
+            nota.add_rack_chain({trackId:rack, instrumentKind:17});
+            const chain = nota.load_mosaic_preset({name:'Warm Pad', trackId:rack, chain:0});
+            const missing = [
+                nota.load_mosaic_preset({name:'Missing', trackId:track}),
+                nota.load_mosaic_preset({name:'/synthetic/not-a-preset.sfz'}),
+                nota.load_mosaic_preset({name:'Init', trackId:rack, chain:1}),
+                nota.load_mosaic_preset({name:'Init', trackId:track, chain:0}),
+            ];
+            return {
+                kinds: nota.get_overview().tracks.map(row => row.instrumentKind),
+                ids: [audio, track, rack],
+                matched: [init === track, chain === rack],
+                before, after:release(), summary, empty, missing,
+            };
+        }});
+    "#;
+    let run = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.document().sample_files().count(), 0);
+    let result = host.commit(&mut session, run, &cancel).unwrap();
+    let ids: Vec<_> = (0..3).map(|i| session.track_id(i).unwrap()).collect();
+    assert_eq!(result.result["ids"], json!(ids));
+    assert_eq!(result.result["matched"], json!([true, true]));
+    assert_eq!(result.result["kinds"], json!([-1, 17, 3]));
+    assert_eq!(result.result["before"], 78);
+    assert_ne!(result.result["after"], 78);
+    assert_eq!(result.result["summary"], "10 roots · rr 2");
+    assert_eq!(result.result["empty"], -1);
+    assert_eq!(result.result["missing"], json!([-1, -1, -1, -1]));
+
+    let after = session.document().manifest().clone();
+    let mut private_assets = Vec::new();
+    for (index, expected) in [(1, 20), (2, 5)] {
+        let assets = after["tracks"][index]["instrument"]["mosaicSamples"]
+            .as_array()
+            .unwrap();
+        assert_eq!(assets.len(), expected);
+        for asset in assets {
+            let path = session
+                .document()
+                .resolve_sample(asset["sample"].as_str().unwrap())
+                .unwrap();
+            assert!(path.is_file());
+            private_assets.push(path);
+        }
+    }
+    let undone = session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.document().sample_files().count(), 0);
+    assert!(!session.can_undo());
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    assert_eq!(session.track_id(1), Some(ids[1]));
+    assert!(private_assets.iter().all(|path| path.is_file()));
+}
+
+#[test]
+fn mosaic_factory_errors_cancellation_and_stale_runs_leave_no_partial_edit() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+
+    for source in [
+        r#"tool({can:'read', run(){
+            try { nota.load_mosaic_preset({name:'Music Box'}); } catch {}
+        }});"#,
+        r#"tool({can:'change', run(){
+            nota.load_mosaic_preset({name:'Warm Pad'});
+            try { nota.load_mosaic_preset({name:'Init', trackId: NaN}); } catch {}
+        }});"#,
+        r#"tool({can:'change', run(){
+            nota.load_mosaic_preset({name:'Warm Pad'});
+            try { nota.load_mosaic_preset({name:'Init', path:'synthetic.wav'}); } catch {}
+        }});"#,
+        r#"tool({can:'change', run(){
+            for (let i = 0; i < 3; i++) nota.load_mosaic_preset({name:'Warm Pad'});
+        }});"#,
+    ] {
+        assert!(matches!(
+            stage(&host, &session, source, &cancel),
+            Err(ScriptError::Rejected(_))
+        ));
+    }
+    let mixed = r#"tool({can:'change', run(){
+        nota.load_mosaic_preset({name:'Warm Pad'});
+        nota.set_loop({enabled:true,startBeat:5,endBeat:4});
+    }});"#;
+    assert!(matches!(
+        stage(&host, &session, mixed, &cancel),
+        Err(ScriptError::Session(_))
+    ));
+
+    const LOAD: &str =
+        "tool({can:'change',run(){return nota.load_mosaic_preset({name:'Warm Pad'});}});";
+    let cancelled = Cancellation::default();
+    let run = stage(&host, &session, LOAD, &cancelled).unwrap();
+    cancelled.cancel();
+    assert!(matches!(
+        host.commit(&mut session, run, &cancelled),
+        Err(ScriptError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.document().sample_files().count(), 0);
+    assert!(!session.can_undo());
+
+    let run = stage(&host, &session, LOAD, &cancel).unwrap();
+    let intervening = session
+        .apply(
+            stamp,
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Concurrent synthetic edit".into(),
+            }],
+        )
+        .unwrap();
+    let current = session.document().manifest().clone();
+    assert!(matches!(
+        host.commit(&mut session, run, &cancel),
+        Err(ScriptError::Session(SessionError::Stale { .. }))
+    ));
+    assert_eq!(session.stamp(), intervening);
+    assert_eq!(session.document().manifest(), &current);
+    assert_eq!(session.document().sample_files().count(), 0);
+}
+
+#[test]
+fn discarded_factory_tracks_release_new_project_assets() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let cancel = Cancellation::default();
+    let run = stage(
+        &host,
+        &session,
+        r#"tool({can:'destroy', run(){
+            const trackId = nota.load_mosaic_preset({name:'Warm Pad'});
+            nota.remove_track({trackId});
+            nota.set_tempo({bpm:112});
+        }});"#,
+        &cancel,
+    )
+    .unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, run, &cancel)
+        .unwrap();
+    assert_eq!(session.stamp(), result.stamp);
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 112.);
+    assert!(session.track_id(0).is_none());
+    assert_eq!(session.document().sample_files().count(), 0);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+}
+
+#[test]
+fn published_runs_and_listeners_get_the_catalog_without_the_loader() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let bundle = tempfile::tempdir().unwrap();
+    fs::create_dir(bundle.path().join("scripting")).unwrap();
+    fs::write(
+        bundle.path().join("scripting/item.js"),
+        r#"
+        function available() {
+            let hidden;
+            try { nota.describe('load_mosaic_preset'); }
+            catch (error) { hidden = error.tool === 'load_mosaic_preset'; }
+            return hidden && typeof nota.load_mosaic_preset === 'undefined'
+                && !nota.list().some(row => row.name === 'load_mosaic_preset')
+                && nota.list_mosaic_presets().some(row => row.name === 'Felt Piano');
+        }
+        on('beat', () => log(available()));
+        tool({name:'Mosaic catalog check', can:'change', run:available});
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        bundle.path().join("project.json"),
+        json!({"formatVersion":39,"tracks":[],
+            "scripting":{"items":[{"kind":"script","id":"synthetic","file":"scripting/item.js",
+                "name":"Synthetic","enabled":true}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(bundle.path()).unwrap());
+    let stamp = session.stamp();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let inspected = host.prepare_bundle_inspection(&session, &review).unwrap();
+    let inspected = host
+        .finish_inspection(host.execute(inspected, &cancel).unwrap(), &cancel)
+        .unwrap();
+    let published = host
+        .prepare_published_tool(
+            &session,
+            &review,
+            inspected.tool.as_ref().unwrap(),
+            json!({}),
+        )
+        .unwrap();
+    let published = host.execute(published, &cancel).unwrap();
+    let result = host.commit(&mut session, published, &cancel).unwrap();
+    assert_eq!(result.result, json!(true));
+
+    let mut listener = host.start_listeners(&session, &review, &inspected).unwrap();
+    let event = listener
+        .prepare_event(&host, &session, "beat", json!({"beat":1}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(event, listener.cancellation()).unwrap();
+    let result = listener.apply_event(&host, &mut session, staged).unwrap();
+    assert_eq!(result.log, ["true"]);
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.track_id(0).is_none());
+}

@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Button, RichText, Ui};
 use ndms_plugins::{PluginDescriptor, PluginId};
+use ndms_session::preset::{FactoryPreset, PresetTarget};
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{BrowserTarget, library::normalize};
+use super::{BrowserTarget, factory_presets, library::normalize};
 use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
 use crate::theme;
 use crate::workspace_ui::project_focus;
@@ -44,8 +45,8 @@ const AUDIO: &[(&str, &[&str])] = &[
     ("Distortion", &["amp", "vintage", "forge", "crush"]),
     ("Pitch & time", &["auto-shift", "beat-repeat", "strata"]),
     ("Utility", &["utility", "auto-gain", "lens"]),
-    ("Racks", &["audio-effect-rack"]),
     ("Custom", &["custom-audio-effect"]),
+    ("Racks", &["audio-effect-rack"]),
 ];
 const MIDI: &[(&str, &[&str])] = &[
     ("Generate", &["arpeggiator", "chord", "random"]),
@@ -53,6 +54,41 @@ const MIDI: &[(&str, &[&str])] = &[
     ("Custom", &["custom-midi-effect"]),
     ("Racks", &["midi-effect-rack"]),
 ];
+
+fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
+    if plugin.id == PluginId::AppleLowPass {
+        return "EQ & filter";
+    }
+    let reported = plugin.category.as_deref().unwrap_or_default();
+    reported
+        .split(['/', '|'])
+        .find_map(|token| {
+            let token = token.trim().to_ascii_lowercase();
+            let category = if plugin.instrument {
+                match token.as_str() {
+                    "synth" => "Synths",
+                    "piano" => "Keys & physical",
+                    "drum" => "Drums",
+                    "sampler" => "Samplers",
+                    _ => return None,
+                }
+            } else {
+                match token.as_str() {
+                    "eq" | "filter" => "EQ & filter",
+                    "dynamics" | "mastering" => "Dynamics",
+                    "reverb" | "delay" | "roomfx" => "Reverb & delay",
+                    "modulation" => "Modulation",
+                    "distortion" => "Distortion",
+                    "pitch shift" => "Pitch & time",
+                    "analyzer" | "tools" | "spatial" | "surround" | "restoration"
+                    | "up-downmix" | "analysis" | "spacializer" | "surroundfx" => "Utility",
+                    _ => return None,
+                }
+            };
+            Some(category)
+        })
+        .unwrap_or(OTHER)
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -246,7 +282,14 @@ impl Row {
         Some((name.to_uppercase(), self.known_vendor()?.to_uppercase()))
     }
 
-    fn matches(&self, page: &Page, options: &Preferences, query: &[&str]) -> bool {
+    fn factory(&self, stage: DeviceKind) -> Option<&'static factory_presets::DevicePresets> {
+        match self.source {
+            Source::Builtin(kind) => factory_presets::for_device(stage, kind),
+            Source::Plugin(_) => None,
+        }
+    }
+
+    fn matches_query(&self, options: &Preferences, query: &[&str]) -> bool {
         let tags = options.tags.get(&self.key);
         let query_text = normalize(&format!(
             "{} {} {} {} {}",
@@ -256,6 +299,20 @@ impl Row {
             self.alias,
             self.vendor_label().unwrap_or_default()
         ));
+        query.iter().all(|part| {
+            query_text.contains(part)
+                || tags.is_some_and(|tags| tags.iter().any(|tag| normalize(tag).contains(part)))
+        })
+    }
+
+    fn matches(
+        &self,
+        stage: DeviceKind,
+        page: &Page,
+        options: &Preferences,
+        query: &[&str],
+    ) -> bool {
+        let tags = options.tags.get(&self.key);
         let plugin_filters = !self.plugin()
             || (page
                 .plugins
@@ -274,10 +331,10 @@ impl Row {
                 .tag
                 .as_ref()
                 .is_none_or(|tag| tags.is_some_and(|tags| tags.contains(tag)))
-            && query.iter().all(|part| {
-                query_text.contains(part)
-                    || tags.is_some_and(|tags| tags.iter().any(|tag| normalize(tag).contains(part)))
-            })
+            && (self.matches_query(options, query)
+                || self
+                    .factory(stage)
+                    .is_some_and(|presets| presets.matches(query)))
     }
 }
 
@@ -316,11 +373,11 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
         })
         .collect();
     rows.extend(plugins.iter().filter_map(|plugin| {
-        let (detail, category) = match (stage, plugin.instrument, plugin.id) {
-            (DeviceKind::Instrument, true, PluginId::Vst3(_)) => ("VST3", OTHER),
-            (DeviceKind::Audio, false, PluginId::Vst2(_)) => ("VST2", OTHER),
-            (DeviceKind::Audio, false, PluginId::Vst3(_)) => ("VST3", OTHER),
-            (DeviceKind::Audio, false, PluginId::AppleLowPass) => ("AU · Apple", "EQ & filter"),
+        let detail = match (stage, plugin.instrument, plugin.id) {
+            (DeviceKind::Instrument, true, PluginId::Vst3(_))
+            | (DeviceKind::Audio, false, PluginId::Vst3(_)) => "VST3",
+            (DeviceKind::Audio, false, PluginId::Vst2(_)) => "VST2",
+            (DeviceKind::Audio, false, PluginId::AppleLowPass) => "AU",
             _ => return None,
         };
         Some(Row {
@@ -328,7 +385,7 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
             key: format!("plugin:{}", plugin.id),
             name: plugin.name.clone(),
             detail,
-            category,
+            category: plugin_category(plugin),
             alias: "",
             vendor: match plugin.id {
                 PluginId::AppleLowPass => Some("Apple".into()),
@@ -339,7 +396,13 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
     rows
 }
 
-fn visible_rows(rows: &mut Vec<Row>, page: &Page, options: &Preferences, terms: &[&str]) {
+fn visible_rows(
+    rows: &mut Vec<Row>,
+    stage: DeviceKind,
+    page: &Page,
+    options: &Preferences,
+    terms: &[&str],
+) {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     if !page.plugins.show_alternates {
         for row in rows.iter() {
@@ -354,7 +417,7 @@ fn visible_rows(rows: &mut Vec<Row>, page: &Page, options: &Preferences, terms: 
         });
     }
 
-    rows.retain(|row| row.matches(page, options, terms));
+    rows.retain(|row| row.matches(stage, page, options, terms));
     if !groups.is_empty() {
         rows.sort_by_key(|row| {
             page.plugins
@@ -469,6 +532,33 @@ impl<'a> Destination<'a> {
         }
         Ok(command)
     }
+
+    fn preset_commands(
+        &self,
+        session: &ProjectSession,
+        row: &Row,
+        preset: &FactoryPreset,
+    ) -> Result<[Command; 2], String> {
+        let stage = preset.kind;
+        let insert = self.command(session, stage, row)?;
+        let index = if stage == DeviceKind::Instrument {
+            0
+        } else {
+            stage_values(self.node, stage).len()
+        };
+        let patch = preset
+            .patch(false)
+            .ok_or("Factory preset is unavailable.")?;
+        let apply = Command::ApplyDevicePreset {
+            target: PresetTarget::InPlace {
+                track: self.track,
+                index,
+            },
+            patch,
+            tag: Some((preset.id.clone(), preset.name().into())),
+        };
+        Ok([insert, apply])
+    }
 }
 
 impl State {
@@ -489,55 +579,48 @@ impl State {
         let mut rows = catalog(stage, target.plugins);
         let title_label = ui.label(theme::strong(title, 15.0));
         ui.spacing_mut().interact_size.y = 20.0;
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 50.0).max(0.0);
-            theme::text_edit(
-                ui,
-                egui::TextEdit::singleline(&mut page.query)
-                    .id_salt(("device browser search", title))
-                    .char_limit(128)
-                    .desired_width(width)
-                    .hint_text("Search devices"),
-            )
-            .labelled_by(title_label.id)
-            .on_hover_text("Search devices by name, category, format, vendor, or tag");
-            let response = ui
-                .menu_button("⋮", |ui| {
-                    changed |= ui
-                        .checkbox(&mut options.type_tags, "Show type tags")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut options.category_chips, "Show categories")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut options.group_by_source, "Group by source")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut options.favorites_first, "Favorites first")
-                        .changed();
-                })
-                .response;
-            let response = project_focus(ui, response);
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Device view options")
-            });
-        });
+        let count_rect = ui
+            .horizontal(|ui| {
+                let count_rect = search_field(ui, title, title_label.id, &mut page.query);
+                let response = ui
+                    .menu_button("⋮", |ui| {
+                        changed |= ui
+                            .checkbox(&mut options.type_tags, "Show type tags")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut options.category_chips, "Show categories")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut options.group_by_source, "Group by source")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut options.favorites_first, "Favorites first")
+                            .changed();
+                    })
+                    .response;
+                let response = project_focus(ui, response);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Device view options")
+                });
+                count_rect
+            })
+            .inner;
         if stage != DeviceKind::Midi {
             ui.horizontal_wrapped(|ui| page.plugins.filters(ui, &rows));
         }
         if options.category_chips {
-            if page
-                .category
-                .is_some_and(|category| !rows.iter().any(|row| row.category == category))
-            {
+            let has_other = rows.iter().any(|row| row.category == OTHER);
+            if page.category == Some(OTHER) && !has_other {
                 page.category = None;
             }
             ui.horizontal_wrapped(|ui| {
-                for category in categories.iter().map(|(name, _)| *name).chain([OTHER]) {
-                    if rows.iter().any(|row| row.category == category) && {
-                        let chip = ui.selectable_label(page.category == Some(category), category);
-                        project_focus(ui, chip).clicked()
-                    } {
+                for category in categories
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .chain(has_other.then_some(OTHER))
+                {
+                    let chip = ui.selectable_label(page.category == Some(category), category);
+                    if project_focus(ui, chip).clicked() {
                         page.category = (page.category != Some(category)).then_some(category);
                     }
                 }
@@ -566,20 +649,14 @@ impl State {
 
         let query = normalize(&page.query);
         let terms: Vec<_> = query.split_whitespace().collect();
-        visible_rows(&mut rows, page, options, &terms);
+        visible_rows(&mut rows, stage, page, options, &terms);
 
-        let plugins = rows.iter().filter(|row| row.plugin()).count();
-        let builtin = rows.len() - plugins;
-        ui.label(theme::secondary(format!(
-            "{builtin} built-in · {plugins} plug-ins"
-        )));
-        if !terms.is_empty() {
-            ui.label(theme::secondary(if rows.len() == 1 {
-                "1 match".into()
-            } else {
-                format!("{} matches", rows.len())
-            }));
-        }
+        let status_rect = ui
+            .allocate_space(egui::vec2(
+                ui.available_width(),
+                ui.text_style_height(&egui::TextStyle::Body),
+            ))
+            .1;
         let destination = if target.blocked {
             Err("Device editing is unavailable during the current operation.")
         } else {
@@ -593,38 +670,97 @@ impl State {
         }
         ui.separator();
         if rows.is_empty() {
-            ui.label(theme::secondary("No matching devices."));
+            let filtered = !terms.is_empty()
+                || page.category.is_some()
+                || page.favorites_only
+                || page.tag.is_some()
+                || page.plugins.format.is_some()
+                || page.plugins.vendor.is_some();
+            let (label, hint) = match (filtered, stage) {
+                (true, _) => (
+                    "No matching devices.",
+                    "Try a different search or clear the filters.",
+                ),
+                (false, DeviceKind::Instrument) => (
+                    "No instruments yet",
+                    "Choose and approve a VST3 instrument in the track's VST plug-ins section to add it here.",
+                ),
+                (false, DeviceKind::Audio) => (
+                    "No audio effects yet",
+                    "Choose and approve a VST effect in the track's VST plug-ins section to add it here.",
+                ),
+                (false, DeviceKind::Midi) => (
+                    "No MIDI effects yet",
+                    "Add MIDI effects before an instrument to process incoming notes.",
+                ),
+            };
+            ui.label(theme::secondary(label));
+            ui.label(theme::secondary(hint).size(11.0));
         }
+        let mut builtin = 0;
+        let mut plugins = 0;
+        let mut preset_rows = 0;
         egui::ScrollArea::vertical()
             .id_salt(("browser devices", title))
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 let group_by_vendor = page.plugins.group_by_vendor;
                 let group_by_source = options.group_by_source;
-                let show_alternates = page.plugins.show_alternates;
                 let mut show_row = |ui: &mut Ui, row: &Row| {
                     ui.push_id(&row.key, |ui| {
-                        let response = device_row(ui, row, options, show_alternates);
-                        if response.clicked() {
-                            match &destination {
-                                Ok(destination) => {
-                                    match destination.command(target.session, stage, row) {
-                                        Ok(command) => {
-                                            self.notice = None;
-                                            commands.push(command);
+                        let device_terms = if row.matches_query(options, &terms) {
+                            &[][..]
+                        } else {
+                            &terms[..]
+                        };
+                        let mut show_device = |ui: &mut Ui| {
+                            let response = device_row(ui, row, options);
+                            if response.clicked() {
+                                match &destination {
+                                    Ok(destination) => {
+                                        match destination.command(target.session, stage, row) {
+                                            Ok(command) => {
+                                                self.notice = None;
+                                                commands.push(command);
+                                            }
+                                            Err(error) => self.notice = Some(error),
                                         }
-                                        Err(error) => self.notice = Some(error),
                                     }
+                                    Err(_) => self.notice = None,
                                 }
-                                Err(_) => self.notice = None,
                             }
+                            response.context_menu(|ui| {
+                                changed |= row_menu(ui, row, options, &mut page.tag_entry);
+                            });
+                        };
+                        if let Some(presets) = row.factory(stage) {
+                            if presets.device_row(ui, &row.name, !terms.is_empty(), show_device) {
+                                preset_rows +=
+                                    presets.show(ui, device_terms, destination.is_ok(), |preset| {
+                                        if let Ok(destination) = &destination {
+                                            match destination.preset_commands(
+                                                target.session,
+                                                row,
+                                                preset,
+                                            ) {
+                                                Ok(edits) => {
+                                                    self.notice = None;
+                                                    commands.extend(edits);
+                                                }
+                                                Err(error) => self.notice = Some(error),
+                                            }
+                                        }
+                                    });
+                            }
+                        } else {
+                            show_device(ui);
                         }
-                        response.context_menu(|ui| {
-                            changed |= row_menu(ui, row, options, &mut page.tag_entry);
-                        });
                     });
                 };
                 let mut show_section = |ui: &mut Ui, rows: &[Row]| {
+                    let section_plugins = rows.iter().filter(|row| row.plugin()).count();
+                    plugins += section_plugins;
+                    builtin += rows.len() - section_plugins;
                     if group_by_vendor && rows[0].plugin() {
                         for vendor_rows in rows.chunk_by(|a, b| {
                             normalize(a.vendor_label().unwrap())
@@ -663,6 +799,23 @@ impl State {
                     show_section(ui, &rows);
                 }
             });
+        ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(count_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        )
+        .label(theme::secondary((builtin + plugins + preset_rows).to_string()).size(11.0))
+        .on_hover_text("Matching devices and presets");
+        let plugin_label = if plugins == 1 { "plug-in" } else { "plug-ins" };
+        ui.new_child(egui::UiBuilder::new().max_rect(status_rect))
+            .label(theme::secondary(format!(
+                "{builtin} built-in · {plugins} {plugin_label}"
+            )));
+        if !options.category_chips {
+            for page in &mut self.pages {
+                page.category = None;
+            }
+        }
         (changed, commands)
     }
 
@@ -671,39 +824,73 @@ impl State {
     }
 }
 
-fn device_row(
-    ui: &mut Ui,
-    row: &Row,
-    options: &Preferences,
-    show_alternates: bool,
-) -> egui::Response {
+fn search_field(ui: &mut Ui, title: &str, label: egui::Id, query: &mut String) -> egui::Rect {
+    let width = (ui.available_width() - 44.0).max(0.0);
+    let stroke = ui.visuals().widgets.inactive.bg_stroke;
+    let mut field = egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+        .stroke(stroke)
+        .inner_margin(egui::Margin::symmetric(6, 0))
+        .begin(ui);
+    let (count, focused) = field
+        .content_ui
+        .horizontal(|ui| {
+            let count_width = 35.0;
+            let edit_width = (width - 14.0 - count_width - ui.spacing().item_spacing.x).max(0.0);
+            let response = theme::text_edit(
+                ui,
+                egui::TextEdit::singleline(query)
+                    .id_salt(("device browser search", title))
+                    .char_limit(128)
+                    .desired_width(edit_width)
+                    .hint_text("Search devices")
+                    .frame(false)
+                    .margin(egui::Margin::ZERO),
+            )
+            .labelled_by(label)
+            .on_hover_text("Search devices by name, category, format, vendor, or tag");
+            let (_, count) = ui.allocate_space(egui::vec2(count_width, response.rect.height()));
+            (count, response.has_focus())
+        })
+        .inner;
+    if focused {
+        field.frame.stroke = ui.visuals().widgets.active.bg_stroke;
+    }
+    field.end(ui);
+    count
+}
+
+fn device_row(ui: &mut Ui, row: &Row, options: &Preferences) -> egui::Response {
     let name = if options.favorites.contains(&row.key) {
         format!("★ {}", row.name)
     } else {
         row.name.clone()
     };
-    let format = row.format().filter(|_| show_alternates);
-    let name = match format {
-        Some(format) => format!("{} · {name}", format.label()),
-        None => name,
-    };
+    let detail = row.known_vendor().map_or_else(
+        || row.detail.to_owned(),
+        |vendor| format!("{} · {vendor}", row.detail),
+    );
     let width = ui.available_width();
     let mut button = Button::new(RichText::new(&name).size(13.0)).truncate();
-    if options.type_tags && format.is_none() {
-        let text_width = ui.fonts_mut(|fonts| {
+    if options.type_tags {
+        let tag = ui.fonts_mut(|fonts| {
             let name = fonts.layout_no_wrap(name, theme::readable(13.0), theme::INK);
-            let detail =
-                fonts.layout_no_wrap(row.detail.into(), theme::readable(11.0), theme::MUTED);
-            name.size().x + detail.size().x
+            [&detail[..], row.detail].into_iter().find(|tag| {
+                let tag = fonts.layout_no_wrap((*tag).into(), theme::readable(11.0), theme::MUTED);
+                width
+                    >= name.size().x
+                        + tag.size().x
+                        + 2.0 * (ui.spacing().button_padding.x + ui.spacing().item_spacing.x)
+            })
         });
-        if width >= text_width + 2.0 * (ui.spacing().button_padding.x + ui.spacing().item_spacing.x)
-        {
-            button = button.right_text(theme::secondary(row.detail).size(11.0));
+        if let Some(tag) = tag {
+            button = button.right_text(theme::secondary(tag).size(11.0));
         }
     }
     let response = ui
         .add_sized([width, 20.0], button)
-        .on_hover_text(format!("Add {} · {}", row.name, row.detail));
+        .on_hover_text(format!("Add {} · {detail}", row.name));
     project_focus(ui, response)
 }
 
@@ -793,13 +980,14 @@ mod tests {
                 instrument: false,
                 name: (*name).into(),
                 vendor: vendor.map(str::to_owned),
+                category: None,
                 version: 1,
             })
             .collect();
         let options = Preferences::default();
         let results = |page: &Page, terms: &[&str]| {
             let mut rows = catalog(DeviceKind::Audio, &descriptors);
-            visible_rows(&mut rows, page, &options, terms);
+            visible_rows(&mut rows, DeviceKind::Audio, page, &options, terms);
             rows
         };
         let ids = |page: &Page, terms: &[&str]| {

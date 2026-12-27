@@ -4,6 +4,7 @@ mod audition;
 #[cfg(test)]
 mod device_tests;
 mod devices;
+mod factory_presets;
 #[cfg(test)]
 mod import_progress_tests;
 mod library;

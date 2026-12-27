@@ -96,6 +96,7 @@ fn descriptor(id: PluginId, component: AudioComponent) -> Result<PluginDescripto
         id,
         name,
         vendor: None,
+        category: None,
         version,
         instrument: false,
     })

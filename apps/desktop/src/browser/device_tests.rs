@@ -9,6 +9,9 @@ use serde_json::json;
 use super::*;
 use crate::{Action, Desktop, Workspace};
 
+#[path = "factory_preset_tests.rs"]
+mod factory_preset_tests;
+
 fn context() -> Context {
     let ctx = Context::default();
     theme::install_offscreen(&ctx, false);
@@ -131,7 +134,7 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     frame(pointer(search, egui::PointerButton::Primary, true));
     frame(pointer(search, egui::PointerButton::Primary, false));
     let output = frame(vec![Event::Text("Ｎｏｔａ aurora".into())]);
-    assert!(text_position(&output, "1 match").is_some());
+    assert!(text_position(&output, "7").is_some());
     assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
     let aurora = text_position(&output, "Aurora").unwrap();
     frame(pointer(aurora, egui::PointerButton::Primary, true));
@@ -161,7 +164,7 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     let output = frame(Vec::new());
     frame(vec![click(&output, "Instruments")]);
     let output = frame(Vec::new());
-    assert!(text_position(&output, "1 match").is_some());
+    assert!(text_position(&output, "7").is_some());
     assert!(!desktop.browser.files_have_focus(&ctx));
 
     let session = &desktop.workspace.as_ref().unwrap().session;
@@ -249,15 +252,27 @@ fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
             ..Default::default()
         },
     };
-    for (query, excluded) in [("synth", "Synth"), ("bass", "Bass")] {
-        let output = frame(vec![select_all.clone(), Event::Text(query.into())]);
-        assert!(text_position(&output, query).is_some());
-        assert!(control(&output, excluded, accesskit::Action::Click).is_none());
-        assert!(text_position(&output, excluded).is_none());
-    }
+    let output = frame(vec![Event::Text("synth".into())]);
+    assert!(text_position(&output, "synth").is_some());
+    assert!(control(&output, "Synth", accesskit::Action::Click).is_none());
+    assert!(text_position(&output, "Synth").is_none());
+
+    let output = frame(vec![select_all.clone(), Event::Text("bass".into())]);
+    assert!(text_position(&output, "bass").is_some());
+    assert!(text_position(&output, "Bass").is_some());
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .all(|(_, node)| node.label() != Some("Collapse Bass presets"))
+    );
 
     let output = frame(vec![select_all, Event::Text("volt".into())]);
-    assert!(text_position(&output, "1 match").is_some());
+    assert!(text_position(&output, "12").is_some());
     let volt = text_position(&output, "Volt").unwrap();
     frame(pointer(volt, egui::PointerButton::Primary, true));
     frame(pointer(volt, egui::PointerButton::Primary, false));
@@ -289,7 +304,8 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
             id: PluginId::Vst3([42; 16]),
             name: "Synth Fixture".into(),
             instrument: true,
-            vendor: None,
+            vendor: Some("A manufacturer name too wide for the compact browser".into()),
+            category: None,
             version: 1,
         },
         PluginDescriptor {
@@ -297,6 +313,7 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
             name: "Unsupported Synth".into(),
             instrument: true,
             vendor: None,
+            category: None,
             version: 1,
         },
         PluginDescriptor {
@@ -304,6 +321,7 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
             name: "Effect Fixture".into(),
             instrument: false,
             vendor: None,
+            category: None,
             version: 1,
         },
     ];
@@ -337,7 +355,7 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
     let output = frame(Vec::new());
     frame(vec![click(&output, "Other")]);
     let output = frame(Vec::new());
-    assert!(text_position(&output, "0 built-in · 1 plug-ins").is_some());
+    assert!(text_position(&output, "0 built-in · 1 plug-in").is_some());
     let plugin = text_position(&output, "Synth Fixture").unwrap();
     assert!(text_position(&output, "Unsupported Synth").is_none());
     assert!(text_position(&output, "Effect Fixture").is_none());
@@ -363,6 +381,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             name: "VST3 Compressor".into(),
             instrument: false,
             vendor: Some("Fixture Audio".into()),
+            category: None,
             version: 1,
         },
         PluginDescriptor {
@@ -370,6 +389,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             name: "VST2 Compressor".into(),
             instrument: false,
             vendor: None,
+            category: None,
             version: 1,
         },
         PluginDescriptor {
@@ -377,6 +397,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             name: "AU Compressor".into(),
             instrument: false,
             vendor: None,
+            category: None,
             version: 1,
         },
     ];
@@ -406,6 +427,8 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
     frame(pointer(search, egui::PointerButton::Primary, false));
     frame(vec![Event::Text("Compress".into())]);
     let mut output = frame(Vec::new());
+    assert!(text_position(&output, "VST3 · Fixture Audio").is_some());
+    assert!(text_position(&output, "AU · Apple").is_some());
     for (heading, hidden, visible) in [
         ("Built-in (1)", "Compressor", "VST3 Compressor"),
         ("Plug-ins (3)", "VST3 Compressor", "Compressor"),
@@ -420,6 +443,13 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             "{heading} stayed expanded"
         );
         assert!(text_position(&output, visible).is_some());
+        let (total, status) = if heading == "Built-in (1)" {
+            ("3", "0 built-in · 3 plug-ins")
+        } else {
+            ("7", "1 built-in · 0 plug-ins")
+        };
+        assert!(text_position(&output, total).is_some());
+        assert!(text_position(&output, status).is_some());
         let header = text_position(&output, heading).unwrap();
         frame(pointer(header, egui::PointerButton::Primary, true));
         frame(pointer(header, egui::PointerButton::Primary, false));
@@ -430,6 +460,24 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
         );
     }
 
+    frame(vec![click(&output, "Device view options")]);
+    let output = frame(Vec::new());
+    let group_by_source = text_position(&output, "Group by source").unwrap();
+    frame(pointer(group_by_source, egui::PointerButton::Primary, true));
+    frame(pointer(
+        group_by_source,
+        egui::PointerButton::Primary,
+        false,
+    ));
+    let output = frame(Vec::new());
+    assert!(text_position(&output, "1 built-in · 3 plug-ins").is_some());
+    assert!(text_position(&output, "Built-in (1)").is_none());
+    let outside = text_position(&output, "Search devices")
+        .or_else(|| text_position(&output, "Compress"))
+        .unwrap();
+    frame(pointer(outside, egui::PointerButton::Primary, true));
+    frame(pointer(outside, egui::PointerButton::Primary, false));
+
     let mut choose_option = |menu: &str, option: &str| {
         let mut output = frame(Vec::new());
         if control(&output, option, accesskit::Action::Click).is_none() {
@@ -439,6 +487,9 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
         frame(vec![click(&output, option)]);
         frame(Vec::new())
     };
+    let output = choose_option("Plug-in view", "Show alternate formats");
+    assert!(text_position(&output, "VST3 Compressor").is_some());
+    assert!(text_position(&output, "VST3 · Fixture Audio").is_some());
     let output = choose_option("Plug-in view", "Group plug-ins by vendor");
     assert!(text_position(&output, "Apple").is_some());
     assert!(text_position(&output, "Unknown vendor").is_some());
@@ -676,4 +727,118 @@ fn files_chips_and_similar_menu_filter_live_analysed_rows_without_audition() {
     assert!(app.browser.audition.is_none());
     assert!(app.browser.pending.is_none());
     assert!(!app.dirty());
+}
+
+#[test]
+fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
+    let ctx = context();
+    let mut browser = BrowserState::default();
+    let session = ProjectSession::new(ProjectDocument::new());
+    let descriptors = [
+        (
+            PluginId::Vst3([1; 16]),
+            "Soft Piano",
+            true,
+            "Instrument|Piano|Synth",
+        ),
+        (
+            PluginId::Vst3([2; 16]),
+            "Soft Reverb",
+            false,
+            "Fx / Reverb | EQ",
+        ),
+        (PluginId::Vst2(3), "Soft Echo", false, "RoomFx"),
+        (PluginId::Vst3([4; 16]), "Soft Mystery", false, "Fx|Unknown"),
+    ];
+    let plugins = descriptors.map(|(id, name, instrument, category)| PluginDescriptor {
+        id,
+        name: name.into(),
+        instrument,
+        vendor: None,
+        category: Some(category.into()),
+        version: 1,
+    });
+    browser.preferences.devices = serde_json::from_value(json!({
+        "favorites": [
+            format!("plugin:{}", plugins[1].id),
+            format!("plugin:{}", plugins[3].id)
+        ],
+        "tags": {
+            (format!("plugin:{}", plugins[1].id)): ["space"],
+            (format!("plugin:{}", plugins[2].id)): ["space"]
+        },
+    }))
+    .unwrap();
+    let mut frame = |events| {
+        ctx.run(input(events, 430.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(
+                    browser
+                        .show_with_target(
+                            ui,
+                            BrowserTarget {
+                                session: &session,
+                                selected_track: None,
+                                plugins: &plugins,
+                                master_selected: false,
+                                blocked: false,
+                            },
+                            0.0,
+                        )
+                        .is_empty()
+                );
+            });
+        })
+    };
+    let mut press = |label: &str| {
+        let output = frame(Vec::new());
+        frame(vec![click(&output, label)]);
+        frame(Vec::new())
+    };
+    press("Instruments");
+    let output = press("Keys & physical");
+    assert!(text_position(&output, "Soft Piano").is_some());
+    assert!(text_position(&output, "Volt").is_none());
+    assert!(text_position(&output, "Other").is_none());
+    let output = press("Keys & physical");
+    assert!(text_position(&output, "Aurora").is_some());
+    press("Keys & physical");
+
+    press("MIDI Effects");
+    let output = press("Generate");
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+
+    press("Audio Effects");
+    let output = press("Other");
+    assert!(text_position(&output, "★ Soft Mystery").is_some());
+    assert!(text_position(&output, "Soft Echo").is_none());
+    let output = press("Reverb & delay");
+    assert!(text_position(&output, "Soft Echo").is_some());
+    assert!(text_position(&output, "★ Soft Reverb").is_some());
+    assert!(text_position(&output, "★ Soft Mystery").is_none());
+    let output = press("space");
+    assert!(text_position(&output, "0 built-in · 2 plug-ins").is_some());
+    let output = press("Favorites");
+    assert!(text_position(&output, "0 built-in · 1 plug-in").is_some());
+    assert!(text_position(&output, "Soft Echo").is_none());
+
+    let output = press("Instruments");
+    assert!(text_position(&output, "Soft Piano").is_some());
+    assert!(text_position(&output, "Volt").is_none());
+    let output = press("MIDI Effects");
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+    let output = press("Audio Effects");
+    assert!(text_position(&output, "★ Soft Reverb").is_some());
+    let placeholder = text_position(&output, "Search devices").unwrap();
+    let count = text_position(&output, "1").unwrap();
+    assert!(count.x > placeholder.x && (count.y - placeholder.y).abs() < 2.0);
+    frame(pointer(placeholder, egui::PointerButton::Primary, true));
+    frame(pointer(placeholder, egui::PointerButton::Primary, false));
+    let output = frame(vec![Event::Text("Mystery".into())]);
+    assert!(text_position(&output, "0 built-in · 0 plug-ins").is_some());
+    assert!(text_position(&output, "0").is_some());
+    assert!(text_position(&output, "No matching devices.").is_some());
+    assert!(text_position(&output, "Try a different search or clear the filters.").is_some());
 }

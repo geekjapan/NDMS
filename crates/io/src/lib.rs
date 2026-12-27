@@ -585,6 +585,34 @@ impl Output {
         })
     }
 
+    /// Share the first rolling output sample's host time and Arrangement frame with input.
+    pub fn arm_rolling_capture(
+        &mut self,
+        stamp: GraphStamp,
+        bus: Option<(ndms_engine::NodeId, usize)>,
+        clock: RecordingClock,
+        retake_frame: Option<u64>,
+    ) -> Result<Option<ndms_realtime::BusCapture>, ndms_realtime::BusCaptureStartError> {
+        let counters = Arc::clone(&self.counters);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let _ = midi_host_time();
+        self.control.arm_rolling_capture(
+            stamp,
+            bus,
+            retake_frame,
+            Box::new(move |frame| {
+                let Some(frame) = frame else {
+                    clock.cancel_rolling();
+                    return false;
+                };
+                let host = counters.callback_host_time.load(Relaxed);
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                let host = if host == 0 { midi_host_time() } else { host };
+                clock.start_rolling(host.max(1), frame)
+            }),
+        )
+    }
+
     pub fn count_in_remaining(&self) -> u64 {
         self.control.count_in_remaining()
     }
@@ -1053,6 +1081,33 @@ mod tests {
         assert_eq!(tail, [0.125, -0.125, 0.125, -0.125, 0., 0., 0., 0.]);
         assert_eq!(clock.host_time(), Some(30_000));
         assert_eq!(out.control.snapshot().position, 2);
+
+        let rolling = RecordingClock::default();
+        assert!(
+            out.arm_rolling_capture(stamp, None, rolling.clone(), None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(rolling.rolling_anchor(), None);
+        for (timestamp, samples) in [(50_000, 0), (60_000, 4), (70_000, 4)] {
+            out.counters.callback_host_time.store(timestamp, Relaxed);
+            write_output(
+                &mut endpoint,
+                &mut [0.0; 4][..samples],
+                &out.config,
+                &out.counters,
+                &mut monitor_endpoint,
+                |n| n,
+            );
+            assert_eq!(
+                rolling.rolling_anchor(),
+                (samples != 0).then_some(InputClock {
+                    frame: 2,
+                    host_time: 60_000
+                })
+            );
+        }
+        assert_eq!(out.control.snapshot().position, 6);
     }
 
     #[test]

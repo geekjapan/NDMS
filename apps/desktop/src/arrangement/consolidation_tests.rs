@@ -72,6 +72,7 @@ fn frame(app: &mut Desktop, ctx: &Context, modifiers: Modifiers, events: Vec<Eve
                         language: crate::settings::Language::English,
                         recent: &[],
                     },
+                    &crate::mixer::CueOutput::Disabled,
                 );
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);

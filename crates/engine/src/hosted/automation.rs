@@ -138,6 +138,7 @@ mod tests {
                 id: PluginId::Vst2(77),
                 name: "Synthetic EQ".into(),
                 vendor: None,
+                category: None,
                 version: 1,
                 instrument: false,
             },

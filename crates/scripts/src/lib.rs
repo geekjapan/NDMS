@@ -703,6 +703,8 @@ impl ScriptHost {
         let mut reserved = run.reserved.into_iter();
         let mut commands = Vec::with_capacity(output.edits.len());
         let mut staged_kit_pads = 0;
+        let mut staged_mosaic_programs = 0;
+        let mut loaded_mosaic_preset = false;
         let mut sample_frames = 0;
         for mut edit in output.edits {
             project.sidechains.observe_edit(&edit);
@@ -723,6 +725,51 @@ impl ScriptHost {
                     track: track_order::resolve_track(&ids, id)?,
                     destination,
                 });
+            } else if matches!(edit, wire::Edit::LoadMosaicPreset { .. }) {
+                if !matches!(run.request.mode, RunMode::Run) {
+                    return Err(ScriptError::Input(
+                        "factory Mosaic presets require a local tool run",
+                    ));
+                }
+                let mut reservation = None;
+                let load = mosaic::FactoryLoad::stage(
+                    &mut project,
+                    &mut arrangement,
+                    &edit,
+                    || {
+                        let (id, reserved) = reserved.next()?;
+                        reservation = Some(reserved);
+                        Some(id)
+                    },
+                    &mut staged_mosaic_programs,
+                )
+                .map_err(ScriptError::Input)?
+                .ok_or(ScriptError::Input(
+                    "expected a staged factory Mosaic preset",
+                ))?;
+                let track = if let Some(reservation) = reservation {
+                    let track = reservation.id();
+                    commands.push(Command::CreateReservedInstrumentTrack {
+                        reservation,
+                        kind: 17,
+                    });
+                    ids.push((load.track, track));
+                    track
+                } else {
+                    track_order::resolve_track(&ids, load.track)?
+                };
+                check()?;
+                let preset =
+                    ndms_session::PreparedFactoryMosaicPreset::prepare(load.preset, || {
+                        check().is_err()
+                    });
+                check()?;
+                commands.push(Command::LoadFactoryMosaicPreset {
+                    track,
+                    chain: load.chain,
+                    preset: preset?,
+                });
+                loaded_mosaic_preset = true;
             } else if let Some(request) = factory_presets::FactoryRequest::from_edit(&edit) {
                 let mut reservation = None;
                 let staged = request
@@ -1077,7 +1124,7 @@ impl ScriptHost {
             }
         }
         // Verifying backing WAVs and serializing rack state must stay off the UI thread.
-        let prepared = if staged_kit_pads == 0 && sample_frames == 0 {
+        let prepared = if staged_kit_pads == 0 && sample_frames == 0 && !loaded_mosaic_preset {
             None
         } else {
             check()?;

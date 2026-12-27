@@ -164,6 +164,13 @@ fn exercise(
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].id, id);
     assert_eq!(catalog[0].vendor.as_deref(), Some("NDMS"));
+    assert_eq!(
+        catalog[0].category.as_deref(),
+        Some(match format {
+            BinaryFormat::Vst2 => "Mastering",
+            BinaryFormat::Vst3 => "Fx|Dynamics|EQ",
+        })
+    );
     assert_eq!(catalog, scan_binary(scanner, &approval, TIMEOUT).unwrap());
     let info = probe_binary(scanner, id, &approval, TIMEOUT).unwrap();
     assert_eq!(info.descriptor, catalog[0]);

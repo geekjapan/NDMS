@@ -89,11 +89,12 @@ pub struct InputClock {
     pub host_time: u64,
 }
 
-/// Host time of the first output sample of a recording's count-in.
+/// Output callback anchor for a take, optionally at the start of a count-in.
 #[derive(Clone, Default)]
 pub struct RecordingClock {
     host_time: std::sync::Arc<std::sync::atomic::AtomicU64>,
     frames_after_origin: i64,
+    rolling_frame: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl RecordingClock {
@@ -110,9 +111,40 @@ impl RecordingClock {
             .compare_exchange(0, host_time, Release, Relaxed);
     }
 
+    pub(crate) fn start_rolling(&self, host_time: u64, frame: u64) -> bool {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        self.rolling_frame.store(frame.saturating_add(1), Relaxed);
+        self.host_time
+            .compare_exchange(0, host_time, Release, Relaxed)
+            .is_ok()
+    }
+
+    /// Reject an outstanding rolling start before it reaches the output callback.
+    pub fn cancel_rolling(&self) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.host_time
+            .compare_exchange(0, u64::MAX, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    pub fn rolling_cancelled(&self) -> bool {
+        self.host_time.load(std::sync::atomic::Ordering::Acquire) == u64::MAX
+    }
+
+    pub fn rolling_anchor(&self) -> Option<InputClock> {
+        let host_time = self.host_time()?;
+        let encoded = self
+            .rolling_frame
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Some(InputClock {
+            frame: encoded.checked_sub(1)?,
+            host_time,
+        })
+    }
+
     pub fn host_time(&self) -> Option<u64> {
         let host = self.host_time.load(std::sync::atomic::Ordering::Acquire);
-        (host != 0).then_some(host)
+        (host != 0 && host != u64::MAX).then_some(host)
     }
 }
 

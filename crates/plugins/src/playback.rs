@@ -8,7 +8,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -151,6 +151,60 @@ pub struct PluginEffect {
 }
 
 impl PluginEffect {
+    /// Wait for the wet results of all pending whole tiles without consuming them.
+    /// Call only between simulated callbacks, after fully submitting the last tile.
+    #[doc(hidden)]
+    pub fn wait_for_pending_wet(&mut self, deadline: Instant) -> Result<(), String> {
+        let revision = self.status.revision.load(Ordering::Acquire);
+        let continuity = self.status.continuity.load(Ordering::Relaxed);
+        let first = self.sequence.wrapping_sub(self.warm_tiles as u64);
+        loop {
+            if revision == 0 || self.status.revision.load(Ordering::Acquire) != revision {
+                return Err(format!(
+                    "{:?} worker unavailable or changed revision while waiting for wet tiles {first}..{} (revision {revision}, continuity {continuity})",
+                    self.id, self.sequence
+                ));
+            }
+            let mut next = first;
+            let queued = self.output.slots();
+            let chunk = self.output.read_chunk(queued).expect("single consumer");
+            let (head, tail) = chunk.as_slices();
+            for block in head.iter().chain(tail) {
+                if next == self.sequence {
+                    break;
+                }
+                if block.revision != revision || block.continuity != continuity {
+                    continue;
+                }
+                let age = next.wrapping_sub(block.sequence);
+                if age == 0 {
+                    next = next.wrapping_add(1);
+                } else if age > u64::MAX / 2 {
+                    return Err(format!(
+                        "{:?} missing wet tile {next}, followed by queued tile {} (revision {revision}, continuity {continuity})",
+                        self.id, block.sequence
+                    ));
+                }
+            }
+            if next == self.sequence {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{:?} timed out waiting for wet tile {next} through {} (revision {revision}, continuity {continuity}, queued {queued}, underruns {}, late {})",
+                    self.id,
+                    self.sequence.wrapping_sub(1),
+                    self.underruns,
+                    self.late_blocks
+                ));
+            }
+        }
+    }
+
     /// Returns the delayed block. During startup or a deadline miss, returns that block dry.
     pub fn process(&mut self, input: &AudioBlock) -> AudioBlock {
         let output = self.take_previous_block();
@@ -645,6 +699,25 @@ mod tests {
         for sequence in 0..8 {
             assert_eq!(effect.take_previous_wet(), None);
             effect.submit_block(&SILENCE);
+            if sequence == 7 {
+                for (revision, continuity) in [(0, 0), (1, 1)] {
+                    assert!(
+                        render_output
+                            .push(Block {
+                                sequence,
+                                revision,
+                                continuity,
+                                audio: SILENCE
+                            })
+                            .is_ok()
+                    );
+                }
+                let error = effect.wait_for_pending_wet(Instant::now()).unwrap_err();
+                assert!(
+                    error.contains("timed out waiting for wet tile 7"),
+                    "{error}"
+                );
+            }
             assert!(
                 render_output
                     .push(Block {
@@ -656,6 +729,7 @@ mod tests {
                     .is_ok()
             );
         }
+        effect.wait_for_pending_wet(Instant::now()).unwrap();
         for sequence in 0..8 {
             assert_eq!(
                 effect.take_previous_wet(),
@@ -667,5 +741,20 @@ mod tests {
         assert_eq!(effect.latency_frames(), 529);
         assert_eq!(effect.underruns(), 0);
         assert_eq!(effect.late_blocks(), 0);
+        assert!(
+            render_output
+                .push(Block {
+                    sequence: 9,
+                    revision: 1,
+                    continuity: 0,
+                    audio: SILENCE
+                })
+                .is_ok()
+        );
+        let error = effect.wait_for_pending_wet(Instant::now()).unwrap_err();
+        assert!(
+            error.contains("missing wet tile 8, followed by queued tile 9"),
+            "{error}"
+        );
     }
 }

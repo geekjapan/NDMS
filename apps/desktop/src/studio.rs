@@ -134,7 +134,14 @@ impl StudioState {
         runtime: &StudioRuntime,
         track_menu: TrackMenu<'_>,
     ) -> StudioInput {
-        self.show_session_with_layout(ui, session, runtime, track_menu, Default::default())
+        self.show_session_with_layout(
+            ui,
+            session,
+            runtime,
+            track_menu,
+            Default::default(),
+            &crate::mixer::CueOutput::Disabled,
+        )
     }
 
     pub(crate) fn show_session_with_layout(
@@ -144,6 +151,7 @@ impl StudioState {
         runtime: &StudioRuntime,
         track_menu: TrackMenu<'_>,
         layout: (SessionGridOrientation, bool),
+        cue_output: &crate::mixer::CueOutput,
     ) -> StudioInput {
         let language = track_menu.language;
         let stamp = session.stamp();
@@ -174,7 +182,11 @@ impl StudioState {
                     (stamp, &mut self.held),
                     &mut edit,
                     track_menu,
-                    (layout, selected),
+                    (
+                        layout,
+                        selected,
+                        cue_output.show_track_keys(project_tracks(session)),
+                    ),
                 )
             })
             .inner;

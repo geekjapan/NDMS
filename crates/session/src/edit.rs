@@ -223,6 +223,13 @@ impl<'a> Candidate<'a> {
                         Some(self.ids.0.iter().map(|track| track.id).collect());
                 }
             }
+            LoadFactoryMosaicPreset {
+                track,
+                chain,
+                preset,
+            } => {
+                preset.install(self, *track, *chain)?;
+            }
             EditMosaic { track, edit } => {
                 crate::mosaic_authoring::apply(self, *track, edit)?;
             }

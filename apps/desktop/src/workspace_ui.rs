@@ -78,6 +78,11 @@ impl Desktop {
         self.top(ctx, actions);
         self.footer(ctx, actions);
         let mut mixer_visible = false;
+        self.device_editor.instrument_meters = self
+            .workspace
+            .as_ref()
+            .filter(|_| !self.show_welcome)
+            .and_then(|workspace| self.playback.instrument_meters(&workspace.session));
         if let Some(workspace) = &mut self.workspace
             && !self.show_welcome
         {
@@ -934,6 +939,7 @@ impl Desktop {
                                 self.settings.current.session_grid,
                                 self.settings.current.session_inspector,
                             ),
+                            &mixer::CueOutput::read(&self.playback),
                         )
                     } else {
                         self.studio.show_modular(
@@ -1072,6 +1078,7 @@ impl Desktop {
                     &workspace.assets,
                     (self.playback.beat, self.playback.playing),
                     track_menu,
+                    &mixer::CueOutput::read(&self.playback),
                 );
                 self.settings.current.arrangement_grid = workspace.arrangement.grid_settings;
                 if let Some(add) = input.add_track {

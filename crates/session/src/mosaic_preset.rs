@@ -73,21 +73,12 @@ impl PreparedMosaicPresetProgram {
         overrides: &[(&str, f32)],
     ) -> Result<(EditPreview, TrackId), SessionError> {
         if let Some(program) = program {
-            if self.chain.is_none() {
-                return PreparedMosaicProgram {
-                    expected: self.expected,
-                    snapshot: self.snapshot,
-                    track: self.track,
-                }
-                .prepare(&self.name, program, samples, overrides);
-            }
             validate_install(program, &samples)?;
         } else if !samples.is_empty() {
             return Err(SessionError::InvalidEdit("Unexpected Mosaic samples"));
         }
         let mut affected = None;
-        let prepared = samples.clone();
-        let mut preview = self.snapshot.build_preview(
+        let preview = self.snapshot.build_preview(
             self.expected,
             |candidate| {
                 let track = if let Some(track) = self.track {
@@ -106,46 +97,137 @@ impl PreparedMosaicPresetProgram {
                     )?;
                     track
                 };
-                let index = candidate.track_index(track)?;
-                let mut document = candidate.document.as_ref().clone();
-                let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
-                let Some(chain) = self.chain else {
-                    let old = crate::device::read_native_state_from(&document, instrument)?;
-                    let state = preset_state(old.as_deref(), None, overrides)?;
-                    store_program(candidate, index, &document, &state)?;
-                    affected = Some(track);
-                    return Ok(());
-                };
-                let mut rack = rack(&document, instrument)
-                    .ok_or(SessionError::InvalidEdit("Unknown Mosaic rack"))?;
-                let child = &mut rack.chains[chain].instrument;
-                let program = program
-                    .map(|source| {
-                        let offset = attach(instrument, &mut document, samples)?;
-                        shift_slots(source, offset)
-                    })
-                    .transpose()?;
-                let state = preset_state(child.payload.bytes(), program.as_deref(), overrides)?;
-                if program.is_some() {
-                    Instrument::prepare_with_state(
-                        &document,
-                        &json!({"kind": MOSAIC, "mosaicSamples": instrument["mosaicSamples"]}),
-                        Some(&state),
-                        48_000,
-                    )?;
-                }
-                child.payload = Payload::Bytes(state);
-                let (document, reference) = document.with_plugin_state(&rack.encode()?)?;
-                instrument["state"] = json!(reference);
-                candidate.document = Cow::Owned(document);
+                install_preset(candidate, track, self.chain, program, &samples, overrides)?;
                 affected = Some(track);
                 Ok(())
             },
             false,
         )?;
-        preview.prepared_samples = prepared;
         Ok((preview, affected.expect("preset preview selected a track")))
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedFactoryMosaicPreset {
+    program: Option<String>,
+    samples: std::sync::Arc<Vec<PreparedAudio>>,
+    overrides: Vec<(&'static str, f32)>,
+}
+
+impl PartialEq for PreparedFactoryMosaicPreset {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.samples, &other.samples)
+    }
+}
+
+impl PreparedFactoryMosaicPreset {
+    pub fn prepare(
+        preset: &FactoryMosaicPreset,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, SessionError> {
+        let overrides = preset
+            .parameters()
+            .into_iter()
+            .filter(|(id, _)| *id != "view")
+            .collect();
+        let mut samples = Vec::new();
+        let mut program = None;
+        if let Some(factory) = preset.program() {
+            for sample in factory.samples {
+                if cancelled() {
+                    return Err(SessionError::InvalidEdit("Mosaic preparation cancelled"));
+                }
+                samples.push(PreparedAudio::stage(
+                    std::sync::Arc::new(sample.render()),
+                    2,
+                )?);
+            }
+            validate_install(&factory.text, &samples)?;
+            program = Some(factory.text);
+        }
+        Ok(Self {
+            program,
+            samples: samples.into(),
+            overrides,
+        })
+    }
+
+    pub(crate) fn install(
+        &self,
+        candidate: &mut Candidate<'_>,
+        track: TrackId,
+        chain: Option<usize>,
+    ) -> Result<(), SessionError> {
+        install_preset(
+            candidate,
+            track,
+            chain,
+            self.program.as_deref(),
+            &self.samples,
+            &self.overrides,
+        )
+    }
+}
+
+fn install_preset(
+    candidate: &mut Candidate<'_>,
+    track: TrackId,
+    chain: Option<usize>,
+    program: Option<&str>,
+    samples: &[PreparedAudio],
+    overrides: &[(&str, f32)],
+) -> Result<(), SessionError> {
+    if let Some(chain) = chain {
+        let index = candidate.track_index(track)?;
+        let mut document = candidate.document.as_ref().clone();
+        let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
+        let mut rack =
+            rack(&document, instrument).ok_or(SessionError::InvalidEdit("Unknown Mosaic rack"))?;
+        let child = &mut rack
+            .chains
+            .get_mut(chain)
+            .filter(|chain| {
+                chain.instrument.kind == MOSAIC && chain.instrument.plugin_id.is_empty()
+            })
+            .ok_or(SessionError::InvalidEdit(
+                "Chain needs a native Mosaic instrument",
+            ))?
+            .instrument;
+        let shifted = program
+            .map(|source| {
+                let offset = attach(instrument, &mut document, samples)?;
+                shift_slots(source, offset)
+            })
+            .transpose()?;
+        let state = preset_state(child.payload.bytes(), shifted.as_deref(), overrides)?;
+        if shifted.is_some() {
+            Instrument::prepare_with_state(
+                &document,
+                &json!({"kind": MOSAIC, "mosaicSamples": instrument["mosaicSamples"]}),
+                Some(&state),
+                48_000,
+            )?;
+        }
+        child.payload = Payload::Bytes(state);
+        candidate.document = Cow::Owned(document);
+        let reference = candidate.stage_tracked_state(&rack.encode()?)?;
+        candidate.manifest["tracks"][index]["instrument"]["state"] = json!(reference);
+    } else if let Some(program) = program {
+        install_program(candidate, track, program, samples, overrides)?;
+    } else {
+        let index = checked_track(candidate, track)?;
+        let document = candidate.document.as_ref().clone();
+        let instrument = &candidate.manifest["tracks"][index]["instrument"];
+        let old = crate::device::read_native_state_from(&document, instrument)?;
+        let state = preset_state(old.as_deref(), None, overrides)?;
+        store_program(candidate, index, document, &state)?;
+    }
+    for asset in samples {
+        let path = asset.path().to_str().expect("installed sample path");
+        candidate.sample_prune_candidates.insert(path.into());
+        candidate.prepared_samples.push(asset.clone());
+    }
+    Ok(())
 }
 
 fn rack(document: &ndms_project::ProjectDocument, instrument: &Value) -> Option<RackState> {
@@ -162,7 +244,7 @@ fn rack(document: &ndms_project::ProjectDocument, instrument: &Value) -> Option<
 fn attach(
     instrument: &mut Value,
     document: &mut ndms_project::ProjectDocument,
-    samples: Vec<PreparedAudio>,
+    samples: &[PreparedAudio],
 ) -> Result<usize, SessionError> {
     let table = &mut instrument["mosaicSamples"];
     if table.is_null() {
@@ -181,7 +263,7 @@ fn attach(
             .to_str()
             .ok_or(SessionError::InvalidEdit("Invalid Mosaic sample reference"))?;
         references.push(json!({"sample": path}));
-        *document = document.with_prepared_audio_asset(asset)?;
+        *document = document.with_prepared_audio_asset(asset.clone())?;
     }
     Ok(offset)
 }

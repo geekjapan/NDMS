@@ -484,6 +484,27 @@ impl Spool {
         &self.directory
     }
 
+    pub fn anchor(
+        &mut self,
+        config: &RecordingConfig,
+        manual_bpm: Option<f64>,
+    ) -> Result<(), RecordingError> {
+        let path = self.directory.join("config.json");
+        atomic_json(
+            &path,
+            &JournalConfig {
+                capture: config.clone(),
+                manual_bpm,
+            },
+            true,
+        )?;
+        let audio = stream::audio_dir(&self.directory);
+        self.audio = (0..config.audio.len())
+            .map(|lane| AudioWriter::new(&audio, config, lane))
+            .collect();
+        Ok(())
+    }
+
     fn write_event(&mut self, path: &Path, event: WireEvent) -> Result<(), RecordingError> {
         serde_json::to_writer(&mut self.events, &event).map_err(|source| {
             RecordingError::Journal {
@@ -505,13 +526,19 @@ impl Spool {
         &mut self,
         audio: &mut [Consumer<AudioFrame>],
         event_queues: [&mut Consumer<Event>; 3],
+        rolling_bounds: Option<Range<u64>>,
     ) -> Result<bool, RecordingError> {
         let mut wrote = false;
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
             let incoming = queue.slots();
             for _ in 0..incoming {
                 let packet = queue.pop().map_err(|_| RecordingError::Worker)?;
-                writer.write(packet)?;
+                if rolling_bounds
+                    .as_ref()
+                    .is_none_or(|bounds| bounds.contains(&packet.frame))
+                {
+                    writer.write(packet)?;
+                }
             }
             if incoming != 0 {
                 writer.checkpoint()?;
@@ -523,8 +550,13 @@ impl Spool {
         for queue in event_queues {
             for _ in 0..queue.slots() {
                 let event = queue.pop().map_err(|_| RecordingError::Worker)?;
-                self.write_event(&path, WireEvent::try_from(event)?)?;
-                events_written = true;
+                if rolling_bounds
+                    .as_ref()
+                    .is_none_or(|bounds| bounds.contains(&event.frame()))
+                {
+                    self.write_event(&path, WireEvent::try_from(event)?)?;
+                    events_written = true;
+                }
             }
         }
         if events_written {
@@ -943,6 +975,10 @@ pub(crate) fn ensure_regular_file(path: &Path) -> Result<(), RecordingError> {
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), RecordingError> {
+    atomic_json(path, value, false)
+}
+
+fn atomic_json(path: &Path, value: &impl Serialize, replace: bool) -> Result<(), RecordingError> {
     let bytes = serde_json::to_vec(value).map_err(|source| RecordingError::Journal {
         path: path.to_owned(),
         source,
@@ -953,11 +989,15 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), RecordingError>
     )?;
     at(path, file.write_all(&bytes))?;
     at(path, file.as_file().sync_all())?;
-    file.persist_noclobber(path)
-        .map_err(|error| RecordingError::Io {
-            path: path.to_owned(),
-            source: error.error,
-        })?;
+    let persisted = if replace {
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
+    };
+    persisted.map_err(|error| RecordingError::Io {
+        path: path.to_owned(),
+        source: error.error,
+    })?;
     Ok(())
 }
 

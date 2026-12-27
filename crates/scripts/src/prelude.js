@@ -108,6 +108,7 @@
   nota.list_macro_mappings = args => getInstrumentMacros(args, true);
   nota.list_instrument_kinds = args => reference('list_instrument_kinds', args ?? {});
   nota.list_factory_presets = args => reference('list_factory_presets', args ?? {});
+  nota.list_mosaic_presets = args => reference('list_mosaic_presets', args ?? {});
   nota.read_preset_state = getPresetState;
   nota.list_drum_kits = args => reference('list_drum_kits', args ?? {});
   nota.get_send = getSend;

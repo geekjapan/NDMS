@@ -262,6 +262,7 @@ mod tests {
                 id: PluginId::AppleLowPass,
                 name: "fixture".into(),
                 vendor: None,
+                category: None,
                 version: 1,
             },
             sample_rate: 48_000.0,
@@ -276,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_vendor_is_compatible_with_older_worker_replies() {
+    fn catalog_vendor_and_category_are_compatible_with_older_worker_replies() {
         let old =
             r#"{"result":"catalog","data":[{"id":"vst2:0000002a","name":"Fixture","version":1}]}"#;
         let mut frame = Vec::from(&MAGIC[..]);
@@ -288,14 +289,17 @@ mod tests {
         assert_eq!(catalog.len(), 1);
         assert_eq!(catalog[0].id, PluginId::Vst2(42));
         assert_eq!(catalog[0].vendor, None);
+        assert_eq!(catalog[0].category, None);
 
         catalog[0].vendor = Some("Fixture Audio".into());
+        catalog[0].category = Some("Fx|Reverb".into());
         frame.clear();
         write(&mut frame, &Reply::Catalog(catalog)).unwrap();
         let Some(Reply::Catalog(catalog)) = read(&mut frame.as_slice()).unwrap() else {
             panic!("expected a catalog reply");
         };
         assert_eq!(catalog[0].vendor.as_deref(), Some("Fixture Audio"));
+        assert_eq!(catalog[0].category.as_deref(), Some("Fx|Reverb"));
     }
 
     #[test]

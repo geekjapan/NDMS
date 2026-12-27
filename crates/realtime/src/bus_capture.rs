@@ -168,8 +168,8 @@ impl Drop for BusCapture {
 }
 
 pub(super) struct Commands {
-    pending: Producer<Writer>,
-    retired: Consumer<Writer>,
+    pending: Producer<Request>,
+    retired: Consumer<Request>,
     active: Option<Arc<Publication>>,
 }
 
@@ -178,11 +178,11 @@ impl Commands {
         &mut self,
         endpoint: &Arc<Shared>,
         stamp: GraphStamp,
-        node: NodeId,
-        capacity: usize,
-    ) -> Result<BusCapture, BusCaptureStartError> {
+        source: Option<(NodeId, usize)>,
+        rolling: Option<RollingStart>,
+    ) -> Result<Option<BusCapture>, BusCaptureStartError> {
         self.reclaim();
-        if !(1..=MAX_CAPTURE_FRAMES).contains(&capacity) {
+        if source.is_some_and(|(_, capacity)| !(1..=MAX_CAPTURE_FRAMES).contains(&capacity)) {
             return Err(BusCaptureStartError::InvalidCapacity);
         }
         if self.active.as_ref().is_some_and(|active| active.open()) {
@@ -192,22 +192,31 @@ impl Commands {
             .pending
             .write_chunk_uninit(1)
             .map_err(|_| BusCaptureStartError::Busy)?;
-        let (producer, samples) = RingBuffer::new(capacity);
-        let publication = Arc::new(Publication::default());
-        self.active = Some(Arc::clone(&publication));
-        slot.fill_from_iter([Writer {
+        let (writer, capture) = source.map_or((None, None), |(node, capacity)| {
+            let (producer, samples) = RingBuffer::new(capacity);
+            let publication = Arc::new(Publication::default());
+            self.active = Some(Arc::clone(&publication));
+            (
+                Some(Writer {
+                    node,
+                    producer,
+                    publication: Arc::clone(&publication),
+                }),
+                Some(BusCapture {
+                    samples,
+                    publication,
+                    endpoint: Arc::clone(endpoint),
+                    consumed: 0,
+                    dropped: 0,
+                }),
+            )
+        });
+        slot.fill_from_iter([Request {
             stamp,
-            node,
-            producer,
-            publication: Arc::clone(&publication),
+            writer,
+            rolling,
         }]);
-        Ok(BusCapture {
-            samples,
-            publication,
-            endpoint: Arc::clone(endpoint),
-            consumed: 0,
-            dropped: 0,
-        })
+        Ok(capture)
     }
 
     pub(super) fn reclaim(&mut self) {
@@ -222,22 +231,88 @@ impl Commands {
 }
 
 pub(super) struct Audio {
-    pending: Consumer<Writer>,
-    retired: Producer<Writer>,
-    active: Option<Writer>,
+    pending: Consumer<Request>,
+    retired: Producer<Request>,
+    active: Option<Request>,
+}
+
+pub(super) struct RollingStart {
+    pub(super) seek_version: u64,
+    pub(super) acknowledge: Box<dyn Fn(Option<u64>) -> bool + Send>,
+    pub(super) state: RollingState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RollingState {
+    Pending,
+    Ready,
+    Started,
+    Rejected,
+}
+
+struct Request {
+    stamp: GraphStamp,
+    writer: Option<Writer>,
+    rolling: Option<RollingStart>,
+}
+
+impl Request {
+    fn fail(&mut self, fault: BusCaptureFault) {
+        if let Some(rolling) = &mut self.rolling {
+            if matches!(rolling.state, RollingState::Pending | RollingState::Ready) {
+                (rolling.acknowledge)(None);
+            }
+            rolling.state = RollingState::Rejected;
+        }
+        if let Some(writer) = &self.writer {
+            writer.publication.fail(fault);
+        }
+    }
 }
 
 impl Audio {
-    pub(super) fn refresh(&mut self, stamp: GraphStamp) {
+    pub(super) fn refresh(&mut self, stamp: GraphStamp, intent: crate::Intent, playing: bool) {
         for _ in 0..QUEUE_CAPACITY {
             if self.active.is_none() {
                 self.active = self.pending.pop().ok();
             }
-            let Some(active) = &self.active else { return };
-            if active.stamp < stamp {
-                active.publication.fail(BusCaptureFault::GraphChanged);
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            let valid = if let Some(rolling) = &mut active.rolling {
+                // A seek and its take can arrive after this block read intent.
+                if rolling.state == RollingState::Pending
+                    && intent.stamp == active.stamp
+                    && intent.seek_version < rolling.seek_version
+                {
+                    return;
+                }
+                let valid = rolling.state != RollingState::Rejected
+                    && stamp == active.stamp
+                    && intent.stamp == active.stamp
+                    && intent.seek_version == rolling.seek_version
+                    && playing;
+                if valid && rolling.state == RollingState::Pending {
+                    rolling.state = RollingState::Ready;
+                }
+                valid
+            } else {
+                stamp <= active.stamp
+            };
+            if !valid {
+                active.fail(BusCaptureFault::GraphChanged);
             }
-            if active.publication.open() || self.retired.slots() <= 1 {
+            let open = valid
+                && active.writer.as_ref().map_or_else(
+                    || {
+                        active
+                            .rolling
+                            .as_ref()
+                            .is_some_and(|rolling| rolling.state == RollingState::Ready)
+                    },
+                    |writer| writer.publication.open(),
+                );
+            if open || self.retired.slots() <= 1 {
                 return;
             }
             self.retired
@@ -247,15 +322,40 @@ impl Audio {
         }
     }
 
-    pub(super) fn writer(&mut self, stamp: GraphStamp) -> Option<&mut Writer> {
-        self.active
+    pub(super) fn writer(
+        &mut self,
+        stamp: GraphStamp,
+        position: u64,
+        faulted: bool,
+    ) -> Option<&mut Writer> {
+        let request = self
+            .active
             .as_mut()
-            .filter(|writer| writer.stamp == stamp && writer.publication.open())
+            .filter(|request| request.stamp == stamp)?;
+        if let Some(rolling) = &mut request.rolling {
+            if rolling.state == RollingState::Ready {
+                if (rolling.acknowledge)((!faulted).then_some(position)) {
+                    rolling.state = RollingState::Started;
+                } else {
+                    rolling.state = RollingState::Rejected;
+                    if let Some(writer) = &request.writer {
+                        writer.publication.seal(SEALED);
+                    }
+                }
+            }
+            if rolling.state != RollingState::Started {
+                return None;
+            }
+        }
+        request
+            .writer
+            .as_mut()
+            .filter(|writer| writer.publication.open())
     }
 
-    pub(super) fn fail(&self, fault: BusCaptureFault) {
-        if let Some(active) = &self.active {
-            active.publication.fail(fault);
+    pub(super) fn fail(&mut self, fault: BusCaptureFault) {
+        if let Some(active) = &mut self.active {
+            active.fail(fault);
         }
     }
 }
@@ -288,7 +388,6 @@ pub(super) fn connect() -> (Commands, Audio) {
 }
 
 pub(super) struct Writer {
-    stamp: GraphStamp,
     node: NodeId,
     producer: Producer<Sample>,
     publication: Arc<Publication>,
@@ -369,10 +468,11 @@ mod tests {
         );
         let (mut commands, mut audio) = connect();
         let mut capture = commands
-            .start(&control.shared, stamp, NodeId::Master, 1)
+            .start(&control.shared, stamp, Some((NodeId::Master, 1)), None)
+            .unwrap()
             .unwrap();
-        audio.refresh(stamp);
-        let writer = audio.writer(stamp).unwrap();
+        audio.refresh(stamp, control.intent, true);
+        let writer = audio.writer(stamp, 0, false).unwrap();
 
         writer.stage(0, &[[0.25; 2]]);
         writer.publication.publish(2, 0);
@@ -407,10 +507,11 @@ mod tests {
         let (mut commands, mut audio) = connect();
 
         let mut capture = commands
-            .start(&control.shared, stamp, NodeId::Master, 8)
+            .start(&control.shared, stamp, Some((NodeId::Master, 8)), None)
+            .unwrap()
             .unwrap();
-        audio.refresh(stamp);
-        let writer = audio.writer(stamp).unwrap();
+        audio.refresh(stamp, control.intent, true);
+        let writer = audio.writer(stamp, 0, false).unwrap();
         writer.stage(0, &[[0.25, -0.25]]);
         writer.publication.publish(1, 0);
         assert!(!writer.render(&mut renderer, &mut rejected, Some(&mut []), |_| {}));
@@ -420,10 +521,11 @@ mod tests {
         assert_eq!(rejected, [[0.25, -0.25]]);
 
         let mut capture = commands
-            .start(&control.shared, stamp, NodeId::Master, 8)
+            .start(&control.shared, stamp, Some((NodeId::Master, 8)), None)
+            .unwrap()
             .unwrap();
-        audio.refresh(stamp);
-        let writer = audio.writer(stamp).unwrap();
+        audio.refresh(stamp, control.intent, true);
+        let writer = audio.writer(stamp, 0, false).unwrap();
         writer.stage(0, &[[0.5; 2]]);
         writer.publication.publish(1, 0);
         writer.stage(1, &[[0.75; 2]]);

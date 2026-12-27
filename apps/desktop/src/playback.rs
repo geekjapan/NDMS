@@ -9,7 +9,7 @@ mod external_midi;
 mod mcp;
 pub(crate) mod piano_preview;
 mod recording;
-pub(crate) use recording::{ArrangementCountIn, SlotCountIn};
+pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
 mod routing_edit;
 mod scene_capture;
@@ -236,6 +236,102 @@ impl OutputMode {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct InstrumentMeters {
+    graph: GraphStamp,
+    rate: f64,
+    reader: Arc<ndms_engine::InstrumentReadback>,
+}
+
+impl InstrumentMeters {
+    fn observe(
+        renderer: &mut Renderer,
+        graph: GraphStamp,
+    ) -> Result<Option<Self>, ndms_engine::RenderError> {
+        Ok(renderer.observe_instruments()?.map(|reader| Self {
+            graph,
+            rate: renderer.sample_rate(),
+            reader,
+        }))
+    }
+
+    pub(crate) fn read<'a>(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        scope: &'a mut [f32],
+        audio: &'a mut [f32],
+    ) -> Option<(&'a [f32], f64, &'a [f32])> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        let index = session.track_index(track)?;
+        let values = self.reader.scope(index, scope);
+        let frames = self.reader.output(index, audio);
+        Some((&scope[..values], self.rate, &audio[..frames]))
+    }
+}
+
+#[test]
+fn instrument_card_reads_only_the_current_track_and_graph() {
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[
+                {"type":1,"instrument":{"kind":18}},
+                {"type":1,"instrument":{"kind":18},"midiClips":[
+                    {"startBeat":0,"lengthBeats":4,"active":true,"notes":[
+                        {"pitch":60,"start":0,"length":2,"velocity":0.8}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(1).unwrap();
+    let mut renderer = Renderer::prepare(session.document(), 44100).unwrap();
+    let meters = InstrumentMeters::observe(&mut renderer, stamp(&session))
+        .unwrap()
+        .unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp(&session));
+    let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
+    let mut samples = [0.0; 2048];
+    for i in 0..2 {
+        let id = session.track_id(i).unwrap();
+        let (_, _, raw) = meters.read(&session, id, &mut scope, &mut samples).unwrap();
+        assert_eq!(raw, &[0.0; 2048]);
+    }
+    control.play();
+    for _ in 0..16 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    let (values, rate, raw) = meters
+        .read(&session, track, &mut scope, &mut samples)
+        .unwrap();
+    assert_eq!(rate, 44100.0);
+    assert_eq!(values.len(), 38);
+    assert!(values[23] > -100.0);
+    assert!(raw.iter().any(|sample| sample.abs() > 1e-4));
+    let quiet = session.track_id(0).unwrap();
+    let (_, _, raw) = meters
+        .read(&session, quiet, &mut scope, &mut samples)
+        .unwrap();
+    assert_eq!(raw, &[0.0; 2048]);
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::RenameTrack {
+                track,
+                name: "B".into(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        meters
+            .read(&session, track, &mut scope, &mut samples)
+            .is_none()
+    );
+}
+
 #[derive(Default)]
 pub struct Playback {
     typing: typing::Typing,
@@ -255,6 +351,7 @@ pub struct Playback {
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
     remote_levels: Vec<[f32; 2]>,
+    instrument_meters: Option<InstrumentMeters>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     mixer_visible: bool,
     stereo_gate: StereoMeasureGate,
@@ -276,6 +373,7 @@ pub struct Playback {
     pub beat: f64,
     pub playing: bool,
     arrangement_bus_recording: bool,
+    arrangement_play_anchor: f64,
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
@@ -923,30 +1021,33 @@ impl Playback {
         let prepared = negotiation.and_then(|negotiation| {
             let mut renderer =
                 Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
+            let instruments = InstrumentMeters::observe(&mut renderer, target)?;
             let peaks = renderer.observe_track_peaks();
             let meters = renderer.observe_mixer_levels()?;
             let stereo = renderer
                 .observe_stereo_with_gate(Some(master.clone()), Some(self.stereo_gate.clone()))?;
-            Ok((negotiation, renderer, peaks, meters, stereo))
+            Ok((negotiation, renderer, peaks, meters, stereo, instruments))
         });
-        let connected = prepared.and_then(|(negotiation, renderer, peaks, meters, stereo)| {
-            if let Some(output) = &mut self.output {
-                output.reconnect_prepared_with_stereo(
-                    negotiation,
-                    renderer,
-                    target,
-                    Some(master.clone()),
-                )?;
-            } else {
-                self.output = Some(negotiation.open_prepared_with_stereo(
-                    renderer,
-                    target,
-                    master.clone(),
-                )?);
-            }
-            Ok((peaks, meters, stereo))
-        });
-        let (peaks, meters, stereo) = match connected {
+        let connected = prepared.and_then(
+            |(negotiation, renderer, peaks, meters, stereo, instruments)| {
+                if let Some(output) = &mut self.output {
+                    output.reconnect_prepared_with_stereo(
+                        negotiation,
+                        renderer,
+                        target,
+                        Some(master.clone()),
+                    )?;
+                } else {
+                    self.output = Some(negotiation.open_prepared_with_stereo(
+                        renderer,
+                        target,
+                        master.clone(),
+                    )?);
+                }
+                Ok((peaks, meters, stereo, instruments))
+            },
+        );
+        let (peaks, meters, stereo, instruments) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -965,6 +1066,7 @@ impl Playback {
         self.install_stream_state(target, route, Vec::new());
         self.track_peaks = Some((target, peaks));
         self.mixer_reader = Some((target, meters));
+        self.instrument_meters = instruments;
         self.stereo_master = Some(master);
         self.stereo = Some((target, stereo));
         Ok(())
@@ -1191,6 +1293,7 @@ impl Playback {
         output.control().play();
         self.error = None;
         self.playing = true;
+        self.arrangement_play_anchor = beat;
     }
 
     pub fn pause(&mut self, tempo: &TempoMap) {
@@ -1233,6 +1336,7 @@ impl Playback {
     pub fn seek(&mut self, beat: f64, tempo: &TempoMap) {
         self.routing_release = None;
         self.beat = beat.clamp(0.0, 1.0e9);
+        self.arrangement_play_anchor = self.beat;
         if let Some(output) = &mut self.output {
             let frame = tempo.beat_to_frame(self.beat, output.sample_rate());
             output.control().seek(frame);
@@ -1269,6 +1373,7 @@ impl Playback {
         self.track_peaks = None;
         self.remote_levels.clear();
         self.mixer_reader = None;
+        self.instrument_meters = None;
         self.stereo = None;
         self.stereo_master = None;
         self.stereo_gate.set_enabled(false);
@@ -1442,6 +1547,13 @@ impl Playback {
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
         let track_peaks = Some((target, renderer.observe_track_peaks()));
+        let instrument_meters = match InstrumentMeters::observe(&mut renderer, target) {
+            Ok(meters) => meters,
+            Err(error) => {
+                self.setup_failed(error.to_string());
+                return;
+            }
+        };
         let mixer_reader = match renderer.observe_mixer_levels() {
             Ok(meters) => Some((target, meters)),
             Err(error) => {
@@ -1499,6 +1611,7 @@ impl Playback {
                             self.hybrid_observer = hybrid_observer;
                             self.track_peaks = track_peaks;
                             self.mixer_reader = mixer_reader;
+                            self.instrument_meters = instrument_meters;
                             self.stereo = stereo;
                             self.unpublished_non_routing_edit = false;
                             self.error = None;
@@ -1541,6 +1654,7 @@ impl Playback {
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
                         self.mixer_reader = mixer_reader;
+                        self.instrument_meters = instrument_meters;
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
                         self.unpublished_non_routing_edit = false;
@@ -1882,6 +1996,14 @@ impl Playback {
         self.studio_ready(session)
             .then_some(self.snapshot?)
             .map(|snapshot| snapshot.master_controls)
+    }
+
+    pub(crate) fn instrument_meters(&self, session: &ProjectSession) -> Option<InstrumentMeters> {
+        if self.studio_ready(session) && !self.output.as_ref()?.status().needs_reconnect {
+            self.instrument_meters.clone()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn mixer_stereo(&self, session: &ProjectSession) -> Option<&StereoReadback> {

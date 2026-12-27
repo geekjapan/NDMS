@@ -3,8 +3,8 @@
 // Capture and monitor separation follows Nota ea4778c2.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -12,15 +12,34 @@ use ndms_midi::MidiEvent;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::spool::{AudioFrame, Event, Spool, Stop, recover_stopped};
-use crate::{CaptureStats, Recording, RecordingConfig, RecordingError};
+use crate::{CaptureStats, ProjectLoop, Recording, RecordingConfig, RecordingError};
 
 const STOPPED: u64 = 1 << 63;
+
+/// Timeline placement resolved when the rolling renderer acknowledges the first sample.
+#[derive(Clone, Copy)]
+pub struct RecordingSpan {
+    pub start: u64,
+    pub punch_in: Option<u64>,
+    pub punch_out: Option<u64>,
+    pub loop_frames: Option<u64>,
+    pub project_loop: Option<ProjectLoop>,
+}
+
+struct RollingBounds {
+    begin: u64,
+    end: u64,
+    midi_passes: Option<crate::passes::Passes>,
+}
+
+type ResolveSpan = dyn Fn() -> Option<Result<RecordingSpan, RecordingError>> + Send;
 
 struct Shared {
     generation: u64,
     begin: u64,
     end: u64,
     arrangement_pickups: bool,
+    rolling: OnceLock<RollingBounds>,
     active: AtomicU64,
     failed: AtomicBool,
     stale: AtomicU64,
@@ -38,6 +57,7 @@ impl Shared {
             begin: config.begin(),
             end: config.punch_out.unwrap_or(u64::MAX),
             arrangement_pickups: config.arrangement_pickups(),
+            rolling: OnceLock::new(),
             active: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             stale: AtomicU64::new(0),
@@ -74,8 +94,14 @@ impl Shared {
         }
     }
 
+    fn bounds(&self) -> std::ops::Range<u64> {
+        self.rolling
+            .get()
+            .map_or(self.begin..self.end, |rolling| rolling.begin..rolling.end)
+    }
+
     fn accepts(&self, frame: u64) -> bool {
-        (self.begin..self.end).contains(&frame)
+        self.bounds().contains(&frame)
     }
 }
 
@@ -135,11 +161,12 @@ impl AudioInput {
         if start_frame < self.next_frame {
             self.shared.invalid.fetch_add(1, Ordering::Relaxed);
         }
+        let bounds = self.shared.bounds();
         let raw_begin = start_frame
             .max(self.next_frame)
-            .max(self.shared.begin.saturating_add(self.delay));
+            .max(bounds.start.saturating_add(self.delay));
         self.next_frame = self.next_frame.max(end);
-        let raw_end = end.min(self.shared.end.saturating_add(self.delay));
+        let raw_end = end.min(bounds.end.saturating_add(self.delay));
         let start = raw_begin
             .saturating_sub(start_frame)
             .min(frame_count as u64) as usize;
@@ -375,11 +402,17 @@ impl Recorder {
         position: u64,
         replace: bool,
     ) -> Result<(), RecordingError> {
-        let Some(passes) = self.midi_passes else {
+        let passes = self
+            .shared
+            .rolling
+            .get()
+            .map_or(self.midi_passes, |rolling| rolling.midi_passes);
+        let Some(passes) = passes else {
             return Ok(());
         };
-        let frame = if position < self.shared.begin {
-            self.shared.begin
+        let begin = self.shared.bounds().start;
+        let frame = if position < begin {
+            begin
         } else {
             passes
                 .capture_start(passes.pass_at(position).saturating_add(1))
@@ -390,6 +423,10 @@ impl Recorder {
             .map_err(|_| RecordingError::Worker)
     }
 
+    pub fn rolling_ready(&self) -> bool {
+        self.shared.rolling.get().is_some()
+    }
+
     pub fn writer_failed(&self) -> bool {
         self.shared.failed.load(Ordering::Acquire)
     }
@@ -397,8 +434,9 @@ impl Recorder {
     /// Whether each audio callback has crossed the exclusive stop frame after latency
     /// compensation. Missing and overrun frames still advance this observed clock.
     pub fn audio_frames_ready(&self, stop_frame: u64) -> bool {
-        let stop = stop_frame.min(self.shared.end);
-        stop <= self.shared.begin
+        let bounds = self.shared.bounds();
+        let stop = stop_frame.min(bounds.end);
+        stop <= bounds.start
             || self
                 .shared
                 .audio_end
@@ -441,6 +479,35 @@ pub fn open_with_manual_tempo(
     recovery_parent: &Path,
     config: RecordingConfig,
     manual_bpm: Option<f64>,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
+    open_with_span(recovery_parent, config, manual_bpm, None)
+}
+
+/// Gate the journal on callback placement while its sources can queue the first samples.
+/// The resolver runs on the writer thread until it returns an anchor or the take stops.
+pub fn open_rolling(
+    recovery_parent: &Path,
+    config: RecordingConfig,
+    manual_bpm: Option<f64>,
+    resolve: impl Fn() -> Option<Result<RecordingSpan, RecordingError>> + Send + 'static,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
+    if config.session_slots
+        || config.start_frame != 0
+        || config.punch_in.is_some()
+        || config.punch_out.is_some()
+        || config.loop_frames.is_some()
+        || config.project_loop.is_some()
+    {
+        return Err(RecordingError::Config);
+    }
+    open_with_span(recovery_parent, config, manual_bpm, Some(Box::new(resolve)))
+}
+
+fn open_with_span(
+    recovery_parent: &Path,
+    mut config: RecordingConfig,
+    manual_bpm: Option<f64>,
+    mut resolve: Option<Box<ResolveSpan>>,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
     config.validate()?;
     let mut spool = Spool::open(recovery_parent, &config, manual_bpm)?;
@@ -498,6 +565,32 @@ pub fn open_with_manual_tempo(
                 let mut incomplete = false;
                 loop {
                     let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
+                    if let Some(anchor) = &resolve {
+                        if let Some(span) = anchor() {
+                            let span = span?;
+                            config.start_frame = span.start;
+                            config.punch_in = span.punch_in;
+                            config.punch_out = span.punch_out;
+                            config.loop_frames = span.loop_frames;
+                            config.project_loop = span.project_loop;
+                            config.validate()?;
+                            spool.anchor(&config, manual_bpm)?;
+                            let _ = writer_state.rolling.set(RollingBounds {
+                                begin: config.begin(),
+                                end: config.punch_out.unwrap_or(u64::MAX),
+                                midi_passes: config
+                                    .loop_frames
+                                    .filter(|_| !config.midi.is_empty())
+                                    .map(|_| config.midi_passes()),
+                            });
+                            resolve = None;
+                        } else if stopped {
+                            return spool.finish();
+                        } else {
+                            thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                    }
                     // Keep detected loss in the journal even if no stop marker is written.
                     if !incomplete {
                         let stats = writer_state.stats();
@@ -513,6 +606,10 @@ pub fn open_with_manual_tempo(
                             &mut slot_consumer,
                             &mut control_consumer,
                         ],
+                        writer_state
+                            .rolling
+                            .get()
+                            .map(|rolling| rolling.begin..rolling.end),
                     )?;
                     if stopped {
                         if !wrote {

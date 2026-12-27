@@ -99,6 +99,9 @@ impl Toolsets {
                 device::kinds(name)
             }
             "list_factory_presets" => Ok(crate::presets::factory_listing()),
+            "list_mosaic_presets" => Ok(json!(
+                crate::mosaic_packs::factory_rows().collect::<Vec<_>>()
+            )),
             _ if tool.access == Access::Reference => reference(name, &args),
             _ => Err("Expected a bundled reference operation".into()),
         }

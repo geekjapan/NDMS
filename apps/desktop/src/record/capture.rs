@@ -20,6 +20,7 @@ fn capture_midi_channels(track: &serde_json::Value, uid: Option<&str>, channel: 
 mod midi;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ndms_engine::NodeId;
@@ -30,15 +31,16 @@ use ndms_io::{
 use ndms_realtime::{BusCapture, GraphStamp, SessionEvent, SessionEventKind};
 use ndms_recording::{
     AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
-    RecordingError, Source,
+    RecordingError, RecordingSpan as Range, Source,
 };
 use ndms_session::{ProjectSession, SessionTakePlan};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
 use super::{Finished, Origin, RECORDING_STOP_GRACE};
-use crate::playback::{ArrangementCountIn, Playback};
+use crate::playback::{ArrangementCountIn, ArrangementRolling, Playback};
 
+#[derive(Clone)]
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
     pub(super) midi_device: Option<i32>,
@@ -213,14 +215,6 @@ fn input_channels(first: u16, width: u8, available: u16) -> Result<InputChannels
     })
 }
 
-struct Range {
-    start: u64,
-    punch_in: Option<u64>,
-    punch_out: Option<u64>,
-    loop_frames: Option<u64>,
-    project_loop: Option<ProjectLoop>,
-}
-
 fn range(
     tempo: &TempoMap,
     rate: u32,
@@ -296,6 +290,12 @@ fn open(
     config: RecordingConfig,
     manual_bpm: Option<f64>,
 ) -> Result<(ndms_recording::CaptureStream, Recorder), String> {
+    create_journal_root(root)?;
+    ndms_recording::open_with_manual_tempo(root, config, manual_bpm)
+        .map_err(|error| error.to_string())
+}
+
+fn create_journal_root(root: &Path) -> Result<(), String> {
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -307,9 +307,7 @@ fn open(
             "Could not create recording journal folder {}. {error}",
             root.display()
         )
-    })?;
-    ndms_recording::open_with_manual_tempo(root, config, manual_bpm)
-        .map_err(|error| error.to_string())
+    })
 }
 
 #[derive(Default)]
@@ -320,6 +318,7 @@ pub(super) struct CaptureReport {
     pub(super) monitor_note: Option<String>,
     pub(super) monitor_dropped: u64,
     pub(super) count_in_cancelled: bool,
+    pub(super) rolling_cancelled: bool,
 }
 
 pub(super) struct Capture {
@@ -334,12 +333,52 @@ pub(super) struct Capture {
     arrangement_beat: Option<f64>,
     count_in: Option<ArrangementCountIn>,
     count_in_waiting: bool,
+    rolling: Option<RollingTake>,
     delay: u64,
     now: u64,
     stop: Option<(u64, Instant)>,
     report: CaptureReport,
     session: Option<Session>,
     monitoring: bool,
+}
+
+struct RollingTake {
+    timing: Arc<RollingTiming>,
+    bus_routes: Vec<ndms_recording::AudioInput>,
+    pending_loop_mode: Option<(u64, bool)>,
+}
+
+impl Drop for RollingTake {
+    fn drop(&mut self) {
+        self.timing.plan.clock.cancel_rolling();
+    }
+}
+
+struct RollingTiming {
+    plan: ArrangementRolling,
+    tempo: TempoMap,
+    settings: Settings,
+    transport: Value,
+}
+
+impl RollingTiming {
+    fn boundary(&self) -> Option<Result<(f64, Range), &'static str>> {
+        let anchor = self.plan.clock.rolling_anchor()?;
+        let beat = self.tempo.frame_to_beat(anchor.frame, self.plan.rate);
+        Some(
+            range(
+                &self.tempo,
+                self.plan.rate,
+                beat,
+                &self.settings,
+                &self.transport,
+            )
+            .map(|mut span| {
+                span.start = anchor.frame;
+                (beat, span)
+            }),
+        )
+    }
 }
 
 struct BusInput {
@@ -383,6 +422,10 @@ pub(super) enum Target {
         bus: Option<(u32, BusCapture)>,
         count_in: Option<ArrangementCountIn>,
     },
+    Rolling {
+        plan: ArrangementRolling,
+        bus: bool,
+    },
     Slot(SessionTakePlan, Option<ndms_io::RecordingClock>),
 }
 
@@ -404,16 +447,22 @@ impl Capture {
         monitor_rate: Option<u32>,
         target: Target,
     ) -> Result<(Self, Option<OutputMonitor>), String> {
-        let (beat, slot, bus, count_in, clock) = match target {
+        let (beat, slot, bus, count_in, clock, rolling, rolling_bus) = match target {
             Target::Arrangement {
                 beat,
                 bus,
                 count_in,
             } => {
                 let clock = count_in.as_ref().map(|plan| plan.clock.clone());
-                (beat, None, bus, count_in, clock)
+                (beat, None, bus, count_in, clock, None, false)
             }
-            Target::Slot(plan, clock) => (plan.start_beat, Some(plan), None, None, clock),
+            Target::Rolling { plan, bus } => {
+                let clock = Some(plan.clock.clone());
+                (0.0, None, None, None, clock, Some(plan), bus)
+            }
+            Target::Slot(plan, clock) => {
+                (plan.start_beat, Some(plan), None, None, clock, None, false)
+            }
         };
         let tracks = session.document().manifest()["tracks"]
             .as_array()
@@ -457,7 +506,7 @@ impl Capture {
                 _ => return Err("Only audio and MIDI tracks can be recorded.".into()),
             }
         }
-        if bus.is_some() == bus_tracks.is_empty() {
+        if (bus.is_some() || rolling_bus) == bus_tracks.is_empty() {
             return Err("The internal recording source has no matching output tap.".into());
         }
         if selected_audio.is_empty() && bus_tracks.is_empty() && midi_routes.is_empty() {
@@ -482,7 +531,12 @@ impl Capture {
                 bus.as_ref().map_or_else(
                     || {
                         slot.map_or_else(
-                            || count_in.as_ref().map_or(48_000, |plan| plan.rate),
+                            || {
+                                rolling.as_ref().map_or_else(
+                                    || count_in.as_ref().map_or(48_000, |plan| plan.rate),
+                                    |plan| plan.rate,
+                                )
+                            },
                             |plan| plan.rate,
                         )
                     },
@@ -496,6 +550,9 @@ impl Capture {
                 "Arrangement count-in requires the input and output to use the same sample rate."
                     .into(),
             );
+        }
+        if rolling.as_ref().is_some_and(|plan| rate != plan.rate) {
+            return Err("Arrangement playback and the input must use the same sample rate.".into());
         }
         if slot.is_some_and(|plan| rate != plan.rate) {
             return Err("The Session input and playback must use the same sample rate.".into());
@@ -551,7 +608,15 @@ impl Capture {
         let tempo = session
             .playback_tempo()
             .map_err(|error| error.to_string())?;
-        let span = if let Some(plan) = slot {
+        let span = if rolling.is_some() {
+            Range {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+            }
+        } else if let Some(plan) = slot {
             Range {
                 start: plan.capture_frame,
                 punch_in: Some(plan.start_frame + plan.count_in_frames),
@@ -607,13 +672,46 @@ impl Capture {
             midi: midi_routes,
             session_slots: false,
         };
-        let (mut stream, recorder) = open(root, config, origin.manual_bpm)?;
+        let (mut stream, recorder, mut rolling) = if let Some(plan) = rolling {
+            let timing = Arc::new(RollingTiming {
+                plan,
+                tempo,
+                settings: settings.clone(),
+                transport: session.document().manifest()["transport"].clone(),
+            });
+            let clock = Arc::clone(&timing);
+            create_journal_root(root)?;
+            let (stream, recorder) =
+                ndms_recording::open_rolling(root, config, origin.manual_bpm, move || {
+                    clock.boundary().map(|boundary| {
+                        boundary.map(|(_, span)| span).map_err(RecordingError::Data)
+                    })
+                })
+                .map_err(|error| error.to_string())?;
+            (
+                stream,
+                recorder,
+                Some(RollingTake {
+                    timing,
+                    bus_routes: Vec::new(),
+                    pending_loop_mode: None,
+                }),
+            )
+        } else {
+            let (stream, recorder) = open(root, config, origin.manual_bpm)?;
+            (stream, recorder, None)
+        };
         let bus_routes = stream.audio.split_off(mappings.len());
-        let bus = bus.map(|(_, capture)| BusInput {
-            capture,
-            routes: bus_routes,
-            next_frame: span.start,
-        });
+        let bus = if let Some(rolling) = &mut rolling {
+            rolling.bus_routes = bus_routes;
+            None
+        } else {
+            bus.map(|(_, capture)| BusInput {
+                capture,
+                routes: bus_routes,
+                next_frame: span.start,
+            })
+        };
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let midi = midi_plan
             .map(|(id, tracks)| {
@@ -665,7 +763,8 @@ impl Capture {
                 rate,
                 now: span.start,
                 span,
-                arrangement_beat: slot.is_none().then_some(beat),
+                arrangement_beat: (slot.is_none() && rolling.is_none()).then_some(beat),
+                rolling,
                 count_in_waiting: count_in.is_some(),
                 count_in,
                 delay,
@@ -729,6 +828,7 @@ impl Capture {
             arrangement_beat: None,
             count_in: None,
             count_in_waiting: false,
+            rolling: None,
             delay: 0,
             now: frame,
             stop: None,
@@ -743,6 +843,89 @@ impl Capture {
             }),
             monitoring: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_slot(
+        root: &Path,
+        origin: Origin,
+        _: &ProjectSession,
+        _: &Settings,
+        _: Option<u32>,
+        target: Target,
+    ) -> Result<(Self, Option<OutputMonitor>), String> {
+        let Target::Slot(plan, _) = target else {
+            unreachable!("synthetic Session slot");
+        };
+        let span = Range {
+            start: plan.capture_frame,
+            punch_in: Some(plan.start_frame),
+            punch_out: plan.stop_frame,
+            loop_frames: None,
+            project_loop: None,
+        };
+        let (mut stream, recorder) = open(
+            root,
+            RecordingConfig {
+                generation: origin.stamp.generation,
+                sample_rate: plan.rate,
+                start_frame: span.start,
+                punch_in: span.punch_in,
+                punch_out: span.punch_out,
+                loop_frames: None,
+                project_loop: None,
+                audio_queue_frames: 0,
+                event_queue_capacity: 8,
+                audio: vec![],
+                midi: vec![MidiRoute {
+                    track: plan.track_index,
+                    mode: MidiMode::Overdub,
+                }],
+                session_slots: false,
+            },
+            origin.manual_bpm,
+        )?;
+        let pitch = if plan.start_frame == 0 { 61 } else { 73 };
+        let event = ndms_midi::MidiEvent {
+            track: plan.track_index,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: ndms_midi::MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch,
+                velocity: ndms_midi::normalized_velocity(90),
+            },
+        };
+        assert_eq!(
+            stream
+                .midi
+                .push(origin.stamp.generation, plan.start_frame + 120, &[event]),
+            1
+        );
+        Ok((
+            Self {
+                origin,
+                recorder,
+                input: None,
+                bus: None,
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                midi: None,
+                rate: plan.rate,
+                now: plan.start_frame + 1_024,
+                span,
+                arrangement_beat: None,
+                count_in: None,
+                count_in_waiting: false,
+                rolling: None,
+                delay: 0,
+                stop: None,
+                report: CaptureReport::default(),
+                session: None,
+                monitoring: false,
+            },
+            None,
+        ))
     }
 
     pub(super) fn expect_session_snapshot(&mut self, pass: ndms_realtime::SessionPass) {
@@ -950,13 +1133,42 @@ impl Capture {
         self.arrangement_beat
     }
 
+    pub(super) fn arrangement_retry_beat(&self) -> Option<f64> {
+        let beat = self.arrangement_beat?;
+        Some(
+            self.rolling
+                .as_ref()
+                .map_or(beat, |rolling| rolling.timing.plan.retry_beat),
+        )
+    }
+
     pub(super) fn set_loop_record_mode(&mut self, replace: bool) -> Result<(), RecordingError> {
-        self.recorder
-            .set_loop_record_mode(self.current_frame(), replace)
+        self.accept_rolling_boundary();
+        let frame = self.current_frame();
+        if let Some(rolling) = &mut self.rolling
+            && !self.recorder.rolling_ready()
+        {
+            rolling.pending_loop_mode = Some((frame, replace));
+            return Ok(());
+        }
+        self.flush_rolling_loop_mode()?;
+        self.recorder.set_loop_record_mode(frame, replace)
+    }
+
+    fn flush_rolling_loop_mode(&mut self) -> Result<(), RecordingError> {
+        if self.recorder.rolling_ready()
+            && let Some((frame, replace)) = self
+                .rolling
+                .as_mut()
+                .and_then(|rolling| rolling.pending_loop_mode.take())
+        {
+            self.recorder.set_loop_record_mode(frame, replace)?;
+        }
+        Ok(())
     }
 
     pub(super) fn arrangement_bus_start(&self) -> Option<(u64, f64)> {
-        if self.bus.is_none() && self.count_in.is_none() {
+        if self.rolling.is_some() || self.bus.is_none() && self.count_in.is_none() {
             return None;
         }
         Some((self.span.start, self.arrangement_beat?))
@@ -1004,8 +1216,68 @@ impl Capture {
         }
     }
 
+    pub(super) fn rolling(&self) -> bool {
+        self.rolling.is_some()
+    }
+
+    pub(super) fn rolling_waiting(&self) -> bool {
+        self.rolling() && self.arrangement_beat.is_none()
+    }
+
+    pub(super) fn arm_rolling(
+        &mut self,
+        playback: &mut Playback,
+        bus: Option<NodeId>,
+    ) -> Result<(), String> {
+        let rolling = self.rolling.as_mut().expect("preparing a rolling take");
+        self.bus = playback
+            .arm_arrangement_rolling(&rolling.timing.plan, bus)?
+            .map(|capture| BusInput {
+                capture,
+                routes: std::mem::take(&mut rolling.bus_routes),
+                next_frame: 0,
+            });
+        Ok(())
+    }
+
+    fn accept_rolling_boundary(&mut self) {
+        let Some(rolling) = &self.rolling else { return };
+        if self.arrangement_beat.is_some() || self.stop.is_some() {
+            return;
+        }
+        match rolling.timing.boundary() {
+            Some(Ok((beat, span))) => {
+                self.arrangement_beat = Some(beat);
+                self.now = span.start;
+                self.span = span;
+                if let Some(bus) = &mut self.bus {
+                    bus.next_frame = span.start;
+                }
+            }
+            Some(Err(error)) => {
+                self.report.problem.get_or_insert_with(|| error.to_owned());
+                self.stop_at(self.span.start);
+            }
+            None => (),
+        }
+    }
+
+    pub(super) fn poll_rolling(&mut self, playback: &mut Playback) {
+        self.accept_rolling_boundary();
+        let Some(rolling) = &self.rolling else { return };
+        if self.stop.is_none()
+            && (rolling.timing.plan.clock.rolling_cancelled()
+                || !playback.arrangement_rolling_playing(&rolling.timing.plan))
+        {
+            self.report.problem.get_or_insert_with(|| {
+                "Arrangement playback changed during recording. Recorded data was retained.".into()
+            });
+            self.request_stop();
+        }
+    }
+
     pub(super) fn arrangement_output_stopped(&mut self, error: Option<&str>) {
-        if self.bus.is_none() && self.count_in.is_none() {
+        if self.bus.is_none() && self.count_in.is_none() && self.rolling.is_none() {
             return;
         }
         if let Some(error) = error {
@@ -1027,6 +1299,15 @@ impl Capture {
     }
 
     pub(super) fn request_stop(&mut self) {
+        if let Some(rolling) = &self.rolling {
+            rolling.timing.plan.clock.cancel_rolling();
+            self.accept_rolling_boundary();
+            if self.arrangement_beat.is_none() {
+                self.report.rolling_cancelled = true;
+                self.stop_at(self.span.start);
+                return;
+            }
+        }
         if let Some(bus) = &self.bus {
             bus.capture.seal();
         }
@@ -1054,6 +1335,20 @@ impl Capture {
     }
 
     pub(super) fn tick(&mut self) -> bool {
+        if self.rolling_waiting() {
+            if self.stop.is_some() {
+                return true;
+            }
+            if self.recorder.writer_failed() {
+                self.report.problem = Some("Recording journal could not be written.".into());
+                self.request_stop();
+                return true;
+            }
+            return false;
+        }
+        if let Err(error) = self.flush_rolling_loop_mode() {
+            self.report.problem.get_or_insert_with(|| error.to_string());
+        }
         let status = self.input.as_ref().map(Input::status);
         if let Some(status) = status {
             self.observe_input(status);
@@ -1252,19 +1547,108 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
 
-        app.playback.start_arrangement_bus(96_000, 4.0);
+    #[test]
+    fn arrangement_rolling_record_retry_and_stop_preserve_playback_and_land_callback_takes() {
+        use crate::record::{Phase, RecordingAction};
+        use eframe::egui::Context;
+        use ndms_media::Audio;
+        use ndms_project::ProjectDocument;
+
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let asset = Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, -0.125]; 96_000],
+        };
+        asset.write_wav(&tmp.path().join("source.wav")).unwrap();
+        let document = ProjectDocument::new()
+            .with_asset_roots(&[tmp.path().to_owned()]).unwrap()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [
+                    {"type": 0, "audioClips": [{"sample":"source.wav","startBeat":0,"lengthFrames":96000,"gain":1}]},
+                    {"type": 0, "armed": true, "recordInput": -1}
+                ]
+            }))
+            .unwrap();
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(tmp.path().to_owned());
+        app.recording.settings.count_in_bars = 4;
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.connect_recording_test_clock(session);
+        app.playback.start_arrangement_bus(12_000, 0.5);
+        app.playback.finish_arrangement_rolling();
+
+        let until = Instant::now() + Duration::from_secs(2);
+        let before = loop {
+            let (_, frame) = app.playback.input_clock().unwrap();
+            if frame > 12_000 {
+                break frame;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        };
         app.recording_action(RecordingAction::Start, &ctx);
-        assert!(matches!(app.recording.phase, Phase::Idle));
+        assert!(!app.playback.slot_count_pending());
+        let (start, first_journal) = loop {
+            app.recording_tick(&ctx);
+            let Phase::Capturing(capture) = &app.recording.phase else {
+                panic!("expected a rolling take: {:?}", app.recording.message);
+            };
+            if capture.arrangement_beat().is_some() && capture.now >= capture.span.start + 1024 {
+                assert!(capture.rolling());
+                break (capture.span.start, capture.directory().to_owned());
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(start >= before);
+        app.recording_action(RecordingAction::RetryTake, &ctx);
+        let start = loop {
+            app.recording_tick(&ctx);
+            if let Phase::Capturing(capture) = &app.recording.phase
+                && capture.directory() != first_journal
+                && capture.arrangement_beat().is_some()
+                && capture.now >= capture.span.start + 1024
+            {
+                break capture.span.start;
+            }
+            assert!(Instant::now() < until, "{:?}", app.recording.message);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(start, 12_000);
         assert!(app.playback.playing);
         assert!(!app.playback.slot_count_pending());
-        assert!(
-            app.recording
-                .message
-                .as_deref()
-                .unwrap()
-                .contains("Stop playback")
-        );
+        let previous = ndms_recording::recover(&first_journal).unwrap();
+        assert!(previous.takes()[0].start_frame >= before);
+        app.recording_action(RecordingAction::Stop, &ctx);
+        while app.recording.capturing() && Instant::now() < until {
+            app.recording_tick(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let Phase::Review(review) = &app.recording.phase else {
+            panic!("rolling take didn't finish: {:?}", app.recording.message);
+        };
+        assert!(review.report.problem.is_none());
+        assert!(app.playback.playing);
+        assert!(app.playback.arrangement_callback_playing());
+        let take = &review.recording.takes()[0];
+        assert_eq!(take.start_frame, start);
+        assert!(take.frame_count >= 1024);
+        assert_eq!(take.audio[0].missing_frames, 0);
+        let audio = Audio::read(&take.audio[0].path).unwrap();
+        let mut expected = vec![[0.0; 2]; audio.frames.len()];
+        let document = app.workspace.as_ref().unwrap().session.document();
+        let mut renderer = ndms_engine::Renderer::prepare(document, 48_000).unwrap();
+        renderer.seek(start);
+        renderer.process(&mut expected);
+        assert!(expected.iter().any(|frame| *frame != [0.0; 2]));
+        assert_eq!(audio.frames, expected);
+        let (_, after) = app.playback.input_clock().unwrap();
+        assert!(after >= take.start_frame + take.frame_count);
     }
 
     #[test]
@@ -1835,6 +2219,7 @@ mod tests {
             arrangement_beat: Some(0.0),
             count_in: None,
             count_in_waiting: false,
+            rolling: None,
             delay: 0,
             now: pass + 100,
             stop: None,
@@ -2105,6 +2490,7 @@ mod tests {
             arrangement_beat: Some(1.0),
             count_in: None,
             count_in_waiting: false,
+            rolling: None,
             delay: 0,
             now: 25_000,
             stop: None,
@@ -2516,6 +2902,7 @@ mod tests {
                                 language: crate::settings::Language::English,
                                 recent: &[],
                             },
+                            &crate::mixer::CueOutput::Disabled,
                         );
                     });
                 },

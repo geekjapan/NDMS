@@ -231,6 +231,16 @@ fn text(output: &FullOutput, label: &str) -> Pos2 {
         .unwrap_or_else(|| panic!("missing visible text {label:?}"))
 }
 
+fn choose_controller(harness: &mut Harness, label: &str) -> Rect {
+    let output = harness.frame(vec![], Modifiers::NONE).0;
+    harness.click(text(&output, "MIDI controllers"));
+    let menu = harness.frame(vec![], Modifiers::NONE).0;
+    harness.click(text(&menu, label));
+    let output = harness.frame(vec![], Modifiers::NONE).0;
+    text(&output, label);
+    plot(&output)
+}
+
 fn points(data: &Value) -> Vec<super::Point> {
     array(data)
         .iter()
@@ -351,21 +361,7 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
         ]),
         19,
     );
-    let (output, _) = harness.frame(vec![], Modifiers::NONE);
-    let menu = harness.click(text(&output, "MIDI switches"));
-    let menu = if menu
-        .shapes
-        .iter()
-        .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "CC64 Sustain"))
-    {
-        menu
-    } else {
-        harness.frame(vec![], Modifiers::NONE).0
-    };
-    harness.click(text(&menu, "CC64 Sustain"));
-    let (output, _) = harness.frame(vec![], Modifiers::NONE);
-    text(&output, "CC64");
-    let rect = plot(&output);
+    let rect = choose_controller(&mut harness, "Sustain · CC 64");
     harness.select(rect);
     let press = rect.center();
     let near = press - vec2(0.0, rect.height() / 4.0);
@@ -504,3 +500,5 @@ fn rolling_playback_auditions_volume_and_pan_then_escape_restores_the_lane() {
         }
     }
 }
+
+mod midi_targets;

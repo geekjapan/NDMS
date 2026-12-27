@@ -360,6 +360,12 @@ pub enum Command {
         edit: crate::PatternRowEdit,
     },
     #[serde(skip)]
+    LoadFactoryMosaicPreset {
+        track: TrackId,
+        chain: Option<usize>,
+        preset: crate::PreparedFactoryMosaicPreset,
+    },
+    #[serde(skip)]
     EditMosaic {
         track: TrackId,
         edit: crate::MosaicEdit,

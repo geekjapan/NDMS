@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_midi::MidiError;
+use ndms_midi::{MidiError, RecordingBoundary};
 pub use ndms_midi::{SceneClockChange, SessionClock, SessionMeter, SlotCapture};
 use thiserror::Error;
 
@@ -18,6 +18,8 @@ pub enum SceneError {
     IncompatibleClock,
     #[error("Session launch velocity must be finite")]
     InvalidVelocity,
+    #[error("the Session recording boundary has passed")]
+    RecordingBoundaryMissed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,12 +104,42 @@ impl Renderer {
         immediate: bool,
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
+        let boundary = if immediate {
+            RecordingBoundary::Immediate
+        } else {
+            RecordingBoundary::Next
+        };
+        self.queue_recording(track, scene, boundary, arrangement_running)
+    }
+
+    pub fn queue_reserved_recording(
+        &mut self,
+        track: usize,
+        scene: usize,
+        frame: u64,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        self.queue_recording(
+            track,
+            scene,
+            RecordingBoundary::Reserved(frame),
+            arrangement_running,
+        )
+    }
+
+    fn queue_recording(
+        &mut self,
+        track: usize,
+        scene: usize,
+        boundary: RecordingBoundary,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
         self.validate_slot_track(track)?;
         let scheduled = self
             .midi
             .as_mut()
             .ok_or(SceneError::Unavailable)?
-            .queue_empty_recording(self.position, track, scene, immediate, arrangement_running)?;
+            .queue_empty_recording(self.position, track, scene, boundary, arrangement_running)?;
         self.arrangement_running &= arrangement_running;
         Ok(scheduled)
     }
@@ -615,6 +647,7 @@ pub(crate) fn scene_error(error: MidiError) -> SceneError {
     match error {
         MidiError::Scene(scene) => SceneError::InvalidScene(scene),
         MidiError::Track(track) | MidiError::SlotTrack(track) => SceneError::InvalidTrack(track),
+        MidiError::RecordingBoundaryMissed => SceneError::RecordingBoundaryMissed,
         _ => SceneError::Unavailable,
     }
 }

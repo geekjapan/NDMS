@@ -18,7 +18,8 @@ use crate::{
 
 #[path = "mosaic_preset.rs"]
 mod preset_load;
-pub use preset_load::PreparedMosaicPresetProgram;
+pub use ndms_instruments::factory_mosaic::{FactoryMosaicPreset, factory_mosaic_presets};
+pub use preset_load::{PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram};
 
 pub(crate) const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
@@ -180,25 +181,7 @@ impl PreparedMosaicProgram {
                     )?;
                     track
                 };
-                let index = checked_track(candidate, track)?;
-                let instrument = &candidate.manifest["tracks"][index]["instrument"];
-                let state = crate::device::read_native_state_from(&candidate.document, instrument)?;
-                let state = program_state(state.as_deref(), program, parameter_overrides)?;
-                let mut document = candidate.document.as_ref().clone();
-                let mut references = Vec::with_capacity(samples.len());
-                for asset in &samples {
-                    let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
-                        "prepared sample has non-UTF-8 reference",
-                    ))?;
-                    references.push(json!({"sample":path}));
-                    document = document.with_prepared_audio_asset(asset.clone())?;
-                }
-                let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
-                instrument["mosaicSamples"] = Value::Array(references);
-                let mut checked = instrument.clone();
-                checked["bypassed"] = json!(false);
-                Instrument::prepare_with_state(&document, &checked, Some(&state), 48_000)?;
-                store_program(candidate, index, &document, &state)?;
+                install_program(candidate, track, program, &samples, parameter_overrides)?;
                 affected = Some(track);
                 Ok(())
             },
@@ -207,6 +190,34 @@ impl PreparedMosaicProgram {
         preview.prepared_samples = samples;
         Ok((preview, affected.expect("preview selected a track")))
     }
+}
+
+fn install_program(
+    candidate: &mut Candidate<'_>,
+    track: TrackId,
+    program: &str,
+    samples: &[PreparedAudio],
+    overrides: &[(&str, f32)],
+) -> Result<(), SessionError> {
+    let index = checked_track(candidate, track)?;
+    let instrument = &candidate.manifest["tracks"][index]["instrument"];
+    let state = crate::device::read_native_state_from(&candidate.document, instrument)?;
+    let state = program_state(state.as_deref(), program, overrides)?;
+    let mut document = candidate.document.as_ref().clone();
+    let mut references = Vec::with_capacity(samples.len());
+    for asset in samples {
+        let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
+            "prepared sample has non-UTF-8 reference",
+        ))?;
+        references.push(json!({"sample":path}));
+        document = document.with_prepared_audio_asset(asset.clone())?;
+    }
+    let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
+    instrument["mosaicSamples"] = Value::Array(references);
+    let mut checked = instrument.clone();
+    checked["bypassed"] = json!(false);
+    Instrument::prepare_with_state(&document, &checked, Some(&state), 48_000)?;
+    store_program(candidate, index, document, &state)
 }
 
 fn program_state(
@@ -237,13 +248,12 @@ fn program_state(
 fn store_program(
     candidate: &mut Candidate<'_>,
     index: usize,
-    document: &ndms_project::ProjectDocument,
+    document: ndms_project::ProjectDocument,
     state: &[u8],
 ) -> Result<(), SessionError> {
-    let (document, reference) = document.with_plugin_state(state)?;
-    set_program_reference(candidate, index, reference)?;
     candidate.document = Cow::Owned(document);
-    Ok(())
+    let reference = candidate.stage_tracked_state(state)?;
+    set_program_reference(candidate, index, reference)
 }
 
 fn set_program_reference(

@@ -10,6 +10,8 @@ use serde_json::json;
 use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
+mod search;
+
 fn project(tracks: serde_json::Value) -> ProjectDocument {
     let document = ProjectDocument::new();
     let mut manifest = document.manifest().clone();
@@ -20,6 +22,7 @@ fn project(tracks: serde_json::Value) -> ProjectDocument {
 struct Surface {
     ctx: egui::Context,
     tree: accesskit::TreeUpdate,
+    shapes: Vec<egui::epaint::ClippedShape>,
     studio: StudioState,
 }
 
@@ -32,8 +35,13 @@ impl Surface {
         let ctx = egui::Context::default();
         crate::theme::install_offscreen(&ctx, false);
         ctx.enable_accesskit();
-        let (_, tree) = frame(&ctx, &mut studio, session, vec![]);
-        let mut surface = Self { ctx, tree, studio };
+        let (_, output) = frame(&ctx, &mut studio, session, vec![]);
+        let mut surface = Self {
+            ctx,
+            tree: output.platform_output.accesskit_update.unwrap(),
+            shapes: output.shapes,
+            studio,
+        };
         if !surface.studio.routing.open {
             surface.click(session, "Routing graph");
             surface.frame(session, vec![]);
@@ -42,8 +50,9 @@ impl Surface {
     }
 
     fn frame(&mut self, session: &ProjectSession, events: Vec<egui::Event>) -> StudioInput {
-        let (input, tree) = frame(&self.ctx, &mut self.studio, session, events);
-        self.tree = tree;
+        let (input, output) = frame(&self.ctx, &mut self.studio, session, events);
+        self.tree = output.platform_output.accesskit_update.unwrap();
+        self.shapes = output.shapes;
         input
     }
 
@@ -106,7 +115,7 @@ fn frame(
     studio: &mut StudioState,
     session: &ProjectSession,
     events: Vec<egui::Event>,
-) -> (StudioInput, accesskit::TreeUpdate) {
+) -> (StudioInput, egui::FullOutput) {
     let mut input = StudioInput::default();
     let output = ctx.run(
         egui::RawInput {
@@ -124,7 +133,7 @@ fn frame(
             });
         },
     );
-    (input, output.platform_output.accesskit_update.unwrap())
+    (input, output)
 }
 
 fn pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {

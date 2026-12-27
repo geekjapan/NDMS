@@ -37,12 +37,15 @@ fn output(e: *mut NotaEngine, latency: usize) -> Vec<[f32; 2]> {
     let mut out = vec![[0.0; 2]; 512 + latency];
     for block in out.chunks_mut(128) {
         endpoint.process(block);
-        if latency > 0 {
-            thread::sleep(Duration::from_millis(24));
-        }
+        endpoint
+            .wait_for_pending_hosted_insert_wet(Instant::now() + Duration::from_secs(2))
+            .unwrap();
     }
     assert!(out[..latency].iter().all(|frame| *frame == [0.0; 2]));
-    assert_eq!(control.snapshot().hosted_unavailable, 0);
+    let snapshot = control.snapshot();
+    assert_eq!(snapshot.hosted_unavailable, 0);
+    assert_eq!(snapshot.hosted_underruns, 0);
+    assert_eq!(snapshot.hosted_late_blocks, 0);
     out.split_off(latency)
 }
 

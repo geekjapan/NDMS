@@ -1148,6 +1148,87 @@ fn saved_audio(document: &ProjectDocument, clip: &serde_json::Value) -> Vec<[f32
 }
 
 #[test]
+fn rolling_loop_journal_places_audio_and_overdub_from_the_acknowledged_frame() {
+    use ndms_recording::{RecordingSpan, open_rolling};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = project_loop_recording(0);
+    let project_loop = plan.project_loop.take();
+    let loop_frames = plan.loop_frames.take();
+    let acknowledged = Arc::new(AtomicBool::new(false));
+    let callback = Arc::clone(&acknowledged);
+    let (mut stream, recorder) = open_rolling(scratch.path(), plan, None, move || {
+        callback
+            .load(Ordering::Acquire)
+            .then_some(Ok(RecordingSpan {
+                start: 300,
+                punch_in: None,
+                punch_out: None,
+                loop_frames,
+                project_loop,
+            }))
+    })
+    .unwrap();
+    let samples = [[1.0; 2]; 1]
+        .into_iter()
+        .chain([[0.25; 2]; 100])
+        .chain([[0.75; 2]; 50])
+        .collect::<Vec<_>>();
+    assert_eq!(stream.audio[0].push(7, 299, &samples), 151);
+    let events = [
+        midi(295, 1, on(1, 30)),
+        midi(299, 1, off(1, 30)),
+        midi(320, 1, on(1, 60)),
+        midi(330, 1, off(1, 60)),
+        midi(420, 1, on(1, 64)),
+        midi(430, 1, off(1, 64)),
+    ];
+    assert_eq!(stream.midi.push(7, 0, &events), events.len());
+    acknowledged.store(true, Ordering::Release);
+    let journal = recorder.directory().to_owned();
+    recorder.finish(450).unwrap();
+    let recording = recover(&journal).unwrap();
+    let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let mut manifest = source.document().manifest().clone();
+    manifest["tracks"][1]["midiClips"] = json!([{
+        "startBeat": 4.0, "lengthBeats": 4.0,
+        "notes": [{"pitch": 48, "start": 1.0, "length": 0.2, "velocity": 0.5}],
+    }]);
+    let source = ProjectSession::new(source.document().with_manifest(manifest).unwrap());
+    let saved = recording
+        .commit(
+            &source,
+            source.stamp(),
+            &scratch.path().join("rolling.nota"),
+        )
+        .unwrap();
+    let clips = saved.manifest()["tracks"][0]["audioClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips[0]["startBeat"], 4.0);
+    assert_eq!(clips[1]["startBeat"], 6.0);
+    assert_eq!(saved_audio(&saved, &clips[0]), [[0.75; 2]; 50]);
+    assert_eq!(saved_audio(&saved, &clips[1]), [[0.25; 2]; 100]);
+    let clip = &saved.manifest()["tracks"][1]["midiClips"][0];
+    let clip_beat = clip["startBeat"].as_f64().unwrap();
+    let observed = clip["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| {
+            let beat = clip_beat + note["start"].as_f64().unwrap();
+            (
+                note["pitch"].as_u64().unwrap(),
+                (beat * 50.0).round() as u64,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed, [(48, 250), (60, 320), (64, 220)]);
+}
+
+#[test]
 fn project_loop_short_takes_trim_audio_to_the_mapped_window_and_midi_follows_the_playhead() {
     let scratch = tempfile::tempdir().unwrap();
     for (cue, expected_beat) in [(100, 2.0), (300, 6.0)] {

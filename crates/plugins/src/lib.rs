@@ -248,6 +248,9 @@ pub struct PluginDescriptor {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor: Option<String>,
+    /// Format-specific category metadata, when reported by the plug-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub version: u32,
 }
 

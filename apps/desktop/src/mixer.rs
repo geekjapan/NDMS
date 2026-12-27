@@ -36,7 +36,8 @@ pub(crate) fn map_selected(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<MixerView>(Id::new(VIEW))) == Some(MixerView::StereoMap)
 }
 
-pub(crate) use cue::Output as CueOutput;
+pub(crate) use cue::{Output as CueOutput, track_key as cue_key};
+pub(crate) use midi_input::show as midi_source_picker;
 pub(crate) use stereo_map::{
     cancel_gesture as cancel_map_gesture, mix_previews as map_mix_previews,
 };
@@ -165,7 +166,7 @@ pub(crate) fn show_with_stereo(
         })
         .map(|track| track.title.as_str())
         .collect();
-    let show_cue = !matches!(cue_output, CueOutput::Disabled) || !cue_sources.is_empty();
+    let show_cue = cue_output.show_track_keys(routing);
     let map = map_selected(ui.ctx());
     let min_track_width = if show_cue { 72.0 } else { 100.0 };
     let min_map_width = if show_cue { 110.0 } else { 170.0 };
@@ -415,7 +416,7 @@ fn strip(
             }
             let gain_id = ui.id().with("track-gain");
             if track.kind == "MIDI" {
-                midi_input::show(ui, track, routing, session, song, input);
+                midi_source_picker(ui, track, routing, session, song, &mut input.commands);
             } else {
                 ui.label(if compact {
                     secondary("Gain")
@@ -504,24 +505,14 @@ fn strip(
                         value: !track.solo,
                     });
                 }
-                let cued = routing["cue"].as_bool().unwrap_or(false);
-                let cue = ui
-                    .add_sized(size, state_button("C", cued, GREEN))
-                    .on_hover_text("Route to Cue");
-                cue.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
-                        true,
-                        cued,
-                        format!("Cue {}", track.title),
-                    )
-                });
-                if project_focus(ui, cue).clicked() {
-                    input.commands.push(Command::SetCue {
-                        track: track.id,
-                        value: !cued,
-                    });
-                }
+                cue_key(
+                    ui,
+                    size,
+                    track.id,
+                    &track.title,
+                    routing["cue"] == true,
+                    &mut input.commands,
+                );
                 if !compact {
                     if has_track_control {
                         track_control(ui, 21.0, input);

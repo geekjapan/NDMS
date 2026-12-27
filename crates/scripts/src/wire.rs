@@ -99,6 +99,15 @@ impl DeviceAddress {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    LoadMosaicPreset {
+        name: String,
+        #[serde(default = "negative_one")]
+        track_id: i64,
+        #[serde(default = "negative_one")]
+        chain: i64,
+        #[serde(rename = "folder")]
+        _folder: Option<String>,
+    },
     ApplyFactoryPreset {
         id: String,
         #[serde(default)]
@@ -1575,6 +1584,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_midi_rack", &["trackId", "midiIndex"]),
     ("list_instrument_kinds", &[]),
     ("list_factory_presets", &[]),
+    ("list_mosaic_presets", &[]),
     (
         "read_preset_state",
         &["trackId", "deviceIndex", "midiEffect"],
@@ -1658,7 +1668,8 @@ impl Edit {
     pub(crate) fn requires_change_tool(&self) -> bool {
         matches!(
             self,
-            Self::ApplyFactoryPreset { .. }
+            Self::LoadMosaicPreset { .. }
+                | Self::ApplyFactoryPreset { .. }
                 | Self::ApplyFactoryPresetInPlace { .. }
                 | Self::AddSamplerTrack(_)
                 | Self::AddGrainTrack(_)
@@ -1932,6 +1943,7 @@ impl Edit {
                 unreachable!("handled factory kit track edit")
             }
             Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
+            Self::LoadMosaicPreset { .. } => unreachable!("handled factory Mosaic preset"),
             Self::ApplyFactoryPreset { .. } | Self::ApplyFactoryPresetInPlace { .. } => {
                 unreachable!("handled factory preset edit")
             }

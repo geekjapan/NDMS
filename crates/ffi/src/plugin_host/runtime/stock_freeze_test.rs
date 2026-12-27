@@ -240,7 +240,9 @@ fn freeze_and_unfreeze_preserve_audio_from_the_approved_apple_low_pass() {
         .unwrap();
     for block in chunks {
         endpoint.process_interleaved_with_cue(block, 4, [0, 1, 2, 3], |x| x, |_, _, _, _| {});
-        thread::sleep(Duration::from_millis(20));
+        endpoint
+            .wait_for_pending_hosted_insert_wet(Instant::now() + Duration::from_secs(2))
+            .unwrap();
     }
     let status = control.snapshot();
     assert!(status.playing && !status.faulted && !status.render_faulted);
@@ -307,7 +309,9 @@ fn freeze_and_unfreeze_preserve_audio_from_the_approved_apple_low_pass() {
         let mut interleaved = vec![0.0; (FRAMES + 128) * 4];
         for block in interleaved.chunks_mut(128 * 4) {
             endpoint.process_interleaved_with_cue(block, 4, [0, 1, 2, 3], |x| x, |_, _, _, _| {});
-            thread::sleep(Duration::from_millis(20));
+            endpoint
+                .wait_for_pending_hosted_insert_wet(Instant::now() + Duration::from_secs(2))
+                .unwrap();
         }
         for (channel, latency, expected) in [(0, 128, main), (2, cue_latency, cue)] {
             let shift = latency - ndms_plugins::BLOCK_FRAMES;
@@ -328,7 +332,9 @@ fn freeze_and_unfreeze_preserve_audio_from_the_approved_apple_low_pass() {
         let mut live = vec![[0.0; 2]; FRAMES + block];
         for chunk in live.chunks_mut(block) {
             mixed.process(chunk);
-            thread::sleep(Duration::from_millis(20));
+            mixed
+                .wait_for_pending_hosted_insert_wet(Instant::now() + Duration::from_secs(2))
+                .unwrap();
         }
         assert_eq!(mixed.hosted_telemetry().underruns, 0);
         // The offline host uses one 64-frame period, live delivery uses the negotiated period.

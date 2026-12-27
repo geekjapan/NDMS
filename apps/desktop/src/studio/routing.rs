@@ -68,7 +68,7 @@ pub(super) fn show(
     });
 
     if editor.open {
-        editor.show(ui, session, &strips, selected_track, &mut input);
+        editor.show(ui, session, &strips, (selected_track, language), &mut input);
         return input;
     }
 

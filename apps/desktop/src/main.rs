@@ -1777,7 +1777,14 @@ impl Desktop {
             self.recording_action(record::RecordingAction::Stop, ctx);
             return;
         }
-        if self.recording.capturing()
+        let rolling_stop = self.recording.arrangement_rolling_transport()
+            && self.playback.playing
+            && matches!(action, Action::Stop | Action::PlayStop);
+        if rolling_stop {
+            self.recording_action(record::RecordingAction::Stop, ctx);
+        }
+        if !rolling_stop
+            && self.recording.capturing()
             && matches!(
                 action,
                 Action::Commands(_)
