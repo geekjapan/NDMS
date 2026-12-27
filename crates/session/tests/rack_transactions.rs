@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_project::ProjectDocument;
-use ndms_racks::{AudioRack, Chain, Child, RackKind, RackState};
+use ndms_racks::{AudioRack, Chain, Child, MacroMapping, Payload, RackKind, RackState};
 use ndms_session::{
     Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RackMappingCurve, RackMappingTarget,
     RackMixParameter, TrackKind,
@@ -40,6 +40,168 @@ fn apply(session: &mut ProjectSession, rack: DeviceId, edits: Vec<RackEdit>) {
     session
         .apply(session.stamp(), &commands(rack, edits))
         .unwrap();
+}
+
+fn macro_mapping(chain: i32, device: i32, parameter: i32) -> MacroMapping {
+    MacroMapping {
+        macro_index: 0,
+        chain,
+        device,
+        parameter,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    }
+}
+
+fn restored_rack_session(state: &RackState, root: &std::path::Path) -> (ProjectSession, DeviceId) {
+    let reference = "plugin-states/restored-rack.dat";
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":reference}}]);
+    std::fs::create_dir(root.join("plugin-states")).unwrap();
+    std::fs::write(root.join(reference), state.encode().unwrap()).unwrap();
+    std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    let rack = session
+        .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    (session, rack)
+}
+
+#[test]
+fn reapplying_the_same_macro_restores_each_drifted_target_and_undoes_once() {
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.macro_values[0] = 0.5;
+    drum.chains.push(Chain {
+        gain: 0.5,
+        ..Chain::default()
+    });
+    drum.mappings.push(macro_mapping(0, -2, 0));
+
+    let mut expected = RackState::empty(RackKind::Instrument);
+    expected.macro_values[0] = 0.5;
+    expected.selector = 0.5;
+    expected.chains.extend([
+        Chain {
+            gain: 0.5,
+            instrument: Child {
+                kind: 6,
+                payload: Payload::Bytes(0.5_f32.to_le_bytes().to_vec()),
+                ..Child::default()
+            },
+            effects: vec![Child {
+                kind: 0,
+                params: vec![0.5],
+                ..Child::default()
+            }],
+            midi: vec![Child {
+                kind: 0,
+                params: vec![0.5],
+                ..Child::default()
+            }],
+            ..Chain::default()
+        },
+        Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        },
+    ]);
+    expected.mappings.extend([
+        macro_mapping(-1, -3, 0),
+        macro_mapping(0, -2, 0),
+        macro_mapping(0, -1, 0),
+        macro_mapping(0, 0, 0),
+        macro_mapping(0, -1000, 0),
+        macro_mapping(1, -1, 0),
+        macro_mapping(9, 0, 0),
+        macro_mapping(0, 0, -1),
+    ]);
+    let drift_targets: [fn(&mut RackState); 6] = [
+        |state| state.selector = 0.25,
+        |state| state.chains[0].gain = 0.25,
+        |state| {
+            state.chains[0].instrument.payload = Payload::Bytes(0.25_f32.to_le_bytes().to_vec());
+        },
+        |state| state.chains[0].effects[0].params[0] = 0.25,
+        |state| state.chains[0].midi[0].params[0] = 0.25,
+        |state| {
+            let Payload::Rack(drum) = &mut state.chains[1].instrument.payload else {
+                panic!("expected a drum rack");
+            };
+            drum.chains[0].gain = 0.25;
+        },
+    ];
+    let edit = RackEdit::SetMacro {
+        index: 0,
+        value: Some(0.5),
+        name: None,
+    };
+
+    for drift_target in drift_targets {
+        let mut drifted = expected.clone();
+        drift_target(&mut drifted);
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut session, rack) = restored_rack_session(&drifted, scratch.path());
+        let before = session.stamp();
+        let manifest = session.document().manifest().clone();
+        assert_eq!(session.rack_state(rack).unwrap(), drifted);
+
+        apply(&mut session, rack, vec![edit.clone()]);
+        assert_eq!(session.rack_state(rack).unwrap(), expected);
+        let restored = session.stamp();
+        assert_eq!(restored.revision, before.revision + 1);
+        assert_ne!(session.document().manifest(), &manifest);
+
+        apply(&mut session, rack, vec![edit.clone()]);
+        assert_eq!(session.stamp(), restored);
+
+        session.undo(restored).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), drifted);
+        assert_eq!(session.document().manifest(), &manifest);
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut session, rack) = restored_rack_session(&expected, scratch.path());
+    let before = session.stamp();
+    let manifest = session.document().manifest().clone();
+    apply(&mut session, rack, vec![edit]);
+    assert_eq!(session.stamp(), before);
+    assert_eq!(session.document().manifest(), &manifest);
+}
+
+#[test]
+fn reapplying_a_macro_with_an_invalid_result_leaves_the_session_untouched() {
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(Chain::default());
+    state.macro_values[0] = 0.5;
+    state.mappings.extend([
+        macro_mapping(0, -2, 0),
+        MacroMapping {
+            min: f32::MIN,
+            max: f32::MAX,
+            ..macro_mapping(0, -2, 1)
+        },
+    ]);
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut session, rack) = restored_rack_session(&state, scratch.path());
+    let before = session.stamp();
+    let manifest = session.document().manifest().clone();
+    let edits = commands(
+        rack,
+        vec![RackEdit::SetMacro {
+            index: 0,
+            value: Some(0.5),
+            name: None,
+        }],
+    );
+    assert!(session.apply(before, &edits).is_err());
+    assert_eq!(session.stamp(), before);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert_eq!(session.rack_state(rack).unwrap(), state);
 }
 
 #[test]

@@ -5,7 +5,9 @@ use ndms_session::{Command, DeviceId, DeviceKind, RackEdit, RackState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{project_view::ProjectView, track_order, wire::Edit};
+use crate::{
+    insert_macros::InsertMacroControls, project_view::ProjectView, track_order, wire::Edit,
+};
 
 pub(crate) const MAX_RACK_SNAPSHOT_ITEMS: usize = 1024;
 
@@ -13,6 +15,8 @@ pub(crate) const MAX_RACK_SNAPSHOT_ITEMS: usize = 1024;
 pub(crate) struct InsertRack {
     pub(crate) id: Option<DeviceId>,
     pub(crate) chains: RackChains,
+    pub(crate) layout: Option<ndms_session::rack_layout::RackLayout>,
+    pub(crate) controls: Option<InsertMacroControls>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -28,6 +32,8 @@ impl InsertRack {
         id: DeviceId,
         family: DeviceKind,
         budget: &mut usize,
+        layout_budget: &mut usize,
+        macro_budget: &mut usize,
     ) -> Option<Self> {
         let count = state.chains.len();
         let items = count
@@ -75,6 +81,8 @@ impl InsertRack {
         Some(Self {
             id: Some(id),
             chains,
+            layout: crate::rack_reads::capture(state, layout_budget),
+            controls: InsertMacroControls::capture(state, family, macro_budget),
         })
     }
 
@@ -84,7 +92,21 @@ impl InsertRack {
             (DeviceKind::Midi, 6) => RackChains::Midi(vec![Vec::new()]),
             _ => return None,
         };
-        Some(Self { id: None, chains })
+        use ndms_session::rack_layout::{ChainLayout, RackKind, RackLayout};
+        let mut layout = match family {
+            DeviceKind::Audio => RackLayout::empty(RackKind::Audio),
+            DeviceKind::Midi => RackLayout::empty(RackKind::Midi),
+            DeviceKind::Instrument => unreachable!(),
+        };
+        if family == DeviceKind::Midi {
+            layout.chains.push(ChainLayout::default());
+        }
+        Some(Self {
+            id: None,
+            chains,
+            layout: Some(layout),
+            controls: Some(InsertMacroControls::appended(family)),
+        })
     }
 }
 
@@ -260,6 +282,10 @@ impl Edit {
             }
             _ => unreachable!(),
         };
+        if let Some(controls) = &mut rack.controls {
+            controls.stage_structure(&edit)?;
+        }
+        crate::rack_reads::stage(rack.layout.as_mut(), DeviceKind::Audio, &edit);
         project.automation.after_rack_edit(track_id, &edit);
         Ok(Some((
             EffectRackEdit {

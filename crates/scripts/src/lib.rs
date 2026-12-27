@@ -7,6 +7,8 @@ mod controller;
 mod declaration;
 mod effect_rack;
 mod exchange;
+mod insert_macros;
+mod instrument_macros;
 mod listeners;
 mod midi_rack;
 mod patch;
@@ -17,8 +19,11 @@ mod process;
 pub use process::windows::serve_windows_worker;
 mod project_view;
 mod rack;
+mod rack_reads;
 mod rhythm;
+mod sample_roots;
 mod sections;
+mod sidechains;
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
 };
@@ -412,7 +417,10 @@ impl ScriptHost {
         let mut views = Vec::with_capacity(count);
         let mut racks = std::collections::BTreeMap::new();
         let mut rack_chains = std::collections::BTreeMap::new();
+        let mut rack_layouts = std::collections::BTreeMap::new();
+        let mut layout_budget = rack_reads::MAX_LAYOUT_BYTES;
         let mut rack_chain_budget = rack::MAX_PROJECT_CHAIN_ROWS;
+        let mut macro_budget = instrument_macros::MAX_MACRO_SNAPSHOT_BYTES;
         let mut rhythms = std::collections::BTreeMap::new();
         let mut rhythm_budget = rhythm::MAX_RHYTHM_TRACKS;
         let mut twins = std::collections::BTreeMap::new();
@@ -420,6 +428,7 @@ impl ScriptHost {
         let mut device_budget = project_view::MAX_DEVICES;
         let mut rack_budget = effect_rack::MAX_RACK_SNAPSHOT_ITEMS;
         let mut rack_reads = ndms_session::RackReadBudget::default();
+        let mut insert_macro_budget = insert_macros::MAX_INSERT_MACRO_ITEMS;
         let mut parameter_budget = project_view::MAX_DEVICE_PARAMETERS;
         let master_devices = DeviceChain::capture(
             &session.document().manifest()["master"]["devices"],
@@ -450,7 +459,14 @@ impl ScriptHost {
                 session.document(),
                 &mut parameter_budget,
             );
-            view.capture_insert_racks(session, id, &mut rack_budget, &mut rack_reads);
+            view.capture_insert_racks(
+                session,
+                id,
+                &mut rack_budget,
+                &mut rack_reads,
+                &mut layout_budget,
+                &mut insert_macro_budget,
+            );
             if twin_budget > 0 && view.is_builtin_twin() {
                 twin_budget -= 1;
                 if let Ok(snapshot) = session.script_twin_snapshot(id) {
@@ -461,10 +477,14 @@ impl ScriptHost {
                 && let Some(rack) = rack::RackKind::capture(track)
                 && let Some(device) = session.device_id(id, ndms_session::DeviceKind::Instrument, 0)
                 && let Ok(state) = session.rack_state_with_budget(device, &mut rack_reads)
-                && let Some(chains) = rack::RackChains::capture(&state, &mut rack_chain_budget)
+                && let Some(chains) =
+                    rack::RackChains::capture(&state, &mut rack_chain_budget, &mut macro_budget)
             {
                 racks.insert(public_id, rack);
                 rack_chains.insert(public_id, chains);
+                if let Some(layout) = rack_reads::capture(&state, &mut layout_budget) {
+                    rack_layouts.insert(public_id, layout);
+                }
             }
             if rhythm_budget > 0
                 && track["type"].as_u64() == Some(1)
@@ -483,6 +503,7 @@ impl ScriptHost {
             }
             views.push(view);
         }
+        let sidechains = sidechains::Sidechains::capture(session, &ids);
         let arrangement = Arrangement::capture(
             session.document().manifest(),
             views
@@ -519,12 +540,14 @@ impl ScriptHost {
                 arguments,
                 project: ProjectView {
                     tracks: views,
+                    sidechains,
                     transport,
                     tempo_automated: session.tempo_automated(),
                     key: session.document().project_key(),
                     master_devices,
                     racks,
                     rack_chains,
+                    rack_layouts,
                     twins,
                     rhythms,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
@@ -595,6 +618,7 @@ impl ScriptHost {
         let mut reserved = run.reserved.into_iter();
         let mut commands = Vec::with_capacity(output.edits.len());
         for mut edit in output.edits {
+            project.sidechains.observe_edit(&edit);
             if let Some((kind, name)) = edit.new_track() {
                 let (public_id, reservation) = reserved
                     .next()
@@ -648,11 +672,30 @@ impl ScriptHost {
                     .map_err(ScriptError::Input)?
             {
                 order.append_commands(&ids, &mut commands)?;
+            } else if let Some(change) =
+                sidechains::Change::from_edit(&edit).map_err(ScriptError::Input)?
+            {
+                commands.push(change.command(&ids)?);
+                sidechains::Sidechains::stage(&mut project, change).map_err(ScriptError::Input)?;
+            } else if let Some((id, kind, root)) =
+                edit.sample_root(&project).map_err(ScriptError::Input)?
+            {
+                commands.push(Command::SetSampleRoot {
+                    track: track_order::resolve_track(&ids, id)?,
+                    kind,
+                    root,
+                });
             } else if let Some((track_id, action)) = edit.device_edit() {
                 project
                     .stage_device_edit(track_id, action)
                     .map_err(ScriptError::Input)?;
+                project.sidechains.device_edit(track_id, action);
                 commands.push(edit.command(&ids, &project.automation)?);
+            } else if let Some((staged, _)) = edit
+                .stage_insert_macros(&mut project)
+                .map_err(ScriptError::Input)?
+            {
+                commands.push(staged.command(&ids)?);
             } else if let Some((staged, _)) = edit
                 .stage_effect_rack(&mut project)
                 .map_err(ScriptError::Input)?
@@ -672,6 +715,18 @@ impl ScriptHost {
                         edit,
                     }
                 }));
+            } else if let Some((staged, _)) = edit
+                .stage_instrument_macros(&mut project)
+                .map_err(ScriptError::Input)?
+            {
+                let track = track_order::resolve_track(&ids, staged.track_id)?;
+                commands.extend(
+                    staged
+                        .edits
+                        .into_iter()
+                        .flatten()
+                        .map(|edit| Command::EditTrackRack { track, edit }),
+                );
             } else if let Some((track_id, edit, _)) = edit
                 .stage_rack_chain(&mut project)
                 .map_err(ScriptError::Input)?
@@ -687,8 +742,9 @@ impl ScriptHost {
                     .stage(&mut project, id, matches!(run.request.mode, RunMode::Run))
                     .map_err(ScriptError::Input)?;
                 commands.push(change.command(track_order::resolve_track(&ids, id)?));
-            } else if let Some((track_id, edit)) =
-                edit.rack_edit(&project).map_err(ScriptError::Input)?
+            } else if let Some((track_id, edit)) = edit
+                .stage_track_rack(&mut project)
+                .map_err(ScriptError::Input)?
             {
                 commands.push(Command::EditTrackRack {
                     track: track_order::resolve_track(&ids, track_id)?,
@@ -732,7 +788,11 @@ impl ScriptHost {
                             twin::TwinReply::Changed => {}
                         }
                     }
-                    wire::Edit::SetDeviceParams { device, .. } => {
+                    wire::Edit::SetDeviceParams { device, raw } => {
+                        project
+                            .sidechains
+                            .device_parameters(*device, raw)
+                            .map_err(ScriptError::Input)?;
                         project
                             .stage_rhythm_raw_parameters(*device)
                             .map_err(ScriptError::Input)?;
@@ -741,6 +801,14 @@ impl ScriptHost {
                             .map_err(ScriptError::Input)?;
                     }
                     _ => {}
+                }
+                if let wire::Edit::SetSend {
+                    track_id,
+                    return_bus,
+                    level,
+                } = edit
+                {
+                    project.set_sidechain_send(track_id, return_bus, level);
                 }
                 if let wire::Edit::SetTrackGroup { track_id, group_id } = edit {
                     project.set_track_group(track_id, group_id);

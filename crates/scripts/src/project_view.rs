@@ -21,12 +21,14 @@ pub(crate) const MAX_DEVICE_PARAMETERS: usize = 8192;
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectView {
     pub tracks: Vec<Track>,
+    pub(crate) sidechains: crate::sidechains::Sidechains,
     pub transport: Transport,
     pub tempo_automated: bool,
     pub key: Option<ndms_project::ProjectKey>,
     pub master_devices: DeviceChain,
     pub racks: std::collections::BTreeMap<u32, crate::rack::RackKind>,
     pub rack_chains: std::collections::BTreeMap<u32, crate::rack::RackChains>,
+    pub rack_layouts: std::collections::BTreeMap<u32, ndms_session::rack_layout::RackLayout>,
     pub rhythms: std::collections::BTreeMap<u32, crate::rhythm::RhythmTrack>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
@@ -39,7 +41,7 @@ pub(crate) struct ProjectView {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Track {
     pub id: u32,
-    name: String,
+    pub(crate) name: String,
     color_index: i32,
     volume: f64,
     pan: f64,
@@ -141,6 +143,8 @@ impl Track {
         track: TrackId,
         budget: &mut usize,
         reads: &mut ndms_session::RackReadBudget,
+        layout_budget: &mut usize,
+        macro_budget: &mut usize,
     ) {
         for (chain, family, rack_kind) in [
             (&mut self.audio_devices, DeviceKind::Audio, 5),
@@ -155,7 +159,7 @@ impl Track {
                 }
                 device.rack = session.device_id(track, family, index).and_then(|id| {
                     let state = session.rack_state_with_budget(id, reads).ok()?;
-                    InsertRack::capture(&state, id, family, budget)
+                    InsertRack::capture(&state, id, family, budget, layout_budget, macro_budget)
                 });
             }
         }
@@ -353,6 +357,11 @@ impl Transport {
 }
 
 impl ProjectView {
+    pub(crate) fn native_instrument_kind(&self, id: u32) -> Option<i32> {
+        let track = self.tracks.iter().find(|track| track.id == id)?;
+        (track.editable_instrument && track.instrument_kind >= 0).then_some(track.instrument_kind)
+    }
+
     pub(crate) fn invalidate_lane_indices(&mut self) {
         self.automation.invalidate_tracks();
     }
@@ -388,11 +397,6 @@ impl ProjectView {
         };
         let device = chain.0.as_ref()?.get(index)?;
         (!device.hosted).then_some(device.kind)
-    }
-
-    pub(crate) fn automation_instrument(&self, id: u32) -> Option<i32> {
-        let track = self.tracks.iter().find(|track| track.id == id)?;
-        (track.editable_instrument && track.instrument_kind >= 0).then_some(track.instrument_kind)
     }
 
     pub(crate) fn list_devices(
@@ -480,6 +484,53 @@ impl ProjectView {
     }
 }
 
+#[cfg(feature = "worker")]
+impl ProjectView {
+    pub(crate) fn track_rack_layout(
+        &self,
+        id: u32,
+    ) -> Result<Option<&ndms_session::rack_layout::RackLayout>, &'static str> {
+        if !self.racks.contains_key(&id) {
+            return Ok(None);
+        }
+        self.rack_layouts
+            .get(&id)
+            .map(Some)
+            .ok_or("rack layout is unavailable")
+    }
+
+    pub(crate) fn insert_rack_layout(
+        &self,
+        id: u32,
+        family: DeviceKind,
+        index: usize,
+    ) -> Result<Option<&ndms_session::rack_layout::RackLayout>, &'static str> {
+        let Some(track) = self.tracks.iter().find(|track| track.id == id) else {
+            return Ok(None);
+        };
+        let (chain, rack_kind) = match family {
+            DeviceKind::Audio => (&track.audio_devices, 5),
+            DeviceKind::Midi => (&track.midi_effects, 6),
+            DeviceKind::Instrument => return Ok(None),
+        };
+        let device = chain
+            .0
+            .as_ref()
+            .ok_or("device list exceeds the script snapshot limit")?
+            .get(index)
+            .filter(|device| !device.hosted && device.kind == rack_kind);
+        let Some(device) = device else {
+            return Ok(None);
+        };
+        device
+            .rack
+            .as_ref()
+            .and_then(|rack| rack.layout.as_ref())
+            .map(Some)
+            .ok_or("rack layout is unavailable")
+    }
+}
+
 impl ProjectView {
     pub(crate) fn insert_rack_mut(
         &mut self,
@@ -494,8 +545,8 @@ impl ProjectView {
             .ok_or("unknown trackId")?;
         let devices = match family {
             DeviceKind::Audio => &mut track.audio_devices,
-            DeviceKind::Midi => &mut track.midi_effects,
-            DeviceKind::Instrument => return Err("expected an insert rack"),
+            DeviceKind::Midi if track.kind == "instrument" => &mut track.midi_effects,
+            _ => return Err("expected an insert rack"),
         };
         devices
             .0
@@ -632,7 +683,14 @@ impl ProjectView {
         let mut track = Track::new(id, &row, |_| None);
         if let Some(rack) = crate::rack::RackKind::capture(&row) {
             self.racks.insert(id, rack);
-            self.rack_chains.insert(id, Default::default());
+            self.rack_chains
+                .insert(id, crate::rack::RackChains::for_new_track());
+            use ndms_session::rack_layout::{RackKind, RackLayout};
+            let kind = match rack {
+                crate::rack::RackKind::Instrument => RackKind::Instrument,
+                crate::rack::RackKind::Drum => RackKind::Drum,
+            };
+            self.rack_layouts.insert(id, RackLayout::empty(kind));
         }
         if let Some(node) = instrument_node {
             let mut instrument = Device::capture(&node, "kind");
@@ -650,7 +708,19 @@ impl ProjectView {
         {
             self.twins.insert(id, snapshot.into());
         }
+        self.sidechains.add_track(id, &row);
         self.tracks.push(track);
+    }
+
+    pub(crate) fn set_sidechain_send(&mut self, track_id: u32, bus: u8, level: f64) {
+        if let Some(send) = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.sends.get_mut(usize::from(bus)))
+        {
+            *send = level.clamp(0., 1.);
+        }
     }
 
     pub(crate) fn set_track_group(&mut self, track_id: u32, group_id: i64) {
@@ -707,6 +777,14 @@ impl ProjectView {
                 self.set_track_group(track_id, group_id);
                 return;
             }
+            Edit::SetSend {
+                track_id,
+                return_bus,
+                level,
+            } => {
+                self.set_sidechain_send(track_id, return_bus, level);
+                return;
+            }
             Edit::RenameTrack { track_id, .. }
             | Edit::SetPianoFold { track_id, .. }
             | Edit::SetGroupLink { track_id, .. }
@@ -714,8 +792,7 @@ impl ProjectView {
             | Edit::SetTrackVolume { track_id, .. }
             | Edit::SetTrackPan { track_id, .. }
             | Edit::SetTrackMute { track_id, .. }
-            | Edit::SetTrackSolo { track_id, .. }
-            | Edit::SetSend { track_id, .. } => track_id,
+            | Edit::SetTrackSolo { track_id, .. } => track_id,
             _ => return,
         };
         let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) else {
@@ -742,13 +819,6 @@ impl ProjectView {
                     track.mute_before_solo = false;
                 }
                 track.soloed = solo;
-            }
-            Edit::SetSend {
-                return_bus, level, ..
-            } => {
-                if let Some(send) = track.sends.get_mut(usize::from(return_bus)) {
-                    *send = level.clamp(0., 1.);
-                }
             }
             _ => {}
         }

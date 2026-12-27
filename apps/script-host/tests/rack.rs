@@ -304,10 +304,11 @@ fn rack_actions_work_in_run_patches_and_reject_listeners_and_read_tools() {
         .prepare_event(&host, &session, "bar", json!({"bar":1}))
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        host.execute(run, listener.cancellation()),
-        Err(ScriptError::Rejected(_))
-    ));
+    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    assert!(
+        matches!(result, Err(ScriptError::Rejected(_))),
+        "{result:?}"
+    );
     assert!(!session.rack_state(rack(&session, 0)).unwrap().mono);
     assert!(!session.can_undo());
 }

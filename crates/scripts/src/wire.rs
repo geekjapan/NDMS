@@ -85,6 +85,21 @@ pub(crate) struct DeviceAddress {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    SetDeviceSidechain {
+        track_id: u32,
+        device_index: usize,
+        source_track_id: i64,
+        source_part: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tap_pre: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gain_db: Option<f64>,
+    },
+    SetInstrumentSidechain {
+        track_id: u32,
+        source_track_id: i64,
+        source_part: Option<i64>,
+    },
     Rhythm {
         track_id: u32,
         edit: ndms_session::RhythmEdit,
@@ -99,6 +114,46 @@ pub(crate) enum Edit {
         kind: u32,
     },
     AddReturnTrack {},
+    SetMacro {
+        track_id: u32,
+        #[serde(rename = "macro")]
+        index: usize,
+        value: f64,
+    },
+    SetMacroName {
+        track_id: u32,
+        #[serde(rename = "macro")]
+        index: usize,
+        name: String,
+    },
+    SetMacroCurve {
+        track_id: u32,
+        #[serde(rename = "macro")]
+        index: usize,
+        curve: String,
+        device_index: Option<i32>,
+    },
+    AddMacroMapping {
+        track_id: u32,
+        #[serde(rename = "macro")]
+        index: usize,
+        chain: usize,
+        device_index: i32,
+        param_index: usize,
+        range_min: Option<f64>,
+        range_max: Option<f64>,
+    },
+    RemoveMacroMapping {
+        track_id: u32,
+        index: usize,
+    },
+    SetMappingRange {
+        track_id: u32,
+        index: usize,
+        range_min: f64,
+        range_max: f64,
+        device_index: Option<i32>,
+    },
     AddRackChain {
         track_id: u32,
         instrument_kind: i32,
@@ -195,6 +250,61 @@ pub(crate) enum Edit {
         track_id: u32,
         device_index: usize,
         mode: i32,
+    },
+    SetEffectRackMacro {
+        track_id: u32,
+        device_index: usize,
+        #[serde(rename = "macro")]
+        knob: usize,
+        value: f64,
+    },
+    AddEffectRackMapping {
+        track_id: u32,
+        device_index: usize,
+        #[serde(rename = "macro")]
+        knob: usize,
+        chain: i32,
+        target_device: i32,
+        param_index: i32,
+        range_min: Option<f64>,
+        range_max: Option<f64>,
+    },
+    RemoveEffectRackMapping {
+        track_id: u32,
+        device_index: usize,
+        index: usize,
+    },
+    SetMidiRackMacro {
+        track_id: u32,
+        midi_index: usize,
+        #[serde(rename = "macro")]
+        knob: usize,
+        value: Option<f64>,
+        name: Option<String>,
+    },
+    AddMidiRackMapping {
+        track_id: u32,
+        midi_index: usize,
+        #[serde(rename = "macro")]
+        knob: usize,
+        chain: i32,
+        device: i32,
+        param: i32,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    RemoveMidiRackMapping {
+        track_id: u32,
+        midi_index: usize,
+        index: usize,
+    },
+    SetMidiRackMapping {
+        track_id: u32,
+        midi_index: usize,
+        index: usize,
+        min: Option<f64>,
+        max: Option<f64>,
+        curve: Option<String>,
     },
     SetEffectRackVolume {
         track_id: u32,
@@ -352,6 +462,14 @@ pub(crate) enum Edit {
     AddDevice {
         track_id: u32,
         kind: i32,
+    },
+    SetSamplerRoot {
+        track_id: u32,
+        root_note: i32,
+    },
+    SetGrainRoot {
+        track_id: u32,
+        root_note: i32,
     },
     SetDeviceParams {
         device: DeviceAddress,
@@ -799,6 +917,21 @@ fn negative_one() -> i64 {
 }
 
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
+    (
+        "set_device_sidechain",
+        &[
+            "trackId",
+            "deviceIndex",
+            "sourceTrackId",
+            "sourcePart",
+            "tapPre",
+            "gainDb",
+        ],
+    ),
+    (
+        "set_instrument_sidechain",
+        &["trackId", "sourceTrackId", "sourcePart"],
+    ),
     ("select_rhythm_bank", &["trackId", "bank"]),
     ("select_rhythm_voice", &["trackId", "voice"]),
     ("copy_rhythm_bank", &["trackId", "from", "to"]),
@@ -876,6 +1009,28 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("add_audio_track", &[]),
     ("add_instrument_track", &["kind"]),
     ("add_return_track", &[]),
+    ("set_macro", &["trackId", "macro", "value"]),
+    ("set_macro_name", &["trackId", "macro", "name"]),
+    (
+        "set_macro_curve",
+        &["trackId", "macro", "curve", "deviceIndex"],
+    ),
+    (
+        "add_macro_mapping",
+        &[
+            "trackId",
+            "macro",
+            "chain",
+            "deviceIndex",
+            "paramIndex",
+            "rangeMin",
+            "rangeMax",
+        ],
+    ),
+    (
+        "set_mapping_range",
+        &["trackId", "index", "rangeMin", "rangeMax", "deviceIndex"],
+    ),
     ("add_rack_chain", &["trackId", "instrumentKind"]),
     ("duplicate_rack_chain", &["trackId", "chain"]),
     (
@@ -912,6 +1067,44 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     (
         "set_effect_rack_drywet",
         &["trackId", "deviceIndex", "value"],
+    ),
+    (
+        "set_effect_rack_macro",
+        &["trackId", "deviceIndex", "macro", "value"],
+    ),
+    (
+        "add_effect_rack_mapping",
+        &[
+            "trackId",
+            "deviceIndex",
+            "macro",
+            "chain",
+            "targetDevice",
+            "paramIndex",
+            "rangeMin",
+            "rangeMax",
+        ],
+    ),
+    (
+        "set_midi_rack_macro",
+        &["trackId", "midiIndex", "macro", "value", "name"],
+    ),
+    (
+        "add_midi_rack_mapping",
+        &[
+            "trackId",
+            "midiIndex",
+            "macro",
+            "chain",
+            "device",
+            "param",
+            "min",
+            "max",
+        ],
+    ),
+    (
+        "set_midi_rack_mapping",
+        &["trackId", "midiIndex", "index", "min", "max", "curve"],
     ),
     ("set_effect_rack_mode", &["trackId", "deviceIndex", "mode"]),
     (
@@ -965,6 +1158,8 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_piano_fold", &["trackId", "on"]),
     ("set_loop", &["enabled", "startBeat", "endBeat"]),
     ("add_device", &["trackId", "kind"]),
+    ("set_sampler_root", &["trackId", "rootNote"]),
+    ("set_grain_root", &["trackId", "rootNote"]),
     (
         "set_device_params",
         &["device", "values", "part", "partIndex", "raw"],
@@ -1119,12 +1314,21 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
         &["trackId", "deviceIndex", "chain"],
     ),
     ("remove_automation_lane", &["trackId", "laneIndex"]),
+    (
+        "remove_effect_rack_mapping",
+        &["trackId", "deviceIndex", "index"],
+    ),
+    (
+        "remove_midi_rack_mapping",
+        &["trackId", "midiIndex", "index"],
+    ),
     ("remove_midi_rack_chain", &["trackId", "midiIndex", "chain"]),
     (
         "remove_midi_rack_chain_device",
         &["trackId", "midiIndex", "chain", "device"],
     ),
     ("remove_midi_fx", &["trackId", "index"]),
+    ("remove_macro_mapping", &["trackId", "index"]),
     ("remove_rack_chain", &["trackId", "chain"]),
     ("remove_rack_chain_midi_fx", &["trackId", "chain", "index"]),
     ("set_clip_notes", &["trackId", "clipIndex", "notes"]),
@@ -1140,7 +1344,12 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("get_device_sidechain", &["trackId", "deviceIndex"]),
+    ("get_instrument_sidechain", &["trackId"]),
+    ("list_sidechain_sources", &[]),
     ("get_rhythm", &["trackId", "bank"]),
+    ("get_rhythm_macros", &["trackId"]),
+    ("get_rhythm_voice_fx", &["trackId", "voice"]),
     ("get_twin_pattern", &["trackId", "pattern"]),
     ("get_theme_catalogue", &[]),
     ("validate_theme", &["theme"]),
@@ -1168,7 +1377,16 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("describe_device", &["device", "group", "offset", "limit"]),
     ("get_device_state", &["device", "raw", "text", "options"]),
     ("list_midi_fx", &["trackId"]),
+    ("get_effect_rack_macros", &["trackId", "deviceIndex"]),
+    ("list_effect_rack_mappings", &["trackId", "deviceIndex"]),
+    ("get_midi_rack_macros", &["trackId", "midiIndex"]),
+    ("list_midi_rack_mappings", &["trackId", "midiIndex"]),
+    ("get_macros", &["trackId"]),
+    ("list_macro_mappings", &["trackId"]),
     ("list_rack_chain_midi_fx", &["trackId", "chain"]),
+    ("get_rack", &["trackId", "nestedChain"]),
+    ("get_effect_rack", &["trackId", "deviceIndex"]),
+    ("get_midi_rack", &["trackId", "midiIndex"]),
     ("list_instrument_kinds", &[]),
     ("list_factory_presets", &[]),
     ("list_drum_kits", &[]),
@@ -1226,10 +1444,13 @@ impl Edit {
             Self::RemoveTrack { .. } => "remove_track",
             Self::DeleteScene { .. } => "delete_scene",
             Self::RemoveDevice { .. } => "remove_device",
+            Self::RemoveEffectRackMapping { .. } => "remove_effect_rack_mapping",
+            Self::RemoveMidiRackMapping { .. } => "remove_midi_rack_mapping",
             Self::RemoveEffectRackChain { .. } => "remove_effect_rack_chain",
             Self::RemoveMidiRackChain { .. } => "remove_midi_rack_chain",
             Self::RemoveMidiRackChainDevice { .. } => "remove_midi_rack_chain_device",
             Self::RemoveMidiFx { .. } => "remove_midi_fx",
+            Self::RemoveMacroMapping { .. } => "remove_macro_mapping",
             Self::RemoveRackChain { .. } => "remove_rack_chain",
             Self::RemoveRackChainMidiFx { .. } => "remove_rack_chain_midi_fx",
             Self::RemoveAutomationLane { .. } => "remove_automation_lane",
@@ -1240,7 +1461,9 @@ impl Edit {
     pub(crate) fn requires_change_tool(&self) -> bool {
         matches!(
             self,
-            Self::AddSessionMidiClip { .. }
+            Self::SetDeviceSidechain { .. }
+                | Self::SetInstrumentSidechain { .. }
+                | Self::AddSessionMidiClip { .. }
                 | Self::SetChainMix { .. }
                 | Self::SetChainName { .. }
                 | Self::SetChainTriggerNote { .. }
@@ -1252,11 +1475,21 @@ impl Edit {
                 | Self::SetEffectRackChainSelect { .. }
                 | Self::SetEffectRackDrywet { .. }
                 | Self::SetEffectRackMode { .. }
+                | Self::SetEffectRackMacro { .. }
+                | Self::AddEffectRackMapping { .. }
+                | Self::SetMidiRackMacro { .. }
+                | Self::AddMidiRackMapping { .. }
+                | Self::SetMidiRackMapping { .. }
                 | Self::SetEffectRackVolume { .. }
                 | Self::AddEffectRackChain { .. }
                 | Self::DuplicateEffectRackChain { .. }
                 | Self::RemoveEffectRackChain { .. }
                 | Self::SetEffectRackChainInstrument { .. }
+                | Self::SetMacro { .. }
+                | Self::SetMacroName { .. }
+                | Self::SetMacroCurve { .. }
+                | Self::AddMacroMapping { .. }
+                | Self::SetMappingRange { .. }
                 | Self::AddRackChain { .. }
                 | Self::DuplicateRackChain { .. }
                 | Self::SetChainInstrument { .. }
@@ -1304,6 +1537,8 @@ impl Edit {
                 | Self::SetGroupLink { .. }
                 | Self::Rhythm { .. }
                 | Self::Twin { .. }
+                | Self::SetSamplerRoot { .. }
+                | Self::SetGrainRoot { .. }
                 | Self::SetDeviceParams { .. }
                 | Self::AddDevice { .. }
                 | Self::SetDeviceBypass { .. }
@@ -1479,6 +1714,9 @@ impl Edit {
             });
         }
         Ok(match self {
+            Self::SetDeviceSidechain { .. } | Self::SetInstrumentSidechain { .. } => {
+                unreachable!("handled sidechain edit")
+            }
             Self::AddAutomationLane { .. }
             | Self::AddInstrumentParamAutomation { .. }
             | Self::RemoveAutomationLane { .. }
@@ -1491,6 +1729,9 @@ impl Edit {
                 track: track(track_id)?,
                 edit,
             },
+            Self::SetSamplerRoot { .. } | Self::SetGrainRoot { .. } => {
+                unreachable!("handled sample root edit")
+            }
             Self::SetDeviceParams { device, raw } => Command::SetBuiltinDeviceParameters {
                 track: track(device.track)?,
                 chain: device.chain,
@@ -1529,6 +1770,12 @@ impl Edit {
             | Self::SetRackMono { .. }
             | Self::SetRackVolume { .. }
             | Self::SetPadChoke { .. }
+            | Self::SetMacro { .. }
+            | Self::SetMacroName { .. }
+            | Self::SetMacroCurve { .. }
+            | Self::AddMacroMapping { .. }
+            | Self::RemoveMacroMapping { .. }
+            | Self::SetMappingRange { .. }
             | Self::AddRackChain { .. }
             | Self::DuplicateRackChain { .. }
             | Self::SetChainInstrument { .. }
@@ -1541,6 +1788,13 @@ impl Edit {
             | Self::SetPadDecay { .. }
             | Self::SetKitSwing { .. }
             | Self::SetKitHumanize { .. } => unreachable!("handled track rack edit"),
+            Self::SetEffectRackMacro { .. }
+            | Self::AddEffectRackMapping { .. }
+            | Self::RemoveEffectRackMapping { .. }
+            | Self::SetMidiRackMacro { .. }
+            | Self::AddMidiRackMapping { .. }
+            | Self::RemoveMidiRackMapping { .. }
+            | Self::SetMidiRackMapping { .. } => unreachable!("handled insert macro edit"),
             Self::SetEffectRackChainMix { .. }
             | Self::SetEffectRackChainSelect { .. }
             | Self::SetEffectRackDrywet { .. }

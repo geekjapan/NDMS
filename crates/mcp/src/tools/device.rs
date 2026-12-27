@@ -7,7 +7,7 @@ use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackState};
 use ndms_session::{
     Command, DeviceId, DeviceKind, ProjectSession, RackEdit, SIDECHAIN_ROUTE_CAPACITY, Stamp,
-    TrackId,
+    TrackId, rack_layout::RackLayout,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -553,43 +553,88 @@ fn rack_edit(
 fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
     let target = rack_target(session, args)?;
     let root = session.rack_state(target.root).map_err(session_error)?;
-    let rack = target.select(&root)?;
-    let mode = match rack.mode {
-        1 if name == "get_effect_rack" => "series",
-        1 | 2 => "select",
-        _ => "parallel",
+    let layout = RackLayout::from(target.select(&root)?);
+    let view = match name {
+        "get_effect_rack" => RackLayoutView::Effect,
+        "get_midi_rack" => RackLayoutView::Midi,
+        _ => RackLayoutView::Instrument,
     };
-    if name == "get_midi_rack" {
-        let chains = rack.chains.iter().enumerate().map(|(index, chain)| json!({
-            "index":index,"name":chain.name,"mute":chain.mute,"solo":chain.solo,
-            "keyLo":chain.key[0],"keyHi":chain.key[1],"velLo":chain.velocity[0],"velHi":chain.velocity[1],
-            "selLo":chain.select[0],"selHi":chain.select[1],"transpose":chain.transpose,"velScale":chain.velocity_scale,
-            "devices":chain.midi.iter().enumerate().map(|(index, child)| json!({
-                "index":index,"kind":child.kind,"name":name_for(DeviceKind::Midi, child.kind).unwrap_or_default(),
-                "bypassed":child.bypassed
-            })).collect::<Vec<_>>()
-        })).collect::<Vec<_>>();
-        return Ok(
-            json!({"mode":if rack.mode == 2 { "select" } else { "parallel" },
-            "selector":(rack.selector * 127.0).round_ties_even() as i32,"merge":rack.merge,"thru":rack.thru,"chains":chains}),
-        );
+    Ok(view.format(Some(&layout)))
+}
+
+#[derive(Clone, Copy)]
+pub enum RackLayoutView {
+    Instrument,
+    Effect,
+    Midi,
+}
+
+impl RackLayoutView {
+    pub fn format(self, layout: Option<&RackLayout>) -> Value {
+        let Some(rack) = layout else {
+            return match self {
+                Self::Instrument => json!({"volume":1.,"chains":[],"mono":false,"glide":0.}),
+                Self::Effect => {
+                    json!({"mode":0,"modeName":"parallel","dryWet":1.,"volume":1.,"chainSelect":0.,"chains":[]})
+                }
+                Self::Midi => {
+                    json!({"mode":"parallel","selector":0,"merge":false,"thru":false,"chains":[]})
+                }
+            };
+        };
+        if matches!(self, Self::Midi) {
+            let chains = rack.chains.iter().enumerate().map(|(index, chain)| json!({
+                "index":index,"name":chain.name,"mute":chain.mute,"solo":chain.solo,
+                "keyLo":chain.key[0],"keyHi":chain.key[1],"velLo":chain.velocity[0],"velHi":chain.velocity[1],
+                "selLo":chain.select[0],"selHi":chain.select[1],"transpose":chain.transpose,"velScale":chain.velocity_scale,
+                "devices":chain.midi_devices.iter().enumerate().map(|(index, child)| json!({
+                    "index":index,"kind":child.kind,"name":name_for(DeviceKind::Midi, child.kind).unwrap_or_default(),
+                    "bypassed":child.bypassed
+                })).collect::<Vec<_>>()
+            })).collect::<Vec<_>>();
+            return json!({"mode":if rack.mode == 2 { "select" } else { "parallel" },
+                "selector":(rack.selector * 127.0).round_ties_even() as i32,"merge":rack.merge,"thru":rack.thru,"chains":chains});
+        }
+        let chains = rack
+            .chains
+            .iter()
+            .enumerate()
+            .map(|(index, chain)| {
+                let name = match chain.instrument_kind {
+                    3 => "Nota Instrument Rack",
+                    4 => "Nota Drum Rack",
+                    kind => INSTRUMENT_NAMES
+                        .get(kind as usize)
+                        .copied()
+                        .unwrap_or_default(),
+                };
+                let mut entry = json!({
+                    "index":index,"instrumentKind":chain.instrument_kind,"instrumentName":name,
+                    "triggerNote":chain.trigger,"gain":chain.gain,"pan":chain.pan,"mute":chain.mute,
+                    "solo":chain.solo,"deviceCount":chain.audio_count
+                });
+                if matches!(self, Self::Instrument) {
+                    entry["name"] = json!(chain.name);
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
+        match self {
+            Self::Effect => {
+                let mode = match rack.mode {
+                    1 => "series",
+                    2 => "select",
+                    _ => "parallel",
+                };
+                json!({"mode":rack.mode,"modeName":mode,"dryWet":rack.dry_wet,"volume":rack.volume,
+                    "chainSelect":rack.selector,"chains":chains})
+            }
+            Self::Instrument => {
+                json!({"volume":rack.volume,"chains":chains,"mono":rack.mono,"glide":rack.glide})
+            }
+            Self::Midi => unreachable!(),
+        }
     }
-    let chains = rack.chains.iter().enumerate().map(|(index, chain)| {
-        let mut entry = json!({
-            "index":index,"instrumentKind":chain.instrument_kind(),"instrumentName":name_for(DeviceKind::Instrument, chain.instrument.kind).unwrap_or_default(),
-            "triggerNote":chain.trigger,"gain":chain.gain,"pan":chain.pan,"mute":chain.mute,
-            "solo":chain.solo,"deviceCount":chain.effects.len()
-        });
-        if name == "get_rack" { entry["name"] = json!(chain.name); }
-        entry
-    }).collect::<Vec<_>>();
-    if name == "get_effect_rack" {
-        return Ok(
-            json!({"mode":rack.mode,"modeName":mode,"dryWet":rack.dry_wet,"volume":rack.volume,
-            "chainSelect":rack.selector,"chains":chains}),
-        );
-    }
-    Ok(json!({"volume":rack.volume,"chains":chains,"mono":rack.mono,"glide":rack.glide}))
 }
 
 pub(super) fn kinds(name: &str) -> Result<Value, String> {
@@ -961,7 +1006,11 @@ pub(super) fn edit(
 }
 
 fn sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let (_, track) = track_at(session, args)?;
+    let track = if args["trackId"].as_u64() == Some(0) {
+        &session.document().manifest()["master"]
+    } else {
+        track_at(session, args)?.1
+    };
     let device = items(&track["devices"])
         .get(index(args, "deviceIndex")?)
         .ok_or("Unknown audio effect")?;
@@ -1049,16 +1098,7 @@ fn instrument_sidechain_edit(
                 .map_err(|_| "Invalid source track id")?,
         )
     };
-    let part = if args["sourcePart"].is_null() || args["sourcePart"] == -1 {
-        None
-    } else {
-        Some(
-            args["sourcePart"]
-                .as_u64()
-                .and_then(|part| u8::try_from(part).ok())
-                .ok_or("Invalid sidechain source part")?,
-        )
-    };
+    let part = sidechain_part(args)?;
     session
         .apply(
             stamp,
@@ -1195,26 +1235,28 @@ fn list_sidechain_sources(session: &ProjectSession) -> Result<Value, String> {
         "routesFree":SIDECHAIN_ROUTE_CAPACITY.saturating_sub(keys.len()),"sources":sources}))
 }
 
+fn sidechain_part(args: &Value) -> Result<Option<u8>, String> {
+    Ok(
+        if args["sourcePart"].is_null() || args["sourcePart"] == -1 {
+            None
+        } else {
+            Some(
+                args["sourcePart"]
+                    .as_u64()
+                    .and_then(|part| u8::try_from(part).ok())
+                    .ok_or("Invalid sidechain source part")?,
+            )
+        },
+    )
+}
+
 fn sidechain_edit(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    if !args["tapPre"].is_null()
-        || !args["gainDb"].is_null()
-        || (!args["sourcePart"].is_null() && args["sourcePart"] != -1)
-    {
-        return Err("This tool can change the whole-track source only".into());
-    }
-    let (track, node) = track_at(session, args)?;
+    let (track, _) = track_at(session, args)?;
     let index = index(args, "deviceIndex")?;
-    let device = session
-        .device_id(track, DeviceKind::Audio, index)
-        .ok_or("Unknown audio effect")?;
-    let node = &node["devices"][index];
-    if !node["pluginId"].is_null() {
-        return Err("Hosted plug-in sidechain control requires the host".into());
-    }
     let source = if args["sourceTrackId"] == -1 {
         None
     } else {
@@ -1223,21 +1265,23 @@ fn sidechain_edit(
                 .map_err(|_| "Invalid source track id")?,
         )
     };
-    let mut edits = Vec::new();
-    if node["sidechainPart"]
-        .as_i64()
-        .is_some_and(|part| part != -1)
-        && source
-            .and_then(|source| session.track_index(source))
-            .is_some_and(|index| node["sidechainSource"] == index)
-    {
-        edits.push(Command::SetDeviceSidechain {
-            device,
-            source: None,
-        });
-    }
-    edits.push(Command::SetDeviceSidechain { device, source });
-    session.apply(stamp, &edits).map_err(session_error)?;
+    let tap_pre =
+        serde_json::from_value(args["tapPre"].clone()).map_err(|_| "Invalid sidechain tap")?;
+    let gain_db =
+        serde_json::from_value(args["gainDb"].clone()).map_err(|_| "Invalid sidechain gain")?;
+    session
+        .apply(
+            stamp,
+            &[Command::SetTrackSidechain {
+                track,
+                device_index: Some(index),
+                source,
+                part: sidechain_part(args)?,
+                tap_pre,
+                gain_db,
+            }],
+        )
+        .map_err(session_error)?;
     Ok(Value::Null)
 }
 
@@ -1268,4 +1312,52 @@ fn device_lists_read_the_master_audio_chain_and_reject_unknown_tracks() {
         assert!(read("list_devices", id.clone()).is_err());
         assert!(read("list_midi_fx", id).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn device_sidechain_tool_updates_part_tap_and_gain_atomically() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":0,"devices":[{"builtinKind":1,"sidechainMix":0.5},{"builtinKind":10}]},
+        {"type":1,"name":"Rhythm","instrument":{"kind":12}},
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let target = session.track_id(0).unwrap();
+    let source = session.track_id(1).unwrap();
+    let mut args = json!({"trackId":target,"deviceIndex":0,"sourceTrackId":source,
+        "sourcePart":2,"tapPre":true,"gainDb":30.0});
+    let stamp = session.stamp();
+    sidechain_edit(&args, &mut session, stamp).unwrap();
+    assert_eq!(
+        sidechain_read(&args, &session).unwrap(),
+        json!({
+            "accepts":true,"sourceTrackId":source,"sourcePart":2,"sourceName":"Rhythm · 3 Clap",
+            "tapPre":true,"gainDb":24.0,"mix":0.5
+        })
+    );
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    for rejected in [
+        json!({"trackId":target,"deviceIndex":0,"sourceTrackId":source,"sourcePart":8,"gainDb":-2}),
+        json!({"trackId":target,"deviceIndex":0,"sourceTrackId":source,"tapPre":1}),
+        json!({"trackId":target,"deviceIndex":1,"sourceTrackId":source,"sourcePart":0}),
+        json!({"trackId":target,"deviceIndex":0,"sourceTrackId":-1,"sourcePart":0}),
+    ] {
+        assert!(sidechain_edit(&rejected, &mut session, stamp).is_err());
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+    }
+    for optional in ["sourcePart", "tapPre", "gainDb"] {
+        args.as_object_mut().unwrap().remove(optional);
+    }
+    sidechain_edit(&args, &mut session, stamp).unwrap();
+    assert_eq!(
+        sidechain_read(&args, &session).unwrap(),
+        json!({
+            "accepts":true,"sourceTrackId":source,"sourcePart":-1,"sourceName":"Rhythm",
+            "tapPre":true,"gainDb":24.0,"mix":0.5
+        })
+    );
 }

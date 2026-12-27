@@ -480,10 +480,11 @@ fn listeners_cannot_stage_track_creation_even_with_keep() {
         .prepare_event(&host, &session, "bar", json!({"beat": 4, "bar": 1}))
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        host.execute(run, listener.cancellation()),
-        Err(ScriptError::Rejected(_))
-    ));
+    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    assert!(
+        matches!(result, Err(ScriptError::Rejected(_))),
+        "{result:?}"
+    );
     assert!(listener.preview(&session).is_none());
     assert!(!session.can_undo());
 }

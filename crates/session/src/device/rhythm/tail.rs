@@ -15,9 +15,10 @@ use super::{MACRO_START, RhythmMacroDestination, VOICES, invalid_state};
 
 pub(super) const FX_LIMIT: usize = 8;
 const MAP_RECORD: usize = 28;
+const MAX_SCRIPT_FX_VALUES: usize = 2048;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RhythmFx {
     pub kind: u32,
     pub bypassed: bool,
@@ -82,6 +83,14 @@ impl Fx<'_> {
             }
         }
         values
+    }
+
+    fn projection(&self) -> RhythmFx {
+        RhythmFx {
+            kind: self.kind(),
+            bypassed: self.bypassed(),
+            parameters: self.values(),
+        }
     }
 
     fn verify_rendering(&self) -> Result<(), SessionError> {
@@ -266,29 +275,34 @@ impl<'a> Tail<'a> {
     }
 
     pub(super) fn voice(&self, voice: usize) -> Vec<RhythmFx> {
-        self.effects[voice]
-            .iter()
-            .map(|effect| RhythmFx {
-                kind: effect.kind(),
-                bypassed: effect.bypassed(),
-                parameters: effect.values(),
-            })
-            .collect()
+        self.effects[voice].iter().map(Fx::projection).collect()
     }
 
-    pub(super) fn script_fx_kinds(&self) -> Result<[Vec<u32>; VOICES], SessionError> {
-        let mut kinds = std::array::from_fn(|_| Vec::new());
-        for (row, chain) in kinds.iter_mut().zip(&self.effects) {
+    pub(super) fn script_fx(&self) -> Result<[Vec<RhythmFx>; VOICES], SessionError> {
+        let mut voices = std::array::from_fn(|_| Vec::new());
+        for (voice, chain) in voices.iter_mut().zip(&self.effects) {
             for effect in chain {
                 if !effect.state.is_empty() || builtin_parameters(effect.kind()).is_none() {
                     return Err(SessionError::InvalidEdit(
                         "Rhythm has an unsupported insert for scripts",
                     ));
                 }
-                row.push(effect.kind());
+                voice.push(effect.projection());
             }
         }
-        Ok(kinds)
+        if voices
+            .iter()
+            .flatten()
+            .map(|fx| fx.parameters.len())
+            .sum::<usize>()
+            > MAX_SCRIPT_FX_VALUES
+        {
+            // Keep kinds for planning edits when the saved values exceed the worker snapshot budget.
+            for effect in voices.iter_mut().flatten() {
+                effect.parameters = Vec::new();
+            }
+        }
+        Ok(voices)
     }
 
     pub(super) fn macros(&self, parameters: &[f32]) -> Result<Vec<RhythmMacro>, SessionError> {

@@ -140,6 +140,15 @@ impl RhythmTrack {
         })
     }
 
+    fn check_control_access(&self) -> Result<(), &'static str> {
+        if self.raw_parameters_edited {
+            return Err(
+                "Rhythm control access needs a new script run after instrument parameter edits",
+            );
+        }
+        Ok(())
+    }
+
     fn current(&self) -> Result<usize, &'static str> {
         if self.raw_parameters_edited {
             return Err(
@@ -226,6 +235,21 @@ impl ProjectView {
         self.rhythm_track(id)?.query(bank)
     }
 
+    #[cfg(feature = "worker")]
+    pub(crate) fn rhythm_control_read(
+        &mut self,
+        id: u32,
+        query: ndms_mcp::ScriptRhythmControlQuery,
+    ) -> Result<serde_json::Value, String> {
+        let track = self.rhythm_track(id)?;
+        track.check_control_access()?;
+        let controls = track
+            .controls
+            .as_ref()
+            .ok_or("Rhythm controls are unavailable within the script snapshot limit")?;
+        query.read(controls)
+    }
+
     pub(crate) fn stage_rhythm(&mut self, id: u32, edit: &RhythmEdit) -> Result<(), &'static str> {
         self.rhythm_track(id)?.stage(edit)
     }
@@ -241,11 +265,7 @@ impl ProjectView {
         edit: &RhythmEdit,
     ) -> Result<serde_json::Value, &'static str> {
         let track = self.rhythm_track(id)?;
-        if track.raw_parameters_edited {
-            return Err(
-                "Rhythm control access needs a new script run after instrument parameter edits",
-            );
-        }
+        track.check_control_access()?;
         let controls = track
             .controls
             .as_mut()

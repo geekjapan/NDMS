@@ -234,6 +234,15 @@ fn stage_edit<'js>(
     if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
     }
+    state.project.sidechains.observe_edit(&edit);
+    if let Some(change) =
+        crate::sidechains::Change::from_edit(&edit).map_err(|reason| state.reject(&ctx, reason))?
+    {
+        crate::sidechains::Sidechains::stage(&mut state.project, change)
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return Ok(Value::new_null(ctx));
+    }
     if let Some((id, change)) =
         InputChange::from_edit(&edit).map_err(|reason| state.reject(&ctx, reason))?
     {
@@ -281,6 +290,14 @@ fn stage_edit<'js>(
         state.edits.push(edit);
         return id.into_js(&ctx);
     }
+    if edit
+        .sample_root(&state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+        .is_some()
+    {
+        state.edits.push(edit);
+        return true.into_js(&ctx);
+    }
     if let Edit::SetDeviceParams { device, raw } = &mut edit {
         let result = state
             .project
@@ -289,6 +306,11 @@ fn stage_edit<'js>(
                 state.rejected = Some("invalid built-in device parameter edit");
                 Exception::throw_type(&ctx, &reason)
             })?;
+        state
+            .project
+            .sidechains
+            .device_parameters(*device, raw)
+            .map_err(|reason| state.reject(&ctx, reason))?;
         state.edits.push(edit);
         return ctx.json_parse(serialize(&result)?);
     }
@@ -311,6 +333,7 @@ fn stage_edit<'js>(
             .project
             .stage_device_edit(track_id, action)
             .map_err(|reason| state.reject(&ctx, reason))?;
+        state.project.sidechains.device_edit(track_id, action);
         state.edits.push(edit);
         return ctx.json_parse(serialize(&result)?);
     }
@@ -335,6 +358,13 @@ fn stage_edit<'js>(
         return ctx.json_parse(serialize(&result)?);
     }
     if let Some((_, reply)) = edit
+        .stage_insert_macros(&mut state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&reply)?);
+    }
+    if let Some((_, reply)) = edit
         .stage_effect_rack(&mut state.project)
         .map_err(|reason| state.reject(&ctx, reason))?
     {
@@ -350,6 +380,13 @@ fn stage_edit<'js>(
         }
         return ctx.json_parse(serialize(&reply)?);
     }
+    if let Some((_, reply)) = edit
+        .stage_instrument_macros(&mut state.project)
+        .map_err(|reason| state.reject(&ctx, reason))?
+    {
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&reply)?);
+    }
     if let Some((_, _, reply)) = edit
         .stage_rack_chain(&mut state.project)
         .map_err(|reason| state.reject(&ctx, reason))?
@@ -358,7 +395,7 @@ fn stage_edit<'js>(
         return ctx.json_parse(serialize(&reply)?);
     }
     if edit
-        .rack_edit(&state.project)
+        .stage_track_rack(&mut state.project)
         .map_err(|reason| state.reject(&ctx, reason))?
         .is_some()
     {
@@ -400,7 +437,19 @@ fn install_bridge<'js>(
                     .borrow_mut()
                     .reject(&ctx, "expected an arguments object"));
             }
-            let arguments = if crate::rhythm::is_control(&operation) {
+            let arguments = if crate::rhythm::is_control(&operation)
+                || matches!(
+                    operation.as_str(),
+                    "set_midi_rack_macro"
+                        | "set_midi_rack_mapping"
+                        | "add_midi_rack_mapping"
+                        | "add_macro_mapping"
+                        | "add_effect_rack_mapping"
+                        | "set_mapping_range"
+                        | "set_macro_curve"
+                        | "set_device_sidechain"
+                        | "set_instrument_sidechain"
+                ) {
                 ctx.json_stringify_replacer(value, check_number)
                     .and_then(|value| value.map(|value| value.to_string()).transpose())
                     .map(Option::unwrap_or_default)
@@ -645,6 +694,40 @@ fn install_bridge<'js>(
     })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
     let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))?;
+    let read_insert_macros = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, operation: String, args: Value<'js>| {
+            let encoded = encoded_json(&ctx, args)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "rack arguments exceed their size limit",
+                ));
+            }
+            let result =
+                crate::insert_macros::read(&mut state.borrow_mut().project, &operation, &encoded)
+                    .map_err(|reason| Exception::throw_type(&ctx, reason))?;
+            ctx.json_parse(serialize(&result)?)
+        }
+    })?;
+    let get_instrument_macros = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>, mappings: bool| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "rack arguments exceed their size limit",
+                ));
+            }
+            let query: crate::instrument_macros::MacroQuery = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "expected trackId"))?;
+            let result = query
+                .read(&state.borrow().project, mappings)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&result)?)
+        }
+    })?;
     let list_rack_chain_midi_fx = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -661,6 +744,21 @@ fn install_bridge<'js>(
                 .list_midi(&state.borrow().project)
                 .map_err(|reason| Exception::throw_range(&ctx, reason))?;
             ctx.json_parse(serialize(&result)?)
+        }
+    })?;
+    let get_rack_layout = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "rack arguments exceed their size limit",
+                ));
+            }
+            let view = crate::rack_reads::query(&state.borrow().project, &name, encoded.as_bytes())
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&view)?)
         }
     })?;
     let get_tracks = Function::new(ctx.clone(), {
@@ -746,7 +844,7 @@ fn install_bridge<'js>(
     })?;
     let get_rhythm = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>, value: Value<'js>| {
+        move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
@@ -756,13 +854,17 @@ fn install_bridge<'js>(
             }
             let args = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid Rhythm query arguments"))?;
-            let (id, bank) = ndms_mcp::bind_script_rhythm_pattern(args)
-                .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
-            let result = state
-                .borrow_mut()
-                .project
-                .rhythm_pattern(id, bank)
-                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            let mut state = state.borrow_mut();
+            let result = if operation == "get_rhythm" {
+                let (id, bank) = ndms_mcp::bind_script_rhythm_pattern(args)
+                    .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+                state.project.rhythm_pattern(id, bank).map_err(String::from)
+            } else {
+                let (id, query) = ndms_mcp::ScriptRhythmControlQuery::bind(&operation, args)
+                    .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+                state.project.rhythm_control_read(id, query)
+            }
+            .map_err(|reason| Exception::throw_range(&ctx, &reason))?;
             ctx.json_parse(serialize(&result)?)
         }
     })?;
@@ -983,6 +1085,24 @@ fn install_bridge<'js>(
             ctx.json_parse(serialize(&value)?)
         }
     })?;
+    let get_sidechain = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "sidechain read arguments are too large",
+                ));
+            }
+            let args = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "invalid sidechain read arguments"))?;
+            let result =
+                crate::sidechains::Sidechains::query(&state.borrow().project, &operation, args)
+                    .map_err(|reason| Exception::throw_type(&ctx, reason))?;
+            ctx.json_parse(serialize(&result)?)
+        }
+    })?;
     let definition = Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| {
         let mut tool = crate::wire::operation_fields(&name)
             .and_then(|_| ndms_mcp::Toolsets::default().definition(&name))
@@ -1043,7 +1163,10 @@ fn install_bridge<'js>(
     commands.set("definition", definition)?;
     commands.set("stage", stage)?;
     commands.set("getTracks", get_tracks)?;
+    commands.set("getInstrumentMacros", get_instrument_macros)?;
     commands.set("listRackChainMidiFx", list_rack_chain_midi_fx)?;
+    commands.set("getRackLayout", get_rack_layout)?;
+    commands.set("readInsertMacros", read_insert_macros)?;
     commands.set("getAutomation", get_automation)?;
     commands.set("getTransport", get_transport)?;
     commands.set("getSend", get_send)?;
@@ -1053,6 +1176,7 @@ fn install_bridge<'js>(
     commands.set("getSections", get_sections)?;
     commands.set("getTrackFlag", get_track_flag)?;
     commands.set("getTrackInput", get_track_input)?;
+    commands.set("getSidechain", get_sidechain)?;
     commands.set("getDeviceList", get_device_list)?;
     commands.set("getDeviceParameters", get_device_parameters)?;
     commands.set("getTwinPattern", get_twin_pattern)?;

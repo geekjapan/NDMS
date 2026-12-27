@@ -269,8 +269,16 @@ impl<'a> Graph<'a> {
                     if self.block(event)?.kind != "event.run" {
                         let issue = match operation {
                             _ if rhythm_edit => Some("Rhythm edits require an On run block"),
+                            "set_device_sidechain" | "set_instrument_sidechain" => {
+                                Some("sidechain edits require an On run block")
+                            }
                             _ if destructive => Some("destructive edits require an On run block"),
-                            _ if operation.contains("_midi_rack_") => {
+                            _ if operation.contains("_midi_rack_")
+                                && !matches!(
+                                    operation,
+                                    "get_midi_rack_macros" | "list_midi_rack_mappings"
+                                ) =>
+                            {
                                 Some("MIDI rack edits require an On run block")
                             }
                             "add_audio_track"
@@ -289,7 +297,15 @@ impl<'a> Graph<'a> {
                             | "set_track_midi_input"
                             | "set_track_monitor"
                             | "set_track_arm" => Some("track input edits require an On run block"),
-                            "set_chain_mix"
+                            "set_sampler_root" | "set_grain_root" => {
+                                Some("sample root edits require an On run block")
+                            }
+                            "set_macro"
+                            | "set_macro_name"
+                            | "set_macro_curve"
+                            | "add_macro_mapping"
+                            | "set_mapping_range"
+                            | "set_chain_mix"
                             | "add_rack_chain"
                             | "duplicate_rack_chain"
                             | "set_chain_instrument"
@@ -309,7 +325,9 @@ impl<'a> Graph<'a> {
                             | "set_effect_rack_volume"
                             | "add_effect_rack_chain"
                             | "duplicate_effect_rack_chain"
-                            | "set_effect_rack_chain_instrument" => {
+                            | "set_effect_rack_chain_instrument"
+                            | "set_effect_rack_macro"
+                            | "add_effect_rack_mapping" => {
                                 Some("rack edits require an On run block")
                             }
                             "set_pad_choke" | "set_pad_tune" | "set_pad_decay"
@@ -345,6 +363,11 @@ impl<'a> Graph<'a> {
                             if matches!(
                                 (operation, *field),
                                 ("get_rhythm", "bank")
+                                    | (
+                                        "set_device_sidechain" | "set_instrument_sidechain",
+                                        "sourcePart"
+                                    )
+                                    | ("set_device_sidechain", "tapPre" | "gainDb")
                                     | ("set_track_midi_input", "uid" | "channel" | "inputs")
                                     | ("set_rhythm_step", "velocity" | "accent")
                                     | ("get_twin_pattern", "pattern")
@@ -363,6 +386,15 @@ impl<'a> Graph<'a> {
                                         "keyLo" | "keyHi" | "velLo" | "velHi" | "selLo" | "selHi"
                                     )
                                     | ("set_midi_rack_output", "merge" | "thru")
+                                    | ("set_midi_rack_macro", "name" | "value")
+                                    | ("add_midi_rack_mapping", "min" | "max")
+                                    | ("set_midi_rack_mapping", "min" | "max" | "curve")
+                                    | ("get_rack", "nestedChain")
+                                    | ("set_macro_curve" | "set_mapping_range", "deviceIndex")
+                                    | (
+                                        "add_macro_mapping" | "add_effect_rack_mapping",
+                                        "rangeMin" | "rangeMax"
+                                    )
                                     | ("copy_session_slot", "move")
                                     | ("set_session_slot_take_length", "bars" | "beats")
                                     | (

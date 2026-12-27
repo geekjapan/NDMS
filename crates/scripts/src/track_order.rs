@@ -101,6 +101,12 @@ impl TrackOrder {
             };
         };
         let track = project.tracks[index].id;
+        let return_slot = (project.tracks[index].kind == "return").then(|| {
+            project.tracks[..index]
+                .iter()
+                .filter(|track| track.kind == "return")
+                .count()
+        });
         let result = match *edit {
             Edit::MoveTrack { to_index, .. } => {
                 let to = (to_index.max(0) as usize).min(project.tracks.len() - 1);
@@ -162,11 +168,13 @@ impl TrackOrder {
         };
         let removed = (!matches!(result, Self::Move { .. })).then_some(track);
         if let Some(id) = removed {
+            project.sidechains.remove_track(id, return_slot);
             for track in &mut project.tracks {
                 track.inputs.remove_source(id);
             }
             project.racks.remove(&id);
             project.rack_chains.remove(&id);
+            project.rack_layouts.remove(&id);
             project.rhythms.remove(&id);
             project.twins.remove(&id);
         }

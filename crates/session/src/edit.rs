@@ -554,6 +554,7 @@ impl<'a> Candidate<'a> {
             | SetBuiltinDeviceParameters { .. }
             | SetDeviceParameter { .. }
             | SetDeviceBypass { .. }
+            | SetTrackSidechain { .. }
             | SetDeviceSidechain { .. }
             | SetInstrumentSidechain { .. }
             | EditRhythm { .. }

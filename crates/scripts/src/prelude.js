@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
@@ -40,6 +40,9 @@
   nota.get_track_midi_input = args => getTrackInput('get_track_midi_input', args);
   nota.get_track_monitor = args => getTrackInput('get_track_monitor', args);
   nota.get_record_input = args => getTrackInput('get_record_input', args);
+  nota.get_device_sidechain = args => getSidechain('get_device_sidechain', args);
+  nota.get_instrument_sidechain = args => getSidechain('get_instrument_sidechain', args);
+  nota.list_sidechain_sources = args => getSidechain('list_sidechain_sources', args ?? {});
   nota.list_returns = () => {
     const returns = [];
     const tracks = getTracks();
@@ -65,9 +68,20 @@
   nota.describe_device = args => getDeviceParameters('describe_device', args);
   nota.get_device_state = args => getDeviceParameters('get_device_state', args);
   nota.get_twin_pattern = getTwinPattern;
-  nota.get_rhythm = getRhythm;
+  nota.get_rhythm = args => getRhythm('get_rhythm', args);
+  nota.get_rhythm_macros = args => getRhythm('get_rhythm_macros', args);
+  nota.get_rhythm_voice_fx = args => getRhythm('get_rhythm_voice_fx', args);
   nota.list_midi_fx = args => getDeviceList(args, true);
   nota.list_rack_chain_midi_fx = listRackChainMidiFx;
+  nota.get_rack = args => getRackLayout('get_rack', args);
+  nota.get_effect_rack = args => getRackLayout('get_effect_rack', args);
+  nota.get_midi_rack = args => getRackLayout('get_midi_rack', args);
+  nota.get_effect_rack_macros = args => readInsertMacros('get_effect_rack_macros', args);
+  nota.list_effect_rack_mappings = args => readInsertMacros('list_effect_rack_mappings', args);
+  nota.get_midi_rack_macros = args => readInsertMacros('get_midi_rack_macros', args);
+  nota.list_midi_rack_mappings = args => readInsertMacros('list_midi_rack_mappings', args);
+  nota.get_macros = args => getInstrumentMacros(args, false);
+  nota.list_macro_mappings = args => getInstrumentMacros(args, true);
   nota.list_instrument_kinds = args => reference('list_instrument_kinds', args ?? {});
   nota.list_factory_presets = args => reference('list_factory_presets', args ?? {});
   nota.list_drum_kits = args => reference('list_drum_kits', args ?? {});

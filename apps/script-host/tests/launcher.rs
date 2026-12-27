@@ -318,10 +318,11 @@ fn listeners_can_inspect_authored_slots_but_cannot_clear_them() {
         .prepare_event(&host, &session, "bar", json!({"bar":1}))
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        host.execute(run, listener.cancellation()),
-        Err(ScriptError::Rejected(_))
-    ));
+    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    assert!(
+        matches!(result, Err(ScriptError::Rejected(_))),
+        "{result:?}"
+    );
     listener.stop();
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());

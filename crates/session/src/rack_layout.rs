@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Rack readback fields adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_racks::Chain;
+use serde::{Deserialize, Serialize};
+
+pub use ndms_racks::{
+    RackKind, RackState,
+    grouping::{DRUM_BASE, MIDI_BASE},
+};
+
+/// A detached rack layout containing only readback metadata.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RackLayout {
+    pub volume: f32,
+    pub mono: bool,
+    pub glide: f32,
+    pub mode: i32,
+    pub dry_wet: f32,
+    pub selector: f32,
+    pub merge: bool,
+    pub thru: bool,
+    pub chains: Vec<ChainLayout>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainLayout {
+    pub name: String,
+    pub instrument_kind: i32,
+    pub nested_drum: Option<Box<RackLayout>>,
+    pub trigger: i32,
+    pub gain: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub audio_count: usize,
+    pub key: [i32; 2],
+    pub velocity: [i32; 2],
+    pub select: [i32; 2],
+    pub transpose: i32,
+    pub velocity_scale: f32,
+    pub midi_devices: Vec<MidiDeviceLayout>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiDeviceLayout {
+    pub kind: i32,
+    pub bypassed: bool,
+}
+
+impl From<&RackState> for RackLayout {
+    fn from(rack: &RackState) -> Self {
+        Self {
+            volume: rack.volume,
+            mono: rack.kind == RackKind::Instrument && rack.mono,
+            glide: if rack.kind == RackKind::Instrument {
+                rack.glide
+            } else {
+                0.
+            },
+            mode: rack.mode,
+            dry_wet: rack.dry_wet,
+            selector: rack.selector,
+            merge: rack.merge,
+            thru: rack.thru,
+            chains: rack.chains.iter().map(ChainLayout::from).collect(),
+        }
+    }
+}
+
+impl From<&Chain> for ChainLayout {
+    fn from(chain: &Chain) -> Self {
+        Self {
+            name: chain.name.clone(),
+            instrument_kind: chain.instrument_kind(),
+            nested_drum: chain
+                .instrument
+                .payload
+                .rack()
+                .filter(|rack| chain.instrument.kind == 4 && rack.kind == RackKind::Drum)
+                .map(|rack| Box::new(RackLayout::from(rack))),
+            trigger: chain.trigger,
+            gain: chain.gain,
+            pan: chain.pan,
+            mute: chain.mute,
+            solo: chain.solo,
+            audio_count: chain.effects.len(),
+            key: chain.key,
+            velocity: chain.velocity,
+            select: chain.select,
+            transpose: chain.transpose,
+            velocity_scale: chain.velocity_scale,
+            midi_devices: chain
+                .midi
+                .iter()
+                .map(|device| MidiDeviceLayout {
+                    kind: device.kind,
+                    bypassed: device.bypassed,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Default for ChainLayout {
+    fn default() -> Self {
+        Self::from(&Chain::default())
+    }
+}
+
+impl RackLayout {
+    pub fn empty(kind: RackKind) -> Self {
+        Self::from(&RackState::empty(kind))
+    }
+
+    pub fn nested(&self, chain: usize) -> Option<&Self> {
+        self.chains.get(chain)?.nested_drum.as_deref()
+    }
+
+    pub fn apply_macro_target(&mut self, chain: i32, device: i32, parameter: i32, value: f32) {
+        match (device, parameter) {
+            (-3, 0) => self.selector = value.clamp(0., 1.),
+            (-2, 0 | 1) => {
+                if let Some(chain) = self.chains.get_mut(chain as usize) {
+                    if parameter == 0 {
+                        chain.gain = value.clamp(0., 4.);
+                    } else {
+                        chain.pan = value.clamp(-1., 1.);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}

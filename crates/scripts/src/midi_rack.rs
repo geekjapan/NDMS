@@ -278,6 +278,13 @@ impl Edit {
             }
             _ => unreachable!("operation classified as MIDI rack edit"),
         };
+        if let Some(controls) = &mut rack.controls {
+            controls.stage_structure(&edit)?;
+        }
+        crate::rack_reads::stage(rack.layout.as_mut(), MIDI, &edit);
+        if let Some(rename) = &staged.edits[1] {
+            crate::rack_reads::stage(rack.layout.as_mut(), MIDI, rename);
+        }
         project.automation.after_rack_edit(track_id, &edit);
         staged.edits[0] = Some(edit);
         Ok(Some((staged, reply)))

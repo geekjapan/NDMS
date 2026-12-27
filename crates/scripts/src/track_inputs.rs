@@ -68,6 +68,13 @@ impl TrackInputs {
         }
     }
 
+    pub(crate) fn sidechain_source(&self) -> Option<u32> {
+        match self.source {
+            RecordSource::Track(id) if self.monitor || self.armed => Some(id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn remove_source(&mut self, id: u32) {
         if matches!(self.source, RecordSource::Track(source) if source == id) {
             self.source = RecordSource::Hardware;

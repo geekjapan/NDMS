@@ -193,6 +193,22 @@ impl DeviceKind {
         }
     }
 
+    pub fn builtin_sidechain(kind: i32) -> bool {
+        u32::try_from(kind)
+            .ok()
+            .and_then(ndms_effects::builtin_accepts_sidechain)
+            .unwrap_or(false)
+    }
+
+    pub fn builtin_sidechain_part(kind: i32, parameter: impl Fn(usize) -> Option<f32>) -> bool {
+        Self::builtin_sidechain(kind)
+            && ndms_effects::builtin_midi_key_mode(kind as u32, parameter).is_none()
+    }
+
+    pub fn builtin_sidechain_tap_pre(kind: i32) -> bool {
+        ndms_effects::builtin_default_sidechain_tap_pre(kind)
+    }
+
     pub fn supports_builtin_instrument(kind: u32) -> bool {
         matches!(kind, 3 | 4 | 19)
             || i32::try_from(kind).is_ok_and(|kind| {
@@ -799,6 +815,15 @@ pub enum Command {
     SetDeviceBypass {
         device: DeviceId,
         bypassed: bool,
+    },
+    /// Set a saved route at the current position in an ordered device edit batch.
+    SetTrackSidechain {
+        track: TrackId,
+        device_index: Option<usize>,
+        source: Option<TrackId>,
+        part: Option<u8>,
+        tap_pre: Option<bool>,
+        gain_db: Option<f64>,
     },
     SetDeviceSidechain {
         device: DeviceId,

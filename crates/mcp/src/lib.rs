@@ -71,13 +71,13 @@ pub use sample_load::{PreparedSampleLoad, SampleDestination, SampleLoadRequest, 
 pub use server::McpServer;
 pub use theme_validation::{ThemeDraft, theme_template};
 pub use tools::device::{
-    DeviceActionReadback, DeviceActionRequest, DeviceActionTarget, ScriptDeviceParameters,
-    name_for as builtin_device_name,
+    DeviceActionReadback, DeviceActionRequest, DeviceActionTarget, RackLayoutView,
+    ScriptDeviceParameters, name_for as builtin_device_name,
 };
 pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
 pub use tools::rhythm::{
-    bind_script_rhythm_pattern, parse_script_rhythm_control, parse_script_rhythm_edit,
-    script_rhythm_control_summary, script_rhythm_pattern_voice,
+    ScriptRhythmControlQuery, bind_script_rhythm_pattern, parse_script_rhythm_control,
+    parse_script_rhythm_edit, script_rhythm_control_summary, script_rhythm_pattern_voice,
 };
 pub use tools::twin::{
     bind_script_twin_pattern, parse_script_twin_edit,

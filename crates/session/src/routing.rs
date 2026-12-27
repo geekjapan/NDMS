@@ -462,7 +462,8 @@ pub(crate) fn validate_midi(manifest: &Value) -> Result<(), SessionError> {
     validate_dag(&edges, "internal MIDI routing has a cycle or missing track")
 }
 
-pub(crate) fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
+/// Check the saved audio routing graph without constructing a runtime.
+pub fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
     let tracks = items(&manifest["tracks"]);
     let returns = tracks
         .iter()

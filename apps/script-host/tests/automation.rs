@@ -290,10 +290,11 @@ fn published_changes_work_but_published_destruction_and_watch_edits_fail() {
                 .prepare_event(&host, &session, "beat", json!({"beat":1}))
                 .unwrap()
                 .unwrap();
-            assert!(matches!(
-                host.execute(run, watch.cancellation()),
-                Err(ScriptError::Rejected(_))
-            ));
+            let result = host.execute(run, watch.cancellation()).map(|_| ());
+            assert!(
+                matches!(result, Err(ScriptError::Rejected(_))),
+                "{result:?}"
+            );
         } else {
             let run = host
                 .prepare_published_tool(&session, &review, &inspection.tool.unwrap(), json!({}))

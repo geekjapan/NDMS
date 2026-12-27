@@ -2,10 +2,13 @@
 // Rhythm effect and macro wire shapes follow Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_effects::{ParameterInfo, builtin_parameters};
-use ndms_session::{DeviceKind, ProjectSession, RhythmEdit, RhythmFx, RhythmMacroTarget, TrackId};
+use ndms_session::{
+    DeviceKind, ProjectSession, RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroTarget,
+    ScriptRhythmControls, TrackId,
+};
 use serde_json::{Value, json};
 
-use super::{NAMES, voice_name};
+use super::{NAMES, bind_script_rhythm_args, voice_name};
 use crate::tools::{device, session_error, track_at};
 
 fn voice_fx(session: &ProjectSession, track: TrackId, voice: u8) -> Result<Vec<RhythmFx>, String> {
@@ -37,10 +40,8 @@ fn fx_row(index: usize, fx: &RhythmFx) -> Result<Value, String> {
 }
 
 fn target_row(
-    session: &ProjectSession,
-    track: TrackId,
-    voices: &mut [Option<Vec<RhythmFx>>; 8],
     target: &RhythmMacroTarget,
+    fx_kind: &mut impl FnMut(u8, usize) -> Result<Option<u32>, String>,
 ) -> Result<Value, String> {
     let parameter =
         usize::try_from(target.parameter).map_err(|_| "Invalid Rhythm macro parameter")?;
@@ -55,15 +56,9 @@ fn target_row(
     };
     let label = if target.device >= 0 {
         let address = address.ok_or("Rhythm effect mapping requires a voice")?;
-        let cached = &mut voices[usize::from(address)];
-        if cached.is_none() {
-            *cached = Some(voice_fx(session, track, address)?);
-        }
-        let fx = cached.as_deref().unwrap_or_default();
-        let fx = fx
-            .get(target.device as usize)
-            .ok_or("Unknown Rhythm macro effect")?;
-        let (name, metadata) = fx_metadata(fx.kind)?;
+        let kind =
+            fx_kind(address, target.device as usize)?.ok_or("Unknown Rhythm macro effect")?;
+        let (name, metadata) = fx_metadata(kind)?;
         let parameter = metadata
             .get(parameter)
             .ok_or("Unknown Rhythm macro effect parameter")?;
@@ -82,6 +77,62 @@ fn target_row(
     )
 }
 
+fn fx_rows(fx: &[RhythmFx]) -> Result<Value, String> {
+    fx.iter()
+        .enumerate()
+        .map(|(index, fx)| fx_row(index, fx))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
+
+fn macro_rows(
+    macros: &[RhythmMacro],
+    mut fx_kind: impl FnMut(u8, usize) -> Result<Option<u32>, String>,
+) -> Result<Value, String> {
+    macros
+        .iter()
+        .map(|entry| {
+            let targets = entry
+                .targets
+                .iter()
+                .map(|target| target_row(target, &mut fx_kind))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"index":entry.index,"name":entry.name,"value":entry.value,"targets":targets}))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
+
+pub enum ScriptRhythmControlQuery {
+    Macros,
+    VoiceFx(u8),
+}
+
+impl ScriptRhythmControlQuery {
+    pub fn bind(name: &str, mut args: Value) -> Result<(u32, Self), String> {
+        let track = bind_script_rhythm_args(name, &mut args)?;
+        let query = match name {
+            "get_rhythm_macros" => Self::Macros,
+            "get_rhythm_voice_fx" => {
+                Self::VoiceFx(voice_name(args["voice"].as_str().unwrap_or_default())?)
+            }
+            _ => return Err("Unknown Rhythm effect or macro query".into()),
+        };
+        Ok((track, query))
+    }
+
+    pub fn read(self, controls: &ScriptRhythmControls) -> Result<Value, String> {
+        match self {
+            Self::Macros => macro_rows(controls.macros(), |voice, index| {
+                Ok(controls.fx_kind(voice, index))
+            }),
+            Self::VoiceFx(voice) => fx_rows(controls.voice_fx(voice).ok_or(
+                "Rhythm voice FX values are unavailable within the script snapshot limit",
+            )?),
+        }
+    }
+}
+
 pub(in crate::tools) fn query(
     name: &str,
     args: &Value,
@@ -91,21 +142,21 @@ pub(in crate::tools) fn query(
     match name {
         "get_rhythm_voice_fx" => {
             let voice = voice_name(args["voice"].as_str().unwrap_or_default())?;
-            let fx = voice_fx(session, track, voice)?;
-            fx.iter()
-                .enumerate()
-                .map(|(index, fx)| fx_row(index, fx))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Array)
+            fx_rows(&voice_fx(session, track, voice)?)
         }
         "get_rhythm_macros" => {
             let macros = session.rhythm_macros(track).map_err(session_error)?;
-            let mut voices = std::array::from_fn(|_| None);
-            macros.iter().map(|entry| {
-                let targets = entry.targets.iter().map(|target| target_row(session, track, &mut voices, target))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(json!({"index":entry.index,"name":entry.name,"value":entry.value,"targets":targets}))
-            }).collect::<Result<Vec<_>, _>>().map(Value::Array)
+            let mut voices: [_; NAMES.len()] = std::array::from_fn(|_| None);
+            macro_rows(&macros, |voice, index| {
+                let cached = &mut voices[usize::from(voice)];
+                if cached.is_none() {
+                    *cached = Some(voice_fx(session, track, voice)?);
+                }
+                Ok(cached
+                    .as_ref()
+                    .and_then(|chain| chain.get(index))
+                    .map(|fx| fx.kind))
+            })
         }
         _ => Err("Unknown Rhythm effect or macro query".into()),
     }

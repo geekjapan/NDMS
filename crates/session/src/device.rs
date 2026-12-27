@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::edit::{Candidate, list, object, set_bool, validate_number};
+use crate::edit::{Candidate, list, object, set_bool, set_number, validate_number};
 use crate::identity::DevicePosition;
 use crate::{
     BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
@@ -73,7 +73,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         RemoveDevice { device } => {
             let position = position(edit, *device)?;
             if position.kind == DeviceKind::Instrument {
-                require_unused_flux_part(&edit.manifest, position.track)?;
+                require_unused_sidechain_part(&edit.manifest, position.track)?;
             }
             let count = edit.ids.0[position.track].devices(position.kind).len();
             let mapping = (0..count)
@@ -145,7 +145,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         SetDeviceBypass { device, bypassed } => {
             let position = position(edit, *device)?;
             if position.kind == DeviceKind::Instrument && *bypassed {
-                require_unused_flux_part(&edit.manifest, position.track)?;
+                require_unused_sidechain_part(&edit.manifest, position.track)?;
             }
             let node = get_mut(edit, position)?;
             let validate = position.kind == DeviceKind::Instrument
@@ -154,6 +154,34 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 && node["bypassed"].as_bool().unwrap_or(false) != *bypassed;
             set_bool(node, "bypassed", *bypassed)?;
             edit.validate_audio_routes |= validate;
+        }
+        SetTrackSidechain {
+            track,
+            device_index,
+            source,
+            part,
+            tap_pre,
+            gain_db,
+        } => {
+            let track = edit.track_index(*track)?;
+            let (kind, index) = device_index.map_or((DeviceKind::Instrument, 0), |index| {
+                (DeviceKind::Audio, index)
+            });
+            if edit.ids.0[track].devices(kind).get(index).is_none() {
+                return Err(SessionError::InvalidEdit("unknown sidechain device"));
+            }
+            let position = DevicePosition { track, index, kind };
+            let source = source.map(|id| edit.track_index(id)).transpose()?;
+            if kind == DeviceKind::Audio {
+                set_device_sidechain(edit, position, source, *part, *tap_pre, *gain_db)?;
+            } else {
+                if tap_pre.is_some() || gain_db.is_some() {
+                    return Err(SessionError::InvalidEdit(
+                        "instrument sidechain does not support tap or gain edits",
+                    ));
+                }
+                set_instrument_sidechain(edit, position, source, *part)?;
+            }
         }
         SetInstrumentSidechain {
             device,
@@ -165,33 +193,9 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             set_instrument_sidechain(edit, position, source, *part)?;
         }
         SetDeviceSidechain { device, source } => {
-            let pos = position(edit, *device)?;
-            let source = source.map(|track| edit.track_index(track)).transpose()?;
-            if source == Some(pos.track) || pos.kind != DeviceKind::Audio {
-                return Err(SessionError::InvalidEdit(
-                    "sidechain needs a different track and an audio effect",
-                ));
-            }
-            let effect = get_mut(edit, pos)?;
-            if source.is_some()
-                && !effect["builtinKind"]
-                    .as_u64()
-                    .and_then(|kind| u32::try_from(kind).ok())
-                    .and_then(ndms_effects::builtin_accepts_sidechain)
-                    .unwrap_or(false)
-            {
-                return Err(SessionError::InvalidEdit(
-                    "effect does not support an editable sidechain",
-                ));
-            }
-            let current = effect["sidechainSource"].as_i64().unwrap_or(-1);
-            let next = source.map_or(-1, |index| index as i64);
-            if current != next {
-                let effect = object(effect, "device")?;
-                effect.insert("sidechainSource".into(), json!(next));
-                effect.remove("sidechainPart");
-                edit.validate_audio_routes = true;
-            }
+            let position = position(edit, *device)?;
+            let source = source.map(|id| edit.track_index(id)).transpose()?;
+            set_device_sidechain(edit, position, source, None, None, None)?;
         }
         EditRhythm {
             track,
@@ -656,6 +660,21 @@ fn set_parameter(
     let code = code(node, pos.kind)?;
     let (min, max) = parameter_range(node, pos.kind, index)?;
     validate_number(value, min, max, "device parameter is outside its range")?;
+    if pos.kind == DeviceKind::Audio
+        && code == 19
+        && node["sidechainPart"].as_u64().is_some()
+        && !DeviceKind::builtin_sidechain_part(code, |control| {
+            if control == index {
+                Some(value as f32)
+            } else {
+                node["params"][control].as_f64().map(|value| value as f32)
+            }
+        })
+    {
+        return Err(SessionError::InvalidEdit(
+            "MIDI sidechain keys require a whole track",
+        ));
+    }
     if pos.kind == DeviceKind::Instrument && code != 1 {
         let old_state = read_native_state(edit, pos)?;
         let values = ndms_instruments::parameter_values(code, old_state.as_deref())?;
@@ -806,6 +825,74 @@ pub(crate) fn remap(
     Ok(())
 }
 
+fn set_device_sidechain(
+    edit: &mut Candidate<'_>,
+    position: DevicePosition,
+    source: Option<usize>,
+    part: Option<u8>,
+    tap_pre: Option<bool>,
+    gain_db: Option<f64>,
+) -> Result<(), SessionError> {
+    if source == Some(position.track) || position.kind != DeviceKind::Audio {
+        return Err(SessionError::InvalidEdit(
+            "sidechain needs a different track and an audio effect",
+        ));
+    }
+    let effect = get(edit, position);
+    let kind = code(effect, DeviceKind::Audio).ok();
+    if !effect["pluginId"].is_null()
+        || ((source.is_some() || tap_pre.is_some() || gain_db.is_some())
+            && !kind.is_some_and(DeviceKind::builtin_sidechain))
+    {
+        return Err(SessionError::InvalidEdit(
+            "effect does not support an editable sidechain",
+        ));
+    }
+    if let Some(part) = part {
+        if !kind.is_some_and(|kind| {
+            DeviceKind::builtin_sidechain_part(kind, |index| {
+                effect["params"][index].as_f64().map(|value| value as f32)
+            })
+        }) {
+            return Err(SessionError::InvalidEdit(
+                "MIDI sidechain keys require a whole track",
+            ));
+        }
+        validate_sidechain_part(edit, source, part)?;
+    }
+    if gain_db.is_some_and(|gain| !gain.is_finite()) {
+        return Err(SessionError::InvalidEdit("sidechain gain must be finite"));
+    }
+
+    let next_source = source.map_or(-1, |index| index as i64);
+    let next_part = part.map_or(-1, i64::from);
+    let route_changed = effect["sidechainSource"].as_i64().unwrap_or(-1) != next_source
+        || effect["sidechainPart"].as_i64().unwrap_or(-1) != next_part;
+    let effect = get_mut(edit, position)?;
+    if route_changed {
+        let effect = object(effect, "device")?;
+        effect.insert("sidechainSource".into(), json!(next_source));
+        if part.is_some() {
+            effect.insert("sidechainPart".into(), json!(next_part));
+        } else {
+            effect.remove("sidechainPart");
+        }
+    }
+    if let Some(pre) = tap_pre {
+        set_bool(effect, "sidechainTapPre", pre)?;
+    }
+    if let Some(gain) = gain_db {
+        set_number(effect, "sidechainGain", gain.clamp(-24., 24.), 0.)?;
+    }
+    if source.is_some() && sidechain_keys(&edit.manifest).len() > SIDECHAIN_ROUTE_CAPACITY {
+        return Err(SessionError::InvalidEdit(
+            "all sixteen sidechain routes are in use",
+        ));
+    }
+    edit.validate_audio_routes |= route_changed;
+    Ok(())
+}
+
 fn set_instrument_sidechain(
     edit: &mut Candidate<'_>,
     position: DevicePosition,
@@ -829,38 +916,7 @@ fn set_instrument_sidechain(
         ));
     }
     if let Some(part) = part {
-        let source = source.ok_or(SessionError::InvalidEdit("a part needs a source track"))?;
-        let track = &edit.manifest["tracks"][source];
-        let instrument = &track["instrument"];
-        if track["type"].as_u64() != Some(1)
-            || track["frozenState"]
-                .as_str()
-                .is_some_and(|state| !state.is_empty())
-            || instrument["bypassed"].as_bool() == Some(true)
-        {
-            return Err(SessionError::InvalidEdit(
-                "source has no playable instrument parts",
-            ));
-        }
-        let part = usize::from(part);
-        let present = match instrument["kind"].as_i64() {
-            Some(12) => part < 8,
-            Some(3 | 4) => {
-                let address = DevicePosition {
-                    track: source,
-                    kind: DeviceKind::Instrument,
-                    index: 0,
-                };
-                let state = crate::rack_edit::read_at(&edit.document, instrument, address)?;
-                part < state.chains.len()
-            }
-            _ => false,
-        };
-        if !present {
-            return Err(SessionError::InvalidEdit(
-                "unknown instrument sidechain part",
-            ));
-        }
+        validate_sidechain_part(edit, source, part)?;
     }
     let instrument = get_mut(edit, position)?;
     let next_source = source.map_or(-1, |source| source as i64);
@@ -881,18 +937,70 @@ fn set_instrument_sidechain(
     Ok(())
 }
 
-fn require_unused_flux_part(manifest: &Value, source: usize) -> Result<(), SessionError> {
-    if crate::identity::items(&manifest["tracks"])
+fn validate_sidechain_part(
+    edit: &Candidate<'_>,
+    source: Option<usize>,
+    part: u8,
+) -> Result<(), SessionError> {
+    let source = source.ok_or(SessionError::InvalidEdit("a part needs a source track"))?;
+    let track = &edit.manifest["tracks"][source];
+    let instrument = &track["instrument"];
+    if track["type"].as_u64() != Some(1)
+        || track["frozenState"]
+            .as_str()
+            .is_some_and(|state| !state.is_empty())
+        || (!instrument["pluginId"].is_null() && instrument["pluginId"] != "")
+        || instrument["bypassed"].as_bool() == Some(true)
+    {
+        return Err(SessionError::InvalidEdit(
+            "source has no playable instrument parts",
+        ));
+    }
+    let part = usize::from(part);
+    let present = match instrument["kind"].as_i64() {
+        Some(12) => part < 8,
+        Some(3 | 4) => {
+            let address = DevicePosition {
+                track: source,
+                kind: DeviceKind::Instrument,
+                index: 0,
+            };
+            let state = crate::rack_edit::read_at(&edit.document, instrument, address)?;
+            part < state.chains.len()
+        }
+        _ => false,
+    };
+    if !present {
+        return Err(SessionError::InvalidEdit(
+            "unknown instrument sidechain part",
+        ));
+    }
+    Ok(())
+}
+
+fn require_unused_sidechain_part(manifest: &Value, source: usize) -> Result<(), SessionError> {
+    let tracks = crate::identity::items(&manifest["tracks"]);
+    let uses_part = |listener: &Value| {
+        listener["sidechainSource"].as_u64() == Some(source as u64)
+            && listener["sidechainPart"].as_u64().is_some()
+    };
+    if tracks
         .iter()
         .map(|track| &track["instrument"])
-        .any(|instrument| {
-            instrument["kind"].as_i64() == Some(11)
-                && instrument["sidechainSource"].as_u64() == Some(source as u64)
-                && instrument["sidechainPart"].as_u64().is_some()
-        })
+        .any(|instrument| instrument["kind"] == 11 && uses_part(instrument))
     {
         return Err(SessionError::InvalidEdit(
             "instrument is a Flux sidechain part source",
+        ));
+    }
+    if tracks
+        .iter()
+        .chain([&manifest["master"]])
+        .flat_map(|track| crate::identity::items(&track["devices"]))
+        .any(uses_part)
+    {
+        return Err(SessionError::InvalidEdit(
+            "instrument is an effect sidechain part source",
         ));
     }
     Ok(())
@@ -900,10 +1008,20 @@ fn require_unused_flux_part(manifest: &Value, source: usize) -> Result<(), Sessi
 
 pub(crate) fn sidechain_keys(manifest: &Value) -> std::collections::BTreeSet<(usize, i64)> {
     let mut keys = std::collections::BTreeSet::new();
-    for track in crate::identity::items(&manifest["tracks"])
-        .iter()
-        .chain(std::iter::once(&manifest["master"]))
-    {
+    let tracks = crate::identity::items(&manifest["tracks"]);
+    for track in tracks {
+        if track["type"] == 0
+            && (track["monitor"] == true || track["armed"] == true)
+            && let Some(source) = track["recordInput"]
+                .as_u64()
+                .and_then(|input| input.checked_sub(2))
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|index| *index < tracks.len())
+        {
+            keys.insert((source, -1));
+        }
+    }
+    for track in tracks.iter().chain(std::iter::once(&manifest["master"])) {
         for listener in crate::identity::items(&track["devices"])
             .iter()
             .chain(std::iter::once(&track["instrument"]))

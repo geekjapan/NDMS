@@ -7,6 +7,7 @@ use ndms_racks::{Chain, MacroMapping, RackKind, RackState};
 use serde::{Deserialize, Serialize};
 
 use super::{RackEdit, SessionError, set};
+use crate::DeviceKind;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,6 +55,18 @@ pub enum RackMappingTarget {
 
 pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, SessionError> {
     let (changed, macro_index) = match *edit {
+        RackEdit::SetMacroCurve { index, curve } => {
+            if index >= rack.macro_values.len() {
+                return Err(SessionError::InvalidEdit("rack macro index outside 0..8"));
+            }
+            let mut changed = false;
+            for mapping in &mut rack.mappings {
+                if mapping.macro_index == index as i32 {
+                    changed |= set(&mut mapping.curve, curve as i32);
+                }
+            }
+            (changed, index)
+        }
         RackEdit::AddMapping {
             macro_index,
             target,
@@ -63,7 +76,7 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
             if macro_index >= rack.macro_values.len() {
                 return Err(SessionError::InvalidEdit("rack macro index outside 0..8"));
             }
-            let (min, max) = range(min, max)?;
+            let (min, max) = rack_mapping_range(min, max)?;
             let (chain, device, parameter) = target.address(rack)?;
             let changed = if let Some(existing) = rack.mappings.iter_mut().find(|entry| {
                 (entry.chain, entry.device, entry.parameter) == (chain, device, parameter)
@@ -103,7 +116,7 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
             curve,
         } => {
             let entry = rack.mappings.get_mut(index).ok_or_else(bad_mapping)?;
-            let (min, max) = range(
+            let (min, max) = rack_mapping_range(
                 min.unwrap_or(f64::from(entry.min)),
                 max.unwrap_or(f64::from(entry.max)),
             )?;
@@ -138,15 +151,12 @@ impl RackMappingTarget {
             }
             Self::Instrument { chain, parameter } => {
                 let child = &chain_at(rack, chain)?.instrument;
-                let available = if let Some(nested) = child.payload.rack() {
-                    nested.macro_values.len()
+                let supported = if let Some(nested) = child.payload.rack() {
+                    parameter < nested.macro_values.len()
                 } else {
-                    ndms_instruments::REGISTRATIONS
-                        .iter()
-                        .find(|entry| entry.kind == child.kind)
-                        .map_or(0, |part| part.parameters.len())
+                    DeviceKind::Instrument.supports_rack_mapping_parameter(child.kind, parameter)
                 };
-                if !child.plugin_id.is_empty() || parameter >= available {
+                if !child.plugin_id.is_empty() || !supported {
                     return Err(bad_mapping());
                 }
                 (chain, -1, parameter)
@@ -162,9 +172,7 @@ impl RackMappingTarget {
                     .ok_or_else(bad_mapping)?;
                 if !child.plugin_id.is_empty()
                     || child.payload.rack().is_some()
-                    || ndms_effects::builtin_parameters(child.kind as u32)
-                        .and_then(|parameters| parameters.get(parameter))
-                        .is_none_or(|info| info.flags & ParameterInfo::CONFIG != 0)
+                    || !DeviceKind::Audio.supports_rack_mapping_parameter(child.kind, parameter)
                 {
                     return Err(bad_mapping());
                 }
@@ -184,9 +192,7 @@ impl RackMappingTarget {
                     .get(slot)
                     .ok_or_else(bad_mapping)?;
                 if !child.plugin_id.is_empty()
-                    || MidiEffectKind::ALL
-                        .get(child.kind as usize)
-                        .is_none_or(|kind| kind.param(parameter).is_none())
+                    || !DeviceKind::Midi.supports_rack_mapping_parameter(child.kind, parameter)
                 {
                     return Err(bad_mapping());
                 }
@@ -210,7 +216,25 @@ fn chain_at(rack: &RackState, chain: usize) -> Result<&Chain, SessionError> {
     rack.chains.get(chain).ok_or_else(bad_mapping)
 }
 
-fn range(min: f64, max: f64) -> Result<(f32, f32), SessionError> {
+impl DeviceKind {
+    /// Whether an ordinary built-in child exposes a mappable raw parameter.
+    pub fn supports_rack_mapping_parameter(self, kind: i32, parameter: usize) -> bool {
+        match self {
+            Self::Audio => ndms_effects::builtin_parameters(kind as u32)
+                .and_then(|parameters| parameters.get(parameter))
+                .is_some_and(|info| info.flags & ParameterInfo::CONFIG == 0),
+            Self::Midi => MidiEffectKind::ALL
+                .get(kind as usize)
+                .is_some_and(|kind| kind.param(parameter).is_some()),
+            Self::Instrument => ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|entry| entry.kind == kind)
+                .is_some_and(|entry| parameter < entry.parameters.len()),
+        }
+    }
+}
+
+pub fn rack_mapping_range(min: f64, max: f64) -> Result<(f32, f32), SessionError> {
     let (min, max) = (min as f32, max as f32);
     if !(max - min).is_finite() {
         return Err(SessionError::InvalidEdit(

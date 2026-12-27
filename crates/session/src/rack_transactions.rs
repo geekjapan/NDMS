@@ -9,7 +9,7 @@ use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkO
 use serde::{Deserialize, Serialize};
 
 use crate::{DeviceId, DeviceKind, SessionError, device, edit::Candidate, rack_edit};
-pub use mapping::{RackMappingCurve, RackMappingTarget, RackMixParameter};
+pub use mapping::{RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -129,6 +129,10 @@ pub enum RackEdit {
         slot: usize,
         index: usize,
         value: f64,
+    },
+    SetMacroCurve {
+        index: usize,
+        curve: RackMappingCurve,
     },
     AddMapping {
         macro_index: usize,
@@ -250,7 +254,8 @@ pub(crate) fn apply(
         | RackEdit::SetDeviceParameter { .. } => {
             rack_edit::apply_operation(rack, &mut batch.manifest, owner, host, edit)?
         }
-        RackEdit::AddMapping { .. }
+        RackEdit::SetMacroCurve { .. }
+        | RackEdit::AddMapping { .. }
         | RackEdit::RemoveMapping { .. }
         | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
     };
@@ -266,21 +271,17 @@ fn set_macro(
     value: Option<f64>,
     name: Option<&str>,
 ) -> Result<bool, SessionError> {
-    let slot = rack
-        .macro_values
-        .get_mut(index)
-        .ok_or(SessionError::InvalidEdit("rack macro index outside 0..8"))?;
-    let value_changed = value
-        .map(unit)
-        .transpose()?
-        .is_some_and(|value| set(slot, value));
-    let mut changed = value_changed;
+    if index >= rack.macro_values.len() {
+        return Err(SessionError::InvalidEdit("rack macro index outside 0..8"));
+    }
+    let value = value.map(unit).transpose()?;
+    let mut changed = false;
     if let Some(name) = name {
         validate_name(name)?;
-        changed |= set(&mut rack.macro_names[index], name.to_owned());
+        changed = set(&mut rack.macro_names[index], name.to_owned());
     }
-    if value_changed {
-        rack.apply_macro(index, rack.macro_values[index])?;
+    if let Some(value) = value {
+        changed |= rack.apply_macro_with_changes(index, value)?;
     }
     Ok(changed)
 }

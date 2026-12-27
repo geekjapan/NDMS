@@ -327,10 +327,11 @@ fn grouping_is_a_published_patch_run_action_and_cannot_run_from_a_listener() {
         .prepare_event(&host, &session, "beat", json!({"beat":1}))
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        host.execute(run, watch.cancellation()),
-        Err(ScriptError::Rejected(_))
-    ));
+    let result = host.execute(run, watch.cancellation()).map(|_| ());
+    assert!(
+        matches!(result, Err(ScriptError::Rejected(_))),
+        "{result:?}"
+    );
     assert_eq!(session.document().manifest(), &before);
     assert!(session.can_redo());
 }

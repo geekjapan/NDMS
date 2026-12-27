@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    BANK_PARAM, FX_LIMIT, Layout, MACRO_START, PARAM_COUNT, RhythmEdit, RhythmMacro,
+    BANK_PARAM, FX_LIMIT, Layout, MACRO_START, PARAM_COUNT, RhythmEdit, RhythmFx, RhythmMacro,
     RhythmMacroDestination, RhythmMacroTarget, Tail, VOICES, check_instrument,
     check_state_reference, checked, defaults, initial_bytes, invalid_state, params, source_at,
     voice_samples,
@@ -22,7 +22,7 @@ const MAX_MAPPINGS: usize = 64;
 pub struct ScriptRhythmControls {
     parameters: Vec<f32>,
     sample_sources: [bool; VOICES],
-    fx: [Vec<u32>; VOICES],
+    fx: [Vec<RhythmFx>; VOICES],
     macros: Vec<RhythmMacro>,
 }
 
@@ -52,8 +52,23 @@ impl ScriptRhythmControls {
         self.fx[usize::from(voice)].len()
     }
 
+    pub fn voice_fx(&self, voice: u8) -> Option<&[RhythmFx]> {
+        let chain = self.fx.get(usize::from(voice))?;
+        chain
+            .iter()
+            .all(|effect| {
+                builtin_parameters(effect.kind)
+                    .is_some_and(|metadata| metadata.len() == effect.parameters.len())
+            })
+            .then_some(chain)
+    }
+
+    pub fn macros(&self) -> &[RhythmMacro] {
+        &self.macros
+    }
+
     pub fn fx_kind(&self, voice: u8, index: usize) -> Option<u32> {
-        self.fx.get(usize::from(voice))?.get(index).copied()
+        Some(self.fx.get(usize::from(voice))?.get(index)?.kind)
     }
 
     fn total_mappings(&self) -> usize {
@@ -102,10 +117,14 @@ impl ScriptRhythmControls {
             AddVoiceFx { voice, kind } => {
                 let chain = &mut self.fx[checked(*voice, VOICES)?];
                 let index = chain.len();
-                if index >= FX_LIMIT || builtin_parameters(*kind).is_none() {
-                    return Err(invalid("unknown Rhythm insert or chain is full"));
-                }
-                chain.push(*kind);
+                let metadata = builtin_parameters(*kind)
+                    .filter(|_| index < FX_LIMIT)
+                    .ok_or_else(|| invalid("unknown Rhythm insert or chain is full"))?;
+                chain.push(RhythmFx {
+                    kind: *kind,
+                    bypassed: false,
+                    parameters: metadata.iter().map(|parameter| parameter.default).collect(),
+                });
                 json!(index)
             }
             RemoveVoiceFx { voice, index } => {
@@ -132,20 +151,29 @@ impl ScriptRhythmControls {
                 voice,
                 index,
                 values,
-                ..
+                bypassed,
             } => {
-                let kind = self
-                    .fx_kind(*voice, usize::from(*index))
+                let voice = checked(*voice, VOICES)?;
+                let effect = self.fx[voice]
+                    .get_mut(usize::from(*index))
                     .ok_or_else(|| invalid("unknown Rhythm insert"))?;
                 let mut seen = std::collections::BTreeSet::new();
                 if values.len() > 64
                     || values.iter().any(|&(parameter, value)| {
                         !seen.insert(parameter)
-                            || tail_parameter(kind, parameter, false)
+                            || tail_parameter(effect.kind, parameter, false)
                                 .is_none_or(|info| !(info.minimum..=info.maximum).contains(&value))
                     })
                 {
                     return Err(invalid("invalid Rhythm insert parameter edit"));
+                }
+                for &(parameter, value) in values {
+                    if let Some(staged) = effect.parameters.get_mut(parameter) {
+                        *staged = value;
+                    }
+                }
+                if let Some(bypassed) = bypassed {
+                    effect.bypassed = *bypassed;
                 }
                 Value::Null
             }
@@ -251,11 +279,16 @@ impl ScriptRhythmControls {
                 }
                 self.parameters[parameter] = value.clamp(0., 1.);
             } else {
-                let voice = u8::try_from(target.voice).map_err(|_| invalid_state())?;
-                let kind = self
-                    .fx_kind(voice, target.device as usize)
+                let effect = usize::try_from(target.voice)
+                    .ok()
+                    .and_then(|voice| self.fx.get_mut(voice))
+                    .and_then(|chain| chain.get_mut(target.device as usize))
                     .ok_or_else(invalid_state)?;
-                tail_parameter(kind, parameter, true).ok_or_else(invalid_state)?;
+                let info =
+                    tail_parameter(effect.kind, parameter, true).ok_or_else(invalid_state)?;
+                if let Some(staged) = effect.parameters.get_mut(parameter) {
+                    *staged = value.clamp(info.minimum, info.maximum);
+                }
             }
         }
         Ok(())
@@ -307,7 +340,7 @@ pub(crate) fn capture(
         sample_sources: std::array::from_fn(|voice| {
             source_at(&bytes, layout, voice, samples[voice])
         }),
-        fx: tail.script_fx_kinds()?,
+        fx: tail.script_fx()?,
         macros,
         parameters,
     };

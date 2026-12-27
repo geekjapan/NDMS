@@ -42,11 +42,13 @@ mod properties;
 mod rack_edit;
 pub use ndms_racks::{RackReadBudget, RackState};
 mod rack_grouping;
+pub mod rack_layout;
 mod rack_transactions;
 mod session_take;
 pub use session_take::{SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, SessionTakePlan};
 mod recording;
 mod routing;
+pub use routing::validate_audio as validate_audio_routes;
 mod section_edit;
 pub use section_edit::slice_session_audio;
 pub mod session_scenes;
@@ -72,10 +74,13 @@ pub use device::rhythm::{
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
+pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
 pub use rack_edit::parse_rack_midi_note;
-pub use rack_transactions::{RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
+pub use rack_transactions::{
+    RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
+};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,

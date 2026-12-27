@@ -783,10 +783,19 @@ impl RackState {
     }
 
     pub fn apply_macro(&mut self, index: usize, value: f32) -> Result<(), RackError> {
+        self.apply_macro_with_changes(index, value).map(|_| ())
+    }
+
+    /// Applies a macro and reports whether its value or a mapped target changed.
+    pub fn apply_macro_with_changes(
+        &mut self,
+        index: usize,
+        value: f32,
+    ) -> Result<bool, RackError> {
         let Some(slot) = self.macro_values.get_mut(index) else {
-            return Ok(());
+            return Ok(false);
         };
-        *slot = value.clamp(0.0, 1.0);
+        let mut changed = set_mapped_value(slot, value.clamp(0.0, 1.0));
         for mapping in &self.mappings {
             if mapping.macro_index != index as i32 {
                 continue;
@@ -800,7 +809,7 @@ impl RackState {
             }
             if mapping.device == -3 {
                 if parameter == 0 {
-                    self.selector = target.clamp(0.0, 1.0);
+                    changed |= set_mapped_value(&mut self.selector, target.clamp(0.0, 1.0));
                 }
                 continue;
             }
@@ -811,13 +820,18 @@ impl RackState {
                 continue;
             };
             match mapping.device {
-                -2 => match parameter {
-                    0 => chain.gain = target.clamp(0.0, 4.0),
-                    1 => chain.pan = target.clamp(-1.0, 1.0),
-                    2 => chain.tune = target.round().clamp(-48.0, 48.0) as i32,
-                    3 => chain.decay = target.clamp(0.0, 1.0),
-                    _ => {}
-                },
+                -2 => {
+                    changed |= match parameter {
+                        0 => set_mapped_value(&mut chain.gain, target.clamp(0.0, 4.0)),
+                        1 => set_mapped_value(&mut chain.pan, target.clamp(-1.0, 1.0)),
+                        2 => set_mapped_value(
+                            &mut chain.tune,
+                            target.round().clamp(-48.0, 48.0) as i32,
+                        ),
+                        3 => set_mapped_value(&mut chain.decay, target.clamp(0.0, 1.0)),
+                        _ => false,
+                    };
+                }
                 ..=-1000 => {
                     if let Some(child) = chain
                         .midi
@@ -831,6 +845,7 @@ impl RackState {
                         let Some(info) = kind.param(parameter) else {
                             continue;
                         };
+                        changed |= child.params.len() <= parameter;
                         while child.params.len() <= parameter {
                             child.params.push(
                                 kind.param(child.params.len())
@@ -838,18 +853,23 @@ impl RackState {
                                     .default,
                             );
                         }
-                        child.params[parameter] = target.clamp(info.min, info.max);
+                        changed |= set_mapped_value(
+                            &mut child.params[parameter],
+                            target.clamp(info.min, info.max),
+                        );
                     }
                 }
-                device if device < 0 => map_instrument(&mut chain.instrument, parameter, target)?,
+                device if device < 0 => {
+                    changed |= map_instrument(&mut chain.instrument, parameter, target)?;
+                }
                 device => {
                     if let Some(child) = chain.effects.get_mut(device as usize) {
-                        map_audio(child, parameter, target)?;
+                        changed |= map_audio(child, parameter, target)?;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Copies a chain and its macro targets. The copy owns all child state and is
@@ -1039,22 +1059,32 @@ fn mapping_device(slot: usize, is_midi: bool) -> i32 {
     }
 }
 
-fn map_audio(child: &mut Child, parameter: usize, target: f32) -> Result<(), RackError> {
+fn set_mapped_value<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    *slot = value;
+    changed
+}
+
+fn map_audio(child: &mut Child, parameter: usize, target: f32) -> Result<bool, RackError> {
     let Some(params) = ndms_effects::builtin_parameters(child.kind as u32) else {
         return if child.plugin_id.is_empty() || child.bypassed {
-            Ok(())
+            Ok(false)
         } else {
             Err(RackError::Unsupported("hosted effect macro"))
         };
     };
     let Some(info) = params.get(parameter) else {
-        return Ok(());
+        return Ok(false);
     };
+    let extended = child.params.len() <= parameter;
     while child.params.len() <= parameter {
         child.params.push(params[child.params.len()].default);
     }
-    child.params[parameter] = target.clamp(info.minimum, info.maximum);
-    Ok(())
+    Ok(extended
+        | set_mapped_value(
+            &mut child.params[parameter],
+            target.clamp(info.minimum, info.maximum),
+        ))
 }
 
 /// Byte offset of the append-only parameter words after a native Sampler program.
@@ -1085,30 +1115,30 @@ pub fn sampler_parameter_start(data: &[u8]) -> Option<usize> {
     (start <= data.len()).then_some(start)
 }
 
-fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<(), RackError> {
+fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<bool, RackError> {
     let payload = match &mut child.payload {
-        Payload::Rack(rack) => return rack.apply_macro(parameter, target),
+        Payload::Rack(rack) => return rack.apply_macro_with_changes(parameter, target),
         Payload::Bytes(bytes) => bytes,
     };
     if child.kind == -1 && child.plugin_id.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let registration = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|part| part.kind == child.kind)
         .ok_or(RackError::Unsupported("macro target instrument"))?;
     let Some(_) = registration.parameters.get(parameter) else {
-        return Ok(());
+        return Ok(false);
     };
     if matches!(child.kind, 5 | 12 | 17 | 18) {
-        *payload = ndms_instruments::with_parameter_value(
+        let updated = ndms_instruments::with_parameter_value(
             child.kind,
             (!payload.is_empty()).then_some(payload.as_slice()),
             parameter,
             target.clamp(0.0, 1.0),
         )
         .map_err(|_| RackError::Invalid("macro target instrument state"))?;
-        return Ok(());
+        return Ok(set_mapped_value(payload, updated));
     }
     let start = match child.kind {
         1 => {
@@ -1130,6 +1160,7 @@ fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<()
         return Err(RackError::Invalid("macro target instrument parameters"));
     }
     let offset = start + parameter * 4;
+    let extended = payload.len() <= offset;
     while payload.len() <= offset {
         payload.extend_from_slice(
             &registration.parameters[(payload.len() - start) / 4]
@@ -1137,6 +1168,9 @@ fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<()
                 .to_le_bytes(),
         );
     }
-    payload[offset..offset + 4].copy_from_slice(&target.clamp(0.0, 1.0).to_le_bytes());
-    Ok(())
+    let bytes = &mut payload[offset..offset + 4];
+    let value = target.clamp(0.0, 1.0).to_le_bytes();
+    let changed = extended || bytes != value;
+    bytes.copy_from_slice(&value);
+    Ok(changed)
 }

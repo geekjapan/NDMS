@@ -207,7 +207,7 @@ mod worker {
                 BuiltinAutomationEdit::Add { key } => *key,
                 BuiltinAutomationEdit::AddInstrumentParameter { id: parameter } => {
                     let code = project
-                        .automation_instrument(id)
+                        .native_instrument_kind(id)
                         .ok_or("editable built-in instrument required")?;
                     let parameter = builtin_instrument_parameter_index(code, parameter)
                         .ok_or("unknown editable instrument parameter id")?;

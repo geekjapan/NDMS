@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Rack tool wire formats adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::{DeviceKind, RackEdit};
+use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{project_view::ProjectView, wire::Edit};
+use crate::{instrument_macros::InstrumentMacros, project_view::ProjectView, wire::Edit};
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,9 +30,9 @@ impl RackKind {
 }
 
 impl Edit {
-    pub(crate) fn rack_edit(
+    pub(crate) fn stage_track_rack(
         &self,
-        project: &ProjectView,
+        project: &mut ProjectView,
     ) -> Result<Option<(u32, RackEdit)>, &'static str> {
         let drum = self.drum_rack_edit();
         let track_id = match *self {
@@ -147,6 +147,11 @@ impl Edit {
             },
             _ => return Err("rack kind does not support this operation"),
         };
+        crate::rack_reads::stage(
+            project.rack_layouts.get_mut(&track_id),
+            DeviceKind::Instrument,
+            &edit,
+        );
         Ok(Some((track_id, edit)))
     }
 
@@ -204,17 +209,24 @@ const MAX_MIDI_CHAINS: usize = 16;
 const MAX_MIDI_EFFECTS: usize = 1024;
 
 #[derive(Default, Deserialize, Serialize)]
-#[serde(transparent)]
-pub(crate) struct RackChains(Vec<Vec<ChainMidiEffect>>);
+pub(crate) struct RackChains {
+    pub(crate) midi: Vec<Vec<ChainMidiEffect>>,
+    pub(crate) macros: Option<InstrumentMacros>,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
-struct ChainMidiEffect {
+pub(crate) struct ChainMidiEffect {
     kind: i32,
     bypassed: bool,
+    pub(crate) map_kind: Option<i32>,
 }
 
 impl RackChains {
-    pub(crate) fn capture(rack: &ndms_session::RackState, budget: &mut usize) -> Option<Self> {
+    pub(crate) fn capture(
+        rack: &RackState,
+        budget: &mut usize,
+        macro_budget: &mut usize,
+    ) -> Option<Self> {
         let rows = rack.chains.len()
             + rack
                 .chains
@@ -222,8 +234,9 @@ impl RackChains {
                 .map(|chain| chain.midi.len())
                 .sum::<usize>();
         *budget = budget.checked_sub(rows)?;
-        Some(Self(
-            rack.chains
+        Some(Self {
+            midi: rack
+                .chains
                 .iter()
                 .map(|chain| {
                     chain
@@ -232,11 +245,20 @@ impl RackChains {
                         .map(|child| ChainMidiEffect {
                             kind: child.kind,
                             bypassed: child.bypassed,
+                            map_kind: child.plugin_id.is_empty().then_some(child.kind),
                         })
                         .collect()
                 })
                 .collect(),
-        ))
+            macros: InstrumentMacros::capture(rack, macro_budget),
+        })
+    }
+
+    pub(crate) fn for_new_track() -> Self {
+        Self {
+            macros: Some(InstrumentMacros::default()),
+            ..Self::default()
+        }
     }
 }
 
@@ -255,7 +277,7 @@ impl RackChainQuery {
             .rack_chains
             .get(&self.track_id)
             .ok_or("rack chains are unavailable for this track")?
-            .0
+            .midi
             .get(self.chain)
             .ok_or("unknown rack chain")?;
         Ok(effects.iter().enumerate().map(|(index, effect)| {
@@ -289,11 +311,13 @@ impl Edit {
             .racks
             .get(&track_id)
             .ok_or("expected a built-in track rack")?;
-        let chains = &mut project
+        let RackChains {
+            midi: chains,
+            macros,
+        } = project
             .rack_chains
             .get_mut(&track_id)
-            .ok_or("rack chains are unavailable for this track")?
-            .0;
+            .ok_or("rack chains are unavailable for this track")?;
         let validate_instrument = |instrument_kind| {
             if (kind == RackKind::Instrument && instrument_kind == 4)
                 || (!matches!(instrument_kind, 3 | 4 | 19 | 20)
@@ -377,6 +401,7 @@ impl Edit {
                 effects.push(ChainMidiEffect {
                     kind: builtin_kind,
                     bypassed: false,
+                    map_kind: Some(builtin_kind),
                 });
                 (
                     RackEdit::AddChild {
@@ -444,6 +469,14 @@ impl Edit {
             _ => unreachable!(),
         };
         project.automation.after_rack_edit(track_id, &edit);
+        crate::rack_reads::stage(
+            project.rack_layouts.get_mut(&track_id),
+            DeviceKind::Instrument,
+            &edit,
+        );
+        if let Some(macros) = macros {
+            macros.stage_chain(&edit, chains)?;
+        }
         Ok(Some((track_id, edit, reply)))
     }
 }
@@ -457,4 +490,23 @@ fn chain_midi_effects(
         return Err("unsupported MIDI effect placement in rack chain");
     }
     chains.get_mut(chain).ok_or("unknown rack chain")
+}
+
+pub(super) fn curve_name(curve: i32) -> &'static str {
+    match curve {
+        1 => "exp",
+        2 => "log",
+        3 => "s",
+        _ => "lin",
+    }
+}
+
+pub(super) fn mapping_curve(curve: &str) -> Option<RackMappingCurve> {
+    Some(match curve.trim().to_ascii_lowercase().as_str() {
+        "lin" => RackMappingCurve::Linear,
+        "exp" => RackMappingCurve::Exponential,
+        "log" => RackMappingCurve::Logarithmic,
+        "s" => RackMappingCurve::Smooth,
+        _ => return None,
+    })
 }

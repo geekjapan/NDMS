@@ -295,10 +295,11 @@ fn rack_chain_edits_are_run_only_in_patches_and_listeners() {
         .prepare_event(&host, &session, "bar", json!({"bar":1}))
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        host.execute(run, listener.cancellation()),
-        Err(ScriptError::Rejected(_))
-    ));
+    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    assert!(
+        matches!(result, Err(ScriptError::Rejected(_))),
+        "{result:?}"
+    );
     assert!(
         session
             .rack_state(rack(&session, session.track_id(0).unwrap()))

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::{items, session_error, track_at};
 
 pub(super) mod effects;
+pub use effects::ScriptRhythmControlQuery;
 
 pub(crate) const NAMES: [&str; 8] = [
     "Kick",
