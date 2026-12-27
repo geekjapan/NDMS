@@ -430,17 +430,28 @@ fn copy_entry(
             Ok::<_, HistoryError>(())
         };
         if names.len() >= 16 {
-            let (first, second) = names.split_at(names.len() / 2);
+            let batch_size = names.len().div_ceil(4).max(8);
+            let (current, remaining) = names.split_at(batch_size);
             std::thread::scope(|scope| {
-                let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || copy(first))
-                else {
-                    return copy(&names);
-                };
-                let current = copy(second);
-                let other = worker
-                    .join()
-                    .map_err(|_| io_at(&from, io::Error::other("history object copy panicked")))?;
-                current.and(other)
+                let mut workers = Vec::new();
+                let mut result = Ok(());
+                for batch in remaining.chunks(batch_size) {
+                    match std::thread::Builder::new().spawn_scoped(scope, || copy(batch)) {
+                        Ok(worker) => workers.push(worker),
+                        Err(_) => result = result.and(copy(batch)),
+                    }
+                }
+                result = result.and(copy(current));
+                for worker in workers {
+                    let copied = worker.join().unwrap_or_else(|_| {
+                        Err(io_at(
+                            &from,
+                            io::Error::other("history object copy panicked"),
+                        ))
+                    });
+                    result = result.and(copied);
+                }
+                result
             })?;
         } else {
             copy(&names)?;

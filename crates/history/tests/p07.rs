@@ -503,6 +503,38 @@ fn checkout_rejects_a_symlink_in_unversioned_directories() {
     assert_eq!(fs::read_to_string(outside).unwrap(), "external sentinel");
 }
 
+#[test]
+fn checkout_keeps_all_later_versions_in_an_independent_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    fixture(&source, 39);
+    for revision in 0..32 {
+        fs::write(source.join("revision.txt"), revision.to_string()).unwrap();
+        commit_version(&source, None).unwrap().unwrap();
+    }
+    let graph = read_history(&source).unwrap();
+    let first = &graph.versions[0];
+    let destination = temp.path().join("checkout.nota");
+    checkout_version(&source, &first.id, &destination).unwrap();
+
+    let restored = read_history(&destination).unwrap();
+    assert_eq!(restored.head.as_deref(), Some(first.id.as_str()));
+    assert_eq!(restored.versions, graph.versions);
+    assert_eq!(
+        fs::read_to_string(destination.join("revision.txt")).unwrap(),
+        "0"
+    );
+    let next = temp.path().join("later.nota");
+    let last = &restored.versions[31];
+    checkout_version(&destination, &last.id, &next).unwrap();
+    assert_eq!(fs::read_to_string(next.join("revision.txt")).unwrap(), "31");
+    assert_eq!(read_history(&source).unwrap(), graph);
+    assert_eq!(
+        fs::read_to_string(source.join("revision.txt")).unwrap(),
+        "31"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[test]
 fn failed_parallel_object_copy_never_publishes_checkout() {
