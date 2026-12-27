@@ -193,6 +193,132 @@ fn p13_sixteen_voice_budget_and_no_allocations() {
     check_p99("P13 MIDI FX + Synth", &mut times);
 }
 
+#[test]
+#[ignore = "run explicitly in release mode to measure P18 Fusion Fine Clear"]
+fn p18_fusion_fine_clear_processing_budget() {
+    use serde_json::json;
+
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 128;
+    const WARMUP: usize = 64;
+    const DRAWS: usize = 1_280;
+    const FINE_CLEAR_LATENCY: usize = 4_096;
+    const TOTAL_TARGET: Duration = Duration::from_micros(2_130);
+    const INCREMENT_TARGET: Duration = Duration::from_micros(1_500);
+    const DEADLINE: Duration = Duration::from_nanos(BLOCK as u64 * 1_000_000_000 / RATE as u64);
+
+    let sustained_clip = |pitch| {
+        json!([{"startBeat":0,"lengthBeats":8,"notes":[
+            {"pitch":pitch,"start":0,"length":8,"velocity":0.8}
+        ]}])
+    };
+    let params = [
+        0.5,
+        0.5,
+        0.64,
+        0.35,
+        8.0 / 14.0,
+        1.0,
+        0.65,
+        0.5,
+        0.5,
+        0.35,
+        0.45,
+        0.6,
+        1.0,
+        0.0,
+        0.45,
+        0.9,
+        0.7,
+        1.0,
+        0.75,
+        1.0,
+        5.0 / 6.0,
+        0.0,
+        0.0,
+        0.3,
+        0.7,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.6,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.5,
+        1.0,
+        0.0,
+    ];
+    let manifest = json!({
+        "formatVersion":39,
+        "transport":{"bpm":120},
+        "tracks":[
+            {"type":1,"instrument":{"kind":0},"midiClips":sustained_clip(57),
+                "devices":[{"builtinKind":29,"params":params.as_slice(),"sidechainSource":1,
+                    "sidechainTapPre":true,"sidechainGain":-3}]},
+            {"type":1,"instrument":{"kind":0},"midiClips":sustained_clip(64),"mainOutput":-1}
+        ]
+    });
+    let [(dry, dry_p99), (wet, wet_p99)] = [
+        ("bypass", true, 0),
+        ("Fine Clear", false, FINE_CLEAR_LATENCY),
+    ]
+    .map(|(label, bypassed, latency)| {
+        let mut manifest = manifest.clone();
+        manifest["tracks"][0]["devices"][0]["bypassed"] = json!(bypassed);
+        let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        assert_eq!(renderer.main_latency(), latency);
+        let mut pcm = vec![[f32::NAN; 2]; (WARMUP + DRAWS) * BLOCK];
+        let mut times = Vec::with_capacity(DRAWS);
+        for (index, block) in pcm.chunks_exact_mut(BLOCK).enumerate() {
+            COUNTS.set((0, 0));
+            let start = Instant::now();
+            black_box(&mut renderer).process(black_box(block));
+            let elapsed = start.elapsed();
+            assert_eq!(COUNTS.get(), (0, 0), "{label} callback {index}");
+            assert!(!renderer.faulted(), "{label} callback {index}");
+            assert_eq!(renderer.position(), ((index + 1) * BLOCK) as u64);
+            assert!(block.iter().flatten().all(|sample| sample.is_finite()));
+            if index >= WARMUP {
+                assert!(block.iter().flatten().any(|sample| sample.abs() > 1e-5));
+                times.push(elapsed);
+            }
+        }
+        times.sort_unstable();
+        let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+        let max = times[times.len() - 1];
+        let overruns = times.iter().filter(|&&time| time > DEADLINE).count();
+        println!(
+            "P18 {label} at {RATE} Hz, {BLOCK} frames, {DRAWS} measured callbacks, p99 {p99:?}, \
+                 max {max:?}, {overruns} callback deadline overruns, zero Rust allocations or frees"
+        );
+        (pcm, p99)
+    });
+
+    let start = WARMUP * BLOCK;
+    let wet = &wet[start..];
+    let aligned_dry = &dry[start - FINE_CLEAR_LATENCY..dry.len() - FINE_CLEAR_LATENCY];
+    assert!(
+        wet.iter()
+            .flatten()
+            .zip(aligned_dry.iter().flatten())
+            .any(|(a, b)| (a - b).abs() > 1e-4),
+        "Fine Clear PCM matched latency-aligned bypass"
+    );
+    let increment = wet_p99.saturating_sub(dry_p99);
+    println!(
+        "P18 Fine Clear integrated p99 {wet_p99:?} against {TOTAL_TARGET:?} target (met: {}), \
+         p99 increase over bypass {increment:?} against {INCREMENT_TARGET:?} target (met: {})",
+        wet_p99 <= TOTAL_TARGET,
+        increment <= INCREMENT_TARGET
+    );
+}
+
 fn check_p99(label: &str, times: &mut [Duration]) {
     times.sort_unstable();
     let p99 = times[(times.len() * 99).div_ceil(100) - 1];

@@ -99,23 +99,15 @@ impl SplitBuffer {
     }
 
     fn as_split(&mut self) -> SplitComplex {
-        let (real, imag) = self.storage[self.start..][..2 * self.size].split_at_mut(self.size);
+        let (real, imag) = self.parts();
         SplitComplex {
             real: real.as_mut_ptr(),
             imag: imag.as_mut_ptr(),
         }
     }
 
-    fn get(&self, index: usize) -> Complex {
-        Complex::new(
-            self.storage[self.start + index],
-            self.storage[self.start + self.size + index],
-        )
-    }
-
-    fn set(&mut self, index: usize, value: Complex) {
-        self.storage[self.start + index] = value.re;
-        self.storage[self.start + self.size + index] = value.im;
+    fn parts(&mut self) -> (&mut [f32], &mut [f32]) {
+        self.storage[self.start..][..2 * self.size].split_at_mut(self.size)
     }
 }
 
@@ -151,7 +143,6 @@ impl AccelerateFft {
         let n = input.len();
         debug_assert!(n == self.size || n == 2 * self.size);
         let bins = n / 2;
-        let plan = usize::from(n != self.size);
         // The vDSP kernel can leak a constant even/odd pair into other bins.
         let even = input[0];
         let odd = input[1];
@@ -160,15 +151,27 @@ impl AccelerateFft {
             output[0] = Complex::new((even + odd) * bins as f32, (even - odd) * bins as f32);
             return;
         }
-        for (i, pair) in input.chunks_exact(2).enumerate() {
-            self.time.set(i, Complex::new(pair[0], pair[1]));
+        let (time_re, time_im) = self.time.parts();
+        for ((real, imag), pair) in time_re
+            .iter_mut()
+            .zip(time_im)
+            .zip(input.as_chunks::<2>().0)
+        {
+            [*real, *imag] = *pair;
         }
+        self.forward_packed(n, output);
+    }
+
+    fn forward_packed(&mut self, n: usize, output: &mut [Complex]) {
+        let bins = n / 2;
+        let plan = usize::from(n != self.size);
         self.setups[plan].process(&mut self.time, &mut self.frequency, FORWARD);
-        let dc = self.frequency.get(0);
-        output[0] = Complex::new(dc.re + dc.im, dc.re - dc.im);
+        let (freq_re, freq_im) = self.frequency.parts();
+        let (dc_re, dc_im) = (freq_re[0], freq_im[0]);
+        output[0] = Complex::new(dc_re + dc_im, dc_re - dc_im);
         for (k, &twiddle) in (1..).zip(&self.twiddles[plan]) {
-            let a = self.frequency.get(k);
-            let b = self.frequency.get(bins - k).conj();
+            let a = Complex::new(freq_re[k], freq_im[k]);
+            let b = Complex::new(freq_re[bins - k], -freq_im[bins - k]);
             let sum = (a + b) * 0.5;
             let diff = (a - b) * 0.5;
             let rotated = Complex::new(
@@ -183,11 +186,24 @@ impl AccelerateFft {
     pub(super) fn inverse(&mut self, input: &[Complex], output: &mut [f32]) {
         let n = output.len();
         debug_assert!(n == self.size || n == 2 * self.size);
+        self.inverse_packed(input, n);
+        let (time_re, time_im) = self.time.parts();
+        for ((&real, &imag), pair) in time_re
+            .iter()
+            .zip(time_im.iter())
+            .zip(output.as_chunks_mut::<2>().0)
+        {
+            *pair = [real, imag];
+        }
+    }
+
+    fn inverse_packed(&mut self, input: &[Complex], n: usize) {
         let bins = n / 2;
         let plan = usize::from(n != self.size);
         let dc = input[0];
-        self.frequency
-            .set(0, Complex::new(dc.re + dc.im, dc.re - dc.im));
+        let (freq_re, freq_im) = self.frequency.parts();
+        freq_re[0] = dc.re + dc.im;
+        freq_im[0] = dc.re - dc.im;
         for (k, &twiddle) in (1..).zip(&self.twiddles[plan]) {
             let a = input[k];
             let b = input[bins - k].conj();
@@ -197,14 +213,47 @@ impl AccelerateFft {
                 diff.re.mul_add(twiddle.re, diff.im * twiddle.im),
                 diff.im.mul_add(twiddle.re, -diff.re * twiddle.im),
             );
-            self.frequency.set(k, sum + rotated);
-            self.frequency.set(bins - k, (sum - rotated).conj());
+            let low = sum + rotated;
+            let high = sum - rotated;
+            freq_re[k] = low.re;
+            freq_im[k] = low.im;
+            freq_re[bins - k] = high.re;
+            freq_im[bins - k] = -high.im;
         }
         self.setups[plan].process(&mut self.frequency, &mut self.time, INVERSE);
-        for (i, pair) in output.chunks_exact_mut(2).enumerate() {
-            let value = self.time.get(i);
-            pair[0] = value.re;
-            pair[1] = value.im;
+    }
+
+    pub(super) fn smooth_cepstrum(&mut self, spec: &mut [Complex], taper: &[f32]) {
+        let n = 2 * spec.len();
+        let bins = n / 2;
+        let order = taper.len();
+        self.inverse_packed(spec, n);
+
+        let (real, imag) = self.time.parts();
+        real[0] *= taper[0];
+        for (q, &weight) in taper.iter().enumerate().skip(1) {
+            let k = q / 2;
+            if q % 2 == 0 {
+                real[k] *= weight;
+                real[bins - k] *= weight;
+            } else {
+                imag[k] *= weight;
+                imag[bins - 1 - k] *= weight;
+            }
+        }
+        real[order.div_ceil(2)..=(n - order) / 2].fill(0.0);
+        imag[order / 2..(n - order).div_ceil(2)].fill(0.0);
+
+        let (even, odd) = (real[0], imag[0]);
+        if even == 0.0
+            && odd == 0.0
+            && real[..bins].iter().all(|&value| value == 0.0)
+            && imag[..bins].iter().all(|&value| value == 0.0)
+        {
+            spec.fill(Complex::default());
+            spec[0] = Complex::new((even + odd) * bins as f32, (even - odd) * bins as f32);
+        } else {
+            self.forward_packed(n, spec);
         }
     }
 }

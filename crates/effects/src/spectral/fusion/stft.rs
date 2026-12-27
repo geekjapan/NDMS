@@ -93,6 +93,7 @@ impl Algorithm {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Controls {
     pub(super) algorithm: Algorithm,
     pub(super) morph: f32,
@@ -306,6 +307,7 @@ struct Path {
     cep_log: Vec<f32>,
     cep_work: Vec<f32>,
     cep_env: Vec<f32>,
+    cep_taper: Vec<f32>,
     warped_mag: Vec<f32>,
     warped_env: Vec<f32>,
     warped_log: Vec<f32>,
@@ -369,6 +371,7 @@ impl Path {
             cep_log: scalar(),
             cep_work: scalar(),
             cep_env: scalar(),
+            cep_taper: vec![0.0; bins / 2],
             warped_mag: scalar(),
             warped_env: scalar(),
             warped_log: scalar(),
@@ -594,6 +597,7 @@ impl Path {
 pub(super) struct Stft {
     path: Path,
     analysed: [Analysis; 2],
+    pending_clear: Option<Controls>,
     inputs: [Vec<Frame>; 2],
     output: [Vec<Frame>; 2],
     braid: Option<(time::Braid, Vec<Frame>)>,
@@ -606,6 +610,7 @@ impl Stft {
         let mut result = Self {
             path: Path::new(rate, size),
             analysed: std::array::from_fn(|_| Analysis::new(size / 2)),
+            pending_clear: None,
             inputs: std::array::from_fn(|_| vec![[0.0; 2]; size]),
             output: std::array::from_fn(|_| vec![[0.0; 2]; 2 * size]),
             braid: (algorithm == Algorithm::Braid)
@@ -628,6 +633,7 @@ impl Stft {
 
     pub(super) fn reset(&mut self, sample: u64) {
         self.path.reset(sample);
+        self.pending_clear = None;
         for frame in &mut self.analysed {
             frame.reset();
         }
@@ -647,6 +653,14 @@ impl Stft {
         }
     }
 
+    fn finish_clear_hop(&mut self) {
+        if let Some(ctl) = self.pending_clear.take() {
+            let [a, b] = &mut self.analysed;
+            self.path.synthesize(1, a, b, &ctl);
+            self.path.overlap(&mut self.output[1]);
+        }
+    }
+
     pub(super) fn process(
         &mut self,
         a: Frame,
@@ -654,6 +668,7 @@ impl Stft {
         ctl: &Controls,
         contour: Option<&Contour>,
     ) -> [Frame; 2] {
+        self.finish_clear_hop();
         let sample = self.path.sample as usize;
         let input_slot = sample & (self.inputs[0].len() - 1);
         let output_slot = sample & (self.output[0].len() - 1);
@@ -718,8 +733,13 @@ impl Stft {
                     }
                 }
                 self.path.overlap(&mut self.output[0]);
-                self.path.synthesize(1, a, b, ctl);
-                self.path.overlap(&mut self.output[1]);
+                if ctl.algorithm == Algorithm::Clear {
+                    // Reverse synthesis is due before the next output sample is read.
+                    self.pending_clear = Some(*ctl);
+                } else {
+                    self.path.synthesize(1, a, b, ctl);
+                    self.path.overlap(&mut self.output[1]);
+                }
             }
         }
         if let Some(resonate) = &mut self.resonate {
@@ -738,9 +758,8 @@ impl Stft {
 mod tests {
     use super::*;
 
-    #[test]
-    fn clear_noise_uses_the_hop_sample_after_unaligned_reset() {
-        let controls = Controls {
+    fn clear_test_controls() -> Controls {
+        Controls {
             algorithm: Algorithm::Clear,
             morph: 0.65,
             direction: 0.5,
@@ -755,7 +774,12 @@ mod tests {
             transport_playing: false,
             beat_pos: 0.0,
             samples_per_beat: 24_000.0,
-        };
+        }
+    }
+
+    #[test]
+    fn clear_noise_uses_the_hop_sample_after_unaligned_reset() {
+        let controls = clear_test_controls();
         let mut stft = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
         let hop = stft.path.hop as u64;
         for reset in [0, hop * 3 - 1, hop * 5 + 13] {
@@ -778,6 +802,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clear_reverse_output_keeps_hop_controls_through_automation_and_reset() {
+        let mut controls = clear_test_controls();
+        let mut deferred = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
+        let mut eager = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
+        let hop = deferred.path.hop as u64;
+        let mut peak = 0.0_f32;
+        for reset in [0, hop * 3 - 1, hop * 5 + 13] {
+            deferred.reset(reset);
+            eager.reset(reset);
+            let end = ((reset / hop) + 7) * hop;
+            for sample in reset..end {
+                if sample.is_multiple_of(hop) {
+                    controls.morph = 1.0 - controls.morph;
+                    controls.formant_on = !controls.formant_on;
+                    controls.formant_semitones = 7.0;
+                }
+                let a = [
+                    ((sample * 9 % 31) as f32 - 15.0) / 32.0,
+                    ((sample * 3 % 19) as f32 - 9.0) / 32.0,
+                ];
+                let b = [
+                    ((sample * 5 % 27) as f32 - 13.0) / 32.0,
+                    ((sample * 17 % 33) as f32 - 16.0) / 32.0,
+                ];
+                let actual = deferred.process(a, b, &controls, None);
+                let expected = eager.process(a, b, &controls, None);
+                eager.finish_clear_hop();
+                assert_eq!(
+                    actual.map(|pair| pair.map(f32::to_bits)),
+                    expected.map(|pair| pair.map(f32::to_bits))
+                );
+                peak = peak.max(actual[1][0].abs()).max(actual[1][1].abs());
+            }
+        }
+        assert!(peak > 0.01);
     }
 
     #[test]

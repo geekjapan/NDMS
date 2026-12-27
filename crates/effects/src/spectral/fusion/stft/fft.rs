@@ -41,6 +41,28 @@ impl PackedFft {
             Backend::Portable(fft) => fft.inverse(input, output),
         }
     }
+    pub(super) fn smooth_cepstrum(
+        &mut self,
+        spec: &mut [Complex],
+        time: &mut [f32],
+        taper: &[f32],
+    ) {
+        debug_assert_eq!(time.len(), 2 * spec.len());
+        #[cfg(target_os = "macos")]
+        if let Backend::Accelerate(fft) = &mut self.0 {
+            fft.smooth_cepstrum(spec, taper);
+            return;
+        }
+        self.inverse(spec, time);
+        let win = time.len();
+        time[0] *= taper[0];
+        for (q, &weight) in taper.iter().enumerate().skip(1) {
+            time[q] *= weight;
+            time[win - q] *= weight;
+        }
+        time[taper.len()..=win - taper.len()].fill(0.0);
+        self.forward(time, spec);
+    }
 }
 
 struct PortableFft {

@@ -49,11 +49,17 @@ impl Path {
             max_order = max_order.min((0.72 * bins as f32 / f0_bins).max(4.0) as usize);
         }
         let order = ((tau_sec * self.rate).round() as usize).clamp(2, max_order.max(2));
+        let inv_n = 1.0 / win as f32;
+        let taper = &mut self.cep_taper[..order];
+        taper[0] = inv_n;
+        for (q, weight) in taper.iter_mut().enumerate().skip(1) {
+            *weight = 0.5 * (1.0 + (PI * q as f32 / order as f32).cos()) * inv_n;
+        }
         let fft = &mut self.fft;
         let spec = &mut self.cep_spec[..bins];
         let time = &mut self.cep_time[..win];
         let mut smooth = |src: &[f32], dst: &mut [f32]| {
-            smooth_cepstrum(fft, spec, time, src, dst, order);
+            smooth_cepstrum(fft, spec, time, src, dst, taper);
         };
 
         let active_log_floor = (rms * 0.02).max(floor).ln();
@@ -315,24 +321,14 @@ fn smooth_cepstrum(
     time: &mut [f32],
     src: &[f32],
     dst: &mut [f32],
-    order: usize,
+    taper: &[f32],
 ) {
     let bins = spec.len();
-    let win = time.len();
-    let inv_n = 1.0 / win as f32;
     spec[0] = Complex::new(src[0], src[bins]);
     for k in 1..bins {
         spec[k] = Complex::new(src[k], 0.0);
     }
-    fft.inverse(spec, time);
-    time[0] *= inv_n;
-    for q in 1..order {
-        let weight = 0.5 * (1.0 + (PI * q as f32 / order as f32).cos()) * inv_n;
-        time[q] *= weight;
-        time[win - q] *= weight;
-    }
-    time[order..=win - order].fill(0.0);
-    fft.forward(time, spec);
+    fft.smooth_cepstrum(spec, time, taper);
     dst[0] = spec[0].re;
     dst[bins] = spec[0].im;
     for k in 1..bins {
@@ -369,6 +365,53 @@ fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cepstral_taper_preserves_full_fft_samples_at_odd_and_even_orders() {
+        let mut fft = PackedFft::new(256);
+        for size in [256, 512] {
+            for order in [2, 3, 15, 16, 63, 64] {
+                let inv_n = 1.0 / size as f32;
+                let taper: Vec<_> = (0..order)
+                    .map(|q| 0.5 * (1.0 + (PI * q as f32 / order as f32).cos()) * inv_n)
+                    .collect();
+                for silent in [false, true] {
+                    let src: Vec<_> = (0..=size / 2)
+                        .map(|k| {
+                            if silent {
+                                0.0
+                            } else {
+                                ((17 * k % 51) as f32 - 25.0) / 16.0
+                            }
+                        })
+                        .collect();
+                    let mut actual = vec![0.0; src.len()];
+                    let mut spec = vec![Complex::default(); size / 2];
+                    let mut time = vec![0.0; size];
+                    smooth_cepstrum(&mut fft, &mut spec, &mut time, &src, &mut actual, &taper);
+
+                    spec[0] = Complex::new(src[0], src[size / 2]);
+                    for (out, &value) in spec[1..].iter_mut().zip(&src[1..]) {
+                        *out = Complex::new(value, 0.0);
+                    }
+                    fft.inverse(&spec, &mut time);
+                    time[0] *= inv_n;
+                    for q in 1..order {
+                        let weight = 0.5 * (1.0 + (PI * q as f32 / order as f32).cos()) * inv_n;
+                        time[q] *= weight;
+                        time[size - q] *= weight;
+                    }
+                    time[order..=size - order].fill(0.0);
+                    fft.forward(&time, &mut spec);
+                    assert_eq!(actual[0].to_bits(), spec[0].re.to_bits());
+                    assert_eq!(actual[size / 2].to_bits(), spec[0].im.to_bits());
+                    for (&got, expected) in actual[1..].iter().zip(&spec[1..]) {
+                        assert_eq!(got.to_bits(), expected.re.to_bits());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn pitch_adaptive_envelope_and_warp_match_pinned_fusion() {
