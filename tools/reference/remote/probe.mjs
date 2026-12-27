@@ -17,7 +17,7 @@ function check(value) {
 async function until(query) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
-    const found = query();
+    const found = await query();
     if (found) return found;
     await delay(15);
   }
@@ -33,7 +33,7 @@ function startFixture(executable) {
   const exited = once(child, 'close');
   const privateLines = createInterface({ input: child.stdio[3] });
   createInterface({ input: child.stdout }).on('line', line => {
-    try { records.push(JSON.parse(line)); } catch { failed = true; }
+    try { records.push({ ...JSON.parse(line), received: performance.now() }); } catch { failed = true; }
   });
   const command = value => child.stdin.write(value + '\n');
   const response = async (value, type) => {
@@ -52,6 +52,10 @@ function startFixture(executable) {
       return records.find(record => record.type === 'ready');
     }),
     clients: () => response('clients', 'clients'),
+    level: () => response('level', 'level'),
+    undo: () => response('undo', 'level'),
+    measure: () => response('measure', 'measuring'),
+    end: () => response('end', 'ended'),
     owner: (action, connection) => response(`${action} ${connection}`, 'owner'),
     async pairInto(fill) {
       const pending = once(privateLines, 'line');
@@ -171,6 +175,26 @@ async function makeClient(browser, origin, pinned) {
         check(!(await control.isEnabled()));
       }
     },
+    async select(name) {
+      await page.getByRole('button', { name, exact: true }).click();
+    },
+    async dragVolume() {
+      const volume = page.locator(pinned ? '.mixer .strips .fader' : '[data-mix] [data-kind="vol"]').first();
+      await volume.scrollIntoViewIfNeeded();
+      const box = await volume.boundingBox();
+      check(box);
+      const move = (type, offset) => cdp.send('Input.dispatchTouchEvent', {
+        type,
+        touchPoints: [{
+          id: 1,
+          x: box.x + box.width * (pinned ? 0.5 : offset),
+          y: box.y + box.height * (pinned ? 1 - offset : 0.5),
+        }],
+      });
+      await move('touchStart', 0.62);
+      await move('touchMove', 0.54);
+      await move('touchMove', 0.36);
+    },
     async playing() {
       await page.waitForFunction(selector =>
         document.querySelector(selector)?.getAttribute('aria-pressed') === 'true',
@@ -185,8 +209,13 @@ async function makeClient(browser, origin, pinned) {
         check(box);
         touchPoints.push({ id: i + 1, x: box.x + box.width / 2, y: box.y + box.height / 2 });
       }
+      const started = performance.now();
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints });
+      return started;
     },
+    cancel: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }),
+    rotate: landscape => page.setViewportSize(landscape
+      ? { width: 844, height: 390 } : { width: 390, height: 844 }),
     up: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }),
     async releaseAll() {
       if (pinned) {
@@ -265,12 +294,71 @@ try {
       check(await expect('off', a, mark) === pitch);
       check(actions().slice(mark).map(event => event.action).join(',') === 'on,off');
 
+      stage = `${kind}: touch to host over loopback`;
+      const arrivals = [];
+      const outputs = [];
+      const pcm = type => server.records.filter(row => row.type === type);
+      await server.measure();
+      for (let i = 0; i < 40; i++) {
+        mark = server.actionCount();
+        const started = await first.down();
+        check(await expect('on', a, mark) === pitch);
+        arrivals.push(actions()[mark].received - started);
+        const attack = await until(() => pcm('attack')[i]);
+        check(attack.received >= actions()[mark].received);
+        outputs.push(attack.received - started);
+        await first.up();
+        check(await expect('off', a, mark) === pitch);
+        check(actions().length === mark + 2);
+        const quiet = await until(() => pcm('quiet')[i]);
+        check(quiet.received >= actions()[mark + 1].received);
+        check(pcm('quiet').length === i + 1 && pcm('attack').length === i + 1);
+      }
+      await server.end();
+      arrivals.sort((x, y) => x - y);
+      const p95 = arrivals[Math.ceil(arrivals.length * 0.95) - 1];
+      console.log(`Loopback ${kind}: ${arrivals.length} touches, dispatch through host report p95=${p95.toFixed(2)} ms, max=${arrivals.at(-1).toFixed(2)} ms`);
+
+      outputs.sort((x, y) => x - y);
+      const audioP95 = outputs[Math.ceil(outputs.length * 0.95) - 1];
+      console.log(`Loopback ${kind}: ${outputs.length} touches, dispatch through software PCM p95=${audioP95.toFixed(2)} ms, max=${outputs.at(-1).toFixed(2)} ms`);
+
       stage = `${kind}: play blocked and then authorized`;
       mark = server.actionCount();
       await first.blocked('play');
       check(!first.sent.includes('play'));
       await server.owner('grant', a);
       await until(() => first.policies.at(-1) === 'control');
+      stage = `${kind}: commit one mixer gesture and undo on the host`;
+      await first.select('Mixer');
+      const original = await server.level();
+      check(original.volume === 1 && !original.canUndo);
+      await first.dragVolume();
+      await first.up();
+      const changed = await until(async () => {
+        const level = await server.level();
+        return level.canUndo && !level.previews && level;
+      });
+      check(changed.volume > 0 && changed.volume < original.volume);
+      check(changed.canUndo && !changed.previews);
+      const restored = await server.undo();
+      check(restored.volume === original.volume && !restored.canUndo);
+      await first.select('Keys');
+
+      stage = `${kind}: revoke access while a fader is held`;
+      await server.owner('grant', b);
+      await until(() => second.policies.at(-1) === 'control');
+      await second.select('Mixer');
+      await second.dragVolume();
+      await until(async () => (await server.level()).previews === 1);
+      await server.owner('restrict', b);
+      await until(() => second.policies.at(-1) === 'play');
+      await second.up();
+      const afterRevocation = await server.level();
+      check(!afterRevocation.previews && !afterRevocation.canUndo && afterRevocation.volume === original.volume);
+      await second.select('Keys');
+
+      stage = `${kind}: authorized play`;
       await first.player.click();
       await expect('play', a, mark);
       await first.playing();
@@ -294,6 +382,17 @@ try {
       const released = await until(() => both('off'));
       check(released.every((pitch, index) => pitch === held[index]));
       await first.up();
+      check(actions().slice(mark).map(event => event.action).join(',') === 'on,on,off,off');
+
+      stage = `${kind}: rotate with two fingers down, cancel, and return to portrait`;
+      mark = server.actionCount();
+      await first.down(2);
+      const pressed = await until(() => both('on'));
+      await first.rotate(true);
+      await first.cancel();
+      const cancelled = await until(() => both('off'));
+      check(cancelled.every((pitch, index) => pitch === pressed[index]));
+      await first.rotate(false);
       check(actions().slice(mark).map(event => event.action).join(',') === 'on,on,off,off');
 
       stage = `${kind}: disconnect one of two held clients`;
@@ -333,7 +432,7 @@ try {
       check(actions().slice(mark).map(event => event.action).join(',') === 'stop');
       check(!first.fault() && !second.fault());
       const release = kind === 'pinned Svelte' ? 'visibility release' : 'panic packet';
-      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, shared transport, peer-isolated disconnect, reconnect`);
+      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, mixer undo and revoke, shared transport, rotation and touch cancellation, peer-isolated disconnect, reconnect`);
     } finally {
       await Promise.all([first?.close(), second?.close()]);
       await server.close();

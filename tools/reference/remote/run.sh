@@ -37,6 +37,7 @@ fi
 
 mkdir "$scratch/fixture"
 cp "$tools_dir/fixture.rs" "$scratch/fixture/main.rs"
+cp "$repo/apps/desktop/src/playback/remote/input.rs" "$scratch/fixture/input.rs"
 cp "$repo/Cargo.lock" "$scratch/fixture/Cargo.lock"
 mkdir "$scratch/crates"
 cp -R "$repo/crates/remote" "$scratch/crates/remote"
@@ -66,7 +67,7 @@ serde_json = "1"
 """
 dependencies = "".join(
     f'ndms-{name} = {{ path = {json.dumps(str(scratch / "crates" / name))} }}\n'
-    for name in ("project", "remote", "session", "transport")
+    for name in ("engine", "midi", "project", "realtime", "remote", "session", "transport")
 )
 (scratch / "fixture" / "Cargo.toml").write_text(header + dependencies)
 PY
