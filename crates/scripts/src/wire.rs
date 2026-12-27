@@ -1505,6 +1505,7 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("list_versions", &[]),
     ("list_midi_output_roles", &[]),
     ("get_device_sidechain", &["trackId", "deviceIndex"]),
     ("get_instrument_sidechain", &["trackId"]),

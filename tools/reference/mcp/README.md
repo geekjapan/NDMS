@@ -58,6 +58,8 @@ Each pinned name has its own evidence row. `success` means a call succeeded in a
 
 To compare with the original, use the compiled `PinnedCatalog` above, the original library from a pinned capture, and the capture's JSON manifest. Use a private scratch directory for the runtime home, .NET state, and temporary files. The reference command checks the original library's digest against the capture before loading it. It invokes the pinned tool classes in process, without starting their HTTP server. Tempo reads process a short silent offline block. The comparison covers selected result fields, track order, and Undo and Redo observations. Arrangement and Session cases include section edits with synthetic MIDI content, note replacement and clearing, scene metadata and ordering, and Session slot metadata and copying. Track identifiers in the reorder scenario use fixture labels.
 
+The rack device case compares a two-parameter edit on one built-in instrument and reads a sibling in the same rack. Both versions reject a batch containing an out-of-range value and preserve the sibling. NDMS restores both changed parameters in one Undo and reapplies them in one Redo. Pinned Nota keeps the edited values and reports no history step for either call. The differential reports this under `set_device_params`. Older transcripts still use their original set of comparisons.
+
 ```sh
 scratch=$(mktemp -d)
 mkdir "$scratch/home" "$scratch/dotnet" "$scratch/tmp" "$scratch/data"

@@ -36,6 +36,8 @@ pub(crate) struct ProjectView {
     pub mosaics: std::collections::BTreeMap<u32, String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sample_infos: std::collections::BTreeMap<u32, crate::sample_info::SampleSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_versions: Option<String>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,

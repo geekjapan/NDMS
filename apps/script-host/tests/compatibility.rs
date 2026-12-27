@@ -905,3 +905,149 @@ fn tool_patches_reject_unrecognized_operation_arguments() {
         );
     }
 }
+
+#[test]
+fn local_worker_lists_shared_versions_only_while_approved_and_current() {
+    let (_scratch, _, mut session) = bundle(
+        "script",
+        r#"
+tool({ name: "Versions", can: "read", run() {
+    const listed = nota.list().find(item => item.name === "list_versions");
+    for (const name of ["save_version", "switch_version", "annotate_version"]) {
+        if (typeof nota[name] !== "undefined" || nota.list().some(item => item.name === name)) {
+            throw Error("unexpected history mutation");
+        }
+    }
+    if (!listed) {
+        if (typeof nota.list_versions !== "undefined") throw Error("unexpected version reader");
+        try { nota.describe("list_versions"); } catch (error) {
+            if (error.tool === "list_versions") return "hidden";
+        }
+        throw Error("unexpected version help");
+    }
+    if (listed.safety !== "read" || Object.keys(nota.describe("list_versions").properties).length) {
+        throw Error("unexpected version schema");
+    }
+    try { nota.list_versions({all:true}); throw Error("unexpected arguments accepted"); }
+    catch (error) { if (error.tool !== "list_versions") throw error; }
+    return nota.list_versions({});
+}});
+"#,
+    );
+    let host = host();
+    let cancel = Cancellation::default();
+    let stamp = session.stamp();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    let prepare = || host.prepare_bundle(&session, &review, json!({}));
+    assert!(matches!(prepare(), Err(ScriptError::Unapproved(_))));
+    host.approve(review.fingerprint());
+
+    let versions = json!({
+        "projectPath": null, "historyEnabled": true, "unsavedChanges": false,
+        "versions": [
+            { "id": "v1", "parent": null, "savedAt": "2026-01-01T00:00:00Z",
+              "label": null, "note": null, "starred": false, "current": false,
+              "canOpen": true, "changes": null },
+            { "id": "v2", "parent": "v1", "savedAt": "2026-01-02T00:00:00Z",
+              "label": null, "note": null, "starred": true, "current": true,
+              "canOpen": true, "changes": null },
+        ],
+    });
+    let mut stale = stamp;
+    stale.revision += 1;
+    assert!(
+        prepare()
+            .unwrap()
+            .with_shared_versions(stale, versions.clone(), || true)
+            .is_err()
+    );
+    stale = stamp;
+    stale.generation += 1;
+    assert!(
+        prepare()
+            .unwrap()
+            .with_shared_versions(stale, versions.clone(), || true)
+            .is_err()
+    );
+    assert!(
+        prepare()
+            .unwrap()
+            .with_shared_versions(stamp, versions.clone(), || false)
+            .is_err()
+    );
+    assert!(
+        host.prepare_bundle_inspection(&session, &review)
+            .unwrap()
+            .with_shared_versions(stamp, versions.clone(), || true)
+            .is_err()
+    );
+
+    let declaration = inspect(&host, &session, &review).tool.unwrap();
+    let published = || host.prepare_published_tool(&session, &review, &declaration, json!({}));
+    assert!(
+        published()
+            .unwrap()
+            .with_shared_versions(stamp, versions.clone(), || true)
+            .is_err()
+    );
+    assert!(
+        prepare()
+            .unwrap()
+            .with_shared_versions(stamp, json!({"versions": ["a".repeat(128 * 1024)]}), || {
+                true
+            })
+            .is_err()
+    );
+    let unshared = host.execute(prepare().unwrap(), &cancel).unwrap();
+    let published = host.execute(published().unwrap(), &cancel).unwrap();
+    let shared = prepare()
+        .unwrap()
+        .with_shared_versions(stamp, versions.clone(), || true)
+        .unwrap();
+    let shared = host.execute(shared, &cancel).unwrap();
+    let lease = std::sync::Arc::new(());
+    let capture = || {
+        let lease = std::sync::Arc::downgrade(&lease);
+        prepare()
+            .unwrap()
+            .with_shared_versions(stamp, versions.clone(), move || lease.strong_count() > 0)
+            .unwrap()
+    };
+    let withdrawn_before_dispatch = capture();
+    let withdrawn_before_commit = host.execute(capture(), &cancel).unwrap();
+    drop(lease);
+    assert!(matches!(
+        host.execute(withdrawn_before_dispatch, &cancel),
+        Err(ScriptError::Input(_))
+    ));
+    assert_eq!(
+        host.commit(&mut session, unshared, &cancel).unwrap().result,
+        "hidden"
+    );
+    assert_eq!(
+        host.commit(&mut session, published, &cancel)
+            .unwrap()
+            .result,
+        "hidden"
+    );
+    assert_eq!(
+        host.commit(&mut session, shared, &cancel).unwrap().result,
+        versions
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+    assert!(matches!(
+        host.commit(&mut session, withdrawn_before_commit, &cancel),
+        Err(ScriptError::Input(_))
+    ));
+    let revoked = host
+        .prepare_bundle(&session, &review, json!({}))
+        .unwrap()
+        .with_shared_versions(stamp, versions, || true)
+        .unwrap();
+    host.revoke(review.fingerprint());
+    assert!(matches!(
+        host.execute(revoked, &cancel),
+        Err(ScriptError::Revoked(_))
+    ));
+}

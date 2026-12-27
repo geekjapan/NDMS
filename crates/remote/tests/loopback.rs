@@ -502,6 +502,67 @@ fn stopping_the_listener_releases_notes_and_invalidates_unconsumed_pairing_codes
 }
 
 #[test]
+fn switching_tracks_releases_the_previous_pedal_once_for_the_last_player() {
+    let bundle = Bundle::new();
+    fs::write(
+        bundle.0.join("project.json"),
+        br#"{"formatVersion":39,"tracks":[{"type":1},{"type":1}]}"#,
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        notes: true,
+        cc: true,
+        ..Default::default()
+    });
+    let old = session.track_id(0).unwrap();
+    let new = session.track_id(1).unwrap();
+    let mut first = Socket::open(addr);
+    let mut second = Socket::open(addr);
+    let mut pump = |hub: &mut RemoteHub| {
+        let mut events = Vec::new();
+        hub.tick(&mut session, &mut transport, |event| {
+            events.push(event.action)
+        });
+        events
+    };
+    let down = |track| json!({"t":"cc","id":track,"channel":2,"cc":64,"value":127});
+    let up = |track| HostAction::ControlChange {
+        track,
+        channel: 2,
+        cc: 64,
+        value: 0,
+    };
+    for client in [&mut first, &mut second] {
+        let paired = client.pair(&hub);
+        assert!(hub.set_access(paired["id"].as_str().unwrap(), Access::Control));
+        client.send(down(old));
+        client.received();
+    }
+    assert_eq!(pump(&mut hub).len(), 2);
+    first.send(json!({"t":"track","id":new}));
+    first.received();
+    assert!(pump(&mut hub).is_empty());
+    hub.set_selected_track(Some(new));
+    second.send(json!({"t":"follow","on":true}));
+    second.received();
+    assert_eq!(pump(&mut hub), [up(old)]);
+
+    first.send(json!({"t":"follow","on":true}));
+    for client in [&mut first, &mut second] {
+        client.send(down(new));
+        client.received();
+    }
+    assert_eq!(pump(&mut hub).len(), 2);
+    hub.set_selected_track(Some(old));
+    assert_eq!(pump(&mut hub), [up(new)]);
+    assert!(pump(&mut hub).is_empty());
+}
+
+#[test]
 fn pedal_ownership_panic_and_modal_suspension_are_ordered() {
     let bundle = Bundle::new();
     let mut session = ProjectSession::new(bundle.open());
@@ -1076,4 +1137,230 @@ fn pending_device_controls_and_scene_actions_expire_on_owner_changes() {
     await_client_count(&hub, 0);
     hub.tick(&mut session, &mut transport, |_| {});
     assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+}
+
+fn articulation_project() -> ProjectSession {
+    let bundle = Bundle::new();
+    let document = bundle.open();
+    let map = json!({
+        "format":"nota-articulation-map", "version":1, "name":"Strings",
+        "defaultArticulationId":1, "articulations":[
+            {"id":1,"name":"Legato","colorArgb":4281558681u32},
+            {"id":2,"name":"Pizzicato","enabled":true},
+            {"id":3,"name":"Hidden","enabled":false}
+        ]
+    });
+    let notes = json!([
+        {"pitch":60,"start":0,"length":1,"velocity":0.8,"articulation":1},
+        {"pitch":64,"start":0,"length":1,"velocity":0.7,"mpe":{"bend":[0.0,0.1]}},
+        {"pitch":67,"start":0,"length":1,"velocity":0.6,"articulation":1}
+    ]);
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"name":"First","articulationMap":map,"midiClips":[
+            {"startBeat":0,"lengthBeats":2,"notes":notes},
+            {"startBeat":2,"lengthBeats":2,"clipSourceId":8,"notes":notes}
+        ]},
+        {"type":1,"name":"Second","articulationMap":map,"midiClips":[
+            {"startBeat":0,"lengthBeats":2,"clipSourceId":8,"notes":notes}
+        ]}
+    ]);
+    ProjectSession::new(document.with_manifest(manifest).unwrap())
+}
+
+fn articulation_tick(
+    hub: &mut RemoteHub,
+    session: &mut ProjectSession,
+    transport: &mut Transport,
+    local: Option<(usize, &[usize])>,
+) {
+    use ndms_remote::ArticulationSelection;
+    use ndms_session::ClipKind;
+    let selection = local.map(|(ordinal, positions)| {
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Midi, ordinal).unwrap();
+        ArticulationSelection::new(
+            session.stamp(),
+            track,
+            clip,
+            positions
+                .iter()
+                .map(|&index| session.note_id(clip, index).unwrap())
+                .collect(),
+        )
+    });
+    hub.tick_with_articulation_selection(session, transport, selection, |_| {});
+}
+
+fn articulation_notes(session: &ProjectSession) -> &Value {
+    &session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
+}
+
+#[test]
+fn mapped_articulation_edits_only_the_owner_selection_and_is_one_undo() {
+    let mut session = articulation_project();
+    let original = articulation_notes(&session).clone();
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let track = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    let welcome = phone.pair(&hub);
+    let device = welcome["id"].as_str().unwrap();
+    let selected = Some((0, &[0, 1][..]));
+
+    phone.send(json!({"t":"sub","s":"CC"}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    let play = phone.until(|packet| packet["t"] == "art");
+    assert_eq!(play, json!({"t":"art","id":track,"maps":[]}));
+    phone.send(json!({"t":"art","id":track,"i":2,"s":"play"}));
+    phone.until(|packet| packet["t"] == "toast");
+    assert!(!session.can_undo());
+
+    assert!(hub.set_access(device, Access::Control));
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    let offer = phone.until(|p| p["t"] == "art" && p["count"] == 2);
+    assert_eq!(offer["id"], json!(track));
+    assert_eq!(
+        offer["maps"],
+        json!([
+            {"id":track,"track":"First","name":"Strings"},
+            {"id":other,"track":"Second","name":"Strings"}
+        ])
+    );
+    assert_eq!(offer["current"], -1);
+    assert_eq!(
+        offer["items"][0],
+        json!({"id":1,"name":"Legato","color":"#336699","default":true})
+    );
+    assert_eq!(offer["items"][1]["id"], 2);
+    assert_eq!(offer["items"].as_array().unwrap().len(), 2);
+
+    let revision = offer["revision"].as_str().unwrap();
+    for rejected in [
+        json!({"t":"art","id":other,"i":2,"s":revision}),
+        json!({"t":"art","id":track,"i":3,"s":revision}),
+        json!({"t":"art","id":track,"i":4,"s":revision}),
+        json!({"t":"art","id":track,"i":2,"s":"old"}),
+    ] {
+        phone.send(rejected);
+        phone.until(|packet| packet["t"] == "toast");
+    }
+    phone.send(json!({"t":"art","id":track,"i":2.5,"s":revision}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    assert_eq!(articulation_notes(&session), &original);
+    assert!(!session.can_undo());
+
+    phone.send(json!({"t":"art","id":track,"i":2,"s":revision,"notes":[2,3,4]}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    let assigned = phone.until(|p| p["t"] == "art" && p["current"] == 2);
+    assert_eq!(assigned["count"], 2);
+    assert_ne!(assigned["revision"], offer["revision"]);
+    let mut expected = original.clone();
+    expected[0]["articulation"] = json!(2);
+    expected[1]["articulation"] = json!(2);
+    assert_eq!(articulation_notes(&session), &expected);
+    let stamp = session.stamp();
+    phone.send(json!({"t":"art","id":track,"i":2,"s":assigned["revision"]}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    assert_eq!(session.stamp(), stamp);
+    session.undo(stamp).unwrap();
+    assert!(!session.can_undo());
+    assert_eq!(articulation_notes(&session), &original);
+
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    let restored = phone
+        .until(|p| p["t"] == "art" && p["current"] == -1 && p["revision"] != offer["revision"]);
+    phone.send(json!({"t":"art","id":track,"i":0,"s":restored["revision"]}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    phone.until(|p| p["t"] == "art" && p["current"] == 0);
+    assert!(articulation_notes(&session)[0]["articulation"].is_null());
+    assert_eq!(articulation_notes(&session)[2], original[2]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(articulation_notes(&session), &original);
+}
+
+#[test]
+fn queued_articulation_requires_the_same_live_owner_selection_and_permission() {
+    use ndms_session::Command;
+    let mut session = articulation_project();
+    let original = session.document().manifest()["tracks"].clone();
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let track = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    let mut hub = RemoteHub::new();
+    let mut phone = Socket::open(start(&mut hub, &mut session, &mut transport));
+    let welcome = phone.pair(&hub);
+    let device = welcome["id"].as_str().unwrap();
+    assert!(hub.set_access(device, Access::Control));
+    phone.send(json!({"t":"sub","s":"CC"}));
+    phone.received();
+    let first = Some((0, &[0][..]));
+    articulation_tick(&mut hub, &mut session, &mut transport, first);
+    let mut offer = phone.until(|p| p["t"] == "art" && p["count"] == 1);
+
+    for changes in [
+        [json!({"t":"sub","s":"Keys"}), json!({"t":"sub","s":"CC"})],
+        [
+            json!({"t":"track","id":other}),
+            json!({"t":"track","id":track}),
+        ],
+    ] {
+        for change in changes {
+            phone.send(change);
+        }
+        phone.send(json!({"t":"art","id":track,"i":2,"s":offer["revision"]}));
+        phone.received();
+        articulation_tick(&mut hub, &mut session, &mut transport, first);
+        phone.until(|p| p["t"] == "toast");
+        offer = phone
+            .until(|p| p["t"] == "art" && p["count"] == 1 && p["revision"] != offer["revision"]);
+    }
+
+    phone.send(json!({"t":"art","id":track,"i":2,"s":offer["revision"]}));
+    phone.received();
+    assert!(hub.set_access(device, Access::PlayNotes));
+    assert!(hub.set_access(device, Access::Control));
+    articulation_tick(&mut hub, &mut session, &mut transport, first);
+    phone.until(|p| p["t"] == "toast");
+    offer =
+        phone.until(|p| p["t"] == "art" && p["count"] == 1 && p["revision"] != offer["revision"]);
+
+    let second = Some((0, &[1][..]));
+    phone.send(json!({"t":"art","id":track,"i":2,"s":offer["revision"]}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, second);
+    phone.until(|p| p["t"] == "toast");
+    offer = phone.until(|p| p["t"] == "art" && p["count"] == 1 && p["current"] == 0);
+    assert_eq!(session.document().manifest()["tracks"], original);
+    assert!(!session.can_undo());
+
+    phone.send(json!({"t":"art","id":track,"i":2,"s":offer["revision"]}));
+    phone.received();
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 100.0 }])
+        .unwrap();
+    let stamp = session.stamp();
+    articulation_tick(&mut hub, &mut session, &mut transport, second);
+    assert_eq!(session.stamp(), stamp);
+    phone.until(|p| p["t"] == "toast");
+    offer =
+        phone.until(|p| p["t"] == "art" && p["count"] == 1 && p["revision"] != offer["revision"]);
+
+    phone.send(json!({"t":"art","id":track,"i":2,"s":offer["revision"]}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, Some((1, &[0])));
+    let toast = phone.until(|p| p["t"] == "toast");
+    assert!(toast["msg"].as_str().unwrap().contains("linked copies"));
+    let linked = phone.until(|p| p["t"] == "art" && p["count"] == 0);
+    assert_eq!(linked["revision"], "");
+    assert_eq!(session.document().manifest()["tracks"], original);
+    session.undo(stamp).unwrap();
+    assert!(!session.can_undo());
 }

@@ -66,6 +66,11 @@ pub(crate) enum Action {
     Track {
         id: TrackId,
     },
+    Art {
+        id: TrackId,
+        i: u16,
+        s: String,
+    },
     Follow {
         on: bool,
     },

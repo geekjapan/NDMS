@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 use eframe::egui::{self, Context, ScrollArea, Ui};
 use ndms_project::ProjectDocument;
@@ -19,6 +19,7 @@ use crate::theme;
 
 mod authoring;
 mod event_watch;
+mod versions;
 
 const PAGE_BYTES: usize = 4096;
 const OUTPUT_LIMIT: usize = 8192;
@@ -78,6 +79,7 @@ struct Review {
     inspection: Option<ScriptInspection>,
     publication: Option<Arc<ScriptPublication>>,
     share_source: bool,
+    share_versions: Option<Arc<()>>,
 }
 
 pub(crate) struct SourceShare<'a> {
@@ -134,14 +136,20 @@ impl Pending {
         run: ScriptRun,
         cancel: Cancellation,
         purpose: Purpose,
+        versions: Option<Weak<()>>,
     ) -> Result<Self, String> {
+        let history = versions.map(|lease| versions::Snapshot::new(session, lease));
         let worker_cancel = cancel.clone();
         let (sender, result) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::Builder::new()
             .name("ndms-script-control".into())
             .spawn(move || {
-                let _ = sender.send(host.execute(run, &worker_cancel));
+                let result = match history {
+                    Some(history) => history.attach(run),
+                    None => Ok(run),
+                };
+                let _ = sender.send(result.and_then(|run| host.execute(run, &worker_cancel)));
                 wake.request_repaint();
             })
             .map_err(|error| error.to_string())?;
@@ -219,6 +227,7 @@ impl Review {
             inspection: None,
             publication: None,
             share_source: false,
+            share_versions: None,
         })
     }
 
@@ -242,6 +251,7 @@ impl Review {
         self.inspection = None;
         self.publication = None;
         self.share_source = false;
+        self.share_versions = None;
         if let Some(host) = self.approval.take() {
             host.revoke(self.bundle.fingerprint());
         }
@@ -578,6 +588,19 @@ impl ScriptPanel {
                     .is_some_and(|entry| Entry(entry).enabled());
             if let Some(error) = &review.validation_error {
                 ui.colored_label(theme::DANGER, error);
+            }
+            if review.approval.is_some() {
+                let mut share = review.share_versions.is_some();
+                if ui
+                    .checkbox(
+                        &mut share,
+                        "Share version IDs and dates with this local script",
+                    )
+                    .on_hover_text("Run only. Paths, labels and notes stay private. No MCP access.")
+                    .changed()
+                {
+                    review.share_versions = share.then(|| Arc::new(()));
+                }
             }
             ui.horizontal(|ui| {
                 if review.approval.is_some() {
@@ -1033,6 +1056,11 @@ impl ScriptPanel {
                         Purpose::Inspect
                     } else {
                         Purpose::Run
+                    },
+                    if inspect {
+                        None
+                    } else {
+                        review.share_versions.as_ref().map(Arc::downgrade)
                     },
                 )?);
             }

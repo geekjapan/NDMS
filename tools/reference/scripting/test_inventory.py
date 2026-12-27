@@ -21,13 +21,17 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("read", &[]),
+    ("list_versions", &[]),
     ("advertised_only", &[]),
     ("throws", &[]),
 ];
 """, encoding="utf-8")
             (source / "worker.rs").write_text("""
 let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))?;
+let history_shared = state.local_run && state.project.shared_versions.is_some();
+let reads: Vec<_> = READ_OPERATIONS.iter().filter(|(name, _)| history_shared || *name != "list_versions").collect();
+let operations = serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))?;
+commands.set("historyShared", history_shared)?;
 prepare.call((ctx.json_parse(operations)?,))?;
 """, encoding="utf-8")
             (source / "prelude.js").write_text("""
@@ -36,6 +40,9 @@ for (const [operation, fields] of [...edits, ...destructive]) {
   nota[operation] = args => stage(operation, args);
 }
 nota.read = getRead;
+if (historyShared) {
+  nota.list_versions = () => reference('list_versions', {});
+}
 nota.throws = () => {
   throw new Error('unsupported');
 };
@@ -52,13 +59,14 @@ Object.assign(globalThis, {
         nota = {
             name: {"kind": kind} for name, kind in (
                 ("edit", "change"), ("remove", "destroy"), ("read", "read"), ("advertised_only", "read"),
-                ("throws", "read"), ("list", "helper"), ("describe", "helper"),
+                ("list_versions", "read"), ("throws", "read"), ("list", "helper"), ("describe", "helper"),
             )
         }
+        self.assertEqual(ndms["list_versions"]["requires"], "local run with shared version history")
         self.assertEqual(helpers, {"tool", "percent"})
         self.assertEqual(advertised, {"advertised_only"})
         self.assertEqual(compare(nota, ndms, unsupported), {
-            "name_matches": ["edit", "list", "read", "remove"],
+            "name_matches": ["edit", "list", "list_versions", "read", "remove"],
             "missing_from_ndms": ["advertised_only", "describe"],
             "ndms_only": [],
             "ndms_unsupported_stubs": ["throws"],

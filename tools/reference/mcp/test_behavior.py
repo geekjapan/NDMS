@@ -84,5 +84,29 @@ class PinnedEditingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare_pinned_editing(pinned, pinned["editing"])
 
+    def test_reports_rack_device_undo_difference_with_the_full_reference(self):
+        names = (ORIGINAL_PINNED_EDITS | ADDITIONAL_PINNED_EDITS
+                 | ARRANGEMENT_AND_SESSION_PINNED_EDITS | {"set_device_params"})
+        before = [0.5, 0.25, 0.5, 0.25]
+        after = [0.75, 0.125, 0.5, 0.25]
+        pinned_edit = {"rejected": True, "history": {
+            "before": before, "after": after, "undone": False,
+            "undo": after, "redone": False, "redo": after,
+        }}
+        ndms_edit = {"rejected": True, "history": {
+            "before": before, "after": after, "undone": True,
+            "undo": before, "redone": True, "redo": after,
+        }}
+        pinned = transcript(names, set_device_params=pinned_edit)
+        ndms = {**pinned["editing"], "set_device_params": ndms_edit}
+
+        report = compare_pinned_editing(pinned, ndms)
+
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual(report["matches"], sorted(names - {"set_device_params"}))
+        self.assertEqual(report["differences"], {
+            "set_device_params": {"pinned": pinned_edit, "ndms": ndms_edit},
+        })
+
     def test_marks_comparison_without_reference_not_run(self):
         self.assertEqual(compare_pinned_editing(None, {})["status"], "not_run")

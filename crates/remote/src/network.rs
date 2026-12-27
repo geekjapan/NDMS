@@ -197,6 +197,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
                 macro_gesture: None,
                 control_cursor: Default::default(),
                 control_gesture: None,
+                articulations: Default::default(),
                 direct: send,
                 snapshot: state,
                 closed: close,

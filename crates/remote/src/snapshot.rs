@@ -119,6 +119,13 @@ impl Catalog {
         }
     }
 
+    pub(crate) fn articulation_tracks(&self) -> impl Iterator<Item = (TrackId, &Value)> {
+        self.tracks
+            .iter()
+            .filter(|track| matches!(track.kind, "inst" | "drum"))
+            .map(|track| (track.id, &track.row["name"]))
+    }
+
     pub(crate) fn playable(&self, id: TrackId) -> bool {
         self.tracks
             .iter()
@@ -259,7 +266,7 @@ fn meter_position(peak: f32) -> f64 {
     (normalized.clamp(0.0, 1.0) * 1000.0).round_ties_even() / 1000.0
 }
 
-pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport, host: &str) {
+pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transport, host: &str) {
     let stamp = session.stamp();
     let manifest = session.document().manifest();
     let tracks: Vec<_> = core.catalog.tracks.iter().map(|track| &track.row).collect();
@@ -367,7 +374,24 @@ pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport,
         }
     }
     let who = json!({"t":"who","p":who});
+    if core.connections.values().any(|peer| {
+        peer.selection.screen == "CC"
+            && peer
+                .device
+                .as_deref()
+                .and_then(|id| core.pairing.device(id))
+                .is_some_and(|device| device.access == Access::Control)
+    }) {
+        core.articulations.refresh(&core.catalog, session);
+    }
+    let mut lit: BTreeMap<TrackId, BTreeSet<u8>> = BTreeMap::new();
     for peer in core.connections.values() {
+        for (&pitch, note) in &peer.held {
+            lit.entry(note.track).or_default().insert(pitch);
+        }
+    }
+    let unlit = BTreeSet::new();
+    for (&connection, peer) in &mut core.connections {
         let Some(device) = peer
             .device
             .as_deref()
@@ -376,12 +400,7 @@ pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport,
             continue;
         };
         let track = peer.selection.track;
-        let lit: BTreeSet<_> = core
-            .connections
-            .values()
-            .flat_map(|connection| connection.held.iter())
-            .filter_map(|(&pitch, held)| (Some(held.track) == track).then_some(pitch))
-            .collect();
+        let lit = track.and_then(|id| lit.get(&id)).unwrap_or(&unlit);
         let project = json!({"t":"proj","host":host,"dark":true,"tracks":tracks,"key":null,
             "scenes":core.catalog.scenes,"sections":sections,"you":track.map_or(json!(0), |track| json!(track)),
             "follow":peer.selection.follow,"g":stamp.generation,"rev":stamp.revision,
@@ -415,6 +434,12 @@ pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport,
                 "XY" => packets.push(crate::controls::xy(&core.controls, track)),
                 _ => {}
             }
+        }
+        if let Some(art) =
+            core.articulations
+                .present(connection, peer, device.access == Access::Control, session)
+        {
+            packets.push(art);
         }
         peer.snapshot.send_if_modified(|snapshot| {
             if **snapshot == packets {

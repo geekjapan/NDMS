@@ -90,7 +90,9 @@ def ndms_api(root):
     wire = (source / "wire.rs").read_text(encoding="utf-8")
     worker = (source / "worker.rs").read_text(encoding="utf-8")
     require(worker, 'ctx.eval(include_str!("prelude.js"))',
-            "serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?")
+            "state.local_run && state.project.shared_versions.is_some()", "let reads: Vec<_> = READ_OPERATIONS",
+            'history_shared || *name != "list_versions"', 'commands.set("historyShared", history_shared)?',
+            "serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?")
     prelude = (source / "prelude.js").read_text(encoding="utf-8")
     require(prelude, "const [edits, reads, destructive] = operations;",
             "for (const [operation, fields] of [...edits, ...destructive])", "nota[operation] = args => stage(",
@@ -114,6 +116,9 @@ def ndms_api(root):
         name: {"kind": "read" if name in reads else "helper", "source": "crates/scripts/src/prelude.js"}
         for name in direct_names
     })
+    if "list_versions" not in reads or not re.search(r"if \(historyShared\) \{\s+nota\.list_versions\s*=", prelude):
+        raise ValueError("Unrecognized list_versions permission guard")
+    entries["list_versions"]["requires"] = "local run with shared version history"
     unsupported = {match[1] for match in direct if THROW_ONLY.match(prelude, match.end())}
     globals_ = re.findall(r'^\s*globalThis\.(\w+)\s*=', prelude, re.MULTILINE)
     for body in re.findall(r'Object\.assign\(globalThis, \{\n(.*?)\n\s*\}\);', prelude, re.DOTALL):

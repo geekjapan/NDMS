@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getOverviewTracks, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain, getSampleInfo, getPresetState}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getOverviewTracks, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain, getSampleInfo, getPresetState, historyShared}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
@@ -39,6 +39,9 @@
   nota.get_transport = () => freeze(getTransport(false));
   nota.get_project_key = () => getProjectKey();
   nota.list_sections = () => getSections();
+  if (historyShared) {
+    nota.list_versions = () => reference('list_versions', {});
+  }
   nota.list_midi_output_roles = () => reference('list_midi_output_roles', {});
   nota.get_group_link = args => getTrackFlag(args, true);
   nota.get_piano_fold = args => getTrackFlag(args, false);

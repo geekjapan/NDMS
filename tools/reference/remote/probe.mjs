@@ -264,6 +264,31 @@ async function makeClient(browser, origin, pinned) {
       const label = page.locator(pinned ? '.mixer .strips .held' : '[data-mix] .held');
       await label.filter({ hasText: /.+ has it$/ }).waitFor({ state: held ? 'visible' : 'hidden' });
     },
+    async modulation() {
+      await this.select('CC');
+      const slider = page.getByRole('slider', { name: 'Modulation', exact: true });
+      await slider.scrollIntoViewIfNeeded();
+      const box = await slider.boundingBox();
+      check(box);
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 3);
+      return until(async () => Number(await slider.inputValue()));
+    },
+    async assignArticulation() {
+      await this.select('Articulations');
+      const choice = page.getByRole('button', { name: 'Pizzicato', exact: true });
+      await choice.click();
+      await until(async () => await choice.getAttribute('aria-pressed') === 'true');
+    },
+    async setXy() {
+      await this.select('XY');
+      const pad = page.getByLabel('XY pad', { exact: true });
+      if (pinned) await until(async () => await pad.getAttribute('aria-valuenow') === '23');
+      await page.getByRole('button', { name: 'Hold', exact: true }).click();
+      await pad.scrollIntoViewIfNeeded();
+      const box = await pad.boundingBox();
+      check(box);
+      await page.touchscreen.tap(box.x + box.width * 0.68, box.y + box.height * 0.24);
+    },
     async dragVolume() {
       const volume = page.locator(pinned ? '.mixer .strips .fader' : '[data-mix] [data-kind="vol"]').first();
       await volume.scrollIntoViewIfNeeded();
@@ -439,6 +464,28 @@ try {
       check(changed.canUndo && !changed.previews);
       const restored = await server.undo();
       check(restored.volume === original.volume && !restored.canUndo);
+      stage = `${kind}: both XY axes share one local undo`;
+      await first.setXy();
+      const xy = await until(async () => {
+        const level = await server.level();
+        return level.canUndo && level.xy;
+      });
+      check(Math.abs(xy[0] - 0.68) < 0.02 && Math.abs(xy[1] - 0.76) < 0.02);
+      const reset = await server.undo();
+      check(!reset.canUndo && reset.xy[0] === 0.23 && reset.xy[1] === 0.37);
+      stage = `${kind}: modulation reaches the selected track`;
+      const ccStart = server.records.length;
+      const amount = await first.modulation();
+      const cc = await until(() => server.records.slice(ccStart).find(row => row.type === 'cc'));
+      check(cc.cc === 1 && cc.channel === 1 && cc.track === 0 && cc.connection === a && cc.value === amount);
+      check(!(await server.level()).canUndo);
+      stage = `${kind}: one articulation edit affects only the two selected notes`;
+      await first.assignArticulation();
+      const assigned = await server.level();
+      check(assigned.canUndo && JSON.stringify(assigned.art) === '[2,2,1]');
+      const cleared = await server.undo();
+      check(!cleared.canUndo && JSON.stringify(cleared.art) === '[1,null,1]');
+      await first.select('Mixer');
       stage = `${kind}: revoke access while a fader is held`;
       await server.owner('grant', b);
       await until(() => second.policies.at(-1) === 'control');
@@ -601,7 +648,7 @@ try {
       check(afterReload.some(peer => peer.connection !== b && peer.control));
       check(!first.fault() && !second.fault());
       const release = kind === 'pinned Svelte' ? 'visibility release' : 'panic packet';
-      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, mixer undo, peer touch and revoke, shared transport, rotation and touch cancellation, peer-isolated disconnect, manual reconnect, same-tab reload, track selection and follow, automatic reconnect with refreshed theme, scenes and macros`);
+      console.log(`PASS ${kind}: pair, note on/off, ${release}, owner permissions, mixer and XY undo, MIDI CC, selected articulation and undo, peer touch and revoke, shared transport, rotation and touch cancellation, peer-isolated disconnect, manual reconnect, same-tab reload, track selection and follow, automatic reconnect with refreshed theme, scenes and macros`);
       console.log(`UNSUPPORTED ${kind}: custom scene titles are absent from the pinned session packet; numbered scene labels were checked`);
     } finally {
       await Promise.all([first?.close(), second?.close()]);

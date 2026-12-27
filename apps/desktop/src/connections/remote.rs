@@ -4,7 +4,8 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_remote::{
-    Access, Client, Device, HostCapabilities, PrivateNetwork, RemoteEvent, RemoteHub,
+    Access, ArticulationSelection, Client, Device, HostCapabilities, PrivateNetwork, RemoteEvent,
+    RemoteHub,
 };
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
@@ -368,6 +369,7 @@ impl RemotePanel {
         session: &mut ProjectSession,
         transport: &mut Transport,
         selected: Option<TrackId>,
+        notes: Option<ArticulationSelection>,
     ) -> Vec<RemoteEvent> {
         if !self.running() && !self.drain {
             return Vec::new();
@@ -375,7 +377,9 @@ impl RemotePanel {
         self.hub.set_selected_track(selected);
         let mut events = Vec::new();
         self.hub
-            .tick(session, transport, |event| events.push(event));
+            .tick_with_articulation_selection(session, transport, notes, |event| {
+                events.push(event)
+            });
         self.drain = false;
         events
     }
@@ -472,7 +476,11 @@ mod tests {
         let stamp = session.stamp();
         let mut transport =
             Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
-        assert!(panel.tick(&mut session, &mut transport, None).is_empty());
+        assert!(
+            panel
+                .tick(&mut session, &mut transport, None, None)
+                .is_empty()
+        );
         assert_eq!(session.stamp(), stamp);
         assert!(TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_err());
     }

@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Context, Event, Key, Modifiers, Pos2, RawInput, Rect, Shape};
+
+use crate::{Desktop, Transition};
+
+use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
+
+const CASES: [(DeviceKind, &str, &str, &str); 3] = [
+    (
+        DeviceKind::Audio,
+        "Custom Audio Effect",
+        super::EFFECT,
+        "export default device({params:{amount:number(50,0,100)}, process(l,r){return [l*amount/100,r*amount/100];}});",
+    ),
+    (
+        DeviceKind::Midi,
+        "Custom MIDI Effect",
+        super::MIDI,
+        "export default device({kind:'midi', params:{amount:number(50,0,100)}, onNote(n){send({...n,pitch:n.pitch+amount/5});}});",
+    ),
+    (
+        DeviceKind::Instrument,
+        "Custom Instrument",
+        super::INSTRUMENT,
+        "const a = sample(); export default device({kind:'instrument', params:{amount:number(50,0,100)}, voice:{process(){return [a.read(0)*note.pitch/127*amount/100,a.read(0)*note.pitch/127*amount/100];}}});",
+    ),
+];
+
+struct Editor {
+    ctx: Context,
+    app: Desktop,
+}
+
+impl Editor {
+    fn open(path: &std::path::Path) -> Self {
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut app = Desktop::empty(None, vec![]);
+        app.perform(Transition::Open(path.to_path_buf()), &ctx);
+        assert_eq!(app.path(), Some(path));
+        Self { ctx, app }
+    }
+
+    fn session(&self) -> &ProjectSession {
+        &self.app.workspace.as_ref().unwrap().session
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        let editor = &mut self.app.device_editor;
+        if let Some(action) = editor.poll_custom_action() {
+            let notice = self
+                .app
+                .playback
+                .apply_custom_action(session, action)
+                .unwrap();
+            editor.receive_custom_notice(Ok(notice));
+        }
+        let track = session.track_id(0).unwrap();
+        editor.refresh(session, Some(track));
+        let mut commands = Vec::new();
+        let output = self.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::right("custom-roundtrip")
+                    .exact_width(480.0)
+                    .show(ctx, |ui| {
+                        editor.show(ui, session, Some(track), &mut commands)
+                    });
+            },
+        );
+        if !commands.is_empty() {
+            self.app
+                .dispatch(crate::Action::Commands(commands), &self.ctx);
+        }
+        output.shapes
+    }
+
+    fn click(&mut self, label: &str) {
+        let shapes = self.frame(vec![]);
+        self.click_at(
+            text_positions(&shapes, label)
+                .next()
+                .unwrap_or_else(|| panic!("missing {label:?}")),
+        );
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
+        let mut events = vec![Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }));
+        self.frame(events);
+    }
+
+    fn replace_text(&mut self, replacement: &str) {
+        self.frame(vec![
+            key(Key::A, Modifiers::COMMAND),
+            Event::Paste(replacement.into()),
+        ]);
+    }
+
+    fn edit_source(&mut self, old: &str, new: &str) {
+        self.click("Inspect saved source");
+        self.click("Edit source");
+        self.click(old);
+        self.replace_text(new);
+        self.click("Validate draft");
+        self.click("Save source");
+        self.frame(vec![]);
+        self.frame(vec![]);
+    }
+
+    fn set_parameter(&mut self, old: &str, new: &str) {
+        let shapes = self.frame(vec![]);
+        if text_positions(&shapes, old).next().is_none() {
+            self.click("Program parameters");
+        }
+        self.click(old);
+        self.replace_text(new);
+        self.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        self.frame(vec![]);
+    }
+
+    fn approve_all(&mut self) {
+        for (_, label, _, _) in CASES {
+            self.click(label);
+            self.click("Inspect saved source");
+            self.click("Approve this version");
+            self.frame(vec![]);
+        }
+    }
+
+    fn verify(&mut self, head: bool, approved: bool) {
+        for (stage, _, _, original) in CASES {
+            let session = &self.app.workspace.as_ref().unwrap().session;
+            let notice = self
+                .app
+                .playback
+                .apply_custom_action(
+                    session,
+                    super::Action::Inspect {
+                        stamp: session.stamp(),
+                        device: device(session, stage),
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let Notice::Inspected { review, telemetry } = notice else {
+                panic!("expected review for {stage:?}");
+            };
+            let expected = if head {
+                original.replace("number(50", "number(40")
+            } else {
+                original.into()
+            };
+            assert_eq!(review.source, expected, "{stage:?} source");
+            assert_eq!(telemetry.is_some(), approved, "{stage:?} approval");
+            let parameters = &review.validation.as_ref().unwrap().parameters;
+            assert_eq!(parameters.len(), 1);
+            assert_eq!(
+                review.normalized(&parameters[0]),
+                if head { 0.75 } else { 0.25 },
+                "{stage:?} parameter"
+            );
+            if stage == DeviceKind::Instrument {
+                let sample = ProgramDigest::of(&mono_wav());
+                let expected = if head { [0; 32] } else { *sample.as_bytes() };
+                assert_eq!(review.samples[0], expected);
+                if !head {
+                    let path = session
+                        .document()
+                        .resolve_bundle_file(&format!("custom/samples/{sample}.wav"))
+                        .unwrap();
+                    assert_eq!(std::fs::read(path).unwrap(), mono_wav());
+                }
+            }
+        }
+
+        let session = self.session();
+        let plan = self.app.playback.hosted_plan(session).unwrap();
+        let mut renderer = plan
+            .prepare_custom_offline(session.document(), RATE)
+            .unwrap();
+        let mut pcm = [[0.0; 2]; 128];
+        renderer
+            .process_with_cue(&mut pcm, &mut [[0.0; 2]; 128])
+            .unwrap();
+        if approved && !head {
+            let expected = (65.0 / 127.0) * std::f32::consts::FRAC_1_SQRT_2 * 0.25 * 0.25;
+            assert!(
+                pcm[32]
+                    .iter()
+                    .all(|sample| (*sample - expected).abs() < 1e-6),
+                "{:?}",
+                pcm[32]
+            );
+        } else {
+            assert_eq!(pcm, [[0.0; 2]; 128]);
+        }
+    }
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        modifiers,
+        pressed: true,
+        repeat: false,
+        physical_key: None,
+    }
+}
+
+fn text_positions<'a>(
+    shapes: &'a [egui::epaint::ClippedShape],
+    label: &'a str,
+) -> impl Iterator<Item = Pos2> + 'a {
+    fn find(shape: &Shape, label: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.rows[0].size * 0.5)
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+            _ => None,
+        }
+    }
+    shapes.iter().filter_map(|shape| find(&shape.shape, label))
+}
+
+#[test]
+fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let original = root.join("Original.nota");
+    project(&original);
+    let mut editor = Editor::open(&original);
+
+    for (_, label, initial, source) in CASES {
+        editor.click(label);
+        editor.edit_source(initial, source);
+        editor.set_parameter("50", "25");
+    }
+    editor.verify(false, false);
+    editor.approve_all();
+    editor.verify(false, true);
+
+    let copy = root.join("Copy.nota");
+    assert!(
+        editor.app.save_to(&editor.ctx, &copy, false),
+        "{:?}",
+        editor.app.notice.as_ref().map(|notice| &notice.message)
+    );
+    editor.verify(false, true);
+    Editor::open(&copy).verify(false, false);
+    let older = ndms_history::commit_version(&copy, Some("Edited custom programs"))
+        .unwrap()
+        .unwrap();
+
+    for (_, label, _, source) in CASES {
+        editor.click(label);
+        editor.edit_source(source, &source.replace("number(50", "number(40"));
+        editor.set_parameter("25", "75");
+    }
+    editor.click("Sample slots");
+    let shapes = editor.frame(vec![]);
+    let bound = text_positions(&shapes, "Slot 1 · Bound").next().unwrap();
+    let remove = text_positions(&shapes, "Remove")
+        .find(|pos| (pos.y - bound.y).abs() < 5.0)
+        .unwrap();
+    editor.click_at(remove);
+    editor.verify(true, false);
+    editor.approve_all();
+    editor.verify(true, true);
+
+    let newer = root.join("Newer.nota");
+    assert!(
+        editor.app.save_to(&editor.ctx, &newer, true),
+        "{:?}",
+        editor.app.notice.as_ref().map(|notice| &notice.message)
+    );
+    let history = ndms_history::read_history(&newer).unwrap();
+    assert_eq!(history.versions.len(), 2);
+    assert_ne!(history.head.as_deref(), Some(older.id.as_str()));
+
+    let restored = root.join("Restored.nota");
+    editor.app.perform(
+        Transition::Checkout {
+            id: older.id,
+            destination: restored.clone(),
+        },
+        &editor.ctx,
+    );
+    assert_eq!(
+        editor.app.path(),
+        Some(restored.as_path()),
+        "{:?}",
+        editor.app.notice.as_ref().map(|notice| &notice.message)
+    );
+    editor.verify(false, false);
+    editor.approve_all();
+    editor.verify(false, true);
+    editor
+        .app
+        .perform(Transition::Open(restored.clone()), &editor.ctx);
+    editor.verify(false, false);
+    editor.approve_all();
+    drop(editor);
+
+    Editor::open(&restored).verify(false, false);
+}

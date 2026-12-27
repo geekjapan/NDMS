@@ -3,6 +3,7 @@
 //! Phone control. Constructing a hub does not open a listener.
 //! The host calls `tick` on its project and transport owner thread.
 
+mod articulations;
 mod controls;
 mod listener_policy;
 mod local_address;
@@ -24,6 +25,7 @@ use ndms_transport::{TempoMap, Transport};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
+pub use articulations::ArticulationSelection;
 pub use controls::{ControlBinding, ControlDevice, ControlKnob, ControlPage, TrackControls};
 pub use listener_policy::PrivateNetwork;
 pub use pairing::{Access, Device, PairingCode};
@@ -193,6 +195,7 @@ struct Core {
     extras: Vec<Value>,
     presentation_generation: u64,
     controls: controls::Catalog,
+    articulations: articulations::State,
     selected_track: Option<TrackId>,
     capabilities: HostCapabilities,
 }
@@ -215,6 +218,7 @@ struct Peer {
     macro_gesture: Option<MacroGesture>,
     control_cursor: controls::Cursor,
     control_gesture: Option<controls::Gesture>,
+    articulations: articulations::PeerState,
     direct: mpsc::Sender<Value>,
     snapshot: watch::Sender<Arc<Vec<Value>>>,
     closed: watch::Sender<Option<&'static str>>,
@@ -301,6 +305,7 @@ impl RemoteHub {
                 extras: Vec::new(),
                 presentation_generation: 0,
                 controls: controls::Catalog::default(),
+                articulations: articulations::State::default(),
                 selected_track: None,
                 capabilities: HostCapabilities::default(),
             })),
@@ -438,6 +443,7 @@ impl RemoteHub {
                 peer.gestures.clear();
                 peer.macro_gesture = None;
                 peer.control_gesture = None;
+                peer.articulations.revoke();
             }
         }
         changed
@@ -486,7 +492,10 @@ impl RemoteHub {
             peer.gestures.clear();
             peer.macro_gesture = None;
             peer.control_gesture = None;
+            peer.articulations.revoke();
         }
+        core.coalesce_pedal_releases(&mut events);
+        core.articulations.selection = None;
         events
     }
 
@@ -514,17 +523,7 @@ impl RemoteHub {
                 .filter(|message| {
                     matches!(
                         message["t"].as_str(),
-                        Some(
-                            "theme"
-                                | "ses"
-                                | "mac"
-                                | "xy"
-                                | "foc"
-                                | "art"
-                                | "learn"
-                                | "clips"
-                                | "led"
-                        )
+                        Some("theme" | "ses" | "mac" | "xy" | "foc" | "learn" | "clips" | "led")
                     ) && message.to_string().len() <= 64 * 1024
                 })
                 .take(16)
@@ -549,9 +548,26 @@ impl RemoteHub {
         &mut self,
         session: &mut ProjectSession,
         transport: &mut Transport,
+        emit: impl FnMut(RemoteEvent),
+    ) {
+        self.tick_with_articulation_selection(session, transport, None, emit);
+    }
+
+    /// Drain Remote actions with the editable piano-roll selection sampled on the owner thread.
+    pub fn tick_with_articulation_selection(
+        &mut self,
+        session: &mut ProjectSession,
+        transport: &mut Transport,
+        selection: Option<ArticulationSelection>,
         mut emit: impl FnMut(RemoteEvent),
     ) {
         let mut core = lock(&self.core);
+        if core.articulations.selection != selection {
+            core.articulations.selection = selection;
+            for peer in core.connections.values_mut() {
+                peer.articulations.revoke();
+            }
+        }
         if !core.connections.is_empty() && core.catalog.stamp != Some(session.stamp()) {
             // Rack states may include embedded samples. Keep their decoding off the socket lock.
             drop(core);
@@ -743,6 +759,21 @@ impl Core {
                         peer.send(json!({"t":"toast","msg":"This phone may play notes only."}));
                         return true;
                     }
+                    if let Action::Art { id, i, s } = &request.action
+                        && !self.articulations.accepts(
+                            peer,
+                            Stamp {
+                                generation: self.generation,
+                                revision: self.catalog_revision,
+                            },
+                            *id,
+                            *i,
+                            s,
+                        )
+                    {
+                        peer.send(json!({"t":"toast","msg":articulations::UNAVAILABLE}));
+                        return true;
+                    }
                     return self.enqueue(
                         connection,
                         self.generation,
@@ -852,7 +883,18 @@ impl Core {
                 .as_deref()
                 .and_then(|id| self.pairing.device(id))
                 .is_some_and(|d| d.access == Access::Control);
-            let clear_pedals = closed || project_changed || !self.capabilities.cc || !can_edit;
+            let selected = self.catalog.choose_track(
+                peer.selection.track,
+                peer.selection
+                    .follow
+                    .then_some(self.selected_track)
+                    .flatten(),
+            );
+            let clear_pedals = closed
+                || project_changed
+                || !self.capabilities.cc
+                || !can_edit
+                || selected != peer.selection.track;
             peer.gestures.retain(|&fader, touch| {
                 if project_changed
                     || !can_edit
@@ -884,13 +926,9 @@ impl Core {
                 peer.control_gesture = None;
                 peer.control_cursor = controls::Cursor::default();
             }
-            let selected = self.catalog.choose_track(
-                peer.selection.track,
-                peer.selection
-                    .follow
-                    .then_some(self.selected_track)
-                    .flatten(),
-            );
+            if project_changed || selected != peer.selection.track {
+                peer.articulations.revoke();
+            }
             if selected != peer.selection.track {
                 peer.control_cursor = controls::Cursor::default();
                 peer.control_gesture = None;
@@ -899,12 +937,7 @@ impl Core {
         }
         self.connections.retain(|_, peer| !peer.is_closed());
 
-        // A shared pedal stays down until the last peer releases it.
-        events.retain(|event| {
-            !matches!(event.action,
-            HostAction::ControlChange { track, channel, cc, .. }
-                if self.pedal_held((track, channel, cc)))
-        });
+        self.coalesce_pedal_releases(&mut events);
         while let Some(queued) = self.queue.pop_front() {
             if queued.generation != generation {
                 continue;
@@ -919,6 +952,8 @@ impl Core {
                 .and_then(|id| self.pairing.device(id))
                 .cloned()
             {
+                let track = peer.selection.track;
+                let panic = matches!(queued.action, QueuedAction::Command(Action::Panic));
                 match queued.action {
                     QueuedAction::Held(held) => {
                         peer.release(connection, &mut events, |pitch, _| held.contains(&pitch))
@@ -927,9 +962,6 @@ impl Core {
                         peer.gestures.clear();
                         peer.control_gesture = None;
                         peer.release(connection, &mut events, |_, _| false);
-                        // The issuing peer is temporarily absent from self.connections.
-                        peer.pedals.retain(|&key| !self.pedal_held(key));
-                        peer.release_pedals(connection, generation, &mut events, |_| true);
                     }
                     QueuedAction::Command(action) => {
                         if action.needs_current_layout()
@@ -955,6 +987,11 @@ impl Core {
                         }
                     }
                 }
+                if panic || track != peer.selection.track {
+                    // The issuing peer is temporarily absent from self.connections.
+                    peer.pedals.retain(|&key| !self.pedal_held(key));
+                    peer.release_pedals(connection, generation, &mut events, |_| true);
+                }
             }
             self.connections.insert(connection, peer);
         }
@@ -976,6 +1013,23 @@ impl Core {
         snapshot::push(self, session, transport, host);
         self.meters = None;
         events
+    }
+
+    // A shared hold produces only one release, even when several peers follow the owner.
+    fn coalesce_pedal_releases(&self, events: &mut Vec<RemoteEvent>) {
+        let mut released = BTreeSet::new();
+        events.retain(|event| match event.action {
+            HostAction::ControlChange {
+                track,
+                channel,
+                cc,
+                value: 0,
+            } => {
+                let key = (track, channel, cc);
+                !self.pedal_held(key) && released.insert(key)
+            }
+            _ => true,
+        });
     }
 
     fn pedal_held(&self, key: (TrackId, u8, u8)) -> bool {
@@ -1036,6 +1090,7 @@ impl Core {
         match action {
             A::Track { id } if self.catalog.playable(id) => {
                 if track != Some(id) {
+                    peer.articulations.revoke();
                     peer.control_gesture = None;
                     peer.control_cursor = controls::Cursor::default();
                 }
@@ -1048,6 +1103,7 @@ impl Core {
                     .catalog
                     .choose_track(track, on.then_some(self.selected_track).flatten());
                 if peer.selection.track != track {
+                    peer.articulations.revoke();
                     peer.control_gesture = None;
                     peer.control_cursor = controls::Cursor::default();
                 }
@@ -1059,6 +1115,7 @@ impl Core {
             A::Sub { s, i, id } => {
                 let screen = clean_screen(&s);
                 if screen != peer.selection.screen {
+                    peer.articulations.revoke();
                     peer.control_gesture = None;
                 }
                 peer.selection.screen = screen;
@@ -1093,6 +1150,12 @@ impl Core {
                     });
                 }
             }
+            A::Art { id, i, s } => self
+                .articulations
+                .assign(peer, session, id, i, &s)
+                .unwrap_or_else(|| {
+                    peer.send(json!({"t":"toast","msg":articulations::UNAVAILABLE}))
+                }),
             A::Name { s } => self.pairing.rename(&device.id, &s),
             A::On { p, v } if p <= 127 => {
                 let track = track?;

@@ -3,8 +3,10 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Nota.Application.Samples;
 using Nota.Mcp;
+using Nota.Mcp.Devices;
 using Nota.Mcp.Tools;
 using Engine = Nota.Engine.Engine;
 
@@ -116,6 +118,7 @@ internal static class Editing
         ObserveSectionEditing(observed, dispatch, refresh);
         ObserveNoteReplacement(observed, dispatch, refresh);
         ObserveSessionEditing(observed, dispatch, refresh);
+        ObserveRackDeviceEditing(observed, dispatch, refresh);
         return new { nota_revision = revision, native_sha256 = hash, editing = observed };
     }
 
@@ -268,6 +271,54 @@ internal static class Editing
         observed.Add("delete_scene", ObserveStep(engine, project, () => session.DeleteScene(3), Read));
         observed.Add("copy_session_slot", ObserveStep(engine, project, () => session.CopySessionSlot(track, 0, track, 2), Read));
         observed.Add("clear_session_slot", ObserveStep(engine, project, () => session.ClearSessionSlot(track, 2), Read));
+    }
+
+    private static void ObserveRackDeviceEditing(Dictionary<string, object> observed, IEngineDispatch dispatch, IArrangementRefresh refresh)
+    {
+        using var engine = new Engine();
+        var project = new ProjectTools(engine.Tracks, engine.Transport, engine.History, dispatch, refresh);
+        var instruments = new InstrumentTools(engine.Tracks, engine.Mixer, engine.Audio, engine.History, dispatch, refresh);
+        var racks = new RackTools(engine.Tracks, engine.History, dispatch, refresh);
+        using var services = new ServiceCollection()
+            .AddSingleton(dispatch)
+            .AddSingleton(refresh)
+            .BuildServiceProvider();
+        var devices = new DeviceInterfaceTools(services, engine.Tracks, engine.Transport, engine.History, dispatch, refresh);
+        int track = instruments.AddInstrumentTrack(3).GetAwaiter().GetResult();
+        int targetChain = racks.AddRackChain(track, 16).GetAwaiter().GetResult();
+        int siblingChain = racks.AddRackChain(track, 16).GetAwaiter().GetResult();
+        var target = new DeviceRef(track, "instrument", Rack: new RackRef(targetChain, "instrument"));
+        var sibling = new DeviceRef(track, "instrument", Rack: new RackRef(siblingChain, "instrument"));
+
+        DeviceInterfaceTools.RawParam[] Parameters(DeviceRef address) =>
+            (DeviceInterfaceTools.RawParam[])devices.GetDeviceState(address, raw: true).GetAwaiter().GetResult().Parameters!;
+        var original = Parameters(target);
+        var other = Parameters(sibling);
+        var rejected = false;
+        engine.History.Clear();
+        try
+        {
+            devices.SetDeviceParams(target, raw: [new(Index: 1, Value: 0.25f), new(Index: 3, Value: 1.5f)])
+                .GetAwaiter().GetResult();
+        }
+        catch (ArgumentException error) when (error.Message.Contains("raw[1].value", StringComparison.Ordinal))
+        {
+            rejected = true;
+        }
+        if (!rejected || !Parameters(target).SequenceEqual(original) || project.Undo().GetAwaiter().GetResult())
+            throw new InvalidOperationException("The rejected rack edit changed device parameters or history");
+
+        float[] Read()
+        {
+            var current = Parameters(target);
+            var untouched = Parameters(sibling);
+            if (!untouched.SequenceEqual(other))
+                throw new InvalidOperationException("The rack edit changed the sibling device");
+            return [current[1].Value, current[3].Value, untouched[1].Value, untouched[3].Value];
+        }
+        var history = ObserveStep(engine, project,
+            () => devices.SetDeviceParams(target, raw: [new(Index: 1, Value: 0.75f), new(Index: 3, Value: 0.125f)]), Read);
+        observed.Add("set_device_params", new { rejected, history });
     }
 
     private sealed class SyncDispatch : IEngineDispatch

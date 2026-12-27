@@ -1795,7 +1795,8 @@ impl Desktop {
             clock.stop();
         }
         let _ = clock.seek(self.playback.beat);
-        if !draining && self.remote.has_active_clients() {
+        let has_clients = !draining && self.remote.has_active_clients();
+        if has_clients {
             let runtime = self.playback.studio_runtime(&workspace.session, false);
             self.remote.present(
                 &workspace.session,
@@ -1804,7 +1805,21 @@ impl Desktop {
                 self.playback.remote_meters(&workspace.session),
             );
         }
-        let events = self.remote.tick(&mut workspace.session, clock, selected);
+        let notes = if has_clients
+            && !self.exit_approved
+            && (self.editor_visible || workspace.editor.is_floating())
+        {
+            workspace.editor.remote_articulation_selection(
+                &workspace.session,
+                &workspace.song,
+                workspace.arrangement.selection,
+            )
+        } else {
+            None
+        };
+        let events = self
+            .remote
+            .tick(&mut workspace.session, clock, selected, notes);
         if workspace.session.stamp() != before {
             self.revision_changed(ctx);
         }

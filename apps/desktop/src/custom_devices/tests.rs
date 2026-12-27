@@ -76,7 +76,7 @@ fn project(root: &Path) -> (ProjectSession, String) {
         "type":1,"volume":1.0,
         "instrument":{"kind":20,"state":instrument},
         "midiEffects":[{"kind":7,"state":midi}],
-        "devices":[{"builtinKind":28,"state":effect,"ndmsCustomInstance":77}],
+        "devices":[{"builtinKind":28,"state":effect}],
         "midiClips":[{"startBeat":0.0,"lengthBeats":1.0,
             "notes":[{"pitch":60,"start":0.0,"length":0.25,"velocity":1.0}]}]
     }]);
@@ -138,6 +138,9 @@ fn all_three_custom_categories_use_approved_source_and_samples_and_revoke_live()
     let folder = tempfile::tempdir().unwrap();
     let source = folder.path().join("source.nota");
     let (session, _) = project(&source);
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"][0]["devices"][0][INSTANCE_FIELD] = json!(77);
+    let session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
     let mut approvals = Approvals::default();
 
     let inactive = prepare_inactive(session.document()).unwrap();
@@ -522,3 +525,5 @@ fn desktop_export_writes_approved_pcm_and_declines_a_revoked_plan() {
     assert!(finish(&job).is_err());
     assert!(!rejected.exists());
 }
+
+mod workflow;

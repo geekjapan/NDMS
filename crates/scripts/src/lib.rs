@@ -21,6 +21,7 @@ mod process;
 #[cfg(all(windows, feature = "worker"))]
 #[doc(hidden)]
 pub use process::windows::serve_windows_worker;
+mod project_history;
 mod project_view;
 mod rack;
 mod rack_grouping;
@@ -587,6 +588,7 @@ impl ScriptHost {
                     mosaics,
                     rhythms,
                     sample_infos,
+                    shared_versions: None,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     tempo_override_requested: false,
@@ -602,6 +604,7 @@ impl ScriptHost {
             reserved,
             review,
             event_permit: None,
+            version_publication: None,
         })
     }
 
@@ -611,6 +614,7 @@ impl ScriptHost {
             if cancel.is_cancelled() {
                 return Err(ScriptError::Cancelled);
             }
+            project_history::check(run.version_publication.as_deref())?;
             check_approval(
                 &self.approvals.lock().unwrap(),
                 run.fingerprint,
@@ -953,6 +957,7 @@ impl ScriptHost {
             approval: run.approval,
             review: run.review,
             event_permit: run.event_permit,
+            version_publication: run.version_publication,
             mode: run.request.mode,
             cancel: cancel.clone(),
             declaration: output.declaration,
@@ -1003,6 +1008,7 @@ impl ScriptHost {
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
         self.verify_staged(&staged, cancel)?;
+        project_history::check(staged.version_publication.as_deref())?;
         if let Some(review) = &staged.review {
             review.verify_session(session)?;
         }
@@ -1085,6 +1091,7 @@ pub struct ScriptRun {
     reserved: Vec<(u32, TrackReservation)>,
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
+    version_publication: Option<project_history::PublicationCheck>,
 }
 
 impl ScriptRun {
@@ -1107,6 +1114,7 @@ pub struct StagedRun {
     destructive_operations: Vec<&'static str>,
     commands: Vec<Command>,
     event_permit: Option<EventPermit>,
+    version_publication: Option<project_history::PublicationCheck>,
     review: Option<BundleScript>,
     mode: RunMode,
     cancel: Cancellation,

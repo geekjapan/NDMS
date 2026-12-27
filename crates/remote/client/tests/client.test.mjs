@@ -50,6 +50,8 @@ test('remote gestures follow one connection and one project generation', { timeo
   const held = new Set();
   const errors = [];
   let generation = 7;
+  let revision = 1;
+  let holdTrackSnapshot = false;
   let peer;
   let resumed;
   let selected = 5;
@@ -58,11 +60,17 @@ test('remote gestures follow one connection and one project generation', { timeo
 
   const publish = (ws, t, extras = {}) => ws.send(JSON.stringify({ t, g: generation, ...extras }));
   const project = (ws, access = 'control') => publish(ws, 'proj', {
-    host: 'Synthetic Host', tracks, you: selected, access, follow: following, ready: true,
+    host: 'Synthetic Host', tracks, you: selected, access, follow: following, ready: true, rev: revision,
     sections: [['Start', 0], ['Verse', 8], ['Outro', 28]],
   });
   const macro = (ws, id, name, txt) => publish(ws, 'mac', {
     id, di: 0, pg: 0, devs: ['Synth'], pgs: ['Main'], k: [{ n: name, v: 0.4, txt }],
+  });
+
+  const xy = (ws, id, ok = true) => publish(ws, 'xy', {
+    id, ok, auto: false,
+    x: ok ? { n: 'Cutoff', d: 'Auto Filter', v: 0.35, txt: '440 Hz', map: null, tilt: null } : {},
+    y: ok ? { n: 'Resonance', d: 'Auto Filter', v: 0.45, txt: '45%', map: null, tilt: null } : {},
   });
 
   const server = createServer((request, response) => {
@@ -122,7 +130,7 @@ test('remote gestures follow one connection and one project generation', { timeo
       if (message.t === 'track') {
         selected = message.id;
         following = false;
-        project(ws);
+        if (!holdTrackSnapshot) project(ws);
       }
       if (message.t === 'follow') {
         following = message.on;
@@ -411,6 +419,141 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(await page.getByText('55%').count(), 1);
     assert.equal(await page.getByText('99%').count(), 0);
 
+    await page.getByRole('button', { name: 'XY', exact: true }).tap();
+    await until(() => seen.some(message => message.t === 'sub' && message.s === 'XY'), 'XY subscribes');
+    await page.getByText('Waiting for XY controls…').waitFor();
+    xy(peer, 5);
+    xy(peer, 8, false);
+    await page.getByText('This track has no Auto Filter or Nota Flux XY controls.').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Hold', exact: true }).isDisabled(), true);
+    xy(peer, 8);
+    await page.getByText('440 Hz', { exact: true }).waitFor();
+
+    const padXy = page.getByRole('img', { name: 'XY pad' });
+    const cutoff = page.getByRole('slider', { name: 'X · Cutoff' });
+    const resonance = page.getByRole('slider', { name: 'Y · Resonance' });
+    const xyMessages = () => seen.filter(({ t }) => t === 'xy');
+    const touchXy = async (type, pointerId, x, y) => {
+      await padXy.scrollIntoViewIfNeeded();
+      const box = await padXy.boundingBox();
+      await padXy.dispatchEvent(type, {
+        pointerId, pointerType: 'touch', button: 0, bubbles: true,
+        clientX: box.x + box.width * x, clientY: box.y + box.height * (1 - y),
+      });
+    };
+    const closeTo = (actual, expected) => assert.ok(Math.abs(actual - expected) < .005);
+    const assertXy = (message, phase, x, y, axis = 0) => {
+      assert.equal(message.ph, phase);
+      assert.equal(message.i, axis);
+      assert.equal(message.s, 'xy');
+      assert.equal(message.g, generation);
+      closeTo(message.v, x);
+      closeTo(message.v2, y);
+    };
+
+    await cutoff.press('ArrowRight');
+    await until(() => xyMessages().length === 2, 'keyboard step sends one complete X transaction');
+    xyMessages().forEach((message, i) => assertXy(message, i === 0 ? 1 : 2, .36, .45, 1));
+    await resonance.press('End');
+    await until(() => xyMessages().length === 4, 'keyboard End reaches maximum in Y');
+    assertXy(xyMessages().at(-1), 2, .36, 1, 2);
+
+    await touchXy('pointerdown', 70, .25, .30);
+    await until(() => xyMessages().length === 5, 'touch begins the two-axis transaction');
+    await delay(30);
+    await touchXy('pointermove', 70, .75, .80);
+    await until(() => xyMessages().length === 6, 'moving the captured touch updates the preview');
+    await touchXy('pointerdown', 71, 1, 0);
+    await touchXy('pointercancel', 71, 1, 0);
+    assert.equal(await cutoff.getAttribute('aria-valuetext'), '75%');
+    await touchXy('pointercancel', 70, 0, 0);
+    await touchXy('pointerup', 70, 0, 0);
+    await until(() => xyMessages().length === 7, 'cancel ends the active touch only once');
+    assertXy(xyMessages().at(-2), 0, .75, .80);
+    assertXy(xyMessages().at(-1), 2, .75, .80);
+
+    xy(peer, 8);
+    await page.getByText('440 Hz', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Return', exact: true }).tap();
+    await touchXy('pointerdown', 72, .90, .15);
+    assert.equal(await resonance.getAttribute('aria-valuetext'), '15%');
+    await touchXy('pointerup', 72, .90, .15);
+    await until(() => xyMessages().length === 9, 'Return sends only the home value as its commit');
+    assertXy(xyMessages().at(-1), 2, .35, .45);
+    await page.getByText('440 Hz', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Hold', exact: true }).tap();
+
+    await touchXy('pointerdown', 73, .7, .8);
+    await page.setViewportSize({ width: 812, height: 375 });
+    await until(() => xyMessages().length === 11, 'rotation finalizes the held position');
+    assertXy(xyMessages().at(-1), 2, .7, .8);
+    await touchXy('pointermove', 73, .2, .2);
+    await touchXy('pointerup', 73, .2, .2);
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+    await touchXy('pointerdown', 74, .6, .8);
+    await until(() => xyMessages().length === 12, 'held touch before changing track');
+    holdTrackSnapshot = true;
+    await page.locator('#tracks').selectOption('5');
+    await until(() => selected === 5, 'host received track selection');
+    await page.getByText('Waiting for XY controls…').waitFor();
+    xy(peer, 8);
+    await touchXy('pointerup', 74, .6, .8);
+    await touchXy('pointerdown', 75, 1, 1);
+    await touchXy('pointerup', 75, 1, 1);
+    assert.equal(await cutoff.count(), 0);
+    holdTrackSnapshot = false;
+    project(peer);
+    xy(peer, 8);
+    xy(peer, 5);
+    await cutoff.waitFor();
+    assert.equal(xyMessages().length, 12);
+
+    await touchXy('pointerdown', 76, .25, .70);
+    await until(() => xyMessages().length === 13, 'held touch before the host edits the project');
+    revision++;
+    project(peer);
+    await page.getByText('Waiting for XY controls…').waitFor();
+    await touchXy('pointercancel', 76, .25, .70);
+    xy(peer, 5);
+    await page.getByText('440 Hz', { exact: true }).waitFor();
+    assert.equal(xyMessages().length, 13);
+
+    await touchXy('pointerdown', 77, .25, .70);
+    await until(() => xyMessages().length === 14, 'held touch before socket disconnect');
+    peer.close();
+    await until(() => resumed, 'XY reconnects with a held touch');
+    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'XY' });
+    resumed = null;
+    xy(peer, 5);
+    project(peer, 'play');
+    await page.getByText('Waiting for XY controls…').waitFor();
+    xy(peer, 5);
+    await page.getByText('The host allows this device to play notes only.').waitFor();
+    assert.equal(await cutoff.isDisabled(), true);
+    await touchXy('pointerup', 77, .25, .70);
+    await touchXy('pointerdown', 78, 1, 1);
+    await touchXy('pointerup', 78, 1, 1);
+    assert.equal(xyMessages().length, 14);
+    const previousGeneration = generation;
+    generation++;
+    project(peer);
+    publish(peer, 'xy', {
+      g: previousGeneration, id: selected, ok: true,
+      x: { n: 'Stale X', v: 1 }, y: { n: 'Stale Y', v: 1 },
+    });
+    await page.getByText('Waiting for XY controls…').waitFor();
+    assert.equal(await page.getByRole('slider', { name: 'X · Stale X' }).count(), 0);
+    xy(peer, 5);
+    await cutoff.waitFor();
+    const bounds = await padXy.boundingBox();
+    await padXy.tap({ position: { x: bounds.width * .5, y: bounds.height * .5 } });
+    await until(() => xyMessages().length === 16, 'browser touch captures and releases the XY pointer');
+    assertXy(xyMessages().at(-2), 1, .5, .5);
+    assertXy(xyMessages().at(-1), 2, .5, .5);
+
     const readTheme = () => page.evaluate(() => {
       const root = document.documentElement;
       const style = getComputedStyle(root);
@@ -471,9 +614,153 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(fallback.buttonRadius, '8px');
     assert.ok(Math.abs(parseFloat(fallback.surfaceRadius) - 14.4) < 0.01);
 
+    const ccTab = page.getByRole('button', { name: 'CC', exact: true });
+    const addSlider = page.getByRole('button', { name: '+ Add slider', exact: true });
+    const sustain = page.getByRole('slider', { name: 'Sustain', exact: true });
+    const modulation = page.getByRole('slider', { name: 'Modulation', exact: true });
+    const ccMessages = () => seen.filter(({ t }) => t === 'cc');
+    const cc = (value, id = 5) => ({ t: 'cc', id, channel: 16, cc: 64, value, g: generation });
+    await ccTab.click();
+    await until(() => seen.some(({ t, s }) => t === 'sub' && s === 'CC'), 'CC subscribes');
+    assert.equal(await modulation.inputValue(), '0');
+    assert.equal(await page.getByRole('slider', { name: 'Expression', exact: true }).inputValue(), '127');
+    await addSlider.click();
+    const controllers = page.getByLabel('Controller');
+    const allowed = await controllers.locator('option').evaluateAll(options => options.map(option => Number(option.value)));
+    assert.equal(allowed.length, 112);
+    assert.ok([0, 64, 66, 69, 119].every(value => allowed.includes(value)));
+    assert.ok([6, 38, 96, 97, 98, 99, 100, 101, 120].every(value => !allowed.includes(value)));
+    await page.getByLabel('Name', { exact: true }).fill(' Sustain ');
+    await controllers.selectOption('64');
+    await page.getByLabel('Channel').selectOption('16');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await sustain.waitFor();
+    assert.equal(await page.getByLabel('Edit Sustain').innerText(), 'Sustain\nCC 64 · Ch 16');
+
+    await pointer(sustain, 'pointerdown', 90);
+    await sustain.fill('127');
+    await until(() => ccMessages().length === 1, 'CC reaches the subscribed track');
+    await modulation.dispatchEvent('pointerdown', {
+      pointerId: 91, pointerType: 'touch', button: 0, bubbles: true, cancelable: true,
+    });
+    await modulation.fill('50');
+    assert.equal(await modulation.inputValue(), '0');
+    await pointer(modulation, 'pointercancel', 91);
+    assert.equal(await sustain.inputValue(), '127');
+    await pointer(sustain, 'pointercancel', 90);
+    await pointer(sustain, 'pointerup', 90);
+    await until(() => ccMessages().length === 2, 'cancelling the active touch releases the pedal');
+    assert.deepEqual(ccMessages(), [cc(127), cc(0)]);
+    assert.equal(await sustain.inputValue(), '0');
+
+    await sustain.press('End');
+    await until(() => ccMessages().length === 3, 'keyboard can set the pedal');
+    await page.evaluate(() => {
+      const prior = Object.getOwnPropertyDescriptor(document, 'hidden');
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      if (prior) Object.defineProperty(document, 'hidden', prior);
+      else delete document.hidden;
+    });
+    await until(() => ccMessages().length === 4, 'hiding releases the pedal');
+    assert.deepEqual(ccMessages().slice(2), [cc(127), cc(0)]);
+
+    await sustain.press('End');
+    await page.getByRole('button', { name: 'Articulations', exact: true }).click();
+    await page.getByText('Waiting for articulation maps…').waitFor();
+    await until(() => ccMessages().length === 6, 'switching MIDI modes releases the pedal');
+    assert.deepEqual(ccMessages().slice(4), [cc(127), cc(0)]);
+    const loaded = [
+      { id: 5, track: 'Test Synth', name: 'Test Strings' },
+      { id: 8, track: 'Test Drums', name: '' },
+    ];
+    const art = (extra = {}) => publish(peer, 'art', {
+      id: 5, maps: loaded, count: 2, current: -1, revision: 'selection-1', items: [
+        { id: 17, name: 'Legato', color: '#123456', default: true },
+        { id: 18, name: 'Staccato', color: '#ABCDEF', default: false },
+      ], ...extra,
+    });
+    const legato = page.getByRole('button', { name: 'Legato Default', exact: true });
+    const clearArt = page.getByRole('button', { name: 'Clear assignment', exact: true });
+    const artCommands = () => seen.filter(({ t }) => t === 'art');
+    art({ count: 0 });
+    await legato.waitFor();
+    assert.equal(await legato.isDisabled(), true);
+    art({ revision: '' });
+    await page.getByText('2 notes selected · Mixed').waitFor();
+    assert.equal(await legato.isDisabled(), true);
+    art();
+    art();
+    await legato.click();
+    await until(() => artCommands().length === 1, 'articulation submits the precise selected-note revision');
+    assert.deepEqual(artCommands(), [{ t: 'art', id: 5, i: 17, s: 'selection-1', g: generation }]);
+    assert.equal(await legato.getAttribute('aria-pressed'), 'false');
+    art({ current: 17, revision: 'selection-2' });
+    await page.locator('.art-choices button[aria-pressed="true"]').waitFor();
+    assert.equal(await legato.getAttribute('aria-pressed'), 'true');
+    await clearArt.click();
+    await until(() => artCommands().length === 2, 'clear uses the latest host revision');
+    assert.deepEqual(artCommands().at(-1), { t: 'art', id: 5, i: 0, s: 'selection-2', g: generation });
+    assert.equal(await legato.getAttribute('aria-pressed'), 'true');
+    art({ current: 0 });
+    await page.locator('.art-choices button:disabled').waitFor();
+    assert.equal(await clearArt.isDisabled(), true);
+
+    const staleLegato = await legato.elementHandle();
+    holdTrackSnapshot = true;
+    await page.getByLabel('Track and articulation map').selectOption('8');
+    await until(() => selected === 8, 'choosing a map changes the selected track');
+    art();
+    await page.getByText('Waiting for articulation maps…').waitFor();
+    await staleLegato.evaluate(control => control.click());
+    holdTrackSnapshot = false;
+    project(peer);
+    art();
+    art({ id: 8, count: 1, items: [{ id: 21, name: 'Brush', color: '#12345678' }] });
+    await page.getByRole('button', { name: 'Brush', exact: true }).waitFor();
+    assert.equal(await legato.count(), 0);
+    assert.equal(artCommands().length, 2);
+
+    revision++;
+    project(peer);
+    await page.getByText('Waiting for articulation maps…').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Brush', exact: true }).count(), 0);
+    project(peer, 'play');
+    art({ id: 8 });
+    await page.getByText('Enable full control in NDMS to send MIDI CC.').waitFor();
+    assert.equal(await sustain.count(), 0);
+    assert.equal(await clearArt.count(), 0);
+    project(peer);
+    art({ id: 8, g: generation - 1 });
+    await page.getByText('Waiting for articulation maps…').waitFor();
+    assert.equal(artCommands().length, 2);
+    await page.getByRole('button', { name: 'CC sliders', exact: true }).click();
+    await sustain.press('End');
+    await until(() => ccMessages().length === 7, 'CC uses the newly confirmed current track');
+    const trackChange = seen.length;
     await page.locator('#tracks').selectOption('5');
     await until(() => selected === 5 && !following, 'choosing a track stops following the host');
+    assert.deepEqual(seen.slice(trackChange, trackChange + 2), [cc(0, 8), { t: 'track', id: 5, g: generation }]);
+    assert.deepEqual(ccMessages().slice(6), [cc(127, 8), cc(0, 8)]);
+    await page.locator('#tracks:enabled').waitFor();
+    await sustain.press('End');
+    await until(() => ccMessages().length === 9, 'pedal held before host changes track');
+    const hostChange = seen.length;
+    selected = 8;
+    project(peer);
+    await page.waitForFunction(() => document.querySelector('#tracks').value === '8');
+    assert.equal(await sustain.inputValue(), '0');
+    await sustain.press('End');
+    await until(() => ccMessages().length === 10, 'another pedal can be sent after a host-driven change');
+    assert.deepEqual(seen.slice(hostChange), [cc(127, 8)]);
+    selected = 5;
+    project(peer);
+    await page.waitForFunction(() => document.querySelector('#tracks').value === '5');
+    await sustain.press('End');
+    await until(() => ccMessages().length === 11, 'pedal held before leaving the screen');
     await page.getByRole('button', { name: 'Pads', exact: true }).click();
+    await until(() => ccMessages().length === 12, 'leaving CC releases the pedal');
+    assert.deepEqual(ccMessages().slice(8), [cc(127), cc(127, 8), cc(127), cc(0)]);
     const pad = page.locator('[data-pitch]').first();
     await pad.tap();
     await until(() => seen.some(message => message.t === 'off' && message.p === 36), 'touch tap releases the pad');
@@ -483,6 +770,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     generation++;
     project(peer, 'play');
     publish(peer, 'tp', { g: generation - 1, bpm: 30 });
+    await page.locator('[data-transport="play"]:disabled').waitFor();
     await page.getByText('Project changed.', { exact: false }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Play', exact: true }).isEnabled(), false);
     assert.equal(await page.getByText('30.0 BPM').count(), 0);
@@ -523,7 +811,15 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.reload();
     await until(() => resumed, 'reload in the same tab re-authenticates');
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
-    assert.equal(await page.evaluate(() => localStorage.length), 0);
+    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage)), ['ndms-remote-cc-sliders']);
+    project(peer);
+    await ccTab.click();
+    await sustain.waitFor();
+    assert.equal(await sustain.inputValue(), '0');
+    assert.equal(await page.getByLabel('Edit Sustain').innerText(), 'Sustain\nCC 64 · Ch 16');
+    await page.getByLabel('Edit Sustain').click();
+    await page.getByRole('button', { name: 'Remove', exact: true }).click();
+    assert.equal(await sustain.count(), 0);
     publish(peer, 'denied', { why: 'forgotten' });
     peer.close();
     await page.getByText('Access revoked.', { exact: false }).waitFor();

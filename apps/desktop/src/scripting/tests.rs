@@ -12,19 +12,90 @@ fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSession) {
     let directory = tempfile::tempdir().unwrap();
     let bundle = directory.path().join("synthetic.nota");
     fs::create_dir_all(bundle.join("scripting")).unwrap();
-    let path = bundle.join("scripting/example.js");
+    let id = "2ccb2eb5-0561-4051-a9ec-45b007cdb9d9";
+    let file = format!("scripting/{id}.js");
+    let path = bundle.join(&file);
     fs::write(&path, source).unwrap();
     fs::write(
         bundle.join("project.json"),
         json!({
             "formatVersion": 38,
-            "scripting": { "items": [{ "file": "scripting/example.js", "name": "Synthetic" }] }
+            "scripting": { "items": [{ "id": id, "file": file, "kind": "script", "name": "Synthetic" }] }
         })
         .to_string(),
     )
     .unwrap();
     let session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
     (directory, path, session)
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn local_version_access_is_scoped_to_the_reviewed_script() {
+    let (root, _, original) = fixture(
+        br#"
+tool({ name: "Versions", can: "read", run() {
+  return typeof nota.list_versions === "function" ? nota.list_versions({}) : "hidden";
+}});
+"#,
+    );
+    let saved = ndms_history::save_version(
+        original.document(),
+        &root.path().join("saved.nota"),
+        Some("private note"),
+    )
+    .unwrap();
+    let id = ndms_history::read_history(saved.root())
+        .unwrap()
+        .head
+        .unwrap();
+    let mut session = ProjectSession::new(saved);
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel
+            .handle(intent, &mut session, &ctx, ScriptTransport::default())
+            .unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let mut run = |panel: &mut ScriptPanel| {
+        panel
+            .handle(Intent::Run, &mut session, &ctx, ScriptTransport::default())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            panel.poll(&mut session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result
+            .clone()
+    };
+    assert_eq!(run(&mut panel), "hidden");
+    panel.review.as_mut().unwrap().share_versions = Some(Arc::new(()));
+    let result = run(&mut panel);
+    assert_eq!(result["versions"].as_array().unwrap().len(), 1);
+    let entry = &result["versions"][0];
+    assert_eq!(entry["id"], id);
+    assert_eq!(entry["current"], true);
+    assert_eq!(entry["canOpen"], true);
+    assert!(result["projectPath"].is_null() && entry["label"].is_null() && entry["note"].is_null());
+    assert!(!result.to_string().contains("private note"));
+    panel.review.as_mut().unwrap().share_versions = None;
+    assert_eq!(run(&mut panel), "hidden");
+    let review = panel.review.as_mut().unwrap();
+    review.share_versions = Some(Arc::new(()));
+    review.revoke();
+    assert!(review.share_versions.is_none());
+    assert!(!session.can_undo());
 }
 
 #[test]

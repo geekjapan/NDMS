@@ -50,6 +50,14 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
 fn evaluate(request: Request) -> Outcome {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if !request.arguments.is_object()
+        || request
+            .project
+            .shared_versions
+            .as_ref()
+            .is_some_and(|snapshot| {
+                !matches!(request.mode, RunMode::Run)
+                    || snapshot.len() > crate::project_history::MAX_BYTES
+            })
         || request.project.tracks.len() > MAX_TRACKS
         || request.project.mosaics.len() > crate::mosaic::MAX_TRACKS
         || request.project.rhythms.len() > crate::rhythm::MAX_RHYTHM_TRACKS
@@ -784,7 +792,15 @@ fn install_bridge<'js>(
         }
     })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-    let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS, DESTROY_OPERATIONS))?;
+    let history_shared = {
+        let state = state.borrow();
+        state.local_run && state.project.shared_versions.is_some()
+    };
+    let reads: Vec<_> = READ_OPERATIONS
+        .iter()
+        .filter(|(name, _)| history_shared || *name != "list_versions")
+        .collect();
+    let operations = serialize(&(EDIT_OPERATIONS, reads, DESTROY_OPERATIONS))?;
     let read_insert_macros = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, args: Value<'js>| {
@@ -1212,7 +1228,10 @@ fn install_bridge<'js>(
             ctx.json_parse(serialize(&result)?)
         }
     })?;
-    let definition = Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| {
+    let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
+        if !history_shared && name == "list_versions" {
+            return Err(Exception::throw_range(&ctx, "unknown script operation"));
+        }
         let tool = script_definition(&ndms_mcp::Toolsets::default(), &name)
             .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
         ctx.json_parse(serialize(&tool)?)
@@ -1231,6 +1250,15 @@ fn install_bridge<'js>(
             }
             let args = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid reference arguments"))?;
+            if history_shared && name == "list_versions" {
+                let state = state.borrow();
+                let versions = state
+                    .project
+                    .shared_versions
+                    .as_deref()
+                    .ok_or(Error::Unknown)?;
+                return ctx.json_parse(versions);
+            }
             if name == "list_midi_output_roles" {
                 let state = state.borrow();
                 let roles = state
@@ -1257,6 +1285,7 @@ fn install_bridge<'js>(
     })?;
     let commands = Object::new(ctx.clone())?;
     commands.set("reference", reference)?;
+    commands.set("historyShared", history_shared)?;
     commands.set("definition", definition)?;
     commands.set("stage", stage)?;
     commands.set("getTracks", get_tracks)?;

@@ -108,6 +108,38 @@ enum NoteDragKind {
 }
 
 impl Editor {
+    pub(crate) fn remote_articulation_selection(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        selection: Option<Selection>,
+    ) -> Option<ndms_remote::ArticulationSelection> {
+        if self.page != Page::Clip
+            || self.drag.is_some()
+            || self.note_press.is_some()
+            || self.note_copy.is_some()
+            || self.selected_notes.is_empty()
+        {
+            return None;
+        }
+        let selection = selection?;
+        let track = song.track(selection.track)?;
+        let index = selection.clip?;
+        if !matches!(track.clips.get(index)?.content, ClipContent::Midi(_)) {
+            return None;
+        }
+        let clip = clip_id(session, track, index)?;
+        if self.target != Some(clip) {
+            return None;
+        }
+        Some(ndms_remote::ArticulationSelection::new(
+            session.stamp(),
+            track.id,
+            clip,
+            self.selected_notes.iter().copied().collect(),
+        ))
+    }
+
     pub(crate) fn is_floating(&self) -> bool {
         self.floating
     }
@@ -2267,6 +2299,68 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn remote_articulation_selection_follows_the_editable_piano_roll() {
+        let (session, ctx) = fixture();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let track = &song.tracks[0];
+        let selection = Selection {
+            track: track.id,
+            clip: Some(0),
+        };
+        let mut editor = Editor::default();
+        let capture = |editor: &Editor, selection| {
+            editor.remote_articulation_selection(&session, &song, selection)
+        };
+        let mut frame = 0;
+        let mut draw = |editor: &mut Editor, events| {
+            frame += 1;
+            let (output, commands) = edit_frame(
+                &ctx, frame, editor, &session, &song, &assets, selection, events,
+            );
+            assert!(commands.is_empty());
+            output
+        };
+
+        assert!(capture(&editor, Some(selection)).is_none());
+        let initial = draw(&mut editor, Vec::new());
+        let tone = track_color(track.color).gamma_multiply(0.8);
+        let note = initial
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == tone => Some(rect.rect.center()),
+                _ => None,
+            })
+            .expect("visible MIDI note");
+        draw(
+            &mut editor,
+            vec![Event::PointerMoved(note), click(note, true)],
+        );
+        assert!(capture(&editor, Some(selection)).is_none());
+        let selected = draw(&mut editor, vec![click(note, false)]);
+        assert!(capture(&editor, Some(selection)).is_some());
+        assert!(capture(&editor, None).is_none());
+
+        let pattern = selected
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "Pattern" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Pattern tab");
+        draw(
+            &mut editor,
+            vec![Event::PointerMoved(pattern), click(pattern, true)],
+        );
+        draw(&mut editor, vec![click(pattern, false)]);
+        assert!(capture(&editor, Some(selection)).is_none());
     }
 
     #[test]

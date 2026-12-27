@@ -15,10 +15,10 @@ use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
 use ndms_remote::{
-    Access, ControlBinding, ControlDevice, ControlKnob, ControlPage, HostAction, HostCapabilities,
-    RemoteHub, TrackControls,
+    Access, ArticulationSelection, ControlBinding, ControlDevice, ControlKnob, ControlPage,
+    HostAction, HostCapabilities, RemoteHub, TrackControls,
 };
-use ndms_session::{Command, DeviceKind, ProjectSession};
+use ndms_session::{ClipKind, Command, DeviceKind, ProjectSession};
 use ndms_transport::Transport;
 use serde_json::json;
 
@@ -57,31 +57,38 @@ fn controls(session: &ProjectSession) -> Vec<TrackControls> {
         .map(|(index, name)| {
             let track = session.track_id(index).unwrap();
             let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-            let normalized = session.document().manifest()["tracks"][index]["devices"][0]["params"]
-                [0]
-            .as_f64()
-            .unwrap();
+            let knob = |parameter: usize, name: &str| {
+                let normalized =
+                    session.document().manifest()["tracks"][index]["devices"][0]["params"]
+                        [parameter]
+                        .as_f64()
+                        .unwrap();
+                ControlKnob {
+                    name: name.into(),
+                    normalized,
+                    text: format!("{:.0}%", normalized * 100.0),
+                    automated: false,
+                    binding: ControlBinding::DeviceParameter {
+                        device,
+                        parameter,
+                        min: 0.0,
+                        max: 1.0,
+                    },
+                }
+            };
             TrackControls {
                 track,
                 devices: vec![ControlDevice {
                     name: "Synthetic Filter".into(),
                     pages: vec![ControlPage {
                         name: "Main".into(),
-                        knobs: vec![ControlKnob {
-                            name: name.into(),
-                            normalized,
-                            text: format!("{:.0}%", normalized * 100.0),
-                            automated: false,
-                            binding: ControlBinding::DeviceParameter {
-                                device,
-                                parameter: 0,
-                                min: 0.0,
-                                max: 1.0,
-                            },
-                        }],
+                        knobs: vec![knob(0, name)],
                     }],
                 }],
-                xy: None,
+                xy: Some((
+                    "Synthetic Filter".into(),
+                    [knob(0, "Cutoff"), knob(1, "Resonance")],
+                )),
             }
         })
         .collect()
@@ -146,9 +153,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "sceneCount": 2,
         "tracks": [
             {"type":1,"name":"Synthetic Browser Track","instrument":{"kind":0},"volume":1.0,
-                "devices":[{"builtinKind":7,"bypassed":true,"params":[0.23]}]},
+                "articulationMap":{"format":"nota-articulation-map","version":1,"name":"Synthetic map",
+                    "defaultArticulationId":1,"articulations":[{"id":1,"name":"Legato"},{"id":2,"name":"Pizzicato"}]},
+                "midiClips":[{"startBeat":256,"lengthBeats":2,"notes":[
+                    {"pitch":60,"start":0,"length":1,"velocity":0.8,"articulation":1},
+                    {"pitch":64,"start":0,"length":1,"velocity":0.7},
+                    {"pitch":67,"start":0,"length":1,"velocity":0.6,"articulation":1}
+                ]}],
+                "devices":[{"builtinKind":7,"bypassed":true,"params":[0.23, 0.37]}]},
             {"type":1,"name":"Synthetic Alternate Track","instrument":{"kind":0},"volume":1.0,
-                "devices":[{"builtinKind":7,"bypassed":true,"params":[0.61]}]}
+                "devices":[{"builtinKind":7,"bypassed":true,"params":[0.61, 0.48]}]}
         ],
         "transport": {"bpm": 128}
     }))?;
@@ -157,7 +171,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut hub = RemoteHub::new();
     hub.set_host_capabilities(HostCapabilities {
         notes: true,
+        cc: true,
         macros: true,
+        xy: true,
         ..HostCapabilities::default()
     });
     hub.set_selected_track(session.track_id(0));
@@ -212,6 +228,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "type": "level",
                         "volume": session.document().manifest()["tracks"][0]["volume"],
                         "canUndo": session.can_undo(),
+                        "art": session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
+                            .as_array().unwrap().iter().map(|note| note["articulation"].as_u64()).collect::<Vec<_>>(),
+                        "xy": session.document().manifest()["tracks"][0]["devices"][0]["params"],
                         "previews": hub.mix_previews().len(),
                     })
                 );
@@ -258,7 +277,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hub.set_controls(session.stamp(), controls(&session));
             controls_stamp = Some(session.stamp());
         }
-        hub.tick(&mut session, &mut transport, |event| events.push(event));
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        let selected = ArticulationSelection::new(
+            session.stamp(),
+            track,
+            clip,
+            [0, 1]
+                .map(|index| session.note_id(clip, index).unwrap())
+                .to_vec(),
+        );
+        hub.tick_with_articulation_selection(
+            &mut session,
+            &mut transport,
+            Some(selected),
+            |event| events.push(event),
+        );
         if refresh_on_drop.is_some_and(|connection| {
             !hub.active_clients()
                 .iter()
@@ -294,6 +328,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 HostAction::NoteOff { pitch, track } => {
                     ("off", Some(pitch), session.track_index(track))
+                }
+                HostAction::ControlChange {
+                    track,
+                    channel,
+                    cc,
+                    value,
+                } => {
+                    println!(
+                        "{}",
+                        json!({
+                            "type": "cc", "cc": cc, "channel": channel, "value": value,
+                            "track": session.track_index(track), "connection": event.connection
+                        })
+                    );
+                    continue;
                 }
                 HostAction::Play => ("play", None, None),
                 HostAction::Stop => ("stop", None, None),

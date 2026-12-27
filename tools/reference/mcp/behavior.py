@@ -2121,6 +2121,43 @@ def pinned_session_editing(session):
     }
 
 
+def pinned_rack_device_editing(session):
+    track = session.call("add_instrument_track", kind=3)
+    equal(session.call("add_rack_chain", trackId=track, instrumentKind=16), 0)
+    equal(session.call("add_rack_chain", trackId=track, instrumentKind=16), 1)
+    target, sibling = [
+        {"track": track, "chain": "instrument", "rack": {"chain": chain, "kind": "instrument"}}
+        for chain in range(2)
+    ]
+
+    def parameters(device):
+        return session.call("get_device_state", device=device, raw=True)["parameters"]
+
+    original = parameters(target)
+    other = parameters(sibling)
+    stamp = session.stamp
+    session.refuse("set_device_params", {"device": target, "raw": [
+        {"index": 1, "value": 0.25}, {"index": 3, "value": 1.5},
+    ]}, "raw[1].value", stamp=stamp)
+    equal(parameters(target), original)
+    equal(session.stamp, stamp)
+
+    def read():
+        current = parameters(target)
+        untouched = parameters(sibling)
+        equal(untouched, other)
+        return [current[1]["value"], current[3]["value"], untouched[1]["value"], untouched[3]["value"]]
+
+    history = observe_edit(session, lambda: session.call("set_device_params", device=target, raw=[
+        {"index": 1, "value": 0.75}, {"index": 3, "value": 0.125},
+    ]), read)
+    before = [0.5, 0.25, 0.5, 0.25]
+    after = [0.75, 0.125, 0.5, 0.25]
+    equal(history, {"before": before, "after": after, "undone": True, "undo": before,
+                    "redone": True, "redo": after})
+    return {"set_device_params": {"rejected": True, "history": history}}
+
+
 CASES = (
     (editing_history, "all", "baseline"),
     (session_launcher_settings, "all", "approved"),
@@ -2192,6 +2229,7 @@ CASES = (
     (pinned_section_editing, "all", "baseline"),
     (pinned_note_replacement, "all", "baseline"),
     (pinned_session_editing, "all", "approved"),
+    (pinned_rack_device_editing, "all", "baseline"),
 )
 
 
@@ -2219,8 +2257,9 @@ def compare_pinned_editing(reference, ndms):
     editing = reference["editing"]
     coverage = set(editing)
     previous_coverage = ORIGINAL_PINNED_EDITS | ADDITIONAL_PINNED_EDITS
-    if coverage not in (ORIGINAL_PINNED_EDITS, previous_coverage):
-        equal(coverage, previous_coverage | ARRANGEMENT_AND_SESSION_PINNED_EDITS)
+    arrangement_coverage = previous_coverage | ARRANGEMENT_AND_SESSION_PINNED_EDITS
+    if coverage not in (ORIGINAL_PINNED_EDITS, previous_coverage, arrangement_coverage):
+        equal(coverage, arrangement_coverage | {"set_device_params"})
     differences = {name: {"pinned": expected, "ndms": ndms.get(name)}
                    for name, expected in editing.items()
                    if name not in ndms or ndms[name] != expected}

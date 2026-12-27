@@ -193,6 +193,7 @@ impl ScriptPanel {
                     .map_err(|error| error.to_string())?,
                 watch.listener.cancellation().clone(),
                 Purpose::Event,
+                None,
             )?);
             ctx.request_repaint();
         }
