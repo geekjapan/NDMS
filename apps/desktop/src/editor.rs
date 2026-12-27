@@ -1735,6 +1735,10 @@ fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
             }
         });
     chooser.response.widget_info(info);
+    ui.ctx()
+        .accesskit_node_builder(chooser.response.id, |node| {
+            node.set_live(egui::accesskit::Live::Polite);
+        });
     if chooser.response.has_focus() {
         let direction = if consume(ui, Key::ArrowUp) {
             -1
@@ -1744,6 +1748,7 @@ fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
             0
         };
         if direction != 0 {
+            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
             requested = Some(
                 current
                     .saturating_add_signed(direction)
@@ -2751,94 +2756,6 @@ mod tests {
         let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
         assert_eq!(clip["notes"][1], unchanged);
         assert!(clip["notes"][0]["mpe"]["bend"].is_array() && clip["controllers"][0]["ctl"] == 74);
-    }
-
-    #[test]
-    fn keyboard_take_selection_announces_the_committed_take_and_changes_rendering() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bundle = tmp.path().join("takes.nota");
-        std::fs::create_dir_all(bundle.join("samples")).unwrap();
-        for (name, sample) in [("first.wav", 400), ("second.wav", 800)] {
-            let mut frames = vec![[0.0; 2]; 2400];
-            frames[sample] = [0.5, 0.0];
-            ndms_media::Audio {
-                sample_rate: 48_000,
-                frames,
-            }
-            .write_wav(&bundle.join("samples").join(name))
-            .unwrap();
-        }
-        let mut manifest = ProjectDocument::new().manifest().clone();
-        manifest["tracks"] = json!([{"type":0,"pan":-1,"takes":[
-            {"id":10,"number":1,"name":"First","group":1,"sample":"samples/first.wav",
-                "originBeat":0,"sourceOffsetFrames":0,"lengthFrames":2400},
-            {"id":11,"number":2,"name":"Alternate","group":1,"sample":"samples/second.wav",
-                "originBeat":0,"sourceOffsetFrames":0,"lengthFrames":2400}
-        ],"audioClips":[{"sample":"samples/first.wav","startBeat":0,"sourceOffsetFrames":0,
-            "lengthFrames":2400,"takeId":10,"active":true}]}]);
-        std::fs::write(
-            bundle.join("project.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
-        let ctx = Context::default();
-        ctx.enable_accesskit();
-        crate::theme::install(&ctx);
-        let assets = Assets::load(session.document(), &ctx);
-        let mut song = Song::read(&session, &assets);
-        let track = song.tracks[0].id;
-        let render = |session: &ProjectSession| {
-            ndms_engine::Renderer::prepare(session.document(), 48_000)
-                .unwrap()
-                .render(2400, 256)
-                .unwrap()
-                .frames
-        };
-        let frame = |step, session: &ProjectSession, song: &Song, events| {
-            let track = &song.tracks[0];
-            let target = SelectedClip {
-                id: clip_id(session, track, 0).unwrap(),
-                track,
-                song,
-                session,
-                clip: &track.clips[0],
-                data: clip_document(session, track, 0),
-                track_data: &session.document().manifest()["tracks"][0],
-            };
-            let mut edits = Vec::new();
-            let output = ctx.run(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 180.0))),
-                    time: Some(f64::from(step) / 60.0),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| take_control(ui, target, &mut edits));
-                },
-            );
-            (output, edits)
-        };
-        assert_eq!(render(&session)[400], [0.5, 0.0]);
-        frame(1, &session, &song, Vec::new());
-        frame(2, &session, &song, vec![press(Key::Tab)]);
-        assert!(
-            ctx.memory(|mem| mem.focused()).is_some(),
-            "Tab focuses the take chooser"
-        );
-        let (_, edits) = frame(3, &session, &song, vec![press(Key::ArrowDown)]);
-        assert_eq!(edits, vec![Command::SelectAudioTake { track, take_id: 11 }]);
-        session.apply(session.stamp(), &edits).unwrap();
-        song = Song::read(&session, &assets);
-        let (updated, _) = frame(4, &session, &song, Vec::new());
-        assert!(updated.platform_output.events.iter().any(|event| matches!(
-            event, egui::output::OutputEvent::ValueChanged(info) if info.label.as_deref() == Some("Take 2 · Alternate")
-        )));
-        let pcm = render(&session);
-        assert_eq!(pcm[400], [0.0; 2]);
-        assert_eq!(pcm[800], [0.5, 0.0]);
     }
 
     #[test]

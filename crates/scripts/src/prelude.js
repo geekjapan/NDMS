@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, definition, reference, getTracks, getTransport, getSend, getClips, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain, getSampleInfo}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
@@ -68,6 +68,8 @@
   nota.describe_device = args => getDeviceParameters('describe_device', args);
   nota.get_device_state = args => getDeviceParameters('get_device_state', args);
   nota.get_twin_pattern = getTwinPattern;
+  nota.get_sampler_info = args => getSampleInfo('get_sampler_info', args);
+  nota.get_grain_info = args => getSampleInfo('get_grain_info', args);
   nota.get_rhythm = args => getRhythm('get_rhythm', args);
   nota.get_rhythm_macros = args => getRhythm('get_rhythm_macros', args);
   nota.get_rhythm_voice_fx = args => getRhythm('get_rhythm_voice_fx', args);

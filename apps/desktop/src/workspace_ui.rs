@@ -2130,6 +2130,185 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_take_selection_announces_the_committed_take_and_changes_rendering() {
+        use egui::accesskit::{Live, Role};
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("takes.nota");
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let mut takes = Vec::new();
+        for (index, (name, impulse)) in [("First", 400), ("Alternate", 800), ("Third", 1200)]
+            .into_iter()
+            .enumerate()
+        {
+            let sample = format!("samples/{name}.wav");
+            let mut frames = vec![[0.0; 2]; 2400];
+            frames[impulse] = [0.5, 0.0];
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames,
+            }
+            .write_wav(&bundle.join(&sample))
+            .unwrap();
+            takes.push(json!({
+                "id": 10 + index, "number": index + 1, "name": name, "group": 1, "sample": sample,
+                "originBeat": 0, "sourceOffsetFrames": 0, "lengthFrames": 2400
+            }));
+        }
+        let mut manifest = ndms_project::ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"pan":-1,"takes":takes,
+            "audioClips":[{"sample":"samples/First.wav","startBeat":0,"sourceOffsetFrames":0,
+                "lengthFrames":2400,"takeId":10,"active":true}]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_offscreen(&ctx, false);
+        let mut app = Desktop::empty(None, vec![]);
+        let document = ndms_project::ProjectDocument::open(&bundle).unwrap();
+        let mut workspace = Workspace::new(document, &ctx, false);
+        workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+        let track = workspace.session.track_id(0).unwrap();
+        app.workspace = Some(workspace);
+
+        let frame = |app: &mut Desktop, key: Option<Key>| {
+            let events = key
+                .into_iter()
+                .flat_map(|key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    actions.clear();
+                    if app.workspace.as_ref().unwrap().editor.is_floating() {
+                        app.floating_clip_editor(ctx, &mut actions);
+                    } else {
+                        app.clip_dock(ctx, &mut actions);
+                    }
+                },
+            );
+            (output.platform_output, actions)
+        };
+        let focus = |app: &mut Desktop, name| {
+            for _ in 0..32 {
+                let (output, actions) = frame(app, Some(Key::Tab));
+                assert!(actions.is_empty());
+                let tree = output.accesskit_update.unwrap();
+                let id = control(&tree, name);
+                if tree.focus == id {
+                    return id;
+                }
+            }
+            panic!("Tab did not focus {name}");
+        };
+        let assert_pcm = |app: &Desktop, impulse| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+            let stamp = ndms_realtime::GraphStamp {
+                generation: stamp.generation,
+                revision: stamp.revision,
+            };
+            let (mut playback, mut endpoint) = ndms_realtime::connect(renderer, stamp);
+            playback.play();
+            let mut pcm = vec![[0.0; 2]; 2400];
+            for block in pcm.chunks_mut(256) {
+                endpoint.process(block);
+            }
+            assert_eq!(playback.snapshot().stamp, stamp);
+            let sounding: Vec<_> = pcm
+                .into_iter()
+                .enumerate()
+                .filter(|(_, sample)| *sample != [0.0; 2])
+                .collect();
+            assert_eq!(sounding, [(impulse, [0.5, 0.0])]);
+        };
+        let announce = |output: egui::PlatformOutput, id, name| {
+            assert!(output.events.iter().any(|event| matches!(
+                event, egui::output::OutputEvent::ValueChanged(info) if info.label.as_deref() == Some(name)
+            )));
+            let tree = output.accesskit_update.unwrap();
+            let (_, node) = tree.nodes.iter().find(|(node, _)| *node == id).unwrap();
+            assert_eq!(id, tree.focus, "Focus after committing {name}");
+            assert_eq!(node.role(), Role::ComboBox);
+            assert_eq!(node.label(), Some(name));
+            assert_eq!(node.value(), Some(name));
+            assert_eq!(node.live(), Some(Live::Polite));
+        };
+        let choose = |app: &mut Desktop, take_id| {
+            let (output, actions) = frame(app, Some(Key::ArrowDown));
+            assert!(!output.events.iter().any(|event| matches!(
+                event, egui::output::OutputEvent::ValueChanged(info) if info.typ == egui::WidgetType::ComboBox
+            )));
+            let [action] = <[_; 1]>::try_from(actions)
+                .unwrap_or_else(|_| panic!("One take change should be queued for take {take_id}"));
+            assert!(matches!(
+                &action,
+                Action::PanelCommands(_, commands)
+                    if *commands == [Command::SelectAudioTake { track, take_id }]
+            ));
+            action
+        };
+
+        assert_pcm(&app, 400);
+        frame(&mut app, None);
+        let docked = focus(&mut app, "Take 1 · First");
+        let second = choose(&mut app, 11);
+        app.dispatch(second, &ctx);
+        announce(frame(&mut app, None).0, docked, "Take 2 · Alternate");
+        assert_pcm(&app, 800);
+
+        focus(&mut app, "Float");
+        assert!(frame(&mut app, Some(Key::Enter)).1.is_empty());
+        assert!(app.workspace.as_ref().unwrap().editor.is_floating());
+        frame(&mut app, None);
+        let detached = focus(&mut app, "Take 2 · Alternate");
+        let stale = choose(&mut app, 12);
+        app.dispatch(Action::Undo, &ctx);
+        let undone = app.workspace.as_ref().unwrap().session.stamp();
+        app.dispatch(stale, &ctx);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), undone);
+        announce(frame(&mut app, None).0, detached, "Take 1 · First");
+        assert_pcm(&app, 400);
+
+        let second = choose(&mut app, 11);
+        app.dispatch(second, &ctx);
+        announce(frame(&mut app, None).0, detached, "Take 2 · Alternate");
+        let third = choose(&mut app, 12);
+        app.dispatch(third, &ctx);
+        announce(frame(&mut app, None).0, detached, "Take 3 · Third");
+        assert_pcm(&app, 1200);
+
+        focus(&mut app, "Dock clip editor");
+        assert!(frame(&mut app, Some(Key::Enter)).1.is_empty());
+        assert!(!app.workspace.as_ref().unwrap().editor.is_floating());
+        assert_pcm(&app, 1200);
+        app.dispatch(Action::Undo, &ctx);
+        assert_pcm(&app, 800);
+        app.dispatch(Action::Undo, &ctx);
+        assert_pcm(&app, 400);
+        assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    }
+
+    #[test]
     fn a_queued_clip_edit_cannot_overwrite_a_later_revision() {
         let ctx = Context::default();
         ctx.enable_accesskit();

@@ -335,7 +335,13 @@ impl SessionGrid {
                                 ui.horizontal(|ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                                        self.show_scene(ui, scene, launch, &mut input);
+                                        self.show_scene(
+                                            ui,
+                                            scene,
+                                            stamp.revision,
+                                            launch,
+                                            &mut input,
+                                        );
                                         if edit_button(ui, format!("Edit scene {}", scene + 1)) {
                                             *edit = Some(Target::Scene(scene));
                                         }
@@ -389,6 +395,7 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         scene: usize,
+        revision: u64,
         launch: Option<&StudioLaunch>,
         input: &mut StudioInput,
     ) {
@@ -430,6 +437,7 @@ impl SessionGrid {
         };
         if launch_button(
             ui,
+            (revision, is_cancel),
             SCENE_WIDTH - EDIT_WIDTH - EDIT_GAP,
             format!("{title}{status}"),
             state,
@@ -482,6 +490,7 @@ fn show_slot(
         let able = launch.is_some_and(|launch| launch.playing && launch.slots.is_some());
         if launch_button(
             ui,
+            (stamp.revision, recording.is_some()),
             width,
             label.to_owned(),
             button_state,
@@ -555,6 +564,7 @@ fn show_slot(
     };
     let response = launch_button(
         ui,
+        (stamp.revision, is_cancel),
         width,
         format!("{title}{suffix}"),
         slot_state,
@@ -696,6 +706,7 @@ fn queue_time(launch: &StudioLaunch) -> Option<f64> {
 
 fn launch_button(
     ui: &mut Ui,
+    action_id: (u64, bool),
     width: f32,
     text: String,
     state: LaunchState,
@@ -707,8 +718,12 @@ fn launch_button(
         LaunchState::Queued => (AMBER_WELL, AMBER),
         LaunchState::Active => (theme::mix(WELL, GREEN, 0.12), GREEN),
     };
+    // A delayed click must still target the same project revision and action.
     let response = ui
-        .add_enabled_ui(enabled, |ui| {
+        .push_id(action_id, |ui| {
+            if !enabled {
+                ui.disable();
+            }
             ui.add_sized(
                 [width, ROW_HEIGHT],
                 Button::new(RichText::new(text))

@@ -158,6 +158,155 @@ fn scene_and_slot_controls_use_acknowledged_state() {
 }
 
 #[test]
+fn delayed_session_launch_controls_ignore_shifted_rows() {
+    let mut session = session();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = StudioRuntime {
+        launch: Ok(StudioLaunch {
+            slots: Some(StudioSlots::default()),
+            ..StudioLaunch::default()
+        }),
+        session_recording: false,
+        connectable: false,
+    };
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime, Language::English)
+    });
+    let (old_scene, _) = control(&tree, "Launch Intro");
+    let (old_slot, _) = control(&tree, "Launch Held note on Bass in scene 1");
+    session
+        .apply(session.stamp(), &[Command::InsertSessionScene { scene: 0 }])
+        .unwrap();
+
+    for old in [old_scene, old_slot] {
+        let (input, _) = frame(&ctx, activate(old), |ui| {
+            panel.show_session(ui, &session, &runtime, Language::English)
+        });
+        assert_eq!(input.playback, None);
+    }
+    let input = click_session(&ctx, &mut panel, &session, &runtime, "Launch Intro");
+    assert_eq!(input.playback, Some(StudioPlayback::LaunchScene(1)));
+}
+
+#[test]
+fn canceling_a_queued_scene_clears_the_control_and_preserves_pcm_and_tempo() {
+    use ndms_engine::Renderer;
+    use ndms_realtime::{GraphStamp, SessionOutcome, connect};
+
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "sceneCount": 2,
+                "transport": {"bpm": 120},
+                "session": {"launchQuant": 0.01, "scenes": [
+                    {"index": 0, "name": "Intro"}, {"index": 1, "name": "Next", "tempo": 90}
+                ]},
+                "tracks": [{"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                    {"scene": 0, "lengthBeats": 1, "notes": [{"pitch": 60, "length": 0.5}]},
+                    {"scene": 1, "lengthBeats": 1, "notes": [{"pitch": 72, "length": 0.5}]}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let stamp = GraphStamp {
+        generation: session.stamp().generation,
+        revision: session.stamp().revision,
+    };
+    let start = || {
+        let (mut control, mut audio) = connect(
+            Renderer::prepare(session.document(), 48_000).unwrap(),
+            stamp,
+        );
+        control.play();
+        control.queue_scene(stamp, 0).unwrap();
+        audio.process(&mut [[0.0; 2]; 1]);
+        assert_eq!(control.snapshot().active_scene, Some(0));
+        (control, audio)
+    };
+    let (mut live, mut live_audio) = start();
+    let (reference, mut reference_audio) = start();
+    let runtime = |snapshot: ndms_realtime::Snapshot| StudioRuntime {
+        launch: Ok(StudioLaunch {
+            active_scene: snapshot.active_scene,
+            pending_scene: snapshot.pending_scene,
+            pending_scene_frame: snapshot.pending_scene_frame,
+            frame: snapshot.position,
+            sample_rate: snapshot.sample_rate,
+            bpm: snapshot.session_bpm,
+            playing: snapshot.playing,
+            ..StudioLaunch::default()
+        }),
+        session_recording: false,
+        connectable: false,
+    };
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let input = click_session(
+        &ctx,
+        &mut panel,
+        &session,
+        &runtime(live.snapshot()),
+        "Launch Next",
+    );
+    let Some(StudioPlayback::LaunchScene(scene)) = input.playback else {
+        panic!("Expected scene launch");
+    };
+    live.queue_scene(stamp, scene).unwrap();
+    live_audio.process(&mut []);
+    let queued = live.snapshot();
+    let launch_frame = queued.pending_scene_frame.unwrap();
+    assert_eq!(queued.pending_scene, Some(1));
+
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime(queued), Language::English)
+    });
+    let (cancel, _) = control(&tree, "Cancel launch Next");
+    let (input, _) = frame(&ctx, activate(cancel), |ui| {
+        panel.show_session(ui, &session, &runtime(queued), Language::English)
+    });
+    let Some(StudioPlayback::CancelScene(scene)) = input.playback else {
+        panic!("Expected scene cancellation");
+    };
+    let request = live.cancel_scene_if_pending(stamp, scene).unwrap();
+    live_audio.process(&mut []);
+
+    let mut pcm = [[0.0; 2]; 512];
+    let mut expected = [[0.0; 2]; 512];
+    live_audio.process(&mut pcm);
+    reference_audio.process(&mut expected);
+    let canceled = live.snapshot();
+    assert!(canceled.position > launch_frame);
+    assert_eq!(canceled.pending_scene, None);
+    assert_eq!(canceled.pending_scene_frame, None);
+    assert_eq!(canceled.active_scene, Some(0));
+    assert_eq!(canceled.session_bpm, reference.snapshot().session_bpm);
+    assert_eq!(canceled.session_bpm, 120.0);
+    assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.01));
+    assert_eq!(pcm, expected);
+    let receipt = std::iter::from_fn(|| live.poll_session_receipt())
+        .find(|receipt| receipt.id == request)
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::Canceled { was_pending: true }
+    );
+
+    let (input, tree) = frame(&ctx, activate(cancel), |ui| {
+        panel.show_session(ui, &session, &runtime(canceled), Language::English)
+    });
+    assert_eq!(input.playback, None);
+    control(&tree, "Launch Next");
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Cancel launch Next"))
+    );
+}
+
+#[test]
 fn switching_views_releases_the_original_held_slot() {
     let mut session = session();
     let track = session.track_id(0).unwrap();

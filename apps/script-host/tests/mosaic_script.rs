@@ -263,6 +263,10 @@ fn invalid_requests_discard_the_batch_even_when_caught() {
             "size or count limit",
         ),
         (
+            "nota.group_devices({trackId,withInstrument:true}); nota.set_mosaic_group({trackId,group:-1})",
+            "invalid Mosaic edit",
+        ),
+        (
             "nota.set_mosaic_group({trackId:hosted.id,group:-1})",
             "invalid Mosaic edit",
         ),

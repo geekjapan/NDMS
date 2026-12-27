@@ -533,7 +533,7 @@ impl<'a> Candidate<'a> {
                 )?;
             }
             SelectAudioTake { track, take_id } => {
-                crate::clip_edit::select_take(self.track_mut(*track)?, *take_id)?
+                crate::clip_edit::select_take(self, *track, *take_id)?
             }
             SetClipGain { .. }
             | SetClipReversed { .. }

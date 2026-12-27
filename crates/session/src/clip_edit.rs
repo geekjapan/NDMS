@@ -3,7 +3,9 @@
 // MIDI loop semantics follow Nota ClipPersistenceOps.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_media::Audio;
+use std::fs::File;
+
+use ndms_media::{Audio, WavReader};
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
@@ -691,8 +693,15 @@ fn set_warp(
     Ok(())
 }
 
-pub(crate) fn select_take(track: &mut Value, selected: i32) -> Result<(), SessionError> {
-    let takes = items(&track["takes"]);
+pub(crate) fn select_take(
+    edit: &mut Candidate<'_>,
+    track: crate::TrackId,
+    selected: i32,
+) -> Result<(), SessionError> {
+    let track = edit.track_index(track)?;
+    edit.clip_track(track, ClipKind::Audio)?;
+    let data = &edit.manifest["tracks"][track];
+    let takes = items(&data["takes"]);
     let take = takes
         .iter()
         .find(|take| take["id"].as_i64() == Some(i64::from(selected)))
@@ -705,22 +714,31 @@ pub(crate) fn select_take(track: &mut Value, selected: i32) -> Result<(), Sessio
         .filter(|take| take["group"].as_i64() == Some(group))
         .filter_map(|take| take["id"].as_i64())
         .collect();
-    let take = take.clone();
-    let mut active = list(track, "audioClips")?
-        .iter_mut()
-        .filter(|clip| clip["takeId"].as_i64().is_some_and(|id| ids.contains(&id)));
-    let clip = active
+    let mut active = items(&data["audioClips"])
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| clip["takeId"].as_i64().is_some_and(|id| ids.contains(&id)));
+    let (index, clip) = active
         .next()
         .ok_or(SessionError::InvalidEdit("take has no active section"))?;
     if active.next().is_some() || clip["joinedEdges"].as_u64().unwrap_or(0) != 0 {
         return Err(SessionError::InvalidEdit("take has a comp already"));
     }
     ensure_simple(clip, &["retainedTiming", "loop", "loopTiming"])?;
-    let clip = object(clip, "audio clip")?;
+    let start = take_start(edit, take)?;
+    let take = take.clone();
+    let clip = object(
+        edit.clip_mut(ClipPosition {
+            track,
+            kind: ClipKind::Audio,
+            index,
+        })?,
+        "audio clip",
+    )?;
+    clip.insert("startBeat".into(), start);
     for (clip_key, take_key) in [
         ("takeId", "id"),
         ("sample", "sample"),
-        ("startBeat", "originBeat"),
         ("sourceOffsetFrames", "sourceOffsetFrames"),
         ("lengthFrames", "lengthFrames"),
     ] {
@@ -730,6 +748,35 @@ pub(crate) fn select_take(track: &mut Value, selected: i32) -> Result<(), Sessio
         clip.insert(clip_key.into(), value.clone());
     }
     Ok(())
+}
+
+fn take_start(edit: &Candidate<'_>, take: &Value) -> Result<Value, SessionError> {
+    let origin = take["originBeat"]
+        .as_f64()
+        .ok_or(SessionError::MalformedField("take.originBeat"))?;
+    let offset = take["sourceOffsetFrames"]
+        .as_f64()
+        .filter(|&offset| offset >= 0.)
+        .ok_or(SessionError::MalformedField("take.sourceOffsetFrames"))?;
+    if offset == 0. {
+        return Ok(take["originBeat"].clone());
+    }
+    let sample = take["sample"]
+        .as_str()
+        .ok_or(SessionError::MalformedField("take.sample"))?;
+    let length = take["lengthFrames"]
+        .as_u64()
+        .ok_or(SessionError::MalformedField("take.lengthFrames"))?;
+    let wav = WavReader::open(File::open(edit.document.resolve_sample(sample)?)?)?;
+    check_region(offset.floor(), length, wav.len() as u64)?;
+    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    // Nota AudioTake::beatAtFrame anchors source frame zero at originBeat.
+    let start =
+        tempo.beat_at_seconds(tempo.seconds_at(origin) + offset / f64::from(wav.sample_rate()));
+    if !start.is_finite() {
+        return Err(SessionError::InvalidEdit("take start is not representable"));
+    }
+    Ok(json!(start))
 }
 
 fn make_midi_occurrence_unique(

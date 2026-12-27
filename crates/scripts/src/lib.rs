@@ -23,6 +23,7 @@ mod rack;
 mod rack_grouping;
 mod rack_reads;
 mod rhythm;
+mod sample_info;
 mod sample_roots;
 mod sections;
 mod sidechains;
@@ -429,6 +430,8 @@ impl ScriptHost {
         let mut mosaics = std::collections::BTreeMap::new();
         let mut mosaic_attempts = mosaic::MAX_TRACKS;
         let mut mosaic_bytes = mosaic::MAX_SNAPSHOT_BYTES;
+        let mut sample_infos = std::collections::BTreeMap::new();
+        let mut sample_budget = sample_info::MAX_SAMPLE_INFO_TRACKS;
         let mut twins = std::collections::BTreeMap::new();
         let mut twin_budget = twin::MAX_TWIN_TRACKS;
         let mut device_budget = project_view::MAX_DEVICES;
@@ -483,6 +486,14 @@ impl ScriptHost {
                     if rack == rack::RackKind::Instrument
                         && let Some(restoration) = rack_budget.capture(&state)
                     {
+                        if state.chains[0]
+                            .sampler
+                            .as_ref()
+                            .is_some_and(|sample| sample.frames > 0)
+                        {
+                            sample_infos
+                                .insert(public_id, sample_info::SampleSnapshot::Unavailable);
+                        }
                         instrument_restorations.insert(public_id, restoration);
                     }
                 }
@@ -506,6 +517,15 @@ impl ScriptHost {
                 mosaic::capture(session, id, track, &mut mosaic_attempts, &mut mosaic_bytes)
             {
                 mosaics.insert(public_id, snapshot);
+            }
+            if let Some(sample) = sample_info::SampleSnapshot::capture(
+                session,
+                id,
+                track,
+                &mut sample_budget,
+                !matches!(mode, RunMode::Published { .. }),
+            ) {
+                sample_infos.insert(public_id, sample);
             }
             views.push(view);
         }
@@ -559,6 +579,7 @@ impl ScriptHost {
                     twins,
                     mosaics,
                     rhythms,
+                    sample_infos,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     tempo_override_requested: false,

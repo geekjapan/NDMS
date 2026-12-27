@@ -391,6 +391,10 @@ impl ProjectView {
                 self.rack_chains.insert(id, chains);
                 self.rack_layouts.insert(id, layout);
                 self.racks.insert(id, rack::RackKind::Instrument);
+                // Ungrouping recreates the PCM asset without its original preparation receipt.
+                if let Some(sample) = self.sample_infos.get_mut(&id) {
+                    *sample = crate::sample_info::SampleSnapshot::Unavailable;
+                }
                 self.instrument_restorations.insert(id, restoration);
                 set_instrument(track, Some(new_device(DeviceKind::Instrument, 3)));
                 self.rhythms.remove(&id);

@@ -33,6 +33,8 @@ pub(crate) struct ProjectView {
         std::collections::BTreeMap<u32, crate::rack_grouping::Restoration>,
     pub rhythms: std::collections::BTreeMap<u32, crate::rhythm::RhythmTrack>,
     pub mosaics: std::collections::BTreeMap<u32, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sample_infos: std::collections::BTreeMap<u32, crate::sample_info::SampleSnapshot>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,
@@ -483,8 +485,16 @@ impl ProjectView {
                 _ => f64::from(value as f32),
             };
         }
+        let update_loop = address.chain == DeviceKind::Instrument && device.kind == 1;
+        let result = device.parameter_view(address.chain)?.state(true, live);
+        if update_loop
+            && let Some((_, value)) = changes.iter().rfind(|(index, _)| *index == 7)
+            && let Some(sample) = self.sample_infos.get_mut(&address.track)
+        {
+            sample.stage_loop(*value);
+        }
         *raw = serde_json::json!(changes);
-        Ok(device.parameter_view(address.chain)?.state(true, live))
+        Ok(result)
     }
 }
 

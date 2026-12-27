@@ -42,6 +42,11 @@ impl ProjectView {
         track_id: u32,
         edit: &MosaicEdit,
     ) -> Result<String, ndms_session::SessionError> {
+        if self.native_instrument_kind(track_id) != Some(17) {
+            return Err(ndms_session::SessionError::InvalidEdit(
+                "Mosaic edits require a top-level native Mosaic program",
+            ));
+        }
         let snapshot =
             self.mosaics
                 .get_mut(&track_id)

@@ -291,11 +291,13 @@ fn stage_edit<'js>(
         state.edits.push(edit);
         return id.into_js(&ctx);
     }
-    if edit
+    if let Some((track, _, root)) = edit
         .sample_root(&state.project)
         .map_err(|reason| state.reject(&ctx, reason))?
-        .is_some()
     {
+        if let Some(sample) = state.project.sample_infos.get_mut(&track) {
+            sample.stage_root(root);
+        }
         state.edits.push(edit);
         return true.into_js(&ctx);
     }
@@ -788,6 +790,21 @@ fn install_bridge<'js>(
             ctx.json_parse(serialize(&result)?)
         }
     })?;
+    let get_sample_info = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "sample info arguments exceed their size limit",
+                ));
+            }
+            let info = crate::sample_info::query(&state.borrow().project, &name, &encoded)
+                .map_err(|reason| Exception::throw_type(&ctx, reason))?;
+            ctx.json_parse(serialize(&info)?)
+        }
+    })?;
     let get_rack_layout = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
@@ -1216,6 +1233,7 @@ fn install_bridge<'js>(
     commands.set("getInstrumentMacros", get_instrument_macros)?;
     commands.set("listRackChainMidiFx", list_rack_chain_midi_fx)?;
     commands.set("getRackLayout", get_rack_layout)?;
+    commands.set("getSampleInfo", get_sample_info)?;
     commands.set("readInsertMacros", read_insert_macros)?;
     commands.set("getAutomation", get_automation)?;
     commands.set("getTransport", get_transport)?;

@@ -8,7 +8,8 @@ use std::path::Path;
 use ndms_midi::{ExpressionDimension, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    ProjectSession, SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, SessionTakePlan, Stamp,
+    Command, ProjectSession, SessionTakeFollow, SessionTakeKind, SessionTakeMaterial,
+    SessionTakePlan, Stamp,
 };
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
@@ -481,46 +482,15 @@ pub fn select_saved_audio_take(
     track_index: usize,
     take_id: i32,
 ) -> Result<ProjectDocument, RecordingError> {
-    let mut manifest = document.manifest().clone();
-    let track = track_as(array(&mut manifest["tracks"])?, track_index, 0)?;
-    let takes = array(&mut track["takes"])?;
-    let take = takes
-        .iter()
-        .find(|take| take["id"].as_i64() == Some(i64::from(take_id)))
-        .ok_or(RecordingError::Data("saved take ID"))?
-        .clone();
-    let group = take["group"]
-        .as_i64()
-        .ok_or(RecordingError::Data("saved take group"))?;
-    let same_group: Vec<_> = takes
-        .iter()
-        .filter(|take| take["group"].as_i64() == Some(group))
-        .filter_map(|take| take["id"].as_i64())
-        .collect();
-    let clips = array(&mut track["audioClips"])?;
-    let mut matching = clips.iter_mut().filter(|clip| {
-        clip["takeId"]
-            .as_i64()
-            .is_some_and(|id| same_group.contains(&id))
-    });
-    let clip = matching
-        .next()
-        .ok_or(RecordingError::Data("saved take has no active section"))?;
-    if matching.next().is_some()
-        || !clip["joinedEdges"].is_null() && clip["joinedEdges"].as_i64() != Some(0)
-    {
-        return Err(RecordingError::Data("saved take already has a comp"));
-    }
-    for (clip_key, take_key) in [
-        ("takeId", "id"),
-        ("sample", "sample"),
-        ("startBeat", "originBeat"),
-        ("sourceOffsetFrames", "sourceOffsetFrames"),
-        ("lengthFrames", "lengthFrames"),
-    ] {
-        clip[clip_key] = take[take_key].clone();
-    }
-    Ok(document.with_manifest(manifest)?)
+    let session = ProjectSession::new(document.clone());
+    let track = session
+        .track_id(track_index)
+        .ok_or(RecordingError::Data("recording target track"))?;
+    let preview = session.preview(
+        session.stamp(),
+        &[Command::SelectAudioTake { track, take_id }],
+    )?;
+    Ok(preview.document().clone())
 }
 
 fn shift_midi_clip_content(clip: &mut Value, delta: f64) {

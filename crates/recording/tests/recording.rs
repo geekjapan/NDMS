@@ -204,15 +204,30 @@ fn loop_takes_commit_reopen_reselect_and_retry_without_touching_source() {
     assert_eq!(Audio::read(&asset).unwrap().frames, vec![[0.5, -0.5]; 3]);
     assert!(recording.commit(&source, source.stamp(), &path).is_err());
     let reopened = ProjectDocument::open(&path).unwrap();
-    let take_id = reopened.manifest()["tracks"][0]["takes"][0]["id"]
+    let mut manifest = reopened.manifest().clone();
+    let take = &mut manifest["tracks"][0]["takes"][0];
+    take["sourceOffsetFrames"] = json!(1);
+    take["lengthFrames"] = json!(2);
+    let partial = reopened.with_manifest(manifest).unwrap();
+    let take_id = partial.manifest()["tracks"][0]["takes"][0]["id"]
         .as_i64()
         .unwrap() as i32;
-    let selection = select_saved_audio_take(&reopened, 0, take_id).unwrap();
+    let selection = select_saved_audio_take(&partial, 0, take_id).unwrap();
     let revised =
         ndms_storage::save_as(&selection, &scratch.path().join("selection.nota")).unwrap();
-    let sample = revised.manifest()["tracks"][0]["audioClips"][0]["sample"]
-        .as_str()
-        .unwrap();
+    let clip = &revised.manifest()["tracks"][0]["audioClips"][0];
+    assert!((clip["startBeat"].as_f64().unwrap() - 1.0 / 24_000.0).abs() < 1e-12);
+    assert_eq!(clip["sourceOffsetFrames"], 1);
+    assert_eq!(clip["lengthFrames"], 2);
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["audioClips"][0]["startBeat"],
+        0.
+    );
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["audioClips"][0]["lengthFrames"],
+        3
+    );
+    let sample = clip["sample"].as_str().unwrap();
     assert_eq!(
         Audio::read(&revised.resolve_sample(sample).unwrap())
             .unwrap()

@@ -1428,6 +1428,8 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_rhythm_macros", &["trackId"]),
     ("get_rhythm_voice_fx", &["trackId", "voice"]),
     ("get_twin_pattern", &["trackId", "pattern"]),
+    ("get_sampler_info", &["trackId"]),
+    ("get_grain_info", &["trackId"]),
     ("get_theme_catalogue", &[]),
     ("validate_theme", &["theme"]),
     ("list_dsp_library", &[]),

@@ -1140,6 +1140,173 @@ mod tests {
     }
 
     #[test]
+    fn queued_scene_recording_saves_playable_and_selectable_arrangement_clips() {
+        use crate::arrangement::Selection;
+        use eframe::egui::{self, accesskit};
+        use ndms_engine::Renderer;
+        use ndms_project::ProjectDocument;
+        use ndms_realtime::connect;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "sceneCount": 1,
+                "session": {"launchQuant": 0.25},
+                "tracks": [
+                    {"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                        {"scene": 0, "name": "Recorded bass", "lengthBeats": 1,
+                         "notes": [{"pitch": 48, "start": 0, "length": 0.2, "velocity": 0.8}]}
+                    ]},
+                    {"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                        {"scene": 0, "name": "Recorded lead", "lengthBeats": 1,
+                         "notes": [{"pitch": 72, "start": 0, "length": 0.2, "velocity": 0.8}]}
+                    ]}
+                ]
+            }))
+            .unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut workspace = crate::Workspace::new(document, &ctx, false);
+        let track = workspace.session.track_id(1).unwrap();
+        workspace.arrangement.select(track);
+        let origin = Origin::from_session(&workspace.session);
+        let stamp = GraphStamp {
+            generation: origin.stamp.generation,
+            revision: origin.stamp.revision,
+        };
+        let (mut control, mut audio) = connect(
+            Renderer::prepare(workspace.session.document(), 48_000).unwrap(),
+            stamp,
+        );
+        control.play();
+        audio.process(&mut [[0.0; 2]; 1_200]);
+        let start = control.snapshot().position;
+        let mut capture = Capture::start_session(
+            &scratch.path().join("recordings"),
+            origin,
+            48_000,
+            start,
+            control.session_event_loss(),
+        )
+        .unwrap();
+        control.capture_active_slots(stamp).unwrap();
+        capture.expect_session_snapshot();
+        control.queue_scene(stamp, 0).unwrap();
+        audio.process(&mut []);
+        assert_eq!(control.snapshot().pending_scene_frame, Some(6_000));
+        let mut heard = vec![[0.0; 2]; 10_800];
+        audio.process(&mut heard);
+        while let Some(event) = control.poll_session_event() {
+            capture.session_event(event);
+        }
+        assert_eq!(control.snapshot().active_scene, Some(0));
+        capture.session_position(
+            Some((48_000, control.snapshot().position)),
+            Some(control.session_event_loss()),
+        );
+        capture.request_stop();
+        assert!(capture.tick());
+        let finished = capture.stop_streams().finish();
+        assert!(finished.report.problem.is_none());
+
+        let destination = scratch.path().join("scene.nota");
+        let bundle = finished
+            .recording
+            .unwrap()
+            .commit(&workspace.session, finished.origin.stamp, &destination)
+            .unwrap();
+        workspace
+            .session
+            .commit_recorded_bundle(finished.origin.stamp, bundle)
+            .unwrap();
+        workspace.refresh();
+        assert_eq!(workspace.selected_track(), Some(track));
+
+        let reopened = ProjectDocument::open(&destination).unwrap();
+        let mut renderer = Renderer::prepare(&reopened, 48_000).unwrap();
+        renderer.seek(start);
+        let mut arranged = vec![[0.0; 2]; heard.len()];
+        renderer.process_offline(&mut arranged).unwrap();
+        assert!(heard[..4_800].iter().all(|sample| *sample == [0.0; 2]));
+        assert!(
+            heard[4_800..]
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.01)
+        );
+        let max_difference = heard
+            .iter()
+            .flatten()
+            .zip(arranged.iter().flatten())
+            .map(|(heard, arranged)| (heard - arranged).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_difference < 1e-6,
+            "Session and Arrangement differ by {max_difference}"
+        );
+
+        let draw = |workspace: &mut crate::Workspace, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(940.0, 620.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        workspace.arrangement.show(
+                            ui,
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            0.,
+                            false,
+                        );
+                    });
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        for (index, title) in ["Recorded bass", "Recorded lead"].into_iter().enumerate() {
+            let clip = &workspace.song.tracks[index].clips[0];
+            assert_eq!(clip.title, title);
+            assert_eq!(clip.start, 0.25);
+            assert_eq!(clip.end - clip.start, 0.25);
+        }
+        let tree = draw(&mut workspace, vec![]);
+        let target = tree
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some("Recorded lead")).then_some(*id))
+            .expect("saved clip in Arrangement");
+        draw(
+            &mut workspace,
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                },
+            )],
+        );
+        assert_eq!(
+            workspace.arrangement.selection,
+            Some(Selection {
+                track,
+                clip: Some(0)
+            })
+        );
+    }
+
+    #[test]
     fn desktop_session_snapshot_recovers_held_expression_and_warped_impulse() {
         use ndms_engine::Renderer;
         use ndms_media::Audio;
