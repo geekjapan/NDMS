@@ -103,16 +103,26 @@ def ndms_api(root):
     )
     sample_wire = (source / "sample_info/library.rs").read_text(encoding="utf-8")
     samples = rust_entries(sample_wire, "READ_OPERATIONS")
+    require(sample_wire, 'const SIMILAR: (&str, &[&str]) = ("find_similar_samples", &["path", "count"]);')
     require(worker, "let sample_operations = if samples_available", "project_samples::READ_OPERATIONS",
-            ".chain(sample_operations)", "let samples_available = sample_catalog.is_some()")
-    require(prelude, "if (reads.some(([name]) => name === 'search_samples')) {")
-    reads = unique([*reads, *samples])
+            ".chain(sample_operations)", "let samples_available = sample_catalog.is_some()",
+            ".chain(samples_shared.then_some(&project_samples::SIMILAR))",
+            'selection.is_some() || *name != "get_session_selection"')
+    require(" ".join(prelude.split()),
+            "for (const name of ['search_samples', 'get_sample_info', 'find_similar_samples']) { "
+            "if (reads.some(([operation]) => operation === name)) { "
+            "nota[name] = args => reference(name, args ?? {}); } }",
+            "if (reads.some(([name]) => name === 'get_session_selection')) { "
+            "nota.get_session_selection = () => reference('get_session_selection', {}); }")
+    if samples != {"search_samples", "get_sample_info"} or "get_session_selection" not in reads:
+        raise ValueError("Unrecognized conditional read table")
+    reads = unique([*reads, *samples, "find_similar_samples"])
     edits = unique([*changes, *destroys])
     direct = list(DIRECT.finditer(prelude))
-    direct_names = unique(match[1] for match in direct)
-    if edits & (reads | direct_names):
+    registrations = unique([*(match[1] for match in direct), *samples, "find_similar_samples"])
+    if edits & (reads | registrations):
         raise ValueError("NDMS prelude shadows a generated edit")
-    if len(re.findall(r'\bnota\[', prelude)) != 1:
+    if len(re.findall(r'\bnota\[', prelude)) != 2:
         raise ValueError("Unrecognized computed nota registration")
     entries = {
         name: {"kind": "destroy" if name in destroys else "change", "source": "crates/scripts/src/wire.rs"}
@@ -120,18 +130,20 @@ def ndms_api(root):
     }
     entries.update({
         name: {"kind": "read" if name in reads else "helper", "source": "crates/scripts/src/prelude.js"}
-        for name in direct_names
+        for name in registrations
     })
     if "list_versions" not in reads or not re.search(r"if \(historyShared\) \{\s+nota\.list_versions\s*=", prelude):
         raise ValueError("Unrecognized list_versions permission guard")
     entries["list_versions"]["requires"] = "local run with shared version history"
-    for name in samples & direct_names:
-        entries[name]["requires"] = "local run with project sample metadata"
+    entries["get_session_selection"]["requires"] = "local run with session selection"
+    for name in samples:
+        entries[name]["requires"] = "local project sample metadata or shared sample catalog"
+    entries["find_similar_samples"]["requires"] = "shared sample catalog"
     unsupported = {match[1] for match in direct if THROW_ONLY.match(prelude, match.end())}
     globals_ = re.findall(r'^\s*globalThis\.(\w+)\s*=', prelude, re.MULTILINE)
     for body in re.findall(r'Object\.assign\(globalThis, \{\n(.*?)\n\s*\}\);', prelude, re.DOTALL):
         globals_.extend(re.findall(r'^\s*(\w+):', body, re.MULTILINE))
-    return entries, unique(globals_), reads - direct_names, unsupported
+    return entries, unique(globals_), reads - registrations, unsupported
 
 
 def compare(nota, ndms, unsupported=()):
