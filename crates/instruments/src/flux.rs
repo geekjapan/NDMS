@@ -285,8 +285,13 @@ impl Flux {
         _: &ProjectDocument,
         _: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
+        if sample_rate > 384_000.0 {
+            return Err(InstrumentError::Unsupported(
+                "Flux sample rate above 384 kHz exceeds prepared delay buffer limits",
+            ));
+        }
         let mut parameters = PARAMETERS.map(|p| p.default);
         if let Some(bytes) = state {
             decode_params(bytes, &mut parameters, true)?;
@@ -306,7 +311,6 @@ impl Flux {
             tune,
             gain,
         ] = parameters.map(f64::from);
-        let sample_rate = f64::from(sample_rate);
         let lerp = |from: f64, to: f64| from + (to - from) * env;
         let rate = |seconds: f64| (1.0 / (seconds * sample_rate)) as f32;
 

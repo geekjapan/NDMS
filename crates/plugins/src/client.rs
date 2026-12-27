@@ -196,24 +196,24 @@ impl PluginHost {
     pub fn open(
         worker: &Path,
         id: PluginId,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
-        Self::open_approved(worker, id, None, sample_rate, timeout, false, None)
+        Self::open_approved(worker, id, None, sample_rate.into(), timeout, false, None)
     }
 
     pub fn open_binary(
         worker: &Path,
         id: PluginId,
         approval: &ApprovedBinary,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
         Self::open_approved(
             worker,
             id,
             Some(approval),
-            sample_rate,
+            sample_rate.into(),
             timeout,
             false,
             None,
@@ -225,17 +225,25 @@ impl PluginHost {
         worker: &Path,
         id: PluginId,
         approval: &ApprovedBinary,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
-        Self::open_approved(worker, id, Some(approval), sample_rate, timeout, true, None)
+        Self::open_approved(
+            worker,
+            id,
+            Some(approval),
+            sample_rate.into(),
+            timeout,
+            true,
+            None,
+        )
     }
 
     pub fn open_cancellable(
         worker: &Path,
         id: PluginId,
         approval: Option<&ApprovedBinary>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         timeout: Duration,
         cancellation: &OpenCancellation,
     ) -> Result<Self, PluginError> {
@@ -243,7 +251,7 @@ impl PluginHost {
             worker,
             id,
             approval,
-            sample_rate,
+            sample_rate.into(),
             timeout,
             false,
             Some(cancellation),
@@ -254,11 +262,14 @@ impl PluginHost {
         worker: &Path,
         id: PluginId,
         approval: Option<&ApprovedBinary>,
-        sample_rate: u32,
+        sample_rate: f64,
         timeout: Duration,
         editor: bool,
         cancellation: Option<&OpenCancellation>,
     ) -> Result<Self, PluginError> {
+        if !wire::sample_rate::valid(sample_rate) {
+            return Err(PluginError::InvalidRequest("invalid sample rate"));
+        }
         if let Some(cancellation) = cancellation {
             cancellation.check()?;
         }
@@ -314,7 +325,7 @@ impl PluginHost {
         &self.info
     }
 
-    pub fn sample_rate(&self) -> u32 {
+    pub fn sample_rate(&self) -> f64 {
         self.info.sample_rate
     }
 

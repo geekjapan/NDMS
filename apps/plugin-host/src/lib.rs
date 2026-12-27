@@ -158,7 +158,7 @@ mod hosted {
     fn open_binary(
         id: PluginId,
         path: &Path,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Box<dyn PluginBackend>, PluginError> {
         let format = id
             .binary_format()
@@ -185,12 +185,12 @@ mod hosted {
     }
 
     #[cfg(target_os = "macos")]
-    fn open_stock(id: PluginId, sample_rate: u32) -> Result<Box<dyn PluginBackend>, PluginError> {
+    fn open_stock(id: PluginId, sample_rate: f64) -> Result<Box<dyn PluginBackend>, PluginError> {
         Unit::open(id, sample_rate).map(|unit| Box::new(unit) as Box<dyn PluginBackend>)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn open_stock(_id: PluginId, _sample_rate: u32) -> Result<Box<dyn PluginBackend>, PluginError> {
+    fn open_stock(_id: PluginId, _sample_rate: f64) -> Result<Box<dyn PluginBackend>, PluginError> {
         Err(PluginError::Rejected("Audio Units require macOS".into()))
     }
 
@@ -198,23 +198,26 @@ mod hosted {
         let request = wire::read(&mut io::stdin().lock())?;
         let result = match request {
             Some(Request::Scan) => stock_catalog(),
-            Some(Request::Probe { id }) => open_stock(id, SAMPLE_RATE).and_then(|unit| {
-                let info = unit.info().clone();
-                unit.close()?;
-                Ok(Reply::Info(info))
-            }),
+            Some(Request::Probe { id }) => {
+                open_stock(id, f64::from(SAMPLE_RATE)).and_then(|unit| {
+                    let info = unit.info().clone();
+                    unit.close()?;
+                    Ok(Reply::Info(info))
+                })
+            }
             Some(Request::ScanBinary { format, path }) => wire::select_binary(format, &path)
                 .and_then(|path| match format {
                     BinaryFormat::Vst2 => vst2::scan(&path),
                     BinaryFormat::Vst3 => vst3::scan(&path),
                 })
                 .map(Reply::Catalog),
-            Some(Request::ProbeBinary { id, path }) => open_binary(id, &path, SAMPLE_RATE)
-                .and_then(|unit| {
+            Some(Request::ProbeBinary { id, path }) => {
+                open_binary(id, &path, f64::from(SAMPLE_RATE)).and_then(|unit| {
                     let info = unit.info().clone();
                     unit.close()?;
                     Ok(Reply::Info(info))
-                }),
+                })
+            }
             _ => Err(PluginError::Protocol("expected a scan or probe request")),
         };
         send(&mut io::stdout().lock(), result)?;

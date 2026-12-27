@@ -433,7 +433,7 @@ impl Physical {
         _doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut params = PARAMETERS.map(|parameter| parameter.default);
         if let Some(bytes) = state {
@@ -482,7 +482,7 @@ impl Physical {
             release_shape,
             exp_shape,
         ] = params;
-        let rate = f64::from(sample_rate);
+        let rate = sample_rate;
         let contact = exp_map(1.0 - stiffness, 0.0004, 0.010) * rate;
         let release_seconds = exp_map(1.0 - off, 0.006, 4.0);
         let pan_angle = ((pan - 0.5) * 2.0 + 1.0) * 0.25 * std::f32::consts::PI;

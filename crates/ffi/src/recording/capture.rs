@@ -291,7 +291,7 @@ mod tests {
 
     fn engine() -> Engine {
         let mut engine = Engine::new();
-        engine.set_mode(true, Some(8_000)).unwrap();
+        engine.set_mode(true, Some(8_000.0)).unwrap();
         engine.set_bpm(120.0).unwrap();
         engine
     }
@@ -380,7 +380,7 @@ mod tests {
             NotaResult::Ok
         );
         let result = crate::change(handle, |engine| {
-            engine.set_mode(true, Some(8_000))?;
+            engine.set_mode(true, Some(8_000.0))?;
             engine.set_bpm(120.0)?;
             let track = armed(engine, 1, 1);
             let signal = Arc::new(Mutex::new(Signal::default()));
@@ -533,11 +533,21 @@ mod tests {
 
         assert_eq!(nota_engine_retry_take(handle), 1);
         assert_eq!(nota_engine_is_recording(handle), 1);
-        assert_eq!(crate::nota_transport_position_beats(handle), 2.0);
+        assert_eq!(
+            crate::access(handle, -1.0, -1.0, |engine| engine.position()),
+            2.0
+        );
+        assert_eq!(crate::nota_transport_position_beats(handle), 0.0);
         assert!(has_clips(1));
 
         input(&[-0.5; 13]);
         assert_eq!(nota_engine_set_recording(handle, 0), NotaResult::Ok);
+        let mut frame = [0.0; 2];
+        assert_eq!(
+            unsafe { crate::nota_engine_render_offline(handle, frame.as_mut_ptr(), 1) },
+            NotaResult::Ok
+        );
+        assert_eq!(crate::nota_transport_position_beats(handle), 2.0);
         assert!(crate::access(handle, false, false, |engine| {
             ndms_storage::save_as(engine.document(), &path).is_ok()
         }));
@@ -716,7 +726,7 @@ mod tests {
             }));
             assert_eq!(
                 crate::change(handle, |engine| {
-                    engine.set_mode(true, Some(8_000))?;
+                    engine.set_mode(true, Some(8_000.0))?;
                     track = armed(engine, 1, 1);
                     start(engine, 1, &signal);
                     signal.lock().unwrap().samples.push_back(0.25);

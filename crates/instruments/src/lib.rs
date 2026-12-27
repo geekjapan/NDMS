@@ -216,7 +216,7 @@ type PrepareInstrument = fn(
     &ProjectDocument,
     &Value,
     Option<&[u8]>,
-    u32,
+    f64,
 ) -> Result<Box<dyn VoiceEngine>, InstrumentError>;
 
 macro_rules! register_instruments {
@@ -263,6 +263,18 @@ enum StateSource<'a> {
     Inline(Option<&'a [u8]>),
 }
 
+fn validate_processing_rate(sample_rate: f64) -> Result<(), InstrumentError> {
+    if sample_rate == 0.0 {
+        return Err(InstrumentError::Invalid("zero sample rate"));
+    }
+    if !(f64::from(f32::MIN_POSITIVE)..=f64::from(u32::MAX)).contains(&sample_rate) {
+        return Err(InstrumentError::Invalid(
+            "sample rate is outside the supported DSP range",
+        ));
+    }
+    Ok(())
+}
+
 impl Instrument {
     pub fn has_device(&self) -> bool {
         self.device.is_some()
@@ -271,10 +283,10 @@ impl Instrument {
     pub fn prepare(
         doc: &ProjectDocument,
         track: &Value,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
     ) -> Result<Self, InstrumentError> {
         let instrument = track.get("instrument").unwrap_or(&Value::Null);
-        Self::prepare_device(doc, instrument, StateSource::Bundle, sample_rate)
+        Self::prepare_device(doc, instrument, StateSource::Bundle, sample_rate.into())
     }
 
     /// Prepares an instrument from state bytes carried inside a rack state.
@@ -283,9 +295,14 @@ impl Instrument {
         doc: &ProjectDocument,
         instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
     ) -> Result<Self, InstrumentError> {
-        Self::prepare_device(doc, instrument, StateSource::Inline(state), sample_rate)
+        Self::prepare_device(
+            doc,
+            instrument,
+            StateSource::Inline(state),
+            sample_rate.into(),
+        )
     }
 
     /// Loads the PCM payload carried by a native rack's Sampler slot.
@@ -294,11 +311,10 @@ impl Instrument {
         root: u8,
         loop_enabled: bool,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
     ) -> Result<Self, InstrumentError> {
-        if sample_rate == 0 {
-            return Err(InstrumentError::Invalid("zero sample rate"));
-        }
+        let sample_rate = sample_rate.into();
+        validate_processing_rate(sample_rate)?;
         if audio.sample_rate == 0 {
             return Err(MediaError::InvalidSampleRate(audio.sample_rate).into());
         }
@@ -325,8 +341,10 @@ impl Instrument {
         audio: Arc<Audio>,
         root: i32,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
     ) -> Result<Self, InstrumentError> {
+        let sample_rate = sample_rate.into();
+        validate_processing_rate(sample_rate)?;
         Ok(Self {
             scope: None,
             device: Some(Box::new(grain::Grain::prepare_sample(
@@ -341,19 +359,17 @@ impl Instrument {
     }
 
     /// Returns the Grain sample synthesized after creating a fresh instrument.
-    pub fn default_grain_sample(sample_rate: u32) -> Result<Audio, InstrumentError> {
-        grain::default_sample(sample_rate)
+    pub fn default_grain_sample(sample_rate: impl Into<f64>) -> Result<Audio, InstrumentError> {
+        grain::default_sample(sample_rate.into())
     }
 
     fn prepare_device(
         doc: &ProjectDocument,
         instrument: &Value,
         state_source: StateSource<'_>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
-        if sample_rate == 0 {
-            return Err(InstrumentError::Invalid("zero sample rate"));
-        }
+        validate_processing_rate(sample_rate)?;
         let kind = read_kind(instrument)?;
         let bypassed = optional(instrument, "bypassed", Value::as_bool)?.unwrap_or(false);
         if bypassed || kind == -2 {

@@ -315,10 +315,9 @@ impl Volt {
         _: &ProjectDocument,
         _: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         use P::*;
-        let sample_rate = f64::from(sample_rate);
         let mut params = PARAMETERS.map(|parameter| parameter.default);
         if let Some(state) = state {
             decode_params(state, &mut params, true)?;

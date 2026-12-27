@@ -366,7 +366,7 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
             prepare(doc, options.sample_rate)?
         };
         renderer.validate_for_export()?;
-        if renderer.position() != 0 || renderer.sample_rate() != options.sample_rate {
+        if renderer.position() != 0 || renderer.sample_rate() != f64::from(options.sample_rate) {
             return Err(ExportError::Invalid(
                 "offline renderer must begin at zero at the export sample rate",
             ));

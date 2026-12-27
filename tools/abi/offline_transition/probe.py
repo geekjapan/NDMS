@@ -15,7 +15,7 @@ OK, INVALID_ARG, ALREADY_RUNNING = 0, 2, 4
 MARKER = 0.25
 
 
-def exercise(lib, native, null_drivers):
+def exercise(lib, null_drivers):
     def bind(name, result, *arguments):
         fn = getattr(lib, "nota_" + name)
         fn.restype, fn.argtypes = result, arguments
@@ -29,6 +29,7 @@ def exercise(lib, native, null_drivers):
     set_bpm = bind("transport_set_bpm", status, handle, rate)
     seek = bind("transport_seek", status, handle, rate)
     play = bind("transport_play", status, handle)
+    pause = bind("transport_stop", status, handle)
     playing = bind("transport_is_playing", status, handle)
     running = bind("engine_is_running", status, handle)
     device_rate = bind("engine_sample_rate", rate, handle)
@@ -131,7 +132,6 @@ def exercise(lib, native, null_drivers):
                 check("offline after stop", lambda: offline(engine, main, FRAMES), OK, True)
                 check_position(7 * FRAMES, 96_000)
 
-                pause = bind("transport_stop", status, handle)
                 assert pause(engine) == set_mode(engine, 1, 96_000) == seek(engine, 1.0) == OK
                 check("paused before restart", lambda: offline(engine, main, FRAMES), OK, True)
                 check_position(48_000, 96_000)
@@ -154,26 +154,29 @@ def exercise(lib, native, null_drivers):
             check("implicit after NaN", lambda: offline(engine, main, FRAMES), OK, True)
             check_position(2 * FRAMES, 96_000)
 
-            result = OK if native else INVALID_ARG
             for fractional in (48_000.5, 0.5):
                 assert set_mode(engine, 1, 48_000) == seek(engine, 0.0) == OK
                 before = beat(engine)
-                check(f"fractional switch {fractional}", lambda: set_mode(engine, 1, fractional), result)
+                check(f"fractional switch {fractional}", lambda: set_mode(engine, 1, fractional), OK)
                 assert beat(engine) == before
                 check(f"implicit after switch {fractional}", lambda: offline(engine, main, FRAMES), OK, True)
-                check_position(FRAMES, fractional if native else 48_000)
+                check_position(FRAMES, fractional)
                 assert set_mode(engine, 1, 48_000) == seek(engine, 0.0) == OK
-                before = beat(engine)
-                check(f"fractional render {fractional}", lambda: offline_at(engine, main, FRAMES, fractional), result, native)
-                if native:
-                    check_position(FRAMES, fractional)
-                else:
-                    assert beat(engine) == before
+                check(f"fractional render {fractional}", lambda: offline_at(engine, main, FRAMES, fractional), OK, True)
+                check_position(FRAMES, fractional)
             check("NaN after fractional render", lambda: offline_at(engine, main, FRAMES, math.nan), OK, True)
-            if native:
-                check_position(2 * FRAMES, 0.5)
-            else:
-                check_position(FRAMES, 48_000)
+            check_position(2 * FRAMES, 0.5)
+
+            before = beat(engine)
+            assert seek(engine, 1.0) == pause(engine) == set_mode(engine, 1, 48_000.5) == OK
+            assert playing(engine) == 1 and beat(engine) == before
+            check("stop after pending seek", lambda: offline(engine, main, FRAMES), OK, True)
+            assert playing(engine) == 0 and beat(engine) == 1.0
+            assert seek(engine, 4.0) == play(engine) == OK
+            assert playing(engine) == 0 and beat(engine) == 1.0
+            check("play after pending seek", lambda: offline(engine, main, FRAMES), OK, True)
+            assert playing(engine) == 1
+            check_position(96_001 + FRAMES, 48_000.5)
         finally:
             destroy(engine)
 
@@ -188,7 +191,7 @@ def main():
         parser.error("--null-drivers requires the pinned native library")
     library = c.CDLL(str(args.library.resolve(strict=True)))
     drivers = c.CDLL(str(args.null_drivers.resolve(strict=True))) if args.null_drivers else None
-    exercise(library, args.native, drivers)
+    exercise(library, drivers)
 
 
 if __name__ == "__main__":

@@ -70,6 +70,9 @@ impl Desktop {
         if (clock.session_beat - beat).abs() > 1e-4 {
             return Err("Return to the Arrangement clock before recording this slot.".into());
         }
+        let rate = clock
+            .device_rate()
+            .ok_or("Recording requires an integral device sample rate.")?;
         let count = if clock.playing {
             None
         } else {
@@ -77,21 +80,14 @@ impl Desktop {
                 session,
                 beat,
                 map.bpm_at(beat),
-                clock.sample_rate,
+                rate,
                 self.recording.settings.count_in_bars,
             )?)
         };
         let plan = if let Some(count) = count {
-            SessionTakePlan::from_stop(
-                session,
-                track,
-                scene,
-                clock.sample_rate,
-                clock.position,
-                count.frames,
-            )
+            SessionTakePlan::from_stop(session, track, scene, rate, clock.position, count.frames)
         } else {
-            SessionTakePlan::new(session, track, scene, clock.sample_rate, clock.position)
+            SessionTakePlan::new(session, track, scene, rate, clock.position)
         }
         .map_err(|error| error.to_string())?;
         Ok((plan, count))
@@ -176,7 +172,7 @@ impl Desktop {
         });
         if let Some(clock) = clock
             && clock.position >= active.frame
-            && clock.sample_rate == active.plan.rate
+            && clock.sample_rate == f64::from(active.plan.rate)
         {
             if clock.playing
                 && active

@@ -20,7 +20,7 @@ const FRAME_BYTES: usize = size_of::<[f32; 2]>();
 pub(super) const MAX_FRAMES: usize = (i32::MAX as usize - HEADER_BYTES) / FRAME_BYTES;
 
 pub(super) struct Frozen {
-    pub(super) audio: Arc<Audio>,
+    pub(super) audio: Arc<Audio<f64>>,
     pub(super) samples_per_beat: f64,
     pub(super) mapping: Option<Arc<Mapping>>,
     pub(super) routing: Option<Routing>,
@@ -54,9 +54,9 @@ struct Point {
 }
 
 impl Frozen {
-    pub(super) fn routing_latency(&self, rate: u32) -> usize {
+    pub(super) fn routing_latency(&self, rate: f64) -> usize {
         self.routing.as_ref().map_or(0, |routing| {
-            (f64::from(routing.latency) * f64::from(rate) / routing.rate)
+            (f64::from(routing.latency) * rate / routing.rate)
                 .round()
                 .min(f64::from(i32::MAX)) as usize
         })
@@ -69,7 +69,7 @@ impl Frozen {
             return Arc::clone(mapping);
         }
         let mut timing = self.mapping.as_deref().cloned().unwrap_or(Mapping {
-            rate: f64::from(self.audio.sample_rate),
+            rate: self.audio.sample_rate,
             start: 0.0,
             capture: Vec::new(),
             playback: None,
@@ -129,7 +129,7 @@ impl Frozen {
         Some(bytes)
     }
 
-    pub(super) fn decode(bytes: &[u8], fallback_rate: u32) -> Option<Self> {
+    pub(super) fn decode(bytes: &[u8], fallback_rate: f64) -> Option<Self> {
         let mut read = Blob(bytes);
         let spb = read.f64()?;
         let frame_count = usize::try_from(i64::from_ne_bytes(read.bytes()?)).ok()?;
@@ -147,7 +147,7 @@ impl Frozen {
             .as_ref()
             .map(|timing| timing.rate)
             .or_else(|| routing.as_ref().map(|routing| routing.rate))
-            .unwrap_or(f64::from(fallback_rate));
+            .unwrap_or(fallback_rate);
         let sample_rate = valid_rate(rate)?;
         let mut frames = Vec::new();
         frames.try_reserve_exact(frame_count).ok()?;
@@ -173,14 +173,14 @@ impl Frozen {
     pub(super) fn for_playback(
         &self,
         tempo: &TempoMap,
-        rate: u32,
-    ) -> Result<Arc<Audio>, RenderError> {
-        if rate == 0 {
+        rate: f64,
+    ) -> Result<Arc<Audio<f64>>, RenderError> {
+        if valid_rate(rate).is_none() {
             return Err(RenderError::InvalidSampleRate);
         }
         let timing = self.mapping.as_ref();
         let start = timing.map_or(0.0, |m| m.start);
-        let capture_rate = timing.map_or(f64::from(self.audio.sample_rate), |m| m.rate);
+        let capture_rate = timing.map_or(self.audio.sample_rate, |m| m.rate);
         let source_clock = compile(timing.map_or(&[], |m| m.capture.as_slice()))?;
         let retained_clock = timing
             .and_then(|timing| timing.playback.as_ref())
@@ -193,8 +193,7 @@ impl Frozen {
             && start == 0.0
             && !playback_clock.has_tempo_lane()
             && self.audio.sample_rate == rate
-            && (self.samples_per_beat * playback_clock.bpm_at(0.0) / 60.0 - f64::from(rate)).abs()
-                < 1e-8
+            && (self.samples_per_beat * playback_clock.bpm_at(0.0) / 60.0 - rate).abs() < 1e-8
         {
             return Ok(Arc::clone(&self.audio));
         }
@@ -206,7 +205,7 @@ impl Frozen {
             || start + frames / self.samples_per_beat,
             |clock| clock.beat_at_seconds(origin + frames / capture_rate),
         );
-        let length = (playback_clock.seconds_at(end_beat) * f64::from(rate)).ceil();
+        let length = (playback_clock.seconds_at(end_beat) * rate).ceil();
         if !(1.0..=MAX_FRAMES as f64).contains(&length) {
             return Err(RenderError::InvalidSetting(
                 "frozen audio length is out of range".into(),
@@ -231,10 +230,8 @@ impl Frozen {
     }
 }
 
-fn valid_rate(rate: f64) -> Option<u32> {
-    (1.0..=f64::from(u32::MAX))
-        .contains(&rate)
-        .then_some(rate.round() as u32)
+pub(super) fn valid_rate(rate: f64) -> Option<f64> {
+    (rate > 0.0 && rate <= f64::from(u32::MAX)).then_some(rate)
 }
 
 impl Mapping {
@@ -274,10 +271,10 @@ impl Mapping {
 }
 
 impl Routing {
-    pub(super) fn new(latency: usize, rate: u32) -> Self {
+    pub(super) fn new(latency: usize, rate: f64) -> Self {
         Self {
             latency: i32::try_from(latency).unwrap_or(i32::MAX),
-            rate: f64::from(rate),
+            rate,
         }
     }
 
@@ -398,7 +395,7 @@ fn compile(points: &[Point]) -> Result<Option<TempoMap>, ndms_transport::TimeErr
     TempoMap::from_points(&source).map(Some)
 }
 
-pub(super) fn capture_profile(manifest: &Value, rate: u32, start: f64) -> Option<Option<Mapping>> {
+pub(super) fn capture_profile(manifest: &Value, rate: f64, start: f64) -> Option<Option<Mapping>> {
     let raw = manifest["master"]["automation"]
         .as_array()
         .and_then(|lanes| lanes.iter().find(|lane| lane["target"].as_i64() == Some(6)))
@@ -439,7 +436,7 @@ pub(super) fn capture_profile(manifest: &Value, rate: u32, start: f64) -> Option
         capture.push(point);
     }
     (capture.len() <= TempoMap::MAX_POINTS).then_some(Some(Mapping {
-        rate: f64::from(rate),
+        rate,
         start,
         capture,
         playback: None,
@@ -477,7 +474,7 @@ mod tests {
     fn retained_frozen_clock_survives_binary_roundtrip() {
         let frozen = Frozen {
             audio: Arc::new(Audio {
-                sample_rate: 8,
+                sample_rate: 8.0,
                 frames: vec![[0.0; 2], [0.25; 2], [0.5; 2], [0.75; 2]],
             }),
             samples_per_beat: 4.0,
@@ -499,10 +496,10 @@ mod tests {
         let bytes = frozen.encode(size).unwrap();
         assert_eq!(bytes.len(), size);
         assert_eq!(&bytes[16..20], b"FTM3");
-        let restored = Frozen::decode(&bytes, 48_000).unwrap();
+        let restored = Frozen::decode(&bytes, 48_000.0).unwrap();
         assert_eq!(restored.encode(size).unwrap(), bytes);
         let timeline = TempoMap::constant(180.0).unwrap();
-        let output = restored.for_playback(&timeline, 8).unwrap();
+        let output = restored.for_playback(&timeline, 8.0).unwrap();
         assert_eq!(
             output.frames,
             [
@@ -510,36 +507,116 @@ mod tests {
                 [0.75; 2],
             ]
         );
-        assert!(Frozen::decode(&bytes[..bytes.len() - 1], 48_000).is_none());
+        assert!(Frozen::decode(&bytes[..bytes.len() - 1], 48_000.0).is_none());
     }
 
     #[test]
     fn large_freeze_routing_latency_scales_and_roundtrips_with_legacy_pcm() {
         let frozen = Frozen {
             audio: Arc::new(Audio {
-                sample_rate: 48_000,
+                sample_rate: 48_000.0,
                 frames: vec![[0.25, -0.5]],
             }),
             samples_per_beat: 24_000.0,
             mapping: None,
-            routing: Some(Routing::new(69_120, 48_000)),
+            routing: Some(Routing::new(69_120, 48_000.0)),
         };
         let bytes = frozen.encode(frozen.size().unwrap() as usize).unwrap();
         let footer = bytes.len() - 16;
         assert_eq!(&bytes[footer..footer + 4], b"FRT1");
-        let restored = Frozen::decode(&bytes, 44_100).unwrap();
-        assert_eq!(restored.routing_latency(48_000), 69_120);
-        assert_eq!(restored.routing_latency(96_000), 138_240);
-        assert_eq!(restored.routing_latency(44_100), 63_504);
-        assert_eq!(restored.audio.sample_rate, 48_000);
+        let restored = Frozen::decode(&bytes, 44_100.0).unwrap();
+        assert_eq!(restored.routing_latency(48_000.0), 69_120);
+        assert_eq!(restored.routing_latency(96_000.0), 138_240);
+        assert_eq!(restored.routing_latency(44_100.0), 63_504);
+        assert_eq!(restored.audio.sample_rate, 48_000.0);
         let mut invalid = bytes.clone();
         invalid[footer + 8..].copy_from_slice(&f64::NAN.to_ne_bytes());
-        assert!(Frozen::decode(&invalid, 48_000).is_none());
-        assert!(Frozen::decode(&bytes[..footer + 8], 48_000).is_none());
-        let legacy = Frozen::decode(&bytes[..footer], 44_100).unwrap();
-        assert_eq!(legacy.routing_latency(48_000), 0);
-        assert_eq!(legacy.audio.sample_rate, 44_100);
+        assert!(Frozen::decode(&invalid, 48_000.0).is_none());
+        assert!(Frozen::decode(&bytes[..footer + 8], 48_000.0).is_none());
+        let legacy = Frozen::decode(&bytes[..footer], 44_100.0).unwrap();
+        assert_eq!(legacy.routing_latency(48_000.0), 0);
+        assert_eq!(legacy.audio.sample_rate, 44_100.0);
         assert_eq!(legacy.encode(footer).unwrap(), bytes[..footer]);
+    }
+
+    #[test]
+    fn fractional_routing_footer_survives_and_scales_at_playback() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&24_000.25_f64.to_ne_bytes());
+        bytes.extend_from_slice(&2_i64.to_ne_bytes());
+        for sample in [0.25_f32, -0.5, 0.75, 0.5] {
+            bytes.extend_from_slice(&sample.to_ne_bytes());
+        }
+        bytes.extend_from_slice(b"FRT1");
+        bytes.extend_from_slice(&48_000_i32.to_ne_bytes());
+        bytes.extend_from_slice(&48_000.5_f64.to_ne_bytes());
+
+        let restored = Frozen::decode(&bytes, 44_100.0).unwrap();
+        assert_eq!(restored.audio.sample_rate, 48_000.5);
+        assert_eq!(restored.encode(bytes.len()).unwrap(), bytes);
+        let tempo = TempoMap::constant(120.0).unwrap();
+        let audio = restored.for_playback(&tempo, 96_001.0).unwrap();
+        assert_eq!(
+            audio.frames,
+            [[0.25, -0.5], [0.5, 0.0], [0.75, 0.5], [0.75, 0.5]]
+        );
+        assert_eq!(restored.routing_latency(96_001.0), 96_000);
+    }
+
+    #[test]
+    fn mapped_freeze_at_half_a_hertz_replays_relative_to_the_capture_start() {
+        let rate = 0.5;
+        let manifest = serde_json::json!({"master":{"automation":[{
+            "target":6,"points":[{"beat":0.0,"value":120.0}]
+        }]}});
+        let source = [[0.25, -0.5], [0.75, 0.5]];
+        let frozen = Frozen {
+            audio: Arc::new(Audio {
+                sample_rate: rate,
+                frames: source.to_vec(),
+            }),
+            samples_per_beat: 0.25,
+            mapping: capture_profile(&manifest, rate, 4.0).unwrap().map(Arc::new),
+            routing: Some(Routing::new(3, rate)),
+        };
+        let size = frozen.size().unwrap() as usize;
+        let bytes = frozen.encode(size).unwrap();
+        assert_eq!(&bytes[16..20], b"FTM2");
+        assert_eq!(&bytes[24..32], &rate.to_ne_bytes());
+        let restored = Frozen::decode(&bytes, 48_000.0).unwrap();
+        assert_eq!(restored.encode(size).unwrap(), bytes);
+        let tempo = TempoMap::constant(120.0).unwrap();
+        assert_eq!(
+            restored.for_playback(&tempo, rate).unwrap().frames,
+            [[0.0; 2], source[0], source[1]]
+        );
+        assert_eq!(
+            restored.for_playback(&tempo, 1.0).unwrap().frames,
+            [
+                [0.0; 2],
+                [0.0; 2],
+                source[0],
+                [0.5, 0.0],
+                source[1],
+                source[1]
+            ]
+        );
+        assert_eq!(restored.routing_latency(1.0), 6);
+        for invalid_rate in [
+            0.0,
+            -1.0,
+            f64::INFINITY,
+            f64::NAN,
+            f64::from(u32::MAX) + 1.0,
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[24..32].copy_from_slice(&invalid_rate.to_ne_bytes());
+            assert!(Frozen::decode(&invalid, 48_000.0).is_none());
+            assert!(matches!(
+                restored.for_playback(&tempo, invalid_rate),
+                Err(RenderError::InvalidSampleRate)
+            ));
+        }
     }
 
     #[test]
@@ -550,10 +627,10 @@ mod tests {
         for sample in [0.25_f32, -0.5, 0.75, 0.5] {
             bytes.extend_from_slice(&sample.to_ne_bytes());
         }
-        let frozen = Frozen::decode(&bytes, 8).unwrap();
+        let frozen = Frozen::decode(&bytes, 8.0).unwrap();
         assert_eq!(frozen.encode(bytes.len()).unwrap(), bytes);
         let tempo = TempoMap::constant(60.0).unwrap();
-        let resampled = frozen.for_playback(&tempo, 8).unwrap();
+        let resampled = frozen.for_playback(&tempo, 8.0).unwrap();
         assert_eq!(
             resampled.frames,
             [[0.25, -0.5], [0.5, 0.0], [0.75, 0.5], [0.75, 0.5]]

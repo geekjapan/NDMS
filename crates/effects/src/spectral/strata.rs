@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::parameter_index;
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 const DEFAULTS: [f32; 8] = [100.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
 const NAMES: [&str; 8] = [
@@ -96,20 +96,22 @@ struct Strata {
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let invalid = || EffectError::Invalid("Strata layer state".into());
-    if spec.sample_rate > 384_000 {
+    if spec.sample_rate > 384_000.0 {
         return Err(EffectError::Unsupported(
             "Strata sample rate above 384 kHz".into(),
         ));
     }
     let params = state.parameters(DEFAULTS)?;
-    let rate = f64::from(spec.sample_rate);
-    let max_len = usize::try_from(spec.sample_rate)
-        .ok()
-        .and_then(|rate| rate.checked_mul(16))
-        .ok_or_else(invalid)?;
+    let rate = spec.sample_rate;
+    if rate < 0.5 {
+        return Err(EffectError::Unsupported(
+            "Strata sample rate must be at least 0.5 Hz to encode layer state".into(),
+        ));
+    }
+    let max_len = (rate * 16.0).round() as usize;
     let mut len = 0;
     let mut bars = 1;
     let mut count = 0;
@@ -562,7 +564,7 @@ impl Processor for Strata {
         let mut bytes = Vec::with_capacity(20 + self.layer_count * (12 + length * 8));
         for word in [
             1_i32,
-            self.rate as i32,
+            self.rate.round() as i32,
             length as i32,
             self.loop_bars as i32,
             self.layer_count as i32,

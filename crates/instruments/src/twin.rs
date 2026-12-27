@@ -356,12 +356,11 @@ impl Patch {
         controls
     }
 
-    fn prepare_fx(&self, sample_rate: u32) -> Result<Inserts, InstrumentError> {
+    fn prepare_fx(&self, sample_rate: f64) -> Result<Inserts, InstrumentError> {
         let mut enabled = [false; 5];
         if self.fixed[PartParam::FxOn as usize] >= 0.5 {
             for morph in [0.0, 1.0] {
-                let control =
-                    self.eval(morph, 0.0, f64::from(sample_rate), &[0.0; SIDE], &[None; 4]);
+                let control = self.eval(morph, 0.0, sample_rate, &[0.0; SIDE], &[None; 4]);
                 for (prepared, enabled_on_side) in enabled.iter_mut().zip(control.fx.enabled()) {
                     *prepared |= enabled_on_side;
                 }
@@ -385,7 +384,7 @@ struct Part {
 
 impl Part {
     fn new(patch: Patch, part: usize, tempo: f64, rate: f64) -> Result<Self, InstrumentError> {
-        let fx = patch.prepare_fx(rate as u32)?;
+        let fx = patch.prepare_fx(rate)?;
         let controls = patch.eval(
             patch.morph(&[None; 4]),
             tempo,
@@ -480,7 +479,7 @@ impl Twin {
         _doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let (values, patterns) = read_state(state)?;
         let global = |i: Global| values[i as usize];
@@ -488,7 +487,7 @@ impl Twin {
         let layout = steps(global(Global::GMode), 2.0);
         let cap = 4 + steps(global(Global::GVoices), 8.0);
         let share = (2 + 2 * steps(global(Global::GShare), 4.0)).clamp(2, cap - 2);
-        let rate = f64::from(sample_rate);
+        let rate = sample_rate;
         let samples_per_beat = rate * 0.5;
         let parts = [
             Part::new(Patch::new(&values, 0), 0, samples_per_beat, rate)?,

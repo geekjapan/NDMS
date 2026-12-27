@@ -58,7 +58,7 @@ fn operator_matches_nota_init_and_stacked_fm() {
             include_bytes!("reference/operator1.f32le").as_slice(),
         ),
     ] {
-        let synth = Operator::prepare(&doc, &Value::Null, Some(state), 48_000).unwrap();
+        let synth = Operator::prepare(&doc, &Value::Null, Some(state), 48_000.0).unwrap();
         let actual = capture(synth);
         let max_error = expected
             .chunks_exact(4)
@@ -76,7 +76,7 @@ fn operator_matches_nota_init_and_stacked_fm() {
 fn operator_legacy_state_limits_and_sustain() {
     let doc = ProjectDocument::new();
     let state = include_bytes!("reference/operator0.bin");
-    let make = |state: Option<&[u8]>| Operator::prepare(&doc, &Value::Null, state, 48_000);
+    let make = |state: Option<&[u8]>| Operator::prepare(&doc, &Value::Null, state, 48_000.0);
     // Pre-macro state ended at master volume.
     assert_eq!(
         capture(make(Some(&state[..38 * 4])).unwrap()),
@@ -111,7 +111,7 @@ fn operator_legacy_state_limits_and_sustain() {
 #[test]
 fn operator_steals_first_quietest_voice() {
     let doc = ProjectDocument::new();
-    let mut synth = Operator::prepare(&doc, &Value::Null, None, 48_000).unwrap();
+    let mut synth = Operator::prepare(&doc, &Value::Null, None, 48_000.0).unwrap();
     synth.event(&note_on(48));
     synth.render(&mut [[0.0; 2]; 16]);
     for pitch in 49..=60 {

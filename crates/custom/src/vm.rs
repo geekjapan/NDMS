@@ -17,7 +17,7 @@ pub(crate) struct AudioBuffer {
 }
 
 impl AudioBuffer {
-    pub(crate) fn new(buffer: &Buffer, rate: u32) -> Result<Self, Error> {
+    pub(crate) fn new(buffer: &Buffer, rate: f64) -> Result<Self, Error> {
         let length = buffer.length(rate)?;
         let data = if buffer.initial.is_empty() {
             vec![0.0; length * buffer.channels]
@@ -110,7 +110,7 @@ pub(crate) struct Machine {
 }
 
 impl Machine {
-    pub(crate) fn new(image: &Image, rate: u32) -> Result<Self, Error> {
+    pub(crate) fn new(image: &Image, rate: f64) -> Result<Self, Error> {
         let buffers = image
             .buffers
             .iter()
@@ -134,8 +134,7 @@ impl Machine {
             machine.smoothed[slot] = p.default;
             if p.smoothed {
                 let ms = f64::from(p.smoothing_ms).max(0.1);
-                machine.coefficients[slot] =
-                    f64::from((-1000.0 / (ms * f64::from(rate))).exp() as f32);
+                machine.coefficients[slot] = f64::from((-1000.0 / (ms * rate)).exp() as f32);
             }
         }
         Ok(machine)

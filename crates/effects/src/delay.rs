@@ -8,7 +8,7 @@ mod history;
 mod reverb;
 pub use reverb::reverb_comb_wrap_selftest;
 
-use crate::{DeviceState, EffectError, Frame, Fused, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
 const DEFAULTS: [f32; 25] = [
@@ -70,7 +70,7 @@ const DIVISIONS: [f64; 8] = [0.25, 1.0 / 3.0, 0.5, 0.75, 2.0 / 3.0, 1.0, 1.5, 2.
 pub(crate) fn prepare(
     id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     match id {
         "delay" => Ok(Box::new(Delay::new(state, spec)?)),
@@ -255,10 +255,10 @@ struct Delay {
 }
 
 impl Delay {
-    fn new(state: &DeviceState<'_>, spec: PrepareSpec) -> Result<Self, EffectError> {
+    fn new(state: &DeviceState<'_>, spec: DspPrepareSpec) -> Result<Self, EffectError> {
         state.reject_bytes()?;
         let params = normalized(state, DEFAULTS)?;
-        let rate = f64::from(spec.sample_rate);
+        let rate = spec.sample_rate;
         let need = (rate * 2.0) as usize + (rate * 0.12) as usize + 4;
         let fade_frames = ((rate * 0.030) as usize).max(64);
         Ok(Self {
@@ -648,8 +648,8 @@ mod tests {
                 params: &[],
                 bytes: None,
             },
-            PrepareSpec {
-                sample_rate: 48_000,
+            DspPrepareSpec {
+                sample_rate: 48_000.0,
                 max_block: 128,
             },
         )

@@ -239,7 +239,7 @@ pub(super) struct Path {
 
 impl Path {
     pub(super) fn new(size: usize, rate: f64) -> Self {
-        let rms = (0.008 * rate).round() as usize;
+        let rms = (0.008 * rate).round().max(1.0) as usize;
         Self {
             mask: 0,
             down: 0,

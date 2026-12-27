@@ -27,9 +27,9 @@ const MAX_BEAT: f64 = 100_000_000.0;
 pub(crate) fn parse(
     value: &Value,
     tempo: &TempoMap,
-    sample_rate: u32,
+    sample_rate: f64,
 ) -> Result<MidiTimeline, MidiError> {
-    if sample_rate == 0 {
+    if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
         return Err(MidiError::Field("sample rate"));
     }
     let scene_count = integer(value, "sceneCount", 8, 65_536)? as usize;

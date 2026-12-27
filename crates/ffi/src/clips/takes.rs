@@ -575,7 +575,7 @@ pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) 
                 .ok_or(INVALID)?;
             let mut frames = vec![[0.0_f32; 2]; reference.frame_count()];
             let rate = f64::from(reference.sample_rate());
-            let device_factor = f64::from(e.sample_rate()) / rate;
+            let device_factor = e.sample_rate() / rate;
             let mut outer_joins = 0;
             for section in &sections {
                 remove.insert(section.index);

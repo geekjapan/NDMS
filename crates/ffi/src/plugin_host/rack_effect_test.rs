@@ -350,7 +350,7 @@ fn approved_rack_plugins_render_and_release_through_the_live_callback() {
     assert!(access(e, false, false, |engine| {
         let mut plugin = engine
             .hosted
-            .open_rack_effect(gain_id, 48_000, &[], false)
+            .open_rack_effect(gain_id, 48_000.0, &[], false)
             .unwrap();
         assert_eq!(
             plugin

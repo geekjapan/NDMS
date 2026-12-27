@@ -30,13 +30,17 @@ engine.Transport.Seek(0);
 Require(engine.Transport.PositionBeats == 0);
 engine.SetOfflineRender(true, 48000);
 engine.Transport.Play();
-Require(engine.Transport.IsPlaying);
+Require(!engine.Transport.IsPlaying);
 var pcm = new float[8192 * 2];
 engine.RenderOffline(pcm.AsSpan(0, 256), 48000);
+Require(engine.Transport.IsPlaying);
 for (var offset = 256; offset < pcm.Length; offset += 256)
     engine.RenderOffline(pcm.AsSpan(offset, 256));
 engine.Transport.Stop();
-Require(!engine.Transport.IsPlaying && engine.Transport.PositionBeats > 0.34);
+Require(engine.Transport.IsPlaying && engine.Transport.PositionBeats > 0.34);
+var stopped = new float[2];
+engine.RenderOffline(stopped);
+Require(!engine.Transport.IsPlaying && engine.Transport.PositionBeats == 0);
 File.WriteAllBytes(args[1], MemoryMarshal.AsBytes(pcm.AsSpan()).ToArray());
 using (var flac = AudioEncoder.OpenFlac(Path.Combine(args[3], "dotnet.flac"), 48000, 24))
 {

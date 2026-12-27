@@ -69,7 +69,7 @@ struct Device {
 }
 
 impl Device {
-    fn prepare(&self, state: &[u8], rate: u32) -> Result<Effect, NotaResult> {
+    fn prepare(&self, state: &[u8], rate: f64) -> Result<Effect, NotaResult> {
         Effect::prepare_with_state(
             &json!({"builtinKind": self.kind, "params": self.values}),
             Some(state),
@@ -79,13 +79,13 @@ impl Device {
         .map_err(|_| NotaResult::Unknown)
     }
 
-    fn save_state(&self, rate: u32) -> Cow<'_, [u8]> {
+    fn save_state(&self, rate: f64) -> Cow<'_, [u8]> {
         if !self.state.is_empty() {
             return Cow::Borrowed(&self.state);
         }
         match self.kind {
             15 => Cow::Owned(
-                [1, rate, 0, 1, 0]
+                [1, rate.round() as u32, 0, 1, 0]
                     .into_iter()
                     .flat_map(u32::to_le_bytes)
                     .collect(),
@@ -464,7 +464,7 @@ fn mutate<T: Copy>(
     id: i32,
     checkpoint: bool,
     fallback: T,
-    edit: impl FnOnce(&mut RhythmState, u32) -> Result<T, NotaResult>,
+    edit: impl FnOnce(&mut RhythmState, f64) -> Result<T, NotaResult>,
 ) -> T {
     access(handle, fallback, fallback, |engine| {
         let Some(index) = engine.track_index(id) else {
@@ -479,7 +479,7 @@ fn edit_state<T>(
     index: usize,
     id: i32,
     checkpoint: bool,
-    edit: impl FnOnce(&mut RhythmState, u32) -> Result<T, NotaResult>,
+    edit: impl FnOnce(&mut RhythmState, f64) -> Result<T, NotaResult>,
 ) -> Result<T, NotaResult> {
     let rate = engine.sample_rate();
     engine.edit_document(checkpoint, |doc| {
@@ -919,7 +919,7 @@ pub unsafe extern "C" fn nota_rhythm_macro_mapping_info(
 }
 
 impl RhythmState {
-    fn apply_macro(&mut self, mac: i32, rate: u32) -> Result<(), NotaResult> {
+    fn apply_macro(&mut self, mac: i32, rate: f64) -> Result<(), NotaResult> {
         let value = self.params[MACRO + mac as usize];
         for mapping in self.mappings.iter().filter(|mapping| mapping.mac == mac) {
             let curve = match mapping.curve {

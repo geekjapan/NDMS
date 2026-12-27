@@ -384,7 +384,7 @@ fn begin(
         return Ok(());
     }
     let tempo = lane.target.kind == tempo::TARGET;
-    let stopped_tempo = tempo && !engine.playing();
+    let stopped_tempo = tempo && !engine.published_playing();
     let bpm = tempo.then(|| engine.bpm());
     if !engine.automation_write.recording || stopped_tempo {
         let Some((owner, index)) = lane.resolve(engine) else {
@@ -421,7 +421,7 @@ fn begin(
             engine.edit_manifest(edit)?;
         }
     }
-    let last_beat = engine.position();
+    let last_beat = engine.published_position();
     change_view(engine, |state| {
         state.overrides.retain(|&other| other != lane);
         state.active.push(Write {
@@ -494,11 +494,11 @@ fn end(engine: &mut Engine, lane: Lane) -> Result<(), NotaResult> {
     }
     if !write.sampled
         && engine.automation_write.recording
-        && engine.playing()
+        && engine.published_playing()
         && let Some((owner, index)) = lane.resolve(engine)
         && let Some(value) = lane.current(engine)
     {
-        let beat = engine.position();
+        let beat = engine.published_position();
         engine.edit_automation_samples(|manifest| {
             let pts = list_mut(&mut owner.edit(manifest)["automation"][index]["points"])?;
             let (previous, after) = render_value(pts, beat, write.before);
@@ -543,7 +543,7 @@ pub(crate) fn move_controller(
     value: f32,
 ) -> Result<(), NotaResult> {
     if !engine.automation_write.recording
-        || !engine.playing()
+        || !engine.published_playing()
         || engine
             .track_index(track)
             .and_then(|index| engine.track_info(index))
@@ -569,10 +569,10 @@ pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
 }
 
 fn sample_matching(engine: &mut Engine, lane: Option<Lane>) -> Result<(), NotaResult> {
-    if !engine.playing() || engine.automation_write.active.is_empty() {
+    if !engine.published_playing() || engine.automation_write.active.is_empty() {
         return Ok(());
     }
-    let beat = engine.position();
+    let beat = engine.published_position();
     let updates = engine
         .automation_write
         .active

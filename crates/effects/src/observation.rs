@@ -248,7 +248,7 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    pub(crate) fn attach(processor: &mut dyn Processor, rate: u32) -> Option<Self> {
+    pub(crate) fn attach(processor: &mut dyn Processor, rate: f64) -> Option<Self> {
         if let Some(compressor) = processor.enable_compressor_observation() {
             return Some(Self {
                 readback: EffectObserver(Source::Compressor(compressor), None),
@@ -273,7 +273,7 @@ impl Observation {
                 processor.observed_layers(),
             ),
             scratch: vec![0.0; len].into_boxed_slice(),
-            cpu: cpu_index.map(|_| CpuTimer::new(f64::from(rate))),
+            cpu: cpu_index.map(|_| CpuTimer::new(rate)),
         };
         snapshot.update(processor);
         Some(snapshot)

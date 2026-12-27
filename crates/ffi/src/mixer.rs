@@ -276,7 +276,7 @@ mod tests {
         })).unwrap();
         let mut output = [[0.0; 2]; 128];
         engine.set_playing(true);
-        engine.render(&mut output, None, Some(48_000)).unwrap();
+        engine.render(&mut output, None, Some(48_000.0)).unwrap();
         let sounded = engine.meters.track(1).peak_l;
         assert!(sounded > 0.01);
 

@@ -32,7 +32,8 @@ pub struct ClickVoice {
 }
 
 impl ClickVoice {
-    pub fn trigger(&mut self, accent: ClickAccent, rate: u32, sounds: &ClickSounds) {
+    pub fn trigger(&mut self, accent: ClickAccent, rate: impl Into<f64>, sounds: &ClickSounds) {
+        let rate = rate.into();
         *self = Self::default();
         let index = match accent {
             ClickAccent::Muted => return,
@@ -43,13 +44,14 @@ impl ClickVoice {
             self.sample = Some((index, 0.0));
         } else {
             let frequency = [1000.0, 1500.0][index];
-            self.phase_step = TAU * frequency / f64::from(rate);
+            self.phase_step = TAU * frequency / rate;
             self.length = click_length(rate);
             self.remaining = self.length;
         }
     }
 
-    pub fn frame(&mut self, rate: u32, gain: f32, sounds: &ClickSounds) -> Frame {
+    pub fn frame(&mut self, rate: impl Into<f64>, gain: f32, sounds: &ClickSounds) -> Frame {
+        let rate = rate.into();
         if let Some((index, position)) = &mut self.sample {
             let Some(sound) = &sounds[*index] else {
                 return [0.0; 2];
@@ -60,7 +62,7 @@ impl ClickVoice {
             };
             let next = sound.frames.get(index + 1).copied().unwrap_or_default();
             let fraction = (*position - index as f64) as f32;
-            *position += f64::from(sound.sample_rate) / f64::from(rate);
+            *position += f64::from(sound.sample_rate) / rate;
             return std::array::from_fn(|channel| {
                 (now[channel] + (next[channel] - now[channel]) * fraction) * gain
             });
@@ -79,8 +81,8 @@ impl ClickVoice {
     }
 }
 
-fn click_length(rate: u32) -> u32 {
-    (0.03 * f64::from(rate)) as u32
+fn click_length(rate: f64) -> u32 {
+    (0.03 * rate) as u32
 }
 
 pub(crate) struct Metronome {
@@ -88,14 +90,14 @@ pub(crate) struct Metronome {
     meter_lane: bool,
     destination: ClickDestination,
     gain: f32,
-    rate: u32,
+    rate: f64,
     last: Option<(u32, u64)>,
     voice: ClickVoice,
     pcm: [Frame; MIX_FRAMES],
 }
 
 impl Metronome {
-    pub(crate) fn new(meter: MeterMap, rate: u32, meter_lane: bool) -> Self {
+    pub(crate) fn new(meter: MeterMap, rate: f64, meter_lane: bool) -> Self {
         Self {
             meter,
             meter_lane,
@@ -166,8 +168,7 @@ impl Metronome {
             }
             let point = clocks.get(clock);
             let beat = if let Some(point) = point.filter(|_| !tempo.has_tempo_lane()) {
-                point.beat
-                    + (offset - point.offset) as f64 * point.bpm / (60.0 * f64::from(self.rate))
+                point.beat + (offset - point.offset) as f64 * point.bpm / (60.0 * self.rate)
             } else {
                 tempo.frame_to_beat(frame.saturating_add(offset as u64), self.rate)
             };

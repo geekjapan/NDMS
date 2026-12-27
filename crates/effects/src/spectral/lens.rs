@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::Instant;
 
 use super::parameter_index;
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use crate::{dynamics::WindowLoudness, observation::WaveWriter};
 
 mod sync;
@@ -108,12 +108,12 @@ const NAMES: [&str; 43] = [
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
     let mut lens = Lens {
         params: DEFAULTS,
-        rate: f64::from(spec.sample_rate),
+        rate: spec.sample_rate,
         capture: None,
     };
     for (index, value) in state.parameters(DEFAULTS)?.into_iter().enumerate() {

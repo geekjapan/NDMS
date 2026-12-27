@@ -169,7 +169,7 @@ impl Protection {
             release: Default::default(),
             filters,
             position: 0,
-            length: (0.0025 * rate) as usize,
+            length: (0.0025 * rate).max(1.0) as usize,
             poles: [32.0, 100.0, 400.0, 8.0, 75.0, 300.0, 88.0].map(|ms| f64::from(pole(rate, ms))),
         }
     }

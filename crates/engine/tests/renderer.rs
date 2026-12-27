@@ -203,7 +203,7 @@ fn trims_source_frames_and_reuses_decoded_pcm_at_other_sample_rates() {
         clip["lengthFrames"] = json!(400);
     });
     let mut renderer = Renderer::prepare(&doc, RATE * 2).unwrap();
-    assert_eq!(renderer.sample_rate(), 96_000);
+    assert_eq!(renderer.sample_rate(), 96_000.0);
     assert_eq!(renderer.duration_frames(), 24_800);
     renderer.seek(24_000);
     let output = renderer.render(1_024, 127).unwrap();
@@ -1183,4 +1183,33 @@ fn keys_distortion_lane_changes_rendered_notes_after_the_step() {
             .any(|(a, b)| (a[0] - b[0]).abs() > 0.01)
     );
     assert_pcm(&first, &render(&automated, 512));
+}
+
+#[test]
+fn fractional_song_position_drives_mixer_automation_across_tempo_and_block_changes() {
+    const RATE: f64 = 48_000.5;
+    let doc = variant(|manifest| {
+        manifest["master"]["automation"] = json!([
+            {"target":6, "points":[{"beat":0,"value":120},{"beat":1,"value":90},{"beat":4,"value":145}]},
+            {"target":1, "points":[{"beat":0,"value":0},{"beat":4,"value":-1}]}
+        ]);
+    });
+    let tempo = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
+    let change = tempo.sample_at(1.0, RATE);
+    let start = change.round() as u64 - 67;
+    for phase in [0.375, -0.375] {
+        for chunk in [1, 31, 64, 512] {
+            let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+            renderer.seek_with_phase(start, phase, false);
+            let mut out = [[0.; 2]; 163];
+            let mut count = 0;
+            for block in out.chunks_mut(chunk) {
+                renderer.process_offline(block).unwrap();
+                count += block.len();
+                let last = (start + count as u64 - 1) as f64 + phase;
+                let pan = -tempo.beat_at_sample(last, RATE) / 4.;
+                assert!((f64::from(renderer.master_controls()[0]) - pan).abs() < 1e-7);
+            }
+        }
+    }
 }

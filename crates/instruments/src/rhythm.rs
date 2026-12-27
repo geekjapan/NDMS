@@ -29,7 +29,7 @@ const MACRO: usize = GLUE + 1;
 const BANK: usize = MACRO + 8;
 const BANK_SWITCH: usize = BANK + 1;
 const COUNT: usize = BANK_SWITCH + 1;
-const STATE_CHECK_RATE: u32 = 48_000;
+const STATE_CHECK_RATE: f64 = 48_000.0;
 
 pub(crate) fn supports_live_parameter(index: usize) -> bool {
     matches!(index, BANK | BANK_SWITCH | VOLUME)
@@ -143,7 +143,7 @@ struct State {
 }
 
 impl State {
-    fn read(data: Option<&[u8]>, sample_rate: u32) -> Result<Self, InstrumentError> {
+    fn read(data: Option<&[u8]>, sample_rate: f64) -> Result<Self, InstrumentError> {
         let mut state = Self {
             values: PARAMETERS.map(|parameter| parameter.default),
             stored_parameters: COUNT,
@@ -303,7 +303,7 @@ struct VoiceInsert {
 }
 
 impl PadEffect<'_> {
-    fn prepare(self, sample_rate: u32) -> Result<Effect, InstrumentError> {
+    fn prepare(self, sample_rate: f64) -> Result<Effect, InstrumentError> {
         let defaults = ndms_effects::builtin_parameters(self.kind)
             .ok_or(InstrumentError::Unsupported("Rhythm pad effect identifier"))?;
         if self.values.len() / 4 > defaults.len() {
@@ -712,7 +712,7 @@ pub fn render_rhythm_voice(
         return Err(InstrumentError::Invalid("Rhythm audition target"));
     }
     let state = crate::load_state(document, instrument)?;
-    let mut rhythm = Rhythm::prepare(document, instrument, state.as_deref(), RATE)?;
+    let mut rhythm = Rhythm::prepare(document, instrument, state.as_deref(), f64::from(RATE))?;
     if velocity > 0.0 {
         rhythm.trigger(index, velocity);
     }
@@ -734,7 +734,7 @@ impl Rhythm {
         doc: &ProjectDocument,
         instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let State {
             values,
@@ -773,7 +773,7 @@ impl Rhythm {
         {
             return Err(InstrumentError::Invalid("missing Rhythm pad sample"));
         }
-        let rate = f64::from(sample_rate);
+        let rate = sample_rate;
         let pads =
             std::array::from_fn(|index| Pad::prepare(index, &values, sources[index].take(), rate));
         let glue_coeffs = [0.005, 0.150, 0.7].map(|seconds| (-1.0 / (seconds * rate as f32)).exp());

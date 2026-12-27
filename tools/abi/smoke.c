@@ -174,12 +174,13 @@ int main(int argc, char **argv) {
     assert(nota_track_set_solo(engine, track, 0) == NOTA_OK);
     assert(nota_track_set_mute(engine, track, 1) == NOTA_OK);
     assert(nota_transport_play(engine) == NOTA_OK);
-    assert(nota_transport_is_playing(engine) == 1);
+    assert(nota_transport_is_playing(engine) == 0);
 
     float pcm[8192 * 2];
     assert(nota_engine_render_offline(engine, NULL, 128) == NOTA_ERR_INVALID_ARG);
     assert(nota_engine_render_offline(engine, pcm, 0) == NOTA_ERR_INVALID_ARG);
     assert(nota_engine_render_offline(engine, pcm, 1024) == NOTA_OK);
+    assert(nota_transport_is_playing(engine) == 1);
     for (int index = 0; index < 2048; ++index) assert(pcm[index] == 0.0f);
     assert(nota_track_set_mute(engine, track, 0) == NOTA_OK);
     assert(nota_transport_seek(engine, 0.0) == NOTA_OK);
@@ -188,6 +189,9 @@ int main(int argc, char **argv) {
         assert(nota_engine_render_offline(engine, pcm + offset * 2, 128) == NOTA_OK);
     assert(nota_transport_position_beats(engine) > 0.34);
     assert(nota_transport_stop(engine) == NOTA_OK);
+    assert(nota_transport_is_playing(engine) == 1);
+    float stopped[2];
+    assert(nota_engine_render_offline(engine, stopped, 1) == NOTA_OK);
     assert(nota_transport_is_playing(engine) == 0);
     pcm_file(argv[2], pcm, sizeof pcm / sizeof pcm[0]);
     encoded_files(argv[4], argv[5], argv[6], pcm);

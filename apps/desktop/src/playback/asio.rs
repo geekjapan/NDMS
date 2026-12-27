@@ -112,7 +112,7 @@ impl Playback {
         recording: bool,
     ) {
         let start_at = if self.playing && !recording {
-            if snapshot.playing && snapshot.sample_rate != 0 {
+            if snapshot.playing && snapshot.sample_rate != 0.0 {
                 self.beat = if snapshot.active_scene.is_some()
                     || snapshot.pending_scene.is_some()
                     || self
@@ -398,7 +398,7 @@ fn fallback_is_reserved_for_driver_open_and_start_failures() {
     }
     assert!(!can_fallback(&IoError::DuplicateChannels));
     assert!(!can_fallback(&IoError::RendererRateMismatch {
-        renderer_rate: 48_000,
+        renderer_rate: 48_000.0,
         output_rate: 44_100,
     }));
 }

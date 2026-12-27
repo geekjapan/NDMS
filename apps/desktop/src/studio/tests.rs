@@ -88,7 +88,7 @@ fn scene_and_slot_controls_use_acknowledged_state() {
     let mut runtime = StudioRuntime {
         launch: Ok(StudioLaunch {
             slots: Some(StudioSlots::default()),
-            sample_rate: 48_000,
+            sample_rate: 48_000.0,
             bpm: 120.0,
             playing: true,
             ..StudioLaunch::default()

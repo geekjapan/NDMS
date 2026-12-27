@@ -40,7 +40,11 @@ const AUDIO: i32 = MediaTypes_::kAudio as i32;
 const EVENT: i32 = MediaTypes_::kEvent as i32;
 const INPUT: i32 = BusDirections_::kInput as i32;
 
-unsafe fn echo_process_context(data: &ProcessData, output: &mut AudioBusBuffers) -> tresult {
+unsafe fn echo_process_context(
+    data: &ProcessData,
+    output: &mut AudioBusBuffers,
+    prepared_rate: u64,
+) -> tresult {
     let Some(context) = (unsafe { data.processContext.as_ref() }) else {
         return kInvalidArgument;
     };
@@ -57,6 +61,14 @@ unsafe fn echo_process_context(data: &ProcessData, output: &mut AudioBusBuffers)
         ],
         [context.barPositionMusic as f32, context.state as f32],
         [context.cycleStartMusic as f32, context.cycleEndMusic as f32],
+        [
+            (prepared_rate >> 48) as u16 as f32,
+            (prepared_rate >> 32) as u16 as f32,
+        ],
+        [
+            (prepared_rate >> 16) as u16 as f32,
+            prepared_rate as u16 as f32,
+        ],
     ];
     let channels = unsafe { output.__field0.channelBuffers32 };
     for frame in 0..data.numSamples as usize {
@@ -86,6 +98,7 @@ struct Gain {
     processor_gain: AtomicU64,
     controller_gain: ControllerGain,
     mode: AtomicI32,
+    prepared_rate: AtomicU64,
     #[cfg(feature = "mode")]
     delay: [[std::sync::atomic::AtomicU32; 2]; 16],
     #[cfg(feature = "mode")]
@@ -103,6 +116,7 @@ impl Gain {
             processor_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
             controller_gain: ControllerGain::new(DEFAULT_GAIN.to_bits().into()),
             mode: AtomicI32::new(ProcessModes_::kRealtime as i32),
+            prepared_rate: AtomicU64::new(0),
             #[cfg(feature = "mode")]
             delay: Default::default(),
             #[cfg(feature = "mode")]
@@ -272,6 +286,8 @@ impl IAudioProcessorTrait for Gain {
             return kInvalidArgument;
         };
         self.mode.store(setup.processMode, Ordering::Relaxed);
+        self.prepared_rate
+            .store(setup.sampleRate.to_bits(), Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
@@ -334,7 +350,9 @@ impl IAudioProcessorTrait for Gain {
             return kInvalidArgument;
         }
         if cfg!(feature = "transport") {
-            return unsafe { echo_process_context(data, output) };
+            return unsafe {
+                echo_process_context(data, output, self.prepared_rate.load(Ordering::Relaxed))
+            };
         }
         let input = if INSTRUMENT {
             None

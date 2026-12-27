@@ -42,7 +42,7 @@ pub(super) fn prepare(
     rate: f64,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let params = parameters(state, DEFAULTS)?;
-    let ring_len = (rate as usize * 6).next_power_of_two().max(32);
+    let ring_len = ((rate * 6.0) as usize).next_power_of_two().max(32);
     let mut ring = Vec::new();
     ring.try_reserve_exact(ring_len)
         .map_err(|_| EffectError::Invalid("Beat Repeat capture buffer too large".into()))?;

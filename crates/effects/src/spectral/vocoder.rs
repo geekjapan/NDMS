@@ -2,7 +2,7 @@
 // Adapted from Nota Vocoder. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::parameter_index;
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const MAX_BANDS: usize = 32;
@@ -146,14 +146,14 @@ struct Vocoder {
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
     Ok(Box::new(Vocoder::new(
         state
             .parameters(DEFAULTS)?
             .map(|value| value.clamp(0.0, 1.0)),
-        f64::from(spec.sample_rate),
+        spec.sample_rate,
     )))
 }
 

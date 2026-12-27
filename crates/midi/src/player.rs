@@ -168,7 +168,7 @@ struct Repetition {
 pub struct MidiPlayer {
     timeline_identity: u64,
     tempo: TempoMap,
-    sample_rate: u32,
+    sample_rate: f64,
     scene_count: usize,
     quant: f64,
     follow_enabled: bool,
@@ -186,7 +186,8 @@ pub struct MidiPlayer {
     restore_articulation: bool,
     changes: Vec<(SlotChange, Option<SlotCapture>)>,
     position: u64,
-    anchor_frame: u64,
+    anchor_sample: f64,
+    sample_phase: f64,
     anchor_beat: f64,
     scene_bpm: Option<f64>,
     scene_meter: Option<SessionMeter>,
@@ -227,7 +228,8 @@ impl MidiPlayer {
             restore_articulation: false,
             changes: Vec::with_capacity(count.saturating_mul(4)),
             position: 0,
-            anchor_frame: 0,
+            anchor_sample: 0.0,
+            sample_phase: 0.0,
             anchor_beat: 0.0,
             scene_bpm: None,
             scene_meter: None,
@@ -245,7 +247,8 @@ impl MidiPlayer {
         Clock::anchored(
             &self.tempo,
             self.sample_rate,
-            self.anchor_frame,
+            self.anchor_sample,
+            self.sample_phase,
             self.anchor_beat,
             self.scene_bpm,
         )
@@ -338,7 +341,7 @@ impl MidiPlayer {
             self.position = replacement.position;
             if self.scene_bpm.is_some() {
                 self.anchor_beat = beat;
-                self.anchor_frame = self.position;
+                self.anchor_sample = self.position as f64 + self.sample_phase;
             }
             self.indexed_seam = None;
             self.chase.fill(true);
@@ -349,6 +352,10 @@ impl MidiPlayer {
         self.follow_enabled = next.follow;
         self.timeline_identity = next.identity;
         true
+    }
+
+    pub fn sample_phase(&self) -> f64 {
+        self.sample_phase
     }
 
     pub fn position(&self) -> u64 {
@@ -933,16 +940,29 @@ impl MidiPlayer {
     }
 
     pub fn seek(&mut self, frame: u64) {
+        self.seek_with_phase(frame, 0.0);
+    }
+
+    pub fn seek_with_phase(&mut self, frame: u64, phase: f64) {
         self.indexed_seam = None;
         self.session_seam = false;
         self.restore_articulation = false;
         self.return_to_arrangement();
         self.reset = Some(Reset::Seek);
-        self.set_arrangement_position(frame);
+        self.set_arrangement_position(frame, phase);
     }
 
     pub fn wrap_arrangement(&mut self, landing: u64, indexed_seam: Option<u64>) {
-        self.seek(landing);
+        self.wrap_arrangement_with_phase(landing, 0.0, indexed_seam);
+    }
+
+    pub fn wrap_arrangement_with_phase(
+        &mut self,
+        landing: u64,
+        phase: f64,
+        indexed_seam: Option<u64>,
+    ) {
+        self.seek_with_phase(landing, phase);
         self.indexed_seam = indexed_seam;
     }
 
@@ -974,7 +994,11 @@ impl MidiPlayer {
 
     /// Wrap the Arrangement clock without resetting clip-local phase or held Session voices.
     pub fn wrap_session(&mut self, landing: u64) {
-        let (beat, _) = self.move_session_clock(landing, false);
+        self.wrap_session_with_phase(landing, 0.0);
+    }
+
+    pub fn wrap_session_with_phase(&mut self, landing: u64, phase: f64) {
+        let (beat, _) = self.move_session_clock(landing, phase, false);
         for request in self.launches.iter_mut().flatten() {
             request.timing.beat = beat;
         }
@@ -988,7 +1012,11 @@ impl MidiPlayer {
 
     /// Move the Arrangement playhead while preserving Session clip phase and launch requests.
     pub fn seek_session(&mut self, frame: u64) {
-        let (beat, delta) = self.move_session_clock(frame, true);
+        self.seek_session_with_phase(frame, 0.0);
+    }
+
+    pub fn seek_session_with_phase(&mut self, frame: u64, phase: f64) {
+        let (beat, delta) = self.move_session_clock(frame, phase, true);
         for (launch, repeat) in self.launches.iter_mut().zip(&mut self.repeats) {
             if let Some(launch) = launch {
                 let boundary = quantize(beat, launch.quantum);
@@ -1015,14 +1043,19 @@ impl MidiPlayer {
         }
     }
 
-    fn move_session_clock(&mut self, frame: u64, preserve_scene_tempo: bool) -> (f64, f64) {
+    fn move_session_clock(
+        &mut self,
+        frame: u64,
+        phase: f64,
+        preserve_scene_tempo: bool,
+    ) -> (f64, f64) {
         let before = self.beat();
         let tempo = self.scene_bpm;
-        self.set_arrangement_position(frame);
+        self.set_arrangement_position(frame, phase);
         let beat = self.beat();
         if preserve_scene_tempo && tempo.is_some() {
             self.scene_bpm = tempo;
-            self.anchor_frame = frame;
+            self.anchor_sample = frame as f64 + self.sample_phase;
             self.anchor_beat = beat;
         }
         let delta = beat - before;
@@ -1061,6 +1094,10 @@ impl MidiPlayer {
     /// Align a freshly initialized player with a running indexed Arrangement.
     /// The caller retains its current instrument and controller state.
     pub fn sync_arrangement(&mut self, frame: u64) {
+        self.sync_arrangement_with_phase(frame, 0.0);
+    }
+
+    pub fn sync_arrangement_with_phase(&mut self, frame: u64, phase: f64) {
         self.return_to_arrangement();
         self.sources.fill(Source::Arrangement);
         self.chase.fill(false);
@@ -1068,21 +1105,26 @@ impl MidiPlayer {
         self.indexed_seam = None;
         self.restore_articulation = true;
         self.reset = None;
-        self.set_arrangement_position(frame);
+        self.set_arrangement_position(frame, phase);
     }
 
     /// Start the Session clock with Arrangement playback suspended.
     pub fn sync_session_only(&mut self, frame: u64) {
-        self.sync_arrangement(frame);
+        self.sync_session_only_with_phase(frame, 0.0);
+    }
+
+    pub fn sync_session_only_with_phase(&mut self, frame: u64, phase: f64) {
+        self.sync_arrangement_with_phase(frame, phase);
         self.restore_articulation = false;
         self.arrangement_running = false;
         self.sources.fill(Source::Silence);
     }
 
-    fn set_arrangement_position(&mut self, frame: u64) {
+    fn set_arrangement_position(&mut self, frame: u64, phase: f64) {
         self.position = frame;
         self.anchor_beat = 0.0;
-        self.anchor_frame = 0;
+        self.anchor_sample = 0.0;
+        self.sample_phase = phase;
         self.scene_bpm = None;
     }
 
@@ -1451,7 +1493,8 @@ impl MidiPlayer {
             let clock = Clock::anchored(
                 &self.tempo,
                 self.sample_rate,
-                self.anchor_frame,
+                self.anchor_sample,
+                self.sample_phase,
                 self.anchor_beat,
                 self.scene_bpm,
             );
@@ -1548,7 +1591,8 @@ impl MidiPlayer {
         let clock = Clock::anchored(
             &self.tempo,
             self.sample_rate,
-            self.anchor_frame,
+            self.anchor_sample,
+            self.sample_phase,
             self.anchor_beat,
             self.scene_bpm,
         );
@@ -1575,7 +1619,7 @@ impl MidiPlayer {
             .filter(|&bpm| !timeline.tempo_lane && self.scene_bpm != Some(bpm))
         {
             self.anchor_beat = self.beat();
-            self.anchor_frame = self.position;
+            self.anchor_sample = self.position as f64 + self.sample_phase;
             self.scene_bpm = Some(bpm);
         }
     }

@@ -46,7 +46,7 @@ impl LiveStart {
         let ready = wait_for(&mut control, |event| match event {
             PluginEvent::Ready(info) => Some(
                 (info.descriptor.id == id
-                    && info.sample_rate == self.rate
+                    && info.sample_rate == f64::from(self.rate)
                     && info.instrument == INSTRUMENT)
                     .then_some(())
                     .ok_or(NotaResult::AudioDevice),

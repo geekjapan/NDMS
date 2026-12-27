@@ -18,8 +18,10 @@ use serde_json::Value;
 
 use crate::{NotaEngine, NotaResult, access, state::Engine};
 
-use self::blob::{Frozen, MAX_FRAMES, Mapping, Routing, capture_profile};
+use self::blob::{Frozen, MAX_FRAMES, Mapping, Routing, capture_profile, valid_rate};
 pub use paste::nota_track_paste_audio_frames;
+
+type PlaybackSource = (usize, Arc<Audio<f64>>, usize);
 
 #[derive(Default)]
 pub(crate) struct FreezeState {
@@ -32,7 +34,7 @@ pub(crate) struct FreezeTimings(HashMap<i32, FreezeTiming>);
 
 #[derive(Clone)]
 struct FreezeTiming {
-    audio: Weak<Audio>,
+    audio: Weak<Audio<f64>>,
     mapping: Option<Arc<Mapping>>,
 }
 
@@ -46,7 +48,12 @@ impl FrozenPlayback {
         Self { bpm, source: None }
     }
 
-    pub(crate) fn from_manifest(manifest: &Value, rate: u32, bpm: f64) -> Result<Self, NotaResult> {
+    pub(crate) fn from_manifest(
+        manifest: &Value,
+        rate: impl Into<f64>,
+        bpm: f64,
+    ) -> Result<Self, NotaResult> {
+        let rate = valid_rate(rate.into()).ok_or(NotaResult::InvalidArg)?;
         let source = capture_profile(manifest, rate, 0.0).ok_or(NotaResult::InvalidArg)?;
         Ok(Self { bpm, source })
     }
@@ -56,7 +63,7 @@ struct Capture {
     track: i32,
     pcm: Vec<[f32; 2]>,
     cursor: usize,
-    rate: u32,
+    rate: f64,
     samples_per_beat: f64,
     mapping: Option<Mapping>,
     routing: Routing,
@@ -74,11 +81,13 @@ impl FreezeState {
     pub(crate) fn for_mix(
         &self,
         doc: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         tracks: &[i32],
-    ) -> Result<Vec<(usize, Arc<Audio>, usize)>, NotaResult> {
-        self.playback_sources(doc, rate, |id| tracks.iter().position(|&track| track == id))
-            .map_err(|_| NotaResult::InvalidArg)
+    ) -> Result<Vec<PlaybackSource>, NotaResult> {
+        self.playback_sources(doc, rate.into(), |id| {
+            tracks.iter().position(|&track| track == id)
+        })
+        .map_err(|_| NotaResult::InvalidArg)
     }
 
     pub(crate) fn retained_timing(&self, tracks: &[i32], clock: FrozenPlayback) -> FreezeTimings {
@@ -135,7 +144,7 @@ impl FreezeState {
 
     pub(crate) fn process_capture(
         &mut self,
-        rate: u32,
+        rate: f64,
         frames: &mut [[f32; 2]],
         mut render: impl FnMut(&mut [[f32; 2]], Option<&mut [[f32; 2]]>) -> Result<(), RenderError>,
     ) -> Result<(), RenderError> {
@@ -165,9 +174,9 @@ impl FreezeState {
     pub(crate) fn playback_sources(
         &self,
         doc: &ProjectDocument,
-        rate: u32,
+        rate: f64,
         mut track_index: impl FnMut(i32) -> Option<usize>,
-    ) -> Result<Vec<(usize, Arc<Audio>, usize)>, RenderError> {
+    ) -> Result<Vec<PlaybackSource>, RenderError> {
         if self.frozen.is_empty() {
             return Ok(Vec::new());
         }
@@ -224,15 +233,14 @@ fn capture(engine: &mut Engine, track: i32, start: f64, end: f64, tail: bool) ->
     {
         return None;
     }
-    let rate = engine.sample_rate();
-    let beats = engine.bpm();
+    let rate = valid_rate(engine.sample_rate())?;
+    let samples_per_beat = rate * 60.0 / engine.bpm();
     let seconds = engine.seconds_at_beat(end) - engine.seconds_at_beat(start);
-    let frames =
-        (seconds * f64::from(rate)).ceil() + if tail { f64::from(rate) * 2.0 } else { 0.0 };
+    let frames = (seconds * rate).ceil() + if tail { (rate * 2.0).trunc() } else { 0.0 };
     if !seconds.is_finite()
         || seconds <= 0.0
-        || !beats.is_finite()
-        || beats <= 0.0
+        || !samples_per_beat.is_finite()
+        || samples_per_beat <= 0.0
         || !(1.0..=MAX_FRAMES as f64).contains(&frames)
     {
         return None;
@@ -248,7 +256,7 @@ fn capture(engine: &mut Engine, track: i32, start: f64, end: f64, tail: bool) ->
         pcm,
         cursor: 0,
         rate,
-        samples_per_beat: f64::from(rate) * 60.0 / beats,
+        samples_per_beat,
         mapping,
         routing: Routing::new(latency, rate),
     });
@@ -412,15 +420,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fractional_offline_freeze_captures_and_reloads_stereo() {
+        use crate::{
+            nota_engine_add_audio_track, nota_engine_create, nota_engine_destroy,
+            nota_engine_render_offline, nota_engine_set_offline_render, nota_track_add_audio_clip,
+            nota_transport_play, nota_transport_seek, nota_transport_set_bpm, nota_transport_stop,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.wav");
+        Audio {
+            sample_rate: 8,
+            frames: vec![[0.25, -0.5]; 64],
+        }
+        .write_wav(&path)
+        .unwrap();
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+
+        for (rate, expected_frames, rendered_frames) in [(48_000.5, 192_002, 2_048), (0.5, 2, 2)] {
+            let engine = nota_engine_create();
+            let track = nota_engine_add_audio_track(engine);
+            assert!(track > 0);
+            assert!(unsafe { nota_track_add_audio_clip(engine, track, path.as_ptr(), 0.0) } >= 0);
+            assert_eq!(nota_transport_set_bpm(engine, 120.0), NotaResult::Ok);
+            assert_eq!(
+                nota_engine_set_offline_render(engine, 1, rate),
+                NotaResult::Ok
+            );
+            assert_eq!(nota_track_freeze_begin(engine, track, 4.0), expected_frames);
+            assert_eq!(
+                nota_engine_set_offline_render(engine, 1, rate.ceil()),
+                NotaResult::AlreadyRunning
+            );
+            assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+            let last = rendered_frames as usize - 1;
+            let render = || {
+                let mut stereo = vec![[9.0_f32; 2]; rendered_frames as usize + 1];
+                assert_eq!(
+                    unsafe {
+                        nota_engine_render_offline(
+                            engine,
+                            stereo.as_mut_ptr().cast(),
+                            rendered_frames,
+                        )
+                    },
+                    NotaResult::Ok
+                );
+                assert_eq!(stereo[last + 1], [9.0; 2]);
+                stereo[last]
+            };
+            let before = render();
+            assert!(before[0] > 0.0 && before[1] < 0.0, "{rate}: {before:?}");
+            nota_track_freeze_end(engine, track);
+            let size = unsafe { nota_track_freeze_get_state(engine, track, ptr::null_mut(), 0) };
+            assert_eq!(size, 32 + 8 * expected_frames as i32);
+            let mut blob = vec![0_u8; size as usize];
+            assert_eq!(
+                unsafe { nota_track_freeze_get_state(engine, track, blob.as_mut_ptr(), size) },
+                size
+            );
+            assert_eq!(&blob[blob.len() - 16..blob.len() - 12], b"FRT1");
+            assert_eq!(&blob[blob.len() - 8..], &rate.to_ne_bytes());
+            nota_track_unfreeze(engine, track);
+            unsafe { nota_track_freeze_set_state(engine, track, blob.as_ptr(), size) };
+            assert_eq!(nota_track_is_frozen(engine, track), 1);
+
+            assert_eq!(nota_transport_stop(engine), NotaResult::Ok);
+            assert_eq!(nota_transport_seek(engine, 0.0), NotaResult::Ok);
+            assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+            let after = render();
+            for channel in 0..2 {
+                assert!(
+                    (before[channel] - after[channel]).abs() < 1e-6,
+                    "{rate}: {before:?} vs {after:?}"
+                );
+            }
+            nota_engine_destroy(engine);
+        }
+    }
+
+    #[test]
     fn tempo_mapping_freeze_profile_restores_only_the_same_print() {
-        let rate = 48_000;
+        let rate = 48_000.0;
         let audio = Arc::new(Audio {
             sample_rate: rate,
             frames: vec![[0.4; 2]; 8],
         });
         let frozen_print = |audio| Frozen {
             audio,
-            samples_per_beat: f64::from(rate) / 2.0,
+            samples_per_beat: rate / 2.0,
             mapping: None,
             routing: None,
         };
@@ -429,7 +517,7 @@ mod tests {
         let manifest = serde_json::json!({"master":{"automation":[{
             "target":6,"points":[{"beat":0.0,"value":120.0},{"beat":4.0,"value":120.0}]
         }]}});
-        let old = FrozenPlayback::from_manifest(&manifest, rate, 120.0).unwrap();
+        let old = FrozenPlayback::from_manifest(&manifest, 48_000_u32, 120.0).unwrap();
         let pending = state.retained_timing(&[1], old);
         assert!(state.frozen[&1].mapping.is_none());
         let original = state.swap_timing(pending);

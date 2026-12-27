@@ -104,8 +104,8 @@ impl Energy {
         None
     }
 
-    fn fold(&self, frames: &[[f32; 2]], sample_rate: u32, clamp: bool, epoch: u32) {
-        if frames.is_empty() || sample_rate == 0 {
+    fn fold(&self, frames: &[[f32; 2]], sample_rate: f64, clamp: bool, epoch: u32) {
+        if frames.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
             return;
         }
         let sums = if clamp {
@@ -114,7 +114,7 @@ impl Energy {
             moments::<false>(frames)
         };
         let count = frames.len() as f64;
-        let step = (1.0 - (-count / (0.3 * f64::from(sample_rate))).exp()) as f32;
+        let step = (1.0 - (-count / (0.3 * sample_rate)).exp()) as f32;
         self.sequence.fetch_add(1, Ordering::AcqRel);
         let same_epoch = self.epoch.load(Ordering::Relaxed) == epoch;
         if !same_epoch {
@@ -253,9 +253,9 @@ impl StereoMaster {
     }
 
     /// Fold a post-mix output block after any monitors and preview voices are mixed.
-    pub fn observe(&self, output: &[[f32; 2]], sample_rate: u32) {
+    pub fn observe(&self, output: &[[f32; 2]], sample_rate: impl Into<f64>) {
         if let Some(epoch) = active_epoch(self.gate.as_ref()) {
-            self.energy.fold(output, sample_rate, true, epoch);
+            self.energy.fold(output, sample_rate.into(), true, epoch);
         }
     }
 }
@@ -300,7 +300,7 @@ impl StereoReadback {
         }
     }
 
-    pub(crate) fn observe_track(&self, track: usize, frames: &[[f32; 2]], rate: u32) {
+    pub(crate) fn observe_track(&self, track: usize, frames: &[[f32; 2]], rate: f64) {
         if let Some(epoch) = active_epoch(self.gate.as_ref())
             && let Some(energy) = self.tracks.get(track)
         {
@@ -308,7 +308,7 @@ impl StereoReadback {
         }
     }
 
-    pub(crate) fn observe_internal_master(&self, output: &[[f32; 2]], rate: u32) {
+    pub(crate) fn observe_internal_master(&self, output: &[[f32; 2]], rate: f64) {
         if !self.external_master {
             self.master.observe(output, rate);
         }

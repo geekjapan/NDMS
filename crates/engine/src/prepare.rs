@@ -28,14 +28,40 @@ use crate::{
     streaming::{AudioLoader, AudioStorage, StreamConfig},
 };
 
-pub(crate) type FrozenTracks = BTreeMap<usize, (Arc<Audio>, usize)>;
+pub(crate) enum FrozenAudio {
+    File(Arc<Audio>),
+    Rendered(Arc<Audio<f64>>),
+}
+
+impl From<Arc<Audio>> for FrozenAudio {
+    fn from(audio: Arc<Audio>) -> Self {
+        Self::File(audio)
+    }
+}
+
+impl From<Arc<Audio<f64>>> for FrozenAudio {
+    fn from(audio: Arc<Audio<f64>>) -> Self {
+        Self::Rendered(audio)
+    }
+}
+
+impl FrozenAudio {
+    pub(crate) fn frames(&self) -> &[[f32; 2]] {
+        match self {
+            Self::File(audio) => &audio.frames,
+            Self::Rendered(audio) => &audio.frames,
+        }
+    }
+}
+
+pub(crate) type FrozenTracks = BTreeMap<usize, (FrozenAudio, usize)>;
 
 pub(crate) fn frozen_tracks(
-    sources: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+    sources: impl IntoIterator<Item = (usize, impl Into<FrozenAudio>, usize)>,
 ) -> Result<FrozenTracks, RenderError> {
     let mut frozen = BTreeMap::new();
     for (track, audio, latency) in sources {
-        if frozen.insert(track, (audio, latency)).is_some() {
+        if frozen.insert(track, (audio.into(), latency)).is_some() {
             return Err(RenderError::InvalidSetting(format!(
                 "duplicate frozen track index {track}"
             )));
@@ -46,14 +72,15 @@ pub(crate) fn frozen_tracks(
 
 pub(crate) fn renderer(
     doc: &ProjectDocument,
-    sample_rate: u32,
+    sample_rate: impl Into<f64>,
     mut frozen: FrozenTracks,
     hosted: HostedInserts,
     custom: &CustomPrograms,
     streaming: StreamConfig<'_>,
     mut warp: Option<&mut dyn WarpCacheProvider>,
 ) -> Result<Renderer, RenderError> {
-    if sample_rate == 0 {
+    let sample_rate = sample_rate.into();
+    if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
         return Err(RenderError::InvalidSampleRate);
     }
     let manifest = doc.manifest();
@@ -68,7 +95,7 @@ pub(crate) fn renderer(
         })
         .transpose()?;
     let tempo = TempoMap::from_manifest(manifest)?;
-    let loop_window = loop_window(transport, &tempo, sample_rate)?.map(|window| window.frames);
+    let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
     let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
     let mixer_doc = (!frozen.is_empty())
@@ -120,7 +147,7 @@ pub(crate) fn renderer(
         let track_type = setting::<i32>(track, "type", 0)?;
         if let Some((audio, latency)) = frozen.remove(&index) {
             let audio = frozen_audio(audio, sample_rate)?;
-            duration = duration.max(audio.frames.len().saturating_sub(latency) as u64);
+            duration = duration.max(audio.frames().len().saturating_sub(latency) as u64);
             prepared.push(TrackSource::Frozen { audio, latency });
             continue;
         }
@@ -460,9 +487,11 @@ pub(crate) fn renderer(
                 RenderError::InvalidSetting("instrument duration exceeds the timeline".into())
             })?);
         }
-        let loop_releases = loop_window
-            .as_ref()
-            .map(|window| timeline.arrangement_loop_releases(window.end));
+        let loop_releases = loop_window.as_ref().map(|window| {
+            timeline.arrangement_loop_releases_at_sample(
+                window.end_frame(window.start_phase) as f64 + window.start_phase,
+            )
+        });
         Some(MidiRender::new(
             timeline,
             has_midi_effects,
@@ -548,12 +577,20 @@ pub(crate) fn renderer(
 pub(super) struct LoopWindow {
     pub beats: [f64; 2],
     pub frames: Range<u64>,
+    pub start_phase: f64,
+    pub end_sample: f64,
+}
+
+impl LoopWindow {
+    pub(super) fn end_frame(&self, phase: f64) -> u64 {
+        ((self.end_sample - phase).round() as u64).max(self.frames.start + 1)
+    }
 }
 
 pub(super) fn loop_window(
     transport: &Value,
     tempo: &TempoMap,
-    rate: u32,
+    rate: f64,
 ) -> Result<Option<LoopWindow>, RenderError> {
     if !setting(transport, "loopOn", false)? {
         return Ok(None);
@@ -564,20 +601,24 @@ pub(super) fn loop_window(
         return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
     }
     let beats = [start, end];
-    let start = tempo.beat_to_frame(start, rate);
-    let end = tempo.beat_to_frame(end, rate);
+    let start_sample = tempo.sample_at(start, rate);
+    let end_sample = tempo.sample_at(end, rate);
+    let start = start_sample.round() as u64;
+    let end = end_sample.round() as u64;
     if end <= start || end >= 1_u64 << 53 {
         return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
     }
     Ok(Some(LoopWindow {
         beats,
         frames: start..end,
+        start_phase: start_sample - start as f64,
+        end_sample,
     }))
 }
 
 fn without_frozen_inserts(
     doc: &ProjectDocument,
-    frozen: &BTreeMap<usize, (Arc<Audio>, usize)>,
+    frozen: &FrozenTracks,
 ) -> Result<ProjectDocument, RenderError> {
     let mut manifest = doc.manifest().clone();
     let tracks = manifest
@@ -629,14 +670,23 @@ fn without_frozen_inserts(
         .map_err(|error| RenderError::InvalidSetting(error.to_string()))
 }
 
-fn frozen_audio(audio: Arc<Audio>, rate: u32) -> Result<Arc<Audio>, RenderError> {
-    if audio.sample_rate != rate {
-        return audio
-            .resample(rate)
-            .map(Arc::new)
-            .map_err(RenderError::FrozenAudio);
+fn frozen_audio(audio: FrozenAudio, rate: f64) -> Result<FrozenAudio, RenderError> {
+    match &audio {
+        FrozenAudio::Rendered(printed) if printed.sample_rate != rate => {
+            return Err(RenderError::InvalidSampleRate);
+        }
+        FrozenAudio::File(source) if f64::from(source.sample_rate) != rate => {
+            if rate.fract() != 0.0 {
+                return Err(RenderError::InvalidSampleRate);
+            }
+            return source
+                .resample(rate as u32)
+                .map(|pcm| FrozenAudio::File(Arc::new(pcm)))
+                .map_err(RenderError::FrozenAudio);
+        }
+        _ => {}
     }
-    for (frame, samples) in audio.frames.iter().enumerate() {
+    for (frame, samples) in audio.frames().iter().enumerate() {
         for (channel, sample) in samples.iter().enumerate() {
             if !sample.is_finite() {
                 return Err(RenderError::FrozenAudio(
@@ -714,7 +764,7 @@ fn settle_joins(mut clips: Vec<JoinedClip>) -> Vec<Clip> {
 fn prepare_clip(
     doc: &ProjectDocument,
     clip: &Value,
-    sample_rate: u32,
+    sample_rate: f64,
     tempo: &ClipTempo,
     location: &str,
     (active, id): (bool, WarpClipId),
@@ -833,7 +883,7 @@ fn midi_sources(
 fn prepare_midi_clip_volume(
     track: &Value,
     tempo: &TempoMap,
-    rate: u32,
+    rate: f64,
 ) -> Result<Vec<ClipVolume>, RenderError> {
     let mut regions = Vec::new();
     for clip in list(track, "midiClips")? {
@@ -909,7 +959,7 @@ pub(crate) fn custom_device(
     doc: &ProjectDocument,
     row: &Value,
     kind: ndms_custom::Kind,
-    sample_rate: u32,
+    sample_rate: f64,
     location: &str,
 ) -> Result<Box<CustomDevice>, RenderError> {
     custom

@@ -50,12 +50,12 @@ impl RoutingActivityRequest {
         self.pending.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn begin(&self, nframes: usize, sample_rate: u32) -> bool {
+    pub(crate) fn begin(&self, nframes: usize, sample_rate: f64) -> bool {
         let previous = self.remaining.load(Ordering::Relaxed);
         let remaining = if self.pending.load(Ordering::Relaxed)
             && self.pending.swap(false, Ordering::Relaxed)
         {
-            sample_rate.clamp(8_000, 384_000) as usize / 4
+            sample_rate.clamp(8_000.0, 384_000.0) as usize / 4
         } else {
             previous
         };
@@ -97,7 +97,7 @@ impl MixerPeaks {
             .collect()
     }
 
-    pub(crate) fn begin(&self, frames: usize, rate: u32) -> bool {
+    pub(crate) fn begin(&self, frames: usize, rate: f64) -> bool {
         self.request.begin(frames, rate)
     }
 
@@ -282,7 +282,7 @@ impl Renderer {
 }
 
 impl RoutingRenderActivity {
-    pub(crate) fn begin(&mut self, nframes: usize, sample_rate: u32) {
+    pub(crate) fn begin(&mut self, nframes: usize, sample_rate: f64) {
         self.sequence = self.sequence.wrapping_add(1).max(1);
         self.active = self.requested.begin(nframes, sample_rate);
     }

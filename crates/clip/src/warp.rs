@@ -113,7 +113,7 @@ pub struct WarpRequest {
     source_region: Range<f64>,
     audio: WarpSource,
     channels: u16,
-    rate: u32,
+    rate: f64,
     pitch: f32,
     mode: Option<Mode>,
     shares_source_window: bool,
@@ -193,6 +193,7 @@ impl WarpRequest {
         }
         let stretch = self
             .mode
+            .filter(|_| self.frames() != 0)
             .map(|mode| {
                 stretch::Work::new(
                     &self.audio,
@@ -382,7 +383,7 @@ impl WarpPlayback {
             Option<Range<f64>>,
             Option<RetainedWarpSource>,
         ),
-        sample_rate: u32,
+        rate: f64,
         source_region: Range<f64>,
         source: (WarpSource, u16),
         reversed: bool,
@@ -419,7 +420,6 @@ impl WarpPlayback {
                 (0.0, total)
             };
         let length_beats = to - from;
-        let rate = f64::from(sample_rate);
         let mut source_window = None;
         if preserve {
             let low = finite(window, "playStart", -1.0)?;
@@ -481,6 +481,9 @@ impl WarpPlayback {
             None => ((source_end - tempo.seconds_at(source.beat)) * rate).round(),
         };
         validate_frame(cache_length)?;
+        if mode.is_some() && cache_length > 0.0 {
+            stretch::validate_rate(rate)?;
+        }
         let end = (source_start + cache_length).min(end);
         let clock = if let Some(samples_per_beat) = samples_per_beat {
             WarpClock::Flat {
@@ -509,7 +512,7 @@ impl WarpPlayback {
             source_region,
             audio,
             channels,
-            rate: sample_rate,
+            rate,
             pitch,
             mode,
             shares_source_window: source_window.is_some(),
@@ -526,7 +529,7 @@ impl WarpPlayback {
                 reversed,
             },
             (None, Some(mode), source) => Self::Cached {
-                samples: stretch::render(source, channels, sample_rate, pitch, mode, &plan)?,
+                samples: stretch::render(source, channels, rate, pitch, mode, &plan)?,
                 start_frame,
                 reverse: plan.cache_reversed(),
             },

@@ -121,10 +121,9 @@ impl Bass {
         _: &ProjectDocument,
         _: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         use Param::*;
-        let sample_rate = f64::from(sample_rate);
         let mut parameters = PARAMETERS.map(|parameter| parameter.default);
         if let Some(state) = state {
             decode_params(state, &mut parameters, true)?;

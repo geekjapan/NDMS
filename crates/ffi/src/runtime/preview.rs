@@ -138,7 +138,7 @@ impl Preview {
         true
     }
 
-    pub(super) fn attach(&mut self, sample_rate: u32) -> Mixer {
+    pub(super) fn attach(&mut self, sample_rate: impl Into<f64>) -> Mixer {
         let (mut pending, receive) = RingBuffer::new(QUEUE_SIZE);
         let (retire, retired) = RingBuffer::new(QUEUE_SIZE);
         if self.active()
@@ -157,7 +157,7 @@ impl Preview {
             current_gain: 1.0,
             phase: 0.0,
             tone_level: 0.0,
-            rate: sample_rate,
+            rate: sample_rate.into(),
         }
     }
 
@@ -218,18 +218,18 @@ pub(super) struct Mixer {
     current_gain: f32,
     phase: f64,
     tone_level: f32,
-    rate: u32,
+    rate: f64,
 }
 
 impl Mixer {
     pub(super) fn render(&mut self, output: &mut [[f32; 2]]) {
-        if self.rate == 0 || output.is_empty() {
+        if self.rate == 0.0 || output.is_empty() {
             return;
         }
         let tone = self.shared.tone.load(Ordering::Acquire);
         if tone || self.tone_level > 0.0 {
             let frequency = f32::from_bits(self.shared.tone_hz.load(Ordering::Relaxed));
-            let increment = f64::from(frequency) / f64::from(self.rate);
+            let increment = f64::from(frequency) / self.rate;
             let fade = 100.0 / self.rate as f32;
             for frame in &mut *output {
                 self.tone_level = if tone {
@@ -271,7 +271,7 @@ impl Mixer {
         let source = &voice.source;
         let frames = source.frames.len();
         let looping = self.shared.looping.load(Ordering::Relaxed);
-        let step = f64::from(source.sample_rate) / f64::from(self.rate);
+        let step = f64::from(source.sample_rate) / self.rate;
         let slope = (target - self.current_gain) / output.len() as f32;
         let mut scope_write = self.shared.scope_write.load(Ordering::Relaxed);
         for (index, frame) in output.iter_mut().enumerate() {

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::parameter_index;
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use std::f32::consts::SQRT_2;
 use std::f64::consts::PI;
 
@@ -403,10 +403,10 @@ impl PrismMeter {
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     let mut result = Prism {
         params: state
             .parameters(DEFAULTS)?

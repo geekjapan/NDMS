@@ -271,13 +271,13 @@ pub(crate) fn mixer_document(
 pub(crate) enum AutomationClock<'a> {
     Song {
         tempo: &'a TempoMap,
-        rate: u32,
+        rate: f64,
     },
     Session {
         start: u64,
         beat: f64,
         bpm: f64,
-        rate: u32,
+        rate: f64,
     },
 }
 
@@ -290,7 +290,7 @@ impl AutomationClock<'_> {
                 beat,
                 bpm,
                 rate,
-            } => beat + (frame as f64 - start as f64) * (bpm / (60.0 * f64::from(rate))),
+            } => beat + (frame as f64 - start as f64) * (bpm / (60.0 * rate)),
         }
     }
 
@@ -309,7 +309,7 @@ impl AutomationClock<'_> {
                 beat,
                 bpm,
                 rate,
-            } => start as f64 + (point - beat) * (60.0 * f64::from(rate) / bpm),
+            } => start as f64 + (point - beat) * (60.0 * rate / bpm),
         }
     }
 }

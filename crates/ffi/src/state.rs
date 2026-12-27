@@ -41,7 +41,7 @@ use crate::tracks::send_history::{self, SendChanges};
 
 pub(crate) const MASTER_TRACK_ID: i32 = 1_000_000;
 // The rate-less offline ABI inherits Nota's initial transport rate.
-const DEFAULT_RATE: u32 = 44_100;
+const DEFAULT_RATE: f64 = 44_100.0;
 pub(crate) const CLIP_SAMPLE_INSTANCE: &str = "ndmsSampleInstance";
 
 pub(crate) fn allocate_sample_id() -> Result<i64, NotaResult> {
@@ -292,14 +292,14 @@ pub(crate) struct Engine {
     simulated_hybrid_revision: Option<u64>,
     simulated_device: bool,
     insert_continuation: Option<(Renderer, EffectId, ndms_engine::InsertContinuation)>,
-    rate: u32,
+    rate: f64,
     position: ClockPosition,
     stop_anchor: ClockPosition,
     pending_seek: bool,
     rewind_at_render: bool,
     playing: bool,
     offline_mode: bool,
-    beat_before_rate_change: Option<f64>,
+    published_before_command: Option<(f64, bool)>,
     pub(crate) history: History<Snapshot>,
     pub(crate) render_workers: ndms_engine::RenderWorkers,
     pub(crate) meters: Meters,
@@ -369,7 +369,7 @@ impl Engine {
             rewind_at_render: false,
             playing: false,
             offline_mode: false,
-            beat_before_rate_change: None,
+            published_before_command: None,
             history: History::default(),
             render_workers: Default::default(),
             meters: Meters::default(),
@@ -2621,6 +2621,7 @@ impl Engine {
         if self.playing != playing || !playing {
             self.transport_runtime.playing_changed();
         }
+        self.retain_published_transport();
         self.runtime.set_playing(playing, stop_beat);
         self.playing = playing;
         if !playing {
@@ -2738,10 +2739,21 @@ impl Engine {
         result
     }
 
-    // The C playhead mirror changes on a block, not when the renderer is reconfigured.
+    // The C getters expose the last callback. The render graph and recording
+    // controls already need the queued target before that next callback.
+    fn retain_published_transport(&mut self) {
+        if !self.runtime.has_output() && self.published_before_command.is_none() {
+            self.published_before_command = Some((self.position(), self.playing));
+        }
+    }
+
     pub(crate) fn published_position(&self) -> f64 {
-        self.beat_before_rate_change
-            .unwrap_or_else(|| self.position())
+        self.published_before_command
+            .map_or_else(|| self.position(), |v| v.0)
+    }
+
+    pub(crate) fn published_playing(&self) -> bool {
+        self.published_before_command.map_or(self.playing, |v| v.1)
     }
 
     pub(crate) fn position(&self) -> f64 {
@@ -2797,8 +2809,8 @@ impl Engine {
         crate::recording::seek_audio(self, beat)?;
         crate::transport::cancel_device_count_in(self);
         crate::recording::routed::clear_presses(&mut self.recording, true);
+        self.retain_published_transport();
         self.move_playhead(position);
-        self.beat_before_rate_change = None;
         self.stop_anchor = self.position;
         self.pending_seek = true;
         self.rewind_at_render = false;
@@ -2822,25 +2834,21 @@ impl Engine {
         // Closing the output is not a user seek. Retain the stop anchor and fractional sample.
         let mut resumed = self.position;
         resumed.advance(frame, 0, None);
-        if rate != self.rate
+        if f64::from(rate) != self.rate
             || crate::recording::seek_audio(self, resumed.beat(&self.tempo, rate)).is_err()
         {
             return;
         }
         crate::recording::routed::clear_presses(&mut self.recording, true);
         self.move_playhead(resumed);
-        self.beat_before_rate_change = None;
+        self.published_before_command = None;
         self.pending_seek = false;
     }
 
     fn move_playhead(&mut self, position: ClockPosition) {
         self.continued_scope_history = None;
         if let Some(renderer) = self.renderer.as_mut() {
-            if self.playing {
-                renderer.seek_while_playing(position.frame(), |_| {});
-            } else {
-                renderer.seek(position.frame());
-            }
+            renderer.seek_with_phase(position.frame(), position.phase(), self.playing);
         }
         self.position = position;
         self.gate_renderer = None;
@@ -2851,7 +2859,7 @@ impl Engine {
     pub(crate) fn check_capture_format(
         &self,
         offline: bool,
-        rate: Option<u32>,
+        rate: Option<f64>,
     ) -> Result<(), NotaResult> {
         // The capture's mapping and routing latency are fixed at BeginFreeze or BeginBounce.
         if (offline != self.offline_mode || rate.is_some_and(|rate| rate != self.rate))
@@ -2871,28 +2879,28 @@ impl Engine {
             return Err(NotaResult::AlreadyRunning);
         }
         let rate = (rate != 0.0)
-            .then(|| crate::sample_rate(rate))
+            .then(|| crate::processing_rate(rate))
             .transpose()?;
         self.check_capture_format(offline, rate)?;
         self.set_mode(offline, rate)
     }
 
-    pub(crate) fn set_mode(&mut self, offline: bool, rate: Option<u32>) -> Result<(), NotaResult> {
+    pub(crate) fn set_mode(&mut self, offline: bool, rate: Option<f64>) -> Result<(), NotaResult> {
         if let Some(rate) = rate
             && rate != self.rate
         {
-            let published = self.published_position();
+            let published = (self.published_position(), self.published_playing());
             self.change_rate(rate)?;
-            self.beat_before_rate_change = Some(published);
+            self.published_before_command = Some(published);
         }
         if self.runtime.running() {
-            self.beat_before_rate_change = None;
+            self.published_before_command = None;
         }
         self.offline_mode = offline;
         Ok(())
     }
 
-    fn change_rate(&mut self, rate: u32) -> Result<(), NotaResult> {
+    fn change_rate(&mut self, rate: f64) -> Result<(), NotaResult> {
         if rate != self.rate {
             // The native callback sets its rate before draining seeks. Settled clocks keep samples.
             if self.pending_seek {
@@ -2908,12 +2916,16 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn sample_rate(&self) -> u32 {
+    pub(crate) fn sample_rate(&self) -> f64 {
         self.rate
     }
 
     pub(crate) fn frame(&self) -> u64 {
         self.position.frame()
+    }
+
+    pub(crate) fn song_sample(&self) -> f64 {
+        self.position.samples()
     }
 
     pub(crate) fn prepare_simulated_hybrid(&mut self) -> Result<(), NotaResult> {
@@ -2987,7 +2999,7 @@ impl Engine {
             )
             .map_err(|_| NotaResult::InvalidArg)?;
             renderer.bind_sleep_inhibition(Arc::clone(&self.runtime.sleep_inhibited));
-            renderer.seek(self.frame());
+            renderer.seek_with_phase(self.frame(), self.position.phase(), false);
             renderer.capture_offline_midi_boundaries();
             let mut retained_tracks = Vec::new();
             if !self.runtime.has_output() {
@@ -3039,7 +3051,7 @@ impl Engine {
                 {
                     retained_tracks.extend(0..self.tracks.len());
                 } else {
-                    renderer.seek(frame);
+                    renderer.seek_with_phase(frame, self.position.phase(), false);
                 }
             }
             renderer.enable_midi_effect_observation();
@@ -3347,7 +3359,7 @@ impl Engine {
             self.position = self.stop_anchor;
             self.continued_scope_history = None;
             if let Some(renderer) = &mut self.renderer {
-                renderer.stop_with_session_changes(self.position.frame(), |_| {});
+                renderer.stop_with_phase(self.position.frame(), self.position.phase(), |_| {});
             }
             self.gate_renderer = None;
             self.insert_continuation = None;
@@ -3361,7 +3373,7 @@ impl Engine {
         &mut self,
         out: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
-        rate: Option<u32>,
+        rate: Option<f64>,
     ) -> Result<(f64, usize), NotaResult> {
         if let Some(rate) = rate {
             self.check_capture_format(self.offline_mode, Some(rate))?;
@@ -3399,7 +3411,7 @@ impl Engine {
         }
         let result = crate::transport::render(self, out, cue);
         if result.is_ok() && !out.is_empty() {
-            self.beat_before_rate_change = None;
+            self.published_before_command = None;
         }
         self.runtime.external_midi.synthetic.pump();
         result
@@ -3556,6 +3568,7 @@ impl Engine {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if self.hosted_nodes_active() {
+            let phase = self.position.phase();
             if monitor.is_some() {
                 return Err(NotaResult::InvalidArg);
             }
@@ -3565,9 +3578,9 @@ impl Engine {
                 meters,
             }) = self.offline_host()?
             {
-                if renderer.position() != first_frame {
+                if renderer.position() != first_frame || renderer.sample_phase() != phase {
                     renderer
-                        .seek(first_frame)
+                        .seek_with_phase(first_frame, phase)
                         .map_err(|_| NotaResult::Unknown)?;
                 }
                 if let Some(track) = capture_track {
@@ -3852,7 +3865,7 @@ mod tests {
             .unwrap();
         assert!((engine.position() - 1.).abs() < 1e-10);
         engine
-            .render(&mut vec![[0.; 2]; 12_000], None, Some(48_000))
+            .render(&mut vec![[0.; 2]; 12_000], None, Some(48_000.0))
             .unwrap();
         engine
             .render(&mut vec![[0.; 2]; 12_000], None, None)
@@ -3886,7 +3899,7 @@ mod tests {
                 velocity: ndms_midi::normalized_velocity(101),
             })])
             .unwrap();
-        engine.render(&mut output, None, Some(48_000)).unwrap();
+        engine.render(&mut output, None, Some(48_000.0)).unwrap();
         assert!(output.iter().flatten().any(|sample| sample.abs() > 0.001));
         assert_eq!(
             engine.instrument_readback().unwrap().sounding_notes(0),
@@ -3901,7 +3914,7 @@ mod tests {
                 velocity: 0,
             })])
             .unwrap();
-        engine.render(&mut output, None, Some(48_000)).unwrap();
+        engine.render(&mut output, None, Some(48_000.0)).unwrap();
         assert_eq!(
             engine.instrument_readback().unwrap().sounding_notes(0),
             Some([0, 0])
@@ -4109,12 +4122,12 @@ fn offline_gate_edits_keep_session_slot_phase() {
     engine.set_playing(true);
     engine.session_renderer().unwrap().queue_slot(0, 0).unwrap();
     engine
-        .render(&mut [[0.0; 2]; 240], None, Some(48_000))
+        .render(&mut [[0.0; 2]; 240], None, Some(48_000.0))
         .unwrap();
     for (mute, expected) in [(true, 320), (false, 400)] {
         engine.set_track_field(track, "mute", json!(mute)).unwrap();
         engine
-            .render(&mut [[0.0; 2]; 80], None, Some(48_000))
+            .render(&mut [[0.0; 2]; 80], None, Some(48_000.0))
             .unwrap();
         assert_eq!(engine.frame(), expected);
         let (scene, phase, gain) = engine
@@ -4143,7 +4156,7 @@ fn offline_gate_edits_keep_session_slot_phase() {
             })
             .unwrap();
         engine
-            .render(&mut [[0.0; 2]; 80], None, Some(48_000))
+            .render(&mut [[0.0; 2]; 80], None, Some(48_000.0))
             .unwrap();
         let (_, phase, _) = engine
             .cached_renderer()

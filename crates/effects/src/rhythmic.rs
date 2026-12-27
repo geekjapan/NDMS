@@ -6,15 +6,15 @@ mod auto_shift;
 mod beat_repeat;
 mod shutter;
 
-use crate::{DeviceState, EffectError, PrepareSpec, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Processor};
 
 pub(crate) fn prepare(
     id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     match id {
         "beat-repeat" => beat_repeat::prepare(state, rate),
         "shutter" => shutter::prepare(state, rate),

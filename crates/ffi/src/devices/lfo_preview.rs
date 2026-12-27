@@ -440,7 +440,7 @@ pub unsafe extern "C" fn nota_stereo_lfo_preview(
         if !engine.playing() && engine.cached_renderer().is_none() {
             unsafe { playhead.write(0.0) };
         }
-        let rate = f64::from(engine.sample_rate());
+        let rate = engine.sample_rate();
         for index in 0..cap as usize {
             let position = 2.0 * index as f64 / f64::from(cap - 1);
             let (l, r) = match kind {

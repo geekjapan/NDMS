@@ -99,7 +99,7 @@ fn actual_worker_lanes_reproduce_main_cue_and_seek_pcm_in_the_prepared_graph() {
     let project = routed_project();
     let mut serial = Renderer::prepare(&project, RATE).unwrap();
     let mut parallel = ParallelOfflineRenderer::prepare(&project, RATE, 2).unwrap();
-    assert_eq!(parallel.sample_rate(), serial.sample_rate());
+    assert_eq!(f64::from(parallel.sample_rate()), serial.sample_rate());
     assert_eq!(parallel.duration_frames(), serial.duration_frames());
     assert_eq!(serial.main_latency(), 16);
 

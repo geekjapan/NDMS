@@ -8,6 +8,8 @@ var automation = engine.MasterTrack.Automation;
 var lane = automation.Add(AutomationTarget.Tempo);
 automation.SetPoints(lane, [new(0.0, 120f), new(8.0, 180f)]);
 transport.Seek(4.0);
+Check(transport.PositionBeats == 0.0);
+engine.RenderOffline(new float[2]);
 var renderedTempo = transport.TempoAt(transport.PositionBeats);
 
 transport.SetBpmByHand(99.0);

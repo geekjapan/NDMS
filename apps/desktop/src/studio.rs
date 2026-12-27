@@ -68,7 +68,7 @@ pub(crate) struct StudioLaunch {
     pub(crate) slots: Option<StudioSlots>,
     pub(crate) audio_slots: bool,
     pub(crate) frame: u64,
-    pub(crate) sample_rate: u32,
+    pub(crate) sample_rate: f64,
     pub(crate) beat: f64,
     pub(crate) bpm: f64,
     pub(crate) playing: bool,

@@ -15,7 +15,7 @@ fn verify(success: bool) -> Result<(), NotaResult> {
 
 fn fixture(rate: u32) -> Result<(Engine, i32), NotaResult> {
     let mut engine = Engine::new();
-    engine.set_mode(true, Some(rate))?;
+    engine.set_mode(true, Some(f64::from(rate)))?;
     let track = engine.add_track().ok_or(NotaResult::Unknown)?;
     Ok((engine, track))
 }
@@ -324,7 +324,7 @@ fn retry_drops_recorded_automation_and_kept_automation_has_one_undo() {
 #[test]
 fn armed_take_uses_mono_default_and_each_tracks_input_pick() {
     let mut engine = Engine::new();
-    engine.set_mode(true, Some(48_000)).unwrap();
+    engine.set_mode(true, Some(48_000.0)).unwrap();
     let mono = engine.add_track().unwrap();
     let stereo = engine.add_track().unwrap();
     let disabled = engine.add_track().unwrap();

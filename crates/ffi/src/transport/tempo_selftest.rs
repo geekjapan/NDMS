@@ -116,6 +116,11 @@ fn clip_start(handle: *mut NotaEngine) -> f64 {
     })
 }
 
+#[test]
+fn tempo_lane_selftest_covers_stopped_and_playing_writes() {
+    assert_eq!(run(), Ok(()));
+}
+
 fn run() -> Result<(), i32> {
     let probe = Probe(nota_engine_create());
     let handle = probe.0;
@@ -258,8 +263,16 @@ fn check_renderer_clock(handle: *mut NotaEngine) -> bool {
 fn handover(handle: *mut NotaEngine, lane: i32) -> Result<(), i32> {
     let initial = lane_state(handle).ok_or(23)?;
     let clip = clip_start(handle);
+    let publish = || {
+        access(handle, false, false, |engine| {
+            engine
+                .render(&mut [[0.0; 2]], None, Some(f64::from(RATE)))
+                .is_ok()
+        })
+    };
     verify(
         nota_transport_seek(handle, 5.0) == NotaResult::Ok
+            && publish()
             && nota_transport_set_bpm(handle, 100.0) != NotaResult::Ok,
         23,
     )?;
@@ -305,7 +318,10 @@ fn handover(handle: *mut NotaEngine, lane: i32) -> Result<(), i32> {
     )?;
     verify(clip_start(handle) == clip, 31)?;
 
-    verify(nota_transport_play(handle) == NotaResult::Ok, 32)?;
+    verify(
+        nota_transport_play(handle) == NotaResult::Ok && publish(),
+        32,
+    )?;
     begin();
     verify(
         nota_engine_tempo_automated(handle) == 0
@@ -317,7 +333,7 @@ fn handover(handle: *mut NotaEngine, lane: i32) -> Result<(), i32> {
         verify(
             access(handle, false, false, |engine| {
                 engine
-                    .render(&mut [[0.0; 2]; 192], None, Some(RATE))
+                    .render(&mut [[0.0; 2]; 192], None, Some(f64::from(RATE)))
                     .is_ok()
             }) && nota_engine_poll(handle) == NotaResult::Ok,
             33,

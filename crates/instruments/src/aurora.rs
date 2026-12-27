@@ -371,9 +371,13 @@ impl Aurora {
         doc: &ProjectDocument,
         instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
-        let sample_rate = f64::from(sample_rate);
+        if sample_rate > 384_000.0 {
+            return Err(InstrumentError::Unsupported(
+                "Aurora sample rate above 384 kHz exceeds prepared delay buffer limits",
+            ));
+        }
         let (bytes, slots) = table::load(doc, instrument, state.unwrap_or_default())?;
         let table_serials = std::array::from_fn(|index| {
             slots[index].serial(&instrument["auroraTableSerials"][index])

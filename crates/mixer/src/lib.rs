@@ -72,7 +72,7 @@ pub struct Mixer {
     graph: Graph,
     inserts: bool,
     tempo: TempoMap,
-    sample_rate: u32,
+    sample_rate: f64,
     beats: Vec<f64>,
     silent: Vec<Frame>,
     fade: Option<PanFade>,
@@ -108,7 +108,7 @@ impl Mixer {
     pub fn prepare(
         doc: &ProjectDocument,
         tempo: &TempoMap,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
         mut effect_latency: impl FnMut(NodeId) -> usize,
     ) -> Result<Self, MixerError> {
@@ -128,7 +128,7 @@ impl Mixer {
     pub fn prepare_inserts(
         doc: &ProjectDocument,
         tempo: &TempoMap,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
@@ -146,7 +146,7 @@ impl Mixer {
     pub fn prepare_inserts_with_source_latency(
         doc: &ProjectDocument,
         tempo: &TempoMap,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
         source_latency: impl FnMut(usize) -> usize,
         effect_latency: impl FnMut(EffectId) -> usize,
@@ -165,13 +165,14 @@ impl Mixer {
     fn build(
         doc: &ProjectDocument,
         tempo: &TempoMap,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
         inserts: bool,
         source_latency: impl FnMut(usize) -> usize,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
-        if sample_rate == 0 || max_block == 0 {
+        let sample_rate = sample_rate.into();
+        if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) || max_block == 0 {
             return Err(MixerError::InvalidSpec);
         }
         let graph = Graph::build(
@@ -607,6 +608,10 @@ impl Mixer {
     }
 
     /// Hold the automation clock at the parked transport position during live preview.
+    pub fn set_sample_phase(&mut self, phase: f64) {
+        self.tempo.set_sample_phase(phase);
+    }
+
     pub fn hold_automation_at(&mut self, frame: Option<u64>) {
         self.held_beat = frame.map(|frame| self.tempo.frame_to_beat(frame, self.sample_rate));
         if let Some(beat) = self.held_beat {
@@ -663,7 +668,7 @@ impl Mixer {
             self.master_pan_callback = None;
             self.fade = None;
         } else if law != self.graph.law {
-            let duration = f64::from(self.sample_rate) * 0.010;
+            let duration = self.sample_rate * 0.010;
             let elapsed = self.fade.map_or(0.0, |fade| fade.duration - fade.elapsed);
             self.fade = Some(PanFade {
                 from: self.graph.law,

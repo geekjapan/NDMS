@@ -53,7 +53,8 @@ impl Renderer {
     /// Capture bounded post-fader PCM. True peak is computed by the reader.
     pub fn observe_mixer_levels(&mut self) -> Result<MixerMeterReader, RenderError> {
         let count = self.tracks.len() + 1;
-        let capacity = (self.sample_rate.clamp(8_000, 384_000) as usize / 10).next_power_of_two();
+        let capacity =
+            (self.sample_rate.clamp(8_000.0, 384_000.0) as usize / 10).next_power_of_two();
         let mut channels = Vec::new();
         channels
             .try_reserve_exact(count)
@@ -90,7 +91,7 @@ impl Renderer {
 }
 
 impl MixerMeterTap {
-    pub(crate) fn begin(&mut self, frames: usize, rate: u32) {
+    pub(crate) fn begin(&mut self, frames: usize, rate: f64) {
         let epoch = self.shared.visibility.load(Ordering::Relaxed);
         let active = (epoch & 1 != 0 && self.shared.request.begin(frames, rate)).then_some(epoch);
         if active.is_none() && self.active.is_some() {

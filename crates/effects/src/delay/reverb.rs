@@ -7,7 +7,7 @@ use super::{
     history::{EchoMeter, LENGTHS},
     index, normalized, one_pole, silent, sin_phase,
 };
-use crate::{DeviceState, EffectError, Frame, Fused, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
 const DEFAULTS: [f32; 22] = [
@@ -48,11 +48,11 @@ const EARLY_GAIN: [f32; 8] = [1.0, 0.78, 0.86, 0.62, 0.66, 0.5, 0.42, 0.34];
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
     let params = normalized(state, DEFAULTS)?;
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     let scale = rate / 44100.0;
     let diffusion = DIFFUSION.map(|seconds| ((rate * seconds) as usize).max(1));
     Ok(Box::new(Reverb {

@@ -97,12 +97,12 @@ fn macro_target(branches: &[Branch], mapping: MacroMapping) -> Option<MacroTarge
     }
 }
 
-fn pad_fall(decay: f32, sample_rate: u32) -> f32 {
+fn pad_fall(decay: f32, sample_rate: f64) -> f32 {
     let decay = f64::from(decay.clamp(0.0, 1.0));
     if decay >= 0.999 {
         1.0
     } else {
-        (-1.0 / (0.020 * 100_f64.powf(decay) * f64::from(sample_rate))).exp() as f32
+        (-1.0 / (0.020 * 100_f64.powf(decay) * sample_rate)).exp() as f32
     }
 }
 
@@ -135,7 +135,7 @@ pub struct InstrumentRack {
     pad_groups: [u128; 128],
     volume: f32,
     macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
-    rate: u32,
+    rate: f64,
     drum_time: Option<DrumTime>,
     mono: Option<Mono>,
     timed_events: Vec<MidiEvent>,
@@ -300,7 +300,7 @@ impl InstrumentRack {
     pub fn prepare(
         doc: &ProjectDocument,
         state: &RackState,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
         tempo: &TempoMap,
     ) -> Result<Self, RackError> {
@@ -310,7 +310,7 @@ impl InstrumentRack {
     pub fn prepare_for_track(
         doc: &ProjectDocument,
         state: &RackState,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
         tempo: &TempoMap,
         track: Option<usize>,
@@ -331,11 +331,15 @@ impl InstrumentRack {
     pub fn prepare_with_hosted(
         doc: &ProjectDocument,
         state: &RackState,
-        spec: PrepareSpec,
+        spec: PrepareSpec<impl Into<f64>>,
         tempo: &TempoMap,
         track: Option<usize>,
         mut hosts: RackHosts,
     ) -> Result<Self, RackError> {
+        let spec = PrepareSpec {
+            sample_rate: spec.sample_rate.into(),
+            max_block: spec.max_block,
+        };
         let mut state = state.clone();
         state.apply_initial_macros()?;
         let rack = Self::prepare_applied(
@@ -356,7 +360,7 @@ impl InstrumentRack {
     fn prepare_applied(
         doc: &ProjectDocument,
         state: &RackState,
-        spec: PrepareSpec,
+        spec: PrepareSpec<f64>,
         tempo: &TempoMap,
         depth: usize,
         rack_location: Option<(usize, Option<usize>)>,
@@ -365,7 +369,7 @@ impl InstrumentRack {
         let sample_rate = spec.sample_rate;
         let max_block = spec.max_block;
         if !matches!(state.kind, RackKind::Instrument | RackKind::Drum)
-            || sample_rate == 0
+            || !crate::valid_processing_rate(sample_rate)
             || max_block == 0
             || depth > 1
             || state.chains.len() > 128
@@ -501,8 +505,7 @@ impl InstrumentRack {
             }),
             mono: (state.mono && !drum).then(|| Mono {
                 pressed: Vec::with_capacity(128),
-                glide: (f64::from(state.glide.clamp(0.0, 1.0)) * 0.5 * f64::from(sample_rate))
-                    .round() as u64,
+                glide: (f64::from(state.glide.clamp(0.0, 1.0)) * 0.5 * sample_rate).round() as u64,
                 remaining: 0,
                 bend: 0.0,
             }),
@@ -801,7 +804,7 @@ impl InstrumentRack {
             let start = context.start_frame.saturating_add(offset as u64);
             let sub = ProcessContext {
                 start_frame: start,
-                beat: context.beat + offset as f64 * context.bpm / (60.0 * f64::from(self.rate)),
+                beat: context.beat + offset as f64 * context.bpm / (60.0 * self.rate),
                 ..context
             };
             self.block(
@@ -841,7 +844,7 @@ impl InstrumentRack {
         if output.is_empty() {
             return;
         }
-        let spb = f64::from(self.rate) * 60.0 / context.bpm;
+        let spb = self.rate * 60.0 / context.bpm;
         let events = if let Some(drum) = &mut self.drum_time {
             drum.events(
                 events,
@@ -1070,7 +1073,7 @@ impl Branch {
 fn prepare_source(
     doc: &ProjectDocument,
     chain: &Chain,
-    spec: PrepareSpec,
+    spec: PrepareSpec<f64>,
     tempo: &TempoMap,
     depth: usize,
     address: Option<RackGrainAddress>,

@@ -9,19 +9,19 @@ pub(crate) mod ceiling;
 mod compressor;
 mod dynamic_eq;
 
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Processor};
 
 pub(crate) fn prepare(
     id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     if id == "dynamic-eq" {
         crate::eq::validate_annotations(state)?;
     } else {
         state.reject_bytes()?;
     }
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     match id {
         "compressor" => Ok(Box::new(compressor::Compressor::new(state, rate)?)),
         "ceiling" => Ok(Box::new(ceiling::Ceiling::new(state, rate)?)),

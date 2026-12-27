@@ -290,8 +290,7 @@ fn activate(
             .map_err(|_| NotaResult::InvalidArg)?;
             if !immediate {
                 next.start_frame = frame;
-                next.start_beat =
-                    engine.beat_at_seconds(frame as f64 / f64::from(engine.sample_rate()));
+                next.start_beat = engine.beat_at_seconds(frame as f64 / engine.sample_rate());
             }
         }
     } else if !engine.playing() {
@@ -821,7 +820,7 @@ fn entry(manifest: &mut Value, track: usize, scene: i32) -> Result<&mut Value, N
 
 pub(crate) fn self_test() -> Result<bool, NotaResult> {
     let mut engine = Engine::new();
-    engine.set_mode(true, Some(44_100))?;
+    engine.set_mode(true, Some(44_100.0))?;
     let track = engine.add_track().ok_or(NotaResult::Unknown)?;
     engine.track_io.test_input_channels = 2;
     engine.edit_manifest(|manifest| {
@@ -868,7 +867,7 @@ mod tests {
     #[test]
     fn a_started_midi_take_without_notes_lands_and_undoes_once() {
         let mut engine = Engine::new();
-        engine.set_mode(true, Some(48_000)).unwrap();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
         let track = instrument(&mut engine);
         engine
             .edit_manifest(|project| {
@@ -894,7 +893,7 @@ mod tests {
     #[test]
     fn stopping_a_waiting_take_keeps_the_outgoing_slot_playing() {
         let mut engine = Engine::new();
-        engine.set_mode(true, Some(48_000)).unwrap();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
         let track = instrument(&mut engine);
         let index = engine.track_index(track).unwrap();
         engine
@@ -950,7 +949,7 @@ mod tests {
     #[test]
     fn deleting_a_scene_discards_only_its_recording_lane() {
         let mut engine = Engine::new();
-        engine.set_mode(true, Some(48_000)).unwrap();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
         let first = instrument(&mut engine);
         let other = instrument(&mut engine);
         engine

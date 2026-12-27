@@ -9,12 +9,12 @@ mod shifter;
 mod strata;
 mod vocoder;
 
-use crate::{DeviceState, EffectError, PrepareSpec, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Processor};
 
 pub(crate) fn prepare(
     id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     match id {
         "fusion" => fusion::prepare(state, spec),

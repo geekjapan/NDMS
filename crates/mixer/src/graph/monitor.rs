@@ -100,12 +100,12 @@ impl TrackMonitor {
         self.cursor = 0;
     }
 
-    pub(crate) fn begin(&mut self, frames: usize, rate: u32) {
+    pub(crate) fn begin(&mut self, frames: usize, rate: f64) {
         let frames = frames.min(FEEDBACK_FRAMES);
         let mut lag = self.lag.max(frames);
         self.peak = self.peak.max(frames);
         self.window += frames;
-        if self.window >= rate as usize {
+        if self.window as f64 >= rate {
             lag = self.peak;
             self.window = 0;
             self.peak = 0;
@@ -114,7 +114,7 @@ impl TrackMonitor {
             self.previous = self.lag;
             self.lag = lag;
             self.elapsed = 0;
-            self.fade = rate as usize / 100;
+            self.fade = (rate * 0.01) as usize;
             if lag > self.previous {
                 self.fade = self.fade.min(self.previous);
             }

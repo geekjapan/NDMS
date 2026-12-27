@@ -15,6 +15,13 @@ const MAX_RATIO: f64 = 4.0;
 const INPUT_LIMIT: usize = BLOCK * 4 + 8192;
 pub(crate) const MAX_CACHE_FRAMES: usize = 32 * 1024 * 1024;
 
+pub(crate) fn validate_rate(output_rate: f64) -> Result<(), ClipError> {
+    if !(1_000.0..=768_000.0).contains(&output_rate) {
+        return Err(invalid("sample rate exceeds stretch cache limits"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
     Beats,
@@ -27,7 +34,7 @@ pub(crate) enum Mode {
 pub(crate) fn render(
     audio: &WarpSource,
     channels: u16,
-    device_rate: u32,
+    output_rate: f64,
     pitch: f32,
     mode: Mode,
     plan: &WarpPlan,
@@ -35,7 +42,7 @@ pub(crate) fn render(
     if plan.cache_frames == 0 {
         return Ok(Vec::new());
     }
-    let mut work = Work::new(audio, channels, device_rate, pitch, mode, plan)?;
+    let mut work = Work::new(audio, channels, output_rate, pitch, mode, plan)?;
     work.step(audio, plan, usize::MAX)?;
     Ok(work.finish())
 }
@@ -54,19 +61,16 @@ impl Work {
     pub(crate) fn new(
         audio: &WarpSource,
         channels: u16,
-        device_rate: u32,
+        output_rate: f64,
         pitch: f32,
         mode: Mode,
         plan: &WarpPlan,
     ) -> Result<Self, ClipError> {
-        if !(1000..=768_000).contains(&device_rate) {
-            return Err(invalid("sample rate exceeds stretch cache limits"));
-        }
+        validate_rate(output_rate)?;
         let length = usize::try_from(plan.cache_frames)
             .ok()
             .filter(|&length| length <= MAX_CACHE_FRAMES)
             .ok_or_else(|| invalid("stretch cache exceeds the clip frame limit"))?;
-        let output_rate = f64::from(device_rate);
         let rate_ratio = f64::from(audio.sample_rate()) / output_rate;
         let pitch_factor = ((f64::from(pitch) / 12.0).exp2() * rate_ratio) as f32;
         if !(0.001..=1000.0).contains(&pitch_factor) {

@@ -68,7 +68,7 @@ pub(super) fn approved_parameters(
     info: &PluginInfo,
 ) -> Option<ApprovedHostedAutomation> {
     let slot = binding.slot?;
-    if info.instrument || info.descriptor.id != binding.id {
+    if info.instrument || info.descriptor.id != binding.id || info.sample_rate.fract() != 0.0 {
         return None;
     }
     let effect = match binding.owner {
@@ -79,7 +79,7 @@ pub(super) fn approved_parameters(
         effect,
         binding.id,
         info.descriptor.name.clone(),
-        info.sample_rate,
+        info.sample_rate as u32,
         info.parameter_timing == ndms_plugins::ParameterTiming::SampleOffset,
         info.parameters
             .iter()

@@ -13,7 +13,11 @@ pub(crate) struct ClockPosition {
 }
 
 impl ClockPosition {
-    pub(crate) fn at_beat(tempo: &TempoMap, beat: f64, rate: u32) -> Result<Self, NotaResult> {
+    pub(crate) fn at_beat(
+        tempo: &TempoMap,
+        beat: f64,
+        rate: impl Into<f64>,
+    ) -> Result<Self, NotaResult> {
         let sample = tempo.sample_at(beat, rate);
         if !sample.is_finite() || sample >= u64::MAX as f64 {
             return Err(NotaResult::InvalidArg);
@@ -29,16 +33,19 @@ impl ClockPosition {
         self.frame
     }
 
+    pub(crate) fn phase(&self) -> f64 {
+        self.fraction
+    }
+
     pub(crate) fn samples(&self) -> f64 {
         self.frame as f64 + self.fraction
     }
 
-    pub(crate) fn beat(&self, tempo: &TempoMap, rate: u32) -> f64 {
-        tempo.beat_at_seconds(self.samples() / f64::from(rate))
+    pub(crate) fn beat(&self, tempo: &TempoMap, rate: impl Into<f64>) -> f64 {
+        tempo.beat_at_sample(self.samples(), rate)
     }
 
-    // The renderer advances on integer sample indexes, but the musical playhead keeps the
-    // fraction from its latest seek. A loop wrap instead lands on the exact loop start.
+    // The renderer advances by whole samples relative to its latest seek or loop landing.
     pub(crate) fn advance(&mut self, frame: u64, rendered: usize, landing: Option<Self>) {
         if frame < self.frame.saturating_add(rendered as u64)
             && let Some(landing) = landing
@@ -67,7 +74,9 @@ mod tests {
             engine.set_bpm(150.0).unwrap();
             engine.set_playing(true);
             let mut block = [[0.0; 2]; 192];
-            let (start, _) = engine.render(&mut block, None, Some(rate)).unwrap();
+            let (start, _) = engine
+                .render(&mut block, None, Some(f64::from(rate)))
+                .unwrap();
             assert!((start - seek).abs() < 1e-9);
             engine.stop_transport();
             engine.render(&mut block, None, None).unwrap();
@@ -82,9 +91,9 @@ mod tests {
         engine.seek(2.125).unwrap();
         engine.set_playing(true);
         let mut block = [[0.; 2]; 256];
-        engine.render(&mut block, None, Some(48_000)).unwrap();
+        engine.render(&mut block, None, Some(48_000.0)).unwrap();
         assert_eq!(engine.frame(), 51_000 + 256);
-        engine.render(&mut block, None, Some(96_000)).unwrap();
+        engine.render(&mut block, None, Some(96_000.0)).unwrap();
         assert_eq!(engine.frame(), 51_000 + 512);
         engine.stop_transport();
         engine.render(&mut block, None, None).unwrap();
@@ -99,13 +108,19 @@ mod tests {
             engine.seek(2.0).unwrap();
             engine.set_playing(true);
             engine
-                .render(&mut vec![[0.0; 2]; rate as usize], None, Some(rate))
+                .render(
+                    &mut vec![[0.0; 2]; rate as usize],
+                    None,
+                    Some(f64::from(rate)),
+                )
                 .unwrap();
             let end = 2.0 + bpm / 60.0;
             assert!((engine.position() - end).abs() < 1e-9);
             engine.stop_transport();
             assert!((engine.position() - end).abs() < 1e-9);
-            engine.render(&mut [[0.0; 2]; 1], None, Some(rate)).unwrap();
+            engine
+                .render(&mut [[0.0; 2]; 1], None, Some(f64::from(rate)))
+                .unwrap();
             assert!((engine.position() - 2.0).abs() < 1e-9);
         }
 

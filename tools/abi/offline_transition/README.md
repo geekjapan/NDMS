@@ -32,11 +32,19 @@ clock through Rust and tests the exported C entry points. The probe also checks
 playhead advancement at the default rate, after a mode switch, and after an
 explicit render rate. Every render check uses guard samples.
 
-Both implementations keep the current rate on a NaN argument to
-`render_offline_at`. Of 29 shared cases, 22 match. Nota accepts the four
-fractional requests, including 0.5 Hz. NDMS rejects them and keeps the last
-whole-number rate. As a result, the two implicit renders after fractional
-switches and the NaN render after a fractional render publish different beats.
+All 31 shared cases use the same expectations for both libraries. At
+48,000.5 Hz and 0.5 Hz the probe checks the mode setter, explicit and implicit
+rendering, sample guards and the published beat. A NaN argument to
+`render_offline_at` keeps the current rate, including after a fractional render.
+A seek, stop or play request leaves both transport getters unchanged until
+the next callback publishes the new position and playback state.
+The Rust tests also check the rendered stereo samples, a fractional loop
+landing, the MIDI deadline, the metronome and a freeze round trip.
+
+Physical devices and WAV file headers use integer sample rates. VST2 requires
+an integer rate. The fractional VST3 worker test uses a local fixture to
+observe the rate passed to the processor. Each processor's rate and buffer
+limits still apply.
 
 The native probe records another 20 cases with Null drivers. The separate Rust
 test uses a software device. A paused restart keeps the sample position of a

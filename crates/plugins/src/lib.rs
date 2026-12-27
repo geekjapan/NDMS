@@ -252,7 +252,9 @@ pub struct PluginDescriptor {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginInfo {
     pub descriptor: PluginDescriptor,
-    pub sample_rate: u32,
+    /// The exact rate accepted by the native prepare operation.
+    #[serde(with = "wire::sample_rate")]
+    pub sample_rate: f64,
     /// The native plugin delay. The future realtime bridge must add its own buffering delay.
     pub latency_frames: u32,
     pub parameter_timing: ParameterTiming,

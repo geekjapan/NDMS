@@ -300,12 +300,12 @@ impl Modulation {
         frame: u64,
         limit: usize,
         tempo: &TempoMap,
-        rate: u32,
+        rate: f64,
         effects: &mut Effects,
         tracks: &mut [TrackSource],
     ) -> usize {
         let beat = tempo.frame_to_beat(frame, rate);
-        let seconds = frame as f64 / f64::from(rate);
+        let seconds = frame as f64 / rate;
         let (frames, tick, control_beat, control_sec, update_frames) = if self.has_links() {
             let span = self.timing.segment(limit, false, beat, seconds);
             (
@@ -323,7 +323,7 @@ impl Modulation {
             self.program.update(
                 control_beat,
                 control_sec,
-                update_frames as f64 / f64::from(rate),
+                update_frames as f64 / rate,
                 |index| {
                     let state = midi.get(index).and_then(Option::as_ref);
                     Signals {

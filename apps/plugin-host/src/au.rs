@@ -229,14 +229,14 @@ impl Instance {
     }
 
     // The caller chooses the native ABI type for the specific property.
-    unsafe fn get<T>(&self, property: u32, element: u32) -> Result<T, PluginError> {
+    unsafe fn get<T>(&self, property: u32, scope: u32, element: u32) -> Result<T, PluginError> {
         let mut value = MaybeUninit::<T>::zeroed();
         let mut size = size_of::<T>() as u32;
         status(&format!("AudioUnitGetProperty {property}"), unsafe {
             AudioUnitGetProperty(
                 self.0,
                 property,
-                GLOBAL,
+                scope,
                 element,
                 NonNull::new(value.as_mut_ptr()).unwrap().cast(),
                 NonNull::from(&mut size),
@@ -286,13 +286,13 @@ pub struct Unit {
 }
 
 impl Unit {
-    pub fn open(id: PluginId, sample_rate: u32) -> Result<Self, PluginError> {
+    pub fn open(id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
         if id != PluginId::AppleLowPass {
             return Err(PluginError::InvalidRequest(
                 "expected the approved stock Audio Unit",
             ));
         }
-        if !(8_000..=192_000).contains(&sample_rate) {
+        if !(8_000.0..=192_000.0).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
         }
         let component =
@@ -307,7 +307,7 @@ impl Unit {
         }
         let context = Rc::new(RenderContext {
             call: Cell::new(None),
-            sample_rate: f64::from(sample_rate),
+            sample_rate,
         });
         // On an early return, dispose the unit before releasing its callback context.
         let instance = Instance(handle);
@@ -320,7 +320,7 @@ impl Unit {
         .into_iter()
         .map(|(id, name)| {
             let native: AudioUnitParameterInfo =
-                unsafe { instance.get(kAudioUnitProperty_ParameterInfo, id)? };
+                unsafe { instance.get(kAudioUnitProperty_ParameterInfo, GLOBAL, id)? };
             if native
                 .flags
                 .contains(AudioUnitParameterOptions::Flag_CFNameRelease)
@@ -353,7 +353,7 @@ impl Unit {
         })
         .collect::<Result<Vec<_>, PluginError>>()?;
         let format = AudioStreamBasicDescription {
-            mSampleRate: f64::from(sample_rate),
+            mSampleRate: sample_rate,
             mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
             mBytesPerPacket: SAMPLE_BYTES,
@@ -389,17 +389,29 @@ impl Unit {
             AudioUnitInitialize(handle)
         })?;
 
-        let latency: f64 = unsafe { instance.get(kAudioUnitProperty_Latency, 0)? };
-        let latency_frames = (latency * f64::from(sample_rate)).round();
+        if sample_rate.fract() != 0.0 {
+            for scope in [kAudioUnitScope_Input, kAudioUnitScope_Output] {
+                let actual: AudioStreamBasicDescription =
+                    unsafe { instance.get(kAudioUnitProperty_StreamFormat, scope, 0)? };
+                if actual.mSampleRate != sample_rate {
+                    return Err(PluginError::Rejected(
+                        "Audio Unit did not preserve the exact sample rate".into(),
+                    ));
+                }
+            }
+        }
+        let latency: f64 = unsafe { instance.get(kAudioUnitProperty_Latency, GLOBAL, 0)? };
+        let latency_frames = (latency * sample_rate).round();
         if !(0.0..=f64::from(u32::MAX)).contains(&latency_frames) {
             return Err(PluginError::Protocol("invalid Audio Unit latency"));
         }
         let gestures = Gestures::new(instance.0, &parameters).ok();
-        let tail = unsafe { instance.get::<f64>(kAudioUnitProperty_TailTime, 0) }.unwrap_or(0.0);
+        let tail =
+            unsafe { instance.get::<f64>(kAudioUnitProperty_TailTime, GLOBAL, 0) }.unwrap_or(0.0);
         let sleep_frames = if !tail.is_finite() || tail >= 1e6 {
             u64::MAX
         } else {
-            (tail.clamp(0.25, 10.0) * f64::from(sample_rate)).round() as u64
+            (tail.clamp(0.25, 10.0) * sample_rate).round() as u64
         };
         Ok(Self {
             gestures,
@@ -555,7 +567,7 @@ impl Unit {
 
     pub fn state(&self) -> Result<PluginState, PluginError> {
         let state: *mut CFDictionary =
-            unsafe { self.instance.get(kAudioUnitProperty_ClassInfo, 0)? };
+            unsafe { self.instance.get(kAudioUnitProperty_ClassInfo, GLOBAL, 0)? };
         let state = NonNull::new(state).ok_or(PluginError::InvalidState)?;
         let state = unsafe { CFRetained::from_raw(state) };
         let data = unsafe {
@@ -856,7 +868,7 @@ mod tests {
 
     #[test]
     fn editor_gesture_is_consumed_once() {
-        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000).unwrap();
+        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000.0).unwrap();
         assert_eq!(unit.take_last_touched(), None);
         PluginBackend::set_parameter(&mut unit, kLowPassParam_CutoffFrequency, 800.).unwrap();
         assert_eq!(unit.take_last_touched(), None);
@@ -889,7 +901,7 @@ mod tests {
 
     #[test]
     fn sleep_policy_skips_only_after_silence_and_wakes_on_input() {
-        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000).unwrap();
+        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000.0).unwrap();
         assert!(unit.sleep_frames <= 480_000);
         let silent = [[0.; 2]; BLOCK_FRAMES];
         for _ in 0..=unit.sleep_frames.div_ceil(BLOCK_FRAMES as u64) {

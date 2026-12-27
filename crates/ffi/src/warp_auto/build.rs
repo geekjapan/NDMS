@@ -30,10 +30,19 @@ const CHUNK: usize = 16_384;
 #[derive(Clone, Default)]
 pub(crate) struct WarpBuild(Arc<Mutex<State>>);
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RateKey(u64);
+
+impl RateKey {
+    fn new(rate: f64) -> Self {
+        Self(rate.to_bits())
+    }
+}
+
 #[derive(Default)]
 struct State {
     deferred: bool,
-    graphs: BTreeMap<u32, Entries>,
+    graphs: BTreeMap<RateKey, Entries>,
     cursor: Option<Cursor>,
     job: Option<Job>,
     failure: Option<WarpCache>,
@@ -50,7 +59,7 @@ struct Entry {
 }
 
 struct Target {
-    rate: u32,
+    rate: RateKey,
     id: WarpClipId,
     cache: WarpCache,
 }
@@ -75,17 +84,17 @@ impl Drop for Job {
 
 pub(crate) struct Provider {
     owner: WarpBuild,
-    rate: u32,
+    rate: RateKey,
     entries: Entries,
     deferred: bool,
     activation: Option<WarpActivation>,
 }
 
 impl WarpBuild {
-    pub(crate) fn provider(&self, rate: u32) -> Provider {
+    pub(crate) fn provider(&self, rate: impl Into<f64>) -> Provider {
         Provider {
             owner: self.clone(),
-            rate,
+            rate: RateKey::new(rate.into()),
             entries: BTreeMap::new(),
             deferred: self.0.lock().expect("warp build lock").deferred,
             activation: None,
@@ -100,11 +109,15 @@ impl WarpBuild {
         self.0.lock().expect("warp build lock").deferred = enabled;
     }
 
-    fn remaining(&self, rate: u32) -> i64 {
-        self.0.lock().expect("warp build lock").remaining(rate)
+    fn remaining(&self, rate: f64) -> i64 {
+        self.0
+            .lock()
+            .expect("warp build lock")
+            .remaining(RateKey::new(rate))
     }
 
-    fn step(&self, rate: u32, max_frames: i32) -> Result<i64, ClipError> {
+    fn step(&self, rate: f64, max_frames: i32) -> Result<i64, ClipError> {
+        let rate = RateKey::new(rate);
         let mut state = self.0.lock().expect("warp build lock");
         state.job = None;
         state.cancel_stale();
@@ -134,7 +147,8 @@ impl WarpBuild {
         Ok(state.remaining(rate))
     }
 
-    fn poll(&self, rate: u32) -> Result<i64, ClipError> {
+    fn poll(&self, rate: f64) -> Result<i64, ClipError> {
+        let rate = RateKey::new(rate);
         let mut state = self.0.lock().expect("warp build lock");
         state.cursor = None;
         state.cancel_stale();
@@ -233,7 +247,7 @@ impl State {
         }
     }
 
-    fn next(&self, rate: u32) -> Option<(Target, WarpRequest)> {
+    fn next(&self, rate: RateKey) -> Option<(Target, WarpRequest)> {
         let (&id, entry) = self.graphs.get(&rate)?.iter().find(|(_, entry)| {
             !entry.cache.ready()
                 && entry.held.is_none()
@@ -252,7 +266,7 @@ impl State {
         ))
     }
 
-    fn remaining(&self, rate: u32) -> i64 {
+    fn remaining(&self, rate: RateKey) -> i64 {
         let Some(entries) = self.graphs.get(&rate) else {
             return 0;
         };
@@ -305,7 +319,7 @@ impl State {
         }
     }
 
-    fn publish_held(&mut self, rate: u32) {
+    fn publish_held(&mut self, rate: RateKey) {
         let Some(entries) = self.graphs.get_mut(&rate) else {
             return;
         };
@@ -424,7 +438,7 @@ fn failure(message: &str) -> ClipError {
 }
 
 /// Schedule warp geometry without requiring an open device or preparing unrelated devices.
-fn schedule(engine: &Engine) -> Result<u32, NotaResult> {
+fn schedule(engine: &Engine) -> Result<f64, NotaResult> {
     let document = engine.document();
     let manifest = document.manifest();
     let rate = engine.sample_rate();
@@ -468,7 +482,7 @@ fn schedule_clip(
     engine: &Engine,
     metadata: &Value,
     clock: &ClipTempo,
-    rate: u32,
+    rate: f64,
     id: WarpClipId,
     provider: &mut Provider,
 ) -> Result<(), NotaResult> {
@@ -550,6 +564,92 @@ fn deferred_build_can_finish_after_the_resident_source_was_unlinked() {
         assert!(next < remaining);
         remaining = next;
     }
+}
+
+#[test]
+fn warp_build_keeps_fractional_rate_geometry_and_drops_stale_work() {
+    use std::time::{Duration, Instant};
+
+    let build = WarpBuild::default();
+    let tone = [0.25, -0.5];
+    let mut frames = vec![tone; 44_100];
+    frames[22_050] = [0.5, -0.25];
+    let audio = Arc::new(ndms_media::Audio {
+        frames,
+        sample_rate: 44_100,
+    });
+    let clock = ClipTempo::prepare(&TempoMap::constant(120.).unwrap()).unwrap();
+    let metadata = serde_json::json!({
+        "startBeat": 4.0,
+        "warpEnabled": 1,
+        "warpMode": 5,
+        "warpMarkers": [{"src": 0, "beat": 0.0}, {"src": 44100, "beat": 4.0}]
+    });
+    let prepare = |rate: f64| {
+        let mut provider = build.provider(rate);
+        let id = WarpClipId::Arrangement { track: 0, clip: 0 };
+        let clip = Clip::prepare_with_warp(
+            &metadata,
+            Arc::clone(&audio),
+            2,
+            rate,
+            &clock,
+            true,
+            &mut |request| provider.cache(id, Path::new("tone.wav"), request),
+        )
+        .unwrap();
+        provider.commit();
+        clip
+    };
+    let boundary = |clip: &Clip| {
+        let mut output = [[0.; 2]; 3];
+        clip.mix(&mut output, 96_000..96_003);
+        output
+    };
+
+    let whole = prepare(48_000.);
+    assert_eq!(build.remaining(48_000.), 0);
+    assert_eq!(boundary(&whole), [tone; 3]);
+
+    build.set_deferred(true);
+    let fractional_rate = 48_000.5;
+    let fractional = prepare(fractional_rate);
+    assert_eq!(boundary(&fractional), [[0.; 2]; 3]);
+    assert_eq!(build.remaining(fractional_rate), 96_001);
+    assert_eq!(build.remaining(48_000.), 0);
+    assert_eq!(build.remaining(48_001.), 0);
+    let partial = 96_001 - CHUNK as i64;
+    assert_eq!(build.step(fractional_rate, CHUNK as i32).unwrap(), partial);
+    let _ = prepare(fractional_rate);
+    assert_eq!(build.remaining(fractional_rate), partial);
+
+    let upper = prepare(48_001.);
+    assert_eq!(build.remaining(48_001.), 96_002);
+    assert!(build.poll(48_001.).unwrap() > 0);
+    let rebuilt = prepare(fractional_rate);
+    assert_eq!(build.remaining(fractional_rate), 96_001);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while build.poll(fractional_rate).unwrap() > 0 {
+        assert!(Instant::now() < deadline, "fractional warp build timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(boundary(&upper), [[0.; 2]; 3]);
+    assert_eq!(boundary(&fractional), [[0.; 2]; 3]);
+    assert_eq!(boundary(&rebuilt), [[0.; 2], tone, tone]);
+    let source = 44_100.0_f64 * 48_000.0 / 96_001.0;
+    let mut middle = [[0.; 2]];
+    rebuilt.mix(&mut middle, 144_001..144_002);
+    assert_eq!(
+        middle[0],
+        tone.map(|sample| (f64::from(sample) + 0.25 * source.fract()) as f32)
+    );
+
+    let low = prepare(0.5);
+    assert_eq!(build.remaining(0.5), 1);
+    assert_eq!(build.step(0.5, 1).unwrap(), 0);
+    let mut output = [[0.; 2]; 3];
+    low.mix(&mut output, 0..3);
+    assert_eq!(output, [[0.; 2], tone, [0.; 2]]);
 }
 
 #[unsafe(no_mangle)]

@@ -73,11 +73,10 @@ impl Monitor {
         self.direct_primed = false;
     }
 
-    fn read(&mut self, rate: u32, output: &mut [Frame]) {
-        if rate == 0 || output.is_empty() {
+    fn read(&mut self, output_rate: f64, output: &mut [Frame]) {
+        if output_rate <= 0.0 || output.is_empty() {
             return;
         }
-        let output_rate = f64::from(rate);
         let ratio = (self.sample_rate > 0.0 && (self.sample_rate - output_rate).abs() > 0.5)
             .then(|| (self.sample_rate / output_rate).max(f64::MIN_POSITIVE));
         if self.resampler.as_ref().map(Resampler::ratio) != ratio {

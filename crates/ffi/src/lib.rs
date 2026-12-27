@@ -539,7 +539,7 @@ pub extern "C" fn nota_transport_stop(handle: *mut NotaEngine) -> NotaResult {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_transport_is_playing(handle: *const NotaEngine) -> i32 {
-    access(handle, 0, 0, |engine| i32::from(engine.playing()))
+    access(handle, 0, 0, |engine| i32::from(engine.published_playing()))
 }
 
 #[unsafe(no_mangle)]
@@ -580,6 +580,13 @@ pub extern "C" fn nota_tempo_bpm_at(handle: *const NotaEngine, beat: f64) -> f64
     })
 }
 
+fn processing_rate(rate: f64) -> Result<f64, NotaResult> {
+    (0.5..=f64::from(u32::MAX))
+        .contains(&rate)
+        .then_some(rate)
+        .ok_or(NotaResult::InvalidArg)
+}
+
 fn sample_rate(rate: f64) -> Result<u32, NotaResult> {
     if !(1.0..=f64::from(u32::MAX)).contains(&rate) || rate.fract() != 0.0 {
         return Err(NotaResult::InvalidArg);
@@ -606,7 +613,7 @@ unsafe fn render(
     out: *mut f32,
     cue: *mut f32,
     frames: i32,
-    rate: Option<u32>,
+    rate: Option<f64>,
     device_block: bool,
 ) -> NotaResult {
     if out.is_null()
@@ -722,7 +729,7 @@ pub unsafe extern "C" fn nota_engine_render_offline_at(
     if rate.is_nan() {
         return unsafe { nota_engine_render_offline(handle, out, frames) };
     }
-    match sample_rate(rate) {
+    match processing_rate(rate) {
         Ok(rate) => unsafe { render(handle, out, ptr::null_mut(), frames, Some(rate), false) },
         Err(error) => error,
     }

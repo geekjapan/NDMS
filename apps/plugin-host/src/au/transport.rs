@@ -272,11 +272,11 @@ mod tests {
             reason = "the observer must outlive native disposal on unwind"
         )]
         let probe;
-        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000).unwrap();
+        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000.0).unwrap();
         // Apple LowPass supports reading back its installed callback table.
         let host = unsafe {
             unit.instance
-                .get::<HostCallbackInfo>(kAudioUnitProperty_HostCallbacks, 0)
+                .get::<HostCallbackInfo>(kAudioUnitProperty_HostCallbacks, GLOBAL, 0)
         }
         .unwrap();
         assert_eq!(

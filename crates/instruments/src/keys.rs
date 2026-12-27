@@ -471,7 +471,7 @@ impl Keys {
         _doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut values = PARAMETERS.map(|param| param.default);
         if let Some(bytes) = state {
@@ -479,7 +479,7 @@ impl Keys {
         }
         let params = Params::read(values);
         let _ = params.view;
-        let sr = f64::from(sample_rate);
+        let sr = sample_rate;
         Ok(Self {
             voices: (0..VOICES).map(|_| Voice::default()).collect(),
             model: steps(params.model, 3.0),

@@ -135,11 +135,11 @@ impl Publisher {
         let loop_end = project["loopEnd"].as_f64().unwrap_or(0.0);
         let looping = playing && project["loopOn"].as_bool() == Some(true) && start < loop_end;
         let duration = if playing {
-            frames.saturating_sub(leading) as f64 / f64::from(engine.sample_rate())
+            frames.saturating_sub(leading) as f64 / engine.sample_rate()
         } else {
             0.0
         };
-        let delay = leading as f64 / f64::from(engine.sample_rate());
+        let delay = leading as f64 / engine.sample_rate();
         let fields = [
             start.to_bits(),
             engine.position().to_bits(),

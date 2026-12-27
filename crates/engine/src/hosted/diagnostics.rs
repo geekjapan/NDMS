@@ -27,6 +27,7 @@ impl TraceSink {
 }
 
 fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertError> {
+    let rate = f64::from(rate);
     let sink = TraceSink::default();
     let tempo =
         TempoMap::constant(120.0).map_err(|_| PluginError::InvalidRequest("diagnostic BPM"))?;
@@ -39,6 +40,7 @@ fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertErro
             rate,
             loop_region: None,
             stopped_at: u64::MAX.into(),
+            sample_phase: 0.into(),
         }),
         automation::AutomationLanes::empty(rate),
     )?;

@@ -2,7 +2,7 @@
 // Adapted from Nota's AutoPan.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 const DEFAULTS: [f32; 9] = [0.6, 0.7, 0.0, 0.0, 0.5, 1.0, 0.0, 10.0 / 15.0, 0.0];
 const DIVISION_NAMES: [&str; 16] = [
@@ -31,10 +31,10 @@ const DIVISIONS: [f64; 16] = [
 pub(crate) fn prepare(
     _id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     Ok(Box::new(AutoPan {
         params: state
             .parameters(DEFAULTS)?
@@ -153,7 +153,7 @@ impl Processor for AutoPan {
                 let wave = lfo(
                     wave,
                     shape,
-                    base + whole as i64,
+                    base.wrapping_add(whole as i64),
                     at - whole,
                     shape_gain,
                     inv_tanh,
@@ -180,7 +180,7 @@ impl Processor for AutoPan {
             self.rate as f32,
         ]);
         for (i, sample) in output[12..16].iter_mut().enumerate() {
-            *sample = hash_bipolar(base - 1 + i as i64);
+            *sample = hash_bipolar(base.wrapping_add(i as i64 - 1));
         }
         output[16..24].copy_from_slice(&[
             limits[0],

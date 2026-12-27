@@ -282,7 +282,7 @@ fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
     if !start.is_finite() || start < 0.0 {
         return Err(NotaResult::InvalidArg);
     }
-    let rate = engine.sample_rate();
+    let rate = crate::sample_rate(engine.sample_rate())?;
     let manifest = engine.document().manifest();
     let tempo = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
     let loop_window = capture_window(&manifest["transport"], &tempo, rate, start)?;
@@ -684,7 +684,7 @@ fn pump_physical(engine: &mut Engine, stop: bool) -> Result<(), NotaResult> {
     let Some(mut capture) = take.capture.take() else {
         return Ok(());
     };
-    let result = capture.pump(take, counting, stop, rate);
+    let result = crate::sample_rate(rate).and_then(|rate| capture.pump(take, counting, stop, rate));
     engine.runtime.record_input_gaps(capture.take_gap_events());
     take.capture = Some(capture);
     result

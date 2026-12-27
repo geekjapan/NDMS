@@ -416,8 +416,9 @@ static void write_automation(const char *path) {
     nota_engine_set_automation_record(engine, 1);
     assert(nota_engine_automation_record(engine) == 1);
     VERIFIED(nota_engine_set_automation_record);
-    assert(nota_transport_seek(engine, 0.02) == NOTA_OK);
     const double click_beat = nota_transport_position_beats(engine);
+    assert(nota_transport_seek(engine, 0.02) == NOTA_OK);
+    assert(nota_transport_position_beats(engine) == click_beat && fabs(click_beat - 0.02) > 0.0001);
     nota_track_begin_automation_write(engine, track, 0, -1, -1, "", 0);
     assert(nota_track_set_volume(engine, track, 0.75f) == NOTA_OK);
     nota_track_end_automation_write(engine, track, 0, -1, -1, "");

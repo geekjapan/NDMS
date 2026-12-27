@@ -68,9 +68,11 @@ fn paste(
     {
         return Err(NotaResult::InvalidArg);
     }
-    let rate = engine.sample_rate();
-    let end =
-        engine.beat_at_seconds(engine.seconds_at_beat(start) + pcm.len() as f64 / f64::from(rate));
+    // Generated WAV assets require an integer sample rate.
+    let rate = super::valid_rate(engine.sample_rate())
+        .filter(|rate| rate.fract() == 0.0)
+        .ok_or(NotaResult::InvalidArg)?;
+    let end = engine.beat_at_seconds(engine.seconds_at_beat(start) + pcm.len() as f64 / rate);
     if !end.is_finite() || end <= start || end > 1e8 {
         return Err(NotaResult::InvalidArg);
     }
@@ -104,7 +106,7 @@ fn paste(
         .map_err(|_| NotaResult::Unknown)?;
     samples.extend_from_slice(pcm);
     let audio = Audio {
-        sample_rate: rate,
+        sample_rate: rate as u32,
         frames: samples,
     };
     engine.edit_with_generated_audio(&audio, 2, |manifest, asset| {

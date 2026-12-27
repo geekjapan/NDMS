@@ -4,7 +4,7 @@ use ndms_engine::{ParallelOfflineRenderer, RenderError, Renderer};
 
 /// A freshly prepared stereo arrangement renderer for offline export.
 pub trait ExportRenderer {
-    fn sample_rate(&self) -> u32;
+    fn sample_rate(&self) -> f64;
     fn position(&self) -> u64;
     fn duration_frames(&self) -> u64;
 
@@ -18,7 +18,7 @@ pub trait ExportRenderer {
 }
 
 impl ExportRenderer for Renderer {
-    fn sample_rate(&self) -> u32 {
+    fn sample_rate(&self) -> f64 {
         Renderer::sample_rate(self)
     }
 
@@ -50,8 +50,8 @@ impl ExportRenderer for Renderer {
 }
 
 impl ExportRenderer for ParallelOfflineRenderer {
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate()
+    fn sample_rate(&self) -> f64 {
+        f64::from(self.sample_rate())
     }
 
     fn position(&self) -> u64 {
@@ -72,7 +72,7 @@ impl ExportRenderer for ParallelOfflineRenderer {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 impl ExportRenderer for ndms_engine::HostedOfflineRenderer {
-    fn sample_rate(&self) -> u32 {
+    fn sample_rate(&self) -> f64 {
         ndms_engine::HostedOfflineRenderer::sample_rate(self)
     }
 

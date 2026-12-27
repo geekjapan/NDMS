@@ -1171,7 +1171,7 @@ fn device_block_keeps_position_and_reports_peaks() {
     let snapshot = control.snapshot();
     assert_eq!(snapshot.stamp, stamp);
     assert_eq!(snapshot.position, 576);
-    assert_eq!(snapshot.sample_rate, RATE);
+    assert_eq!(snapshot.sample_rate, f64::from(RATE));
     assert_eq!(
         snapshot.peak,
         second.iter().fold([0.0_f32; 2], |peak, frame| [
@@ -2027,7 +2027,7 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
     struct MidiSink(rtrb::Producer<Option<ExternalMidiEvent>>, Arc<()>);
 
     impl ExternalMidiOutput for MidiSink {
-        fn submit(&mut self, events: &[ExternalMidiEvent], _: u32) {
+        fn submit(&mut self, events: &[ExternalMidiEvent], _: f64) {
             for &event in events {
                 if matches!(
                     event.kind,
@@ -2386,10 +2386,10 @@ fn an_external_midi_cable_edit_chases_sounded_voices_and_keeps_pending_strum_tim
     struct NoteOns(rtrb::Producer<(u64, u8)>);
 
     impl ExternalMidiOutput for NoteOns {
-        fn submit(&mut self, _: &[MidiEvent], _: u32) {}
+        fn submit(&mut self, _: &[MidiEvent], _: f64) {}
         fn flush(&mut self) {}
 
-        fn submit_at(&mut self, events: &[MidiEvent], _: u32, start: u64, _: ExternalMidiLive<'_>) {
+        fn submit_at(&mut self, events: &[MidiEvent], _: f64, start: u64, _: ExternalMidiLive<'_>) {
             for event in events {
                 if let MidiEventKind::NoteOn {
                     pitch, velocity, ..

@@ -251,7 +251,7 @@ pub extern "C" fn nota_transport_set_loop(
     }
     change(handle, |engine| {
         if active {
-            let rate = f64::from(engine.sample_rate());
+            let rate = engine.sample_rate();
             let start = (engine.seconds_at_beat(start) * rate).round();
             let end = (engine.seconds_at_beat(end) * rate).round();
             if end <= start || end >= (1_u64 << 53) as f64 {

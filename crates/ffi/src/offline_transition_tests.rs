@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::runtime::{nota_engine_is_running, nota_engine_sample_rate, nota_engine_stop};
+use crate::transport::nota_transport_set_loop;
 
 #[test]
 fn offline_transition_with_silent_output() {
@@ -142,7 +143,7 @@ fn offline_transition_with_silent_output() {
 
     assert_eq!(nota_engine_stop(engine), NotaResult::Ok);
     assert_eq!(nota_engine_is_running(engine), 0);
-    for rate in [48_000.5, 0.5, f64::from(u32::MAX) + 1.0, f64::INFINITY] {
+    for rate in [0.49, f64::from(u32::MAX) + 1.0, f64::INFINITY] {
         assert_eq!(
             nota_engine_set_offline_render(engine, 1, rate),
             NotaResult::InvalidArg
@@ -204,7 +205,7 @@ fn closing_the_device_does_not_move_the_user_stop_anchor() {
     engine.seek(start).unwrap();
     engine.set_playing(true);
     let mut stereo = [[0.0; 2]; 128];
-    engine.render(&mut stereo, None, Some(48_000)).unwrap();
+    engine.render(&mut stereo, None, Some(48_000.0)).unwrap();
     engine.set_playing(false);
     let paused = engine.position();
     assert!(paused > start);
@@ -320,5 +321,113 @@ fn mode_switch_waits_for_armed_capture_to_finish() {
         nota_engine_set_offline_render(engine, 0, RATE),
         NotaResult::Ok
     );
+    nota_engine_destroy(engine);
+}
+
+fn fractional_source(frames: Vec<[f32; 2]>) -> (tempfile::TempDir, *mut NotaEngine) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fractional-clock.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav(&path)
+    .unwrap();
+    let path = CString::new(path.to_str().unwrap()).unwrap();
+    let engine = nota_engine_create();
+    assert!(!engine.is_null());
+    let track = nota_engine_add_audio_track(engine);
+    assert!(track > 0);
+    assert!(unsafe { nota_track_add_audio_clip(engine, track, path.as_ptr(), 0.0) } >= 0);
+    assert_eq!(nota_transport_set_bpm(engine, 120.0), NotaResult::Ok);
+    (dir, engine)
+}
+
+#[test]
+fn fractional_half_hertz_renders_interior_stereo_samples_and_loops() {
+    let (_dir, engine) = fractional_source(
+        (0..8 * 48_000)
+            .map(|i| {
+                let band = ((i + 48_000) / 96_000) as f32;
+                [band * 0.125, -band * 0.0625]
+            })
+            .collect(),
+    );
+    assert_eq!(
+        nota_engine_set_offline_render(engine, 1, 0.5),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_transport_seek(engine, 4.0), NotaResult::Ok);
+    assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+    let mut out = [9.0; 7];
+    assert_eq!(
+        unsafe { nota_engine_render_offline(engine, out.as_mut_ptr(), 3) },
+        NotaResult::Ok
+    );
+    assert_eq!(nota_transport_position_beats(engine), 16.0);
+    // Default constant-power panning at center.
+    let gain = std::f32::consts::FRAC_1_SQRT_2;
+    let left = 0.125 * gain;
+    let right = -0.0625 * gain;
+    assert_eq!(
+        out,
+        [
+            left,
+            right,
+            left * 2.,
+            right * 2.,
+            left * 3.,
+            right * 3.,
+            9.0
+        ]
+    );
+    assert_eq!(
+        nota_transport_set_loop(engine, 1, 4.0, 12.0),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_transport_seek(engine, 4.0), NotaResult::Ok);
+    assert_eq!(
+        unsafe { nota_engine_render_offline_at(engine, out.as_mut_ptr(), 3, 0.5) },
+        NotaResult::Ok
+    );
+    assert_eq!(nota_transport_position_beats(engine), 8.0);
+    assert_eq!(out, [left, right, left * 2., right * 2., left, right, 9.0]);
+    nota_engine_destroy(engine);
+}
+
+#[test]
+fn fractional_seek_and_wrap_read_the_source_at_the_exact_sample() {
+    const RATE: f64 = 48_000.5;
+    let beat = |sample: f64| 2.0 * sample / RATE;
+    let origin = 96_001.25;
+    let (_dir, engine) = fractional_source(
+        (0..3 * 48_000)
+            .map(|i| {
+                let left = (i as f32 - 96_000.0).clamp(-500., 500.) / 1024.0;
+                [left, -left * 0.5]
+            })
+            .collect(),
+    );
+    assert_eq!(
+        nota_transport_set_loop(engine, 1, beat(origin), beat(origin + 131.4)),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_transport_seek(engine, beat(origin)), NotaResult::Ok);
+    assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+    let mut out = [9.0; 2 * 280 + 1];
+    assert_eq!(
+        unsafe { nota_engine_render_offline_at(engine, out.as_mut_ptr(), 280, RATE) },
+        NotaResult::Ok
+    );
+    assert_eq!(out[560], 9.0);
+    for (i, pair) in out.chunks_exact(2).enumerate() {
+        let position = (origin + (i % 131) as f64) * 48_000.0 / RATE;
+        let left = ((position - 96_000.0) / 1024.0) as f32 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (pair[0] - left).abs() < 2e-6 && (pair[1] + left * 0.5).abs() < 2e-6,
+            "frame {i}, actual {pair:?}, expected left {left}"
+        );
+    }
+    assert!((nota_transport_position_beats(engine) - beat(origin + 18.0)).abs() < 1e-10);
     nota_engine_destroy(engine);
 }

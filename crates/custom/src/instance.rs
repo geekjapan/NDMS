@@ -12,6 +12,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 
 pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 512;
 const MAX_SAMPLE_BYTES: usize = 16 << 20;
+const MAX_BPM: f64 = 1000.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessContext {
@@ -33,9 +34,9 @@ impl Default for ProcessContext {
 }
 
 impl ProcessContext {
-    pub(crate) fn globals(self, rate: u32, frames: usize) -> [f64; 5] {
+    pub(crate) fn globals(self, rate: f64, frames: usize) -> [f64; 5] {
         [
-            f64::from(rate),
+            rate,
             self.bpm,
             self.beat,
             f64::from(self.playing),
@@ -43,16 +44,16 @@ impl ProcessContext {
         ]
     }
 
-    pub(crate) fn beat_step(self, rate: u32) -> f64 {
+    pub(crate) fn beat_step(self, rate: f64) -> f64 {
         if self.playing {
-            self.bpm / (60.0 * f64::from(rate))
+            self.bpm / (60.0 * rate)
         } else {
             0.0
         }
     }
 
     fn valid(self) -> bool {
-        self.beat.is_finite() && self.bpm.is_finite() && self.bpm > 0.0 && self.bpm <= 1000.0
+        self.beat.is_finite() && self.bpm.is_finite() && self.bpm > 0.0 && self.bpm <= MAX_BPM
     }
 }
 
@@ -259,7 +260,7 @@ impl Instrument {
 
 pub struct Instance {
     program: Program,
-    rate: u32,
+    rate: f64,
     max_block: usize,
     machine: Machine,
     params: [f32; MAX_PARAMETERS],
@@ -273,8 +274,12 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub(crate) fn new(program: Program, rate: u32, max_block: usize) -> Result<Self, Error> {
-        if !(8000..=768_000).contains(&rate) || !(1..=4096).contains(&max_block) {
+    pub(crate) fn new(program: Program, rate: f64, max_block: usize) -> Result<Self, Error> {
+        if !(rate > 0.0
+            && rate <= 768_000.0
+            && (1..=4096).contains(&max_block)
+            && (max_block as f64 * (MAX_BPM / (60.0 * rate))).is_finite())
+        {
             return Err(Error::Limit("sample rate or block size"));
         }
         let image = &program.image;
@@ -325,8 +330,8 @@ impl Instance {
 
     pub fn tail_frames(&self) -> u64 {
         match self.kind() {
-            Kind::Instrument => u64::from(self.rate) * 10,
-            Kind::Audio => u64::from(self.program.latency_frames()) + u64::from(self.rate),
+            Kind::Instrument => (self.rate * 10.0).ceil() as u64,
+            Kind::Audio => u64::from(self.program.latency_frames()) + self.rate.ceil() as u64,
             Kind::Midi => 0,
         }
     }
@@ -654,6 +659,8 @@ impl Instance {
             &mut signal,
             &mut budget,
         )?;
+        let quiet_frames = (self.rate / 20.0).max(1.0) as usize;
+        let release_frames = (self.rate * 10.0).ceil() as usize;
         let mut events = events.iter().peekable();
         for (index, output) in self.scratch[..frames].iter_mut().enumerate() {
             signal.globals[2] = context.beat + index as f64 * context.beat_step(self.rate);
@@ -693,9 +700,7 @@ impl Instance {
                     let quiet = samples[0].abs().max(samples[1].abs()) < 1e-5;
                     voice.quiet = if quiet { voice.quiet + 1 } else { 0 };
                     voice.released += 1;
-                    if voice.quiet >= self.rate as usize / 20
-                        || voice.released >= self.rate as usize * 10
-                    {
+                    if voice.quiet >= quiet_frames || voice.released >= release_frames {
                         voice.note = None;
                     }
                 }

@@ -158,11 +158,15 @@ impl Program {
             .copied()
     }
 
-    pub fn prepare(&self, sample_rate: u32, max_block: usize) -> Result<Instance, Error> {
+    pub fn prepare(
+        &self,
+        sample_rate: impl Into<f64>,
+        max_block: usize,
+    ) -> Result<Instance, Error> {
         if !self.approval.active() {
             return Err(Error::Unapproved);
         }
-        Instance::new(self.clone(), sample_rate, max_block)
+        Instance::new(self.clone(), sample_rate.into(), max_block)
     }
 }
 

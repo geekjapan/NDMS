@@ -114,7 +114,7 @@ impl Playback {
         let capture = control
             .start_bus_capture(stamp, node, 32_768)
             .map_err(|error| error.to_string())?;
-        Ok((current.sample_rate, capture))
+        Ok((output.sample_rate(), capture))
     }
 
     pub(crate) fn start_arrangement_bus(&mut self, frame: u64, beat: f64) {
@@ -208,7 +208,7 @@ impl Playback {
             .filter(|snapshot| {
                 !snapshot.playing
                     && snapshot.position == plan.start_frame
-                    && snapshot.sample_rate == plan.rate
+                    && snapshot.sample_rate == f64::from(plan.rate)
                     && !self.playing
             })
             .ok_or("Playback changed before the Session recording started.")?;

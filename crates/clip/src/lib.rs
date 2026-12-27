@@ -29,6 +29,8 @@ pub use pages::{ClipPages, PAGE_FRAMES, PageObserver, PageRequest, PageStats, Pa
 pub use tempo::ClipTempo;
 pub use warp::{WarpActivation, WarpCache, WarpPcm, WarpRequest, WarpWork};
 
+const MAX_EXACT_FRAME: f64 = (1_u64 << 53) as f64;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClipError {
     #[error("{0}")]
@@ -127,7 +129,7 @@ impl Clip {
     pub fn prepare(
         clip: &Value,
         audio: Arc<Audio>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &TempoMap,
         active: bool,
     ) -> Result<Self, ClipError> {
@@ -144,7 +146,7 @@ impl Clip {
     pub fn prepare_with_clock(
         clip: &Value,
         audio: Arc<Audio>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &ClipTempo,
         active: bool,
     ) -> Result<Self, ClipError> {
@@ -156,7 +158,7 @@ impl Clip {
         clip: &Value,
         audio: Arc<Audio>,
         channels: u16,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &ClipTempo,
         active: bool,
     ) -> Result<Self, ClipError> {
@@ -164,7 +166,7 @@ impl Clip {
             clip,
             ClipAudio::Memory(audio),
             channels,
-            sample_rate,
+            sample_rate.into(),
             tempo,
             active,
             None,
@@ -176,7 +178,7 @@ impl Clip {
         clip: &Value,
         (source, pages): (Arc<DiskAudio>, Option<Arc<ClipPages>>),
         channels: u16,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &ClipTempo,
         active: bool,
         deferred: Option<&mut dyn FnMut(WarpRequest) -> Result<Option<WarpCache>, ClipError>>,
@@ -192,7 +194,7 @@ impl Clip {
             clip,
             ClipAudio::Disk { source, pages },
             channels,
-            sample_rate,
+            sample_rate.into(),
             tempo,
             active,
             deferred,
@@ -203,7 +205,7 @@ impl Clip {
     pub fn validate_streamed_loop(
         clip: &Value,
         source: Arc<DiskAudio>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &ClipTempo,
         active: bool,
     ) -> Result<(), ClipError> {
@@ -215,7 +217,7 @@ impl Clip {
                 pages: None,
             },
             channels,
-            sample_rate,
+            sample_rate.into(),
             tempo,
             active,
             None,
@@ -228,7 +230,7 @@ impl Clip {
         clip: &Value,
         audio: Arc<Audio>,
         channels: u16,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &ClipTempo,
         active: bool,
         deferred: &mut dyn FnMut(WarpRequest) -> Result<Option<WarpCache>, ClipError>,
@@ -237,7 +239,7 @@ impl Clip {
             clip,
             ClipAudio::Memory(audio),
             channels,
-            sample_rate,
+            sample_rate.into(),
             tempo,
             active,
             Some(deferred),
@@ -248,12 +250,15 @@ impl Clip {
         clip: &Value,
         audio: ClipAudio,
         channels: u16,
-        sample_rate: u32,
+        rate: f64,
         tempo: &ClipTempo,
         active: bool,
         deferred: Option<&mut dyn FnMut(WarpRequest) -> Result<Option<WarpCache>, ClipError>>,
     ) -> Result<Self, ClipError> {
-        if !clip.is_object() || sample_rate == 0 || audio.sample_rate() == 0 {
+        if !clip.is_object()
+            || !(f64::MIN_POSITIVE..=f64::from(u32::MAX)).contains(&rate)
+            || audio.sample_rate() == 0
+        {
             return Err(invalid("expected a clip object and positive sample rates"));
         }
         if !matches!(channels, 1 | 2) {
@@ -272,7 +277,6 @@ impl Clip {
         };
         let gain = sample_value(clip, "gain", 1.0)?;
         let start_beat = finite(clip, "startBeat", 0.0)?;
-        let rate = f64::from(sample_rate);
         let retained = if active {
             Retained::prepare(&clip["retainedTiming"])?
         } else {
@@ -321,7 +325,7 @@ impl Clip {
                             (!looped).then_some(timing.warp_source).flatten(),
                         )
                     }),
-                sample_rate,
+                rate,
                 source_offset..source_offset + source_length as f64,
                 (audio.warp_source(), channels),
                 reversed,
@@ -464,13 +468,27 @@ impl Clip {
 
     /// Source pages needed for a timeline range, including the interpolation successor.
     pub fn stream_window(&self, block: Range<u64>) -> Option<(&ClipPages, PageWindow)> {
+        self.stream_window_on_grid(block, 0.0)
+    }
+
+    /// Source pages for a render span starting at an exact song-frame coordinate.
+    pub fn stream_window_at(&self, origin: f64, frames: usize) -> Option<(&ClipPages, PageWindow)> {
+        let (block, phase) = sample_grid(origin, frames)?;
+        self.stream_window_on_grid(block, phase)
+    }
+
+    fn stream_window_on_grid(
+        &self,
+        block: Range<u64>,
+        phase: f64,
+    ) -> Option<(&ClipPages, PageWindow)> {
         let ClipAudio::Disk {
             pages: Some(pages), ..
         } = &self.audio
         else {
             return None;
         };
-        let (frames, reverse) = self.stream_source_range(block, pages.frames())?;
+        let (frames, reverse) = self.stream_source_range(block, phase, pages.frames())?;
         Some((
             pages,
             PageWindow {
@@ -481,7 +499,12 @@ impl Clip {
         ))
     }
 
-    fn stream_source_range(&self, block: Range<u64>, total: usize) -> Option<(Range<usize>, bool)> {
+    fn stream_source_range(
+        &self,
+        block: Range<u64>,
+        phase: f64,
+        total: usize,
+    ) -> Option<(Range<usize>, bool)> {
         let Playback::Varispeed {
             start,
             source_offset,
@@ -492,13 +515,21 @@ impl Clip {
         else {
             return None;
         };
-        let begin = self.range.start.max(block.start);
-        let end = self.range.end.min(block.end);
+        let range = self.playback_range(phase);
+        let begin = range.start.max(block.start);
+        let end = range.end.min(block.end);
         if !self.active || end <= begin || total == 0 {
             return None;
         }
-        let coordinate =
-            |frame: u64| source_coordinate(frame as f64, start, ratio, source_offset, reverse_from);
+        let coordinate = |frame: u64| {
+            source_coordinate(
+                frame as f64 + phase,
+                start,
+                ratio,
+                source_offset,
+                reverse_from,
+            )
+        };
         let left = coordinate(begin);
         let right = coordinate(end - 1);
         let first = (left.min(right) as usize).min(total - 1);
@@ -539,11 +570,22 @@ impl Clip {
     /// Add this clip to an existing block. The output slice starts at
     /// `block.start` and mixing stops at its length or `block.end`, whichever comes first.
     pub fn mix(&self, output: &mut [[f32; 2]], block: Range<u64>) {
-        let _ = self.mix_with_disk(output, block, 0., |output, block, _, pages| {
-            if let Some((_, window)) = self.stream_window(block.clone()) {
+        self.mix_with_pages(output, block, 0.0);
+    }
+
+    /// Mix a render span whose first sample is at an exact song-frame coordinate.
+    pub fn mix_at(&self, output: &mut [[f32; 2]], origin: f64) {
+        if let Some((block, phase)) = sample_grid(origin, output.len()) {
+            self.mix_with_pages(output, block, phase);
+        }
+    }
+
+    fn mix_with_pages(&self, output: &mut [[f32; 2]], block: Range<u64>, phase: f64) {
+        let _ = self.mix_with_disk(output, block, phase, |output, block, _, pages| {
+            if let Some((_, window)) = self.stream_window_on_grid(block.clone(), phase) {
                 pages.request(window, false);
             }
-            self.mix_varispeed(output, block.start as f64, |source| {
+            self.mix_varispeed(output, block.start as f64 + phase, |source| {
                 pages.interpolate(source)
             });
             Ok(())
@@ -561,12 +603,12 @@ impl Clip {
         }
         let first = origin.round() as u64;
         let range = first..first.saturating_add(output.len() as u64);
-        self.mix_with_disk(
-            output,
-            range,
-            origin - first as f64,
-            |_, _, _, _| unreachable!(),
-        )
+        let phase = if matches!(self.playback, Playback::Warp(_)) {
+            0.0
+        } else {
+            origin - first as f64
+        };
+        self.mix_with_disk(output, range, phase, |_, _, _, _| unreachable!())
     }
 
     /// Worker-only dry render. Read the bounded source window without changing the live cache.
@@ -577,7 +619,8 @@ impl Clip {
         scratch: &mut Vec<[f32; 2]>,
     ) -> Result<(), ClipError> {
         self.mix_with_disk(output, block, 0., |output, block, source, _| {
-            let Some((frames, _)) = self.stream_source_range(block.clone(), source.frames) else {
+            let Some((frames, _)) = self.stream_source_range(block.clone(), 0.0, source.frames)
+            else {
                 return Ok(());
             };
             scratch.resize(frames.len(), [0.0; 2]);
@@ -600,6 +643,19 @@ impl Clip {
         })
     }
 
+    fn playback_range(&self, phase: f64) -> Range<u64> {
+        if phase == 0.0 {
+            return self.range.clone();
+        }
+        let extent = match &self.playback {
+            Playback::Varispeed { start, length, .. } => *start..*start + *length,
+            Playback::Loop(looped) => looped.frame_extent(),
+            // The warp cache uses the nearest integer sample on the prepared clock.
+            Playback::Warp(_) => return self.range.clone(),
+        };
+        (extent.start - phase).ceil() as u64..(extent.end - phase).ceil() as u64
+    }
+
     fn mix_with_disk(
         &self,
         output: &mut [[f32; 2]],
@@ -607,17 +663,7 @@ impl Clip {
         phase: f64,
         disk: impl FnOnce(&mut [[f32; 2]], Range<u64>, &DiskAudio, &ClipPages) -> Result<(), ClipError>,
     ) -> Result<(), ClipError> {
-        // Cached warp samples remain indexed on the integer clock.
-        let range = if phase == 0. || matches!(self.playback, Playback::Warp(_)) {
-            self.range.clone()
-        } else {
-            let extent = match &self.playback {
-                Playback::Varispeed { start, length, .. } => *start..*start + *length,
-                Playback::Loop(looped) => looped.frame_extent(),
-                Playback::Warp(_) => unreachable!(),
-            };
-            (extent.start - phase).ceil() as u64..(extent.end - phase).ceil() as u64
-        };
+        let range = self.playback_range(phase);
         let start = range.start.max(block.start);
         let end = range
             .end
@@ -663,10 +709,11 @@ impl Clip {
             }
             Playback::Warp(warp) => {
                 let cache = warp.ready_cache();
+                let shape_start = start as f64 + phase;
                 for (i, output) in output.iter_mut().enumerate() {
                     let frame = start + i as u64;
                     let sample = warp.sample(self.audio.memory(), frame, cache);
-                    let shaped = self.apply_shape(sample, frame as f64);
+                    let shaped = self.apply_shape(sample, shape_start + i as f64);
                     output[0] += shaped[0] * self.gain;
                     output[1] += shaped[1] * self.gain;
                 }
@@ -796,8 +843,18 @@ fn invalid(message: impl Into<String>) -> ClipError {
     ClipError::Invalid(message.into())
 }
 
+fn sample_grid(origin: f64, frames: usize) -> Option<(Range<u64>, f64)> {
+    if !(0.0..MAX_EXACT_FRAME).contains(&origin) {
+        return None;
+    }
+    let first = origin.round() as u64;
+    Some((
+        first..first.saturating_add(frames as u64),
+        origin - first as f64,
+    ))
+}
+
 fn validate_frame(frame: f64) -> Result<(), ClipError> {
-    const MAX_EXACT_FRAME: f64 = (1_u64 << 53) as f64;
     if frame.is_finite() && frame.abs() < MAX_EXACT_FRAME {
         Ok(())
     } else {

@@ -586,16 +586,18 @@ mod tests {
         let cache = root.join("sample-index-v1.json");
         fs::write(&cache, b"partial").unwrap();
         let missing = root.join("missing.wav");
-        let mut entries = vec![
+        let entries = vec![
             Entry::new(file.clone(), String::new()),
             Entry::new(missing, String::new()),
         ];
         #[cfg(unix)]
-        {
+        let entries = {
+            let mut entries = entries;
             let link = root.join("redirect.wav");
             std::os::unix::fs::symlink(&file, &link).unwrap();
             entries.push(Entry::new(link, String::new()));
-        }
+            entries
+        };
         let mut idx = Index::default();
         let ctx = Context::default();
         idx.reset();

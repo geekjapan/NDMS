@@ -34,7 +34,7 @@ fn scanner_enumerates_and_probes_the_explicit_stock_component() {
 
     let info = probe(worker, STOCK, TIMEOUT).unwrap();
     assert_eq!(info.descriptor, catalog[0]);
-    assert_eq!(info.sample_rate, RATE);
+    assert_eq!(info.sample_rate, f64::from(RATE));
     assert!(
         info.parameters
             .iter()
@@ -48,7 +48,7 @@ fn metadata_matches_nota_before_applying_the_render_sample_rate() {
     let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
     for rate in [44_100, 48_000, 96_000] {
         let mut host = PluginHost::open(worker, STOCK, rate, TIMEOUT).unwrap();
-        assert_eq!(host.info().sample_rate, rate);
+        assert_eq!(host.info().sample_rate, f64::from(rate));
         let cutoff = host
             .info()
             .parameters

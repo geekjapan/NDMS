@@ -173,15 +173,22 @@ impl AudioRack {
         }
     }
 
-    pub fn prepare(state: &RackState, spec: PrepareSpec) -> Result<Self, RackError> {
+    pub fn prepare(
+        state: &RackState,
+        spec: PrepareSpec<impl Into<f64>>,
+    ) -> Result<Self, RackError> {
         Self::prepare_with_hosted(state, spec, HostedEffects::new())
     }
 
     pub fn prepare_with_hosted(
         state: &RackState,
-        spec: PrepareSpec,
+        spec: PrepareSpec<impl Into<f64>>,
         mut hosts: HostedEffects,
     ) -> Result<Self, RackError> {
+        let spec = PrepareSpec {
+            sample_rate: spec.sample_rate.into(),
+            max_block: spec.max_block,
+        };
         let resolved;
         let state = if state.mappings.is_empty() {
             state
@@ -200,10 +207,13 @@ impl AudioRack {
 
     fn prepare_applied(
         state: &RackState,
-        spec: PrepareSpec,
+        spec: PrepareSpec<f64>,
         hosts: &mut HostedEffects,
     ) -> Result<Self, RackError> {
-        if state.kind != RackKind::Audio || spec.sample_rate == 0 || spec.max_block == 0 {
+        if state.kind != RackKind::Audio
+            || !crate::valid_processing_rate(spec.sample_rate)
+            || spec.max_block == 0
+        {
             return Err(RackError::Invalid(
                 "audio rack kind or render specification",
             ));
@@ -310,7 +320,7 @@ impl AudioRack {
             latency,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
             readback: None,
-            sample_rate: f64::from(spec.sample_rate),
+            sample_rate: spec.sample_rate,
         })
     }
 
@@ -489,7 +499,7 @@ impl AudioChild {
 
     pub(crate) fn prepare_hosted(
         child: &Child,
-        spec: PrepareSpec,
+        spec: PrepareSpec<f64>,
         hosts: &mut HostedEffects,
         address: HostedEffectAddress,
     ) -> Result<Self, RackError> {
@@ -499,7 +509,7 @@ impl AudioChild {
         Self::prepare(child, spec)
     }
 
-    pub(crate) fn prepare(child: &Child, spec: PrepareSpec) -> Result<Self, RackError> {
+    pub(crate) fn prepare(child: &Child, spec: PrepareSpec<f64>) -> Result<Self, RackError> {
         if child.kind == 5 || child.payload.rack().is_some() {
             return Err(RackError::Unsupported("rack in an effect chain"));
         }

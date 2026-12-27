@@ -220,7 +220,7 @@ impl Pendulum {
         _doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut params = PARAMETERS.map(|parameter| parameter.default);
         if let Some(bytes) = state {
@@ -254,7 +254,6 @@ impl Pendulum {
             scale,
             reset,
         ] = params;
-        let sample_rate = f64::from(sample_rate);
         let cents = f64::from(detune) * 14.0;
         let scale_masks = [0x0FFF, 2741, 1453, 1709, 1717, 1193];
         Ok(Self {

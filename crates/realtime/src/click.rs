@@ -181,7 +181,7 @@ impl Audio {
         let rate = renderer.sample_rate();
         let (destination, gain) = renderer.click_output();
         let sounds = renderer.click_sounds();
-        let phase_step = pattern.bpm / (60.0 * f64::from(rate) * pattern.beats_per_bar);
+        let phase_step = pattern.bpm / (60.0 * rate * pattern.beats_per_bar);
         for (index, frame) in main.iter_mut().enumerate() {
             let step =
                 ((self.phase * f64::from(pattern.pulses) + 1e-9) as u32).min(pattern.pulses - 1);

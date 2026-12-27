@@ -141,18 +141,21 @@ struct Producer {
 }
 
 impl ExternalMidiOutput for Producer {
-    fn submit(&mut self, events: &[MidiEvent], rate: u32) {
+    fn submit(&mut self, events: &[MidiEvent], rate: f64) {
         self.submit_at(events, rate, 0, ExternalMidiLive::default());
     }
 
     fn submit_at(
         &mut self,
         events: &[MidiEvent],
-        rate: u32,
+        rate: f64,
         start: u64,
         live: ExternalMidiLive<'_>,
     ) {
-        if events.is_empty() || rate == 0 || self.route.status.load(Relaxed) != 1 {
+        if events.is_empty()
+            || !(rate > 0.0 && rate <= f64::from(u32::MAX))
+            || self.route.status.load(Relaxed) != 1
+        {
             return;
         }
         let epoch = self.route.epoch.load(Acquire);
@@ -164,9 +167,7 @@ impl ExternalMidiOutput for Producer {
                 Some(RenderTime::Sample { clock, origin }) => {
                     *origin + Duration::from_nanos(clock.due(start.saturating_add(offset), rate))
                 }
-                None => {
-                    now.unwrap() + Duration::from_nanos(offset * 1_000_000_000 / u64::from(rate))
-                }
+                None => now.unwrap() + ExternalMidiClock::event_delay(event.frame_offset, rate),
             };
             let payload = if event.kind == MidiEventKind::AllNotesOff {
                 Payload::Flush
@@ -990,6 +991,33 @@ mod tests {
     }
 
     #[test]
+    fn unbound_output_schedules_fractional_delays_from_one_origin() {
+        let route = Arc::new(Route::new("synthetic", "", "", 4));
+        route.status.store(1, Relaxed);
+        let mut sender = producer(Arc::clone(&route));
+        let event = note(MidiEventKind::NoteOn {
+            note_id: 1,
+            pitch: 60,
+            velocity: 1.0,
+        });
+        sender.submit(&[event], f64::NAN);
+        assert!(route.queue.pop().is_none());
+        sender.submit(
+            &[
+                event,
+                MidiEvent {
+                    frame_offset: 48_000,
+                    ..event
+                },
+            ],
+            48_000.5,
+        );
+        let first = route.queue.pop().unwrap();
+        let second = route.queue.pop().unwrap();
+        assert_eq!(second.due - first.due, Duration::from_nanos(999_989_583));
+    }
+
+    #[test]
     fn external_midi_abi_reports_full_renderer_ring_without_a_device() {
         let engine = nota_engine_create();
         let track = access(engine, 0, 0, |engine| {
@@ -1035,9 +1063,9 @@ mod tests {
             });
             assert_eq!(sent, [0x2092_3c5b]);
             let mut sender = producer(Arc::clone(&route));
-            sender.submit(&[key; CAPACITY], 48_000);
+            sender.submit(&[key; CAPACITY], 48_000.0);
             assert_eq!(route.queue.len(), CAPACITY);
-            sender.submit(&[key; 5], 48_000);
+            sender.submit(&[key; 5], 48_000.0);
             track
         });
         assert!(track > 0);
@@ -1061,11 +1089,11 @@ mod tests {
             pitch: 61,
             velocity: 0,
         });
-        sender.submit(&[on; CAPACITY], 48_000);
-        sender.submit(&[off], 48_000);
+        sender.submit(&[on; CAPACITY], 48_000.0);
+        sender.submit(&[off], 48_000.0);
         assert_eq!(route.dropped.load(Relaxed), 1);
         assert!(route.emergency_release.load(Acquire));
-        sender.submit(&[on], 48_000);
+        sender.submit(&[on], 48_000.0);
         assert_eq!(route.dropped.load(Relaxed), 2);
         assert_eq!(route.queue.pop().unwrap().epoch, 0);
     }
@@ -1095,7 +1123,7 @@ mod tests {
                     channel: 0,
                     kind,
                 }],
-                48_000,
+                48_000.0,
             );
         }
         let mut sent = Vec::new();
@@ -1151,7 +1179,7 @@ mod tests {
                     pitch,
                     velocity: ndms_midi::normalized_velocity(100),
                 })],
-                48_000,
+                48_000.0,
             );
             if pitch == 64 {
                 present.set(false);

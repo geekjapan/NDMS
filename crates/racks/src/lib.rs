@@ -29,6 +29,10 @@ pub use state::{
 
 const MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
 
+fn valid_processing_rate(rate: f64) -> bool {
+    (0.5..=f64::from(u32::MAX)).contains(&rate)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RackError {
     #[error("invalid rack: {0}")]

@@ -106,7 +106,7 @@ impl CustomPrograms {
         doc: &ProjectDocument,
         row: &Value,
         kind: Kind,
-        rate: u32,
+        rate: f64,
         max_block: usize,
     ) -> Result<Option<CustomDevice>, CustomError> {
         let Some(id) = row[INSTANCE_FIELD].as_u64() else {
@@ -291,7 +291,7 @@ impl CustomTelemetry {
 
 pub struct CustomDevice {
     runtime: Instance,
-    rate: u32,
+    rate: f64,
     telemetry: Arc<CustomTelemetry>,
     seen_reset: u64,
     tap_cursors: [u64; TAPS],
@@ -348,7 +348,7 @@ impl CustomDevice {
     ) {
         self.last_error = result.is_err();
         let ratio = if frames > 0 && result.is_ok() {
-            (started.elapsed().as_secs_f64() * f64::from(self.rate) / frames as f64) as f32
+            (started.elapsed().as_secs_f64() * self.rate / frames as f64) as f32
         } else {
             0.0
         };

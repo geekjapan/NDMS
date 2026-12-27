@@ -10,7 +10,7 @@ mod kernel;
 use std::sync::Arc;
 
 use super::{Ring, Sleep, exp_map, finite, index, normalized, silent, tanh_precise};
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 const CHUNK: usize = 64;
 const EMPTY_STATE: &[u8] = b"CHMB\x01\x00\x00\x00\x00\x00\x00\x00";
@@ -128,10 +128,10 @@ const DIVISIONS: [f64; 13] = [
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let params = normalized(state, DEFAULTS)?;
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     let user_ir = ir::decode(state.bytes)?;
     let choice = (params[6] * 16.0).round() as usize;
     let show = if choice < 16 {

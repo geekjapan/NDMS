@@ -330,7 +330,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn new(params: [f32; PARAMETERS.len()], sample_rate: u32) -> Self {
+    fn new(params: [f32; PARAMETERS.len()], sample_rate: f64) -> Self {
         let [
             volume,
             pan,
@@ -367,7 +367,7 @@ impl Settings {
             rcurve,
             env_exp,
         ] = params;
-        let sr = f64::from(sample_rate);
+        let sr = sample_rate;
         let exp = if env_exp >= 0.5 { 0.6 } else { 0.0 };
         let glide_sec = exp_map(glide, 0.001, 2.0);
         Self {
@@ -442,7 +442,7 @@ impl Mosaic {
         doc: &ProjectDocument,
         instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut params = PARAMETERS.map(|parameter| parameter.default);
         let program = if let Some(state) = state {

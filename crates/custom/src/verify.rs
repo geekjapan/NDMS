@@ -85,12 +85,12 @@ pub(crate) fn verify(image: &mut Image) -> Result<(), Error> {
             return Err(Error::Format("buffer channels or length"));
         }
         if !buffer.initial.is_empty()
-            && (!buffer.table || buffer.initial.len() != buffer.length(48_000)? * buffer.channels)
+            && (!buffer.table || buffer.initial.len() != buffer.length(48_000.0)? * buffer.channels)
         {
             return Err(Error::Format("table initial values"));
         }
     }
-    memory(image, 48_000)?;
+    memory(image, 48_000.0)?;
 
     if (image.kind == Kind::Audio && image.entry(Role::Process).is_none())
         || (image.kind == Kind::Instrument && image.entry(Role::VoiceProcess).is_none())
@@ -151,14 +151,14 @@ pub(crate) fn verify(image: &mut Image) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn memory(image: &Image, rate: u32) -> Result<usize, Error> {
+pub(crate) fn memory(image: &Image, rate: f64) -> Result<usize, Error> {
     let state = (image.device_state.len()
         + image.site_slots
         + (image.voice_state.len() + image.site_slots) * image.voices)
         * size_of::<f64>();
     let bytes = image.buffers.iter().try_fold(state, |total, buffer| {
         Ok::<_, Error>(
-            total + buffer.length(rate.max(48_000))? * buffer.channels * size_of::<f32>(),
+            total + buffer.length(rate.max(48_000.0))? * buffer.channels * size_of::<f32>(),
         )
     })?;
     if bytes > MAX_STATE_BYTES {

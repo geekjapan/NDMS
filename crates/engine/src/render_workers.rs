@@ -69,7 +69,7 @@ impl RenderWorkers {
             self.device_schedule = DeviceSchedule::default();
             return renderer.process_offline_observed(main, cue, meter, session);
         }
-        let period = main.len() as f64 / f64::from(renderer.sample_rate());
+        let period = main.len() as f64 / renderer.sample_rate();
         if self.device_schedule.use_helpers(period) {
             return self.process_offline_observed(renderer, main, cue, meter, session);
         }

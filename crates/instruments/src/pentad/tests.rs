@@ -70,7 +70,7 @@ fn pentad_matches_nota_presets_across_rates() {
     .into_iter()
     .enumerate()
     {
-        let rate = if index == 3 { 96_000 } else { 48_000 };
+        let rate = if index == 3 { 96_000.0 } else { 48_000.0 };
         let mut synth = Pentad::prepare(&doc, &Value::Null, Some(state), rate).unwrap();
         if index == 3 {
             synth.set_transport(3.125, 48_000.0, true);
@@ -96,17 +96,17 @@ fn pentad_legacy_parameter_bounds_block_size_and_reset() {
     let doc = ProjectDocument::new();
     let factory = include_bytes!("reference/pentad0.bin");
     let make = |state: Option<&[u8]>, rate| Pentad::prepare(&doc, &Value::Null, state, rate);
-    let mut a = make(Some(&factory[..76 * 4]), 48_000).unwrap();
-    let mut b = make(None, 48_000).unwrap();
+    let mut a = make(Some(&factory[..76 * 4]), 48_000.0).unwrap();
+    let mut b = make(None, 48_000.0).unwrap();
     let expected = capture(&mut a, 21);
     assert_eq!(expected, capture(&mut b, 1024));
     b.reset();
     assert_eq!(expected, capture(&mut b, 64));
-    assert!(make(Some(&[0]), 48_000).is_err());
-    assert!(make(Some(&f32::INFINITY.to_le_bytes()), 48_000).is_err());
+    assert!(make(Some(&[0]), 48_000.0).is_err());
+    assert!(make(Some(&f32::INFINITY.to_le_bytes()), 48_000.0).is_err());
     let mut extreme = make(
         Some(&1.5_f32.to_le_bytes().repeat(PARAMETERS.len())),
-        192_000,
+        192_000.0,
     )
     .unwrap();
     assert_eq!(extreme.parameter(Param::Tune), 1.0);
@@ -125,7 +125,7 @@ fn pentad_poly_allocation_sustain_and_transport_jump() {
     params[Param::Alloc as usize] = 1.0;
     let params = params.map(f32::to_le_bytes);
     let mut synth =
-        Pentad::prepare(&doc, &Value::Null, Some(params.as_flattened()), 48_000).unwrap();
+        Pentad::prepare(&doc, &Value::Null, Some(params.as_flattened()), 48_000.0).unwrap();
     let pedal = |value| {
         event(MidiEventKind::ControlChange {
             controller: 64,

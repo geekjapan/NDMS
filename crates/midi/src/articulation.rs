@@ -335,6 +335,7 @@ impl State {
         }
         self.releases.push(Scheduled {
             frame,
+            sample: f64::NAN,
             event,
             order: self.releases.len(),
             articulation: Event::None,
@@ -557,6 +558,7 @@ fn active_key(spans: &[KeySpan], frame: u64) -> Option<MidiEvent> {
 pub fn articulation_buffer_check() -> bool {
     let frame = 0;
     let output = |order, kind, articulation| Scheduled {
+        sample: f64::NAN,
         event: MidiEvent {
             frame_offset: 0,
             track: 0,
@@ -600,6 +602,7 @@ pub fn articulation_pending_check() -> bool {
     let mut entries = Vec::with_capacity(1024);
     entries.push(Scheduled {
         frame: 0,
+        sample: f64::NAN,
         order: 0,
         articulation: Event::Trigger { momentary: false },
         event: MidiEvent {
@@ -613,6 +616,7 @@ pub fn articulation_pending_check() -> bool {
     for index in 0..=PENDING_SWITCHES_PER_TRACK {
         entries.push(Scheduled {
             frame: 0,
+            sample: f64::NAN,
             order: index + 1,
             articulation: Event::Action { hold: 960 },
             event: MidiEvent {
@@ -669,6 +673,7 @@ mod tests {
         let mut entries = Vec::with_capacity(1024);
         entries.push(Scheduled {
             frame: 0,
+            sample: f64::NAN,
             event: MidiEvent {
                 frame_offset: 0,
                 track: 0,
@@ -687,6 +692,7 @@ mod tests {
             });
             entries.push(Scheduled {
                 frame: 0,
+                sample: f64::NAN,
                 event: MidiEvent {
                     kind,
                     frame_offset: 0,

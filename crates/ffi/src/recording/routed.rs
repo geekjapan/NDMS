@@ -129,7 +129,7 @@ fn capture_frame(
             continue;
         };
         let beat = if playing {
-            engine.beat_at_seconds(captured.frame as f64 / f64::from(engine.sample_rate()))
+            engine.beat_at_seconds(captured.frame as f64 / engine.sample_rate())
         } else {
             crate::transport::record_position(engine)
         };

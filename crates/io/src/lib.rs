@@ -113,7 +113,7 @@ pub enum IoError {
         "renderer was prepared at {renderer_rate} Hz; the selected output uses {output_rate} Hz"
     )]
     RendererRateMismatch {
-        renderer_rate: u32,
+        renderer_rate: f64,
         output_rate: u32,
     },
     #[error("audio {operation} failed: {detail}")]
@@ -679,8 +679,8 @@ pub fn xrun_counter_selftest() -> bool {
     counters.xruns.load(Relaxed) == 1
 }
 
-fn verify_renderer_rate(output_rate: u32, renderer_rate: u32) -> Result<(), IoError> {
-    if renderer_rate != output_rate {
+fn verify_renderer_rate(output_rate: u32, renderer_rate: f64) -> Result<(), IoError> {
+    if renderer_rate != f64::from(output_rate) {
         return Err(IoError::RendererRateMismatch {
             renderer_rate,
             output_rate,
@@ -983,7 +983,7 @@ mod tests {
         assert!(matches!(
             verify_renderer_rate(48_000, renderer.sample_rate()),
             Err(IoError::RendererRateMismatch {
-                renderer_rate: 44_100,
+                renderer_rate: 44_100.0,
                 output_rate: 48_000
             })
         ));
@@ -1090,7 +1090,7 @@ mod tests {
             assert_eq!(counters.callback_frames.load(Relaxed), frames as u32);
             assert_eq!(counters.callback_count.load(Relaxed), index as u64 + 1);
         }
-        assert_eq!(control.snapshot().sample_rate, 48_000);
+        assert_eq!(control.snapshot().sample_rate, 48_000.0);
     }
 
     #[test]

@@ -5,7 +5,8 @@ mod pitch;
 
 use crate::color::oversample::Oversampler;
 use crate::{
-    DeviceState, EffectError, Frame, MidiKey, MidiNoteKey, PrepareSpec, ProcessContext, Processor,
+    DeviceState, DspPrepareSpec, EffectError, Frame, MidiKey, MidiNoteKey, ProcessContext,
+    Processor,
 };
 use pitch::Pitch;
 use std::f32::consts::FRAC_1_SQRT_2;
@@ -405,6 +406,7 @@ enum Mode {
 struct Shifter {
     p: [f32; 37],
     rate: f64,
+    transport_rate: f64,
     pitch: Pitch,
     mod_oversample: Oversampler,
     drive_oversample: Oversampler,
@@ -433,25 +435,26 @@ struct Shifter {
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
     let p = state
         .parameters(DEFAULTS)?
         .map(|value| value.clamp(0.0, 1.0));
-    if spec.sample_rate > 384_000 {
+    if spec.sample_rate > 384_000.0 {
         return Err(EffectError::Unsupported(
             "Shifter sample rate above 384 kHz".into(),
         ));
     }
-    let rate = if spec.sample_rate < 8_000 {
-        48_000.0
+    let rate = if spec.sample_rate >= 8_000.0 {
+        spec.sample_rate
     } else {
-        f64::from(spec.sample_rate)
+        48_000.0
     };
     let mut effect = Shifter {
         p,
         rate,
+        transport_rate: spec.sample_rate,
         pitch: Pitch::new(rate),
         echo: Echo::new(rate),
         mod_oversample: Oversampler::default(),
@@ -551,9 +554,9 @@ impl Processor for Shifter {
             self.tone_hz = frequency;
         }
         let spb = if context.bpm > 1.0 {
-            self.rate * 60.0 / context.bpm
+            self.transport_rate * 60.0 / context.bpm
         } else {
-            self.rate * 0.5
+            self.transport_rate * 0.5
         };
         let target_delay = if p[8] >= 0.5 {
             (spb * beats(p[10])) as f32

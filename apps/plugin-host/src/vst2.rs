@@ -251,14 +251,20 @@ pub struct Vst2Unit {
 }
 
 impl Vst2Unit {
-    pub fn open(path: &Path, id: PluginId, sample_rate: u32) -> Result<Self, PluginError> {
+    pub fn open(path: &Path, id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
         let PluginId::Vst2(expected) = id else {
             return Err(PluginError::UnsupportedId(id.to_string()));
         };
-        if !(8_000..=192_000).contains(&sample_rate) {
+        if !(8_000.0..=192_000.0).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
         }
-        let mut plugin = Effect::load(path, Some(expected), sample_rate)?;
+        if sample_rate.fract() != 0.0 {
+            // audioMasterGetSampleRate returns an integer, even for offline processing.
+            return Err(PluginError::Rejected(
+                "VST2 requires an integer sample rate".into(),
+            ));
+        }
+        let mut plugin = Effect::load(path, Some(expected), sample_rate as u32)?;
         let descriptor = plugin.descriptor()?;
         if descriptor.id != id {
             return Err(PluginError::Rejected(
@@ -632,5 +638,18 @@ impl PluginBackend for Vst2Unit {
     fn close(self: Box<Self>) -> Result<(), PluginError> {
         drop(self);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_rate_is_rejected_before_loading_a_vst2_binary() {
+        assert!(matches!(
+            Vst2Unit::open(Path::new("missing-vst2-fixture"), PluginId::Vst2(1), 48_000.5),
+            Err(PluginError::Rejected(message)) if message == "VST2 requires an integer sample rate"
+        ));
     }
 }

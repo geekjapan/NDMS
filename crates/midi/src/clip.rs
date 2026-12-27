@@ -11,45 +11,70 @@ use crate::{
     MidiEventKind, Scheduled, articulation,
 };
 
+// Beat conversion can place a recorded grid edge a few ULPs before its sample.
+pub(crate) fn snap_sample(sample: f64) -> f64 {
+    let nearest = sample.round();
+    if (sample - nearest).abs() <= (sample.abs() * 4.0 * f64::EPSILON).min(1e-7) {
+        nearest
+    } else {
+        sample
+    }
+}
+
 pub(crate) struct Clock<'a> {
     map: &'a TempoMap,
     rate: f64,
-    frame: u64,
+    anchor_sample: f64,
+    sample_phase: f64,
     beat: f64,
     override_bpm: Option<f64>,
 }
 
 impl<'a> Clock<'a> {
-    pub fn new(map: &'a TempoMap, rate: u32) -> Self {
-        Self::anchored(map, rate, 0, 0.0, None)
+    pub fn new(map: &'a TempoMap, rate: f64) -> Self {
+        Self::anchored(map, rate, 0.0, 0.0, 0.0, None)
     }
 
     pub fn anchored(
         map: &'a TempoMap,
-        rate: u32,
-        frame: u64,
+        rate: f64,
+        anchor_sample: f64,
+        sample_phase: f64,
         beat: f64,
         override_bpm: Option<f64>,
     ) -> Self {
         Self {
             map,
-            rate: f64::from(rate),
-            frame,
+            rate,
+            anchor_sample,
+            sample_phase,
             beat,
             override_bpm,
         }
     }
 
     pub fn frame(&self, beat: f64, offset_ms: f64) -> u64 {
-        let time = self.override_bpm.map_or_else(
+        (self.anchor_sample + (self.time_at(beat) + offset_ms / 1000.0) * self.rate
+            - self.sample_phase)
+            .round() as u64
+    }
+
+    fn sample(&self, beat: f64, offset_ms: f64) -> f64 {
+        snap_sample(
+            self.anchor_sample + self.time_at(beat) * self.rate + self.sample_offset(offset_ms)
+                - self.sample_phase,
+        )
+    }
+
+    fn time_at(&self, beat: f64) -> f64 {
+        self.override_bpm.map_or_else(
             || self.map.seconds_at(beat) - self.map.seconds_at(self.beat),
             |bpm| (beat - self.beat) * (60.0 / bpm),
-        );
-        (self.frame as f64 + (time + offset_ms / 1000.0) * self.rate).round() as u64
+        )
     }
 
     pub fn beat(&self, frame: f64) -> f64 {
-        let elapsed = (frame - self.frame as f64) / self.rate;
+        let elapsed = (frame + self.sample_phase - self.anchor_sample) / self.rate;
         self.override_bpm.map_or_else(
             || {
                 self.map
@@ -83,9 +108,27 @@ impl<'a> Sink<'a> {
         self.put_articulation(frame, event, articulation::Event::None)
     }
 
+    fn put_at_sample(&mut self, sample: f64, event: MidiEvent) -> Result<(), MidiError> {
+        if sample < 0.0 {
+            return Ok(());
+        }
+        let frame = sample.floor() as u64;
+        self.push(frame, sample, event, articulation::Event::None)
+    }
+
     pub fn put_articulation(
         &mut self,
         frame: u64,
+        event: MidiEvent,
+        articulation: articulation::Event,
+    ) -> Result<(), MidiError> {
+        self.push(frame, f64::NAN, event, articulation)
+    }
+
+    fn push(
+        &mut self,
+        frame: u64,
+        sample: f64,
         event: MidiEvent,
         articulation: articulation::Event,
     ) -> Result<(), MidiError> {
@@ -96,6 +139,7 @@ impl<'a> Sink<'a> {
             }
             self.output.push(Scheduled {
                 frame,
+                sample,
                 event,
                 order,
                 articulation,
@@ -391,13 +435,20 @@ impl Clip {
                 if !session {
                     end = end.min(occurrence.end);
                 }
-                let on = clock.frame(on_beat, shift);
-                let on = if session { on.max(first_frame) } else { on };
-                let off = clock
-                    .frame(occurrence.origin + end, shift)
-                    .max(on.saturating_add(1));
-                let chased = chase && on < sink.window.start && off > sink.window.start;
-                let on_event = if chased { sink.window.start } else { on };
+                let on_sample = clock.sample(on_beat, shift);
+                let on_sample = if session {
+                    on_sample.max(clock.sample(start, 0.0))
+                } else {
+                    on_sample
+                };
+                let off_sample = clock
+                    .sample(occurrence.origin + end, shift)
+                    .max(on_sample + 1.0);
+                let on = on_sample.floor() as u64;
+                let off = off_sample.floor() as u64;
+                let window_start = sink.window.start as f64;
+                let chased = chase && on_sample < window_start && off_sample > window_start;
+                let on_event = if chased { window_start } else { on_sample };
                 let scale = if session || self.velocity_points.is_empty() {
                     1.0
                 } else {
@@ -408,7 +459,7 @@ impl Clip {
                     continue;
                 }
                 if let Some(art) = art {
-                    let trigger = clock.frame(on_beat, shift - art.lead);
+                    let trigger = clock.frame(on_beat, shift - art.lead).min(on);
                     let chase_switch = chase
                         && (session || art.momentary)
                         && trigger < sink.window.start
@@ -416,7 +467,7 @@ impl Clip {
                     let trigger = if chase_switch {
                         sink.window.start
                     } else if session {
-                        trigger.max(first_frame)
+                        trigger.max(first_frame.min(on))
                     } else {
                         trigger
                     };
@@ -433,7 +484,7 @@ impl Clip {
                         sink,
                     )?;
                 }
-                sink.put(
+                sink.put_at_sample(
                     on_event,
                     dest.event(
                         note.channel,
@@ -444,8 +495,8 @@ impl Clip {
                         },
                     ),
                 )?;
-                sink.put(
-                    off,
+                sink.put_at_sample(
+                    off_sample,
                     dest.event(
                         note.channel,
                         MidiEventKind::NoteOff {
@@ -478,7 +529,7 @@ impl Clip {
                         end: off,
                         chase: chased,
                     };
-                    curve.emit_expression(points, |value| {
+                    curve.emit_expression(points, on_event, |value| {
                         dest.event(
                             note.channel,
                             MidiEventKind::Expression {
@@ -538,6 +589,7 @@ impl CurveWindow<'_, '_, '_> {
     fn emit_expression(
         &mut self,
         points: &[Point],
+        entry_sample: f64,
         event: impl Fn(f32) -> MidiEvent,
     ) -> Result<(), MidiError> {
         const STEP: u64 = 64;
@@ -554,7 +606,8 @@ impl CurveWindow<'_, '_, '_> {
         };
         let entry = start == self.start || self.chase;
         if entry {
-            self.sink.put(start, sample(start))?;
+            self.sink
+                .put_at_sample(entry_sample.max(0.0), sample(start))?;
         }
         if points.len() > 1 {
             // Sample the curve on the render grid so its authored point density does not affect playback.

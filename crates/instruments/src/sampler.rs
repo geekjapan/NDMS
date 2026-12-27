@@ -327,7 +327,7 @@ impl Sampler {
         doc: &ProjectDocument,
         instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let sampler = &instrument["sampler"];
         if !sampler.is_null() && !sampler.is_object() {
@@ -345,14 +345,13 @@ impl Sampler {
         sampler: &Value,
         sample: Option<Arc<Audio>>,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let root = optional(sampler, "rootNote", Value::as_i64)?
             .unwrap_or(60)
             .clamp(0, 127) as f64;
         let (program, values) = read_program(sampler, state, sample.is_some())?;
         let params = Params::read(values);
-        let sample_rate = f64::from(sample_rate);
         let frames = sample.as_ref().map_or(0, |audio| audio.frames.len()) as f64;
         let start = f64::from(params.start) * frames;
         let mut end = f64::from(params.end) * frames;
@@ -411,6 +410,12 @@ impl Sampler {
         let stretch = if program.playback == Playback::Repitch {
             None
         } else {
+            // The stretch provider only accepts this range of source frames per output frame.
+            if sample.as_ref().is_some_and(|audio| {
+                !(0.001..=1000.0).contains(&(f64::from(audio.sample_rate) / sample_rate))
+            }) {
+                return Err(InstrumentError::Unsupported("sampler stretch source step"));
+            }
             // Window geometry matches SamplerStretch.cpp at Nota ea4778c2.
             let (window, hop) = [
                 (2048.0 / 48000.0, 512.0 / 48000.0),

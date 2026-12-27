@@ -8,8 +8,8 @@ pub use wav::{DiskAudio, WavReader};
 
 /// Audio frames in left/right order. A decoded mono sample fills both channels.
 #[derive(Clone, Debug)]
-pub struct Audio {
-    pub sample_rate: u32,
+pub struct Audio<Rate = u32> {
+    pub sample_rate: Rate,
     pub frames: Vec<[f32; 2]>,
 }
 

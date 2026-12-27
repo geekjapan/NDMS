@@ -104,8 +104,8 @@ pub struct ProcessContext<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct PrepareSpec {
-    pub sample_rate: u32,
+pub struct PrepareSpec<Rate = u32> {
+    pub sample_rate: Rate,
     pub max_block: usize,
 }
 
@@ -312,7 +312,9 @@ pub fn builtin_is_supported(kind: u32) -> bool {
     builtin_id(kind).and_then(factory).is_some()
 }
 
-type Factory = fn(&str, &DeviceState<'_>, PrepareSpec) -> Result<Box<dyn Processor>, EffectError>;
+type DspPrepareSpec = PrepareSpec<f64>;
+type Factory =
+    fn(&str, &DeviceState<'_>, DspPrepareSpec) -> Result<Box<dyn Processor>, EffectError>;
 
 fn factory(id: &str) -> Option<Factory> {
     Some(match id {
@@ -333,7 +335,7 @@ fn factory(id: &str) -> Option<Factory> {
 pub struct Effect {
     id: Option<&'static str>,
     processor: Option<Box<dyn Processor>>,
-    sample_rate: u32,
+    sample_rate: f64,
     observation: Option<observation::Observation>,
     actions: Option<ActionQueue>,
 }
@@ -351,7 +353,7 @@ impl std::fmt::Debug for Effect {
 impl Effect {
     pub fn prepare(
         device: &Value,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
     ) -> Result<Self, EffectError> {
         Self::prepare_with_state(device, None, sample_rate, max_block)
@@ -360,12 +362,15 @@ impl Effect {
     pub fn prepare_with_state(
         device: &Value,
         bytes: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         max_block: usize,
     ) -> Result<Self, EffectError> {
-        if sample_rate == 0 || max_block == 0 {
+        let sample_rate = sample_rate.into();
+        if !(f64::from(f32::MIN_POSITIVE)..=f64::from(u32::MAX)).contains(&sample_rate)
+            || max_block == 0
+        {
             return Err(EffectError::Invalid(
-                "sample rate or maximum block is zero".into(),
+                "sample rate is outside the supported DSP range or maximum block is zero".into(),
             ));
         }
         if !device.is_object() {
@@ -416,8 +421,28 @@ impl Effect {
         id: &str,
         device: &Value,
         bytes: Option<&[u8]>,
-        spec: PrepareSpec,
+        spec: DspPrepareSpec,
     ) -> Result<Box<dyn Processor>, EffectError> {
+        if spec.sample_rate > 384_000.0
+            && matches!(
+                id,
+                "auto-gain"
+                    | "beat-repeat"
+                    | "ceiling"
+                    | "chamber"
+                    | "color"
+                    | "compressor"
+                    | "delay"
+                    | "prism"
+                    | "reverb"
+                    | "shutter"
+                    | "utility"
+            )
+        {
+            return Err(EffectError::Unsupported(
+                "sample rate above 384 kHz exceeds prepared buffer limits".into(),
+            ));
+        }
         if let Some(reference) = device.get("state").filter(|state| !state.is_null()) {
             if reference.as_str().is_none_or(str::is_empty) {
                 return Err(EffectError::Invalid(

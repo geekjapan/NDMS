@@ -94,14 +94,13 @@ impl Audition {
                     return Err(format!("Audition output failed: {problem:?}"));
                 }
                 let snapshot = output.control().snapshot();
-                if snapshot.sample_rate > 0
-                    && snapshot.position as f64
-                        >= duration.as_secs_f64() * f64::from(snapshot.sample_rate)
+                if snapshot.sample_rate > 0.0
+                    && snapshot.position as f64 >= duration.as_secs_f64() * snapshot.sample_rate
                 {
-                    let queued = status.latency_frames.unwrap_or(snapshot.sample_rate / 10);
-                    let drain = Duration::from_secs_f64(
-                        f64::from(queued) / f64::from(snapshot.sample_rate),
-                    );
+                    let queued = status
+                        .latency_frames
+                        .map_or((snapshot.sample_rate / 10.0).floor(), f64::from);
+                    let drain = Duration::from_secs_f64(queued / snapshot.sample_rate);
                     if drain_started.get_or_insert_with(Instant::now).elapsed() >= drain {
                         return Ok(false);
                     }

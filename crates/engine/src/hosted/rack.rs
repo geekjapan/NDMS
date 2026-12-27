@@ -40,7 +40,7 @@ fn lane_index(value: &Value) -> Option<i64> {
 pub(super) fn bind_realtime(
     inserts: &mut HostedInserts,
     document: &ProjectDocument,
-    rate: u32,
+    rate: f64,
     clock: &Arc<HostedClock>,
     binding: Binding,
     target: Target,
@@ -217,7 +217,7 @@ pub(super) type RackFault = Arc<Mutex<Option<PluginError>>>;
 pub(super) fn bind(
     inserts: &mut HostedInserts,
     document: &ProjectDocument,
-    rate: u32,
+    rate: f64,
     effects: Vec<PreparedOfflineRackEffect>,
     instruments: Vec<PreparedOfflineRackInstrument>,
     offline_mode: bool,
@@ -274,7 +274,7 @@ pub(super) fn bind(
 
 fn make_processor(
     owner: EffectId,
-    rate: u32,
+    rate: f64,
     mut host: PluginHost,
     clock: &Arc<HostedClock>,
     error: &RackFault,

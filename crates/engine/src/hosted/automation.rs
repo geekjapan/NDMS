@@ -9,12 +9,12 @@ use serde_json::Value;
 pub(super) struct AutomationLanes {
     lanes: Vec<Lane>,
     timing: ParameterTiming,
-    rate: u32,
+    rate: f64,
 }
 
 struct Lane {
     id: u32,
-    points: Vec<u64>,
+    points: Vec<f64>,
     curve: Automation,
     min: f64,
     span: f64,
@@ -29,7 +29,7 @@ pub(super) fn instrument_lane(lane: &Value) -> bool {
 }
 
 impl AutomationLanes {
-    pub(super) fn empty(rate: u32) -> Self {
+    pub(super) fn empty(rate: f64) -> Self {
         Self {
             lanes: Vec::new(),
             timing: ParameterTiming::SampleOffset,
@@ -55,6 +55,11 @@ impl AutomationLanes {
         let mut lanes = Vec::with_capacity(curves.len());
         for curve in curves {
             let parameter = parameter(curve.id)?;
+            let breakpoints = curve
+                .points
+                .iter()
+                .map(|point| tempo.sample_at(point.beat, info.sample_rate) - 1e-7)
+                .collect();
             let points = curve
                 .points
                 .into_iter()
@@ -66,7 +71,7 @@ impl AutomationLanes {
                 .collect();
             lanes.push(Lane {
                 id: curve.id,
-                points: curve.breakpoints,
+                points: breakpoints,
                 curve: Automation::new(points).ok()?,
                 min: f64::from(parameter.min),
                 span: f64::from(parameter.max) - f64::from(parameter.min),
@@ -82,6 +87,7 @@ impl AutomationLanes {
     pub(super) fn append(
         &self,
         tempo: &TempoMap,
+        phase: f64,
         frame: u64,
         offset: usize,
         output: &mut [ParameterEvent; MAX_EVENTS],
@@ -94,13 +100,20 @@ impl AutomationLanes {
         for lane in &self.lanes {
             let grid = self.timing == ParameterTiming::SampleOffset
                 && frame.is_multiple_of(BLOCK_FRAMES as u64);
-            if offset != 0 && !grid && lane.points.binary_search(&frame).is_err() {
+            if offset != 0
+                && !grid
+                && lane
+                    .points
+                    .binary_search_by_key(&frame, |&point| (point - phase).ceil() as u64)
+                    .is_err()
+            {
                 continue;
             }
             let Some(event) = output.get_mut(*count) else {
                 return false;
             };
-            let beat = *beat.get_or_insert_with(|| tempo.frame_to_beat(frame, self.rate));
+            let beat =
+                *beat.get_or_insert_with(|| tempo.beat_at_sample(frame as f64 + phase, self.rate));
             *event = ParameterEvent {
                 id: lane.id,
                 frame_offset: offset as u32,
@@ -127,7 +140,7 @@ mod tests {
                 version: 1,
                 instrument: false,
             },
-            sample_rate: 48_000,
+            sample_rate: 48_000.0,
             latency_frames: 0,
             supports_offline_info: false,
             parameter_timing: ParameterTiming::SampleOffset,
@@ -162,8 +175,8 @@ mod tests {
         let lane = AutomationLanes::bind(&owner, Some(2), &info, &tempo).unwrap();
         let mut events = [ParameterEvent::default(); MAX_EVENTS];
         let mut count = 0;
-        assert!(lane.append(&tempo, 0, 0, &mut events, &mut count));
-        assert!(lane.append(&tempo, 12_000, 32, &mut events, &mut count));
+        assert!(lane.append(&tempo, 0.0, 0, 0, &mut events, &mut count));
+        assert!(lane.append(&tempo, 0.0, 12_000, 32, &mut events, &mut count));
         assert_eq!(count, 2);
         assert_eq!(
             (events[0].id, events[0].frame_offset, events[0].value),
@@ -174,7 +187,7 @@ mod tests {
             (41, 32, 400.0)
         );
         let legacy = AutomationLanes::bind(&owner, Some(3), &info, &tempo).unwrap();
-        assert!(legacy.append(&tempo, 0, 0, &mut events, &mut count));
+        assert!(legacy.append(&tempo, 0.0, 0, 0, &mut events, &mut count));
         assert_eq!(events[2].id, 9);
         info.parameters.retain(|parameter| parameter.id != 41);
         assert!(AutomationLanes::bind(&owner, Some(2), &info, &tempo).is_none());

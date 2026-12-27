@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use crate::{
-    DeviceState, EffectError, Frame, LayerWaves, PrepareSpec, ProcessContext, Processor,
+    DeviceState, DspPrepareSpec, EffectError, Frame, LayerWaves, ProcessContext, Processor,
     ScopeLayout, eq::native_log2, observation::WaveWriter,
 };
 use std::f64::consts::{PI, SQRT_2};
@@ -21,7 +21,7 @@ const DEFAULTS: [f32; 12] = [
 pub(crate) fn prepare(
     _id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
     let mut params = state
@@ -30,7 +30,7 @@ pub(crate) fn prepare(
     if state.params.len() <= 10 {
         params[10] = 0.0;
     }
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     Ok(Box::new(Eq3 {
         params,
         rate,

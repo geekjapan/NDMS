@@ -2,7 +2,7 @@
 // Adapted from Nota's Utility and TruePeakMeter.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor, db_gain};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor, db_gain};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 mod observation;
@@ -32,14 +32,14 @@ const DEFAULTS: [f32; 18] = [
 pub(crate) fn prepare(
     _id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
     let mut params = state.parameters(DEFAULTS)?;
     for (index, value) in params.iter_mut().enumerate() {
         *value = clamp_param(index, *value);
     }
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     let limiter = (params[TP_LIMIT] >= 0.5).then(|| Limiter::new(rate));
     Ok(Box::new(Utility {
         params,

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ndms_engine::{ExternalMidiEvent, ExternalMidiOutput};
+use ndms_engine::{ExternalMidiClock, ExternalMidiEvent, ExternalMidiOutput};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::{MidiEvent, MidiOutput};
@@ -41,9 +41,9 @@ struct Source {
 }
 
 impl ExternalMidiOutput for Source {
-    fn submit(&mut self, events: &[ExternalMidiEvent], sample_rate: u32) {
+    fn submit(&mut self, events: &[ExternalMidiEvent], sample_rate: f64) {
         if events.is_empty()
-            || sample_rate == 0
+            || !(sample_rate > 0.0 && sample_rate <= f64::from(u32::MAX))
             || !self.gate.enabled.load(Acquire)
             || self.gate.stop.load(Relaxed)
             || self.gate.failed.load(Relaxed)
@@ -53,10 +53,7 @@ impl ExternalMidiOutput for Source {
         let start = Instant::now();
         let epoch = self.epoch.load(Acquire);
         for &event in events {
-            let due = start
-                + Duration::from_nanos(
-                    u64::from(event.frame_offset) * 1_000_000_000 / u64::from(sample_rate),
-                );
+            let due = start + ExternalMidiClock::event_delay(event.frame_offset, sample_rate);
             if self.queue.push(Timed { epoch, due, event }).is_err() {
                 // Missing a release must not leave an already sounding note running.
                 self.flush();
@@ -262,6 +259,38 @@ mod tests {
     }
 
     #[test]
+    fn source_queues_fractional_delays_at_sub_hertz_output_rate() {
+        let gate = Arc::new(Gate::default());
+        gate.enabled.store(true, Relaxed);
+        let (queue, mut pending) = RingBuffer::new(4);
+        let mut source = Source {
+            queue,
+            epoch: Arc::new(AtomicU64::new(0)),
+            gate,
+        };
+        let note = event(MidiEventKind::NoteOn {
+            note_id: 1,
+            pitch: 60,
+            velocity: 1.0,
+        });
+        source.submit(&[note], -1.0);
+        assert!(pending.pop().is_err());
+        source.submit(
+            &[
+                note,
+                ExternalMidiEvent {
+                    frame_offset: 1,
+                    ..note
+                },
+            ],
+            0.5,
+        );
+        let first = pending.pop().unwrap();
+        let second = pending.pop().unwrap();
+        assert_eq!(second.due - first.due, Duration::from_secs(2));
+    }
+
+    #[test]
     fn mcp_external_midi_worker_only_opens_for_enabled_events_and_flushes_on_revoke() {
         let gate = Arc::new(Gate::default());
         let captured = Mutex::new(Vec::new());
@@ -278,7 +307,7 @@ mod tests {
             pitch: 60,
             velocity: 100.0 / 127.0,
         });
-        source.submit(&[note], 48_000);
+        source.submit(&[note], 48_000.0);
         let route = Route {
             queue: consumer,
             epoch,
@@ -298,7 +327,7 @@ mod tests {
             });
             assert_eq!(opens.load(Relaxed), 0);
             gate.enabled.store(true, Release);
-            source.submit(&[note], 48_000);
+            source.submit(&[note], 48_000.0);
             let deadline = Instant::now() + Duration::from_secs(2);
             while captured.lock().unwrap().is_empty() && Instant::now() < deadline {
                 thread::park_timeout(IDLE);

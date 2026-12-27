@@ -5,7 +5,7 @@
 
 use std::f64::consts::TAU;
 
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 mod auto_filter;
 pub use auto_filter::{held_value as auto_filter_sample_hold, shape as auto_filter_lfo_value};
@@ -15,10 +15,10 @@ mod sweep;
 pub(crate) fn prepare(
     id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
-    let sr = f64::from(spec.sample_rate);
+    let sr = spec.sample_rate;
     match id {
         "auto-filter" => auto_filter::prepare(state, sr),
         "chorus" => ensemble::prepare(state, sr),

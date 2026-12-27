@@ -141,7 +141,7 @@ impl TrustedWorker {
         &self,
         id: PluginId,
         approval: &ndms_plugins::ApprovedBinary,
-        rate: u32,
+        rate: f64,
         timeout: Duration,
         editor: bool,
     ) -> Result<PluginHost, PluginError> {
@@ -153,7 +153,7 @@ impl TrustedWorker {
         }
     }
 
-    fn open(&self, rate: u32, timeout: Duration) -> Result<PluginHost, PluginError> {
+    fn open(&self, rate: f64, timeout: Duration) -> Result<PluginHost, PluginError> {
         #[cfg(windows)]
         {
             let _ = (rate, timeout);
@@ -184,7 +184,7 @@ pub(crate) fn stock_diagnostic_host(catalog_index: i32) -> Option<PluginHost> {
     let _approval = authorization.upgrade()?;
     let worker = worker.clone();
     drop(lock);
-    worker.open(48_000, CONTROL_TIMEOUT).ok()
+    worker.open(48_000.0, CONTROL_TIMEOUT).ok()
 }
 
 type OpenResult = Result<PluginHost, PluginError>;
@@ -230,7 +230,7 @@ impl Source {
         Ok(host)
     }
 
-    fn load(&self, rate: u32, cancellation: &OpenCancellation) -> OpenResult {
+    fn load(&self, rate: f64, cancellation: &OpenCancellation) -> OpenResult {
         let approval = match self {
             Self::Stock(_) => None,
             Self::Binary(grant) => Some(&grant.binary),
@@ -246,7 +246,7 @@ impl Source {
         Self::check_effect(host)
     }
 
-    fn open(&self, rate: u32, timeout: Duration, editor: bool) -> OpenResult {
+    fn open(&self, rate: f64, timeout: Duration, editor: bool) -> OpenResult {
         match self {
             Self::Stock(worker) => worker.open(rate, timeout),
             Self::Binary(grant) => {
@@ -298,7 +298,7 @@ enum State {
 struct Instance {
     state: State,
     source: Source,
-    sample_rate: u32,
+    sample_rate: f64,
     name: String,
     editor_open: bool,
     editor_keys: EditorLease,
@@ -383,7 +383,7 @@ impl Instance {
 struct Offline {
     renderer: HostedOfflineRenderer,
     revision: u64,
-    rate: u32,
+    rate: f64,
     offline_mode: bool,
 }
 
@@ -404,7 +404,7 @@ pub(crate) struct Runtime {
 
 struct RackControl {
     id: u64,
-    rate: u32,
+    rate: f64,
     state: Vec<u8>,
     plugin: PluginHost,
 }
@@ -570,7 +570,7 @@ impl Runtime {
     pub(crate) fn open_rack_instrument(
         &self,
         id: PluginId,
-        rate: u32,
+        rate: f64,
         state: &[u8],
     ) -> Result<PluginHost, NotaResult> {
         self.rack_instrument.open(id, rate, state, false)
@@ -581,7 +581,7 @@ impl Runtime {
         id: u64,
         plugin: PluginId,
         bytes: &[u8],
-        rate: u32,
+        rate: f64,
     ) -> Result<&mut PluginHost, NotaResult> {
         if self.rack_instrument.id() != Some(plugin) {
             return Err(NotaResult::InvalidArg);
@@ -718,7 +718,7 @@ impl Runtime {
 
     pub(crate) fn open_stock_rack(
         &self,
-        rate: u32,
+        rate: f64,
         bytes: &[u8],
     ) -> Result<PluginHost, NotaResult> {
         if bytes.len() > 32 * 1024 {
@@ -740,7 +740,7 @@ impl Runtime {
     pub(crate) fn open_rack_effect(
         &self,
         id: PluginId,
-        rate: u32,
+        rate: f64,
         bytes: &[u8],
         editor: bool,
     ) -> Result<PluginHost, NotaResult> {
@@ -756,7 +756,7 @@ impl Runtime {
         id: u64,
         plugin_id: PluginId,
         bytes: &[u8],
-        rate: u32,
+        rate: f64,
     ) -> Result<&mut PluginHost, NotaResult> {
         if !self.rack_effect_allowed(plugin_id) {
             self.rack_control = None;
@@ -929,7 +929,7 @@ impl Runtime {
         id: u64,
         source: Source,
         name: String,
-        sample_rate: u32,
+        sample_rate: f64,
         pending_state: Option<PluginState>,
     ) -> Result<(), NotaResult> {
         if self.nodes.len() >= MAX_NODES || self.nodes.contains_key(&id) || !source.check() {
@@ -1072,7 +1072,7 @@ impl Runtime {
     pub(crate) fn offline_renderer(
         &mut self,
         document: &ProjectDocument,
-        rate: u32,
+        rate: f64,
         revision: u64,
         offline_mode: bool,
         custom: &CustomPrograms,

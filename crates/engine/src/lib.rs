@@ -73,7 +73,6 @@ pub use streaming::{
 use std::{
     collections::{BTreeMap, TryReserveError},
     fmt,
-    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -233,7 +232,7 @@ pub struct InstrumentParameterEdit {
 
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
-    sample_rate: u32,
+    sample_rate: f64,
     position: u64,
     preview_frame: Option<u64>,
     #[cfg(any(
@@ -256,7 +255,7 @@ pub struct Renderer {
     midi: Option<MidiRender>,
     faulted: bool,
     custom_fault: bool,
-    loop_window: Option<Range<u64>>,
+    loop_window: Option<prepare::LoopWindow>,
     loop_armed: bool,
     arrangement_running: bool,
     offline_pool: Option<Box<instrument::offline::OfflinePool>>,
@@ -320,14 +319,17 @@ impl Renderer {
     }
 
     /// Resolve assets, decode PCM and validate the arrangement before processing starts.
-    pub fn prepare(doc: &ProjectDocument, sample_rate: u32) -> Result<Self, RenderError> {
+    pub fn prepare(
+        doc: &ProjectDocument,
+        sample_rate: impl Into<f64>,
+    ) -> Result<Self, RenderError> {
         Self::prepare_with_custom(doc, sample_rate, &CustomPrograms::default())
     }
 
     /// Resolve custom device identities against programs independently approved by the host.
     pub fn prepare_with_custom(
         doc: &ProjectDocument,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
         prepare::renderer(
@@ -344,7 +346,7 @@ impl Renderer {
     /// Prepare an arrangement graph with an explicit sample storage policy.
     pub fn prepare_with_streaming(
         doc: &ProjectDocument,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         policy: StreamingPolicy,
     ) -> Result<Self, RenderError> {
         prepare::renderer(
@@ -395,8 +397,8 @@ impl Renderer {
     /// Prepare graph topology and clip geometry with externally managed warp caches.
     pub fn prepare_with_warp(
         doc: &ProjectDocument,
-        sample_rate: u32,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        sample_rate: impl Into<f64>,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
         custom: &CustomPrograms,
         fallback: StreamingPolicy,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
@@ -415,8 +417,8 @@ impl Renderer {
 
     fn prepare_sources(
         doc: &ProjectDocument,
-        sample_rate: u32,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        sample_rate: impl Into<f64>,
+        frozen: impl IntoIterator<Item = (usize, impl Into<prepare::FrozenAudio>, usize)>,
         custom: &CustomPrograms,
         fallback: StreamingPolicy,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
@@ -488,9 +490,9 @@ impl Renderer {
         inserts: Vec<PreparedHostedInsert>,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
     ) -> Result<Self, RenderError> {
-        let hosted = HostedInserts::bind(doc, rate, inserts)?;
+        let hosted = HostedInserts::bind(doc, f64::from(rate), inserts)?;
         Self::prepare_hosted(doc, rate, hosted, custom, policy, frozen)
     }
 
@@ -500,11 +502,11 @@ impl Renderer {
     ))]
     pub(crate) fn prepare_hosted(
         doc: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         hosted: HostedInserts,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
     ) -> Result<Self, RenderError> {
         prepare::renderer(
             doc,
@@ -760,7 +762,10 @@ impl Renderer {
                 && let Some(window) = &self.loop_window
                 && self.loop_armed
             {
-                remaining.min((window.end - self.position).min(usize::MAX as u64) as usize)
+                remaining.min(
+                    (window.end_frame(self.tempo.sample_phase()) - self.position)
+                        .min(usize::MAX as u64) as usize,
+                )
             } else {
                 remaining
             };
@@ -800,7 +805,7 @@ impl Renderer {
             if !preview
                 && let Some(window) = &self.loop_window
                 && self.loop_armed
-                && self.position == window.end
+                && self.position == window.end_frame(self.tempo.sample_phase())
             {
                 if let Some(midi) = &mut self.midi
                     && midi.routed_capture.enabled()
@@ -831,14 +836,14 @@ impl Renderer {
             return;
         };
         self.loop_armed = true;
-        let start = window.start;
-        if self
-            .midi
-            .as_mut()
-            .is_some_and(|midi| midi.wrap_session(start) || midi.retain_midi_on_wrap(start))
-        {
-            let jump = self.tempo.frame_to_beat(start, self.sample_rate)
-                - self.tempo.frame_to_beat(self.position, self.sample_rate);
+        let start = window.frames.start;
+        let start_beat = window.beats[0];
+        let old_beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
+        let phase = window.start_phase;
+        if self.midi.as_mut().is_some_and(|midi| {
+            midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase)
+        }) {
+            let jump = start_beat - old_beat;
             for track in &mut self.tracks {
                 if let TrackSource::Instrument(source) = track {
                     source.chain.time_jump(jump);
@@ -852,16 +857,17 @@ impl Renderer {
                 }
             }
             if let Some(midi) = &mut self.midi {
-                midi.wrap_arrangement(start, self.position);
+                midi.wrap_arrangement(start, phase, self.position);
             }
         }
         if let Some(modulation) = &mut self.modulation {
             modulation.chase();
         }
         if let Some(metronome) = &mut self.metronome {
-            metronome.reset_pulse(self.tempo.frame_to_beat(start, self.sample_rate), None);
+            metronome.reset_pulse(start_beat, None);
         }
         self.position = start;
+        self.set_sample_phase(phase);
     }
 
     fn render_span(
@@ -1029,11 +1035,17 @@ impl Renderer {
                                 if let Some(midi) = midi.as_ref()
                                     && let Some(slots) = session_audio.as_ref()
                                 {
-                                    midi.render_audio(index, start, frames, clips, &slots[index]);
+                                    midi.render_audio(
+                                        index,
+                                        start as f64 + tempo.sample_phase(),
+                                        frames,
+                                        clips,
+                                        &slots[index],
+                                    );
                                 }
                             }
                             source if !preview && *arrangement_running => {
-                                source.process_audio(start, frames)
+                                source.process_audio(start, tempo.sample_phase(), frames)
                             }
                             _ => {}
                         }
@@ -1367,37 +1379,47 @@ impl Renderer {
     /// Position a newly installed graph without clearing Scope rings carried forward.
     pub fn seek_for_graph_install(&mut self, frame: u64) {
         self.preview_frame = None;
-        self.seek_inner(frame, false, false, false, |_| {});
+        self.seek_inner((frame, 0.0), false, false, false, |_| {});
     }
 
     pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner(frame, false, false, true, emit);
+        self.seek_inner((frame, 0.0), false, false, true, emit);
     }
 
     pub fn seek_while_playing(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner(frame, true, false, true, emit);
+        self.seek_inner((frame, 0.0), true, false, true, emit);
     }
 
     /// Rewind the transport and release instruments while leaving audio inserts ringing.
     pub fn stop_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
+        self.stop_with_phase(frame, 0.0, emit);
+    }
+
+    pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
-        self.seek_inner(frame, false, true, true, emit);
+        self.seek_inner((frame, phase), false, true, true, emit);
         self.preview_frame = Some(tail_frame);
+    }
+
+    /// Seek to the nearest output frame and its signed distance from the song position.
+    pub fn seek_with_phase(&mut self, frame: u64, phase: f64, rolling: bool) {
+        self.seek_inner((frame, phase), rolling, false, true, |_| {});
     }
 
     fn seek_inner(
         &mut self,
-        frame: u64,
+        (frame, phase): (u64, f64),
         rolling: bool,
         keep_effects: bool,
         clear_scope_history: bool,
         emit: impl FnMut(SessionTransition),
     ) {
+        self.set_sample_phase(phase);
         let session_seek = rolling
             && self
                 .midi
                 .as_mut()
-                .is_some_and(|midi| midi.seek_session(frame));
+                .is_some_and(|midi| midi.seek_session(frame, phase));
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
@@ -1428,7 +1450,7 @@ impl Renderer {
             }
         }
         if !session_seek && let Some(midi) = &mut self.midi {
-            midi.seek(frame, rolling, keep_effects);
+            midi.seek(frame, phase, rolling, keep_effects);
         }
         if let Some(modulation) = &mut self.modulation {
             modulation.reset(clear_scope_history);
@@ -1444,7 +1466,7 @@ impl Renderer {
         self.loop_armed = self
             .loop_window
             .as_ref()
-            .is_some_and(|window| frame < window.end);
+            .is_some_and(|window| frame < window.end_frame(phase));
         self.faulted = false;
         self.custom_fault = false;
         self.arrangement_running |= !session_seek;
@@ -1466,7 +1488,7 @@ impl Renderer {
     fn reset_instruments(&mut self, frame: u64) {
         self.reset_instrument_sources();
         if let Some(midi) = &mut self.midi {
-            midi.seek(frame, false, false);
+            midi.seek(frame, self.tempo.sample_phase(), false, false);
         }
     }
 
@@ -1478,12 +1500,37 @@ impl Renderer {
         }
     }
 
+    /// Preserve the transport's sub-frame offset, including when a graph is rebuilt.
+    fn set_sample_phase(&mut self, phase: f64) {
+        if self.tempo.sample_phase() == phase {
+            return;
+        }
+        self.tempo.set_sample_phase(phase);
+        self.mixer.set_sample_phase(phase);
+        self.effects.set_sample_phase(phase);
+        if let Some(window) = &self.loop_window {
+            self.loop_armed = self.position < window.end_frame(phase);
+        }
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(clock) = &self.hosted_clock {
+            clock.set_sample_phase(phase);
+        }
+    }
+
     pub fn position(&self) -> u64 {
         self.position
     }
 
-    pub fn sample_rate(&self) -> u32 {
+    pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// File encoders and negotiated device formats require an integer rate.
+    pub fn whole_sample_rate(&self) -> Option<u32> {
+        (self.sample_rate.fract() == 0.0).then_some(self.sample_rate as u32)
     }
 
     /// The arrangement end, including inactive clips and muted tracks.
@@ -1866,7 +1913,7 @@ impl Renderer {
             streams.check_status()?;
             for clip in self.arrangement_audio_clips() {
                 if let Some((pages, window)) =
-                    clip.stream_window(frame..frame.saturating_add(frames as u64))
+                    clip.stream_window_at(frame as f64 + self.tempo.sample_phase(), frames)
                 {
                     streams.wait(pages, window)?;
                 }
@@ -2075,7 +2122,8 @@ impl Renderer {
             if self.loop_armed
                 && let Some(window) = &self.loop_window
             {
-                frames = frames.min((window.end - self.position) as usize);
+                frames = frames
+                    .min((window.end_frame(self.tempo.sample_phase()) - self.position) as usize);
             }
             self.preload_streaming(self.position, frames)?;
             let (block, rest) = output.split_at_mut(frames);
@@ -2106,6 +2154,9 @@ impl Renderer {
 
     /// Render a fixed number of frames from the current playhead position.
     pub fn render(&mut self, frames: usize, block_size: usize) -> Result<Audio, RenderError> {
+        let file_rate = self
+            .whole_sample_rate()
+            .ok_or(RenderError::InvalidSampleRate)?;
         self.check_offline_hosting()?;
         if block_size == 0 {
             return Err(RenderError::InvalidBlockSize);
@@ -2119,7 +2170,7 @@ impl Renderer {
             self.process_offline(block)?;
         }
         Ok(Audio {
-            sample_rate: self.sample_rate,
+            sample_rate: file_rate,
             frames: output,
         })
     }
@@ -2129,20 +2180,27 @@ enum TrackSource {
     Clips(Vec<Clip>),
     ParallelAudio(parallel::Block),
     HybridClip(parallel::HybridClip),
-    Frozen { audio: Arc<Audio>, latency: usize },
+    Frozen {
+        audio: prepare::FrozenAudio,
+        latency: usize,
+    },
     Instrument(Box<PlayedInstrument>),
     Silent,
 }
 
 impl TrackSource {
-    fn process_audio(&self, start: u64, frames: &mut [Frame]) {
+    fn process_audio(&self, start: u64, phase: f64, frames: &mut [Frame]) {
         match self {
-            Self::Clips(clips) => parallel::mix_clips(clips, start, frames),
+            Self::Clips(clips) => {
+                for clip in clips {
+                    clip.mix_at(frames, start as f64 + phase);
+                }
+            }
             Self::ParallelAudio(block) => block.copy_to(start, frames),
             Self::HybridClip(source) => source.render(start, frames),
             Self::Frozen { audio, .. } => {
                 if let Ok(start) = usize::try_from(start)
-                    && let Some(source) = audio.frames.get(start..)
+                    && let Some(source) = audio.frames().get(start..)
                 {
                     let len = source.len().min(frames.len());
                     frames[..len].copy_from_slice(&source[..len]);

@@ -545,6 +545,47 @@ mod tests {
     }
 
     #[test]
+    fn fractional_render_emits_external_note_at_its_sample_deadline() {
+        for (rate, start, blocks, due) in [
+            (48_000.5, 60.0 / 24_000.0, [17, 47], 1_249_986),
+            (0.5, 4.0, [1, 1], 2_000_000_000),
+        ] {
+            let engine = Engine::new();
+            engine.add();
+            assert!(
+                engine.track(
+                    2,
+                    json!([{
+                        "startBeat":0.0, "lengthBeats":16.0, "active":true,
+                        "notes":[{"pitch":62,"start":start,"length":4.0,"velocity":1.0}]
+                    }])
+                ) > 0
+            );
+            assert_eq!(nota_transport_play(engine.0), Ok);
+            for frames in blocks {
+                let mut pcm = [1.0; 128];
+                assert_eq!(
+                    unsafe {
+                        nota_engine_render_offline_at(engine.0, pcm.as_mut_ptr(), frames, rate)
+                    },
+                    Ok
+                );
+                assert!(
+                    pcm[..frames as usize * 2]
+                        .iter()
+                        .all(|&sample| sample == 0.0)
+                );
+                assert!(
+                    pcm[frames as usize * 2..]
+                        .iter()
+                        .all(|&sample| sample == 1.0)
+                );
+            }
+            assert_eq!(engine.read(), [(due, [0x91, 62, 127])]);
+        }
+    }
+
+    #[test]
     fn transport_stop_releases_a_shortened_note_exactly_once_on_its_midi_target() {
         let nanos_at = |frame: u64| frame * 1_000_000_000 / 48_000;
         let note_packets = |messages: Vec<(u64, [u8; 3])>| {
@@ -590,7 +631,7 @@ mod tests {
             }
 
             assert_eq!(crate::nota_transport_stop(engine.0), Ok);
-            assert_eq!(crate::nota_transport_is_playing(engine.0), 0);
+            assert_eq!(crate::nota_transport_is_playing(engine.0), 1);
             let after_stop = note_packets(engine.read());
             if stop_before_shortened_release {
                 assert_eq!(after_stop, [(nanos_at(512), [0x84, 65, 0])]);
@@ -600,6 +641,7 @@ mod tests {
 
             for _ in 0..6 {
                 engine.render();
+                assert_eq!(crate::nota_transport_is_playing(engine.0), 0);
             }
             assert!(note_packets(engine.read()).is_empty());
         }

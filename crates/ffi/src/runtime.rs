@@ -130,7 +130,7 @@ impl GraphSources<'_> {
 #[derive(Default)]
 pub(crate) struct Runtime {
     preview: preview::Preview,
-    synthetic_preview: Option<(u32, preview::Mixer)>,
+    synthetic_preview: Option<(f64, preview::Mixer)>,
     output: Option<Output>,
     pub(crate) external_midi: crate::external_midi::Routes,
     master_stereo: StereoMaster,
@@ -282,7 +282,7 @@ impl Runtime {
         self.preview.stop();
     }
 
-    pub(crate) fn render_preview_block(&mut self, output: &mut [[f32; 2]], rate: u32) {
+    pub(crate) fn render_preview_block(&mut self, output: &mut [[f32; 2]], rate: f64) {
         if self.output.is_some() {
             return;
         }
@@ -650,8 +650,7 @@ impl Runtime {
         let keep_position = !snapshot.closed;
         #[cfg(all(windows, target_pointer_width = "64"))]
         let keep_position = keep_position || output.is_wasapi_exclusive();
-        (keep_position && !snapshot.faulted && snapshot.sample_rate != 0)
-            .then_some((snapshot.position, snapshot.sample_rate))
+        (keep_position && !snapshot.faulted).then_some((snapshot.position, snapshot.device_rate()?))
     }
 
     pub(crate) fn start_count_in(
@@ -1099,7 +1098,7 @@ impl Engine {
         &mut self,
         negotiation: OutputNegotiation,
     ) -> Result<(), NotaResult> {
-        self.check_capture_format(false, Some(negotiation.config().sample_rate))?;
+        self.check_capture_format(false, Some(f64::from(negotiation.config().sample_rate)))?;
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;
         let frame = match self.runtime.position() {
@@ -1115,7 +1114,7 @@ impl Engine {
             .runtime
             .output_config()
             .ok_or(NotaResult::AudioDevice)?;
-        self.set_mode(false, Some(config.sample_rate))?;
+        self.set_mode(false, Some(f64::from(config.sample_rate)))?;
         #[cfg(target_os = "linux")]
         let (reason, silent) = if config.is_silent() {
             ("No default audio output device", true)

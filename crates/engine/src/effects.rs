@@ -198,6 +198,10 @@ struct AppliedRackParameter {
 }
 
 impl Effects {
+    pub(crate) fn set_sample_phase(&mut self, phase: f64) {
+        self.clock.tempo.set_sample_phase(phase);
+    }
+
     fn strip_mut(&mut self, node: NodeId) -> Option<&mut [Option<Insert>]> {
         Some(match node {
             NodeId::Track(track) => self.tracks.get_mut(track)?,
@@ -423,7 +427,7 @@ impl Effects {
     pub(crate) fn prepare(
         doc: &ProjectDocument,
         tempo: &TempoMap,
-        sample_rate: u32,
+        sample_rate: f64,
         mut hosted: HostedInserts,
         custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
@@ -949,8 +953,8 @@ fn effect_sidechain<'a>(
 struct EffectClock {
     tempo: TempoMap,
     meter: MeterMap,
-    sample_rate: u32,
-    boundaries: Vec<u64>,
+    sample_rate: f64,
+    boundaries: Vec<f64>,
     meter_lane: bool,
     session_meters: Vec<(u64, Option<SessionMeter>)>,
 }
@@ -959,27 +963,30 @@ impl EffectClock {
     fn prepare(
         manifest: &Value,
         tempo: &TempoMap,
-        sample_rate: u32,
+        sample_rate: f64,
         active: bool,
     ) -> Result<Self, RenderError> {
         let mut boundaries = Vec::new();
-        let meter =
-            if active {
-                let meter = MeterMap::from_manifest(manifest)?;
-                let markers = array(&manifest["transport"], "meterMarkers")?;
-                let meter_beats = markers.iter().skip(1).map(|marker| {
-                    let bar = marker["bar"].as_u64().expect("validated meter marker") as u32;
-                    meter.beat_at_bar(bar)
-                });
-                boundaries.extend(tempo.change_beats().skip(1).chain(meter_beats).map(|beat| {
-                    (tempo.sample_at(beat, sample_rate) - SAMPLE_TOLERANCE).ceil() as u64
-                }));
-                boundaries.sort_unstable();
-                boundaries.dedup();
-                meter
-            } else {
-                MeterMap::default()
-            };
+        let meter = if active {
+            let meter = MeterMap::from_manifest(manifest)?;
+            let markers = array(&manifest["transport"], "meterMarkers")?;
+            let meter_beats = markers.iter().skip(1).map(|marker| {
+                let bar = marker["bar"].as_u64().expect("validated meter marker") as u32;
+                meter.beat_at_bar(bar)
+            });
+            boundaries.extend(
+                tempo
+                    .change_beats()
+                    .skip(1)
+                    .chain(meter_beats)
+                    .map(|beat| tempo.sample_at(beat, sample_rate) - SAMPLE_TOLERANCE),
+            );
+            boundaries.sort_unstable_by(f64::total_cmp);
+            boundaries.dedup();
+            meter
+        } else {
+            MeterMap::default()
+        };
         Ok(Self {
             tempo: tempo.clone(),
             meter,
@@ -993,9 +1000,10 @@ impl EffectClock {
     }
 
     fn limit_span(&self, frame: u64, remaining: usize) -> usize {
-        let next = self.boundaries.partition_point(|&next| next <= frame);
+        let origin = frame as f64 + self.tempo.sample_phase();
+        let next = self.boundaries.partition_point(|&next| next <= origin);
         self.boundaries.get(next).map_or(remaining, |&next| {
-            remaining.min(next.saturating_sub(frame).min(usize::MAX as u64) as usize)
+            remaining.min((next - origin).ceil() as usize)
         })
     }
 
@@ -1012,7 +1020,7 @@ impl EffectClock {
                 .tempo
                 .frame_to_beat(start_frame.saturating_add(span as u64), self.sample_rate);
             if end > beat {
-                60.0 * f64::from(self.sample_rate) * (end - beat) / span as f64
+                60.0 * self.sample_rate * (end - beat) / span as f64
             } else {
                 self.tempo.bpm_at(beat)
             }
@@ -1038,7 +1046,7 @@ fn prepare_strip(
     owner: &Value,
     node: NodeId,
     location: &str,
-    sample_rate: u32,
+    sample_rate: f64,
     (hosted, custom, applied): (
         &mut HostedInserts,
         &CustomPrograms,
@@ -1074,7 +1082,7 @@ fn prepare_insert(
     (owner, device): (&Value, &Value),
     id: EffectId,
     location: &str,
-    sample_rate: u32,
+    sample_rate: f64,
     (_hosted, custom): (&mut HostedInserts, &CustomPrograms),
     midi_keys: &mut crate::midi_keys::MidiKeys,
 ) -> Result<Option<Insert>, RenderError> {

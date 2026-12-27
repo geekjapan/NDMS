@@ -5,7 +5,7 @@
 mod shape;
 mod stft;
 
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use shape::{Pad, ShapeBank, blend};
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use std::sync::{
@@ -103,10 +103,10 @@ const NAMES: [&str; 39] = [
 
 pub(super) fn prepare(
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
-    if spec.sample_rate > 384_000 {
+    if spec.sample_rate > 384_000.0 {
         return Err(EffectError::Unsupported(
             "Fusion sample rate above 384 kHz".into(),
         ));
@@ -116,8 +116,8 @@ pub(super) fn prepare(
         .map(|value| value.clamp(0.0, 1.0));
     let algorithm = Algorithm::of(p[ALGORITHM]);
     let resolution = (p[RESOLUTION] * 2.0).round() as usize;
-    let rate = if spec.sample_rate > 8_000 {
-        f64::from(spec.sample_rate)
+    let rate = if spec.sample_rate > 8_000.0 {
+        spec.sample_rate
     } else {
         44_100.0
     };
@@ -134,7 +134,7 @@ pub(super) fn prepare(
     Ok(Box::new(Fusion {
         p,
         rate,
-        transport_rate: f64::from(spec.sample_rate),
+        transport_rate: spec.sample_rate,
         bank,
         algorithm,
         alignment: vec![Aligned::default(); latency],

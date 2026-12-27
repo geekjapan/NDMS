@@ -15,7 +15,7 @@ const POOL_EVENTS: usize = 4096;
 
 pub(crate) fn prepare_chain(
     chain: &Chain,
-    sample_rate: u32,
+    sample_rate: f64,
     tempo: &TempoMap,
 ) -> Result<MidiChain, RackError> {
     let mut devices = Vec::with_capacity(chain.midi.len());
@@ -190,13 +190,14 @@ impl MidiRack {
 
     pub fn prepare(
         state: &RackState,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &TempoMap,
     ) -> Result<Self, RackError> {
+        let sample_rate = sample_rate.into();
         if state.kind != RackKind::Midi
             || !matches!(state.mode, 0 | 2)
             || state.chains.len() > MAX_CHAINS
-            || sample_rate == 0
+            || !crate::valid_processing_rate(sample_rate)
             || !state.selector.is_finite()
         {
             return Err(RackError::Invalid("MIDI rack configuration"));

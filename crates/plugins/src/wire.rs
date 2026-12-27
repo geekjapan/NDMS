@@ -32,7 +32,8 @@ pub enum Request {
     },
     Open {
         id: PluginId,
-        sample_rate: u32,
+        #[serde(with = "sample_rate")]
+        sample_rate: f64,
     },
     ScanBinary {
         format: BinaryFormat,
@@ -45,7 +46,8 @@ pub enum Request {
     OpenBinary {
         id: PluginId,
         path: PathBuf,
-        sample_rate: u32,
+        #[serde(with = "sample_rate")]
+        sample_rate: f64,
     },
     Process {
         input: Vec<[f32; 2]>,
@@ -117,6 +119,44 @@ pub enum Reply {
     Rejected(String),
 }
 
+pub(crate) mod sample_rate {
+    use serde::{Deserialize, Deserializer, Serializer, de, ser};
+
+    pub(crate) fn valid(rate: f64) -> bool {
+        rate > 0.0 && rate <= f64::from(u32::MAX)
+    }
+
+    pub(crate) fn serialize<S: Serializer>(rate: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if !valid(*rate) {
+            return Err(ser::Error::custom("invalid sample rate"));
+        }
+        if rate.fract() == 0.0 {
+            serializer.serialize_u32(*rate as u32)
+        } else {
+            // Parsing the string as f64 round-trips every bit and old v3 workers reject it.
+            serializer.collect_str(rate)
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Encoded {
+            Integer(u32),
+            Fractional(String),
+        }
+
+        let rate = match Encoded::deserialize(deserializer)? {
+            Encoded::Integer(rate) => f64::from(rate),
+            Encoded::Fractional(rate) => rate.parse::<f64>().map_err(de::Error::custom)?,
+        };
+        if !valid(rate) {
+            return Err(de::Error::custom("invalid sample rate"));
+        }
+        Ok(rate)
+    }
+}
+
 /// Resolves only the explicitly selected artifact. The caller grants permission to run its code.
 pub fn select_binary(format: BinaryFormat, path: &Path) -> Result<PathBuf, PluginError> {
     let artifact = path.canonicalize()?;
@@ -169,4 +209,85 @@ pub fn write(writer: &mut impl Write, message: &impl Serialize) -> Result<(), Pl
     writer.write_all(&bytes)?;
     writer.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_open_keeps_the_v3_frame_and_fractional_open_round_trips_exactly() {
+        let id = PluginId::AppleLowPass;
+        let rate = 48_000.0;
+        let mut bytes = Vec::new();
+        write(
+            &mut bytes,
+            &Request::Open {
+                id,
+                sample_rate: rate,
+            },
+        )
+        .unwrap();
+        let legacy = format!(r#"{{"op":"open","args":{{"id":"{id}","sample_rate":48000}}}}"#);
+        assert_eq!(&bytes[..4], b"NDP3");
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+            legacy.len()
+        );
+        assert_eq!(&bytes[8..], legacy.as_bytes());
+
+        for rate in [0.5, 48_000.5_f64, 48_000.5_f64.next_up()] {
+            bytes.clear();
+            write(
+                &mut bytes,
+                &Request::Open {
+                    id,
+                    sample_rate: rate,
+                },
+            )
+            .unwrap();
+            let Some(Request::Open { sample_rate, .. }) = read(&mut bytes.as_slice()).unwrap()
+            else {
+                panic!("expected open request");
+            };
+            assert_eq!(sample_rate.to_bits(), rate.to_bits());
+        }
+    }
+
+    #[test]
+    fn integer_info_preserves_the_v3_integer_token() {
+        let info = Reply::Info(PluginInfo {
+            descriptor: PluginDescriptor {
+                instrument: false,
+                id: PluginId::AppleLowPass,
+                name: "fixture".into(),
+                version: 1,
+            },
+            sample_rate: 48_000.0,
+            latency_frames: 0,
+            parameter_timing: crate::ParameterTiming::BlockStart,
+            supports_offline_info: false,
+            instrument: false,
+            parameters: vec![],
+        });
+        let bytes = serde_json::to_string(&info).unwrap();
+        assert!(bytes.contains(r#""sample_rate":48000,"#));
+    }
+
+    #[test]
+    fn invalid_fractional_open_frames_fail_decoding() {
+        let id = PluginId::AppleLowPass;
+        for rate in [
+            r#""NaN""#,
+            r#""inf""#,
+            r#""-0.5""#,
+            r#""0""#,
+            r#""4294967296""#,
+            r#""abc""#,
+            "48000.5",
+        ] {
+            let frame = format!(r#"{{"op":"open","args":{{"id":"{id}","sample_rate":{rate}}}}}"#);
+            assert!(serde_json::from_str::<Request>(&frame).is_err(), "{rate}");
+        }
+    }
 }

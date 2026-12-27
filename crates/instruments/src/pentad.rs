@@ -204,7 +204,7 @@ impl Pentad {
         _: &ProjectDocument,
         _: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut parameters = PARAMETERS.map(|parameter| parameter.default);
         if let Some(state) = state {
@@ -213,7 +213,6 @@ impl Pentad {
         use Param::*;
         let p = |param: Param| parameters[param as usize];
         let on = |param| p(param) > 0.5;
-        let sample_rate = f64::from(sample_rate);
         let mut os = if on(Oversample) { 4 } else { 2 };
         if sample_rate >= 176_000.0 {
             os = 1;

@@ -273,11 +273,11 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
-    pub(crate) fn length(&self, rate: u32) -> Result<usize, Error> {
+    pub(crate) fn length(&self, rate: f64) -> Result<usize, Error> {
         let frames = if self.table {
             self.size.ceil().max(1.0)
         } else {
-            (self.size * f64::from(rate)).ceil() + 4.0
+            (self.size * rate).ceil() + 4.0
         };
         if frames > (MAX_STATE_BYTES / size_of::<f32>()) as f64 {
             return Err(Error::Limit("DSP buffer size"));

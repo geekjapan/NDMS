@@ -38,7 +38,7 @@ impl TrackInstrument {
     pub(crate) fn prepare(
         doc: &ProjectDocument,
         track: &Value,
-        rate: u32,
+        rate: f64,
         tempo: &TempoMap,
         location: &str,
         custom: &CustomPrograms,
@@ -335,7 +335,7 @@ impl TrackInstrument {
         &mut self,
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
         events: &[MidiEvent],
-        rate: u32,
+        rate: f64,
         start: u64,
         beat: f64,
         bpm: f64,
@@ -361,7 +361,7 @@ impl TrackInstrument {
             ))]
             Self::Hosted(hosted) => hosted.process(frames, start, events),
             Self::Leaf(leaf) => {
-                leaf.set_transport(beat, f64::from(rate) * 60.0 / bpm, !keys.stopped);
+                leaf.set_transport(beat, rate * 60.0 / bpm, !keys.stopped);
                 leaf.process_with_key_offline(frames, events, keys.direct, keys.pool);
             }
             Self::Custom(custom) => {
@@ -406,7 +406,7 @@ impl TrackInstrument {
 fn prepare_leaf(
     doc: &ProjectDocument,
     track: &Value,
-    rate: u32,
+    rate: f64,
     location: &str,
 ) -> Result<TrackInstrument, RenderError> {
     Instrument::prepare(doc, track, rate)
@@ -622,7 +622,7 @@ impl TrackMidi {
     pub(crate) fn prepare(
         doc: &ProjectDocument,
         track: &Value,
-        rate: u32,
+        rate: f64,
         tempo: &TempoMap,
         location: &str,
         custom: &CustomPrograms,

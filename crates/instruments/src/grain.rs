@@ -210,7 +210,7 @@ impl Grain {
         doc: &ProjectDocument,
         instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let sampler = &instrument["sampler"];
         if !sampler.is_null() && !sampler.is_object() {
@@ -230,7 +230,7 @@ impl Grain {
 
     pub(crate) fn prepare_sample(
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
         audio: Arc<Audio>,
         root: i32,
     ) -> Result<Self, InstrumentError> {
@@ -263,11 +263,11 @@ impl Grain {
 
     fn from_audio(
         params: [f32; PARAMETERS.len()],
-        sample_rate: u32,
+        sample_rate: f64,
         audio: Arc<Audio>,
         root: i32,
     ) -> Result<Self, InstrumentError> {
-        if audio.sample_rate == 0 || sample_rate == 0 {
+        if audio.sample_rate == 0 {
             return Err(InstrumentError::Invalid("zero sample rate"));
         }
         if audio.frames.is_empty() {
@@ -298,7 +298,7 @@ impl Grain {
             grain_shape,
             wet,
         ] = params;
-        let sr = f64::from(sample_rate);
+        let sr = sample_rate;
         let source_ratio = f64::from(audio.sample_rate) / sr;
         let length = audio.frames.len() as f64;
         let duration = (exp_map(size, 0.004, 0.4) * sr).max(64.0);
@@ -625,8 +625,14 @@ fn grain_window(shape: usize, phase: f64) -> f32 {
     }
 }
 
-pub(crate) fn default_sample(sample_rate: u32) -> Result<Audio, InstrumentError> {
-    if !(1..=768_000).contains(&sample_rate) {
+pub(crate) fn default_sample(rate: f64) -> Result<Audio, InstrumentError> {
+    // PCM keeps an integer source rate even on a fractional render clock.
+    let sample_rate = if rate.fract() == 0.0 {
+        rate as u32
+    } else {
+        48_000
+    };
+    if !(0.5..=768_000.0).contains(&rate) {
         return Err(InstrumentError::Invalid("grain sample rate"));
     }
     let sr = f64::from(sample_rate);

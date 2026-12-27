@@ -77,7 +77,7 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
     pub(super) fn open(
         &self,
         id: PluginId,
-        rate: u32,
+        rate: f64,
         bytes: &[u8],
         editor: bool,
     ) -> Result<PluginHost, NotaResult> {
@@ -145,7 +145,7 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
         &mut self,
         selection: RackInstrumentSelection,
         id: PluginId,
-        rate: u32,
+        rate: f64,
         remember: bool,
     ) -> Result<Arc<Approved>, NotaResult> {
         if self
@@ -187,7 +187,7 @@ impl<const INSTRUMENT: bool> Permission<INSTRUMENT> {
 impl Approved {
     pub(super) fn open<const INSTRUMENT: bool>(
         &self,
-        rate: u32,
+        rate: f64,
         bytes: &[u8],
         editor: bool,
     ) -> Result<PluginHost, NotaResult> {
@@ -247,7 +247,7 @@ pub(super) unsafe fn approve<const INSTRUMENT: bool>(
     grant: &mut Permission<INSTRUMENT>,
     id: *const c_char,
     receipt: *const RackInstrumentSelection,
-    rate: u32,
+    rate: f64,
     remember: bool,
 ) -> Result<Arc<Approved>, NotaResult> {
     if receipt.is_null() || !receipt.is_aligned() {
@@ -455,7 +455,7 @@ pub(crate) fn rack_diagnostic_host(catalog_index: i32) -> Option<PluginHost> {
     if grant.id != id || !matches!(id, PluginId::Vst3(_)) {
         return None;
     }
-    grant.open::<false>(48_000, &[], false).ok()
+    grant.open::<false>(48_000.0, &[], false).ok()
 }
 
 #[cfg(test)]

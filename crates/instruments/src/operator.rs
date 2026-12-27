@@ -171,13 +171,12 @@ impl Operator {
         _: &ProjectDocument,
         _: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut p = PARAMETERS.map(|parameter| parameter.default);
         if let Some(state) = state {
             decode_params(state, &mut p, true)?;
         }
-        let sample_rate = f64::from(sample_rate);
         let operators = array::from_fn(|op| {
             let base = 2 + op * 8;
             let shape = 48 + op * 3;

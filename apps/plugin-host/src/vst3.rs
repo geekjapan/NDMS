@@ -81,19 +81,19 @@ pub struct Vst3Unit {
     sleep_after: Option<u64>,
 }
 
-fn required_quiet_frames(sample_rate: u32, timing: PluginTiming) -> Option<u64> {
+fn required_quiet_frames(sample_rate: f64, timing: PluginTiming) -> Option<u64> {
     let Tail::Samples(tail) = timing.tail else {
         return None;
     };
     if timing.restart_required || timing.latency_changed {
         return None;
     }
-    Some(u64::from(tail.max(sample_rate / 4)) + u64::from(timing.latency))
+    Some(u64::from(tail.max((sample_rate / 4.0) as u32)) + u64::from(timing.latency))
 }
 
 impl Vst3Unit {
-    pub fn open(path: &Path, id: PluginId, sample_rate: u32) -> Result<Self, PluginError> {
-        if !(8_000..=192_000).contains(&sample_rate) {
+    pub fn open(path: &Path, id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
+        if !(8_000.0..=192_000.0).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
         }
         let PluginId::Vst3(_) = id else {
@@ -125,7 +125,7 @@ impl Vst3Unit {
             ));
         }
         let config = ProcessConfig::new(
-            f64::from(sample_rate),
+            sample_rate,
             BLOCK_FRAMES,
             SampleFormat::F32,
             if instrument {
@@ -539,15 +539,15 @@ mod tests {
     #[test]
     fn sleep_requires_reported_tail_and_applied_latency() {
         let timing = PluginTiming::new(96, Tail::Samples(576_000));
-        assert_eq!(required_quiet_frames(48_000, timing), Some(576_096));
+        assert_eq!(required_quiet_frames(48_000.0, timing), Some(576_096));
 
         let mut timing = PluginTiming::new(0, Tail::Infinite);
-        assert_eq!(required_quiet_frames(48_000, timing), None);
+        assert_eq!(required_quiet_frames(48_000.0, timing), None);
         timing.tail = Tail::Samples(0);
         timing.latency_changed = true;
-        assert_eq!(required_quiet_frames(48_000, timing), None);
+        assert_eq!(required_quiet_frames(48_000.0, timing), None);
         timing.latency_changed = false;
         timing.restart_required = true;
-        assert_eq!(required_quiet_frames(48_000, timing), None);
+        assert_eq!(required_quiet_frames(48_000.0, timing), None);
     }
 }

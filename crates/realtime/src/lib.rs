@@ -44,7 +44,7 @@ pub struct GraphStamp {
 pub struct Snapshot {
     pub stamp: GraphStamp,
     pub position: u64,
-    pub sample_rate: u32,
+    pub sample_rate: f64,
     pub playing: bool,
     pub peak: [f32; 2],
     pub master_controls: [f32; 2],
@@ -208,6 +208,12 @@ impl Graph {
 }
 
 impl Snapshot {
+    /// Device formats cannot represent a fractional offline clock.
+    pub fn device_rate(&self) -> Option<u32> {
+        (self.sample_rate.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&self.sample_rate))
+            .then_some(self.sample_rate as u32)
+    }
+
     fn words(self) -> [u64; 17] {
         let packed_meter = self.session_meter.map_or(0, |meter| {
             (u64::from(meter.numerator) << 16) | (u64::from(meter.denominator) << 24)
@@ -514,7 +520,7 @@ pub struct Control {
     shared: Arc<Shared>,
     intent: Intent,
     rejected: u64,
-    sample_rate: u32,
+    sample_rate: f64,
     cached: Cell<Snapshot>,
 }
 

@@ -44,7 +44,7 @@ pub(super) struct Meter {
 impl Meter {
     pub(super) fn new(rate: f64) -> Self {
         let stride = (rate / 5600.0).ceil() as usize;
-        let window = (0.180 * rate / stride as f64).round() as usize;
+        let window = (0.180 * rate / stride as f64).round().max(2.0) as usize;
         let mut bass_fft = Fft::new(FFT);
         for (index, point) in bass_fft.window.iter_mut().enumerate() {
             *point = if index < window {

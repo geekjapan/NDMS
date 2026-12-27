@@ -8,7 +8,7 @@ mod linear;
 pub(crate) mod natural;
 mod observation;
 
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor, db_gain};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor, db_gain};
 use filter::{Coefficients, STAGES, Shape};
 use linear::Linear;
 use natural::Natural;
@@ -42,10 +42,10 @@ const CHARACTER: usize = 74;
 pub(crate) fn prepare(
     _id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     validate_annotations(state)?;
-    if spec.sample_rate < 100 {
+    if spec.sample_rate < 100.0 {
         return Err(EffectError::Invalid(
             "EQ sample rate must be at least 100 Hz".into(),
         ));
@@ -59,7 +59,7 @@ pub(crate) fn prepare(
     for (index, value) in params.iter_mut().enumerate() {
         *value = clamp_parameter(index, *value);
     }
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     let bands = std::array::from_fn(|band| target_band(&params, band, rate));
     let phase = match params[PHASE].round() as usize {
         1 => Phase::Natural(Box::default()),

@@ -108,9 +108,10 @@ impl TempoMapping {
     pub fn preview(
         &self,
         seconds: f64,
-        rate: u32,
+        rate: impl Into<f64>,
     ) -> Option<(TempoMappingPreview, Option<TempoMappingCandidate>)> {
-        if !seconds.is_finite() {
+        let rate = rate.into();
+        if !seconds.is_finite() || !rate.is_finite() || rate <= 0.0 {
             return None;
         }
         let left_seconds = self.original.seconds_at(self.left);
@@ -169,7 +170,7 @@ impl TempoMapping {
                 .filter(|p| p.beat - self.right >= MIN_POINT_GAP),
         );
         let map = TempoMap::from_points(&points).ok()?;
-        if (map.seconds_at(self.right) - right_seconds).abs() > 1.0 / f64::from(rate.max(1)) {
+        if (map.seconds_at(self.right) - right_seconds).abs() > 1.0 / rate {
             return None;
         }
         Some((

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};

@@ -245,7 +245,9 @@ impl AnticipativeRenderer {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.renderer.sample_rate()
+        self.renderer
+            .whole_sample_rate()
+            .expect("parallel preparation requires a device rate")
     }
 
     /// Requests a new cache window immediately. A cold seek follows the configured miss policy.

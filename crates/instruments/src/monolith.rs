@@ -229,14 +229,13 @@ impl Monolith {
         _doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut values = PARAMETERS.map(|parameter| parameter.default);
         if let Some(bytes) = state {
             decode_params(bytes, &mut values, true)?;
         }
         let params = Params::read(values);
-        let sample_rate = f64::from(sample_rate);
         let contour = |[a, d, s, dc, rc, exp]: [f32; 6]| {
             let attack = rate(a, 0.001, 10.0, sample_rate);
             let decay = rate(d, 0.004, 20.0, sample_rate);

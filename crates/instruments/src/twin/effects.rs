@@ -40,7 +40,7 @@ pub(super) struct Inserts {
 }
 
 impl Inserts {
-    pub(super) fn prepare(enabled: [bool; 5], sample_rate: u32) -> Result<Self, InstrumentError> {
+    pub(super) fn prepare(enabled: [bool; 5], sample_rate: f64) -> Result<Self, InstrumentError> {
         let mut devices = std::array::from_fn(|_| None);
         for (slot, kind) in [25, 23, 24, 3, 2].into_iter().enumerate() {
             if !enabled[slot] {

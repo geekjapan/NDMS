@@ -22,6 +22,7 @@ pub struct TempoPoint {
 pub struct TempoMap {
     segments: Vec<Segment>,
     has_tempo_lane: bool,
+    sample_phase: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,6 +112,7 @@ impl TempoMap {
         }
         Ok(Self {
             has_tempo_lane: false,
+            sample_phase: 0.0,
             segments: vec![Segment {
                 beat: 0.0,
                 seconds: 0.0,
@@ -230,6 +232,7 @@ impl TempoMap {
         Ok(Self {
             segments,
             has_tempo_lane: true,
+            sample_phase: 0.0,
         })
     }
 
@@ -279,33 +282,47 @@ impl TempoMap {
         segment.beat + segment.beats_after(seconds - segment.seconds)
     }
 
-    pub fn beat_to_frame(&self, beat: f64, sample_rate: u32) -> u64 {
+    /// Fractional sample retained by a renderer after a seek. Beat and second
+    /// coordinates stay absolute, frame zero moves with the output grid.
+    pub fn set_sample_phase(&mut self, phase: f64) {
+        assert!((-0.5..=0.5).contains(&phase));
+        self.sample_phase = phase;
+    }
+
+    pub fn sample_phase(&self) -> f64 {
+        self.sample_phase
+    }
+
+    pub fn beat_to_frame(&self, beat: f64, sample_rate: impl Into<f64>) -> u64 {
         self.sample_at(beat, sample_rate).round() as u64
     }
 
-    pub fn frame_to_beat(&self, frame: u64, sample_rate: u32) -> f64 {
-        if sample_rate == 0 {
-            return 0.0;
-        }
+    pub fn frame_to_beat(&self, frame: u64, sample_rate: impl Into<f64>) -> f64 {
         self.beat_at_sample(frame as f64, sample_rate)
     }
 
-    pub fn sample_at(&self, beat: f64, sample_rate: u32) -> f64 {
-        self.seconds_at(beat) * f64::from(sample_rate)
+    pub fn sample_at(&self, beat: f64, sample_rate: impl Into<f64>) -> f64 {
+        self.seconds_at(beat) * sample_rate.into() - self.sample_phase
     }
 
-    pub(crate) fn beat_at_sample(&self, sample: f64, sample_rate: u32) -> f64 {
-        self.beat_at_seconds(sample / f64::from(sample_rate))
+    /// Convert a song coordinate that may fall between output frames.
+    pub fn beat_at_sample(&self, sample: f64, sample_rate: impl Into<f64>) -> f64 {
+        let sample_rate = sample_rate.into();
+        if sample_rate.is_finite() && sample_rate > 0.0 {
+            self.beat_at_seconds((sample + self.sample_phase) / sample_rate)
+        } else {
+            0.0
+        }
     }
 
     pub(crate) fn frames_to_next_change(
         &self,
         origin: f64,
         elapsed: u64,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Option<u32> {
         let distance = |point: &Segment| {
-            (point.seconds * f64::from(sample_rate) - origin).ceil() - elapsed as f64
+            (point.seconds * sample_rate - self.sample_phase - origin).ceil() - elapsed as f64
         };
         let next = self
             .segments

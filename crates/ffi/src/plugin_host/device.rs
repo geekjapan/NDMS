@@ -370,7 +370,7 @@ fn validate_state(
     target: Target,
     device: &Value,
     bytes: &[u8],
-    rate: u32,
+    rate: f64,
 ) -> Result<(), NotaResult> {
     let kind = target.kind(device).ok_or(NotaResult::InvalidArg)?;
     if kind == -1 && device["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {

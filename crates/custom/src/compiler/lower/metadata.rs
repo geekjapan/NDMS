@@ -377,7 +377,7 @@ impl<'a> Compiler<'a> {
 
     fn add_buffer(&mut self, buffer: Buffer, at: Position) -> Result<usize, Diagnostic> {
         let frames = buffer
-            .length(48_000)
+            .length(48_000.0)
             .map_err(|error| at.error(error.to_string()))?;
         let bytes = frames * buffer.channels * size_of::<f32>();
         if self.buffer_bytes + bytes > MAX_STATE_BYTES {

@@ -453,7 +453,7 @@ fn publishes_only_complete_outputs_and_keeps_existing_destinations() {
     }
 
     impl ExportRenderer for CancelAfterBlock<'_> {
-        fn sample_rate(&self) -> u32 {
+        fn sample_rate(&self) -> f64 {
             self.inner.sample_rate()
         }
 
@@ -645,7 +645,7 @@ fn injected_renderer_fault_discards_mix_and_every_stem() {
     }
 
     impl ExportRenderer for FailsAfter {
-        fn sample_rate(&self) -> u32 {
+        fn sample_rate(&self) -> f64 {
             self.inner.sample_rate()
         }
 

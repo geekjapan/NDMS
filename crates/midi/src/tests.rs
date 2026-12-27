@@ -13,7 +13,7 @@ fn timeline(tracks: Value, session: Value) -> MidiTimeline {
     prepare_fixture(tracks, session, 1000)
 }
 
-fn prepare_fixture(tracks: Value, session: Value, sample_rate: u32) -> MidiTimeline {
+fn prepare_fixture(tracks: Value, session: Value, sample_rate: impl Into<f64>) -> MidiTimeline {
     let empty = ProjectDocument::new();
     let mut manifest = empty.manifest().clone();
     manifest["tracks"] = tracks;
@@ -1107,4 +1107,211 @@ fn scene_at_the_rendered_block_end_can_no_longer_be_cancelled() {
             started: true
         }]
     );
+}
+
+#[test]
+fn fractional_note_edges_stay_in_their_half_open_render_window() {
+    let midi = timeline(
+        json!([{"type":1,"midiClips":[{
+            "startBeat":0,"lengthBeats":1,
+            "notes":[{"pitch":60,"start":0.2015,"length":0.004,"velocity":1.0}]
+        }]}]),
+        Value::Null,
+    );
+    let mut events = Vec::new();
+    midi.arrangement_track_events(0, 100, 1, |event| events.push((100, event)));
+    midi.arrangement_track_events(0, 101, 2, |event| {
+        events.push((101 + u64::from(event.frame_offset), event))
+    });
+    assert_eq!(note_edges(&events), [(100, true, 60), (102, false, 60)]);
+}
+
+fn note_edges(events: &[(u64, MidiEvent)]) -> Vec<(u64, bool, u8)> {
+    notes(events)
+        .into_iter()
+        .map(|(frame, on, pitch, _)| (frame, on, pitch))
+        .collect()
+}
+
+#[test]
+fn indexed_and_chased_notes_follow_the_fractional_playhead() {
+    for rate in [48_000.0, 48_000.5] {
+        let beat = |sample: f64| sample / (rate / 2.0);
+        let midi = prepare_fixture(
+            json!([{"type":1,"midiClips":[{
+                "startBeat":0,"lengthBeats":1,
+                "notes":[
+                    {"pitch":59,"start":beat(97.125),"length":beat(2.5)},
+                    {"pitch":60,"start":beat(101.125),"length":beat(2.5)},
+                    {"pitch":61,"start":beat(101.875),"length":beat(1.0)},
+                    {"pitch":63,"start":beat(104.125),"length":beat(2.0)}
+                ]
+            }]}]),
+            Value::Null,
+            rate,
+        );
+        for (phase, expected) in [
+            (
+                0.25,
+                [
+                    (0, true, 60),
+                    (1, true, 61),
+                    (2, false, 61),
+                    (3, false, 60),
+                    (3, true, 63),
+                ],
+            ),
+            (
+                -0.25,
+                [
+                    (1, true, 60),
+                    (2, true, 61),
+                    (3, false, 60),
+                    (3, false, 61),
+                    (4, true, 63),
+                ],
+            ),
+        ] {
+            let indexed = |blocks: &[u32]| {
+                let mut start = 100;
+                let mut events = Vec::with_capacity(expected.len());
+                ALLOCATOR_CALLS.set(0);
+                for &frames in blocks {
+                    midi.arrangement_track_events_with_phase(0, start, frames, phase, |event| {
+                        events.push((start - 100 + u64::from(event.frame_offset), event));
+                    });
+                    start += u64::from(frames);
+                }
+                assert_eq!(ALLOCATOR_CALLS.get(), 0);
+                note_edges(&events)
+            };
+            assert_eq!(indexed(&[5]), expected, "rate {rate}, phase {phase}");
+            assert_eq!(indexed(&[1, 1, 3]), expected, "rate {rate}, phase {phase}");
+
+            let mut player = midi.new_player();
+            player.wrap_arrangement_with_phase(100, phase, None);
+            let mut played = Vec::new();
+            player
+                .process(&midi, 5, |event| {
+                    played.push((u64::from(event.frame_offset), event));
+                })
+                .unwrap();
+            assert_eq!(note_edges(&played), expected, "rate {rate}, phase {phase}");
+        }
+
+        let releases = midi.arrangement_loop_releases_at_sample(102.99);
+        assert_eq!(releases.len(), 1);
+        assert!(matches!(
+            releases[0].kind,
+            MidiEventKind::NoteOff { pitch: 60, .. }
+        ));
+    }
+}
+
+#[test]
+fn recorded_note_edges_lose_only_roundoff_before_flooring() {
+    for phase in [0.0, 0.25, -0.25] {
+        let beat = |sample: f64| 1.0 + (sample + phase) / 4000.0;
+        let midi = prepare_fixture(
+            json!([{"type":1,"midiClips":[{
+                "startBeat":0,"lengthBeats":2,
+                "notes":[
+                    {"pitch":60,"start":beat(22.99999),"length":0.125},
+                    {"pitch":61,"start":beat(23.0),"length":0.125}
+                ]
+            }]}]),
+            Value::Null,
+            8000,
+        );
+        let mut indexed = Vec::new();
+        midi.arrangement_track_events_with_phase(0, 4000, 24, phase, |event| {
+            indexed.push((u64::from(event.frame_offset), event));
+        });
+        let mut player = midi.new_player();
+        player.seek_with_phase(4000, phase);
+        let mut played = Vec::new();
+        player
+            .process(&midi, 24, |event| {
+                played.push((u64::from(event.frame_offset), event));
+            })
+            .unwrap();
+        let expected = [(22, true, 60), (23, true, 61)];
+        assert_eq!(note_edges(&indexed), expected);
+        assert_eq!(note_edges(&played), expected);
+    }
+}
+
+#[test]
+fn exact_sample_grid_note_after_noninteger_rate_seek() {
+    let midi = prepare_fixture(
+        json!([{"type":1,"midiClips":[{
+            "startBeat":0,"lengthBeats":8,
+            "notes":[{"pitch":60,"start":4,"length":0.25}]
+        }]}]),
+        Value::Null,
+        48_000.5,
+    );
+    let mut player = midi.new_player();
+    // Four beats at 120 BPM and 48000.5 Hz is exactly sample 96001.
+    for (phase, offset) in [(0.0, 1), (0.25, 0), (-0.25, 1)] {
+        player.seek_with_phase(96_000, phase);
+        let mut played = Vec::new();
+        player
+            .process(&midi, 2, |event| {
+                played.push((u64::from(event.frame_offset), event));
+            })
+            .unwrap();
+        assert_eq!(note_edges(&played), [(offset, true, 60)]);
+    }
+    player.seek(96_000);
+    let mut played = Vec::new();
+    player
+        .process(&midi, 2, |event| {
+            played.push((u64::from(event.frame_offset), event));
+        })
+        .unwrap();
+    assert_eq!(note_edges(&played), [(1, true, 60)]);
+}
+
+#[test]
+fn fractional_seek_and_wrap_preserve_the_session_slot_clock() {
+    let rate = 48_000.5;
+    let beat = |sample: f64| sample / (rate / 2.0);
+    let midi = prepare_fixture(
+        json!([
+            {"type":1,"sessionSlots":[{
+                "scene":0,"lengthBeats":1,
+                "notes":[
+                    {"pitch":60,"start":0,"length":beat(2.75)},
+                    {"pitch":61,"start":beat(4.75),"length":beat(1.5)}
+                ]
+            }]},
+            {"type":1,"midiClips":[{
+                "startBeat":0,"lengthBeats":1,
+                "notes":[{"pitch":63,"start":beat(200.5),"length":beat(3.0)}]
+            }]}
+        ]),
+        json!({"launchQuant":0}),
+        rate,
+    );
+    let mut player = midi.new_player();
+    player.sync_arrangement_with_phase(100, 0.25);
+    player.queue_slot_immediate(&midi, 0, 0).unwrap();
+    let process = |player: &mut crate::MidiPlayer, frames| {
+        let mut events = Vec::new();
+        player
+            .process(&midi, frames, |event| {
+                events.push((u64::from(event.frame_offset), event));
+            })
+            .unwrap();
+        note_edges(&events)
+    };
+    assert_eq!(process(&mut player, 2), [(0, true, 60)]);
+    player.seek_session_with_phase(200, -0.25);
+    assert_eq!(
+        process(&mut player, 3),
+        [(0, false, 60), (0, true, 63), (2, true, 61)]
+    );
+    player.wrap_session_with_phase(300, 0.25);
+    assert_eq!(process(&mut player, 3), [(1, false, 61)]);
 }

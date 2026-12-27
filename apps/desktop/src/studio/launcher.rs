@@ -1432,8 +1432,7 @@ fn state(scene: usize, pending: Option<usize>, active: Option<usize>) -> LaunchS
 
 fn queue_time(launch: &StudioLaunch) -> Option<f64> {
     let remaining = launch.pending_scene_frame?.saturating_sub(launch.frame);
-    (launch.sample_rate != 0 && launch.playing)
-        .then(|| remaining as f64 / f64::from(launch.sample_rate))
+    (launch.sample_rate != 0.0 && launch.playing).then(|| remaining as f64 / launch.sample_rate)
 }
 
 fn launch_button(

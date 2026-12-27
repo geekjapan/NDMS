@@ -702,7 +702,7 @@ impl Consort {
         _doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
-        sample_rate: u32,
+        sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let mut values = PARAMETERS.map(|param| param.default);
         if let Some(bytes) = state {
@@ -715,7 +715,7 @@ impl Consort {
                 values[i + 70]
             }
         }));
-        let sr = f64::from(sample_rate);
+        let sr = sample_rate;
         let slot_count = [1, 2, 4][steps(p.voicemode, 2.0)];
         let patch = Patch::new(&values[107..145])?;
         let delay_enabled = p.dlymix > 0.0 || patch.patched[DST_DELAY + 2];

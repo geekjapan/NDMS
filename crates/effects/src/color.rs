@@ -13,16 +13,16 @@ mod notes;
 pub(crate) mod oversample;
 mod vintage;
 
-use crate::{DeviceState, EffectError, Fused, PrepareSpec, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Fused, Processor};
 use std::f64::consts::TAU;
 
 pub(crate) fn prepare(
     id: &str,
     state: &DeviceState<'_>,
-    spec: PrepareSpec,
+    spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     state.reject_bytes()?;
-    let rate = f64::from(spec.sample_rate);
+    let rate = spec.sample_rate;
     match id {
         "amp" => Ok(Box::new(amp::Amp::new(state, rate)?)),
         "crush" => Ok(Box::new(crush::Crush::new(state, rate)?)),

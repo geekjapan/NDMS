@@ -1938,7 +1938,7 @@ impl Playback {
             && !snapshot.render_faulted
             && self.graph_target == Some(snapshot.stamp)
             && !output.status().needs_reconnect)
-            .then_some((snapshot.sample_rate, snapshot.position))
+            .then_some((output.sample_rate(), snapshot.position))
     }
 
     pub fn recording_session_event(&mut self) -> Option<SessionEvent> {

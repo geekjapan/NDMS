@@ -45,8 +45,8 @@ pub enum HostedInsertError {
     #[error("the approved plugin at {insert:?} uses {actual} Hz, expected {expected} Hz")]
     SampleRate {
         insert: EffectId,
-        actual: u32,
-        expected: u32,
+        actual: f64,
+        expected: f64,
     },
     #[error("hosted insert {0:?} has an unsupported sidechain or automation lane")]
     UnsupportedRouting(EffectId),
@@ -61,7 +61,7 @@ pub enum HostedInsertError {
 struct Binding {
     insert: EffectId,
     plugin: PluginId,
-    rate: u32,
+    rate: f64,
     latency: usize,
 }
 
@@ -172,7 +172,7 @@ impl PreparedHostedInsert {
         let binding = Binding {
             insert,
             plugin: endpoint.plugin_id(),
-            rate: endpoint.sample_rate(),
+            rate: f64::from(endpoint.sample_rate()),
             latency: endpoint.latency_frames() as usize,
         };
         Ok(Self {
@@ -239,7 +239,7 @@ pub struct HostedOfflineRenderer {
 impl HostedOfflineRenderer {
     pub fn prepare(
         document: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         inserts: Vec<PreparedOfflineHostedInsert>,
     ) -> Result<Self, RenderError> {
         Self::prepare_with_custom(document, rate, inserts, &CustomPrograms::default())
@@ -248,7 +248,7 @@ impl HostedOfflineRenderer {
     /// Assemble an offline graph from independent synchronous hosts and approved programs.
     pub fn prepare_with_custom(
         document: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         inserts: Vec<PreparedOfflineHostedInsert>,
         custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
@@ -257,7 +257,7 @@ impl HostedOfflineRenderer {
 
     pub fn prepare_with_sources(
         document: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         inserts: Vec<PreparedOfflineHostedInsert>,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
@@ -267,7 +267,7 @@ impl HostedOfflineRenderer {
 
     pub fn prepare_with_rack_effects(
         document: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         inserts: Vec<PreparedOfflineHostedInsert>,
         rack_effects: Vec<PreparedOfflineRackEffect>,
         custom: &CustomPrograms,
@@ -286,7 +286,7 @@ impl HostedOfflineRenderer {
 
     pub fn prepare_with_rack_plugins(
         document: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         inserts: Vec<PreparedOfflineHostedInsert>,
         rack_effects: Vec<PreparedOfflineRackEffect>,
         rack_instruments: Vec<PreparedOfflineRackInstrument>,
@@ -307,7 +307,7 @@ impl HostedOfflineRenderer {
     /// An offline mix can play printed tracks alongside independently hosted inserts.
     pub fn prepare_with_frozen(
         document: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         inserts: Vec<PreparedOfflineHostedInsert>,
         racks: (
             Vec<PreparedOfflineRackEffect>,
@@ -315,7 +315,7 @@ impl HostedOfflineRenderer {
         ),
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
     ) -> Result<Self, RenderError> {
         Self::prepare_with_frozen_in_mode(
             document, rate, inserts, racks, custom, policy, frozen, true,
@@ -329,7 +329,7 @@ impl HostedOfflineRenderer {
     )]
     pub fn prepare_with_frozen_in_mode(
         document: &ProjectDocument,
-        rate: u32,
+        rate: impl Into<f64>,
         inserts: Vec<PreparedOfflineHostedInsert>,
         racks: (
             Vec<PreparedOfflineRackEffect>,
@@ -337,10 +337,11 @@ impl HostedOfflineRenderer {
         ),
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
         offline_mode: bool,
     ) -> Result<Self, RenderError> {
         let (rack_effects, rack_instruments) = racks;
+        let rate = rate.into();
         let mut hosted = HostedInserts::bind_offline(document, rate, inserts, offline_mode)?;
         let rack_faults = rack::bind(
             &mut hosted,
@@ -372,13 +373,21 @@ impl HostedOfflineRenderer {
         self.renderer.position()
     }
 
-    pub fn sample_rate(&self) -> u32 {
+    pub fn sample_rate(&self) -> f64 {
         self.renderer.sample_rate()
     }
 
+    pub fn sample_phase(&self) -> f64 {
+        self.renderer.tempo.sample_phase()
+    }
+
     pub fn seek(&mut self, frame: u64) -> Result<(), RenderError> {
+        self.seek_with_phase(frame, 0.0)
+    }
+
+    pub fn seek_with_phase(&mut self, frame: u64, phase: f64) -> Result<(), RenderError> {
         self.check_host()?;
-        self.renderer.seek(frame);
+        self.renderer.seek_with_phase(frame, phase, false);
         self.check_host()
     }
 
@@ -441,6 +450,10 @@ impl HostedOfflineRenderer {
     }
 
     pub fn render(&mut self, frames: usize, block_size: usize) -> Result<Audio, RenderError> {
+        let file_rate = self
+            .renderer
+            .whole_sample_rate()
+            .ok_or(RenderError::InvalidSampleRate)?;
         self.check_host()?;
         if block_size == 0 {
             return Err(RenderError::InvalidBlockSize);
@@ -454,7 +467,7 @@ impl HostedOfflineRenderer {
             self.process(block)?;
         }
         Ok(Audio {
-            sample_rate: self.sample_rate(),
+            sample_rate: file_rate,
             frames: output,
         })
     }
@@ -481,13 +494,14 @@ impl HostedOfflineRenderer {
 pub(crate) struct HostedClock {
     tempo: TempoMap,
     meter: ndms_transport::MeterMap,
-    rate: u32,
+    rate: f64,
     loop_region: Option<ndms_plugins::PluginLoop>,
     stopped_at: std::sync::atomic::AtomicU64,
+    sample_phase: std::sync::atomic::AtomicU64,
 }
 
 impl HostedClock {
-    fn prepare(document: &ProjectDocument, rate: u32) -> Result<Self, RenderError> {
+    fn prepare(document: &ProjectDocument, rate: f64) -> Result<Self, RenderError> {
         let manifest = document.manifest();
         let tempo = TempoMap::from_manifest(manifest)?;
         let loop_region =
@@ -503,7 +517,17 @@ impl HostedClock {
             rate,
             loop_region,
             stopped_at: u64::MAX.into(),
+            sample_phase: 0.into(),
         })
+    }
+
+    pub(crate) fn set_sample_phase(&self, phase: f64) {
+        self.sample_phase
+            .store(phase.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn phase(&self) -> f64 {
+        f64::from_bits(self.sample_phase.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn hold(&self, position: Option<u64>) {
@@ -517,7 +541,9 @@ impl HostedClock {
         let stopped = self.stopped_at.load(std::sync::atomic::Ordering::Relaxed);
         let playing = stopped == u64::MAX;
         let frame = if playing { frame } else { stopped };
-        let beat = self.tempo.frame_to_beat(frame, self.rate);
+        let beat = self
+            .tempo
+            .beat_at_sample(frame as f64 + self.phase(), self.rate);
         let meter = self.meter.at_beat(beat + 1e-10).marker;
         let sample_position = i64::try_from(frame).unwrap_or(i64::MAX);
         ndms_plugins::PluginTransport {
@@ -545,7 +571,7 @@ impl HostedInserts {
     fn clock(
         &mut self,
         document: &ProjectDocument,
-        rate: u32,
+        rate: f64,
     ) -> Result<Arc<HostedClock>, RenderError> {
         if let Some(clock) = &self.clock {
             return Ok(clock.clone());
@@ -568,7 +594,7 @@ impl HostedInserts {
 
     pub(crate) fn bind(
         document: &ProjectDocument,
-        rate: u32,
+        rate: f64,
         inserts: Vec<PreparedHostedInsert>,
     ) -> Result<Self, RenderError> {
         let mut bindings = Self::default();
@@ -601,7 +627,7 @@ impl HostedInserts {
 
     fn bind_offline(
         document: &ProjectDocument,
-        rate: u32,
+        rate: f64,
         inserts: Vec<PreparedOfflineHostedInsert>,
         offline_mode: bool,
     ) -> Result<Self, RenderError> {
@@ -631,7 +657,7 @@ impl HostedInserts {
     fn insert(
         &mut self,
         document: &ProjectDocument,
-        rate: u32,
+        rate: f64,
         clock: &Arc<HostedClock>,
         binding: Binding,
         mut host: Host,
@@ -871,6 +897,7 @@ impl HostedProcessor {
             if !self.invalid_tile {
                 self.invalid_tile = !self.automation.append(
                     &self.clock.tempo,
+                    self.clock.phase(),
                     absolute,
                     offset,
                     &mut self.parameters,
@@ -1055,7 +1082,7 @@ mod clock_tests {
                     "loopOn":true,"loopStart":3.5,"loopEnd":5.25}
             }))
             .unwrap();
-        let clock = HostedClock::prepare(&document, 48_000).unwrap();
+        let clock = HostedClock::prepare(&document, 48_000.0).unwrap();
         let first = clock.snapshot(84_000);
         let next = clock.snapshot(84_064);
         assert_eq!(first.beat_position, 3.5);

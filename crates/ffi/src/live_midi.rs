@@ -1085,7 +1085,7 @@ mod tests {
         let render = || {
             let mut block = [[0.0f32; 2]; 4096];
             access(engine, (), (), |engine| {
-                engine.render(&mut block, None, Some(48_000)).unwrap();
+                engine.render(&mut block, None, Some(48_000.0)).unwrap();
             });
             block
                 .into_iter()
@@ -1220,7 +1220,7 @@ mod tests {
         let render = || {
             access(engine, (), (), |engine| {
                 engine
-                    .render(&mut [[0.0; 2]; 128], None, Some(48_000))
+                    .render(&mut [[0.0; 2]; 128], None, Some(48_000.0))
                     .unwrap();
             })
         };

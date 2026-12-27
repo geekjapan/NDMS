@@ -40,7 +40,7 @@ struct ArrangementLoop {
 
 #[derive(Clone, Debug)]
 pub struct Transport {
-    sample_rate: u32,
+    sample_rate: f64,
     tempo: TempoMap,
     meter: MeterMap,
     state: State,
@@ -54,8 +54,13 @@ pub struct Transport {
 }
 
 impl Transport {
-    pub fn new(sample_rate: u32, tempo: TempoMap, meter: MeterMap) -> Result<Self, TimeError> {
-        if sample_rate == 0 {
+    pub fn new(
+        sample_rate: impl Into<f64>,
+        tempo: TempoMap,
+        meter: MeterMap,
+    ) -> Result<Self, TimeError> {
+        let sample_rate = sample_rate.into();
+        if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
             return Err(TimeError::SampleRate);
         }
         Ok(Self {
@@ -73,7 +78,7 @@ impl Transport {
         })
     }
 
-    pub fn from_manifest(manifest: &Value, sample_rate: u32) -> Result<Self, TimeError> {
+    pub fn from_manifest(manifest: &Value, sample_rate: impl Into<f64>) -> Result<Self, TimeError> {
         let mut result = Self::new(
             sample_rate,
             TempoMap::from_manifest(manifest)?,
@@ -189,8 +194,7 @@ impl Transport {
         }
         let marker = self.meter.at_beat(self.anchor_beat).marker;
         let pulses = u64::from(bars) * u64::from(marker.pulses_per_bar());
-        let frames_per_beat =
-            f64::from(self.sample_rate) * 60.0 / self.tempo.bpm_at(self.anchor_beat);
+        let frames_per_beat = self.sample_rate * 60.0 / self.tempo.bpm_at(self.anchor_beat);
         let frames_per_pulse =
             marker.beats_per_bar() * frames_per_beat / f64::from(marker.pulses_per_bar());
         let frames = (pulses as f64 * frames_per_pulse).round() as u64;

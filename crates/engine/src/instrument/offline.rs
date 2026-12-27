@@ -70,7 +70,7 @@ impl OfflinePool {
         tracks: &mut [TrackSource],
         midi: &mut MidiRender,
         tempo: &TempoMap,
-        rate: u32,
+        rate: f64,
         start: u64,
         (frames, activity): (usize, Option<ActivityBlock<'_>>),
     ) -> bool {
@@ -111,7 +111,7 @@ fn render(
     tracks: &mut [TrackSource],
     leaves: &mut [Leaf],
     tempo: &TempoMap,
-    rate: u32,
+    rate: f64,
     start: u64,
     pool: &ThreadPool,
 ) {

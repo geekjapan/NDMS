@@ -132,7 +132,7 @@ impl Runtime {
         self.metronome = false;
     }
 
-    fn trigger(&mut self, accent: ClickAccent, rate: u32) {
+    fn trigger(&mut self, accent: ClickAccent, rate: f64) {
         self.voice = match accent {
             ClickAccent::Muted => Voice::Silent,
             ClickAccent::Normal if self.samples[0].is_some() => Voice::Sample {
@@ -155,7 +155,7 @@ impl Runtime {
         };
     }
 
-    fn mix(&mut self, rate: u32, main: &mut [f32; 2], cue: Option<&mut [f32; 2]>) {
+    fn mix(&mut self, rate: f64, main: &mut [f32; 2], cue: Option<&mut [f32; 2]>) {
         let value = match &mut self.voice {
             Voice::Silent => return,
             Voice::BuiltIn {
@@ -169,7 +169,7 @@ impl Runtime {
                 }
                 let envelope = *remaining as f32 / click_frames(rate) as f32;
                 let sample = phase.sin() as f32 * envelope * 0.5 * self.gain;
-                *phase += TAU * *frequency / f64::from(rate);
+                *phase += TAU * *frequency / rate;
                 if *phase >= TAU {
                     *phase -= TAU;
                 }
@@ -186,7 +186,7 @@ impl Runtime {
                 };
                 let next = sample.frames.get(index + 1).copied().unwrap_or_default();
                 let fraction = (*position - index as f64) as f32;
-                *position += f64::from(sample.sample_rate) / f64::from(rate);
+                *position += f64::from(sample.sample_rate) / rate;
                 std::array::from_fn(|channel| {
                     (current[channel] + (next[channel] - current[channel]) * fraction) * self.gain
                 })
@@ -216,7 +216,7 @@ impl Runtime {
         &mut self,
         count: &mut CountIn,
         frames_per_beat: f64,
-        rate: u32,
+        rate: f64,
         prefix: &mut [[f32; 2]],
         mut cue: Option<&mut [[f32; 2]]>,
     ) {
@@ -237,7 +237,7 @@ impl Runtime {
     fn device_mixer(
         &self,
         mut count: CountIn,
-        rate: u32,
+        rate: f64,
         frames_per_beat: f64,
     ) -> Box<ndms_realtime::CountInMixer> {
         let mut voice = Self {
@@ -267,7 +267,7 @@ impl Runtime {
             .take_if(|count| count.device_frames_per_beat.is_none())
         {
             let frames_per_beat =
-                240.0 * f64::from(rate) / (engine.bpm() * f64::from(count.marker.denominator));
+                240.0 * rate / (engine.bpm() * f64::from(count.marker.denominator));
             let nominal = ((count.beats - count.position) * frames_per_beat).round() as usize;
             leading = nominal.min(output.len());
             let prefix = &mut output[..leading];
@@ -294,7 +294,7 @@ impl Runtime {
             engine.wrap_pending_seam();
         }
         let start_beat = engine.position();
-        let song_start = engine.frame();
+        let song_start = engine.song_sample();
         let output = &mut output[leading..];
         let mut cue = cue.map(|cue| &mut cue[leading..]);
         let inline_click = self.metronome
@@ -329,26 +329,27 @@ impl Runtime {
     fn mix_playing(
         &mut self,
         engine: &Engine,
-        mut song_frame: u64,
+        mut song_sample: f64,
         output: &mut [[f32; 2]],
         mut cue: Option<&mut [[f32; 2]]>,
     ) {
         let rate = engine.sample_rate();
-        let loop_range = loop_frames(engine).filter(|range| song_frame < range.end);
+        let loop_range = loop_samples(engine).filter(|range| song_sample < range.end);
         let renderer = engine.cached_renderer();
         let meter_lane = engine.document().manifest()["transport"]["meterMarkers"]
             .as_array()
             .is_some_and(|markers| !markers.is_empty());
         for (index, frame) in output.iter_mut().enumerate() {
             if let Some(range) = &loop_range
-                && song_frame == range.end
+                && song_sample >= range.end - 0.5
             {
-                song_frame = range.start;
+                song_sample = range.start;
                 self.last_pulse = None;
             }
-            let clock = renderer.and_then(|renderer| renderer.observed_session_clock(song_frame));
+            let clock = renderer
+                .and_then(|renderer| renderer.observed_session_clock(song_sample.round() as u64));
             let beat = clock.map_or_else(
-                || engine.beat_at_seconds(song_frame as f64 / f64::from(rate)),
+                || engine.beat_at_seconds(song_sample / rate),
                 |clock| clock.beat,
             );
             let scene_meter = clock.map_or_else(
@@ -378,7 +379,7 @@ impl Runtime {
             }
             self.last_pulse = Some(id);
             self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
-            song_frame = song_frame.saturating_add(1);
+            song_sample += 1.;
         }
     }
 
@@ -400,7 +401,7 @@ impl Runtime {
             return;
         }
         let rate = engine.sample_rate();
-        let increase = engine.bpm() / (60.0 * f64::from(rate) * region.marker.beats_per_bar());
+        let increase = engine.bpm() / (60.0 * rate * region.marker.beats_per_bar());
         for (index, frame) in output.iter_mut().enumerate() {
             let pulse =
                 (preview.phase * f64::from(region.marker.pulses_per_bar()) + 1e-9).floor() as u64;
@@ -419,8 +420,8 @@ impl Runtime {
     }
 }
 
-fn click_frames(rate: u32) -> u32 {
-    (CLICK_LENGTH_SECONDS * f64::from(rate)) as u32
+fn click_frames(rate: f64) -> u32 {
+    (CLICK_LENGTH_SECONDS * rate) as u32
 }
 
 fn mix_frame(target: &mut [f32; 2], click: [f32; 2]) {
@@ -429,14 +430,14 @@ fn mix_frame(target: &mut [f32; 2], click: [f32; 2]) {
     }
 }
 
-pub(crate) fn loop_frames(engine: &Engine) -> Option<std::ops::Range<u64>> {
+fn loop_samples(engine: &Engine) -> Option<std::ops::Range<f64>> {
     let transport = &engine.document().manifest()["transport"];
     if transport["loopOn"].as_bool() != Some(true) {
         return None;
     }
-    let rate = f64::from(engine.sample_rate());
-    let start = (engine.seconds_at_beat(transport["loopStart"].as_f64()?) * rate).round() as u64;
-    let end = (engine.seconds_at_beat(transport["loopEnd"].as_f64()?) * rate).round() as u64;
+    let rate = engine.sample_rate();
+    let start = engine.seconds_at_beat(transport["loopStart"].as_f64()?) * rate;
+    let end = engine.seconds_at_beat(transport["loopEnd"].as_f64()?) * rate;
     (start < end).then_some(start..end)
 }
 
@@ -473,8 +474,8 @@ pub(crate) fn count_in_frames(engine: &Engine) -> usize {
         if count.device_frames_per_beat.is_some() {
             return engine.runtime.count_in_remaining().unwrap_or_default() as usize;
         }
-        let frames_per_beat = 240.0 * f64::from(engine.sample_rate())
-            / (engine.bpm() * f64::from(count.marker.denominator));
+        let frames_per_beat =
+            240.0 * engine.sample_rate() / (engine.bpm() * f64::from(count.marker.denominator));
         ((count.beats - count.position).max(0.0) * frames_per_beat).round() as usize
     })
 }
@@ -512,7 +513,7 @@ pub(crate) fn start_count_in(engine: &mut Engine) -> Result<bool, NotaResult> {
     let device_frames_per_beat = engine
         .runtime
         .has_output()
-        .then(|| 240.0 * f64::from(rate) / (engine.bpm() * f64::from(marker.denominator)));
+        .then(|| 240.0 * rate / (engine.bpm() * f64::from(marker.denominator)));
     let count = CountIn {
         device_frames_per_beat,
         marker,
@@ -755,4 +756,25 @@ pub extern "C" fn nota_transport_set_click_sound(
         runtime.samples[strong as usize] = sample;
         Ok(())
     })
+}
+
+#[test]
+fn fractional_seek_to_pulse_plays_the_same_click_as_an_aligned_pulse() {
+    let rate = 48_000.5;
+    let render = |beat| {
+        let mut engine = Engine::new();
+        engine.set_bpm(120.).unwrap();
+        engine.transport_runtime.metronome = true;
+        engine.seek(beat).unwrap();
+        engine.set_playing(true);
+        let mut out = [[0.; 2]; 128];
+        engine.render(&mut out, None, Some(rate)).unwrap();
+        out
+    };
+    let aligned = render(4.0);
+    assert!(aligned.iter().any(|sample| sample[0].abs() > 0.01));
+    // Beats 1 and 5 are both regular pulses, one quarter of a sample off the grid.
+    let regular = render(1.0);
+    assert!(regular.iter().any(|sample| sample[0].abs() > 0.01));
+    assert_eq!(render(5.0), regular);
 }

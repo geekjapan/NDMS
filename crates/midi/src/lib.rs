@@ -180,6 +180,7 @@ impl Destination {
 #[derive(Clone, Copy)]
 struct Scheduled {
     frame: u64,
+    sample: f64,
     event: MidiEvent,
     order: usize,
     articulation: articulation::Event,
@@ -320,7 +321,7 @@ struct NoteIndex {
 pub struct MidiTimeline {
     identity: u64,
     tempo: TempoMap,
-    sample_rate: u32,
+    sample_rate: f64,
     tracks: Vec<Track>,
     arrangement: Vec<Scheduled>,
     articulation_chase: articulation::ChaseIndex,
@@ -347,8 +348,9 @@ impl MidiTimeline {
     pub fn prepare(
         doc: &ProjectDocument,
         tempo: &TempoMap,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
     ) -> Result<Self, MidiError> {
+        let sample_rate = sample_rate.into();
         let mut timeline = manifest::parse(doc.manifest(), tempo, sample_rate)?;
         let clock = clip::Clock::new(tempo, sample_rate);
         let mut arrangement = Vec::new();
@@ -471,13 +473,85 @@ impl MidiTimeline {
         }
     }
 
+    /// Play prepared events against an origin displaced from `start_frame` by up to half a sample.
+    pub fn arrangement_track_events_with_phase(
+        &self,
+        track: usize,
+        start_frame: u64,
+        frames: u32,
+        phase: f64,
+        mut emit: impl FnMut(MidiEvent),
+    ) {
+        if phase == 0.0 {
+            self.arrangement_track_events(track, start_frame, frames, emit);
+            return;
+        }
+        debug_assert!((-0.5..=0.5).contains(&phase));
+        let Some(indices) = self.arrangement_tracks.get(track) else {
+            return;
+        };
+        let end = start_frame.saturating_add(u64::from(frames));
+        let first = indices.partition_point(|index| {
+            self.arrangement[*index].frame < start_frame.saturating_sub(1)
+        });
+        let timed = indices[first..]
+            .iter()
+            .map(|&index| self.arrangement[index])
+            .take_while(|entry| entry.frame <= end)
+            .filter_map(|mut entry| {
+                let original_frame = entry.frame;
+                if entry.sample.is_finite() {
+                    let sample = clip::snap_sample(entry.sample - phase);
+                    if sample < 0.0 {
+                        return None;
+                    }
+                    entry.frame = sample.floor() as u64;
+                }
+                (start_frame..end)
+                    .contains(&entry.frame)
+                    .then_some((original_frame, entry))
+            });
+        // Each stream retains the prepared ordering, since a displaced event moves one frame.
+        let mut same = timed
+            .clone()
+            .filter(|(frame, entry)| *frame == entry.frame)
+            .peekable();
+        let mut moved = timed
+            .filter(|(frame, entry)| *frame != entry.frame)
+            .peekable();
+        loop {
+            let next = match (same.peek(), moved.peek()) {
+                (Some((_, a)), Some((_, b))) if a.key() <= b.key() => same.next(),
+                (_, Some(_)) => moved.next(),
+                (Some(_), None) => same.next(),
+                (None, None) => break,
+            };
+            if let Some((_, entry)) = next {
+                emit(MidiEvent {
+                    frame_offset: (entry.frame - start_frame) as u32,
+                    ..entry.event
+                });
+            }
+        }
+    }
+
     /// Releases Arrangement notes which would otherwise cross the loop boundary.
     /// This index is built during render preparation, never at the seam.
     pub fn arrangement_loop_releases(&self, end: u64) -> Vec<MidiEvent> {
+        self.arrangement_loop_releases_at_sample(end as f64)
+    }
+
+    /// Prepare releases using the exact loop end before it is rounded to a render frame.
+    pub fn arrangement_loop_releases_at_sample(&self, end: f64) -> Vec<MidiEvent> {
         let mut held = std::collections::BTreeMap::new();
-        for entry in
-            &self.arrangement[..self.arrangement.partition_point(|event| event.frame < end)]
+        for entry in self
+            .arrangement
+            .iter()
+            .take_while(|entry| (entry.frame as f64) < end)
         {
+            if entry.sample >= end {
+                continue;
+            }
             let event = entry.event;
             match event.kind {
                 MidiEventKind::NoteOn { note_id, pitch, .. } => {

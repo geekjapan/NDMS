@@ -64,7 +64,7 @@ impl ClipVolume {
         start_beat: f64,
         length: f64,
         tempo: &TempoMap,
-        rate: u32,
+        rate: f64,
         curve: Automation,
     ) -> Self {
         Self {
@@ -75,7 +75,7 @@ impl ClipVolume {
         }
     }
 
-    fn apply(&self, output: &mut [Frame], start: u64, tempo: &TempoMap, rate: u32) {
+    fn apply(&self, output: &mut [Frame], start: u64, tempo: &TempoMap, rate: f64) {
         let from = self
             .frames
             .start
@@ -168,7 +168,7 @@ impl PlayedInstrument {
         &mut self,
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
         events: &[MidiEvent],
-        rate: u32,
+        rate: f64,
         start: u64,
         beat: f64,
         bpm: f64,
@@ -236,7 +236,7 @@ impl PlayedInstrument {
     fn render_automated(
         &mut self,
         clock: AutomationClock<'_>,
-        rate: u32,
+        rate: f64,
         start: u64,
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
         mut events: &mut [MidiEvent],
@@ -277,7 +277,7 @@ impl PlayedInstrument {
     fn render(
         &mut self,
         tempo: &TempoMap,
-        rate: u32,
+        rate: f64,
         start: u64,
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
         events: &mut [MidiEvent],
@@ -415,7 +415,7 @@ impl MidiRender {
                 .unwrap_or(0)
         });
         let input = timeline
-            .arrangement_max_track_events(MIX_FRAMES as u32)
+            .arrangement_max_track_events(MIX_FRAMES as u32 + 1)
             .max(PLAYER_EVENTS)
             .checked_add(LIVE_MIDI_CAPACITY)
             .and_then(|input| input.checked_add(seam_capacity))
@@ -456,7 +456,8 @@ impl MidiRender {
     }
 
     pub(crate) fn start_session_only(&mut self, frame: u64) {
-        self.player.sync_session_only(frame);
+        self.player
+            .sync_session_only_with_phase(frame, self.player.sample_phase());
         self.mode = Schedule::Session;
         self.dispatched_stops = false;
     }
@@ -487,7 +488,7 @@ impl MidiRender {
     pub fn observed_clock_at(
         &self,
         frame: u64,
-        rate: u32,
+        rate: f64,
         tempo: &TempoMap,
     ) -> Option<SessionClock> {
         if frame >= self.capture_end {
@@ -501,7 +502,7 @@ impl MidiRender {
         let beat = if tempo.has_tempo_lane() {
             tempo.frame_to_beat(frame, rate)
         } else {
-            clock.beat + (frame - at) as f64 * clock.bpm / (60.0 * f64::from(rate))
+            clock.beat + (frame - at) as f64 * clock.bpm / (60.0 * rate)
         };
         Some(SessionClock {
             frame_offset: (frame - at) as u32,
@@ -529,40 +530,40 @@ impl MidiRender {
         self.routes.is_some()
     }
 
-    pub fn seek(&mut self, frame: u64, preserve_live: bool, release: bool) {
+    pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
         self.release_at_seam = false;
         self.live.reset(release);
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
         }
-        if frame == 0 {
+        if frame == 0 && phase == 0.0 {
             self.player.sync_arrangement(frame);
             self.mode = Schedule::Indexed;
             self.dispatched_stops = false;
         } else {
-            self.player.seek(frame);
+            self.player.seek_with_phase(frame, phase);
             self.mode = Schedule::Chase;
         }
     }
 
-    pub(crate) fn seek_session(&mut self, frame: u64) -> bool {
+    pub(crate) fn seek_session(&mut self, frame: u64, phase: f64) -> bool {
         if self.mode != Schedule::Session || !self.player.has_session_source() {
             return false;
         }
-        self.player.seek_session(frame);
+        self.player.seek_session_with_phase(frame, phase);
         true
     }
 
-    pub(crate) fn wrap_session(&mut self, landing: u64) -> bool {
+    pub(crate) fn wrap_session(&mut self, landing: u64, phase: f64) -> bool {
         if self.mode != Schedule::Session || !self.player.has_session_source() {
             return false;
         }
-        self.player.wrap_session(landing);
+        self.player.wrap_session_with_phase(landing, phase);
         self.release_at_seam = true;
         true
     }
 
-    pub(crate) fn retain_midi_on_wrap(&mut self, landing: u64) -> bool {
+    pub(crate) fn retain_midi_on_wrap(&mut self, landing: u64, phase: f64) -> bool {
         if self.loop_releases.is_none()
             || self.uses_player()
             || self.timeline.has_articulation_switches()
@@ -570,20 +571,20 @@ impl MidiRender {
         {
             return false;
         }
-        self.player.sync_arrangement(landing);
-        if landing != 0 {
+        self.player.sync_arrangement_with_phase(landing, phase);
+        if landing != 0 || phase != 0.0 {
             // Chase held Arrangement notes without issuing an all-notes-off to live input.
-            self.player.wrap_session(landing);
+            self.player.wrap_session_with_phase(landing, phase);
             self.mode = Schedule::Chase;
         }
         self.release_at_seam = true;
         true
     }
 
-    pub fn wrap_arrangement(&mut self, landing: u64, previous_end: u64) {
+    pub fn wrap_arrangement(&mut self, landing: u64, phase: f64, previous_end: u64) {
         let indexed = self.mode == Schedule::Indexed;
         if !self.timeline.has_articulation_switches() && !self.player.has_articulation_holds() {
-            self.seek(landing, false, false);
+            self.seek(landing, phase, false, false);
             return;
         }
         self.live.reset(false);
@@ -591,7 +592,7 @@ impl MidiRender {
             routes.reset(false);
         }
         self.player
-            .wrap_arrangement(landing, indexed.then_some(previous_end));
+            .wrap_arrangement_with_phase(landing, phase, indexed.then_some(previous_end));
         self.mode = Schedule::Chase;
     }
 
@@ -726,9 +727,11 @@ impl MidiRender {
             return;
         }
         if !arrangement_running {
-            self.player.sync_session_only(frame);
+            self.player
+                .sync_session_only_with_phase(frame, self.player.sample_phase());
         } else if self.mode == Schedule::Indexed {
-            self.player.sync_arrangement(frame);
+            self.player
+                .sync_arrangement_with_phase(frame, self.player.sample_phase());
         }
     }
 
@@ -1023,7 +1026,7 @@ impl MidiRender {
     pub fn render_audio(
         &self,
         track: usize,
-        start: u64,
+        start: f64,
         frames: &mut [Frame],
         clips: &[Clip],
         slots: &[SessionClip],
@@ -1039,10 +1042,8 @@ impl MidiRender {
             let output = &mut frames[offset..][..segment.frames as usize];
             match segment.source {
                 SessionAudioSource::Arrangement => {
-                    let start = start.saturating_add(offset as u64);
-                    let end = start.saturating_add(u64::from(segment.frames));
                     for clip in clips {
-                        clip.mix(output, start..end);
+                        clip.mix_at(output, start + offset as f64);
                     }
                 }
                 SessionAudioSource::Silence => {}
@@ -1079,7 +1080,7 @@ impl MidiRender {
         &mut self,
         instrument: &mut PlayedInstrument,
         tempo: &TempoMap,
-        rate: u32,
+        rate: f64,
         track: usize,
         start: u64,
         (frames, activity): (usize, Option<crate::routing_activity::ActivityBlock<'_>>),
@@ -1111,8 +1112,12 @@ impl MidiRender {
                 }
             }
             let articulation_enabled = self.articulation_enabled[track];
-            self.timeline
-                .arrangement_track_events(track, start, frames as u32, |event| {
+            self.timeline.arrangement_track_events_with_phase(
+                track,
+                start,
+                frames as u32,
+                tempo.sample_phase(),
+                |event| {
                     if !articulation_enabled
                         && matches!(
                             event.kind,
@@ -1123,7 +1128,8 @@ impl MidiRender {
                         return;
                     }
                     overflow |= !push_bounded(&mut self.input, event);
-                });
+                },
+            );
         }
         if overflow || !self.live.merge(&mut self.input, track, start) {
             return None;
@@ -1167,7 +1173,7 @@ impl MidiRender {
         &mut self,
         tracks: &mut [crate::TrackSource],
         tempo: &TempoMap,
-        rate: u32,
+        rate: f64,
         start: u64,
         (frames, activity): (usize, Option<crate::routing_activity::ActivityBlock<'_>>),
         keys: &mut crate::midi_keys::MidiKeys,
@@ -1220,7 +1226,7 @@ impl MidiRender {
         &mut self,
         instrument: &mut PlayedInstrument,
         tempo: &TempoMap,
-        rate: u32,
+        rate: f64,
         track: usize,
         (start, playing): (u64, bool),
         (frames, keys, activity, cc): (
@@ -1396,7 +1402,7 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, RenderError> {
 fn render_session(
     instrument: &mut PlayedInstrument,
     clocks: &[ClockPoint],
-    rate: u32,
+    rate: f64,
     start: u64,
     (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
     mut events: &mut [MidiEvent],

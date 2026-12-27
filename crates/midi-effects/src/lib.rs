@@ -359,7 +359,7 @@ pub struct MidiChain {
     order: Vec<usize>,
     clock: u64,
     tempo: TempoMap,
-    sample_rate: u32,
+    sample_rate: f64,
     overflowed: bool,
     held: Option<Vec<HeldAtBoundary>>,
 }
@@ -367,7 +367,7 @@ pub struct MidiChain {
 impl MidiChain {
     pub fn prepare(
         track: &Value,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &TempoMap,
     ) -> Result<Self, MidiEffectError> {
         if !track.is_object() {
@@ -387,7 +387,7 @@ impl MidiChain {
 
     pub fn prepare_preset(
         preset: &Value,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &TempoMap,
     ) -> Result<Self, MidiEffectError> {
         Self::new(
@@ -399,10 +399,11 @@ impl MidiChain {
 
     fn new(
         devices: Vec<Device>,
-        sample_rate: u32,
+        sample_rate: impl Into<f64>,
         tempo: &TempoMap,
     ) -> Result<Self, MidiEffectError> {
-        if sample_rate == 0 {
+        let sample_rate = sample_rate.into();
+        if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
             return Err(MidiEffectError::Field("sample rate"));
         }
         if tempo.has_tempo_lane()
@@ -466,7 +467,7 @@ impl MidiChain {
         if !max_note_beats.is_finite() || max_note_beats < 0.0 {
             return None;
         }
-        let sample_rate = f64::from(self.sample_rate);
+        let sample_rate = self.sample_rate;
         let spb = sample_rate * 60.0 / self.tempo.bpm_at(0.0);
         let mut frames = 0_u64;
         for device in &self.devices {
@@ -811,8 +812,8 @@ impl MidiChain {
             clock: self.clock,
             frames,
             beat,
-            spb: f64::from(self.sample_rate) * 60.0 / self.tempo.bpm_at(beat),
-            sample_rate: f64::from(self.sample_rate),
+            spb: self.sample_rate * 60.0 / self.tempo.bpm_at(beat),
+            sample_rate: self.sample_rate,
         };
         self.clock = block.end();
         let input = input

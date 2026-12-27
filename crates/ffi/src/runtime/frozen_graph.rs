@@ -22,7 +22,7 @@ fn tempo_and_hybrid_rebuilds_keep_the_print_and_approved_sibling() {
 
     let handle = crate::nota_engine_create();
     let track = access(handle, -1, -1, |engine| {
-        engine.set_mode(false, Some(RATE)).unwrap();
+        engine.set_mode(false, Some(f64::from(RATE))).unwrap();
         engine.set_bpm(120.0).unwrap();
         let track = engine.add_track().unwrap();
         let sibling = engine.add_track().unwrap();

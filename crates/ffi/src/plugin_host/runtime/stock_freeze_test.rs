@@ -42,7 +42,7 @@ fn insert_low_pass(handle: *mut NotaEngine, track: i32) {
                 id,
                 Source::Stock(worker),
                 "Apple Low Pass".into(),
-                RATE,
+                f64::from(RATE),
                 None,
             )
             .unwrap();

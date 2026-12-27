@@ -30,7 +30,7 @@ impl Bindings {
         &self,
         routing: &RoutingIdentities,
         tracks: &[i32],
-        rate: u32,
+        rate: f64,
     ) -> Result<Self, NotaResult> {
         let mut leaves = HashMap::new();
         let mut default_audio = None;

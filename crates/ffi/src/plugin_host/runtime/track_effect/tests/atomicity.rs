@@ -168,7 +168,7 @@ fn failed_control_replacement_retries_with_the_last_editor_state() {
             let instance = engine.hosted.nodes.get_mut(&id).unwrap();
             // The headless editor has closed. Reject just the replacement worker's sample rate.
             instance.editor_open = true;
-            instance.sample_rate = 0;
+            instance.sample_rate = 0.0;
         });
         let expected = expected.unwrap();
         assert_eq!(nota_plugin_editor_is_open(e, track, 0), 0);
@@ -176,7 +176,7 @@ fn failed_control_replacement_retries_with_the_last_editor_state() {
         assert_eq!(persisted_state(e, track), expected);
         access(e, (), (), |engine| {
             let id = device_id(engine, track, 0).unwrap();
-            engine.hosted.nodes.get_mut(&id).unwrap().sample_rate = 48_000;
+            engine.hosted.nodes.get_mut(&id).unwrap().sample_rate = 48_000.0;
         });
         assert_eq!(
             nota_device_plugin_load_action(e, track, 0, 3),

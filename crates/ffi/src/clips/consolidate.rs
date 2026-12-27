@@ -244,7 +244,7 @@ fn bounce(
     name: &str,
 ) -> Result<(Value, Audio), NotaResult> {
     let doc = engine.document();
-    let rate = engine.sample_rate();
+    let rate = crate::sample_rate(engine.sample_rate())?;
     let tempo = TempoMap::from_manifest(doc.manifest()).map_err(|_| INVALID)?;
     let origin = tempo.sample_at(selected.start, rate);
     let length = (tempo.sample_at(selected.end, rate) - origin)
@@ -441,7 +441,7 @@ mod tests {
         .unwrap();
 
         let mut engine = Engine::new();
-        engine.set_mode(true, Some(rate)).unwrap();
+        engine.set_mode(true, Some(f64::from(rate))).unwrap();
         engine
             .add_track_with_sample(&path, |asset| {
                 Ok(json!({"type":0,"audioClips":[
@@ -497,7 +497,7 @@ mod tests {
 
         let mut engine = Engine::new();
         // The bit-exact reference and both source clips are rendered at 48 kHz.
-        engine.set_mode(true, Some(48_000)).unwrap();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
         let track = engine.add_track().unwrap();
         assert_eq!(
             engine.add_prepared_audio_clip(track, prepared.clone(), 0.125),
