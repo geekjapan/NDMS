@@ -2070,6 +2070,7 @@ impl eframe::App for Desktop {
         }
         let mut actions = Vec::new();
         self.shortcuts(ctx, &mut deferred);
+        let drawn = self.workspace.as_ref().map(|w| w.session.stamp());
         self.draw(ctx, &mut actions);
         if let Some(edit) = self.device_editor.take_compare_edit() {
             actions.push(Action::DeviceEditorEdit(edit));
@@ -2102,6 +2103,10 @@ impl eframe::App for Desktop {
         }
         self.poll_panels(ctx);
         if let Some(workspace) = &self.workspace {
+            if drawn != Some(workspace.session.stamp()) && ctx.current_pass_index() == 0 {
+                // Dispatch follows drawing. Rebuild the changed controls before presenting the frame.
+                ctx.request_discard("project changed after drawing");
+            }
             let mut previews = Vec::new();
             previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
             // A live gesture wins while the user is touching that fader.
@@ -2730,6 +2735,61 @@ mod tests {
             ProjectDocument::open(snapshot.bundle_path())?.manifest()["tracks"][0]["volume"],
             0.25
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_frame_that_accepts_a_mute_click_already_shows_the_new_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use egui::accesskit::Toggled;
+
+        let fixture = tempfile::tempdir()?;
+        let source = project_at(fixture.path())?;
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest());
+            });
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find(|(_, node)| node.label() == Some("Mute Original"))
+                .unwrap()
+                .1
+        };
+        let bounds = frame(vec![]).bounds().unwrap();
+        let pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            frame(vec![Event::PointerMoved(pos), click(true)]).toggled(),
+            Some(Toggled::False)
+        );
+        assert_eq!(frame(vec![click(false)]).toggled(), Some(Toggled::True));
+        assert_eq!(frame(vec![]).toggled(), Some(Toggled::True));
+        app.dispatch(Action::Undo, &ctx);
+        assert!(!app.dirty());
+        assert!(!app.workspace.as_ref().unwrap().session.can_undo());
         Ok(())
     }
 
