@@ -28,11 +28,13 @@ Require(sampler.GetInstrumentParameterDefault(1) == .5f, "editing did not change
 Require(sampler.GetInstrumentParameterDefault(-1) == 0f, "invalid parameter has no default");
 Call("nota_instrument_param_default");
 
+var devices = engine.Tracks.AddAudio().Devices;
+ExpectInvalid(() => devices.OpenPluginEditor(100));
+ExpectInvalid(() => devices.ClosePluginEditor(100));
 if (worker is not null)
 {
     const string stockId = "au:aufx:lpas:appl";
     int catalog = PluginHost.FindIndex(stockId);
-    var devices = engine.Tracks.AddAudio().Devices;
     Require(catalog >= 0 && devices.AddAudioPluginIndex(catalog) < 0, "stock plugin requires consent");
     AuthorizeStock(engine, worker);
     int slot = devices.AddAudioPluginIndex(catalog);
@@ -56,9 +58,9 @@ if (worker is not null)
     Require(!devices.IsPluginEditorOpen(slot), "stock plugin editor closed");
     Require(devices.GetPluginLoadStatus(slot).State == PluginLoadState.Loaded,
         "closing the editor left the stock plugin loaded");
-    Call("nota_plugin_open_editor");
-    Call("nota_plugin_close_editor");
 }
+Call("nota_plugin_open_editor");
+Call("nota_plugin_close_editor");
 
 static void AuthorizeStock(Engine engine, string worker)
 {

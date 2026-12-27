@@ -29,6 +29,8 @@ python3 tools/abi/groups.py \
 
 以下の監査で `--evidence "$checks/tested.json"` を指定すると、実際に呼び出した分だけを集計できます。無効なハンドルを渡す検査では、編集窓の表示や操作を確認できません。
 
+Linux と Windows で実際の窓を検査するときは、[C と .NET の編集窓プローブ](portable_editor_probe.md) を隔離環境で実行する。ヘッドレス検査での無効なスロットの拒否と、窓を開閉できた記録は別々に残す。
+
 ## 未実装と未検証を数える
 
 ```bash
