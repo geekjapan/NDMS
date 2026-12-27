@@ -6,7 +6,8 @@ use input::enqueue;
 use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;
 use ndms_remote::{Fader, HostCapabilities, RemoteEvent};
-use ndms_session::ProjectSession;
+use ndms_session::{ProjectSession, TrackId};
+use std::collections::BTreeMap;
 
 use super::{Playback, array, stamp};
 
@@ -27,6 +28,18 @@ impl Playback {
             metronome: true,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn remote_slot_positions(&self, session: &ProjectSession) -> BTreeMap<TrackId, u64> {
+        if !self.studio_ready(session) {
+            return BTreeMap::new();
+        }
+        self.slots
+            .iter()
+            .filter_map(|(&index, slot)| {
+                Some((session.track_id(index)?, slot.position_millibeats?))
+            })
+            .collect()
     }
 
     pub(crate) fn remote_meters(&self, session: &ProjectSession) -> (Vec<[f32; 2]>, [f32; 2]) {

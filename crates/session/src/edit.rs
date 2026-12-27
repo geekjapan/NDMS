@@ -212,6 +212,7 @@ impl<'a> Candidate<'a> {
             | SetMetronome { .. }
             | SetMasterVolume { .. }
             | SetMasterPan { .. }
+            | SetPanLaw { .. }
             | SetSections { .. }
             | SetTrackColor { .. }
             | SetPianoFold { .. }

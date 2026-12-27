@@ -308,6 +308,7 @@ impl Waveform {
 }
 
 pub struct Assets {
+    pub(crate) waveform_revision: u64,
     pub waveforms: HashMap<String, Result<Arc<Waveform>, String>>,
     pub validation: Option<Result<u64, String>>,
     incoming: mpsc::Receiver<AssetResult>,
@@ -339,6 +340,7 @@ impl Assets {
     pub(super) fn empty(streaming: bool) -> Self {
         let (_, incoming) = mpsc::channel();
         Self {
+            waveform_revision: 0,
             waveforms: HashMap::new(),
             validation: None,
             incoming,
@@ -365,7 +367,15 @@ impl Assets {
     }
 
     pub fn refresh(&mut self, document: &ProjectDocument, ctx: &Context) {
-        let references: BTreeSet<_> = document.arrangement_sample_references().collect();
+        let session_samples = array(&document.manifest()["tracks"])
+            .iter()
+            .flat_map(|track| array(&track["sessionSlots"]))
+            .filter_map(|slot| slot["audio"]["sample"].as_str());
+        let references: BTreeSet<_> = document
+            .arrangement_sample_references()
+            .chain(session_samples)
+            .filter(|reference| !reference.is_empty())
+            .collect();
         self.waveforms
             .retain(|name, waveform| references.contains(name.as_str()) && waveform.is_ok());
         let references: Vec<_> = references
@@ -441,6 +451,7 @@ impl Assets {
             match result {
                 AssetResult::Waveform(reference, peaks) => {
                     self.waveforms.insert(reference, peaks);
+                    self.waveform_revision = self.waveform_revision.wrapping_add(1);
                 }
                 AssetResult::Validation(result) => self.validation = Some(result),
             }

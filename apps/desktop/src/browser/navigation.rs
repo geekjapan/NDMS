@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Navigation behavior adapted from Nota, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use super::{Entry, normalize};
+
+const HISTORY_CAP: usize = 100;
+type Location = Option<PathBuf>;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Mode {
+    #[default]
+    Tree,
+    Browse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyAction {
+    Back,
+    Forward,
+    Up,
+    EditPath,
+    PreviousRow,
+    NextRow,
+    Left,
+    Right,
+    Enter,
+    Audition,
+}
+
+#[derive(Default)]
+pub(super) struct Files {
+    pub(super) mode: Mode,
+    pub(super) cursor: Option<PathBuf>,
+    pub(super) edit_path: Option<String>,
+    pub(super) focus_path: bool,
+    pub(super) focus_list: bool,
+    pub(super) key: Option<KeyAction>,
+    pub(super) scroll_to_cursor: bool,
+    pub(super) scroll_to_top: bool,
+    pub(super) scroll_offset: f32,
+    pub(super) location: Location,
+    started: bool,
+    pub(super) back: VecDeque<Location>,
+    pub(super) forward: VecDeque<Location>,
+    pub(super) expanded: BTreeSet<PathBuf>,
+    pub(super) roots: Vec<PathBuf>,
+    directories: BTreeMap<PathBuf, Vec<PathBuf>>,
+    files: BTreeMap<PathBuf, Vec<usize>>,
+}
+
+pub(super) struct Row<'a> {
+    pub(super) path: &'a Path,
+    pub(super) file: Option<&'a Entry>,
+    pub(super) depth: usize,
+}
+
+impl<'a> Row<'a> {
+    pub(super) fn file(file: &'a Entry, depth: usize) -> Self {
+        Self {
+            path: &file.path,
+            file: Some(file),
+            depth,
+        }
+    }
+
+    fn folder(path: &'a Path, depth: usize) -> Self {
+        Self {
+            path,
+            file: None,
+            depth,
+        }
+    }
+}
+
+pub(super) fn name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .or_else(|| path.to_str())
+        .unwrap_or("Folder")
+}
+
+impl Files {
+    pub(super) fn rebuild<'a>(
+        &mut self,
+        mut roots: Vec<PathBuf>,
+        scanned: impl Iterator<Item = &'a PathBuf>,
+        library: &[Entry],
+    ) {
+        let mut seen = BTreeSet::new();
+        roots.retain(|root| seen.insert(root.clone()));
+        let paths: BTreeSet<_> = roots.iter().cloned().chain(scanned.cloned()).collect();
+        let mut directories: BTreeMap<_, Vec<_>> = paths
+            .iter()
+            .map(|path| (path.clone(), Vec::new()))
+            .collect();
+        for path in paths {
+            if let Some(children) = path.parent().and_then(|p| directories.get_mut(p)) {
+                children.push(path);
+            }
+        }
+        self.roots = roots;
+        self.directories = directories;
+        self.files.clear();
+        for (index, entry) in library.iter().enumerate() {
+            if let Some(parent) = entry.path.parent()
+                && self.directories.contains_key(parent)
+            {
+                self.files.entry(parent.to_owned()).or_default().push(index);
+            }
+        }
+        self.back
+            .retain(|p| p.as_ref().is_none_or(|p| self.directories.contains_key(p)));
+        self.forward
+            .retain(|p| p.as_ref().is_none_or(|p| self.directories.contains_key(p)));
+        self.expanded.retain(|p| self.directories.contains_key(p));
+        if self
+            .location
+            .as_ref()
+            .is_some_and(|p| !self.directories.contains_key(p))
+        {
+            self.set_location(None);
+        }
+    }
+
+    pub(super) fn has_children(&self, path: &Path) -> bool {
+        self.directories
+            .get(path)
+            .is_some_and(|dirs| !dirs.is_empty())
+            || self.files.contains_key(path)
+    }
+
+    pub(super) fn change_mode(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.edit_path = None;
+        self.scroll_to_top = true;
+        if self.mode == Mode::Browse {
+            let folder = self
+                .cursor
+                .as_ref()
+                .filter(|p| self.directories.contains_key(*p))
+                .cloned();
+            if !self.started {
+                self.started = true;
+                self.set_location(folder.or_else(|| self.roots.first().cloned()));
+            } else if let Some(folder) = folder {
+                self.go(Some(folder));
+            }
+        }
+    }
+
+    pub(super) fn parent(&self, folder: &Path) -> Location {
+        (!self.roots.iter().any(|root| root == folder))
+            .then(|| folder.parent())
+            .flatten()
+            .filter(|p| self.directories.contains_key(*p))
+            .map(Path::to_owned)
+    }
+
+    pub(super) fn breadcrumbs(&self) -> Vec<&Path> {
+        let mut segments = Vec::new();
+        let mut current = self.location.as_deref();
+        while let Some(folder) = current {
+            segments.push(folder);
+            if self.roots.iter().any(|root| root == folder) {
+                break;
+            }
+            current = folder.parent();
+        }
+        segments.reverse();
+        segments
+    }
+
+    pub(super) fn go(&mut self, location: Location) {
+        if self.location == location
+            || location
+                .as_ref()
+                .is_some_and(|p| !self.directories.contains_key(p))
+        {
+            return;
+        }
+        self.forward.clear();
+        push(&mut self.back, self.location.clone());
+        self.set_location(location);
+    }
+
+    pub(super) fn navigate(&mut self, action: KeyAction) {
+        match action {
+            KeyAction::Back => {
+                if let Some(location) = self.back.pop_back() {
+                    push(&mut self.forward, self.location.clone());
+                    self.set_location(location);
+                }
+            }
+            KeyAction::Forward => {
+                if let Some(location) = self.forward.pop_back() {
+                    push(&mut self.back, self.location.clone());
+                    self.set_location(location);
+                }
+            }
+            KeyAction::Up => {
+                if let Some(folder) = &self.location {
+                    self.go(self.parent(folder));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_location(&mut self, location: Location) {
+        self.location = location;
+        self.cursor = None;
+        self.edit_path = None;
+        self.scroll_to_top = true;
+    }
+
+    pub(super) fn edit_target(
+        &self,
+        library: &[Entry],
+        input: &str,
+    ) -> Option<(Location, Option<PathBuf>)> {
+        let input = input.trim();
+        let path = Path::new(
+            input
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(input),
+        );
+        if path.as_os_str().is_empty() {
+            return Some((None, None));
+        }
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            self.location.as_ref()?.join(path)
+        };
+        // Only paths already indexed under approved roots are available to navigation.
+        if let Some((path, _)) = self.directories.get_key_value(&path) {
+            return Some((Some(path.clone()), None));
+        }
+        let index = library
+            .binary_search_by(|entry| entry.path.cmp(&path))
+            .ok()?;
+        let file = &library[index].path;
+        let folder = file
+            .parent()
+            .filter(|folder| self.directories.contains_key(*folder))?;
+        Some((Some(folder.to_owned()), Some(file.clone())))
+    }
+
+    pub(super) fn tree_rows<'a>(
+        &'a self,
+        library: &'a [Entry],
+        matches: &[&'a Entry],
+        query: &str,
+    ) -> Vec<Row<'a>> {
+        let mut rows = Vec::new();
+        let searching = !query.is_empty();
+        let mut visible = BTreeSet::new();
+        if searching {
+            for path in matches.iter().map(|entry| entry.path.as_path()).chain(
+                self.directories
+                    .keys()
+                    .filter(|folder| folder_matches(folder, query))
+                    .map(PathBuf::as_path),
+            ) {
+                for ancestor in path.ancestors() {
+                    if !visible.insert(ancestor) {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut stack: Vec<_> = self.roots.iter().rev().map(|p| Row::folder(p, 0)).collect();
+        while let Some(row) = stack.pop() {
+            if searching && !visible.contains(row.path) {
+                continue;
+            }
+            if row.file.is_none() && (searching || self.expanded.contains(row.path)) {
+                if let Some(files) = self.files.get(row.path) {
+                    stack.extend(
+                        files
+                            .iter()
+                            .rev()
+                            .map(|&index| Row::file(&library[index], row.depth + 1)),
+                    );
+                }
+                if let Some(children) = self.directories.get(row.path) {
+                    stack.extend(
+                        children
+                            .iter()
+                            .rev()
+                            .filter(|p| !self.roots.contains(p))
+                            .map(|p| Row::folder(p, row.depth + 1)),
+                    );
+                }
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    pub(super) fn browse_rows<'a>(
+        &'a self,
+        library: &'a [Entry],
+        query: &str,
+        sample_matches: impl Fn(&Entry) -> bool,
+    ) -> Vec<Row<'a>> {
+        let directories = match self.location.as_ref() {
+            Some(folder) => self.directories.get(folder).map_or(&[][..], Vec::as_slice),
+            None => &self.roots,
+        };
+        let mut rows: Vec<_> = directories
+            .iter()
+            .filter(|path| folder_matches(path, query))
+            .map(|path| Row::folder(path, 0))
+            .collect();
+        if let Some(files) = self
+            .location
+            .as_ref()
+            .and_then(|folder| self.files.get(folder))
+        {
+            rows.extend(
+                files
+                    .iter()
+                    .map(|&i| &library[i])
+                    .filter(|entry| sample_matches(entry))
+                    .map(|entry| Row::file(entry, 0)),
+            );
+        }
+        rows
+    }
+}
+
+fn folder_matches(path: &Path, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let name = normalize(name(path));
+    query.split_whitespace().all(|term| name.contains(term))
+}
+
+fn push(history: &mut VecDeque<Location>, location: Location) {
+    if history.len() == HISTORY_CAP {
+        history.pop_front();
+    }
+    history.push_back(location);
+}

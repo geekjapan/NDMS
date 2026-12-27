@@ -13,6 +13,12 @@ use serde_json::{Value, json};
 
 use crate::{Access, Core, Fader};
 
+#[derive(Default, PartialEq)]
+pub(crate) struct Wire {
+    pub(crate) packets: Vec<Value>,
+    pub(crate) clips: Option<crate::previews::Previews>,
+}
+
 const MAX_TRACKS: usize = 128;
 const MAX_SCENES: usize = 128;
 
@@ -70,8 +76,11 @@ impl Catalog {
                     },
                 );
                 let pads = drum_pads(session, id, &source["instrument"], kind);
-                let row = json!({"id":id,"name":name,"kind":kind,"color":"#5470A2","dev":device,
+                let mut row = json!({"id":id,"name":name,"kind":kind,"color":"#5470A2","dev":device,
                     "grp":group.map_or(json!(0), |group| json!(group)),"pads":pads});
+                if kind == "inst" && instrument_supports_mpe(&source["instrument"]) {
+                    row["mpe"] = json!(true);
+                }
                 let mut slots = vec![(0, 0.0, 0.0); scenes];
                 for slot in source["sessionSlots"]
                     .as_array()
@@ -178,6 +187,14 @@ impl Catalog {
     }
 }
 
+fn instrument_supports_mpe(instrument: &Value) -> bool {
+    // Same built-in support as the Rust engine's Nota ABI.
+    matches!(
+        instrument["kind"].as_i64(),
+        Some(0 | 1 | 2 | 5 | 6 | 9 | 14 | 16 | 17 | 18 | 19 | 20)
+    )
+}
+
 fn drum_pads(session: &ProjectSession, track: TrackId, instrument: &Value, kind: &str) -> Value {
     if kind != "drum" {
         return Value::Null;
@@ -269,7 +286,30 @@ fn meter_position(peak: f32) -> f64 {
 pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transport, host: &str) {
     let stamp = session.stamp();
     let manifest = session.document().manifest();
-    let tracks: Vec<_> = core.catalog.tracks.iter().map(|track| &track.row).collect();
+    let colors = core
+        .track_colors
+        .as_ref()
+        .filter(|(colors_stamp, _)| *colors_stamp == stamp)
+        .map(|(_, colors)| colors);
+    let tracks: Vec<_> = core
+        .catalog
+        .tracks
+        .iter()
+        .map(|track| {
+            let mut row = track.row.clone();
+            if let Some(color) = colors.and_then(|colors| colors.get(&track.id)) {
+                row["color"] = json!(color);
+            }
+            row
+        })
+        .collect();
+    let key = session.document().project_key().map(|key| {
+        let (tonic, mode) = match key.short().strip_suffix('m') {
+            Some(tonic) => (tonic, "minor"),
+            None => (key.short(), "major"),
+        };
+        json!({"root":key.tonic(),"minor":key.is_minor(),"name":format!("{tonic} {mode}")})
+    });
     let mut mixer_rows = core
         .catalog
         .tracks
@@ -401,7 +441,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         };
         let track = peer.selection.track;
         let lit = track.and_then(|id| lit.get(&id)).unwrap_or(&unlit);
-        let project = json!({"t":"proj","host":host,"dark":true,"tracks":tracks,"key":null,
+        let project = json!({"t":"proj","host":host,"dark":true,"tracks":tracks,"key":key,
             "scenes":core.catalog.scenes,"sections":sections,"you":track.map_or(json!(0), |track| json!(track)),
             "follow":peer.selection.follow,"g":stamp.generation,"rev":stamp.revision,
             "access":if device.access == Access::Control { "control" } else { "play" }});
@@ -418,9 +458,10 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         packets.extend(
             core.extras
                 .iter()
-                .filter(|extra| {
-                    core.controls.stamp.is_none()
-                        || !matches!(extra["t"].as_str(), Some("mac" | "xy"))
+                .filter(|extra| match extra["t"].as_str() {
+                    Some("mac" | "xy") => core.controls.stamp.is_none(),
+                    Some("clips") => peer.selection.screen == "Scenes",
+                    _ => true,
                 })
                 .cloned(),
         );
@@ -441,12 +482,113 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         {
             packets.push(art);
         }
+        let clips = core
+            .session_previews
+            .as_ref()
+            .filter(|clips| peer.selection.screen == "Scenes" && clips.stamp == stamp)
+            .cloned();
+        let wire = Wire { packets, clips };
         peer.snapshot.send_if_modified(|snapshot| {
-            if **snapshot == packets {
+            if **snapshot == wire {
                 return false;
             }
-            *snapshot = Arc::new(packets);
+            *snapshot = Arc::new(wire);
             true
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClipContent, ClipPreview, Peer, RemoteHub, lock};
+    use ndms_project::ProjectDocument;
+    use std::time::Instant;
+    use tokio::sync::{mpsc, watch};
+
+    #[test]
+    fn scenes_preview_is_screen_scoped_and_project_metadata_is_current() {
+        let mut hub = RemoteHub::new();
+        let doc = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,"sceneCount":3,"transport":{"bpm":120,"key":"F#m"},
+            "tracks":[{"type":1,"instrument":{"kind":0}},{"type":1,"instrument":{"kind":12}},{"type":0}]
+        })).unwrap();
+        let mut session = ProjectSession::new(doc.clone());
+        let track = session.track_id(0).unwrap();
+        let mut transport = Transport::from_manifest(doc.manifest(), 48_000).unwrap();
+        let (direct, _) = mpsc::channel(16);
+        let (snapshot, state) = watch::channel(Arc::new(Wire::default()));
+        let (closed, _) = watch::channel(None);
+        {
+            let now = Instant::now();
+            let mut core = lock(&hub.core);
+            let code = core.pairing.code(now).unwrap();
+            let (device, _) = core.pairing.pair(code.as_str(), "Synthetic", now).unwrap();
+            core.connections.insert(
+                1,
+                Peer {
+                    device: Some(device.id),
+                    selection: Default::default(),
+                    held: Default::default(),
+                    pedals: Default::default(),
+                    gestures: Default::default(),
+                    macro_gesture: None,
+                    control_cursor: Default::default(),
+                    control_gesture: None,
+                    articulations: Default::default(),
+                    direct,
+                    snapshot,
+                    closed,
+                    rate: (now, 0),
+                },
+            );
+        }
+        let stamp = session.stamp();
+        hub.set_track_colors(stamp, BTreeMap::from([(track, "#7BC4BA".into())]));
+        hub.set_session_previews(
+            stamp,
+            BTreeMap::from([(
+                (track, 0),
+                ClipPreview::new(
+                    "Synthetic take",
+                    [0x7B, 0xC4, 0xBA],
+                    1.0,
+                    false,
+                    ClipContent::Peaks(vec![17, 99]),
+                ),
+            )]),
+        );
+        hub.tick(&mut session, &mut transport, |_| {});
+        {
+            let wire = state.borrow();
+            assert_eq!(
+                wire.packets[0]["key"],
+                json!({"root":6,"minor":true,"name":"F# minor"})
+            );
+            assert_eq!(wire.packets[0]["tracks"][0]["mpe"], true);
+            assert_eq!(wire.packets[0]["tracks"][0]["color"], "#7BC4BA");
+            assert!(wire.packets[0]["tracks"][1].get("mpe").is_none());
+            assert!(wire.packets[0]["tracks"][2].get("mpe").is_none());
+            assert!(wire.clips.is_none());
+        }
+        lock(&hub.core)
+            .connections
+            .get_mut(&1)
+            .unwrap()
+            .selection
+            .screen = "Scenes".into();
+        assert!(hub.has_scenes_clients());
+        hub.tick(&mut session, &mut transport, |_| {});
+        {
+            let wire = state.borrow();
+            let batch = crate::previews::changes(wire.clips.as_ref().unwrap(), None)
+                .next()
+                .unwrap();
+            assert_eq!(batch["s"][0]["p"], json!([17, 99]));
+            assert_eq!(batch["s"][0]["nm"], "Synthetic take");
+        }
+        let mut next = ProjectSession::new(doc);
+        hub.tick(&mut next, &mut transport, |_| {});
+        assert!(state.borrow().clips.is_none());
     }
 }

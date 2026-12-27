@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Compact strip dimensions and pan law footer adapted from Nota.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
 use std::ops::RangeInclusive;
 
 use eframe::egui::{
@@ -11,6 +14,23 @@ use serde_json::Value;
 use crate::arrangement::state_button;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
+use crate::workspace_ui::project_focus;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StripLayout {
+    #[default]
+    Full,
+    Compact,
+}
+
+impl StripLayout {
+    fn content_width(self) -> f32 {
+        match self {
+            Self::Full => 158.0,
+            Self::Compact => 62.0,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct MixerInput {
@@ -27,7 +47,10 @@ pub fn show(
     playing: bool,
 ) -> MixerInput {
     let mut input = MixerInput::default();
-    let routing = array(&session.document().manifest()["tracks"]);
+    let manifest = session.document().manifest();
+    let routing = array(&manifest["tracks"]);
+    let layout_id = Id::new("mixer-strip-layout");
+    let layout = ui.data(|data| data.get_temp::<StripLayout>(layout_id).unwrap_or_default());
     let returns: [Option<&Track>; 4] = std::array::from_fn(|bus| {
         routing
             .iter()
@@ -39,7 +62,11 @@ pub fn show(
             .and_then(|id| song.track(id))
     });
     ui.horizontal_top(|ui| {
-        let track_width = (ui.available_width() - 126.0).max(100.0);
+        let master_room = match layout {
+            StripLayout::Full => 126.0,
+            StripLayout::Compact => 100.0,
+        };
+        let track_width = (ui.available_width() - master_room).max(100.0);
         ui.allocate_ui_with_layout(
             vec2(track_width, 155.0),
             Layout::top_down(Align::Min),
@@ -61,6 +88,7 @@ pub fn show(
                                     ui.push_id(track.id, |ui| {
                                         strip(
                                             ui,
+                                            layout,
                                             track,
                                             route,
                                             &returns,
@@ -76,13 +104,39 @@ pub fn show(
             },
         );
         ui.separator();
-        master(ui, meters.1, playing);
+        master(ui, layout, meters.1, playing);
+    });
+    ui.horizontal(|ui| {
+        let mut compact = layout == StripLayout::Compact;
+        let toggle = ui
+            .toggle_value(&mut compact, "Compact")
+            .on_hover_text("Show 72 px mixer strips");
+        toggle.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, compact, "Compact")
+        });
+        if project_focus(ui, toggle).changed() {
+            ui.data_mut(|data| {
+                data.insert_temp(
+                    layout_id,
+                    if compact {
+                        StripLayout::Compact
+                    } else {
+                        StripLayout::Full
+                    },
+                );
+            });
+            ui.ctx().request_repaint();
+        }
+        ui.separator();
+        pan_law(ui, &manifest["mixer"], &mut input);
     });
     input
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip(
     ui: &mut Ui,
+    layout: StripLayout,
     track: &Track,
     routing: &Value,
     returns: &[Option<&Track>; 4],
@@ -90,56 +144,105 @@ fn strip(
     selected: bool,
     input: &mut MixerInput,
 ) {
+    let compact = layout == StripLayout::Compact;
     let frame = egui::Frame::new()
         .fill(if selected { SELECTED } else { PANEL })
         .stroke(Stroke::new(1.0, if selected { SUBTLE } else { LINE }))
         .corner_radius(5.0)
-        .inner_margin(egui::Margin::symmetric(9, 7));
+        .inner_margin(if compact {
+            egui::Margin::symmetric(4, 4)
+        } else {
+            egui::Margin::symmetric(9, 7)
+        });
     frame.show(ui, |ui| {
         ui.vertical(|ui| {
-            ui.set_width(158.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.spacing_mut().interact_size.y = 21.0;
+            ui.set_width(layout.content_width());
+            ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 4.0 };
+            ui.spacing_mut().interact_size.y = if compact { 18.0 } else { 21.0 };
+            if compact {
+                ui.spacing_mut().button_padding = vec2(2.0, 2.0);
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (dot, _) = ui.allocate_exact_size(vec2(5.0, 16.0), Sense::hover());
                 ui.painter().rect_filled(dot, 1.0, track_color(track.color));
-                if ui
+                let title = ui
                     .add_sized(
-                        [80.0, 22.0],
+                        if compact { [53.0, 18.0] } else { [80.0, 22.0] },
                         egui::Button::new(strong(&track.title, 12.0))
                             .frame(false)
                             .truncate(),
                     )
-                    .on_hover_text(&track.title)
-                    .clicked()
-                {
+                    .on_hover_text(&track.title);
+                title.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        title.enabled(),
+                        format!("Mixer · {}", track.title),
+                    )
+                });
+                if project_focus(ui, title).clicked() {
                     input.selection = Some(track.id);
                 }
-                sends(ui, track, routing, returns, input);
+                if !compact {
+                    sends(ui, track, routing, returns, input, [63.0, 22.0]);
+                }
             });
-            let gain_label = ui.label(secondary("Gain · linear"));
+            if compact {
+                sends(
+                    ui,
+                    track,
+                    routing,
+                    returns,
+                    input,
+                    [layout.content_width(), 18.0],
+                );
+            }
+            let gain_label = ui.label(if compact {
+                secondary("Gain")
+            } else {
+                secondary("Gain · linear")
+            });
             let gain_name = format!("{} gain, linear multiplier", track.title);
-            if let Some(value) =
-                slider(ui, track.volume, 0.0..=1.5, " ×", gain_label.id, &gain_name)
-            {
+            if let Some(value) = slider(
+                ui,
+                layout,
+                track.volume,
+                0.0..=1.5,
+                " ×",
+                gain_label.id,
+                &gain_name,
+            ) {
                 input.commands.push(Command::SetVolume {
                     track: track.id,
                     value,
                 });
             }
-            let pan_label = ui.label(secondary("Pan · L / R"));
+            let pan_label = ui.label(if compact {
+                secondary("Pan")
+            } else {
+                secondary("Pan · L / R")
+            });
             let pan_name = format!("{} pan, left to right", track.title);
-            if let Some(value) = slider(ui, track.pan, -1.0..=1.0, "", pan_label.id, &pan_name) {
+            if let Some(value) = slider(
+                ui,
+                layout,
+                track.pan,
+                -1.0..=1.0,
+                "",
+                pan_label.id,
+                &pan_name,
+            ) {
                 input.commands.push(Command::SetPan {
                     track: track.id,
                     value,
                 });
             }
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { 5.0 };
+                let size = if compact { [19.0, 18.0] } else { [25.0, 21.0] };
                 let mute = ui
-                    .add_sized([25.0, 21.0], state_button("M", track.mute, WARNING))
+                    .add_sized(size, state_button("M", track.mute, WARNING))
                     .on_hover_text("Mute");
                 mute.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -149,14 +252,14 @@ fn strip(
                         format!("Mute {}", track.title),
                     )
                 });
-                if mute.clicked() {
+                if project_focus(ui, mute).clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
                         value: !track.mute,
                     });
                 }
                 let solo = ui
-                    .add_sized([25.0, 21.0], state_button("S", track.solo, SOLO))
+                    .add_sized(size, state_button("S", track.solo, SOLO))
                     .on_hover_text("Solo");
                 solo.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -166,7 +269,7 @@ fn strip(
                         format!("Solo {}", track.title),
                     )
                 });
-                if solo.clicked() {
+                if project_focus(ui, solo).clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
                         value: !track.solo,
@@ -174,7 +277,7 @@ fn strip(
                 }
                 let cued = routing["cue"].as_bool().unwrap_or(false);
                 let cue = ui
-                    .add_sized([25.0, 21.0], state_button("C", cued, GREEN))
+                    .add_sized(size, state_button("C", cued, GREEN))
                     .on_hover_text("Route to Cue");
                 cue.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -184,24 +287,56 @@ fn strip(
                         format!("Cue {}", track.title),
                     )
                 });
-                if cue.clicked() {
+                if project_focus(ui, cue).clicked() {
                     input.commands.push(Command::SetCue {
                         track: track.id,
                         value: !cued,
                     });
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let db = if track.volume <= 0.0 {
-                        "−∞ dB".to_owned()
-                    } else {
-                        format!("{:+.1} dB", 20.0 * track.volume.log10()).replace('-', "−")
-                    };
-                    ui.label(digits(db, 10.0).color(MUTED));
-                });
+                if !compact {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        gain_db(ui, track.volume);
+                    });
+                }
             });
+            if compact {
+                gain_db(ui, track.volume);
+            }
             track_meter(ui, &track.title, peak);
         });
     });
+}
+
+fn gain_db(ui: &mut Ui, gain: f64) {
+    let db = if gain <= 0.0 {
+        "−∞ dB".to_owned()
+    } else {
+        format!("{:+.1} dB", 20.0 * gain.log10()).replace('-', "−")
+    };
+    ui.label(digits(db, 10.0).color(MUTED));
+}
+
+fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
+    let stereo = mixer["panLaw"].as_str() == Some("stereo");
+    ui.label(secondary("Pan law"));
+    for (choice, label, hint) in [
+        (true, "Stereo", "Pan moves the whole stereo image."),
+        (false, "Balance", "Pan attenuates the opposite channel."),
+    ] {
+        let button = ui
+            .selectable_label(stereo == choice, label)
+            .on_hover_text(hint);
+        button.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, stereo == choice, label)
+        });
+        if project_focus(ui, button).clicked() && stereo != choice {
+            input.commands.push(Command::SetPanLaw { stereo: choice });
+        }
+    }
+    if !stereo && mixer["panLawLegacy"].as_bool() == Some(true) {
+        ui.label(secondary("Older project"))
+            .on_hover_text("This project was saved before stereo pan was available.");
+    }
 }
 
 fn track_meter(ui: &mut Ui, track: &str, peak: [f32; 2]) {
@@ -235,6 +370,7 @@ fn sends(
     routing: &Value,
     returns: &[Option<&Track>; 4],
     input: &mut MixerInput,
+    size: [f32; 2],
 ) {
     let has_return = returns.iter().flatten().any(|target| target.id != track.id);
     let gain = |bus| routing["sends"][bus].as_f64().unwrap_or(0.0);
@@ -252,10 +388,7 @@ fn sends(
     };
     let response = ui
         .add_enabled_ui(has_return, |ui| {
-            ui.add_sized(
-                [63.0, 22.0],
-                egui::Button::new(secondary(caption)).truncate(),
-            )
+            ui.add_sized(size, egui::Button::new(secondary(caption)).truncate())
         })
         .inner
         .on_hover_text(format!("{} return send levels", track.title))
@@ -267,6 +400,7 @@ fn sends(
             format!("Sends for {}", track.title),
         )
     });
+    let response = project_focus(ui, response);
     egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -307,6 +441,7 @@ fn sends(
 
 fn slider(
     ui: &mut Ui,
+    layout: StripLayout,
     original: f64,
     range: RangeInclusive<f64>,
     suffix: &str,
@@ -319,15 +454,25 @@ fn slider(
         .unwrap_or(original);
     let response = ui
         .horizontal(|ui| {
-            ui.spacing_mut().slider_width = 86.0;
+            if layout == StripLayout::Compact {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().slider_width = 24.0;
+                ui.spacing_mut().interact_size.x = 36.0;
+                ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+            } else {
+                ui.spacing_mut().slider_width = 86.0;
+            }
             ui.spacing_mut().slider_rail_height = 3.0;
-            let slider = ui.add(
-                egui::Slider::new(&mut value, range.clone())
-                    .clamping(egui::SliderClamping::Edits)
-                    .trailing_fill(true)
-                    .fixed_decimals(2)
-                    .show_value(false),
-            );
+            let slider = egui::Slider::new(&mut value, range.clone())
+                .clamping(egui::SliderClamping::Edits)
+                .trailing_fill(true)
+                .fixed_decimals(2)
+                .show_value(false);
+            let slider = ui.add(if layout == StripLayout::Compact {
+                slider.step_by(0.01)
+            } else {
+                slider
+            });
             let field = ui.add(
                 egui::DragValue::new(&mut value)
                     .range(range)
@@ -402,19 +547,23 @@ fn finish_gesture(
         .then_some(value)
 }
 
-fn master(ui: &mut Ui, peak: [f32; 2], playing: bool) {
+fn master(ui: &mut Ui, layout: StripLayout, peak: [f32; 2], playing: bool) {
     ui.vertical(|ui| {
-        ui.set_width(98.0);
+        let (width, meter_left, rail_width, rail_stride) = match layout {
+            StripLayout::Full => (98.0, 20.0, 15.0, 20.0),
+            StripLayout::Compact => (72.0, 8.0, 13.0, 17.0),
+        };
+        ui.set_width(width);
         ui.label(strong("Master", 13.0));
-        let (rect, _) = ui.allocate_exact_size(vec2(94.0, 90.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width - 4.0, 90.0), Sense::hover());
         let painter = ui.painter();
-        let meter = Rect::from_min_max(
-            rect.left_top() + vec2(20.0, 3.0),
-            rect.right_bottom() - vec2(36.0, 5.0),
+        let meter = Rect::from_min_size(
+            rect.left_top() + vec2(meter_left, 3.0),
+            vec2(rail_stride + rail_width + 3.0, rect.height() - 8.0),
         );
         for (meter_index, sample) in peak.into_iter().enumerate() {
-            let x = meter.left() + meter_index as f32 * 20.0;
-            let rail = Rect::from_min_size(pos2(x, meter.top()), vec2(15.0, meter.height()));
+            let x = meter.left() + meter_index as f32 * rail_stride;
+            let rail = Rect::from_min_size(pos2(x, meter.top()), vec2(rail_width, meter.height()));
             painter.rect_filled(rail, 2.0, WELL);
             let db = if sample > 0.0 {
                 20.0 * sample.log10()
@@ -472,7 +621,10 @@ mod tests {
 
     #[test]
     fn send_and_cue_controls_edit_shared_routing_at_both_window_sizes() {
-        for size in [vec2(940.0, 620.0), vec2(1600.0, 900.0)] {
+        for (size, compact) in [vec2(940.0, 620.0), vec2(1600.0, 900.0)]
+            .into_iter()
+            .flat_map(|size| [(size, false), (size, true)])
+        {
             let project = ProjectDocument::new();
             let mut manifest = project.manifest().clone();
             manifest["tracks"] = json!([
@@ -528,7 +680,12 @@ mod tests {
                 (input, output.accesskit_update.clone().unwrap())
             };
 
-            let (_, tree) = frame(&session, vec![]);
+            let (_, mut tree) = frame(&session, vec![]);
+            if compact {
+                let (toggle, _) = node(&tree, "Compact");
+                frame(&session, vec![action(toggle, Action::Click, None)]);
+                (_, tree) = frame(&session, vec![]);
+            }
             let (sends, send_button) = node(&tree, "Sends for Bass");
             let (_, pan) = node(&tree, "Bass pan, left to right");
             let (cue, cue_button) = node(&tree, "Cue Bass");
@@ -569,6 +726,269 @@ mod tests {
             session.apply(session.stamp(), &input.commands).unwrap();
             assert_eq!(session.document().manifest()["tracks"][0]["sends"][0], 0.5);
         }
+    }
+
+    struct Dock {
+        ctx: egui::Context,
+        app: crate::Desktop,
+        screen: Rect,
+    }
+
+    impl Dock {
+        fn new(document: ProjectDocument, size: egui::Vec2) -> Self {
+            let ctx = egui::Context::default();
+            install_offscreen(&ctx, false);
+            ctx.enable_accesskit();
+            let mut app = crate::Desktop::empty(None, vec![]);
+            app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+            Self {
+                ctx,
+                app,
+                screen: Rect::from_min_size(egui::Pos2::ZERO, size),
+            }
+        }
+
+        fn session(&self) -> &ProjectSession {
+            &self.app.workspace.as_ref().unwrap().session
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let mut actions = Vec::new();
+            let output = self.ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(self.screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    actions.clear();
+                    self.app.shortcuts(ctx, &mut actions);
+                    self.app.draw(ctx, &mut actions);
+                },
+            );
+            for action in actions {
+                assert!(matches!(
+                    action,
+                    crate::Action::PanelCommands(..)
+                        | crate::Action::SelectTrack(_)
+                        | crate::Action::Undo
+                ));
+                self.app.dispatch(action, &self.ctx);
+            }
+            output
+        }
+    }
+
+    fn control<'a>(
+        output: &'a egui::FullOutput,
+        name: &str,
+    ) -> (accesskit::NodeId, &'a accesskit::Node) {
+        node(
+            output.platform_output.accesskit_update.as_ref().unwrap(),
+            name,
+        )
+    }
+
+    fn click(output: &egui::FullOutput, name: &str) -> egui::Event {
+        action(control(output, name).0, Action::Click, None)
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn track_card(output: &egui::FullOutput) -> Rect {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(card)
+                    if card.fill == SELECTED
+                        && card.corner_radius.nw == 5
+                        && shape.clip_rect.contains_rect(card.rect) =>
+                {
+                    Some(card.rect)
+                }
+                _ => None,
+            })
+            .expect("the selected mixer strip is visible")
+    }
+
+    #[test]
+    fn compact_drop_in_preserves_controls_track_identity_and_undo() {
+        for size in [vec2(940.0, 620.0), vec2(1600.0, 900.0)] {
+            let project = ProjectDocument::new();
+            let mut manifest = project.manifest().clone();
+            manifest["tracks"] = json!([
+                {"type": 1, "name": "Lead"},
+                {"type": 1, "name": "Second"},
+                {"type": 2, "name": "Room", "returnIndex": 0}
+            ]);
+            let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), size);
+            let stamp = dock.session().stamp();
+            let frame = dock.frame(vec![]);
+            let selected = dock.frame(vec![click(&frame, "Mixer · Second")]);
+            let full = track_card(&selected);
+            assert!((full.width() - 178.0).abs() <= 0.5, "{full:?}");
+
+            let focused = dock.frame(vec![action(
+                control(&selected, "Compact").0,
+                Action::Focus,
+                None,
+            )]);
+            assert_eq!(
+                focused.platform_output.accesskit_update.unwrap().focus,
+                control(&selected, "Compact").0
+            );
+            dock.frame(vec![key(egui::Key::Space)]);
+            let compact = dock.frame(vec![]);
+            assert_eq!(dock.session().stamp(), stamp);
+            assert_eq!(
+                control(&compact, "Compact").1.toggled(),
+                Some(accesskit::Toggled::True)
+            );
+            let card = track_card(&compact);
+            assert!((card.width() - 72.0).abs() <= 0.5, "{card:?}");
+            for label in [
+                "Mixer · Second",
+                "Sends for Second",
+                "Second gain, linear multiplier",
+                "Second gain, linear multiplier value",
+                "Second pan, left to right",
+                "Second pan, left to right value",
+                "Mute Second",
+                "Solo Second",
+                "Cue Second",
+            ] {
+                let bounds = control(&compact, label).1.bounds().unwrap();
+                assert!(
+                    bounds.x0 >= f64::from(card.left())
+                        && bounds.x1 <= f64::from(card.right())
+                        && bounds.y0 >= f64::from(card.top())
+                        && bounds.y1 <= f64::from(card.bottom()),
+                    "{label} is clipped: {bounds:?} outside {card:?}"
+                );
+            }
+
+            let gain = control(&compact, "Second gain, linear multiplier value").0;
+            dock.frame(vec![action(
+                gain,
+                Action::SetValue,
+                Some(ActionData::NumericValue(0.5)),
+            )]);
+            assert_eq!(
+                dock.session().document().manifest()["tracks"][1]["volume"],
+                0.5
+            );
+            assert!(dock.session().document().manifest()["tracks"][0]["volume"].is_null());
+
+            let compact = dock.frame(vec![]);
+            let slider = control(&compact, "Second gain, linear multiplier").0;
+            dock.frame(vec![action(slider, Action::Focus, None)]);
+            let keyboard_edit = dock.frame(vec![key(egui::Key::ArrowRight)]);
+            assert_eq!(
+                dock.session().document().manifest()["tracks"][1]["volume"],
+                0.51
+            );
+            let undo = dock.frame(vec![click(&keyboard_edit, "Undo")]);
+            assert_eq!(
+                dock.session().document().manifest()["tracks"][1]["volume"],
+                0.5
+            );
+
+            let undo = dock.frame(vec![click(&undo, "Undo")]);
+            assert!(dock.session().document().manifest()["tracks"][1]["volume"].is_null());
+            assert_eq!(
+                dock.app.workspace.as_ref().unwrap().selected_track(),
+                dock.session().track_id(1)
+            );
+            dock.frame(vec![click(&undo, "Compact")]);
+            let restored = dock.frame(vec![]);
+            assert_eq!(track_card(&restored).width(), full.width());
+            assert_eq!(
+                control(&restored, "Second gain, linear multiplier value")
+                    .1
+                    .numeric_value(),
+                Some(1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn pan_law_footer_changes_rendered_stereo_and_undo_restores_balance() {
+        use std::sync::Arc;
+
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([{ "type": 0, "name": "Stereo clip", "pan": -1.0 }]);
+        manifest["mixer"] = json!({ "panLaw": "balance", "panLawLegacy": true, "cueVolume": 0.5 });
+        let source = ndms_project::PreparedAudio::stage(
+            Arc::new(ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.0, 0.5]; 512],
+            }),
+            2,
+        )
+        .unwrap();
+        let (document, _) = project
+            .with_manifest(manifest)
+            .unwrap()
+            .with_prepared_audio_clip(0, source, 0.0)
+            .unwrap();
+        let mut dock = Dock::new(document, vec2(940.0, 620.0));
+        let render = |dock: &Dock| {
+            ndms_engine::Renderer::prepare(dock.session().document(), 48_000)
+                .unwrap()
+                .render(256, 64)
+                .unwrap()
+                .frames
+        };
+        let frame = dock.frame(vec![]);
+        assert_eq!(
+            control(&frame, "Balance").1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        assert!(render(&dock).iter().all(|frame| *frame == [0.0, 0.0]));
+
+        let stamp = dock.session().stamp();
+        let frame = dock.frame(vec![click(&frame, "Balance")]);
+        assert_eq!(dock.session().stamp(), stamp);
+        dock.frame(vec![click(&frame, "Compact")]);
+        let frame = dock.frame(vec![]);
+        let routing = crate::playback::RoutingEdit::before(dock.session());
+        dock.frame(vec![click(&frame, "Stereo")]);
+        assert!(routing.matches(dock.session()));
+        let stereo = dock.frame(vec![]);
+        assert_eq!(
+            control(&stereo, "Stereo").1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        assert_eq!(
+            dock.session().document().manifest()["mixer"]["cueVolume"],
+            0.5
+        );
+        let pcm = render(&dock);
+        assert!((pcm[192][0] - 0.25).abs() < 0.0001, "{:?}", pcm[192]);
+        assert_eq!(pcm[192][1], 0.0);
+
+        dock.frame(vec![click(&stereo, "Undo")]);
+        let balance = dock.frame(vec![]);
+        assert_eq!(
+            control(&balance, "Balance").1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        assert_eq!(
+            control(&balance, "Compact").1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        assert!(render(&dock).iter().all(|frame| *frame == [0.0, 0.0]));
+        assert!(!dock.session().can_undo());
     }
 
     fn action(target: accesskit::NodeId, action: Action, data: Option<ActionData>) -> egui::Event {

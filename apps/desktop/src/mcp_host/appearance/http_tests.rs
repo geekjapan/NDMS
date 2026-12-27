@@ -166,7 +166,8 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
         json!({"worn":"ndms-classic"})
     );
     assert_eq!(appearance(&mut app)["choice"]["single"], "ndms-classic");
-    assert_eq!(ctx.style().visuals.window_corner_radius.nw, 1);
+    assert_eq!(ctx.style().visuals.window_corner_radius.nw, 3);
+    assert_eq!(ctx.style().visuals.widgets.inactive.corner_radius.nw, 3);
     assert_eq!(
         accept(&mut app, "set_look", json!({"look":"new"})),
         json!({"look":"new","worn":"ndms-studio"})

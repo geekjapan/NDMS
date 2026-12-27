@@ -10,7 +10,7 @@ use ndms_remote::{
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
 
-use crate::{studio::StudioRuntime, theme};
+use crate::{Workspace, playback::Playback, studio::SessionSelection, theme};
 
 mod presentation;
 
@@ -179,14 +179,16 @@ impl RemotePanel {
 
     pub(crate) fn present(
         &mut self,
-        session: &ProjectSession,
-        runtime: &StudioRuntime,
+        workspace: &Workspace,
+        playback: &Playback,
         classic: bool,
-        (tracks, master): (Vec<[f32; 2]>, [f32; 2]),
+        selection: Option<SessionSelection>,
     ) {
+        let session = &workspace.session;
+        let (tracks, master) = playback.remote_meters(session);
         self.hub.set_meters(session.stamp(), tracks, master);
         self.presentation
-            .update(&self.hub, session, runtime, classic);
+            .update(&self.hub, workspace, playback, classic, selection);
         if !self.capabilities.macros && self.presentation.has_controls() {
             self.capabilities.macros = true;
             self.capabilities.xy = true;

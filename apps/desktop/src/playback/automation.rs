@@ -211,7 +211,8 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(target_os = "macos")]
+    use super::{HostedOwner, Playback, ProjectSession};
     use crate::{Action, Desktop, Workspace};
     use ndms_project::ProjectDocument;
     use ndms_session::Command;

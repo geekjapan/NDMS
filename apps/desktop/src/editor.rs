@@ -3,6 +3,7 @@
 
 mod fold;
 mod lanes;
+mod pattern;
 mod warp;
 
 use std::collections::BTreeSet;
@@ -58,7 +59,7 @@ pub(crate) struct Editor {
     zoom: f64,
     snap_off: bool,
     scale_highlight: bool,
-    pattern_pitch: Option<u8>,
+    pattern: pattern::Pattern,
     floating: bool,
     page: Page,
     lanes: lanes::Lanes,
@@ -267,7 +268,7 @@ impl Editor {
             self.cancel_gestures();
             self.first = 0.0;
             self.anchor = 0.0;
-            self.pattern_pitch = None;
+            self.pattern = pattern::Pattern::default();
             self.zoom = 0.0;
             self.lanes = lanes::Lanes::default();
             self.high = match &clip.content {
@@ -344,7 +345,16 @@ impl Editor {
                     self.piano_roll(ui, target, position, selection_changed, &mut commands);
                 }
                 Page::Clip => self.audio(ui, target, assets, position, &mut commands),
-                Page::Pattern => self.pattern(ui, target, &mut commands),
+                Page::Pattern => {
+                    let pads = self.fold_pads.names(ui.ctx(), target, false);
+                    self.pattern.show(
+                        ui,
+                        target,
+                        self.anchor,
+                        pads.as_deref().map(Vec::as_slice),
+                        &mut commands,
+                    );
+                }
                 Page::Expression => {
                     let note = self
                         .note
@@ -393,7 +403,6 @@ impl Editor {
         self.selected_notes.extend(self.note);
         self.note_index = index;
         self.duplicate_feedback = None;
-        self.pattern_pitch = None;
     }
 
     fn pick_note(&mut self, target: SelectedClip<'_>, index: usize, toggle: bool) {
@@ -1371,69 +1380,6 @@ impl Editor {
         }
     }
 
-    fn pattern(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
-        let notes = array(&target.data["notes"]);
-        let mut pitch = self.pattern_pitch.unwrap_or_else(|| {
-            notes
-                .get(self.note_index)
-                .filter(|_| self.note.is_some())
-                .map_or(self.high.saturating_sub(4), |n| {
-                    number(&n["pitch"], 60.0) as u8
-                })
-        });
-        ui.horizontal_wrapped(|ui| {
-            if let Some(value) = numeric_edit(ui, "Pitch", f64::from(pitch), 0.0..=127.0, 1.0) {
-                pitch = value.round() as u8;
-                self.pattern_pitch = Some(pitch);
-            }
-            ui.label(secondary(note_name(pitch)));
-            if ui.button("Previous 16").clicked() {
-                self.anchor = (self.anchor - 4.0).max(0.0);
-            }
-            if ui.button("Next 16").clicked() && self.anchor + 4.0 < source_length(target) {
-                self.anchor += 4.0;
-            }
-        });
-        let first = (self.anchor / 4.0).floor() * 4.0;
-        ui.horizontal_wrapped(|ui| {
-            for step in 0..16 {
-                let beat = first + f64::from(step) * 0.25;
-                let matching = notes.iter().position(|note| {
-                    note["pitch"].as_u64() == Some(u64::from(pitch))
-                        && (number(&note["start"], -1.0) - beat).abs() < 1e-9
-                });
-                if ui
-                    .add_enabled(
-                        beat < source_length(target),
-                        egui::Button::new(digits(format!("{:02}", step + 1), 10.0))
-                            .selected(matching.is_some())
-                            .min_size(vec2(26.0, 26.0)),
-                    )
-                    .on_hover_text(format!(
-                        "{} · Source beat {:.2}",
-                        note_name(pitch),
-                        beat + 1.0
-                    ))
-                    .clicked()
-                {
-                    if let Some(note) =
-                        matching.and_then(|index| target.session.note_id(target.id, index))
-                    {
-                        out.push(Command::DeleteNote { note });
-                    } else {
-                        out.push(Command::CreateNote {
-                            clip: target.id,
-                            pitch,
-                            start: beat,
-                            length: (source_length(target) - beat).min(0.25),
-                            velocity: 0.8,
-                        });
-                    }
-                }
-            }
-        });
-    }
-
     fn audio(
         &mut self,
         ui: &mut Ui,
@@ -1770,6 +1716,11 @@ fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
     ui.ctx()
         .accesskit_node_builder(chooser.response.id, |node| {
             node.set_live(egui::accesskit::Live::Polite);
+            node.set_has_popup(egui::accesskit::HasPopup::Listbox);
+            node.set_expanded(chooser.inner.is_some());
+            // Orca 43 discards name changes on non-editable combo boxes.
+            #[cfg(target_os = "linux")]
+            node.set_role(egui::accesskit::Role::Button);
         });
     if chooser.response.has_focus() {
         let direction = if consume(ui, Key::ArrowUp) {
@@ -2093,6 +2044,7 @@ mod tests {
     use serde_json::json;
 
     mod multiselect;
+    mod pattern;
 
     fn fixture() -> (ProjectSession, Context) {
         let document = ProjectDocument::new();

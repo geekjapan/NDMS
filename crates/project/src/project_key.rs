@@ -58,6 +58,14 @@ impl ProjectKey {
         })
     }
 
+    pub fn tonic(self) -> u8 {
+        self.tonic
+    }
+
+    pub fn is_minor(self) -> bool {
+        self.minor
+    }
+
     pub fn short(self) -> &'static str {
         const MAJOR: [&str; 12] = [
             "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",

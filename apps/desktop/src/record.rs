@@ -723,6 +723,15 @@ impl RecordingState {
                     stats.dropped_audio_frames,
                     stats.dropped_midi_events,
                 )));
+                if capture.report().bus_dropped > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Internal bus replaced {} dropped frames with silence",
+                            capture.report().bus_dropped
+                        ))
+                        .color(WARNING),
+                    );
+                }
                 draw_monitor_status(ui, capture.report(), capture.monitoring());
                 if ui
                     .add_enabled(!capture.stopping(), primary_button("Stop recording"))
@@ -1084,6 +1093,15 @@ impl RecordingState {
                 RichText::new(format!(
                     "Device dropouts: {} frames",
                     review.report.device_lost
+                ))
+                .color(WARNING),
+            );
+        }
+        if review.report.bus_dropped > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Internal bus replaced {} dropped frames with silence",
+                    review.report.bus_dropped
                 ))
                 .color(WARNING),
             );

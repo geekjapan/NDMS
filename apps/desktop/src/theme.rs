@@ -207,7 +207,12 @@ pub fn surface(fill: Color32, classic: bool) -> Color32 {
     }
 }
 
+fn corner_radii(classic: bool) -> (u8, u8) {
+    if classic { (3, 3) } else { (8, 4) }
+}
+
 pub fn apply(ctx: &egui::Context, classic: bool) {
+    let (card, field) = corner_radii(classic);
     let shade = |fill| surface(fill, classic);
     let mut style = (*ctx.style()).clone();
     style.visuals = Visuals::dark();
@@ -226,7 +231,7 @@ pub fn apply(ctx: &egui::Context, classic: bool) {
     visuals.panel_fill = shade(BASE);
     visuals.window_fill = shade(PANEL);
     visuals.window_stroke = Stroke::new(1.0, LINE);
-    visuals.window_corner_radius = CornerRadius::same(if classic { 1 } else { 8 });
+    visuals.window_corner_radius = CornerRadius::same(card);
     visuals.extreme_bg_color = shade(WELL);
     visuals.faint_bg_color = shade(CANVAS);
     visuals.selection.bg_fill = shade(AMBER_WELL);
@@ -243,7 +248,7 @@ pub fn apply(ctx: &egui::Context, classic: bool) {
         widget.weak_bg_fill = shade(fill);
         widget.bg_stroke = Stroke::new(1.0, shade(outline));
         widget.fg_stroke = Stroke::new(1.0, shade(ink));
-        widget.corner_radius = CornerRadius::same(if classic { 1 } else { 4 });
+        widget.corner_radius = CornerRadius::same(field);
         widget.expansion = 0.0;
     }
     ctx.set_style(style);

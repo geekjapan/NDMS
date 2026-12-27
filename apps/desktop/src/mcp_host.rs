@@ -230,15 +230,13 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
         (RequestedFormat::Flac, _) => ExportFormat::Flac24,
         (RequestedFormat::Mp3, _) => ExportFormat::Mp3,
     };
-    let start = spec.start_beat + 1.0;
     ExportDraft {
         options: ExportOptions {
             format,
             mp3_bitrate_kbps: spec.bitrate_kbps,
             ..Default::default()
         },
-        beats: Some((start, start + spec.total_beats)),
-        end_beat: start + spec.total_beats,
+        beats: Some((spec.start_beat, spec.start_beat + spec.total_beats)),
         mode: match spec.kind {
             ExportKind::Master => ExportMode::Mix,
             ExportKind::Stems => ExportMode::Stems,

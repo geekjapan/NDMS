@@ -18,9 +18,13 @@ use symphonia::core::probe::Hint;
 
 use crate::ImportError;
 
+mod aiff;
+use aiff::AiffReader;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputFormat {
     Wav,
+    Aiff,
     Flac,
     Mp3,
 }
@@ -44,7 +48,7 @@ pub struct DecodedAudio {
     pub metadata: AudioMetadata,
 }
 
-/// Decode a content-detected WAV, FLAC or MP3 to stereo float frames and the original channel count.
+/// Decode content-detected WAV, AIFF, FLAC or MP3 to stereo float frames and the original channel count.
 pub fn decode(path: &Path) -> Result<(Audio, u16), ImportError> {
     decode_file(open_file(path)?)
 }
@@ -92,30 +96,39 @@ pub(crate) struct AudioBlocks {
 
 enum BlockSource {
     Wav(WavReader),
+    Aiff(AiffReader),
     Compressed(PacketStream),
 }
 
 impl AudioBlocks {
     pub(crate) fn open(file: File) -> Result<Self, ImportError> {
-        let (file, wav) = probe_source(file)?;
-        let (source, metadata) = if wav {
-            let reader = WavReader::open(file)?;
-            if reader.is_empty() {
-                return Err(ImportError::InvalidAudio("no audio frames"));
+        let (file, header) = probe_source(file)?;
+        let (source, metadata) = match header {
+            SourceHeader::Wav => {
+                let reader = WavReader::open(file)?;
+                if reader.is_empty() {
+                    return Err(ImportError::InvalidAudio("no audio frames"));
+                }
+                let metadata = AudioMetadata {
+                    format: InputFormat::Wav,
+                    sample_rate: reader.sample_rate(),
+                    channels: reader.channels(),
+                    frames: Some(reader.len() as u64),
+                    delay_frames: None,
+                    padding_frames: None,
+                };
+                (BlockSource::Wav(reader), metadata)
             }
-            let metadata = AudioMetadata {
-                format: InputFormat::Wav,
-                sample_rate: reader.sample_rate(),
-                channels: reader.channels(),
-                frames: Some(reader.len() as u64),
-                delay_frames: None,
-                padding_frames: None,
-            };
-            (BlockSource::Wav(reader), metadata)
-        } else {
-            let stream = PacketStream::open(file, false, true)?;
-            let metadata = stream.metadata;
-            (BlockSource::Compressed(stream), metadata)
+            SourceHeader::Aiff => {
+                let reader = AiffReader::open(file)?;
+                let metadata = reader.metadata();
+                (BlockSource::Aiff(reader), metadata)
+            }
+            SourceHeader::Other => {
+                let stream = PacketStream::open(file, false, true)?;
+                let metadata = stream.metadata;
+                (BlockSource::Compressed(stream), metadata)
+            }
         };
         Ok(Self { source, metadata })
     }
@@ -135,13 +148,14 @@ impl AudioBlocks {
         };
         match self.source {
             BlockSource::Wav(mut reader) => {
-                block.frames.resize(8192, [0.0; 2]);
-                while frames < reader.len() as u64 {
-                    let count = reader.read_frames(frames as usize, &mut block.frames)?;
-                    block.frames.truncate(count);
-                    emit(&block)?;
-                    frames += count as u64;
-                }
+                frames = read_pcm_blocks(&mut block, &mut emit, |start, out| {
+                    Ok(reader.read_frames(start as usize, out)?)
+                })?;
+            }
+            BlockSource::Aiff(mut reader) => {
+                frames = read_pcm_blocks(&mut block, &mut emit, |start, out| {
+                    reader.read_frames(start, out)
+                })?;
             }
             BlockSource::Compressed(mut stream) => {
                 while let Some((timestamp, samples)) = stream.next_samples()? {
@@ -174,27 +188,60 @@ impl AudioBlocks {
     }
 }
 
+fn read_pcm_blocks(
+    block: &mut Audio,
+    mut emit: impl FnMut(&Audio) -> Result<(), ImportError>,
+    mut read: impl FnMut(u64, &mut [[f32; 2]]) -> Result<usize, ImportError>,
+) -> Result<u64, ImportError> {
+    let mut frames = 0;
+    block.frames.resize(8192, [0.0; 2]);
+    while block.frames.len() == 8192 {
+        let count = read(frames, &mut block.frames)?;
+        if count == 0 {
+            break;
+        }
+        block.frames.truncate(count);
+        emit(block)?;
+        frames += count as u64;
+    }
+    Ok(frames)
+}
+
 /// Blocking, bounded-memory preview. Read windows from a worker, not an audio callback.
-/// Staged WAV files support direct seeking. MP3 accurate seeks may scan compressed packets.
+/// WAV and AIFF support direct seeking. MP3 accurate seeks may scan compressed packets.
 pub struct Preview {
-    stream: PacketStream,
+    source: PreviewSource,
+}
+
+enum PreviewSource {
+    Aiff(AiffReader),
+    Packets(PacketStream),
 }
 
 impl Preview {
     pub fn open(path: &Path) -> Result<Self, ImportError> {
-        let (source, wav) = probe_source(open_file(path)?)?;
-        Ok(Self {
-            stream: PacketStream::open(source, wav, false)?,
-        })
+        let (file, header) = probe_source(open_file(path)?)?;
+        let source = match header {
+            SourceHeader::Aiff => PreviewSource::Aiff(AiffReader::open(file)?),
+            _ => PreviewSource::Packets(PacketStream::open(
+                file,
+                header == SourceHeader::Wav,
+                false,
+            )?),
+        };
+        Ok(Self { source })
     }
 
     pub fn metadata(&self) -> AudioMetadata {
-        self.stream.metadata
+        match &self.source {
+            PreviewSource::Aiff(reader) => reader.metadata(),
+            PreviewSource::Packets(stream) => stream.metadata,
+        }
     }
 
     /// Return up to `count` stereo frames starting at the gapless sample position `start`.
     pub fn read_frames(&mut self, start: u64, count: usize) -> Result<Vec<[f32; 2]>, ImportError> {
-        let metadata = self.stream.metadata;
+        let metadata = self.metadata();
         let mut frames = Vec::new();
         if count == 0 || metadata.frames.is_some_and(|total| start >= total) {
             return Ok(frames);
@@ -202,28 +249,38 @@ impl Preview {
         let count = metadata.frames.map_or(count, |total| {
             count.min(usize::try_from(total - start).unwrap_or(usize::MAX))
         });
+        let stream = match &mut self.source {
+            PreviewSource::Aiff(reader) => {
+                frames
+                    .try_reserve_exact(count)
+                    .map_err(|_| ImportError::TooLarge)?;
+                frames.resize(count, [0.0; 2]);
+                reader.read_frames(start, &mut frames)?;
+                return Ok(frames);
+            }
+            PreviewSource::Packets(stream) => stream,
+        };
         // Prime MP3's synthesis filter after reset, in addition to the decoder's bit reservoir.
         let seek_frame = if metadata.format == InputFormat::Mp3 {
             start.saturating_sub(4 * 1152)
         } else {
             start
         };
-        let ts = self
-            .stream
+        let ts = stream
             .start_ts
             .checked_add(seek_frame)
             .ok_or(ImportError::TooLarge)?;
-        self.stream.format.seek(
+        stream.format.seek(
             SeekMode::Accurate,
             SeekTo::TimeStamp {
                 ts,
-                track_id: self.stream.track,
+                track_id: stream.track,
             },
         )?;
-        self.stream.decoder.reset();
+        stream.decoder.reset();
         let channels = usize::from(metadata.channels);
         let mut next = start;
-        while let Some((timestamp, samples)) = self.stream.next_samples()? {
+        while let Some((timestamp, samples)) = stream.next_samples()? {
             let packet_frames = samples.len() / channels;
             let skip = usize::try_from(next.saturating_sub(timestamp)).unwrap_or(usize::MAX);
             if skip >= packet_frames {
@@ -283,7 +340,7 @@ impl PacketStream {
             {
                 InputFormat::Wav
             }
-            _ => return Err(ImportError::Unsupported("expected WAV, FLAC or MP3")),
+            _ => return Err(ImportError::Unsupported("expected WAV, AIFF, FLAC or MP3")),
         };
         let sample_rate = params
             .sample_rate
@@ -402,22 +459,33 @@ pub(crate) fn open_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-fn probe_source(mut file: File) -> Result<(File, bool), ImportError> {
+#[derive(PartialEq, Eq)]
+enum SourceHeader {
+    Wav,
+    Aiff,
+    Other,
+}
+
+fn probe_source(mut file: File) -> Result<(File, SourceHeader), ImportError> {
     if !file.metadata()?.is_file() {
         return Err(ImportError::InvalidAudio("input must be a regular file"));
     }
     file.rewind()?;
     let mut header = [0; 12];
     file.read_exact(&mut header)?;
-    let wav = &header[0..4] == b"RIFF" && &header[8..] == b"WAVE";
-    if wav {
+    let kind = match (&header[..4], &header[8..]) {
+        (b"RIFF", b"WAVE") => SourceHeader::Wav,
+        (b"FORM", b"AIFF") => SourceHeader::Aiff,
+        _ => SourceHeader::Other,
+    };
+    if kind == SourceHeader::Wav {
         let declared_size = u32::from_le_bytes(header[4..8].try_into().unwrap());
         if u64::from(declared_size) + 8 != file.metadata()?.len() {
             return Err(ImportError::InvalidAudio("inconsistent RIFF length"));
         }
     }
     file.rewind()?;
-    Ok((file, wav))
+    Ok((file, kind))
 }
 
 fn append_frames(

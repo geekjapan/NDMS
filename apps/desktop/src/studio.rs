@@ -75,30 +75,43 @@ pub(crate) struct StudioSlots {
     pub(crate) pending: Vec<(TrackId, usize)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionSelection {
+    Scene(usize),
+    Slot { track: TrackId, scene: usize },
+}
+
 impl StudioState {
     #[cfg(test)]
     pub(crate) fn select_slot_for_test(&mut self, stamp: Stamp, track: TrackId, scene: usize) {
         self.selection = Some((stamp, authoring::Target::Slot { track, scene }));
     }
 
+    pub(crate) fn session_selection(&self, session: &ProjectSession) -> Option<SessionSelection> {
+        let (stamp, target) = self.selection?;
+        if stamp != session.stamp() {
+            return None;
+        }
+        match target {
+            authoring::Target::Scene(scene) => Some(SessionSelection::Scene(scene)),
+            authoring::Target::Slot { track, scene } if session.track_index(track).is_some() => {
+                Some(SessionSelection::Slot { track, scene })
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn mcp_selection(&self, session: &ProjectSession) -> Value {
-        if let Some((stamp, target)) = self.selection
-            && stamp == session.stamp()
-        {
-            match target {
-                authoring::Target::Scene(scene) => {
-                    return serde_json::json!({"kind":"scene","track":null,"scene":scene});
-                }
-                authoring::Target::Slot { track, scene } => {
-                    if session.track_index(track).is_some() {
-                        return serde_json::json!({"kind":"slot","track":track,"scene":scene});
-                    }
-                }
-                authoring::Target::Settings => {}
+        match self.session_selection(session) {
+            Some(SessionSelection::Scene(scene)) => {
+                serde_json::json!({"kind":"scene","track":null,"scene":scene})
             }
+            Some(SessionSelection::Slot { track, scene }) => {
+                serde_json::json!({"kind":"slot","track":track,"scene":scene})
+            }
+            None => serde_json::json!({"kind":"none","track":null,"scene":null}),
         }
-        serde_json::json!({"kind":"none","track":null,"scene":null})
     }
 
     pub(crate) fn show_session(

@@ -386,6 +386,9 @@ pub enum Command {
     SetMasterPan {
         pan: f64,
     },
+    SetPanLaw {
+        stereo: bool,
+    },
     SetSections {
         sections: Vec<Section>,
     },

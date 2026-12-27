@@ -161,9 +161,7 @@ fn drum_rack_sidechain_detector_listens_only_to_the_selected_pad() {
         .to_string(),
     )
     .unwrap();
-    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
-    let track = session.track_id(0).unwrap();
-    let drums = session.track_id(1).unwrap();
+    let doc = ProjectDocument::open(root).unwrap();
     let render = |doc: &ProjectDocument| {
         Renderer::prepare(doc, 48_000)
             .unwrap()
@@ -171,22 +169,32 @@ fn drum_rack_sidechain_detector_listens_only_to_the_selected_pad() {
             .unwrap()
             .frames
     };
-    for pre in [true, false] {
-        let select = |part| Command::SetTrackSidechain {
-            track,
-            device_index: Some(0),
-            source: Some(drums),
-            part: Some(part),
-            tap_pre: Some(pre),
-            gain_db: Some(0.0),
-        };
-        session.apply(session.stamp(), &[select(0)]).unwrap();
-        let other_pad = render(session.document());
-        session.apply(session.stamp(), &[select(1)]).unwrap();
-        let selected_pad = render(session.document());
+    for (part, pitch) in [(0, 36), (1, 42)] {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][1]["midiClips"][0]["notes"][0]["pitch"] = json!(pitch);
+        let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let drums = session.track_id(1).unwrap();
+        for pre in [true, false] {
+            let select = |part| Command::SetTrackSidechain {
+                track,
+                device_index: Some(0),
+                source: Some(drums),
+                part: Some(part),
+                tap_pre: Some(pre),
+                gain_db: Some(0.0),
+            };
+            session.apply(session.stamp(), &[select(1 - part)]).unwrap();
+            let other_pad = render(session.document());
+            session.apply(session.stamp(), &[select(part)]).unwrap();
+            let selected_pad = render(session.document());
 
-        assert_eq!(other_pad[..720], selected_pad[..720]);
-        assert_eq!(other_pad[1024], [0.05 * std::f32::consts::FRAC_1_SQRT_2; 2]);
-        assert!(selected_pad[1024][0] < other_pad[1024][0] / 2.);
+            assert!(other_pad[..720] == selected_pad[..720]);
+            assert_eq!(other_pad[1024], [0.05 * std::f32::consts::FRAC_1_SQRT_2; 2]);
+            assert!(selected_pad[1024][0] < other_pad[1024][0] / 2.);
+
+            session.undo(session.stamp()).unwrap();
+            assert!(render(session.document()) == other_pad);
+        }
     }
 }

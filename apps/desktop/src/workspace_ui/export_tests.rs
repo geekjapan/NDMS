@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::sync::atomic::AtomicBool;
+
+use eframe::egui::{
+    Context, Event, Key, Modifiers,
+    accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeUpdate},
+};
+use ndms_engine::Renderer;
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use serde_json::json;
+
+use super::*;
+
+const RATE: u32 = 48_000;
+
+fn frame(ctx: &Context, form: &mut ExportForm, events: Vec<Event>) -> (TreeUpdate, Option<bool>) {
+    let mut result = None;
+    let output = ctx.run(
+        egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 680.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| result = form.show(ui, Language::English));
+        },
+    );
+    (output.platform_output.accesskit_update.unwrap(), result)
+}
+
+fn control<'a>(tree: &'a TreeUpdate, label: &str) -> (NodeId, &'a Node) {
+    tree.nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.label().or(node.value()) == Some(label)).then_some((*id, node))
+        })
+        .unwrap_or_else(|| panic!("Missing visible control {label}"))
+}
+
+fn action(target: NodeId, action: Action) -> Event {
+    Event::AccessKitActionRequest(ActionRequest {
+        action,
+        target,
+        data: None,
+    })
+}
+
+fn click(ctx: &Context, form: &mut ExportForm, tree: &TreeUpdate, label: &str) -> Option<bool> {
+    frame(
+        ctx,
+        form,
+        vec![action(control(tree, label).0, Action::Click)],
+    )
+    .1
+}
+
+fn edit(ctx: &Context, form: &mut ExportForm, previous: &str, input: &str) -> TreeUpdate {
+    let tree = frame(ctx, form, vec![]).0;
+    let target = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.role() == Role::TextInput && node.value() == Some(previous)).then_some(*id)
+        })
+        .unwrap_or_else(|| panic!("Missing input with value {previous}"));
+    frame(ctx, form, vec![action(target, Action::Click)]);
+    frame(
+        ctx,
+        form,
+        vec![
+            Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            Event::Paste(input.to_owned()),
+        ],
+    )
+    .0
+}
+
+#[test]
+fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
+    let root = tempfile::tempdir().unwrap();
+    let source = Audio {
+        sample_rate: RATE,
+        frames: (0..240_000)
+            .map(|frame| [((frame % 997) as f32) / 4096.0, -0.125])
+            .collect(),
+    };
+    source
+        .write_wav(&root.path().join("synthetic.wav"))
+        .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["loopOn"] = json!(false);
+    manifest["transport"]["loopStart"] = json!(3.5);
+    manifest["transport"]["loopEnd"] = json!(5.25);
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 1, "numerator": 6, "denominator": 8},
+    ]);
+    manifest["master"]["automation"] = json!([{"target": 6, "points": [
+        {"beat": 0, "value": 120},
+        {"beat": 4, "value": 120},
+        {"beat": 4, "value": 60},
+    ]}]);
+    manifest["tracks"] = json!([{"type": 0, "audioClips": [{
+        "sample": "synthetic.wav", "startBeat": 0, "lengthFrames": 240_000, "active": true
+    }]}]);
+    fs::write(root.path().join("project.json"), manifest.to_string()).unwrap();
+    let document = ProjectDocument::open(root.path()).unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+    assert_eq!(renderer.duration_frames(), 240_000);
+    let full_pcm = renderer.render(240_000, 257).unwrap().frames;
+    let mut workspace = Workspace::new(document, &ctx, false);
+    workspace.assets.validation = Some(Ok(240_000));
+    let mut form = ExportForm::new(&workspace);
+    let output = root.path().join("section.wav");
+    let write = |form: &ExportForm, expected: Option<Range<u64>>, output_frames: usize| {
+        let options = form.draft.options_at(&workspace.song.tempo);
+        assert_eq!(options.range, expected);
+        let report = form
+            .draft
+            .mode
+            .write(
+                workspace.session.document(),
+                &output,
+                &options,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(report.frames, output_frames as u64);
+        let audio = Audio::read(&output).unwrap();
+        fs::remove_file(&output).unwrap();
+        assert_eq!(audio.sample_rate, RATE);
+        assert_eq!(audio.frames.len(), output_frames);
+        audio.frames
+    };
+
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "1.4.3 → 2.3.2 · 1.5 s");
+    control(&tree, "Estimated output · 1.5 s · ≈ 0.58 MB · one file");
+    assert_eq!(
+        click(&ctx, &mut form, &tree, "Choose destination…"),
+        Some(true)
+    );
+    assert_eq!(
+        write(&form, Some(84_000..156_000), 72_000),
+        full_pcm[84_000..156_000]
+    );
+
+    click(&ctx, &mut form, &tree, "Full song");
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "1.1.1 → 3.1.1 · 5.0 s");
+    control(&tree, "Estimated output · 5.0 s · ≈ 1.92 MB · one file");
+    assert_eq!(
+        click(&ctx, &mut form, &tree, "Choose destination…"),
+        Some(true)
+    );
+    assert_eq!(write(&form, None, 240_000), full_pcm);
+
+    click(&ctx, &mut form, &tree, "Custom");
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "1.4.3 → 2.3.2 · 1.5 s");
+    let invalid = edit(&ctx, &mut form, "2.3.2", "2.7");
+    control(&invalid, "Enter a valid bar and beat.");
+    assert!(control(&invalid, "Choose destination…").1.is_disabled());
+    assert_eq!(
+        click(&ctx, &mut form, &invalid, "Choose destination…"),
+        None
+    );
+    let reversed = edit(&ctx, &mut form, "2.7", "1");
+    control(&reversed, "End must be after start.");
+    assert!(control(&reversed, "Choose destination…").1.is_disabled());
+
+    edit(&ctx, &mut form, "1.4.3", "1.4.3.0004");
+    let tree = edit(&ctx, &mut form, "1", "2.3");
+    click(&ctx, &mut form, &tree, "Add a one-bar tail");
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "Estimated output · 4.2 s · ≈ 1.63 MB · one file");
+    assert_eq!(
+        click(&ctx, &mut form, &tree, "Choose destination…"),
+        Some(true)
+    );
+    let custom = write(&form, Some(84_002..144_000), 203_998);
+    assert_eq!(custom[..155_998], full_pcm[84_002..]);
+    assert_eq!(custom[155_998..], [[0.0; 2]; 48_000]);
+
+    click(&ctx, &mut form, &tree, "Track stems");
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(
+        &tree,
+        "Estimated output · 4.2 s · ≈ 1.63 MB · one file per track",
+    );
+    control(&tree, "New folder name");
+    for (format, rate, kbps, estimate) in [
+        (ExportFormat::Wav24, 96_000, 320, "2.45"),
+        (ExportFormat::Wav16, 44_100, 320, "0.75"),
+        (ExportFormat::Flac24, 96_000, 320, "1.59"),
+        (ExportFormat::Flac16, 48_000, 320, "0.53"),
+        (ExportFormat::Mp3, 96_000, 128, "0.07"),
+        (ExportFormat::Mp3, 48_000, 320, "0.17"),
+    ] {
+        form.draft.options.format = format;
+        form.draft.options.sample_rate = rate;
+        form.draft.options.mp3_bitrate_kbps = kbps;
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        control(
+            &tree,
+            &format!("Estimated output · 4.2 s · ≈ {estimate} MB · one file per track"),
+        );
+    }
+}
+
+#[test]
+fn export_loop_defaults_to_four_bars_in_the_project_meter() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(3);
+    let document = document.with_manifest(manifest).unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let workspace = Workspace::new(document, &ctx, false);
+    let mut form = ExportForm::new(&workspace);
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "1.1.1 → 5.1.1 · 6.0 s");
+    assert_eq!(
+        click(&ctx, &mut form, &tree, "Choose destination…"),
+        Some(true)
+    );
+    assert_eq!(
+        form.draft.options_at(&workspace.song.tempo).range,
+        Some(0..288_000)
+    );
+}
+
+#[test]
+fn export_positions_preserve_fractional_beats_across_meter_changes() {
+    let meter = MeterMap::new(&[
+        ndms_transport::MeterMarker::new(0, 4, 4),
+        ndms_transport::MeterMarker::new(1, 7, 8),
+    ])
+    .unwrap();
+    for (text, expected) in [("1", 0.0), ("2.3", 5.0), ("2.7.2", 7.25)] {
+        assert_eq!(parse_position(&meter, text), Some(expected));
+    }
+    for invalid in ["", "0", "1.0", "2.8", "2.1.3", "1.2.NaN", "1.2.1.2.3"] {
+        assert_eq!(parse_position(&meter, invalid), None, "{invalid}");
+    }
+    for position in [0.0001, 3.9999, 4.0, 4.5001, 7.5, 999_999.999_9] {
+        assert_eq!(
+            parse_position(&meter, &position_text(&meter, position)),
+            Some(position)
+        );
+    }
+}

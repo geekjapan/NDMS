@@ -9,6 +9,7 @@ mod listener_policy;
 mod local_address;
 mod network;
 mod pairing;
+mod previews;
 mod protocol;
 mod snapshot;
 
@@ -29,6 +30,7 @@ pub use articulations::ArticulationSelection;
 pub use controls::{ControlBinding, ControlDevice, ControlKnob, ControlPage, TrackControls};
 pub use listener_policy::PrivateNetwork;
 pub use pairing::{Access, Device, PairingCode};
+pub use previews::{ClipContent, ClipPreview};
 
 use listener_policy::ListenerPolicy;
 use pairing::Pairing;
@@ -194,6 +196,8 @@ struct Core {
     flags: TransportFlags,
     extras: Vec<Value>,
     presentation_generation: u64,
+    session_previews: Option<previews::Previews>,
+    track_colors: Option<(Stamp, BTreeMap<TrackId, String>)>,
     controls: controls::Catalog,
     articulations: articulations::State,
     selected_track: Option<TrackId>,
@@ -220,7 +224,7 @@ struct Peer {
     control_gesture: Option<controls::Gesture>,
     articulations: articulations::PeerState,
     direct: mpsc::Sender<Value>,
-    snapshot: watch::Sender<Arc<Vec<Value>>>,
+    snapshot: watch::Sender<Arc<snapshot::Wire>>,
     closed: watch::Sender<Option<&'static str>>,
     rate: (Instant, u16),
 }
@@ -304,6 +308,8 @@ impl RemoteHub {
                 flags: TransportFlags::default(),
                 extras: Vec::new(),
                 presentation_generation: 0,
+                session_previews: None,
+                track_colors: None,
                 controls: controls::Catalog::default(),
                 articulations: articulations::State::default(),
                 selected_track: None,
@@ -361,6 +367,8 @@ impl RemoteHub {
         for peer in core.connections.values_mut() {
             peer.close("bye");
         }
+        core.session_previews = None;
+        core.track_colors = None;
         if private {
             core.pairing.clear_grants();
             core.queue.clear();
@@ -530,6 +538,43 @@ impl RemoteHub {
                 .cloned()
                 .collect();
         }
+    }
+
+    /// Publish a complete preview grid for the current project revision.
+    pub fn set_session_previews(
+        &self,
+        stamp: Stamp,
+        clips: BTreeMap<(TrackId, usize), ClipPreview>,
+    ) {
+        let mut core = lock(&self.core);
+        if core.generation <= stamp.generation {
+            let grid = Arc::new(clips);
+            let grid = core
+                .session_previews
+                .as_ref()
+                .filter(|was| was.stamp.generation == stamp.generation && was.grid == grid)
+                .map_or(grid, |was| was.grid.clone());
+            core.session_previews = Some(previews::Previews { stamp, grid });
+        }
+    }
+
+    pub fn set_track_colors(&self, stamp: Stamp, colors: BTreeMap<TrackId, String>) {
+        let mut core = lock(&self.core);
+        if core.generation <= stamp.generation {
+            core.track_colors = Some((stamp, colors));
+        }
+    }
+
+    pub fn has_scenes_clients(&self) -> bool {
+        let core = lock(&self.core);
+        core.connections.values().any(|peer| {
+            !peer.is_closed()
+                && peer.selection.screen == "Scenes"
+                && peer
+                    .device
+                    .as_deref()
+                    .is_some_and(|id| core.pairing.device(id).is_some())
+        })
     }
 
     pub fn set_controls(&self, stamp: Stamp, tracks: Vec<TrackControls>) {
@@ -856,6 +901,20 @@ impl Core {
         }
         if self.presentation_generation != generation {
             self.extras.clear();
+        }
+        if self
+            .session_previews
+            .as_ref()
+            .is_some_and(|packets| packets.stamp.generation != generation)
+        {
+            self.session_previews = None;
+        }
+        if self
+            .track_colors
+            .as_ref()
+            .is_some_and(|(stamp, _)| stamp.generation != generation)
+        {
+            self.track_colors = None;
         }
         if self
             .controls

@@ -9,6 +9,12 @@ const tracks = byId('tracks');
 const noteNames = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 const title = pitch => noteNames[pitch % 12] + (Math.floor(pitch / 12) - 1);
 const isPitch = pitch => Number.isInteger(pitch) && pitch >= 0 && pitch <= 127;
+const keysModes = ['Keyboard', 'Scale', 'Chords'];
+const keysVelocity = 0.85;
+const major = [0, 2, 4, 5, 7, 9, 11];
+const minor = [0, 2, 3, 5, 7, 8, 10];
+const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+const keysPrefsStorage = 'ndms-remote-keys';
 
 const model = {
   socket: null,
@@ -20,13 +26,14 @@ const model = {
   transport: null,
   mix: null,
   scene: null,
+  clips: new Map(),
   macros: null,
   xy: null,
   art: null,
   lit: new Set(),
   screen: 'Pads',
   screenPicked: false,
-  octave: 3,
+  keys: restoreKeysPrefs(),
   link: 'pair',
   host: '',
   via: '',
@@ -48,6 +55,9 @@ let xyRevision;
 let xyHold = true;
 let taps = [];
 const presses = new Map();
+const keyPointers = new Map();
+const keyExpression = new Map();
+let keyExpressionFrame;
 const gestures = new Map();
 const tapPresses = new Map();
 const ccControllers = Array.from({ length: 120 }, (_, cc) => cc)
@@ -90,28 +100,40 @@ function edit(message) {
 }
 
 function heldPitches() {
-  return [...new Set(presses.values())];
+  return [...new Set([...presses.values()].flatMap(press => press.pitches))];
 }
 
-function noteOn(key, pitch) {
-  if (!track() || !isPitch(pitch) || presses.has(key)) return;
-  if (heldPitches().includes(pitch) || send({ t: 'on', p: pitch, v: 0.8 })) {
-    presses.set(key, pitch);
+function noteOn(key, pitches, velocity, target) {
+  if (!live() || !midiTrack() || presses.has(key)) return;
+  const held = heldPitches();
+  const sounding = pitches.filter(pitch => isPitch(pitch) &&
+    (held.includes(pitch) || send({ t: 'on', p: pitch, v: velocity })));
+  if (sounding.length) {
+    presses.set(key, { pitches: sounding, target });
     updateLights();
   }
 }
 
 function noteOff(key) {
-  const pitch = presses.get(key);
-  if (pitch === undefined) return;
+  const press = presses.get(key);
+  if (!press) return;
   presses.delete(key);
-  if (!heldPitches().includes(pitch)) send({ t: 'off', p: pitch });
+  const held = heldPitches();
+  for (const pitch of press.pitches) {
+    if (held.includes(pitch)) continue;
+    for (let d = 0; d < 3; d++) keyExpression.delete(pitch * 4 + d);
+    send({ t: 'off', p: pitch });
+  }
   updateLights();
 }
 
 function clearPresses(release) {
   const pitches = heldPitches();
   presses.clear();
+  keyPointers.clear();
+  keyExpression.clear();
+  if (keyExpressionFrame !== undefined) cancelAnimationFrame(keyExpressionFrame);
+  keyExpressionFrame = undefined;
   if (release) {
     for (const pitch of pitches) send({ t: 'off', p: pitch });
   }
@@ -137,6 +159,7 @@ function clearSnapshots() {
   model.transport = null;
   model.mix = null;
   model.scene = null;
+  model.clips.clear();
   model.macros = null;
   model.art = null;
   ccSelection = undefined;
@@ -357,6 +380,7 @@ function receive(message) {
       if (previous?.access !== message.access ||
           (xyMotion?.kind === 'drag' && previous?.rev !== message.rev)) finishXy(false);
       model.project = message;
+      if (previous?.rev !== message.rev || previous?.scenes !== message.scenes) pruneClips();
       model.fresh = true;
       if ((previous ? trackChanged : !model.screenPicked) && ['Keys', 'Pads'].includes(model.screen)) {
         const kind = track()?.kind;
@@ -376,6 +400,16 @@ function receive(message) {
     case 'ses':
       model.scene = Array.isArray(message.tr) ? message : null;
       break;
+    case 'clips': {
+      const changed = readClips(message);
+      if (model.screen === 'Scenes') {
+        for (const key of changed) {
+          const slot = sceneSlots.get(key);
+          if (slot) updateSceneSlot(slot);
+        }
+      }
+      return;
+    }
     case 'mac': {
       if (message.id !== model.project.you) return;
       const previous = macros();
@@ -423,6 +457,10 @@ const themeColors = {
   '--accent': 'Accent',
   '--warning': 'Warning',
 };
+const optionalThemeColors = {
+  '--scene-playing': 'Success',
+  '--scene-recording': 'Record',
+};
 const themeRadii = ['card', 'field', 'cell'];
 const validColor = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
 
@@ -442,7 +480,7 @@ function applyTheme(message) {
   const root = document.documentElement;
   const theme = message?.th?.[message.on];
   root.dataset.theme = theme?.dark === false ? 'light' : 'dark';
-  for (const property of [...Object.keys(themeColors), '--accent-ink']) root.style.removeProperty(property);
+  for (const property of [...Object.keys(themeColors), ...Object.keys(optionalThemeColors), '--accent-ink']) root.style.removeProperty(property);
   for (const radius of themeRadii) {
     const property = `--radius-${radius}`;
     root.style.removeProperty(property);
@@ -468,6 +506,10 @@ function applyTheme(message) {
       if (validColor(theme?.c?.[key])) root.style.setProperty(property, palette[property]);
     }
     if (validColor(theme?.c?.Accent)) root.style.setProperty('--accent-ink', accentInk);
+    for (const [property, key] of Object.entries(optionalThemeColors)) {
+      const color = theme?.c?.[key];
+      if (validColor(color)) root.style.setProperty(property, color);
+    }
   }
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content',
     getComputedStyle(root).getPropertyValue('--background').trim());
@@ -590,13 +632,16 @@ function refresh() {
     view === 'Macros' ? [macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
     view === 'XY' ? [current?.id, xyShape(model.xy)] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
-    [current?.id, current?.pads, model.octave];
+    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), keysForm()] :
+    [current?.id, current?.pads];
   const nextKey = JSON.stringify([view, shape, canControl()]);
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
+    if (view === 'Keys') clearPresses(true);
     clearTapPresses();
     const focusKey = surface.contains(document.activeElement) && document.activeElement.dataset.ccFocus;
     surface.replaceChildren();
+    sceneSlots.clear();
     if (view === 'Mixer') buildMixer();
     else if (view === 'Scenes') buildScenes();
     else if (view === 'Macros') buildMacros();
@@ -608,6 +653,7 @@ function refresh() {
           .find(control => control.dataset.ccFocus === focusKey)?.focus({ preventScroll: true });
       }
     }
+    else if (view === 'Keys' && midiTrack()) buildKeys();
     else buildNotes(view, current);
   }
   updateSurface();
@@ -618,62 +664,286 @@ function buildNotes(view, current) {
   const heading = node('div', undefined, 'section-bar');
   heading.append(node('h2', view));
   surface.append(heading);
-  if (!current || current.kind === 'audio') {
+  if (!midiTrack()) {
     surface.append(node('p', 'Select an instrument or drum track to play notes.', 'empty'));
     return;
   }
-  const noteGrid = node('div', undefined, view === 'Keys' ? 'grid keys' : 'grid');
-  const data = view === 'Pads' && current.pads?.length ? current.pads : Array.from({
-    length: view === 'Keys' ? 12 : 16,
-  }, (_, i) => {
-    const pitch = view === 'Keys' ? 12 * (model.octave + 1) + i : 36 + i;
-    return [pitch, view === 'Keys' ? title(pitch) : String(i + 1)];
-  });
-  if (view === 'Keys') {
-    const octave = delta => {
-      clearPresses(true);
-      model.octave = Math.max(0, Math.min(8, model.octave + delta));
-      refresh();
-    };
-    const down = button('−', () => octave(-1));
-    down.setAttribute('aria-label', 'Octave down');
-    const up = button('+', () => octave(1));
-    up.setAttribute('aria-label', 'Octave up');
-    heading.append(down, node('span', String(model.octave)), up);
-  }
+  const noteGrid = node('div', undefined, 'grid');
+  const data = current.pads?.length ? current.pads :
+    Array.from({ length: 16 }, (_, i) => [36 + i, String(i + 1)]);
   for (const [pitch, label] of data) {
     if (!isPitch(pitch)) continue;
-    const pad = button(label);
-    pad.className = `note${view === 'Keys' && noteNames[pitch % 12].includes('♯') ? ' black' : ''}`;
-    pad.dataset.pitch = pitch;
+    const pad = noteButton(label, 'note', [pitch], 0.8);
     pad.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
       event.preventDefault();
       try { pad.setPointerCapture(event.pointerId); } catch { /* Pointer may already be released. */ }
-      noteOn(`p${event.pointerId}`, pitch);
+      noteOn(`p${event.pointerId}`, [pitch], 0.8, pad);
     });
     pad.addEventListener('lostpointercapture', event => noteOff(`p${event.pointerId}`));
-    pad.addEventListener('keydown', event => {
-      if (event.code !== 'Space' && event.code !== 'Enter') return;
-      event.preventDefault();
-      if (!event.repeat) noteOn(`k${event.code}`, pitch);
-    });
-    pad.addEventListener('click', event => {
-      if (event.detail !== 0) return;
-      noteOn('activation', pitch);
-      noteOff('activation');
-    });
     noteGrid.append(pad);
   }
   surface.append(noteGrid);
 }
 
+function noteButton(label, className, pitches, velocity) {
+  const target = button(label);
+  target.className = className;
+  if (pitches.length === 1) target.dataset.pitch = pitches[0];
+  else target.dataset.chord = pitches.join(',');
+  target.disabled = !pitches.some(isPitch);
+  target.addEventListener('keydown', event => {
+    if (event.code !== 'Space' && event.code !== 'Enter') return;
+    event.preventDefault();
+    if (!event.repeat) noteOn(`k${event.code}`, pitches, velocity, target);
+  });
+  target.addEventListener('click', event => {
+    if (event.detail !== 0) return;
+    noteOn('activation', pitches, velocity, target);
+    noteOff('activation');
+  });
+  return target;
+}
+
+function targetPitches(target) {
+  return target.dataset.chord === undefined ? [Number(target.dataset.pitch)] :
+    target.dataset.chord.split(',').map(Number);
+}
+
 function updateLights() {
-  const held = heldPitches();
-  for (const pad of surface.querySelectorAll('[data-pitch]')) {
-    const pitch = Number(pad.dataset.pitch);
-    pad.classList.toggle('held', held.includes(pitch));
-    pad.classList.toggle('lit', model.lit.has(pitch));
+  const held = new Set(heldPitches());
+  const activeTargets = new Set([...presses.values()].map(press => press.target));
+  const keybed = surface.querySelector('.keys-play');
+  if (keybed) {
+    const color = track()?.color;
+    keybed.style.setProperty('--keys-track-color', validColor(color) ? color : 'var(--accent)');
+  }
+  for (const pad of surface.querySelectorAll('[data-pitch], [data-chord]')) {
+    const notes = targetPitches(pad);
+    pad.classList.toggle('held', notes.length === 1 ? held.has(notes[0]) : activeTargets.has(pad));
+    pad.classList.toggle('lit', notes.every(note => model.lit.has(note)));
+  }
+}
+
+// Keys modes and gestures follow Nota ea4778c2, src/web/remote/src/screens/Keys.svelte.
+function validKey(key) {
+  return key && Number.isInteger(key.root) && key.root >= 0 && key.root < 12 &&
+    typeof key.minor === 'boolean';
+}
+
+function projectKey() {
+  const key = model.project?.key;
+  return validKey(key) ? { root: key.root, minor: key.minor } : null;
+}
+
+function restoreKeysPrefs() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(keysPrefsStorage)); } catch { /* Defaults suffice. */ }
+  return {
+    mode: keysModes.includes(saved?.mode) ? saved.mode : 'Scale',
+    octave: Number.isInteger(saved?.octave) && saved.octave >= 0 && saved.octave <= 7 ? saved.octave : 3,
+    expressive: saved?.expressive === true,
+    key: validKey(saved?.key) ? { root: saved.key.root, minor: saved.key.minor } : null,
+  };
+}
+
+function changeKeysPrefs(change) {
+  Object.assign(model.keys, change);
+  try { localStorage.setItem(keysPrefsStorage, JSON.stringify(model.keys)); } catch { /* Keep in memory. */ }
+  refresh();
+}
+
+function keysForm() {
+  if (Math.min(window.innerWidth, window.innerHeight) >= 600) return 'tablet';
+  return window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
+}
+
+function keyName(key) {
+  return (key.minor ? noteNames : flatNames)[key.root] + (key.minor ? ' minor' : ' major');
+}
+
+function buildKeys() {
+  const { mode, octave, expressive, key: override } = model.keys;
+  const project = projectKey();
+  const key = override ?? project ?? { root: 0, minor: false };
+  const form = keysForm();
+  const canExpress = track()?.mpe === true && mode !== 'Chords';
+  const base = 12 * (octave + 1);
+  const heading = node('div', undefined, 'section-bar keys-bar');
+  heading.append(node('h2', 'Keys'));
+  const modes = node('div', undefined, 'keys-modes');
+  modes.setAttribute('role', 'group');
+  modes.setAttribute('aria-label', 'Keys mode');
+  for (const choice of keysModes) {
+    const toggle = button(choice, () => changeKeysPrefs({ mode: choice }));
+    toggle.setAttribute('aria-pressed', String(choice === mode));
+    modes.append(toggle);
+  }
+  heading.append(modes);
+  const chooser = node('select');
+  chooser.setAttribute('aria-label', 'Key');
+  chooser.append(new Option(`${project ? 'Project' : 'Default'} · ${keyName(project ?? { root: 0, minor: false })}`, ''));
+  for (let i = 0; i < 24; i++) {
+    const option = { root: i % 12, minor: i >= 12 };
+    const selected = override?.root === option.root && override.minor === option.minor;
+    chooser.append(new Option((selected ? 'Phone · ' : '') + keyName(option), String(i)));
+  }
+  chooser.value = override ? String(override.root + (override.minor ? 12 : 0)) : '';
+  chooser.addEventListener('change', () => {
+    const i = Number(chooser.value);
+    changeKeysPrefs({ key: chooser.value === '' ? null : { root: i % 12, minor: i >= 12 } });
+  });
+  heading.append(chooser);
+  if (canExpress) {
+    const toggle = button('Expressive', () => changeKeysPrefs({ expressive: !expressive }));
+    toggle.setAttribute('aria-pressed', String(expressive));
+    heading.append(toggle);
+  }
+  const octaveControls = node('div', undefined, 'keys-octave');
+  const down = button('−', () => changeKeysPrefs({ octave: octave - 1 }));
+  down.setAttribute('aria-label', 'Octave down');
+  down.disabled = octave === 0;
+  const up = button('+', () => changeKeysPrefs({ octave: octave + 1 }));
+  up.setAttribute('aria-label', 'Octave up');
+  up.disabled = octave === 7;
+  octaveControls.append(down, node('span', `Oct ${octave}`), up);
+  heading.append(octaveControls);
+
+  const grid = node('div', undefined, 'keys-play');
+  grid.setAttribute('role', 'group');
+  grid.setAttribute('aria-label', mode);
+  const scale = key.minor ? minor : major;
+  const noteAt = degree => base + key.root + scale[degree % 7] + 12 * Math.floor(degree / 7);
+  if (mode === 'Keyboard') {
+    grid.classList.add('keys-piano');
+    const count = form === 'portrait' ? 8 : form === 'landscape' ? 11 : 15;
+    const width = 0.62 / count * 100;
+    for (let i = 0; i < count; i++) {
+      const pitch = base + major[i % 7] + 12 * Math.floor(i / 7);
+      const white = noteButton(i % 7 === 0 ? title(pitch) : '', 'keys-white', [pitch], keysVelocity);
+      white.setAttribute('aria-label', title(pitch));
+      grid.append(white);
+      if (i < count - 1 && [0, 1, 3, 4, 5].includes(i % 7)) {
+        const black = noteButton('', 'keys-black', [pitch + 1], keysVelocity);
+        black.setAttribute('aria-label', title(pitch + 1));
+        black.style.left = `${(i + 1) / count * 100 - width / 2}%`;
+        black.style.width = `${width}%`;
+        grid.append(black);
+      }
+    }
+  } else if (mode === 'Scale') {
+    grid.classList.add('keys-grid');
+    const cols = form === 'portrait' ? 5 : 8;
+    grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+    for (let row = (form === 'landscape' ? 4 : 6) - 1; row >= 0; row--) {
+      for (let col = 0; col < cols; col++) {
+        const degree = row * 3 + col;
+        const pitch = noteAt(degree);
+        const tonic = degree % 7 === 0;
+        const cell = noteButton(tonic ? title(pitch) : noteNames[pitch % 12],
+          tonic ? 'keys-tonic' : '', [pitch], keysVelocity);
+        cell.setAttribute('aria-label', title(pitch));
+        grid.append(cell);
+      }
+    }
+  } else {
+    grid.classList.add('keys-grid', 'keys-chords');
+    grid.style.gridTemplateColumns = `repeat(${form === 'portrait' ? 2 : 7}, minmax(0, 1fr))`;
+    const numerals = ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii'];
+    for (let degree = 0; degree < 7; degree++) {
+      const root = noteAt(degree);
+      const third = noteAt(degree + 2);
+      const fifth = noteAt(degree + 4);
+      const quality = third - root === 4 ? '' : fifth - root === 6 ? '°' : 'm';
+      const roman = quality === '' ? numerals[degree].toUpperCase() : numerals[degree] + (quality === '°' ? '°' : '');
+      const name = (key.minor ? noteNames : flatNames)[root % 12] + quality;
+      const chord = noteButton('', 'keys-chord', [root, third, fifth], keysVelocity);
+      chord.append(node('span', roman), node('strong', name));
+      grid.append(chord);
+    }
+  }
+  bindKeysPointers(grid, canExpress && expressive, mode === 'Keyboard');
+  surface.append(heading, grid);
+  if (canExpress && expressive) surface.append(node('p', 'Slide sideways to bend, up and down for timbre.', 'keys-hint'));
+  else if (form === 'portrait' && mode === 'Keyboard') {
+    surface.append(node('p', 'Turn the phone sideways for 1.5 octaves.', 'keys-hint'));
+  }
+}
+
+function bindKeysPointers(grid, expressive, keyboard) {
+  const targetAt = element => {
+    const target = element?.closest('[data-pitch], [data-chord]');
+    return target && grid.contains(target) && !target.disabled ? target : null;
+  };
+  grid.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !live()) return;
+    event.preventDefault();
+    try { grid.setPointerCapture(event.pointerId); } catch { /* Synthetic pointers cannot be captured. */ }
+    const id = `p${event.pointerId}`;
+    const target = targetAt(event.target);
+    const pointer = { target };
+    keyPointers.set(id, pointer);
+    if (!target) return;
+    noteOn(id, targetPitches(target), keysVelocity, target);
+    if (!expressive || !presses.has(id)) return;
+    const rect = target.getBoundingClientRect();
+    const white = target.classList.contains('keys-black') ? grid.querySelector('.keys-white') : target;
+    pointer.touch = {
+      pitch: Number(target.dataset.pitch), x: event.clientX,
+      width: Math.max(8, white.getBoundingClientRect().width), semitones: keyboard ? 12 / 7 : 2,
+      top: rect.top, height: Math.max(8, rect.height), pressure: event.pressure, force: false,
+    };
+    expressKey(pointer.touch, event, true);
+  });
+  grid.addEventListener('pointermove', event => {
+    const id = `p${event.pointerId}`;
+    const pointer = keyPointers.get(id);
+    if (!pointer) return;
+    if (pointer.touch) {
+      expressKey(pointer.touch, event, false);
+      return;
+    }
+    const target = targetAt(document.elementFromPoint(event.clientX, event.clientY));
+    if (target === pointer.target) return;
+    noteOff(id);
+    pointer.target = target;
+    if (target) noteOn(id, targetPitches(target), keysVelocity, target);
+  });
+  grid.addEventListener('lostpointercapture', releaseKeyPointer);
+}
+
+function releaseKeyPointer(event) {
+  const id = `p${event.pointerId}`;
+  keyPointers.delete(id);
+  noteOff(id);
+}
+
+function expressKey(touch, event, first) {
+  const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+  const { pitch, x, width, semitones, top, height } = touch;
+  const queue = (d, value) => {
+    if (Number.isFinite(value)) keyExpression.set(pitch * 4 + d, Math.round(value * 1000) / 1000);
+  };
+  if (!first) {
+    const steps = (event.clientX - x) / width * semitones;
+    const dead = 0.2;
+    const bend = Math.sign(steps) * Math.max(0, Math.abs(steps) - dead) * semitones / (semitones - dead);
+    queue(0, clamp(bend, -24, 24));
+  }
+  queue(2, clamp(1 - (event.clientY - top) / height, 0, 1));
+  const pressure = event.pressure;
+  if (first ? ![0, 0.5, 1].includes(pressure) : pressure !== touch.pressure) touch.force = true;
+  if (touch.force) queue(1, clamp(pressure, 0, 1));
+  if (keyExpressionFrame === undefined) {
+    keyExpressionFrame = requestAnimationFrame(() => {
+      keyExpressionFrame = undefined;
+      const held = heldPitches();
+      for (const [key, v] of keyExpression) {
+        const p = key >> 2;
+        if (held.includes(p)) send({ t: 'x', p, d: key & 3, v });
+      }
+      keyExpression.clear();
+    });
   }
 }
 
@@ -1313,6 +1583,105 @@ function sceneButton(label, action, queued, cancel) {
   return control;
 }
 
+const sceneSlots = new Map();
+const previewsDrawn = new WeakMap();
+const clipKey = (id, index) => `${id}:${index}`;
+const boundedInt = (number, min, max) => Number.isInteger(number) && min <= number && number <= max;
+
+function pruneClips() {
+  if (!model.clips.size) return;
+  const tracks = new Set(model.project.tracks.map(track => track.id));
+  const count = model.project.scenes ?? model.scene?.n ?? 0;
+  for (const [key, clip] of model.clips) {
+    if (!tracks.has(clip.id) || clip.i >= count) model.clips.delete(key);
+  }
+}
+
+function readClips(message) {
+  const changed = new Set();
+  if (!Array.isArray(message.s) || message.s.length > 64) return changed;
+  if (message.all === true) {
+    for (const key of model.clips.keys()) changed.add(key);
+    model.clips.clear();
+  }
+  const ids = new Set(model.project.tracks.filter(playable).slice(0, 128).map(track => track.id));
+  const count = Math.min(128, model.project.scenes ?? model.scene?.n ?? 0);
+  for (const clip of message.s) {
+    if (!Number.isSafeInteger(clip?.id) || !boundedInt(clip.i, 0, count - 1)) continue;
+    const key = clipKey(clip.id, clip.i);
+    if (clip.k === 'x') {
+      if (model.clips.delete(key)) changed.add(key);
+      continue;
+    }
+    if (!ids.has(clip.id) || typeof clip.nm !== 'string' || clip.nm.length > 160 ||
+        !validColor(clip.col)) continue;
+    const notes = clip.k === 'n' && Array.isArray(clip.n) && clip.n.length <= 128 &&
+      clip.n.every(note => Array.isArray(note) && note.length === 3 && boundedInt(note[0], 0, 63) &&
+        boundedInt(note[1], 1, 64 - note[0]) && boundedInt(note[2], 0, 127));
+    const peaks = clip.k === 'p' && Array.isArray(clip.p) && clip.p.length <= 48 &&
+      clip.p.every(peak => boundedInt(peak, 0, 99));
+    if (notes || peaks) {
+      model.clips.set(key, clip);
+      changed.add(key);
+    }
+  }
+  return changed;
+}
+
+function paintClip(slot, clip) {
+  if (previewsDrawn.get(slot) === clip) return;
+  previewsDrawn.set(slot, clip);
+  slot.querySelector('canvas')?.remove();
+  if (!(clip?.n?.length || clip?.p?.length)) return;
+  const image = node('canvas');
+  image.width = 64;
+  image.height = 20;
+  image.setAttribute('aria-hidden', 'true');
+  const ctx = image.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = clip.col;
+  if (clip.k === 'n') {
+    const pitches = clip.n.map(([, , pitch]) => pitch);
+    const low = Math.min(...pitches), high = Math.max(...pitches);
+    for (const [start, length, pitch] of clip.n) {
+      const y = high === low ? 9 : Math.round(17 * (high - pitch) / (high - low));
+      ctx.fillRect(start, y, length, 3);
+    }
+  } else {
+    const step = 64 / clip.p.length;
+    for (const [index, peak] of clip.p.entries()) {
+      const height = Math.max(1, peak * 20 / 99);
+      ctx.fillRect(index * step, (20 - height) / 2, Math.max(1, step - 0.5), height);
+    }
+  }
+  slot.append(image);
+}
+
+function updateSceneSlot(slot) {
+  const id = Number(slot.dataset.slot);
+  const index = Number(slot.dataset.row);
+  const entry = model.scene?.tr.find(row => row.id === id);
+  const [state, , progress] = entry?.c?.[index] ?? [0, 0, 0];
+  const queued = slotQueued(entry, index);
+  const label = queued ? 'Queued' : slotLabels[state] ?? 'Empty';
+  const row = model.project?.tracks.find(item => item.id === id);
+  const clip = state ? model.clips.get(clipKey(id, index)) : undefined;
+  const title = `${clip?.nm || row?.name || `Track ${id}`} · ${label}`;
+  const caption = slot.firstElementChild;
+  if (caption.textContent !== title) caption.textContent = title;
+  const color = clip?.col ?? row?.color;
+  if (validColor(color)) slot.style.setProperty('--clip-color', color);
+  else slot.style.removeProperty('--clip-color');
+  const fill = state === 3 && Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
+  slot.style.setProperty('--clip-progress', `${fill * 100}%`);
+  slot.dataset.state = state;
+  slot.disabled = !canControl() || !state;
+  slot.setAttribute('aria-pressed', String(queued || state >= 2));
+  slot.setAttribute('aria-current', String(model.scene?.sel?.id === id && model.scene.sel.i === index));
+  slot.title = queued ? 'Hold to cancel' : '';
+  paintClip(slot, clip);
+}
+
 function buildScenes() {
   const bar = node('div', undefined, 'section-bar');
   bar.append(node('h2', 'Scenes'), sceneButton('Stop clips', { t: 'stopAll' }));
@@ -1336,6 +1705,8 @@ function buildScenes() {
         () => slotQueued(model.scene?.tr.find(entry => entry.id === id), i), { t: 'cancel', id, i });
       slot.dataset.slot = id;
       slot.dataset.row = i;
+      slot.append(node('span'));
+      sceneSlots.set(clipKey(id, i), slot);
       row.append(slot);
     }
     surface.append(row);
@@ -1411,21 +1782,10 @@ function updateSurface() {
       const index = Number(launch.dataset.scene);
       const queued = sceneQueued(index);
       launch.setAttribute('aria-pressed', String(Boolean(queued)));
+      launch.setAttribute('aria-current', String(model.scene.sel?.row === index));
       launch.title = queued ? 'Hold to cancel' : '';
     }
-    for (const slot of surface.querySelectorAll('[data-slot]')) {
-      const id = Number(slot.dataset.slot);
-      const index = Number(slot.dataset.row);
-      const entry = model.scene.tr.find(row => row.id === id);
-      const state = entry?.c?.[index]?.[0] ?? 0;
-      const queued = slotQueued(entry, index);
-      const label = queued ? 'Queued' : slotLabels[state] ?? 'Empty';
-      const name = model.project?.tracks.find(item => item.id === id)?.name ?? `Track ${id}`;
-      slot.textContent = `${name} · ${label}`;
-      slot.disabled = !canControl() || !state;
-      slot.setAttribute('aria-pressed', String(queued || state >= 2));
-      slot.title = queued ? 'Hold to cancel' : '';
-    }
+    for (const slot of sceneSlots.values()) updateSceneSlot(slot);
   } else if (model.screen === 'XY') {
     updateXy();
   } else if (model.screen === 'Macros') {
@@ -1519,7 +1879,7 @@ byId('tap-tempo').addEventListener('click', () => {
 });
 for (const type of ['pointerup', 'pointercancel']) {
   window.addEventListener(type, event => {
-    noteOff(`p${event.pointerId}`);
+    releaseKeyPointer(event);
     finishGesture(event.pointerId, true);
     if (xyMotion?.pointer === event.pointerId) finishXy(true, true);
     if (ccPointer?.id === event.pointerId) {
@@ -1532,6 +1892,9 @@ const xyLandscape = matchMedia('(orientation: landscape)');
 xyLandscape.addEventListener('change', () => {
   finishXy(true);
   finishCc(true);
+});
+window.addEventListener('resize', () => {
+  if (model.screen === 'Keys') refresh();
 });
 window.addEventListener('keyup', event => noteOff(`k${event.code}`));
 window.addEventListener('blur', () => {

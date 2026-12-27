@@ -80,6 +80,15 @@ impl Default for ExportOptions {
     }
 }
 
+/// Returns the frame at which the optional one-bar export tail ends.
+pub fn one_bar_tail_end(tempo: &TempoMap, meter: &MeterMap, end: u64, sample_rate: u32) -> u64 {
+    let end_beat = tempo.frame_to_beat(end, sample_rate);
+    // A bar line can round down by half a frame at the export rate.
+    let marker_beat = tempo.beat_at_seconds((end as f64 + 0.5) / f64::from(sample_rate));
+    let marker = meter.at_beat(marker_beat).marker;
+    tempo.beat_to_frame(end_beat + marker.beats_per_bar(), sample_rate)
+}
+
 #[derive(Debug)]
 pub struct ExportReport {
     pub frames: u64,
@@ -307,11 +316,7 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         if options.one_bar_tail {
             let tempo = TempoMap::from_manifest(doc.manifest())?;
             let meter = MeterMap::from_manifest(doc.manifest())?;
-            let end = tempo.frame_to_beat(range.end, options.sample_rate);
-            let marker_beat =
-                tempo.beat_at_seconds((range.end as f64 + 0.5) / f64::from(options.sample_rate));
-            let marker = meter.at_beat(marker_beat).marker;
-            range.end = tempo.beat_to_frame(end + marker.beats_per_bar(), options.sample_rate);
+            range.end = one_bar_tail_end(&tempo, &meter, range.end, options.sample_rate);
         }
         if range.end >= MAX_EXACT_FRAME || range.end < range.start {
             return Err(ExportError::Invalid("range exceeds the timeline limit"));

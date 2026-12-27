@@ -66,8 +66,8 @@ fn stock_file(look: AppearanceLook) -> ThemeDraft {
     theme["id"] = json!(look.theme_id());
     theme["name"] = json!(look.label());
     theme["formatVersion"] = json!(2);
-    theme["radius"] =
-        json!({"steps":{"card":if classic {1} else {8},"field":if classic {1} else {4}}});
+    let (card, field) = super::corner_radii(classic);
+    theme["radius"] = json!({"steps":{"card":card,"field":field}});
     for (name, stock) in supported_names() {
         let color = super::surface(stock, classic);
         theme["colors"][&name] = json!(format!(

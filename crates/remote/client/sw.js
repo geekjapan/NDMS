@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-const cacheName = 'ndms-remote-shell-4';
+const cacheName = 'ndms-remote-shell-5';
 const assets = ['/', '/client.js', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', event => {

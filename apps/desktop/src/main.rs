@@ -16,6 +16,7 @@ mod mcp_scripts;
 mod midi_monitor;
 mod mixer;
 mod playback;
+mod project_template;
 mod record;
 mod scripting;
 mod settings;
@@ -158,7 +159,7 @@ enum Transition {
 
 enum Modal {
     Changes(Transition),
-    Export(ExportDraft),
+    Export(workspace_ui::ExportForm),
     ExportBeforeTransition(Transition),
     Recovery,
     Rename {
@@ -171,6 +172,7 @@ enum Modal {
 
 enum Action {
     Transition(Transition),
+    DismissWelcome,
     ToggleFullscreen,
     OpenPicker,
     Save,
@@ -263,7 +265,6 @@ struct ExportDraft {
     mode: files::ExportMode,
     options: ExportOptions,
     beats: Option<(f64, f64)>,
-    end_beat: f64,
     stems_folder: String,
 }
 
@@ -316,6 +317,7 @@ struct PendingConsolidation {
 struct Desktop {
     settings: settings::Settings,
     workspace: Option<Workspace>,
+    show_welcome: bool,
     consolidation: Option<PendingConsolidation>,
     playback: Playback,
     devices: Devices,
@@ -423,6 +425,9 @@ impl Desktop {
         app.browser.configure(state_root.clone());
         if let Some(path) = path {
             app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
+        } else {
+            app.replace(project_template::new(), ctx);
+            app.show_welcome = true;
         }
         #[cfg(target_os = "linux")]
         app.playback.probe_startup_output(ctx);
@@ -447,6 +452,7 @@ impl Desktop {
             consolidation: None,
             settings: settings::Settings::default(),
             workspace: None,
+            show_welcome: false,
             playback: Playback::default(),
             devices: Devices::default(),
             midi_monitor: midi_monitor::Monitor::default(),
@@ -541,6 +547,7 @@ impl Desktop {
     }
 
     fn replace(&mut self, document: ProjectDocument, ctx: &Context) {
+        self.show_welcome = false;
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
@@ -637,7 +644,7 @@ impl Desktop {
     fn perform(&mut self, transition: Transition, ctx: &Context) {
         match transition {
             Transition::New => {
-                self.replace(ProjectDocument::new(), ctx);
+                self.replace(project_template::new(), ctx);
                 self.status("New project");
             }
             Transition::Open(path) => match ProjectDocument::open(&path) {
@@ -921,14 +928,7 @@ impl Desktop {
         if self.export.is_some() {
             return Ok(false);
         }
-        let mut options = draft.options.clone();
-        if let Some((start, end)) = draft.beats {
-            let clock = &workspace.song.tempo;
-            options.range = Some(
-                clock.beat_to_frame(start - 1.0, options.sample_rate)
-                    ..clock.beat_to_frame(end - 1.0, options.sample_rate),
-            );
-        }
+        let options = draft.options_at(&workspace.song.tempo);
         let language = self.settings.preview().language;
         let destination = match draft.mode {
             files::ExportMode::Mix => files::choose_destination(
@@ -1350,6 +1350,10 @@ impl Desktop {
         }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
+            Action::DismissWelcome => {
+                self.show_welcome = false;
+                ctx.request_repaint();
+            }
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::OpenPicker => {
                 if let Some(path) =
@@ -1368,13 +1372,7 @@ impl Desktop {
                 if self.export_ready()
                     && let Some(workspace) = &self.workspace
                 {
-                    self.modal = Some(Modal::Export(ExportDraft {
-                        mode: files::ExportMode::Mix,
-                        options: ExportOptions::default(),
-                        beats: None,
-                        end_beat: workspace.end_beat() + 1.0,
-                        stems_folder: format!("{} stems", workspace.title()),
-                    }));
+                    self.modal = Some(Modal::Export(workspace_ui::ExportForm::new(workspace)));
                 }
             }
             Action::CancelExport => {
@@ -1797,12 +1795,14 @@ impl Desktop {
         let _ = clock.seek(self.playback.beat);
         let has_clients = !draining && self.remote.has_active_clients();
         if has_clients {
-            let runtime = self.playback.studio_runtime(&workspace.session, false);
+            let selection = (self.view == View::Session)
+                .then(|| self.studio.session_selection(&workspace.session))
+                .flatten();
             self.remote.present(
-                &workspace.session,
-                &runtime,
+                workspace,
+                &self.playback,
                 self.settings.current.classic,
-                self.playback.remote_meters(&workspace.session),
+                selection,
             );
         }
         let notes = if has_clients
@@ -2009,6 +2009,11 @@ impl Desktop {
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let project_control_focused = workspace_ui::project_control_focused(ctx);
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let can_dismiss_welcome = self.show_welcome && !popup_open;
+        if !self.show_welcome && self.browser_visible && self.workspace.is_some() && !popup_open {
+            self.browser.handle_shortcuts(ctx, shortcuts);
+        }
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -2018,15 +2023,23 @@ impl Desktop {
                 (Export, Action::Export),
                 (Quit, Action::Transition(Transition::Quit)),
             ] {
-                if shortcuts.consume(input, id) {
+                if (!self.show_welcome || matches!(id, New | Open | Quit))
+                    && shortcuts.consume(input, id)
+                {
                     actions.push(action);
                 }
+            }
+            if can_dismiss_welcome && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                actions.push(Action::DismissWelcome);
             }
             if text_active.is_some() {
                 return;
             }
             if can_toggle_fullscreen && shortcuts.consume(input, Fullscreen) {
                 actions.push(Action::ToggleFullscreen);
+            }
+            if self.show_welcome {
+                return;
             }
             for (id, action) in [
                 (Redo, Action::Redo),

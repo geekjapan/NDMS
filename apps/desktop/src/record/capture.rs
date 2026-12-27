@@ -312,6 +312,7 @@ fn open(
 #[derive(Default)]
 pub(super) struct CaptureReport {
     pub(super) device_lost: u64,
+    pub(super) bus_dropped: u64,
     pub(super) problem: Option<String>,
     pub(super) monitor_note: Option<String>,
     pub(super) monitor_dropped: u64,
@@ -969,8 +970,10 @@ impl Capture {
         self.request_stop();
     }
 
-    fn observe_bus_fault(&mut self) {
-        if let Some(fault) = self.bus.as_ref().and_then(|bus| bus.capture.fault()) {
+    fn observe_bus(&mut self) {
+        let Some(bus) = &self.bus else { return };
+        self.report.bus_dropped = bus.capture.dropped_frames();
+        if let Some(fault) = bus.capture.fault() {
             self.report.problem.get_or_insert_with(|| {
                 format!("Internal bus capture stopped ({fault:?}). Recorded data was retained.")
             });
@@ -993,7 +996,7 @@ impl Capture {
         if let Some(bus) = &self.bus {
             bus.capture.seal();
         }
-        self.observe_bus_fault();
+        self.observe_bus();
         self.stop.get_or_insert_with(|| {
             let tail = Duration::from_secs_f64(self.delay as f64 / f64::from(self.rate));
             (frame, Instant::now() + tail + RECORDING_STOP_GRACE)
@@ -1010,7 +1013,7 @@ impl Capture {
             bus.pump(self.origin.stamp.generation);
             self.now = bus.end_frame();
         }
-        self.observe_bus_fault();
+        self.observe_bus();
 
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(midi) = &mut self.midi {
@@ -1282,6 +1285,91 @@ mod tests {
                 assert_eq!(audio.frames, pcm);
             }
         }
+    }
+
+    #[test]
+    fn arrangement_internal_bus_keeps_recording_after_128_missing_frames() {
+        use ndms_engine::Renderer;
+        use ndms_media::Audio;
+        use ndms_project::ProjectDocument;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let rate = 48_000;
+        let frames: Vec<_> = [[0.125; 2], [0.25; 2], [0.5; 2]]
+            .into_iter()
+            .flat_map(|frame| [frame; 128])
+            .collect();
+        Audio {
+            sample_rate: rate,
+            frames,
+        }
+        .write_wav(&scratch.path().join("bus.wav"))
+        .unwrap();
+        let document = ProjectDocument::new()
+            .with_asset_roots(&[scratch.path().to_owned()])
+            .unwrap()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"type":0,"audioClips":[{"sample":"bus.wav","lengthFrames":384}]},
+                    {"type":0,"armed":true,"recordInput":-1}
+                ]
+            }))
+            .unwrap();
+        let session = ProjectSession::new(document);
+        let origin = Origin::from_session(&session);
+        let stamp = GraphStamp {
+            generation: origin.stamp.generation,
+            revision: origin.stamp.revision,
+        };
+        let (mut control, mut output) =
+            ndms_realtime::connect(Renderer::prepare(session.document(), rate).unwrap(), stamp);
+        let tap = control
+            .start_bus_capture(stamp, NodeId::Master, 128)
+            .unwrap();
+        let (mut capture, _) = Capture::start(
+            scratch.path(),
+            origin,
+            &session,
+            0.0,
+            &Settings::default(),
+            None,
+            Some((rate, tap)),
+        )
+        .unwrap();
+
+        control.play();
+        let mut first = [[0.0; 2]; 128];
+        let mut gap_source = [[0.0; 2]; 128];
+        output.process(&mut first);
+        output.process(&mut gap_source);
+        assert!(gap_source.iter().flatten().any(|sample| *sample != 0.0));
+        assert!(!capture.tick());
+        assert!(!capture.stopping());
+        assert_eq!(capture.report().bus_dropped, 128);
+        let mut later = [[0.0; 2]; 128];
+        output.process(&mut later);
+        assert!(!capture.tick());
+        assert!(first.iter().flatten().any(|sample| *sample != 0.0));
+        assert!(later.iter().flatten().any(|sample| *sample != 0.0));
+        assert_ne!(first, later);
+
+        capture.request_stop();
+        assert!(capture.tick());
+        let finished = capture.stop_streams().finish();
+        assert!(finished.report.problem.is_none());
+        assert_eq!(finished.report.bus_dropped, 128);
+        let recording = finished.recording.unwrap();
+        let [take] = recording.takes() else {
+            panic!("expected one take");
+        };
+        assert_eq!((take.start_frame, take.frame_count), (0, 384));
+        let (audio, channels) =
+            Audio::read_wav_file(&std::fs::File::open(&take.audio[0].path).unwrap()).unwrap();
+        assert_eq!((audio.sample_rate, channels), (rate, 2));
+        assert_eq!(audio.frames[..128], first);
+        assert_eq!(audio.frames[128..256], [[0.0; 2]; 128]);
+        assert_eq!(audio.frames[256..], later);
     }
 
     #[test]

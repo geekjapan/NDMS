@@ -1672,6 +1672,39 @@ fn recording_bus_copies_track_and_master_pcm_without_callback_memory_operations(
 }
 
 #[test]
+fn recording_bus_retains_a_128_frame_gap_before_later_audio() {
+    let mut renderer = Renderer::prepare(&impulse(), RATE).unwrap();
+    renderer.seek(256);
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    let mut capture = control
+        .start_bus_capture(FIRST, NodeId::Master, 128)
+        .unwrap();
+    control.play();
+
+    let mut prefix = [[0.0; 2]; 128];
+    assert_eq!(memory_operations(|| audio.process(&mut prefix)), (0, 0));
+    assert!(prefix.iter().flatten().any(|sample| *sample != 0.0));
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 128])),
+        (0, 0)
+    );
+    assert_eq!(capture.fault(), None);
+
+    let mut saved = [[1.0; 2]; 384];
+    assert_eq!(capture.read(&mut saved[..160]), 160);
+    control.seek(256);
+    let mut later = [[0.0; 2]; 128];
+    assert_eq!(memory_operations(|| audio.process(&mut later)), (0, 0));
+    assert_eq!(capture.read(&mut saved[160..]), 224);
+    assert_eq!(saved[..128], prefix);
+    assert_eq!(saved[128..256], [[0.0; 2]; 128]);
+    assert!(later.iter().flatten().any(|sample| *sample != 0.0));
+    assert_eq!(saved[256..], later);
+    assert_eq!(capture.dropped_frames(), 128);
+    assert_eq!(capture.available_frames(), 0);
+}
+
+#[test]
 fn recording_bus_keeps_prefix_on_overflow_graph_change_and_output_close() {
     let document = impulse();
     let make_renderer = || {
@@ -1688,11 +1721,19 @@ fn recording_bus_keeps_prefix_on_overflow_graph_change_and_output_close() {
     let mut playback = [[0.0; 2]; 128];
     control.play();
     assert_eq!(memory_operations(|| audio.process(&mut playback)), (0, 0));
-    assert_eq!(capture.fault(), Some(BusCaptureFault::Overflow));
-    let mut saved = [[0.0; 2]; 256];
-    assert_eq!(capture.read(&mut saved), 5);
+    assert_eq!(capture.fault(), None);
+    assert!(matches!(
+        control.start_bus_capture(FIRST, NodeId::Master, 5),
+        Err(BusCaptureStartError::Busy)
+    ));
+    capture.seal();
+    let mut saved = [[1.0; 2]; 256];
+    assert_eq!(capture.read(&mut saved), 128);
     assert_eq!(saved[..5], playback[..5]);
     assert!(saved[..5].iter().flatten().any(|sample| *sample != 0.0));
+    assert_eq!(saved[5..128], [[0.0; 2]; 123]);
+    assert_eq!(saved[128..], [[1.0; 2]; 128]);
+    assert_eq!(capture.dropped_frames(), 123);
 
     let mut capture = control
         .start_bus_capture(FIRST, NodeId::Master, 256)

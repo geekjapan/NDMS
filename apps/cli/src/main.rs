@@ -48,7 +48,7 @@ enum Operation {
     Analyze(analysis::Options),
     /// List available audio and MIDI endpoints without starting playback or recording
     Devices,
-    /// Create an empty project, or import WAV, FLAC, MP3 or a Standard MIDI File
+    /// Create an empty project, or import WAV, AIFF, FLAC, MP3 or a Standard MIDI File
     New {
         #[command(flatten)]
         target: edit::Destination,

@@ -24,6 +24,14 @@ pub enum Shortcut {
     Play,
     ZoomOut,
     ZoomIn,
+    #[serde(rename = "browser.back")]
+    BrowserBack,
+    #[serde(rename = "browser.forward")]
+    BrowserForward,
+    #[serde(rename = "browser.up")]
+    BrowserUp,
+    #[serde(rename = "browser.editPath")]
+    BrowserEditPath,
     PianoC,
     PianoCs,
     PianoD,
@@ -47,7 +55,7 @@ use Shortcut::*;
 
 impl Shortcut {
     fn is_fixed(self) -> bool {
-        matches!(self, Quit | Fullscreen)
+        self == Quit
     }
 }
 
@@ -79,7 +87,7 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 15] = [
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 19] = [
     (
         New,
         "New project",
@@ -151,6 +159,26 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 15] = [
         "Zoom in",
         KeyboardShortcut::new(Modifiers::NONE, Key::Equals),
     ),
+    (
+        BrowserBack,
+        "Browser: Back",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::OpenBracket),
+    ),
+    (
+        BrowserForward,
+        "Browser: Forward",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::CloseBracket),
+    ),
+    (
+        BrowserUp,
+        "Browser: Up",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::ArrowUp),
+    ),
+    (
+        BrowserEditPath,
+        "Browser: Edit path",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::L),
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +213,10 @@ impl Language {
             "Current" => "標準",
             "Classic" => "クラシック",
             "Language" => "表示言語",
+            "Browser: Back" => "ブラウザーで戻る",
+            "Browser: Forward" => "ブラウザーで進む",
+            "Browser: Up" => "ブラウザーで上へ",
+            "Browser: Edit path" => "ブラウザーでパスを編集",
             "Keyboard shortcuts" => "キーボードショートカット",
             "Restore defaults" => "初期設定に戻す",
             "Apply" => "適用",
@@ -335,9 +367,20 @@ impl Language {
             "Bitrate" => "ビットレート",
             "New folder name" => "新規フォルダー名",
             "Range" => "範囲",
-            "Use a beat range" => "拍で範囲を指定",
+            "Loop" => "ループ",
+            "Full song" => "曲全体",
+            "Start" => "開始",
             "Start beat" => "開始拍",
-            "End beat" => "終了拍",
+            "End" => "終了",
+            "Custom" => "範囲を指定",
+            "Use one-based bar.beat.sixteenth. Add a fraction to the sixteenth for finer positions. The end is excluded." => {
+                "小節.拍.16分音符で指定します。各番号は 1 から始まります。細かい位置には 16 分音符の小数を追加できます。終了位置は含みません。"
+            }
+            "Enter a valid bar and beat." => "有効な小節と拍を入力してください。",
+            "End must be after start." => "終了を開始より後にしてください。",
+            "Estimated output" => "書き出しの見積もり",
+            "one file per track" => "トラックごとに 1 ファイル",
+            "one file" => "1 ファイル",
             "Normalize to −1 dBTP" => "−1 dBTP にノーマライズ",
             "Add a one-bar tail" => "末尾に 1 小節追加",
             "Apply TPDF dither" => "TPDF ディザを適用",
@@ -460,16 +503,29 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
-        prefs.shortcuts.remove(&Fullscreen);
-        let displaced = prefs
-            .shortcuts
-            .iter()
-            .find_map(|(&id, &binding)| (binding == FULLSCREEN_BINDING).then_some(id));
+        // Profiles from before Fullscreen was registered may have used F11 elsewhere.
+        let displaced = prefs.shortcuts.iter().find_map(|(&id, &binding)| {
+            (id != Fullscreen
+                && binding == FULLSCREEN_BINDING
+                && prefs.binding(Fullscreen) == FULLSCREEN_BINDING)
+                .then_some(id)
+        });
         if let Some(id) = displaced {
             prefs.shortcuts.remove(&id);
         }
         // Older profiles could use a newly registered default for another command.
-        for id in [Save, SaveAs, Consolidate].into_iter().chain(displaced) {
+        for id in [
+            Save,
+            SaveAs,
+            Consolidate,
+            BrowserBack,
+            BrowserForward,
+            BrowserUp,
+            BrowserEditPath,
+        ]
+        .into_iter()
+        .chain(displaced)
+        {
             if !prefs.shortcuts.contains_key(&id)
                 && prefs
                     .shortcuts
@@ -530,6 +586,30 @@ impl Preferences {
             !matches
         });
         found
+    }
+
+    pub(crate) fn consume_browser(&self, input: &mut InputState, command: Shortcut) -> bool {
+        if self.consume(input, command) {
+            return true;
+        }
+        if cfg!(target_os = "macos") || self.shortcuts.contains_key(&command) {
+            return false;
+        }
+        let key = match command {
+            BrowserBack => Key::ArrowLeft,
+            BrowserForward => Key::ArrowRight,
+            BrowserUp => Key::ArrowUp,
+            _ => return false,
+        };
+        let mut pressed = false;
+        input.events.retain(|event| {
+            let hit = matches!(event, Event::Key {
+                key: actual, pressed: true, modifiers, ..
+            } if *actual == key && modifiers.matches_exact(Modifiers::ALT));
+            pressed |= hit;
+            !hit
+        });
+        pressed
     }
 
     fn conflict(&self) -> Option<&'static str> {
@@ -831,7 +911,15 @@ mod tests {
     fn new_shortcuts_preserve_existing_assignments() {
         let mut store = Store::default();
         let defaults = Preferences::default();
-        for (action, key) in [(Export, SaveAs), (SaveAs, Save), (Export, Consolidate)] {
+        for (action, key) in [
+            (Export, SaveAs),
+            (SaveAs, Save),
+            (Export, Consolidate),
+            (Export, BrowserBack),
+            (Export, BrowserForward),
+            (Export, BrowserUp),
+            (Export, BrowserEditPath),
+        ] {
             let mut old = Preferences::default();
             old.shortcuts.insert(action, defaults.binding(key));
             old.shortcuts
@@ -885,7 +973,7 @@ mod tests {
         assert!(settings.apply_mcp_look(&ctx, AppearanceLook::Classic));
         assert_eq!(
             ctx.style().visuals.window_corner_radius,
-            egui::CornerRadius::same(1)
+            egui::CornerRadius::same(3)
         );
         let saved = serde_json::to_value(&settings.current).unwrap();
         assert_eq!(saved["classic"], true);
@@ -999,6 +1087,47 @@ mod tests {
         );
         assert_eq!(settings.preview().binding(Rename), migrated_rename);
         assert_eq!(settings.preview().label(&ctx, Fullscreen), "F11");
+    }
+
+    #[test]
+    fn remapped_fullscreen_frees_f11_and_survives_reload() {
+        let mut settings = Settings::default();
+        settings.open();
+        let ctx = Context::default();
+        assert!(!Fullscreen.is_fixed());
+        for (command, key) in [(Fullscreen, Key::F8), (Rename, Key::F11)] {
+            settings.listening = Some(command);
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| settings.capture(ctx),
+            );
+            assert_eq!(settings.error, None);
+        }
+        let mut store = Store::default();
+        eframe::set_value(&mut store, "preferences", settings.preview());
+        let prefs = Preferences::load(Some(&store));
+        assert_eq!(prefs.label(&ctx, Fullscreen), "F8");
+        assert_eq!(prefs.label(&ctx, Rename), "F11");
+        let mut input = InputState::default();
+        input.events.push(Event::Key {
+            key: Key::F8,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        assert!(!prefs.consume(&mut input, Rename));
+        assert!(prefs.consume(&mut input, Fullscreen));
+        assert!(!prefs.consume(&mut input, Fullscreen));
     }
 
     #[test]

@@ -52,6 +52,18 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             set_number(master, "pan", *pan, 0.0)?;
         }
+        SetPanLaw { stereo } => {
+            if (manifest["mixer"]["panLaw"].as_str() == Some("stereo")) != *stereo {
+                let mixer = object(manifest, "project")?
+                    .entry("mixer")
+                    .or_insert_with(|| json!({}));
+                if mixer.is_null() {
+                    *mixer = json!({});
+                }
+                let law = if *stereo { "stereo" } else { "balance" };
+                object(mixer, "mixer")?.insert("panLaw".into(), json!(law));
+            }
+        }
         SetSections { sections } => set_sections(manifest, sections)?,
         SetTrackColor { track, color_index } => {
             if *color_index < -1 {

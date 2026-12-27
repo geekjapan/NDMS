@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use super::presets::Preset;
+use super::{AUDIO_EXTENSIONS, presets::Preset};
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -91,13 +91,19 @@ pub(super) fn normalize(text: &str) -> String {
 
 pub(super) fn supported(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
-        ["wav", "flac", "mp3"]
+        AUDIO_EXTENSIONS
             .iter()
             .any(|known| extension.eq_ignore_ascii_case(known))
     })
 }
 
-pub(super) fn scan(root: &Path) -> io::Result<(Vec<Entry>, usize)> {
+pub(super) struct Scan {
+    pub(super) files: Vec<Entry>,
+    pub(super) directories: Vec<PathBuf>,
+    pub(super) unreadable: usize,
+}
+
+pub(super) fn scan(root: &Path) -> io::Result<Scan> {
     if fs::canonicalize(root)? != root {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -106,6 +112,7 @@ pub(super) fn scan(root: &Path) -> io::Result<(Vec<Entry>, usize)> {
     }
     let root = root.to_owned();
     let mut files = Vec::new();
+    let mut directories = Vec::new();
     let mut folders = vec![root.clone()];
     let mut unreadable = 0;
     while let Some(folder) = folders.pop() {
@@ -121,6 +128,7 @@ pub(super) fn scan(root: &Path) -> io::Result<(Vec<Entry>, usize)> {
                 continue;
             }
         };
+        directories.push(folder.clone());
         for item in items {
             let Ok(item) = item else {
                 unreadable += 1;
@@ -152,7 +160,11 @@ pub(super) fn scan(root: &Path) -> io::Result<(Vec<Entry>, usize)> {
             .cmp(&b.query_text)
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok((files, unreadable))
+    Ok(Scan {
+        files,
+        directories,
+        unreadable,
+    })
 }
 
 #[cfg(test)]
@@ -168,13 +180,32 @@ mod tests {
         fs::write(root.join("notes.txt"), []).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(temp.path(), root.join("loop")).unwrap();
-        let (entries, unreadable) = scan(&fs::canonicalize(root).unwrap()).unwrap();
-        assert_eq!(unreadable, 0);
+        let scanned = scan(&fs::canonicalize(root).unwrap()).unwrap();
+        assert_eq!(scanned.unreadable, 0);
+        let entries = scanned.files;
         assert_eq!(entries.len(), 1);
         let query = normalize("カフェ CAFÉ drums");
         let terms: Vec<_> = query.split_whitespace().collect();
         assert!(entries[0].matches(&terms, &["Drums".into()]));
         assert!(!entries[0].matches(&terms, &[]));
+    }
+
+    #[test]
+    fn discovers_aiff_extensions_in_selected_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["one.AIF", "two.aiff", "three.aiff.txt"] {
+            fs::write(root.join(name), []).unwrap();
+        }
+
+        let scanned = scan(&root).unwrap();
+        assert_eq!(scanned.unreadable, 0);
+        let names: Vec<_> = scanned
+            .files
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["one.AIF", "two.aiff"]);
     }
 
     #[test]

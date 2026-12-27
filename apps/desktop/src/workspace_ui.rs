@@ -4,15 +4,15 @@ use eframe::egui::{
     self, Align, Button, Context, Key, Layout, Rect, RichText, Sense, Stroke, Ui, ViewportBuilder,
     ViewportClass, ViewportId, pos2, vec2,
 };
-use ndms_export::ExportFormat;
 use ndms_session::Command;
 
 use crate::settings::{Language, Preferences, Shortcut};
 use crate::song::ClipContent;
 use crate::theme::*;
-use crate::{
-    Action, Desktop, ExportDraft, Inspector, Modal, Transition, View, Workspace, files, mixer,
-};
+use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, files, mixer};
+
+mod export;
+pub(crate) use export::ExportForm;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
@@ -22,16 +22,18 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.top(ctx, actions);
         self.footer(ctx, actions);
-        if let Some(workspace) = &self.workspace {
+        if let Some(workspace) = &self.workspace
+            && !self.show_welcome
+        {
             let clip_docked = self.editor_visible && !workspace.editor.is_floating();
             self.transport(ctx, actions);
+            if self.browser_visible {
+                self.browser_panel(ctx);
+            }
             if clip_docked {
                 self.clip_dock(ctx, actions);
             } else if self.show_mixer && !self.detached {
                 self.mixer_dock(ctx, actions);
-            }
-            if self.browser_visible {
-                self.browser_panel(ctx);
             }
             if self.show_inspector {
                 self.inspect(ctx, actions);
@@ -141,7 +143,7 @@ impl Desktop {
             ui,
             tr("Import audio…"),
             "",
-            self.workspace.is_some(),
+            self.workspace.is_some() && !self.show_welcome,
             Action::ImportAudio,
             actions,
         );
@@ -150,7 +152,7 @@ impl Desktop {
                 ui,
                 tr("Import SF2 or SFZ instrument…"),
                 "",
-                self.workspace.is_some() && !self.recording.busy(),
+                self.workspace.is_some() && !self.show_welcome && !self.recording.busy(),
                 Action::ImportMosaic,
                 actions,
             );
@@ -159,7 +161,7 @@ impl Desktop {
             ui,
             tr("Save"),
             &self.settings.current.label(ctx, Shortcut::Save),
-            self.workspace.is_some(),
+            self.workspace.is_some() && !self.show_welcome,
             Action::Save,
             actions,
         );
@@ -167,7 +169,7 @@ impl Desktop {
             ui,
             tr("Save as…"),
             &self.settings.current.label(ctx, Shortcut::SaveAs),
-            self.workspace.is_some(),
+            self.workspace.is_some() && !self.show_welcome,
             Action::SaveAs { version: false },
             actions,
         );
@@ -175,7 +177,7 @@ impl Desktop {
             ui,
             tr("Save version as…"),
             "",
-            self.workspace.is_some(),
+            self.workspace.is_some() && !self.show_welcome,
             Action::SaveAs { version: true },
             actions,
         );
@@ -262,7 +264,7 @@ impl Desktop {
                             ui.close();
                         }
                         ui.separator();
-                        ui.add_enabled_ui(self.workspace.is_some(), |ui| {
+                        ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
                             ui.checkbox(&mut self.browser_visible, tr("Sample browser"))
                         });
                         if ui.button(tr("Audio analysis…")).clicked() {
@@ -277,7 +279,7 @@ impl Desktop {
                             ui,
                             tr("Scripts…"),
                             "",
-                            self.workspace.is_some(),
+                            self.workspace.is_some() && !self.show_welcome,
                             Action::OpenScripts,
                             actions,
                         );
@@ -305,7 +307,9 @@ impl Desktop {
                             actions,
                         );
                     });
-                    if let Some(workspace) = &self.workspace {
+                    if let Some(workspace) = &self.workspace
+                        && !self.show_welcome
+                    {
                         ui.menu_button(tr("Edit"), |ui| {
                             use crate::arrangement::ClipClipboardAction::*;
                             menu(
@@ -381,7 +385,9 @@ impl Desktop {
                             ui.label(RichText::new(tr("Unsaved")).size(11.0).color(AMBER));
                         }
                     }
-                    if let Some(workspace) = &self.workspace {
+                    if let Some(workspace) = &self.workspace
+                        && !self.show_welcome
+                    {
                         self.recording
                             .show(ui, Some(workspace), &self.playback, actions);
                     }
@@ -393,7 +399,7 @@ impl Desktop {
                         {
                             actions.push(Action::DeviceWindow);
                         }
-                        if self.workspace.is_some() {
+                        if self.workspace.is_some() && !self.show_welcome {
                             if let Some(export) = &self.export {
                                 let label = if export.cancelling() {
                                     "Cancelling…"
@@ -891,7 +897,7 @@ impl Desktop {
             .as_ref()
             .expect("a dock requires a workspace");
         egui::TopBottomPanel::bottom("mixer-dock")
-            .exact_height(196.0)
+            .exact_height(220.0)
             .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -977,8 +983,8 @@ impl Desktop {
             id,
             ViewportBuilder::default()
                 .with_title(tr("Mixer · NDMS"))
-                .with_inner_size([720.0, 228.0])
-                .with_min_inner_size([440.0, 220.0]),
+                .with_inner_size([720.0, 252.0])
+                .with_min_inner_size([440.0, 244.0]),
             |ctx, class| {
                 if class == ViewportClass::Embedded {
                     egui::Window::new(tr("Mixer"))
@@ -1192,7 +1198,9 @@ impl Desktop {
                         (n.message.clone(), INK)
                     } else if let Some(playing) = self.playback.keyboard_status() {
                         (playing, INK)
-                    } else if let Some(ws) = &self.workspace {
+                    } else if let Some(ws) = &self.workspace
+                        && !self.show_welcome
+                    {
                         match &ws.assets.validation {
                             None => (tr("Checking project media…").into(), MUTED),
                             Some(Err(_)) => {
@@ -1293,6 +1301,12 @@ impl Desktop {
                             .clicked()
                         {
                             actions.push(Action::Transition(Transition::New));
+                        }
+                        if self.show_welcome {
+                            let close = ui.add(quiet_button(tr("Close")));
+                            if project_focus(ui, close).clicked() {
+                                actions.push(Action::DismissWelcome);
+                            }
                         }
                     });
                 });
@@ -1476,21 +1490,21 @@ impl Desktop {
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         match modal {
-            Modal::Export(mut draft) => {
-                let result = egui::Modal::new("export-audio".into())
-                    .show(ctx, |ui| export_form(ui, &mut draft, language));
+            Modal::Export(mut form) => {
+                let result =
+                    egui::Modal::new("export-audio".into()).show(ctx, |ui| form.show(ui, language));
                 match result.inner {
-                    Some(true) => match self.begin_export(&draft, ctx, None) {
+                    Some(true) => match self.begin_export(&form.draft, ctx, None) {
                         Ok(true) => {}
-                        Ok(false) => self.modal = Some(Modal::Export(draft)),
+                        Ok(false) => self.modal = Some(Modal::Export(form)),
                         Err(error) => {
                             self.error("Could not start export", error);
-                            self.modal = Some(Modal::Export(draft));
+                            self.modal = Some(Modal::Export(form));
                         }
                     },
                     Some(false) => {}
                     None if result.should_close() => {}
-                    None => self.modal = Some(Modal::Export(draft)),
+                    None => self.modal = Some(Modal::Export(form)),
                 }
             }
             Modal::ExportBeforeTransition(transition) => {
@@ -1782,146 +1796,6 @@ impl Desktop {
     }
 }
 
-fn export_form(ui: &mut Ui, draft: &mut ExportDraft, language: Language) -> Option<bool> {
-    let tr = |s: &'static str| language.text(s);
-    let formats = [
-        (ExportFormat::WavF32, "WAV 32-bit float"),
-        (ExportFormat::Wav24, "WAV 24-bit PCM"),
-        (ExportFormat::Wav16, "WAV 16-bit PCM"),
-        (ExportFormat::Flac24, "FLAC 24-bit"),
-        (ExportFormat::Flac16, "FLAC 16-bit"),
-        (ExportFormat::Mp3, "MP3"),
-    ];
-    ui.set_width(438.0);
-    ui.label(strong(tr("Export audio"), 21.0));
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut draft.mode, files::ExportMode::Mix, tr("Stereo mix"));
-        ui.selectable_value(&mut draft.mode, files::ExportMode::Stems, tr("Track stems"));
-    });
-    ui.separator();
-    let options = &mut draft.options;
-    let format = formats
-        .iter()
-        .find(|(format, _)| *format == options.format)
-        .map_or("WAV 32-bit float", |(_, label)| *label);
-    egui::Grid::new("export-settings")
-        .num_columns(2)
-        .spacing([16.0, 9.0])
-        .show(ui, |ui| {
-            ui.label(secondary(tr("Format")));
-            egui::ComboBox::from_id_salt("export-format")
-                .selected_text(format)
-                .width(208.0)
-                .show_ui(ui, |ui| {
-                    for (value, label) in formats {
-                        ui.selectable_value(&mut options.format, value, label);
-                    }
-                });
-            ui.end_row();
-            let mp3 = options.format == ExportFormat::Mp3;
-            let rates: &[u32] = if mp3 {
-                &[44_100, 48_000]
-            } else {
-                &[44_100, 48_000, 88_200, 96_000]
-            };
-            if !rates.contains(&options.sample_rate) {
-                options.sample_rate = 48_000;
-            }
-            ui.label(secondary(tr("Sample rate")));
-            egui::ComboBox::from_id_salt("export-rate")
-                .selected_text(format!("{} Hz", options.sample_rate))
-                .width(124.0)
-                .show_ui(ui, |ui| {
-                    for &rate in rates {
-                        ui.selectable_value(&mut options.sample_rate, rate, format!("{rate} Hz"));
-                    }
-                });
-            ui.end_row();
-            if mp3 {
-                ui.label(secondary(tr("Bitrate")));
-                egui::ComboBox::from_id_salt("export-bitrate")
-                    .selected_text(format!("{} kbps", options.mp3_bitrate_kbps))
-                    .width(124.0)
-                    .show_ui(ui, |ui| {
-                        for rate in [128, 192, 256, 320] {
-                            ui.selectable_value(
-                                &mut options.mp3_bitrate_kbps,
-                                rate,
-                                format!("{rate} kbps"),
-                            );
-                        }
-                    });
-                ui.end_row();
-            }
-            if draft.mode == files::ExportMode::Stems {
-                let label = ui.label(secondary(tr("New folder name")));
-                crate::theme::text_edit(
-                    ui,
-                    egui::TextEdit::singleline(&mut draft.stems_folder).desired_width(208.0),
-                )
-                .labelled_by(label.id);
-                ui.end_row();
-            }
-            ui.label(secondary(tr("Range")));
-            let mut limited = draft.beats.is_some();
-            if ui.checkbox(&mut limited, tr("Use a beat range")).changed() {
-                draft.beats = limited.then_some((1.0, draft.end_beat));
-            }
-            ui.end_row();
-            if let Some((start, end)) = &mut draft.beats {
-                let label = ui.label(secondary(tr("Start beat")));
-                ui.add(
-                    egui::DragValue::new(start)
-                        .speed(0.05)
-                        .range(1.0..=1.0e9)
-                        .max_decimals(4),
-                )
-                .labelled_by(label.id);
-                ui.end_row();
-                let label = ui.label(secondary(tr("End beat")));
-                ui.add(
-                    egui::DragValue::new(end)
-                        .speed(0.05)
-                        .range(1.0..=1.0e9)
-                        .max_decimals(4),
-                )
-                .labelled_by(label.id);
-                ui.end_row();
-            }
-        });
-    ui.separator();
-    ui.checkbox(&mut options.normalize, tr("Normalize to −1 dBTP"));
-    ui.checkbox(&mut options.one_bar_tail, tr("Add a one-bar tail"));
-    if matches!(options.format, ExportFormat::Wav16 | ExportFormat::Flac16) {
-        ui.checkbox(&mut options.dither, tr("Apply TPDF dither"));
-    } else {
-        options.dither = false;
-    }
-    let valid_range = draft
-        .beats
-        .is_none_or(|(start, end)| start.is_finite() && end.is_finite() && end > start);
-    let valid_name =
-        draft.mode == files::ExportMode::Mix || files::valid_folder_name(&draft.stems_folder);
-    ui.add_space(7.0);
-    ui.horizontal(|ui| {
-        if ui.add(quiet_button(tr("Cancel"))).clicked() {
-            Some(false)
-        } else if ui
-            .add_enabled(
-                valid_range && valid_name,
-                primary_button(tr("Choose destination…")),
-            )
-            .on_disabled_hover_text(tr("Enter a valid range and folder name."))
-            .clicked()
-        {
-            Some(true)
-        } else {
-            None
-        }
-    })
-    .inner
-}
-
 fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mut Vec<Action>) {
     if let Some(track) = input.selection {
         actions.push(Action::SelectTrack(track));
@@ -2072,7 +1946,7 @@ fn menu(
 
 const PROJECT_FOCUS: &str = "project-file-control-focus";
 
-fn project_focus(ui: &Ui, response: egui::Response) -> egui::Response {
+pub(super) fn project_focus(ui: &Ui, response: egui::Response) -> egui::Response {
     if response.enabled() && response.has_focus() {
         ui.data_mut(|data| data.insert_temp(egui::Id::new(PROJECT_FOCUS), response.id));
         ui.painter().rect_stroke(
@@ -2302,7 +2176,12 @@ mod tests {
             let tree = output.accesskit_update.unwrap();
             let (_, node) = tree.nodes.iter().find(|(node, _)| *node == id).unwrap();
             assert_eq!(id, tree.focus, "Focus after committing {name}");
+            #[cfg(target_os = "linux")]
+            assert_eq!(node.role(), Role::Button);
+            #[cfg(not(target_os = "linux"))]
             assert_eq!(node.role(), Role::ComboBox);
+            assert_eq!(node.has_popup(), Some(egui::accesskit::HasPopup::Listbox));
+            assert_eq!(node.is_expanded(), Some(false));
             assert_eq!(node.label(), Some(name));
             assert_eq!(node.value(), Some(name));
             assert_eq!(node.live(), Some(Live::Polite));
@@ -2517,13 +2396,9 @@ mod tests {
             let dialog = frame(&ctx, vec![], |ctx| app.dialog(ctx, &mut actions));
             control(&dialog, rename);
 
-            app.modal = Some(Modal::Export(ExportDraft {
-                mode: files::ExportMode::Mix,
-                options: Default::default(),
-                beats: None,
-                end_beat: 4.0,
-                stems_folder: "Synthetic stems".into(),
-            }));
+            app.modal = Some(Modal::Export(ExportForm::new(
+                app.workspace.as_ref().unwrap(),
+            )));
             let dialog = frame(&ctx, vec![], |ctx| app.dialog(ctx, &mut actions));
             control(&dialog, export);
         }

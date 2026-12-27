@@ -21,6 +21,11 @@ const SEALED: u64 = 1 << STATUS_SHIFT;
 
 type Frame = [f32; 2];
 
+struct Sample {
+    index: u64,
+    pcm: Frame,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BusCaptureStartError {
     #[error("the audio endpoint is closed")]
@@ -58,11 +63,14 @@ impl Publication {
     fn publish(&self, frames: usize, status: u64) {
         let current = self.load();
         if current <= FRAMES_MASK {
-            let frames = (current + frames as u64).min(FRAMES_MASK);
+            let end = current.saturating_add(frames as u64);
+            let next = if end > FRAMES_MASK {
+                FRAMES_MASK | ((BusCaptureFault::Overflow as u64) << STATUS_SHIFT)
+            } else {
+                end | status
+            };
             // The control thread can only win by sealing this prefix, so no retry is needed.
-            let _ = self
-                .0
-                .compare_exchange(current, frames | status, AcqRel, Acquire);
+            let _ = self.0.compare_exchange(current, next, AcqRel, Acquire);
         }
     }
 
@@ -79,33 +87,52 @@ impl Publication {
 
 /// The single control-thread consumer for a selected post-fader bus.
 pub struct BusCapture {
-    samples: Consumer<Frame>,
+    samples: Consumer<Sample>,
     publication: Arc<Publication>,
     endpoint: Arc<Shared>,
     consumed: u64,
+    dropped: u64,
 }
 
 impl BusCapture {
     /// Frames committed by successful renders and still available to read.
     pub fn available_frames(&self) -> usize {
-        ((self.publication.load() & FRAMES_MASK) - self.consumed) as usize
+        let end = self.publication.load() & FRAMES_MASK;
+        usize::try_from(end - self.consumed).unwrap_or(usize::MAX)
     }
 
-    /// Copy the available prefix. Unwritten elements in `dst` are unchanged.
+    /// Number of dropped frames read as silence in this capture.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Copy the available prefix, filling dropped frames with silence. The rest of `dst` is unchanged.
     pub fn read(&mut self, dst: &mut [Frame]) -> usize {
         let count = self.available_frames().min(dst.len());
         if count == 0 {
             return 0;
         }
-        let chunk = self
-            .samples
-            .read_chunk(count)
-            .expect("published bus frames");
+        let end = self.consumed + count as u64;
+        let slots = self.samples.slots().min(count);
+        let chunk = self.samples.read_chunk(slots).expect("available bus slots");
         let (first, second) = chunk.as_slices();
-        dst[..first.len()].copy_from_slice(first);
-        dst[first.len()..count].copy_from_slice(second);
-        chunk.commit_all();
-        self.consumed += count as u64;
+        let mut offset = 0;
+        let mut copied = 0;
+        for sample in first.iter().chain(second) {
+            // The queue also contains staged PCM from renders that have yet to publish.
+            if sample.index >= end {
+                break;
+            }
+            let index = (sample.index - self.consumed) as usize;
+            dst[offset..index].fill([0.0; 2]);
+            dst[index] = sample.pcm;
+            offset = index + 1;
+            copied += 1;
+        }
+        dst[offset..count].fill([0.0; 2]);
+        chunk.commit(copied);
+        self.consumed = end;
+        self.dropped += (count - copied) as u64;
         count
     }
 
@@ -179,6 +206,7 @@ impl Commands {
             publication,
             endpoint: Arc::clone(endpoint),
             consumed: 0,
+            dropped: 0,
         })
     }
 
@@ -262,7 +290,7 @@ pub(super) fn connect() -> (Commands, Audio) {
 pub(super) struct Writer {
     stamp: GraphStamp,
     node: NodeId,
-    producer: Producer<Frame>,
+    producer: Producer<Sample>,
     publication: Arc<Publication>,
 }
 
@@ -275,6 +303,7 @@ impl Writer {
         emit: impl SessionObserver,
     ) -> bool {
         let source = self.node;
+        let start = self.publication.load() & FRAMES_MASK;
         let mut received = 0;
         let mut written = 0;
         let result = renderer.process_device_observed(
@@ -283,7 +312,7 @@ impl Writer {
             |node, _, samples| {
                 if node == source && source != NodeId::Master {
                     if written == received {
-                        written += self.stage(samples);
+                        written += self.stage(start + received as u64, samples);
                     }
                     received += samples.len();
                 }
@@ -296,29 +325,27 @@ impl Writer {
         }
         if source == NodeId::Master {
             received = frames.len();
-            written = self.stage(frames);
+            self.stage(start, frames);
         }
         if received != frames.len() {
             self.publication.fail(BusCaptureFault::SourceUnavailable);
         } else {
-            let status = if written < received {
-                (BusCaptureFault::Overflow as u64) << STATUS_SHIFT
-            } else {
-                0
-            };
-            self.publication.publish(written, status);
+            self.publication.publish(received, 0);
         }
         true
     }
 
-    fn stage(&mut self, samples: &[Frame]) -> usize {
+    fn stage(&mut self, start: u64, samples: &[Frame]) -> usize {
         let count = samples.len().min(self.producer.slots());
         if count != 0 {
             self.producer
                 .write_chunk_uninit(count)
                 .expect("available bus sample slots")
-                .fill_from_iter(samples[..count].iter().map(|frame| {
-                    frame.map(|sample| if sample.is_finite() { sample } else { 0.0 })
+                .fill_from_iter(samples[..count].iter().enumerate().map(|(offset, frame)| {
+                    Sample {
+                        index: start + offset as u64,
+                        pcm: frame.map(|sample| if sample.is_finite() { sample } else { 0.0 }),
+                    }
                 }));
         }
         count
@@ -329,6 +356,41 @@ impl Writer {
 mod tests {
     use super::*;
     use ndms_project::ProjectDocument;
+
+    #[test]
+    fn recording_bus_reads_a_published_gap_without_consuming_staged_pcm() {
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (control, _endpoint) = crate::connect(
+            Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap(),
+            stamp,
+        );
+        let (mut commands, mut audio) = connect();
+        let mut capture = commands
+            .start(&control.shared, stamp, NodeId::Master, 1)
+            .unwrap();
+        audio.refresh(stamp);
+        let writer = audio.writer(stamp).unwrap();
+
+        writer.stage(0, &[[0.25; 2]]);
+        writer.publication.publish(2, 0);
+        let mut pcm = [[1.0; 2]; 1];
+        assert_eq!(capture.read(&mut pcm), 1);
+        assert_eq!(pcm, [[0.25; 2]]);
+
+        writer.stage(2, &[[0.5; 2]]);
+        assert_eq!(capture.read(&mut pcm), 1);
+        assert_eq!(pcm, [[0.0; 2]]);
+        assert_eq!(capture.dropped_frames(), 1);
+        assert_eq!(capture.read(&mut pcm), 0);
+
+        writer.publication.publish(1, 0);
+        assert_eq!(capture.read(&mut pcm), 1);
+        assert_eq!(pcm, [[0.5; 2]]);
+        assert_eq!(capture.dropped_frames(), 1);
+    }
 
     #[test]
     fn recording_bus_failed_render_and_seal_leave_only_published_frames() {
@@ -349,7 +411,7 @@ mod tests {
             .unwrap();
         audio.refresh(stamp);
         let writer = audio.writer(stamp).unwrap();
-        writer.stage(&[[0.25, -0.25]]);
+        writer.stage(0, &[[0.25, -0.25]]);
         writer.publication.publish(1, 0);
         assert!(!writer.render(&mut renderer, &mut rejected, Some(&mut []), |_| {}));
         assert_eq!(capture.fault(), Some(BusCaptureFault::RenderFailed));
@@ -362,9 +424,9 @@ mod tests {
             .unwrap();
         audio.refresh(stamp);
         let writer = audio.writer(stamp).unwrap();
-        writer.stage(&[[0.5; 2]]);
+        writer.stage(0, &[[0.5; 2]]);
         writer.publication.publish(1, 0);
-        writer.stage(&[[0.75; 2]]);
+        writer.stage(1, &[[0.75; 2]]);
         capture.seal();
         writer.publication.publish(1, 0);
         assert_eq!(capture.fault(), None);

@@ -1066,7 +1066,7 @@ fn replacing_a_nested_sampler_resets_its_sample_and_keeps_macros_undoable() {
 #[test]
 fn one_macro_drives_each_target_to_its_own_range_endpoints() {
     let mut state = RackState::empty(RackKind::Audio);
-    state.chains = vec![Chain::default(); 2];
+    state.chains = vec![Chain::default(); 3];
     let (mut session, rack) = rack_session(
         state,
         |reference| json!([{"devices":[{"builtinKind":5,"state":reference}]}]),
@@ -1093,27 +1093,64 @@ fn one_macro_drives_each_target_to_its_own_range_endpoints() {
                 min: 0.5,
                 max: -0.75,
             },
+            RackEdit::AddMapping {
+                macro_index: 0,
+                target: RackMappingTarget::ChainMix {
+                    chain: 2,
+                    parameter: RackMixParameter::Gain,
+                },
+                min: -2.0,
+                max: 6.0,
+            },
         ],
     );
-    let read_targets = |session: &ProjectSession| {
+    let read_targets = |session: &ProjectSession, rack| {
         let state = session.rack_state(rack).unwrap();
-        [state.chains[0].gain, state.chains[1].pan]
+        [
+            state.chains[0].gain,
+            state.chains[1].pan,
+            state.chains[2].gain,
+        ]
     };
-    assert_eq!(read_targets(&session), [0.25, 0.5]);
-    for (value, targets) in [(0.5, [1.0, -0.125]), (1.0, [1.75, -0.75])] {
-        apply(
-            &mut session,
-            rack,
-            vec![RackEdit::SetMacro {
-                index: 0,
-                value: Some(value),
-                name: None,
-            }],
+    let move_macro = |value| RackEdit::SetMacro {
+        index: 0,
+        value: Some(value),
+        name: None,
+    };
+    let low = [0.25, 0.5, 0.0];
+    let mid = [1.0, -0.125, 2.0];
+    let high = [1.75, -0.75, 4.0];
+    assert_eq!(read_targets(&session, rack), low);
+    for (value, targets) in [(0.5, mid), (1.0, high)] {
+        let before = session.stamp();
+        apply(&mut session, rack, vec![move_macro(value)]);
+        assert_eq!(session.stamp().revision, before.revision + 1);
+        assert_eq!(read_targets(&session, rack), targets);
+    }
+    let upper_state = session.rack_state(rack).unwrap();
+    let upper_stamp = session.stamp();
+    for value in [-0.01, 1.01] {
+        assert!(
+            session
+                .apply(upper_stamp, &commands(rack, vec![move_macro(value)]))
+                .is_err()
         );
-        assert_eq!(read_targets(&session), targets);
+        assert_eq!(session.stamp(), upper_stamp);
+        assert_eq!(session.rack_state(rack).unwrap(), upper_state);
     }
     session.undo(session.stamp()).unwrap();
-    assert_eq!(read_targets(&session), [1.0, -0.125]);
+    assert_eq!(read_targets(&session, rack), mid);
     session.redo(session.stamp()).unwrap();
-    assert_eq!(read_targets(&session), [1.75, -0.75]);
+    assert_eq!(read_targets(&session, rack), high);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Macro.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let reopened_rack = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(reopened_rack).unwrap(), upper_state);
+    apply(&mut reopened, reopened_rack, vec![move_macro(0.0)]);
+    assert_eq!(read_targets(&reopened, reopened_rack), low);
 }

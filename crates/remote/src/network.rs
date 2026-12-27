@@ -174,8 +174,9 @@ async fn asset(uri: axum::http::Uri) -> Response {
 
 async fn connect(service: Service, mut socket: WebSocket) {
     let (send, mut direct) = mpsc::channel(16);
-    let (state, mut snapshot) = watch::channel(Arc::new(Vec::new()));
+    let (state, mut snapshot) = watch::channel(Arc::new(crate::snapshot::Wire::default()));
     let (close, mut closed) = watch::channel(None);
+    let mut sent_clips = None;
     let connection = {
         let mut core = lock(&service.core);
         if core.connections.len() >= MAX_CONNECTIONS {
@@ -226,11 +227,25 @@ async fn connect(service: Service, mut socket: WebSocket) {
             update = snapshot.changed() => {
                 if update.is_err() { break; }
                 let packets = snapshot.borrow_and_update().clone();
-                for packet in packets.iter() {
+                for packet in &packets.packets {
                     if !send_json(&mut socket, packet.clone()).await {
                         close_connection(&service, connection);
                         return;
                     }
+                }
+                if packets.clips != sent_clips {
+                    if let Some(clips) = &packets.clips {
+                        for packet in crate::previews::changes(clips, sent_clips.as_ref()) {
+                            if closed.borrow().is_some() {
+                                break;
+                            }
+                            if !send_json(&mut socket, packet).await {
+                                close_connection(&service, connection);
+                                return;
+                            }
+                        }
+                    }
+                    sent_clips.clone_from(&packets.clips);
                 }
             }
             _ = tokio::time::sleep_until(last_input + INPUT_TIMEOUT) => break,

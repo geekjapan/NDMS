@@ -3139,6 +3139,100 @@ fn device_transfer_reports_cleared_self_key_and_moves_or_copies_atomically() {
 }
 
 #[test]
+fn audio_copy_reindexes_existing_destination_automation_without_copying_source_lanes() {
+    let manifest = json!({
+        "formatVersion":39,
+        "tracks":[
+            {"type":0,"name":"Automation source","devices":[{"builtinKind":1,"bypassed":true}],
+             "automation":[{"target":2,"deviceIndex":0,"paramIndex":0,
+                            "points":[{"beat":0,"value":-10,"curve":0.25},{"beat":4,"value":-5}]}]},
+            {"type":0,"name":"Automation target","devices":[{"builtinKind":0}],
+             "automation":[{"target":2,"deviceIndex":0,"paramIndex":0,
+                            "points":[{"beat":2,"value":3,"curve":-0.25}]}]}
+        ]
+    });
+    let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let before = document.manifest().clone();
+    let mut session = ProjectSession::new(document);
+    let source = session.track_id(0).unwrap();
+    let target = session.track_id(1).unwrap();
+    let audio = ndms_session::DeviceKind::Audio;
+    let original = session.device_id(source, audio, 0).unwrap();
+    let incumbent = session.device_id(target, audio, 0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let overview = client.tool("get_overview", json!({}), None);
+        let before_stamp = recent(&overview);
+        let reply = client.tool(
+            "move_device_to_track",
+            json!({"trackId":source,"targetTrackId":target,"chain":"audio",
+                   "index":0,"atIndex":0,"copy":true}),
+            Some(before_stamp),
+        );
+        assert_eq!(
+            result(&reply),
+            json!({"index":0,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":false})
+        );
+        assert_eq!(
+            recent(&reply)["revision"],
+            before_stamp["revision"].as_u64().unwrap() + 1
+        );
+        for (track, device, count, expected_points) in [
+            (
+                source,
+                0,
+                2,
+                json!([{"beat":0,"value":-10,"curve":0.25},{"beat":4,"value":-5,"curve":0.0}]),
+            ),
+            (target, 1, 1, json!([{"beat":2,"value":3,"curve":-0.25}])),
+        ] {
+            assert_eq!(
+                result(&client.tool("list_automation", json!({"trackId":track}), None)),
+                json!([{"index":0,"target":"device_param","deviceIndex":device,"paramIndex":0,
+                        "pointCount":count,"controller":null,"overridden":false}])
+            );
+            assert_eq!(
+                result(&client.tool(
+                    "get_automation_points",
+                    json!({"trackId":track,"laneIndex":0}),
+                    None
+                )),
+                expected_points
+            );
+        }
+    });
+    let after = session.document().manifest().clone();
+    let mut expected = before.clone();
+    expected["tracks"][1]["devices"] = json!([
+        before["tracks"][0]["devices"][0],
+        before["tracks"][1]["devices"][0]
+    ]);
+    expected["tracks"][1]["automation"][0]["deviceIndex"] = json!(1);
+    assert_eq!(after, expected);
+
+    let copied = session.device_id(target, audio, 0).unwrap();
+    assert_ne!(copied, original);
+    assert_ne!(copied, incumbent);
+    assert_eq!(session.device_id(source, audio, 0), Some(original));
+    assert_eq!(session.device_id(target, audio, 1), Some(incumbent));
+
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+    });
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.device_id(source, audio, 0), Some(original));
+    assert_eq!(session.device_id(target, audio, 0), Some(incumbent));
+
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+    });
+    assert_eq!(session.document().manifest(), &after);
+    assert_eq!(session.device_id(source, audio, 0), Some(original));
+    assert_eq!(session.device_id(target, audio, 0), Some(copied));
+    assert_eq!(session.device_id(target, audio, 1), Some(incumbent));
+}
+
+#[test]
 fn arrangement_notes_round_trip_articulation_across_linked_clips() {
     let original = json!({"pitch":60,"start":0.,"length":0.5,"velocity":0.5,"articulation":0});
     let clip = json!({"startBeat":0,"lengthBeats":4,"clipSourceId":7,"notes":[original]});

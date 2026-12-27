@@ -36,7 +36,7 @@ impl RoutingEdit {
             && before != after
             && same_except(before, after, &["tracks", "transport", "master", "mixer"])
             && same_except(&before["transport"], &after["transport"], &["masterVolume"])
-            && same_except(&before["mixer"], &after["mixer"], &["cueVolume"])
+            && same_except(&before["mixer"], &after["mixer"], &["cueVolume", "panLaw"])
             && same_except(&before["master"], &after["master"], &["pan", "cvLinks"])
             && same_cv_links(&before["master"]["cvLinks"], &after["master"]["cvLinks"])
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {

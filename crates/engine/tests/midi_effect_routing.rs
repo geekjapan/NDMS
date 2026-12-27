@@ -149,7 +149,11 @@ fn midi_rack_step_cc_changes_only_the_addressed_audio_rack_chain() {
         };
         2
     ];
+    // Unequal gains make the two possible inversion targets produce different mixes.
+    audio_rack.chains[1].gain = 0.5;
     std::fs::write(states.join("audio.bin"), audio_rack.encode().unwrap()).unwrap();
+    audio_rack.chains[0].effects[0].params = vec![0.0, 0.0, 100.0, 0.0, 120.0, 0.0, 0.0, 1.0];
+    std::fs::write(states.join("inverted.bin"), audio_rack.encode().unwrap()).unwrap();
 
     let arp = MidiEffectKind::Arpeggiator;
     let params: Vec<_> = (0..arp.param_count())
@@ -195,7 +199,9 @@ fn midi_rack_step_cc_changes_only_the_addressed_audio_rack_chain() {
     std::fs::write(dir.path().join("project.json"), manifest.to_string()).unwrap();
     let keyed = ProjectDocument::open(dir.path()).unwrap();
     manifest["tracks"][0]["nestedCcRoutes"] = json!([]);
-    let unkeyed = keyed.with_manifest(manifest).unwrap();
+    let unkeyed = keyed.with_manifest(manifest.clone()).unwrap();
+    manifest["tracks"][0]["devices"][0]["state"] = json!("plugin-states/inverted.bin");
+    let inverted = keyed.with_manifest(manifest).unwrap();
     let render = |document| {
         Renderer::prepare(document, 48_000)
             .unwrap()
@@ -213,8 +219,7 @@ fn midi_rack_step_cc_changes_only_the_addressed_audio_rack_chain() {
             .iter()
             .any(|frame| frame[0].abs() > 1e-4)
     );
-    // Step 2 flips the addressed chain's left channel, cancelling it against the identical sibling.
-    for (keyed, unkeyed) in keyed[3200..3500].iter().zip(&unkeyed[3200..3500]) {
-        assert_eq!(*keyed, [0.0, unkeyed[1]]);
-    }
+    let inverted = render(&inverted);
+    assert_ne!(inverted[3200..3500], unkeyed[3200..3500]);
+    assert_eq!(keyed[3200..3500], inverted[3200..3500]);
 }

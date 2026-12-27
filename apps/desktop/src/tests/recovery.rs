@@ -527,6 +527,154 @@ fn assert_gain(output: &egui::FullOutput, value: f64) {
     );
 }
 
+fn assert_starter(app: &Desktop) {
+    use serde_json::json;
+
+    let workspace = app.workspace.as_ref().unwrap();
+    let session = &workspace.session;
+    let document = session.document();
+    assert!(document.warnings().is_empty());
+    let manifest = document.manifest();
+    assert_eq!(manifest["mixer"]["panLaw"], "stereo");
+    assert_eq!(manifest["mixer"]["panLawLegacy"], false);
+    assert_eq!(manifest["transport"]["bpm"].as_f64(), Some(120.0));
+    let [instrument, audio, reverb, delay] = manifest["tracks"].as_array().unwrap().as_slice()
+    else {
+        panic!("expected two tracks and two returns");
+    };
+    assert_eq!(instrument["type"], 1);
+    assert_eq!(instrument["instrument"]["kind"], 6);
+    assert_eq!(
+        instrument["midiClips"],
+        json!([{"startBeat": 0.0, "lengthBeats": 4.0, "active": true, "notes": []}])
+    );
+    assert_eq!(audio["type"], 0);
+    assert_eq!(audio["inputFirst"], 1);
+    assert_eq!(audio["inputWidth"], 1);
+    assert_eq!(audio["audioClips"], json!([]));
+    assert_eq!(audio["midiClips"], json!([]));
+    for track in [instrument, audio, reverb, delay] {
+        assert_eq!(track["sends"], json!([0, 0, 0, 0]));
+    }
+    for (bus, track, name, kind, wet_only) in
+        [(0, reverb, "Reverb", 2, 19), (1, delay, "Delay", 3, 22)]
+    {
+        assert_eq!(track["type"], 2);
+        assert_eq!(track["returnIndex"], bus);
+        assert_eq!(track["name"], name);
+        let [effect] = track["devices"].as_array().unwrap().as_slice() else {
+            panic!("expected one effect on {name}");
+        };
+        assert_eq!(effect["builtinKind"], kind);
+        assert_eq!(effect["bypassed"], false);
+        assert_eq!(effect["params"][wet_only], 1.0);
+    }
+}
+
+#[test]
+fn f0096_startup_and_new_open_a_clean_starter_that_saves_and_undoes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("Starter.nota");
+    let source = project_at(root.path())?;
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+
+    let welcome = desktop_frame(&ctx, &mut app, Default::default());
+    assert!(paints_text(&welcome, "Open a project"));
+    assert_starter(&app);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(!session.can_undo());
+    assert!(!session.can_redo());
+    let stamp = session.stamp();
+    desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::Escape, egui::Modifiers::NONE),
+    );
+    let startup = desktop_frame(&ctx, &mut app, Default::default());
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!(paints_text(&startup, "Nota Volt"));
+    assert!(paints_text(&startup, "Audio 2"));
+    assert!(paints_text(&startup, "Reverb"));
+    assert!(paints_text(&startup, "Delay"));
+    assert!(app.path().is_none());
+    assert!(!app.dirty());
+    assert_starter(&app);
+
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    let opened = desktop_frame(&ctx, &mut app, Default::default());
+    assert_gain(&opened, 0.5);
+    assert_eq!(app.workspace.as_ref().unwrap().song.tracks.len(), 1);
+    desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::N, egui::Modifiers::COMMAND),
+    );
+    assert!(app.path().is_none());
+    assert!(!app.dirty());
+    assert_starter(&app);
+
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(workspace.selected_track(), workspace.session.track_id(0));
+    assert!(!workspace.session.can_undo());
+    assert!(!workspace.session.can_redo());
+    let audio = workspace.session.track_id(1).unwrap();
+    let tracks = workspace.session.document().manifest()["tracks"].clone();
+    app.dispatch(
+        Action::Commands(vec![Command::DeleteTrack { track: audio }]),
+        &ctx,
+    );
+    assert!(app.dirty());
+    assert!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .track_index(audio)
+            .is_none()
+    );
+    desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::Z, egui::Modifiers::COMMAND),
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.track_id(1), Some(audio));
+    assert_eq!(session.document().manifest()["tracks"], tracks);
+    assert!(!app.dirty());
+    assert!(!session.can_undo());
+    assert!(session.can_redo());
+
+    files::TEST_DESTINATION.set(Some(path.clone()));
+    desktop_frame(
+        &ctx,
+        &mut app,
+        shortcut(egui::Key::S, egui::Modifiers::COMMAND),
+    );
+    assert_eq!(app.path(), Some(path.canonicalize()?.as_path()));
+    assert!(!app.dirty());
+    drop(app);
+
+    let mut reopened = Desktop::initialize(&ctx, vec![], Some(path), None, Default::default());
+    let rendered = desktop_frame(&ctx, &mut reopened, Default::default());
+    assert!(paints_text(&rendered, "Nota Volt"));
+    assert!(!reopened.dirty());
+    assert!(!reopened.workspace.as_ref().unwrap().session.can_undo());
+    assert_starter(&reopened);
+    assert_eq!(
+        ProjectDocument::open(&source)?.manifest()["tracks"][0]["volume"],
+        0.5
+    );
+    assert!(
+        ProjectDocument::new().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}
+
 #[test]
 fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -764,7 +912,13 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
     );
     let dismissed = desktop_frame(&ctx, &mut startup, Default::default());
     assert!(paints_text(&dismissed, "Open a project"));
+    assert_starter(&startup);
+    assert!(!startup.dirty());
     assert!(!paints_text(&dismissed, "Recover an unsaved project"));
+    desktop_frame(&ctx, &mut startup, activate(&dismissed, "Close", None));
+    let starter = desktop_frame(&ctx, &mut startup, Default::default());
+    assert!(paints_text(&starter, "Nota Volt"));
+    assert!(!startup.dirty());
     drop(startup);
 
     let ctx = desktop_context();
