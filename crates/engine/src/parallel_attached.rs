@@ -488,13 +488,13 @@ mod tests {
             .enable_device_hybrid(&doc, 0, Default::default())
             .unwrap()
             .unwrap();
+        let began = renderer.begin_device_hybrid_callback().unwrap();
+        let frame = (2 * CACHE_PAGES * MIX_FRAMES) as u64;
+        let start_page = page_at(frame);
+        renderer.seek(frame);
         let hybrid = renderer.hybrid.as_ref().unwrap();
         let control = &hybrid.control;
         let shared = &control.shared;
-        let frame = (2 * CACHE_PAGES * MIX_FRAMES) as u64;
-        let start_page = page_at(frame);
-        assert!(renderer.begin_device_hybrid_callback().is_some());
-        hybrid.seek(frame);
 
         let start = Instant::now();
         while shared.deferred_passes.load(Ordering::Relaxed) == 0 {
@@ -507,7 +507,11 @@ mod tests {
                 .iter()
                 .all(|track| !track.slot(start_page).ready(start_page))
         );
-        shared.grant_device_time(Duration::from_secs(1));
+        renderer.finish_device_hybrid_callback(512, began - Duration::from_millis(20));
+        assert_eq!(shared.device_grant.load(Ordering::Relaxed) as u32, 0);
+
+        let began = renderer.begin_device_hybrid_callback().unwrap();
+        renderer.finish_device_hybrid_callback(48_000, began);
         control
             .wait_until_ready(frame, MIX_FRAMES, Duration::from_secs(5))
             .unwrap();
@@ -524,6 +528,7 @@ mod tests {
             Err(RenderError::Unsupported { .. })
         ));
         renderer.disable_device_hybrid();
+        renderer.seek(0);
         renderer.process_offline(&mut output).unwrap();
         assert!(output.iter().any(|frame| *frame != [0.0; 2]));
     }

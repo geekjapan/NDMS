@@ -310,7 +310,7 @@ fn selected_patch_proposal_shows_diff_and_preserves_manual_editor() {
     assert!(!app.sees("+    3"));
     assert!(app.panel.assistant_script_context(&app.session).is_none());
 
-    app.click("Review");
+    app.click("Review Original");
     assert!(app.sees("-    3"));
     assert!(app.sees("+    3"));
     assert!(app.sees("AI proposal"));

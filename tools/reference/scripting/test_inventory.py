@@ -44,7 +44,7 @@ class InventoryTest(unittest.TestCase):
         for name in ("add_drum_kit_track", "add_rhythm_kit_track", "load_drum_kit"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertEqual(inventory[name]["requires"], "local run with factory kits")
-        for name in ("draft_user_tool", "draft_tool_patch"):
+        for name in ("draft_user_tool", "draft_tool_patch", "draft_custom_device"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("owner review", inventory[name]["requires"])
             self.assertNotIn(name, advertised)

@@ -207,15 +207,39 @@ pub(crate) fn run(
     image: &Image,
     entry: Entry,
     signal: &mut Signal<'_>,
+    voice: Option<&mut VoiceMemory>,
+    budget: &mut usize,
+) -> Result<(), Error> {
+    run_entry::<false>(machine, image, entry, signal, voice, budget, |_, _| {})
+}
+
+pub(crate) fn run_midi(
+    machine: &mut Machine,
+    image: &Image,
+    entry: Entry,
+    signal: &mut Signal<'_>,
+    budget: &mut usize,
+    send: impl FnMut([f64; 6], bool),
+) -> Result<(), Error> {
+    run_entry::<true>(machine, image, entry, signal, None, budget, send)
+}
+
+fn run_entry<const MIDI: bool>(
+    machine: &mut Machine,
+    image: &Image,
+    entry: Entry,
+    signal: &mut Signal<'_>,
     mut voice: Option<&mut VoiceMemory>,
     budget: &mut usize,
-    mut send: impl FnMut([f64; 6]),
+    mut send: impl FnMut([f64; 6], bool),
 ) -> Result<(), Error> {
     use Op::*;
     *budget = budget
         .checked_sub(entry.cost)
         .ok_or(Error::Limit("runtime instruction budget"))?;
     let r = &mut machine.registers;
+    // Constructors put a literal zero in the ID field. An incoming ID can also equal zero.
+    let mut literal_zero = [false; MAX_REGISTERS];
     let mut pc = entry.start;
     let end = entry.start + entry.length;
     let mut loops = [LoopFrame::default(); MAX_LOOP_DEPTH];
@@ -228,6 +252,9 @@ pub(crate) fn run(
                 depth -= 1;
             } else {
                 r[current.index] += 1.0;
+                if MIDI {
+                    literal_zero[current.index] = false;
+                }
                 pc = current.start;
             }
         }
@@ -348,6 +375,9 @@ pub(crate) fn run(
                 ) {
                     return Err(Error::Fault("invalid intrinsic call"));
                 }
+                if MIDI {
+                    literal_zero[b..b + outputs].fill(false);
+                }
                 None
             }
             Bread => Some(machine.buffers[imm].delay(c, y)),
@@ -365,7 +395,7 @@ pub(crate) fn run(
             Send => {
                 let mut event = [0.0; 6];
                 event.copy_from_slice(&r[a..a + 6]);
-                send(event);
+                send(event, literal_zero[a + 5]);
                 None
             }
             Ldev => Some(signal.event[imm]),
@@ -388,6 +418,13 @@ pub(crate) fn run(
         };
         if let Some(value) = value {
             r[a] = value;
+            if MIDI {
+                literal_zero[a] = match instruction.op {
+                    Ldc => value == 0.0,
+                    Mov => literal_zero[b],
+                    _ => false,
+                };
+            }
         }
         pc += 1;
     }

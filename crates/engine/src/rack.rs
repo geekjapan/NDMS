@@ -919,11 +919,12 @@ impl TrackMidi {
         timeline: &MidiTimeline,
         clock: AutomationClock<'_>,
         start: u64,
-        (frames, track, activity, sampling): (
+        (frames, track, activity, sampling, track_panic): (
             u32,
             usize,
             Option<crate::routing_activity::ActivityBlock<'_>>,
             Sampling,
+            bool,
         ),
         (input, replays): (&mut [MidiEvent], &[crate::LiveMidiEvent]),
         (output, intermediate): (&mut Vec<MidiEvent>, &mut Vec<MidiEvent>),
@@ -970,7 +971,7 @@ impl TrackMidi {
                 let valid = stage.process(
                     (frame, beat, clock.bpm(beat)),
                     (span, track, activity),
-                    (piece, note_limit),
+                    (piece, note_limit, track_panic),
                     (
                         |note| timeline.arrangement_note_length_beats(note),
                         |event| replays.iter().any(|queued| queued.replays_note(event)),
@@ -1037,7 +1038,7 @@ impl MidiStage {
             usize,
             Option<crate::routing_activity::ActivityBlock<'_>>,
         ),
-        (input, note_limit): (&[MidiEvent], usize),
+        (input, note_limit, track_panic): (&[MidiEvent], usize, bool),
         (duration, is_replay): (impl Fn(u64) -> Option<f64>, impl Fn(MidiEvent) -> bool),
         mut emit: impl FnMut(MidiEvent),
     ) -> bool {
@@ -1056,7 +1057,7 @@ impl MidiStage {
                 },
             ),
             Self::Custom(custom) => {
-                let _ = custom.process_midi(
+                let _ = custom.process_midi_with_track_panic(
                     frames as usize,
                     input,
                     ndms_custom::ProcessContext {
@@ -1065,6 +1066,7 @@ impl MidiStage {
                         bpm,
                         playing: true,
                     },
+                    track_panic,
                     emit,
                 );
                 true

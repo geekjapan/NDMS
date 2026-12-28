@@ -508,6 +508,66 @@ fn stopping_the_listener_releases_notes_and_invalidates_unconsumed_pairing_codes
 }
 
 #[test]
+fn background_listener_stop_releases_notes_before_explicit_restart() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let address = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        notes: true,
+        cc: true,
+        ..Default::default()
+    });
+    let track = session.track_id(0).unwrap();
+    let mut client = Socket::open(address);
+    let device = client.pair(&hub);
+    assert!(hub.set_access(device["id"].as_str().unwrap(), Access::Control));
+    client.send(json!({"t":"cc","id":track,"channel":2,"cc":64,"value":127}));
+    client.received();
+    let _code = hub.pairing_code().unwrap();
+    assert!(hub.active_pairing_code().is_some());
+    client.send(json!({"t":"on","p":64}));
+    client.received();
+    let mut events = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert!(events.iter().any(|event| event.action
+        == HostAction::ControlChange {
+            track,
+            channel: 2,
+            cc: 64,
+            value: 127,
+        }));
+    hub.stop_in_background();
+    assert!(hub.address().is_none());
+    events.clear();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert_eq!(events.len(), 2);
+    let note_release = events
+        .iter()
+        .find(|event| matches!(event.action, HostAction::NoteOff { .. }))
+        .unwrap();
+    assert_off(
+        std::slice::from_ref(note_release),
+        device["conn"].as_u64().unwrap(),
+        64,
+    );
+    assert!(events.iter().any(|event| event.action
+        == HostAction::ControlChange {
+            track,
+            channel: 2,
+            cc: 64,
+            value: 0,
+        }));
+    assert!(hub.active_pairing_code().is_none());
+    assert!(hub.active_clients().is_empty());
+    hub.stop();
+    assert_eq!(hub.start(address.port()).unwrap(), address);
+    assert!(hub.active_pairing_code().is_none());
+    assert!(hub.active_clients().is_empty());
+}
+
+#[test]
 fn switching_tracks_releases_the_previous_pedal_once_for_the_last_player() {
     let bundle = Bundle::new();
     fs::write(

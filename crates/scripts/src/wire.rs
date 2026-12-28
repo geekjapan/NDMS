@@ -115,6 +115,8 @@ pub(crate) struct Output {
     pub annotation: Option<crate::VersionAnnotation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<crate::tool_draft::Proposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<crate::HistoryAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.
@@ -1165,6 +1167,8 @@ fn negative_one() -> i64 {
 }
 
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
+    ("undo", &[]),
+    ("redo", &[]),
     ("create_midi_output_role", &["name"]),
     ("rename_midi_output_role", &["role", "name"]),
     ("set_external_midi_role", &["trackId", "role"]),

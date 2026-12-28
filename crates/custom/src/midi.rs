@@ -17,6 +17,7 @@ struct Scheduled {
     frame: u64,
     order: u64,
     event: MidiEvent,
+    pitch_only_release: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +36,7 @@ pub(crate) struct Midi {
     order: u64,
     next_frame: Option<u64>,
     reset: bool,
+    passing_through: bool,
 }
 
 impl Midi {
@@ -48,6 +50,7 @@ impl Midi {
             order: 0,
             next_frame: None,
             reset: false,
+            passing_through: false,
         }
     }
 
@@ -65,7 +68,43 @@ impl Midi {
         }
     }
 
-    fn queue(&mut self, frame: u64, event: MidiEvent) -> Result<(), Error> {
+    fn begin_block(
+        &mut self,
+        start: u64,
+        frames: u64,
+        passing_through: bool,
+        emit: &mut impl FnMut(MidiEvent),
+    ) {
+        if self.reset
+            || self.passing_through != passing_through
+            || self.next_frame.is_some_and(|expected| expected != start)
+        {
+            self.release(emit);
+        }
+        self.passing_through = passing_through;
+        self.next_frame = Some(start.saturating_add(frames));
+    }
+
+    pub(crate) fn pass_through(
+        &mut self,
+        start: u64,
+        frames: usize,
+        input: &[MidiEvent],
+        track_panic: bool,
+        mut emit: impl FnMut(MidiEvent),
+    ) {
+        self.begin_block(start, frames as u64, true, &mut emit);
+        for &event in input {
+            let _ = track_output(&mut self.sounding, event, false, track_panic, &mut emit);
+        }
+    }
+
+    fn queue(
+        &mut self,
+        frame: u64,
+        event: MidiEvent,
+        pitch_only_release: bool,
+    ) -> Result<(), Error> {
         if self.pending.len() == MAX_QUEUED {
             return Err(Error::Limit("queued MIDI events"));
         }
@@ -73,6 +112,7 @@ impl Midi {
             frame,
             order: self.order,
             event,
+            pitch_only_release,
         });
         self.order = self.order.wrapping_add(1);
         Ok(())
@@ -84,6 +124,7 @@ impl Midi {
         input: Option<MidiEvent>,
         automatic: bool,
         record: [f64; 6],
+        pitch_only_release: bool,
     ) -> Result<(), Error> {
         if record[..5].iter().any(|value| !value.is_finite()) {
             return Err(Error::Fault("non-finite MIDI event"));
@@ -129,7 +170,7 @@ impl Midi {
         {
             self.remember(start, frame, input, event)?;
         }
-        self.queue(frame, event)
+        self.queue(frame, event, input.is_none() || pitch_only_release)
     }
 
     fn remember(
@@ -183,11 +224,20 @@ impl Midi {
             ),
             MidiEventKind::AllNotesOff => {
                 let frame = runner.start.saturating_add(u64::from(frame_offset));
-                self.pending.retain(|queued| queued.frame < frame);
-                self.auto_release.clear();
-                return self.queue(frame, event);
+                self.pending.retain(|queued| {
+                    queued.frame < frame || (!runner.track_panic && queued.event.channel != channel)
+                });
+                self.auto_release
+                    .retain(|release| !runner.track_panic && release.output.channel != channel);
+                return self.queue(frame, event, false);
             }
-            _ => return self.queue(runner.start.saturating_add(u64::from(frame_offset)), event),
+            _ => {
+                return self.queue(
+                    runner.start.saturating_add(u64::from(frame_offset)),
+                    event,
+                    false,
+                );
+            }
         };
         if pitch > 127 {
             return Err(Error::Format("MIDI pitch"));
@@ -212,7 +262,7 @@ impl Midi {
             if automatic {
                 self.remember(runner.start, frame, event, event)?;
             }
-            self.queue(frame, event)?;
+            self.queue(frame, event, false)?;
         } else {
             let frame = runner.start.saturating_add(u64::from(frame_offset));
             let mut index = 0;
@@ -227,6 +277,7 @@ impl Midi {
                             frame_offset,
                             ndms_midi::velocity_byte(velocity),
                         ),
+                        false,
                     )?;
                 } else {
                     index += 1;
@@ -245,16 +296,21 @@ impl Midi {
     ) -> Result<(), Error> {
         if let Some(entry) = runner.image.entry(role) {
             let mut result = Ok(());
-            vm::run(
+            vm::run_midi(
                 runner.machine,
                 runner.image,
                 entry,
                 &mut runner.signal,
-                None,
                 &mut runner.budget,
-                |record| {
+                |record, pitch_only_release| {
                     if result.is_ok() {
-                        result = self.queue_record(runner.start, input, automatic, record);
+                        result = self.queue_record(
+                            runner.start,
+                            input,
+                            automatic,
+                            record,
+                            pitch_only_release,
+                        );
                     }
                 },
             )?;
@@ -276,13 +332,11 @@ impl Midi {
             globals,
             step,
             start,
+            track_panic,
         } = timing;
-        if self.reset || self.next_frame.is_some_and(|expected| expected != start) {
-            self.release(&mut emit);
-        }
         let frames = globals[4] as u64;
         let end = start.saturating_add(frames);
-        self.next_frame = Some(end);
+        self.begin_block(start, frames, false, &mut emit);
         machine.snap_smoothing();
         let beat = globals[2];
         let mut runner = Run {
@@ -291,6 +345,7 @@ impl Midi {
             start,
             step,
             beat,
+            track_panic,
             budget: MAX_BLOCK_COST,
             signal: Signal {
                 globals,
@@ -321,34 +376,13 @@ impl Midi {
         for scheduled in &self.pending[..count] {
             let mut event = scheduled.event;
             event.frame_offset = scheduled.frame.saturating_sub(start) as u32;
-            match event.kind {
-                MidiEventKind::NoteOn { .. } => {
-                    if self.staged_sounding.len() == MAX_SOUNDING {
-                        return Err(Error::Limit("sounding MIDI notes"));
-                    }
-                    self.staged_sounding.push(event);
-                }
-                MidiEventKind::NoteOff { velocity, .. } => {
-                    let exact = self
-                        .staged_sounding
-                        .iter()
-                        .position(|note| same_note(*note, event));
-                    let fallback = || {
-                        self.staged_sounding
-                            .iter()
-                            .position(|note| pitch(*note) == pitch(event))
-                    };
-                    if let Some(i) = exact.or_else(fallback) {
-                        let known = self.staged_sounding.remove(i);
-                        event = note_off(known, event.frame_offset, velocity);
-                    } else {
-                        continue;
-                    }
-                }
-                MidiEventKind::AllNotesOff => self.staged_sounding.clear(),
-                _ => {}
-            }
-            self.staged_output.push(event);
+            track_output(
+                &mut self.staged_sounding,
+                event,
+                scheduled.pitch_only_release,
+                track_panic,
+                |event| self.staged_output.push(event),
+            )?;
         }
         std::mem::swap(&mut self.sounding, &mut self.staged_sounding);
         for event in self.staged_output.drain(..) {
@@ -363,6 +397,7 @@ pub(crate) struct Timing {
     pub(crate) globals: [f64; 5],
     pub(crate) step: f64,
     pub(crate) start: u64,
+    pub(crate) track_panic: bool,
 }
 
 struct Run<'a> {
@@ -371,8 +406,62 @@ struct Run<'a> {
     start: u64,
     beat: f64,
     step: f64,
+    track_panic: bool,
     budget: usize,
     signal: Signal<'a>,
+}
+
+fn track_output(
+    sounding: &mut Vec<MidiEvent>,
+    event: MidiEvent,
+    pitch_only_release: bool,
+    track_panic: bool,
+    mut emit: impl FnMut(MidiEvent),
+) -> Result<(), Error> {
+    match event.kind {
+        MidiEventKind::NoteOn {
+            pitch, velocity, ..
+        } if velocity > 0.0 => {
+            if pitch > 127 || !velocity.is_finite() {
+                return Ok(());
+            }
+            if sounding.len() == MAX_SOUNDING {
+                return Err(Error::Limit("sounding MIDI notes"));
+            }
+            sounding.push(event);
+        }
+        MidiEventKind::NoteOff { .. } | MidiEventKind::NoteOn { velocity: 0.0, .. } => {
+            let found = sounding
+                .iter()
+                .position(|note| same_note(*note, event))
+                .or_else(|| {
+                    if pitch_only_release {
+                        sounding
+                            .iter()
+                            .position(|note| pitch(*note) == pitch(event))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(index) = found {
+                let velocity = match event.kind {
+                    MidiEventKind::NoteOff { velocity, .. } => velocity,
+                    _ => 0,
+                };
+                emit(note_off(
+                    sounding.remove(index),
+                    event.frame_offset,
+                    velocity,
+                ));
+            }
+            return Ok(());
+        }
+        MidiEventKind::AllNotesOff if track_panic => sounding.clear(),
+        MidiEventKind::AllNotesOff => sounding.retain(|note| note.channel != event.channel),
+        _ => {}
+    }
+    emit(event);
+    Ok(())
 }
 
 fn note_off(note: MidiEvent, frame_offset: u32, velocity: u8) -> MidiEvent {

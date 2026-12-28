@@ -248,6 +248,7 @@ enum Modal {
         question: &'static str,
     },
     FlattenTrack(ndms_session::Stamp, TrackId),
+    LegacyFreeze(freeze::LegacyConfirmation),
     Help(workspace_ui::help::Dialog),
     Changes(Transition),
     Export(workspace_ui::ExportForm),
@@ -288,6 +289,7 @@ enum Action {
     CancelExport,
     TrackFreeze(ndms_session::Stamp, freeze::Edit, Vec<TrackId>),
     ConfirmFlatten(ndms_session::Stamp, TrackId),
+    ConfirmLegacyFreeze(freeze::LegacyConfirmation),
     CancelFreeze,
     ForgetCustomApprovals,
     OpenMcp,
@@ -852,6 +854,7 @@ impl Desktop {
                 Modal::Changes(_)
                     | Modal::TrashBrowserProject(_)
                     | Modal::FlattenTrack(..)
+                    | Modal::LegacyFreeze(_)
                     | Modal::Export(_)
                     | Modal::ExportFailed { .. }
                     | Modal::ExportBeforeTransition(_)
@@ -1811,26 +1814,35 @@ impl Desktop {
             .then(|| RoutingEdit::before(&workspace.session));
         match edit(&mut workspace.session) {
             Ok(stamp) if stamp != previous => {
-                let change = match routing {
-                    Some(before) if before.presentation_only(&workspace.session) => {
-                        GraphChange::Presentation
-                    }
-                    Some(before)
-                        if (self.playback.playing || route_while_stopped)
-                            && before.matches(&workspace.session) =>
-                    {
-                        GraphChange::Routing
-                    }
-                    Some(_) if !self.playback.playing => GraphChange::Replace,
-                    Some(before) => before
-                        .resized_session_slot(&workspace.session)
-                        .map_or(GraphChange::Replace, GraphChange::SessionSlotLength),
-                    None => GraphChange::Replace,
-                };
+                let change = Self::classify_edit(
+                    routing,
+                    &workspace.session,
+                    self.playback.playing,
+                    route_while_stopped,
+                );
                 self.revision_changed_for_graph(ctx, change);
             }
             Ok(_) => {}
             Err(error) => self.error("Could not edit project", error),
+        }
+    }
+
+    fn classify_edit(
+        routing: Option<RoutingEdit>,
+        session: &ProjectSession,
+        playing: bool,
+        route_while_stopped: bool,
+    ) -> GraphChange {
+        match routing {
+            Some(before) if before.presentation_only(session) => GraphChange::Presentation,
+            Some(before) if (playing || route_while_stopped) && before.matches(session) => {
+                GraphChange::Routing
+            }
+            Some(_) if !playing => GraphChange::Replace,
+            Some(before) => before
+                .resized_session_slot(session)
+                .map_or(GraphChange::Replace, GraphChange::SessionSlotLength),
+            None => GraphChange::Replace,
         }
     }
 
@@ -2842,9 +2854,12 @@ impl Desktop {
                 }
             }
             Action::TrackFreeze(stamp, edit, tracks) => {
-                self.edit_track_freeze(ctx, stamp, edit, tracks);
+                self.edit_track_freeze(ctx, stamp, edit, tracks, None);
             }
             Action::ConfirmFlatten(stamp, track) => self.confirm_flatten(ctx, stamp, track),
+            Action::ConfirmLegacyFreeze(confirmation) => {
+                self.confirm_legacy_freeze(ctx, confirmation)
+            }
             Action::CancelFreeze => self.cancel_freeze(),
             Action::CancelExport => {
                 if self.after_export.is_none() {
@@ -3168,18 +3183,29 @@ impl Desktop {
             }
             Action::Script(action) => {
                 use ndms_scripts::ScriptSessionSelection;
-                let annotation_allowed = self.scripts_visible
+                let confirmation_allowed = self.scripts_visible
                     && !self.recording.busy()
                     && self.pending_project_save.is_none()
                     && self.modal.is_none()
                     && self.export.is_none()
                     && !self.exit_approved;
+                let confirming_history = self.scripts.confirming_history(&action);
+                if confirming_history {
+                    if !confirmation_allowed
+                        || self.parameter_recording_pending()
+                        || self.strata_busy()
+                    {
+                        self.scripts.discard_history();
+                        return;
+                    }
+                    self.assistant.cancel_turn();
+                }
                 if let Some(workspace) = &mut self.workspace
                     && let Some(applied) = self.scripts.resolve_annotation(
                         &action,
                         &mut workspace.session,
                         ctx,
-                        annotation_allowed,
+                        confirmation_allowed,
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         workspace.working_copy.as_mut(),
                     )
@@ -3215,6 +3241,8 @@ impl Desktop {
                         return;
                     }
                     let track = workspace.selected_track();
+                    let before = (confirming_history && self.playback.has_graph())
+                        .then(|| RoutingEdit::before(&workspace.session));
                     if self.scripts.dispatch_local(
                         action,
                         &mut workspace.session,
@@ -3252,7 +3280,13 @@ impl Desktop {
                             )
                         },
                     ) {
-                        self.revision_changed(ctx);
+                        let change = Self::classify_edit(
+                            before,
+                            &workspace.session,
+                            self.playback.playing,
+                            false,
+                        );
+                        self.revision_changed_for_graph(ctx, change);
                     }
                 }
             }
@@ -3858,6 +3892,7 @@ impl Desktop {
             },
             self.playback.listener_session_clock(),
             self.mcp.server.as_ref(),
+            &mut self.device_editor,
         );
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);
@@ -3894,6 +3929,7 @@ impl Desktop {
     }
 
     fn tick_remote(&mut self, ctx: &Context, draining: bool) {
+        let draining = draining || self.remote.poll_network();
         if !draining && !self.remote.running() {
             return;
         }
@@ -4459,7 +4495,6 @@ impl Desktop {
         self.app_menu_shortcut(ctx);
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
-        let prior_actions = actions.len();
         let grid_target = self.grid_target(ctx);
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
@@ -4484,9 +4519,17 @@ impl Desktop {
                 .workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.arrangement.headers_focused(ctx));
-        if self.scripts_visible && !self.show_welcome && !popup_open && text_active.is_none() {
-            self.scripts.patch_graph_history_shortcuts(ctx);
+        if self.scripts_visible && !self.show_welcome && !popup_open {
+            if text_active.is_none() {
+                self.scripts.patch_graph_history_shortcuts(ctx);
+            } else if let Some(workspace) = &self.workspace
+                && let Some(action) = self.scripts.source_shortcut(ctx, &workspace.session)
+            {
+                actions.push(Action::Script(action));
+            }
         }
+        // Only global commands surrender editor focus.
+        let prior_actions = actions.len();
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),

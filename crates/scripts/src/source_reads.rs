@@ -119,6 +119,31 @@ impl SourceSnapshot {
             .is_some_and(|item| item.id == id && item.patch == patch && !item.has_draft)
     }
 
+    pub(crate) fn device_draft_target(
+        &self,
+        project: &crate::ProjectView,
+        track: u32,
+        slot: usize,
+    ) -> bool {
+        project
+            .tracks
+            .iter()
+            .find(|row| row.id == track)
+            .and_then(|row| row.audio_devices.0.as_ref()?.get(slot))
+            .is_some_and(|device| {
+                custom_audio(device)
+                    && self
+                        .devices
+                        .iter()
+                        .any(|grant| Some(grant.device) == device.id && grant.source.is_some())
+            })
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn has_device_source(&self) -> bool {
+        self.devices.iter().any(|device| device.source.is_some())
+    }
+
     fn valid(&self) -> bool {
         self.tool.as_ref().is_none_or(SharedUserToolSource::valid)
             && self.insert.as_ref().is_none_or(|state| {

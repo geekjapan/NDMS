@@ -155,7 +155,14 @@ fn approved_param_watch_tracks_audio_slots_and_drops_stale_results() {
     assert_eq!(session.document().manifest()["transport"]["bpm"], 113.5);
 
     set(&mut session, device, 0, 9.0);
-    panel.poll_with_transport(&mut session, &ctx, ScriptTransport::default(), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        ScriptTransport::default(),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.pending.is_some());
     edit(&mut session, Command::RemoveDevice { device });
     assert!(tick(&mut panel, &mut session, &ctx).is_empty());

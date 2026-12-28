@@ -132,7 +132,7 @@ fn reopening_an_externally_edited_copy_revokes_original_approval_and_pending_run
     assert!(app.save_to(&ctx, &copy, false));
     open(&mut app, &ctx, original);
 
-    press(&mut app, &ctx, "Review");
+    press(&mut app, &ctx, "Review Synthetic");
     press(&mut app, &ctx, "Approve these bytes");
     finish(&mut app, &ctx);
     press(&mut app, &ctx, "Run script");
@@ -166,7 +166,7 @@ fn reopening_an_externally_edited_copy_revokes_original_approval_and_pending_run
         &ctx,
     );
     assert!(matches!(&app.scripts.feedback, Some(Err(error)) if error.contains("project changed")));
-    press(&mut app, &ctx, "Review");
+    press(&mut app, &ctx, "Review Synthetic");
     let edited = &app.scripts.review.as_ref().unwrap().bundle;
     assert_eq!(edited.source(), EXTERNAL_EDIT);
     assert_ne!(edited.fingerprint(), original_fingerprint);
@@ -213,7 +213,7 @@ fn imported_nota_v1_javascript_matches_the_embedded_tool_only_after_fresh_approv
             .any(|(_, node)| node.label() == Some("Import .notatool…"))
     );
 
-    press(&mut app, &ctx, "Review");
+    press(&mut app, &ctx, "Review Synthetic");
     press(&mut app, &ctx, "Approve these bytes");
     finish(&mut app, &ctx);
     press(&mut app, &ctx, "Run script");

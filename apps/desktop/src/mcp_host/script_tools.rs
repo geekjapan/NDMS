@@ -28,7 +28,14 @@ pub(super) fn stage(
             source,
             request,
         } => devices
-            .stage_mcp_device_draft(session, *track, *slot, source, request)
+            .stage_device_draft(
+                session,
+                *track,
+                *slot,
+                source,
+                request,
+                crate::scripting::DraftOrigin::Mcp,
+            )
             .map(|()| HostOutcome::DeviceDrafted),
     };
     result.unwrap_or_else(rejected)

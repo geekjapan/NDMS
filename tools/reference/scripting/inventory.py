@@ -103,7 +103,9 @@ def ndms_api(root):
             ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) "
             ".chain(can_annotate.then_some(&annotation)) .chain(drafts) .collect()",
             "let can_draft = tool_id.is_none() && state.borrow().local_run && state.borrow().project.draft_id.is_some();",
-            "let drafts = if can_draft { crate::tool_draft::OPERATIONS } else { &[] };",
+            "let can_draft_device = can_draft && source_snapshot .as_ref() .is_some_and(|view| view.has_device_source());",
+            'can_draft && (*op != "draft_custom_device" || can_draft_device)',
+            '|| (!can_draft_device && name == "draft_custom_device")',
             "return stage_tool_draft( ctx, &mut state, can_draft, sources.as_deref(), &operation, &arguments, );",
             "|| (!can_draft && crate::tool_draft::OPERATIONS .iter() .any(|(op, _)| *op == name))",
             "let annotation = crate::project_history::ANNOTATE_OPERATION;",
@@ -230,6 +232,8 @@ def ndms_api(root):
     for name in drafts:
         entries[name].update(source="crates/scripts/src/tool_draft.rs",
                              requires="standalone local change tool with owner review before saving")
+    entries["draft_custom_device"]["requires"] = (
+        "standalone local change tool, shared Custom audio insert and owner review before applying")
     entries["annotate_version"].update(
         source="crates/scripts/src/project_history.rs",
         requires="explicit saved-project JavaScript run and owner confirmation of one standalone history annotation",

@@ -47,9 +47,28 @@ fn finish(ui: &mut Harness) {
     });
 }
 
+fn header<'a>(frame: &'a FullOutput, name: &str) -> &'a egui::accesskit::Node {
+    let divider = row(frame, "Arrangement header width").center().x;
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some(name)
+                && node
+                    .bounds()
+                    .is_some_and(|rect| rect.x1 < f64::from(divider))
+        })
+        .map(|(_, node)| node)
+        .unwrap_or_else(|| panic!("missing header {name:?}"))
+}
+
 fn menu(ui: &mut Harness, track: &str) -> FullOutput {
     let frame = ui.frame(vec![]);
-    let pos = title(row(&frame, track));
+    let pos = bounds(header(&frame, track)).center();
     for pressed in [true, false] {
         ui.frame(vec![
             Event::PointerMoved(pos),
@@ -76,6 +95,301 @@ fn has_control(ui: &FullOutput, text: &str) -> bool {
         .nodes
         .iter()
         .any(|(_, node)| node.label() == Some(text))
+}
+
+#[test]
+fn f1933_live_freeze_headers_follow_both_members_through_menu_and_undo() {
+    use egui::accesskit::Toggled;
+
+    let mut ui = arrangement();
+    let before = manifest(&ui).clone();
+    let source = "First";
+    let bounce = "First (frozen)";
+    let initial = menu(&mut ui, source);
+    assert_eq!(
+        control(&initial, "Live freeze").1.toggled(),
+        Some(Toggled::False)
+    );
+    choose(&mut ui, &initial, "Live freeze");
+    assert!(ui.app.freeze.is_some());
+    finish(&mut ui);
+    let frozen = manifest(&ui).clone();
+
+    let check = |frame: &FullOutput, source_state: &str, bounce_state: &str| {
+        for (name, state) in [(source, source_state), (bounce, bounce_state)] {
+            let node = header(frame, name);
+            assert_eq!(
+                node.description(),
+                Some(format!("Live freeze · {state}").as_str())
+            );
+        }
+    };
+    let frame = ui.frame(vec![]);
+    check(&frame, "Source asleep", "Bounce active");
+    for (name, status) in [(source, "Source asleep"), (bounce, "Bounce active")] {
+        assert!(
+            paints_text(&frame, status, bounds(header(&frame, name))),
+            "{name}"
+        );
+    }
+
+    let grip = row(&frame, "Arrangement header width").center();
+    let narrower = grip - vec2(60.0, 0.0);
+    press(&mut ui, grip);
+    ui.frame(vec![Event::PointerMoved(narrower)]);
+    ui.frame(vec![pointer(narrower, false)]);
+
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    let tracks = [
+        workspace.session.track_id(0).unwrap(),
+        workspace.session.track_id(1).unwrap(),
+    ];
+    assert!(workspace.arrangement.sizing.set_heights(&tracks, 30.0));
+    let frame = ui.frame(vec![]);
+    check(&frame, "Source asleep", "Bounce active");
+    let source_row = bounds(header(&frame, source));
+    let bounce_row = bounds(header(&frame, bounce));
+    assert_eq!(source_row.height(), 30.0);
+    assert!(source_row.width() <= 71.0);
+    assert!(paints(&frame, |shape, clip| {
+        matches!(shape, Shape::Rect(link)
+            if (4.0..7.0).contains(&link.rect.width())
+                && source_row.intersect(clip).contains_rect(link.rect))
+    }));
+    assert!(paints(&frame, |shape, clip| {
+        matches!(shape, Shape::LineSegment { points: [start, end], .. }
+            if start.x == end.x && (8.0..12.0).contains(&(end.y - start.y))
+                && bounce_row.intersect(clip).contains(*start)
+                && bounce_row.intersect(clip).contains(*end))
+    }));
+
+    let linked = menu(&mut ui, bounce);
+    assert_eq!(
+        control(&linked, "Live freeze").1.toggled(),
+        Some(Toggled::True)
+    );
+    assert!(has_control(&linked, "Flatten"));
+    choose(&mut ui, &linked, "Edit source");
+    check(&ui.frame(vec![]), "Editing source", "Bounce on hold");
+    let editing = manifest(&ui).clone();
+    ready(&mut ui);
+    let source_menu = menu(&mut ui, source);
+    assert_eq!(
+        control(&source_menu, "Live freeze").1.toggled(),
+        Some(Toggled::True)
+    );
+    assert!(has_control(&source_menu, "Discard"));
+    assert!(!has_control(&source_menu, "Edit source"));
+    choose(&mut ui, &source_menu, "Done (re-freeze)");
+    assert!(ui.app.freeze.is_some());
+    finish(&mut ui);
+    check(&ui.frame(vec![]), "Source asleep", "Bounce active");
+
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(manifest(&ui), &editing);
+    check(&ui.frame(vec![]), "Editing source", "Bounce on hold");
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(manifest(&ui), &frozen);
+    check(&ui.frame(vec![]), "Source asleep", "Bounce active");
+
+    let linked = menu(&mut ui, bounce);
+    choose(&mut ui, &linked, "Live freeze");
+    let mut unfrozen = before;
+    for key in ["armed", "mute", "solo"] {
+        unfrozen["tracks"][0][key] = json!(false);
+    }
+    assert_eq!(manifest(&ui), &unfrozen);
+    let frame = ui.frame(vec![]);
+    assert_eq!(header(&frame, source).description(), None);
+    assert!(!has_control(&frame, bounce));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    check(&ui.frame(vec![]), "Source asleep", "Bounce active");
+    ui.app.settings.current.language = crate::settings::Language::Japanese;
+    assert_eq!(
+        header(&ui.frame(vec![]), bounce).description(),
+        Some("ライブフリーズ · フリーズ音声が有効")
+    );
+}
+
+#[test]
+fn f1933_legacy_freeze_confirms_named_targets_and_rejects_stale_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("Legacy.nota");
+    let sample = "samples/00000000000000000000000000000001.wav";
+    std::fs::create_dir_all(bundle.join("samples")).unwrap();
+    let wav = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, 0.125]; 480],
+        }),
+        2,
+    )
+    .unwrap();
+    std::fs::copy(wav.path(), bundle.join(sample)).unwrap();
+    let document = json!({
+        "formatVersion": 39,
+        "tracks": [
+            {"type":0, "name":"Intro"},
+            {"type":1, "name":"Lead", "mute":true, "instrument":{"kind":0}, "midiClips":[
+                {"startBeat":0, "lengthBeats":1, "notes":[{"pitch":60,"start":0,"length":1}]}
+            ]},
+            {"type":0, "name":"Lead (frozen)", "audioClips":[
+                {"sample":sample,"startBeat":0,"active":true,"lengthFrames":480}
+            ]}
+        ]
+    });
+    std::fs::write(
+        bundle.join("project.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join(ndms_project::FREEZE_LINKS_SIDECAR),
+        br#"[{"Source":1,"Frozen":2,"Revision":7}]"#,
+    )
+    .unwrap();
+
+    let mut ui = project(json!([]));
+    ui.app.workspace = Some(Workspace::new(
+        ProjectDocument::open(&bundle).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    ready(&mut ui);
+    let original = manifest(&ui).clone();
+    assert_eq!(
+        original["tracks"][1][ndms_project::LEGACY_FREEZE_REVISION],
+        7
+    );
+    let dialog = |ui: &mut Harness| {
+        ui.frame(vec![]);
+        ui.frame(vec![])
+    };
+    let labels = |frame: &FullOutput, expected: &[&str]| {
+        let nodes = &frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        for label in expected {
+            assert!(
+                nodes.iter().any(|(_, node)| node.value() == Some(label)),
+                "missing {label:?}"
+            );
+        }
+    };
+    let source = "Lead";
+    let bounce = "Lead (frozen)";
+    let pair = [
+        "Source track · 2 · Lead",
+        "Bounced track · 3 · Lead (frozen)",
+    ];
+
+    let unlink = menu(&mut ui, bounce);
+    choose(&mut ui, &unlink, "Live freeze");
+    let confirmation = dialog(&mut ui);
+    labels(&confirmation, &pair);
+    labels(
+        &confirmation,
+        &["Delete the bounced track and reactivate the source track."],
+    );
+    choose(&mut ui, &confirmation, "Cancel");
+    assert!(ui.app.modal.is_none(), "cancel closes the confirmation");
+    assert_eq!(manifest(&ui), &original);
+
+    let unlink = menu(&mut ui, source);
+    assert!(
+        has_control(&unlink, "Live freeze"),
+        "source menu after cancelling"
+    );
+    choose(&mut ui, &unlink, "Live freeze");
+    let session = &mut ui.app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Intro edited".into(),
+            }],
+        )
+        .unwrap();
+    ui.app.revision_changed(&ui.ctx);
+    let changed = manifest(&ui).clone();
+    let confirmation = dialog(&mut ui);
+    labels(&confirmation, &pair);
+    choose(&mut ui, &confirmation, "Delete bounced track");
+    assert_eq!(manifest(&ui), &changed);
+    assert_eq!(
+        ui.app.notice.as_ref().unwrap().message,
+        "The project changed before the freeze edit."
+    );
+
+    let linked = menu(&mut ui, bounce);
+    choose(&mut ui, &linked, "Edit source");
+    ready(&mut ui);
+    let editing = manifest(&ui).clone();
+    for confirm in ["Cancel", "Replace bounced audio"] {
+        let done = menu(&mut ui, source);
+        choose(&mut ui, &done, "Done (re-freeze)");
+        assert!(ui.app.freeze.is_none());
+        let confirmation = dialog(&mut ui);
+        labels(&confirmation, &pair);
+        labels(
+            &confirmation,
+            &[
+                "Replace all audio clips on the bounced track with a new render of the source track.",
+            ],
+        );
+        choose(&mut ui, &confirmation, confirm);
+        assert_eq!(manifest(&ui), &editing);
+    }
+    assert!(ui.app.freeze.is_some());
+    finish(&mut ui);
+    let refrozen = manifest(&ui).clone();
+    assert_ne!(refrozen["tracks"][2]["audioClips"][0]["sample"], sample);
+    assert_eq!(
+        refrozen["tracks"][1][ndms_project::LEGACY_FREEZE_REVISION],
+        8
+    );
+
+    let linked = menu(&mut ui, bounce);
+    choose(&mut ui, &linked, "Flatten");
+    let confirmation = dialog(&mut ui);
+    labels(&confirmation, &pair);
+    labels(
+        &confirmation,
+        &["Delete the source track and keep the bounced audio."],
+    );
+    choose(&mut ui, &confirmation, "Confirm flatten");
+    assert_eq!(manifest(&ui)["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        manifest(&ui)["tracks"][1]["audioClips"][0]["sample"],
+        refrozen["tracks"][2]["audioClips"][0]["sample"]
+    );
+    assert!(manifest(&ui)["tracks"][1]["instrument"].is_null());
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(manifest(&ui), &refrozen);
+
+    ui.screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 600.0));
+    ui.app.settings.current.language = crate::settings::Language::Japanese;
+    let unlink = menu(&mut ui, bounce);
+    choose(&mut ui, &unlink, "ライブフリーズ");
+    let confirmation = dialog(&mut ui);
+    labels(
+        &confirmation,
+        &[
+            "フリーズ元トラック · 2 · Lead",
+            "フリーズ音声トラック · 3 · Lead (frozen)",
+        ],
+    );
+    choose(&mut ui, &confirmation, "フリーズ音声トラックを削除");
+    let tracks = manifest(&ui)["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[1]["name"], source);
+    assert!(!tracks[1]["instrument"].is_null());
+    assert_ne!(tracks[1]["mute"], true);
 }
 
 #[test]

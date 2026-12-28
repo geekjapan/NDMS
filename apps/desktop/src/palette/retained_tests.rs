@@ -352,7 +352,7 @@ fn reviewed_destructive_palette_tool_still_requires_confirmation() {
     app.apply(actions);
     assert_eq!(app.session().stamp(), stamp);
     let confirmation = app.desktop.scripts.confirmation.as_ref().unwrap().id;
-    app.intent(Intent::ResolveDestroy {
+    app.intent(Intent::ResolveEdits {
         id: confirmation,
         confirm: true,
     });

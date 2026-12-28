@@ -32,8 +32,8 @@ mod process;
 pub use process::windows::serve_windows_worker;
 mod project_history;
 mod tool_draft;
-pub use project_history::VersionAnnotation;
-pub use tool_draft::{DraftContent, ToolDraft};
+pub use project_history::{HistoryAction, VersionAnnotation};
+pub use tool_draft::{DraftContent, EditorDraft, ToolDraft};
 mod project_view;
 mod rack;
 mod rack_grouping;
@@ -886,6 +886,7 @@ impl ScriptHost {
                     shared_versions: None,
                     can_annotate_versions: false,
                     draft_id: None,
+                    history_actions: None,
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -983,6 +984,34 @@ impl ScriptHost {
                 "version annotation must be the only edit in a run",
             ));
         }
+        let history = if let Some(action) = output.history {
+            let offered =
+                run.request
+                    .project
+                    .history_actions
+                    .as_ref()
+                    .ok_or(ScriptError::Input(
+                        "history actions were not enabled for this run",
+                    ))?;
+            if !matches!(run.request.mode, RunMode::Run)
+                || run.request.project.can_annotate_versions
+                || !matches!(
+                    output.declaration.as_ref().map(|tool| tool.can),
+                    Some(ToolAccess::Change | ToolAccess::Destroy)
+                )
+                || !output.edits.is_empty()
+                || output.annotation.is_some()
+                || output.draft.is_some()
+                || !output.granted_edits.is_empty()
+            {
+                return Err(ScriptError::Input(
+                    "undo or redo must be the only action in a direct change run",
+                ));
+            }
+            Some((action, offered.contains(&action)))
+        } else {
+            None
+        };
         let draft = if let Some(draft) = output.draft {
             if !matches!(run.request.mode, RunMode::Run)
                 || run.request.project.can_annotate_versions
@@ -998,7 +1027,7 @@ impl ScriptHost {
                     "a draft must be the only edit in a direct change run",
                 ));
             }
-            let draft = draft.check(&run.request.project, self, cancel)?;
+            let draft = draft.check(&run, self, cancel)?;
             check()?;
             Some(draft)
         } else {
@@ -1578,6 +1607,7 @@ impl ScriptHost {
             cancel: cancel.clone(),
             declaration: output.declaration,
             annotation: output.annotation,
+            history,
             draft,
             listeners: output.listeners,
             stop_mode: output.stop_mode,
@@ -1640,6 +1670,16 @@ impl ScriptHost {
             Some(transport),
             CommitKind::Confirmed,
         )
+    }
+
+    /// Apply exactly the history step confirmed by the project owner.
+    pub fn commit_history_action(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(session, staged, cancel, None, CommitKind::History)
     }
 
     /// Apply a standalone version annotation after the owner confirms the staged request.
@@ -1721,6 +1761,9 @@ impl ScriptHost {
         transport: Option<ScriptTransport>,
         kind: CommitKind<'_>,
     ) -> Result<RunResult, ScriptError> {
+        if staged.history.is_some() != matches!(kind, CommitKind::History) {
+            return Err(ScriptError::Input("confirm this run's undo or redo first"));
+        }
         self.verify_staged(&staged, cancel)?;
         let mut staged = staged;
         project_history::check(staged.version_publication.as_deref())?;
@@ -1783,6 +1826,19 @@ impl ScriptHost {
         live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        if let Some((action, available)) = staged.history {
+            if staged.stamp != session.stamp() || available != action.available(session) {
+                return Err(ScriptError::Input(
+                    "project history changed before confirmation",
+                ));
+            }
+            let stamp = match (available, action) {
+                (false, _) => session.stamp(),
+                (true, HistoryAction::Undo) => session.undo(staged.stamp)?,
+                (true, HistoryAction::Redo) => session.redo(staged.stamp)?,
+            };
+            return Ok(staged.into_result(stamp));
+        }
         if let CommitKind::Annotate(write) = kind {
             project_history::check(staged.version_publication.as_deref())?;
             if staged.stamp != session.stamp() {
@@ -1829,6 +1885,7 @@ impl ScriptHost {
 enum CommitKind<'a> {
     Regular,
     Confirmed,
+    History,
     Annotate(&'a mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>),
     Controller(Option<Stamp>),
 }
@@ -2038,7 +2095,8 @@ pub struct StagedRun {
     cancel: Cancellation,
     declaration: Option<ToolDeclaration>,
     annotation: Option<VersionAnnotation>,
-    draft: Option<ToolDraft>,
+    history: Option<(HistoryAction, bool)>,
+    draft: Option<EditorDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
     stamp: Stamp,
@@ -2051,6 +2109,10 @@ pub struct StagedRun {
 impl StagedRun {
     pub fn declaration(&self) -> Option<&ToolDeclaration> {
         self.declaration.as_ref()
+    }
+
+    pub fn history_action(&self) -> Option<(HistoryAction, bool)> {
+        self.history
     }
 
     pub fn version_annotation(&self) -> Option<&VersionAnnotation> {
@@ -2076,7 +2138,7 @@ impl StagedRun {
 pub struct RunResult {
     pub stamp: Stamp,
     pub fingerprint: Fingerprint,
-    pub draft: Option<ToolDraft>,
+    pub draft: Option<EditorDraft>,
     pub result: Value,
     pub log: Vec<String>,
 }

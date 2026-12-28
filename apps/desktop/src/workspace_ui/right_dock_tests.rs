@@ -63,6 +63,10 @@ impl Offscreen {
             },
         );
         for action in actions {
+            assert!(
+                !matches!(action, Action::Save | Action::SaveAs { .. }),
+                "offscreen input must not open the project save dialog"
+            );
             self.app.dispatch(action, &self.ctx);
         }
         output
@@ -402,6 +406,193 @@ fn f2310_dock_split_drags_resets_and_closes_independently() {
     view.activate("View");
     view.activate_role("Scripts", Some(Role::CheckBox));
     assert!(view.app.scripts_visible);
+}
+
+fn put_script(view: &mut Offscreen, id: &str, name: &str, source: &str) {
+    let session = &mut view.app.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::PutScript {
+                asset: ndms_session::ScriptAsset {
+                    id: id.into(),
+                    kind: ndms_session::ScriptAssetKind::Script,
+                    name: name.into(),
+                    source: source.into(),
+                    version: 1,
+                    enabled: true,
+                    author: None,
+                    description: None,
+                },
+            }],
+        )
+        .unwrap();
+}
+
+fn focus_script_source(view: &mut Offscreen, source: &str) {
+    let bounds = view
+        .frame(Vec::new())
+        .into_iter()
+        .find_map(|(_, node)| {
+            (node.role() == Role::MultilineTextInput && node.value() == Some(source))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("source of the selected script");
+    let pos = pos2(bounds.x0 as f32 + 32.0, bounds.y0 as f32 + 10.0);
+    view.frame(vec![Event::PointerMoved(pos), pointer(pos, true)]);
+    view.frame(vec![pointer(pos, false)]);
+    assert!(crate::focused_text(&view.ctx).is_some());
+}
+
+fn script_key(key: Key, modifiers: Modifiers) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        })
+        .collect()
+}
+
+#[test]
+fn f2310_view_title_and_editor_shortcut_save_selected_source() {
+    let mut view = Offscreen::new(vec2(1440.0, 1080.0));
+    const ORIGINAL: &str = "// original source";
+    const EDITED: &str = "// saved with the source shortcut";
+    put_script(
+        &mut view,
+        "e4f57ba0-32bd-4da2-8a21-1172add2d159",
+        "Synthetic",
+        ORIGINAL,
+    );
+    view.activate("View");
+    view.activate_role("Scripts", Some(Role::CheckBox));
+    assert!(view.app.scripts_visible);
+    view.activate("Scripts");
+    assert!(!view.app.scripts_visible);
+    view.activate("Scripts");
+    view.activate("Review Synthetic");
+    focus_script_source(&mut view, ORIGINAL);
+    view.activate("Edit");
+    focus_script_source(&mut view, ORIGINAL);
+    let mut edit = script_key(Key::A, Modifiers::COMMAND);
+    edit.push(Event::Text(EDITED.into()));
+    view.frame(edit);
+    let saved = |view: &Offscreen| {
+        let session = &view.app.workspace.as_ref().unwrap().session;
+        ndms_scripts::review_session_script(session, 0)
+            .unwrap()
+            .source()
+            .to_owned()
+    };
+    assert_eq!(saved(&view), ORIGINAL);
+    view.frame(script_key(Key::S, Modifiers::COMMAND));
+    assert_eq!(saved(&view), EDITED);
+    assert!(view.app.modal.is_none());
+
+    let scratch = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let library = scratch.path().join("scripting/library");
+    std::fs::create_dir_all(&library).unwrap();
+    let id = "870ad9d9-f3a2-4d98-9431-af638691afe5";
+    let metadata = serde_json::json!({"id": id, "name": "Library script", "kind": "script"});
+    std::fs::write(
+        library.join(format!("{id}.tool.json")),
+        metadata.to_string(),
+    )
+    .unwrap();
+    std::fs::write(library.join(format!("{id}.js")), "// library source").unwrap();
+    view.app.scripts = ScriptPanel::with_state_root(Some(scratch.path()));
+    view.activate("Open script library");
+    view.activate("Review library tool");
+    focus_script_source(&mut view, "// library source");
+    assert_eq!(saved(&view), EDITED);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2310_selected_script_shortcut_runs_stops_and_shows_worker_console() {
+    let mut view = Offscreen::new(vec2(1440.0, 1080.0));
+    const SOURCE: &str = r#"log("selected script output");"#;
+    put_script(
+        &mut view,
+        "6def310d-39bb-4e8d-8ad0-6cb8ccfe9c8b",
+        "Other",
+        r#"log("other script output");"#,
+    );
+    put_script(
+        &mut view,
+        "e4f57ba0-32bd-4da2-8a21-1172add2d159",
+        "Selected",
+        SOURCE,
+    );
+    view.activate("Scripts");
+    view.activate("Review Other");
+    view.activate("Review Selected");
+    focus_script_source(&mut view, SOURCE);
+    view.frame(script_key(Key::Enter, Modifiers::CTRL));
+    assert!(
+        !view
+            .frame(Vec::new())
+            .iter()
+            .any(|(_, node)| node.label() == Some("Stop script"))
+    );
+    view.activate("Approve these bytes");
+    wait_for_script_label(&mut view, "Run script");
+    focus_script_source(&mut view, SOURCE);
+    view.frame(script_key(Key::Enter, Modifiers::CTRL));
+    assert!(
+        view.frame(Vec::new())
+            .iter()
+            .any(|(_, node)| node.label() == Some("Stop script"))
+    );
+    view.frame(script_key(Key::Enter, Modifiers::CTRL));
+    assert!(
+        view.frame(Vec::new())
+            .iter()
+            .any(|(_, node)| node.role() == Role::Label && node.value() == Some("Stopping…"))
+    );
+    wait_for_script_label(&mut view, "cancelled");
+    focus_script_source(&mut view, SOURCE);
+    view.frame(script_key(Key::Enter, Modifiers::COMMAND));
+    wait_for_script_label(&mut view, "selected script output");
+    let nodes = view.frame(Vec::new());
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| { node.role() == Role::Label && node.value() == Some("Console") })
+    );
+    assert!(!nodes.iter().any(|(_, node)| {
+        node.role() == Role::Label
+            && node
+                .value()
+                .is_some_and(|value| value.contains("other script output"))
+    }));
+}
+
+fn wait_for_script_label(view: &mut Offscreen, text: &str) {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        view.app.poll_panels(&view.ctx);
+        if view.frame(Vec::new()).iter().any(|(_, node)| {
+            let visible_text = match node.role() {
+                Role::Label => node.value(),
+                Role::Button => node.label(),
+                _ => None,
+            };
+            visible_text.is_some_and(|value| value.contains(text))
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < limit,
+            "Expected script panel text: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 #[test]

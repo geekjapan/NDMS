@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use ndms_project::PreparedAudio;
+use ndms_project::{LEGACY_FREEZE_REVISION, PreparedAudio};
 use serde_json::{Map, Value, json};
 
 use crate::edit::{Candidate, object};
@@ -201,6 +201,13 @@ fn captured(
             check_routes(edit, bounce)?;
             replace_audio(edit, bounce, asset)?;
             finish_edit(edit, source, bounce)?;
+            let row = &mut edit.manifest["tracks"][source];
+            if let Some(revision) = row[LEGACY_FREEZE_REVISION]
+                .as_i64()
+                .and_then(|revision| i32::try_from(revision).ok())
+            {
+                row[LEGACY_FREEZE_REVISION] = json!(revision.saturating_add(1));
+            }
         }
     }
     Ok(())
@@ -387,6 +394,7 @@ fn clear_link(rows: &mut [Value], source: usize, bounce: usize) -> Result<(), Se
     let row = object(&mut rows[source], "track")?;
     row.remove(SOURCE);
     row.remove(EDITING);
+    row.remove(LEGACY_FREEZE_REVISION);
     object(&mut rows[bounce], "track")?.remove(BOUNCE);
     Ok(())
 }

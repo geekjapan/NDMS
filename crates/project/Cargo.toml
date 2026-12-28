@@ -13,7 +13,7 @@ sha2 = { version = "0.11.3", default-features = false }
 tempfile = "3"
 thiserror = "2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

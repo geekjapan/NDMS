@@ -269,7 +269,9 @@ fn draft_grant_is_scoped_to_one_checked_tool_and_expires_before_commit() {
     let staged = host.execute(prepare(&session, false), &cancel).unwrap();
     let result = host.commit(&mut session, staged, &cancel).unwrap();
     assert_eq!(result.result, ID);
-    let draft = result.draft.unwrap();
+    let Some(ndms_scripts::EditorDraft::Tool(draft)) = result.draft else {
+        panic!("missing tool draft")
+    };
     assert_eq!(draft.id, ID);
     assert!(!draft.new);
     assert!(matches!(
@@ -392,4 +394,66 @@ fn reviewed_sources_cannot_be_attached_to_inspect_event_or_published_execution()
         .unwrap()
         .unwrap();
     assert!(matches!(attach(event), Err(ScriptError::Input(_))));
+}
+
+#[test]
+fn custom_draft_is_limited_to_the_shared_insert_and_owner_review() {
+    let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
+    let stamp = session.stamp();
+    let source = r#"tool({name:"Suggest an insert",can:"change",run() {
+        const op = "draft_custom_device";
+        if (typeof nota[op] === "undefined") {
+            try { nota.describe(op); } catch (_) { return "hidden"; }
+            throw Error("leaked draft schema");
+        }
+        const trackId = nota.get_overview().tracks[0].id;
+        if (!nota.describe(op).properties.deviceIndex) throw Error("missing draft schema");
+        return nota.draft_custom_device({trackId, deviceIndex:1, request:"Quiet",
+            source:"export default device({process(l,r){return [l*0.5,r*0.5]}});"});
+    }})"#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let current = Arc::new(AtomicBool::new(true));
+    let run = |session: &ProjectSession, slot: Option<usize>| {
+        let lease = current.clone();
+        let run = host
+            .prepare(session, source, json!({}))
+            .unwrap()
+            .with_tool_drafts()
+            .unwrap();
+        if let Some(slot) = slot {
+            run.with_shared_sources(stamp, None, vec![effect(session, slot)], move || {
+                lease.load(Ordering::Acquire)
+            })
+            .unwrap()
+        } else {
+            run
+        }
+    };
+    let closed = host.execute(run(&session, None), &cancel).unwrap();
+    let closed = host.commit(&mut session, closed, &cancel).unwrap();
+    assert_eq!(closed.result, "hidden");
+    assert!(closed.draft.is_none());
+    assert!(host.execute(run(&session, Some(2)), &cancel).is_err());
+    let revoked = host.execute(run(&session, Some(1)), &cancel).unwrap();
+    current.store(false, Ordering::Release);
+    assert!(host.commit(&mut session, revoked, &cancel).is_err());
+    current.store(true, Ordering::Release);
+    let staged = host.execute(run(&session, Some(1)), &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    let Some(ndms_scripts::EditorDraft::CustomDevice {
+        track,
+        slot,
+        source,
+        request,
+    }) = result.draft
+    else {
+        panic!("missing device draft");
+    };
+    assert_eq!(Some(track), session.track_id(0));
+    assert_eq!(slot, 1);
+    assert!(source.contains("l*0.5"));
+    assert_eq!(request, "Quiet");
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
 }

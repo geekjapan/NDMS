@@ -4,8 +4,8 @@ use std::{io, net::Ipv4Addr, time::Duration};
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_remote::{
-    Access, ArticulationSelection, Client, Device, HostCapabilities, LocalAddress, PrivateNetwork,
-    RemoteEvent, RemoteHub, local_addresses,
+    Access, ApprovedBinding, ArticulationSelection, Client, Device, HostCapabilities, LocalAddress,
+    LocalInterfaces, PrivateNetwork, RemoteEvent, RemoteHub, local_interfaces,
 };
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
@@ -31,7 +31,7 @@ pub(crate) struct RemoteAction {
 
 enum Intent {
     StartLoopback(u16),
-    StartPrivate(PrivateNetwork, u16),
+    StartPrivate(PrivateNetwork, u16, ApprovedBinding),
     Stop,
     NewCode,
     ClosePairing,
@@ -48,6 +48,7 @@ pub(crate) struct RemotePanel {
     error: Option<String>,
     drain: bool,
     listen: ListenSettings,
+    network_interrupted: bool,
     presentation: presentation::Presentation,
 }
 
@@ -55,8 +56,8 @@ pub(crate) struct RemotePanel {
 struct ListenSettings {
     port: String,
     address_choice: AddressChoice,
-    local_addresses: Option<io::Result<Vec<LocalAddress>>>,
-    automatic_address_changed: bool,
+    interfaces: Option<io::Result<LocalInterfaces>>,
+    address_changed: bool,
     private_ip: String,
     client_ips: String,
     accepted: bool,
@@ -87,7 +88,7 @@ impl ListenSettings {
             .ok_or("Enter a port from 1 to 65535, or leave it blank.")
     }
 
-    fn private_network(&self) -> Result<PrivateNetwork, String> {
+    fn private_network(&self) -> Result<(PrivateNetwork, ApprovedBinding), String> {
         let links = self.addresses();
         let address = match self.address_choice {
             AddressChoice::Automatic => links
@@ -111,30 +112,43 @@ impl ListenSettings {
             .map(|text| text.trim().parse::<Ipv4Addr>())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "Enter allowed client IPv4 addresses separated by commas.")?;
-        PrivateNetwork::new(address, peers).map_err(|error| error.to_string())
+        let network = PrivateNetwork::new(address, peers).map_err(|error| error.to_string())?;
+        let binding = self
+            .interfaces
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|snapshot| snapshot.binding(address))
+            .ok_or("That address must identify one active local interface.")?;
+        Ok((
+            network,
+            ApprovedBinding {
+                automatic: self.address_choice == AddressChoice::Automatic,
+                binding,
+            },
+        ))
     }
 
     fn addresses(&self) -> &[LocalAddress] {
-        self.local_addresses
+        self.interfaces
             .as_ref()
             .and_then(|result| result.as_ref().ok())
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[], LocalInterfaces::suggestions)
     }
 
     fn address_controls(
         &mut self,
         ui: &mut Ui,
-        read_addresses: impl FnOnce() -> io::Result<Vec<LocalAddress>>,
+        read_interfaces: impl FnOnce() -> io::Result<LocalInterfaces>,
     ) {
         let address_label = ui.label("This computer’s private IPv4 address");
-        if ui.button("Refresh local addresses").clicked() || self.local_addresses.is_none() {
-            self.local_addresses = Some(read_addresses());
-            self.automatic_address_changed = false;
+        if ui.button("Refresh local addresses").clicked() || self.interfaces.is_none() {
+            self.interfaces = Some(read_interfaces());
+            self.address_changed = false;
             self.accepted = false;
         }
-        if self.local_addresses.as_ref().is_some_and(Result::is_err) {
+        if self.interfaces.as_ref().is_some_and(Result::is_err) {
             ui.label(theme::secondary(
-                "Could not read local addresses. Enter an address manually.",
+                "Could not verify local addresses. Refresh to try again.",
             ));
         }
         let addresses = self.addresses();
@@ -168,7 +182,7 @@ impl ListenSettings {
             .labelled_by(address_label.id);
         if self.address_choice != choice {
             self.address_choice = choice;
-            self.automatic_address_changed = false;
+            self.address_changed = false;
             self.accepted = false;
         }
         if self.address_choice == AddressChoice::Manual
@@ -189,7 +203,7 @@ impl ListenSettings {
         &mut self,
         ui: &mut Ui,
         has_project: bool,
-        mut read_addresses: impl FnMut() -> io::Result<Vec<LocalAddress>>,
+        mut read_interfaces: impl FnMut() -> io::Result<LocalInterfaces>,
     ) -> Option<Intent> {
         ui.label(theme::secondary(
             "Remote is stopped. Choose how clients can connect.",
@@ -231,7 +245,7 @@ impl ListenSettings {
                  session tokens, project data and control messages. Start only on a network you \
                  trust. Control approval permits transport and editing actions.",
             );
-            self.address_controls(ui, &mut read_addresses);
+            self.address_controls(ui, &mut read_interfaces);
             ui.label("Allowed client IPv4 addresses (comma-separated)");
             let peers_changed = ui
                 .add(
@@ -255,7 +269,7 @@ impl ListenSettings {
                     "I trust this network and accept plaintext access for this start.",
                 );
             });
-            if let (Ok(network), Ok(port)) = (network, port)
+            if let (Ok((network, approved)), Ok(port)) = (network, port)
                 && ui
                     .add_enabled(
                         has_project && self.accepted,
@@ -264,27 +278,26 @@ impl ListenSettings {
                     .clicked()
             {
                 self.accepted = false;
-                if self.address_choice == AddressChoice::Automatic {
-                    let approved_address = self.addresses().first().copied();
-                    self.local_addresses = Some(read_addresses());
-                    self.automatic_address_changed =
-                        self.addresses().first().copied() != approved_address;
-                }
-                if !self.automatic_address_changed {
-                    return Some(Intent::StartPrivate(network, port));
+                let refreshed = read_interfaces();
+                self.address_changed = !refreshed
+                    .as_ref()
+                    .is_ok_and(|snapshot| approved.matches(snapshot));
+                self.interfaces = Some(refreshed);
+                if !self.address_changed {
+                    return Some(Intent::StartPrivate(network, port, approved));
                 }
                 ui.ctx().request_repaint();
             }
-            if self.automatic_address_changed {
+            if self.address_changed {
                 ui.colored_label(
                     theme::DANGER,
-                    "The automatic address changed. Check the address and confirm again.",
+                    "The selected address changed or is unavailable. Check it and confirm again.",
                 );
             }
             None
         });
         if private.body_returned.is_none() {
-            self.local_addresses = None;
+            self.interfaces = None;
         }
         private.body_returned.flatten()
     }
@@ -338,15 +351,36 @@ impl RemotePanel {
         self.hub.mix_previews()
     }
 
-    pub(crate) fn stop(&mut self) {
+    fn clear_listening(&mut self) {
         self.pairing_qr = None;
         self.listen.accepted = false;
-        self.listen.local_addresses = None;
+        self.listen.interfaces = None;
         self.presentation.clear();
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.clear_listening();
         if self.running() {
             self.hub.stop();
             self.drain = true;
         }
+    }
+
+    pub(crate) fn poll_network(&mut self) -> bool {
+        if !self.hub.network_interrupted() {
+            return false;
+        }
+        self.interrupt_network();
+        true
+    }
+
+    fn interrupt_network(&mut self) {
+        self.clear_listening();
+        // A timed-out OS read can still be blocked when the owner draws the stopped controls.
+        self.listen.interfaces = Some(Err(io::ErrorKind::Interrupted.into()));
+        self.hub.stop_in_background();
+        self.drain = true;
+        self.network_interrupted = true;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -407,7 +441,19 @@ impl RemotePanel {
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             } else {
-                action = self.listen.controls(ui, session.is_some(), local_addresses);
+                if self.network_interrupted {
+                    ui.colored_label(
+                        theme::DANGER,
+                        "Remote stopped because the private network changed or could not be verified. \
+                         Review the address and allowed clients, then confirm before restarting.",
+                    );
+                }
+                if self.hub.is_stopping() {
+                    ui.label(theme::secondary("Closing the old Remote connections…"));
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    return;
+                }
+                action = self.listen.controls(ui, session.is_some(), local_interfaces);
                 if session.is_none() {
                     ui.label(theme::secondary("Open a project first."));
                 }
@@ -456,7 +502,7 @@ impl RemotePanel {
                 || (generation.is_none()
                     && matches!(
                         &action.intent,
-                        Intent::StartLoopback(_) | Intent::StartPrivate(_, _) | Intent::NewCode
+                        Intent::StartLoopback(_) | Intent::StartPrivate(_, _, _) | Intent::NewCode
                     )))
         {
             self.error = Some("Open the project and try the Remote action again.".into());
@@ -473,17 +519,26 @@ impl RemotePanel {
                 self.hub.start(port).map_err(|error| {
                     format!("Could not start Remote on loopback · {}.", error.kind())
                 })?;
+                self.network_interrupted = false;
             }
-            Intent::StartPrivate(network, port) => {
-                self.hub.start_private(network, port).map_err(|error| {
-                    format!(
-                        "Could not start Remote on the private network · {}.",
-                        error.kind()
-                    )
-                })?;
+            Intent::StartPrivate(network, port, approved) => {
+                self.hub
+                    .start_private_with_binding(network, port, approved)
+                    .map_err(|error| {
+                        format!(
+                            "Could not start Remote on the private network · {}.",
+                            error.kind()
+                        )
+                    })?;
+                self.network_interrupted = false;
             }
             Intent::Stop => self.stop(),
             Intent::NewCode => {
+                if self.hub.network_interrupted() {
+                    return Err(
+                        "The private network changed. Restart Remote before pairing.".into(),
+                    );
+                }
                 let address = self.hub.address().ok_or("Start Remote before pairing.")?;
                 self.hub.rotate_code();
                 self.pairing_qr = None;
@@ -594,6 +649,7 @@ mod tests {
     use std::net::TcpStream;
 
     use ndms_project::ProjectDocument;
+    use ndms_remote::LocalBinding;
 
     use super::*;
 
@@ -606,13 +662,15 @@ mod tests {
         let wifi = Ipv4Addr::new(192, 168, 1, 10);
         let peer = Ipv4Addr::new(192, 168, 1, 20);
         let links = std::cell::RefCell::new(vec![
-            LocalAddress {
+            LocalBinding {
                 address: usb,
-                kind: LocalAddressKind::Usb,
+                interface_index: 6,
+                kind: Some(LocalAddressKind::Usb),
             },
-            LocalAddress {
+            LocalBinding {
                 address: wifi,
-                kind: LocalAddressKind::Wifi,
+                interface_index: 3,
+                kind: Some(LocalAddressKind::Wifi),
             },
         ]);
         let read_count = std::cell::Cell::new(0);
@@ -657,7 +715,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         if let Some(action) = settings.controls(ui, true, || {
                             read_count.set(read_count.get() + 1);
-                            Ok(links.borrow().clone())
+                            Ok(LocalInterfaces::new(links.borrow().clone()))
                         }) {
                             intent = Some(action);
                         }
@@ -683,7 +741,7 @@ mod tests {
         assert!(step(trust).is_none());
         assert!(matches!(
             step(start),
-            Some(Intent::StartPrivate(network, 0)) if network == PrivateNetwork::new(usb, [peer]).unwrap()
+            Some(Intent::StartPrivate(network, 0, _)) if network == PrivateNetwork::new(usb, [peer]).unwrap()
         ));
         assert!(step(trust).is_none());
         assert!(step(Some("Automatic · USB · 192.168.42.1")).is_none());
@@ -694,11 +752,11 @@ mod tests {
         assert!(step(trust).is_none());
         assert!(matches!(
             step(start),
-            Some(Intent::StartPrivate(network, 0)) if network == PrivateNetwork::new(wifi, [peer]).unwrap()
+            Some(Intent::StartPrivate(network, 0, _)) if network == PrivateNetwork::new(wifi, [peer]).unwrap()
         ));
         assert!(step(trust).is_none());
         assert!(step(Some("Refresh local addresses")).is_none());
-        assert_eq!(read_count.get(), 3);
+        assert_eq!(read_count.get(), 4);
         assert!(step(start).is_none());
 
         assert!(step(Some("Wi-Fi · 192.168.1.10")).is_none());
@@ -708,22 +766,22 @@ mod tests {
         assert!(step(trust).is_none());
         links.borrow_mut().remove(0);
         assert!(step(start).is_none());
-        assert_eq!(read_count.get(), 4);
+        assert_eq!(read_count.get(), 5);
         assert!(step(start).is_none());
         assert!(step(trust).is_none());
         assert!(matches!(
             step(start),
-            Some(Intent::StartPrivate(network, 0)) if network == PrivateNetwork::new(wifi, [peer]).unwrap()
+            Some(Intent::StartPrivate(network, 0, _)) if network == PrivateNetwork::new(wifi, [peer]).unwrap()
         ));
         assert!(step(trust).is_none());
-        links.borrow_mut()[0].kind = LocalAddressKind::Ethernet;
+        links.borrow_mut()[0].kind = Some(LocalAddressKind::Ethernet);
         assert!(step(start).is_none());
         assert!(step(start).is_none());
         assert!(step(trust).is_none());
         links.borrow_mut().clear();
         assert!(step(start).is_none());
         assert!(step(None).is_none());
-        assert_eq!(read_count.get(), 7);
+        assert_eq!(read_count.get(), 8);
     }
 
     #[test]
@@ -731,7 +789,11 @@ mod tests {
         let address = Ipv4Addr::new(192, 168, 42, 1);
         let mut settings = ListenSettings {
             address_choice: AddressChoice::Listed(address),
-            local_addresses: Some(Ok(Vec::new())),
+            interfaces: Some(Ok(LocalInterfaces::new(vec![LocalBinding {
+                address,
+                interface_index: 4,
+                kind: None,
+            }]))),
             private_ip: address.to_string(),
             ..Default::default()
         };
@@ -740,13 +802,119 @@ mod tests {
         assert!(settings.private_network().is_err());
         settings.client_ips = "10.0.0.1, 10.0.0.2".into();
         assert_eq!(
-            settings.private_network().unwrap(),
+            settings.private_network().unwrap().0,
             PrivateNetwork::new(
                 address,
                 [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)]
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn remote_address_choice_skips_shared_ips_and_uses_the_next_bindable_interface() {
+        use ndms_remote::LocalAddressKind::{Ethernet, Usb, Wifi};
+
+        let shared = Ipv4Addr::new(192, 168, 1, 10);
+        let ethernet = LocalBinding {
+            address: Ipv4Addr::new(192, 168, 2, 10),
+            interface_index: 8,
+            kind: Some(Ethernet),
+        };
+        let settings = ListenSettings {
+            client_ips: "192.168.2.20".into(),
+            interfaces: Some(Ok(LocalInterfaces::new(vec![
+                LocalBinding {
+                    address: shared,
+                    interface_index: 2,
+                    kind: Some(Usb),
+                },
+                LocalBinding {
+                    address: shared,
+                    interface_index: 4,
+                    kind: Some(Wifi),
+                },
+                ethernet,
+                ethernet,
+            ]))),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            settings.addresses(),
+            [LocalAddress {
+                address: ethernet.address,
+                kind: Ethernet,
+            }]
+        );
+        let (network, approved) = settings.private_network().unwrap();
+        assert_eq!(
+            network,
+            PrivateNetwork::new(ethernet.address, [Ipv4Addr::new(192, 168, 2, 20)]).unwrap()
+        );
+        assert_eq!(approved.binding, ethernet);
+    }
+
+    #[test]
+    fn active_binding_changes_require_a_new_approval() {
+        use ndms_remote::LocalAddressKind::{Ethernet, Usb, Wifi};
+
+        let wifi = LocalBinding {
+            address: Ipv4Addr::new(192, 168, 1, 10),
+            interface_index: 3,
+            kind: Some(Wifi),
+        };
+        let usb = LocalBinding {
+            address: Ipv4Addr::new(192, 168, 42, 1),
+            interface_index: 6,
+            kind: Some(Usb),
+        };
+        let wifi_reassigned = LocalBinding {
+            interface_index: 7,
+            ..wifi
+        };
+        let ethernet = LocalBinding {
+            address: Ipv4Addr::new(192, 168, 2, 10),
+            interface_index: 8,
+            kind: Some(Ethernet),
+        };
+        for (automatic, links, matches) in [
+            (true, vec![wifi], true),
+            (true, vec![wifi, usb], false),
+            (true, vec![wifi, wifi_reassigned, ethernet], false),
+            (false, vec![wifi, usb], true),
+            (false, vec![usb], false),
+            (false, vec![wifi_reassigned], false),
+            (false, vec![wifi, wifi_reassigned], false),
+            (true, vec![], false),
+        ] {
+            let approved = ApprovedBinding {
+                automatic,
+                binding: wifi,
+            };
+            assert_eq!(approved.matches(&LocalInterfaces::new(links)), matches);
+        }
+    }
+
+    #[test]
+    fn interrupted_network_clears_pairing_and_requires_fresh_trust() {
+        let mut panel = RemotePanel::default();
+        panel.listen.accepted = true;
+        let address = panel.hub.start(0).unwrap();
+        let code = panel.hub.pairing_code().unwrap();
+        panel.pairing_qr = qr::encode(
+            (Ipv4Addr::new(192, 168, 1, 10), address.port()).into(),
+            code.as_str(),
+        );
+        assert!(panel.pairing_qr.is_some());
+        assert!(!panel.poll_network());
+
+        panel.interrupt_network();
+        assert!(panel.network_interrupted);
+        assert!(!panel.running());
+        assert!(!panel.listen.accepted);
+        assert!(panel.pairing_qr.is_none());
+        assert!(panel.hub.active_pairing_code().is_none());
     }
 
     #[test]

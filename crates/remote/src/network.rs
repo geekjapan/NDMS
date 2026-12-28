@@ -2,9 +2,13 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    future::IntoFuture,
     io,
     net::{SocketAddr, TcpListener},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -28,7 +32,13 @@ use tokio::{
     time::{Instant as AsyncInstant, timeout},
 };
 
-use crate::{Core, MAX_CONNECTIONS, Peer, listener_policy::ListenerPolicy, lock};
+use crate::{
+    ApprovedBinding, Core, MAX_CONNECTIONS, Peer, listener_policy::ListenerPolicy,
+    local_interfaces, lock,
+};
+
+mod address_watch;
+use address_watch::AddressWatch;
 
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
@@ -42,6 +52,18 @@ struct Service {
     name: String,
     address: SocketAddr,
     policy: ListenerPolicy,
+    shutdown: watch::Receiver<bool>,
+    address_watch: Option<address_watch::LeaseReader>,
+}
+
+impl Service {
+    fn authorized(&self) -> bool {
+        !*self.shutdown.borrow()
+            && self
+                .address_watch
+                .as_ref()
+                .is_none_or(|lease| lease.valid())
+    }
 }
 
 pub(crate) struct Running {
@@ -49,6 +71,7 @@ pub(crate) struct Running {
     pub(crate) private: bool,
     thread: JoinHandle<()>,
     shutdown: watch::Sender<bool>,
+    network_interrupted: Arc<AtomicBool>,
 }
 
 impl Running {
@@ -57,8 +80,25 @@ impl Running {
         port: u16,
         core: Arc<Mutex<Core>>,
         name: String,
+        approved: Option<ApprovedBinding>,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind((policy.bind_address()?, port))?;
+        let bind_ip = policy.bind_address()?;
+        let address_watch = if policy.is_private() {
+            let approved = match approved {
+                Some(approved) if approved.binding.address == bind_ip => approved,
+                Some(_) => return Err(io::ErrorKind::InvalidInput.into()),
+                None => ApprovedBinding {
+                    binding: local_interfaces()?
+                        .binding(bind_ip)
+                        .ok_or(io::ErrorKind::AddrNotAvailable)?,
+                    automatic: false,
+                },
+            };
+            Some(AddressWatch::start(approved)?)
+        } else {
+            None
+        };
+        let listener = TcpListener::bind((bind_ip, port))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let private = policy.is_private();
@@ -70,39 +110,76 @@ impl Running {
             let _guard = runtime.enter();
             tokio::net::TcpListener::from_std(listener)?
         };
+        let (shutdown, exit) = watch::channel(false);
         let state = Service {
-            core,
+            core: Arc::clone(&core),
             name,
             address,
             policy,
+            shutdown: exit.clone(),
+            address_watch: address_watch.as_ref().map(AddressWatch::reader),
         };
         let app = Router::new()
             .route("/ws", any(upgrade))
             .fallback(get(asset))
             .layer(middleware::from_fn_with_state(state.clone(), check_request))
             .with_state(state);
-        let (shutdown, mut exit) = watch::channel(false);
+        let network_interrupted = Arc::new(AtomicBool::new(false));
+        let interrupted = Arc::clone(&network_interrupted);
+        let revoke = shutdown.clone();
         let thread = std::thread::Builder::new()
             .name("ndms-remote".into())
             .spawn(move || {
-                runtime.block_on(async {
-                    tokio::select! {
-                        _ = exit.changed() => {}
-                        _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => {}
-                    }
-                });
+                runtime.block_on(run_listener(
+                    axum::serve(
+                        listener,
+                        app.into_make_service_with_connect_info::<SocketAddr>(),
+                    ),
+                    exit,
+                    address_watch,
+                    revoke,
+                    &core,
+                    &interrupted,
+                ));
             })?;
         Ok(Self {
             address,
             private,
             thread,
             shutdown,
+            network_interrupted,
         })
     }
 
-    pub(crate) fn stop(self) {
+    pub(crate) fn network_interrupted(&self) -> bool {
+        self.network_interrupted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn request_stop(self) -> JoinHandle<()> {
         self.shutdown.send_replace(true);
-        let _ = self.thread.join();
+        self.thread
+    }
+}
+
+async fn run_listener(
+    serve: impl IntoFuture,
+    mut exit: watch::Receiver<bool>,
+    address_watch: Option<AddressWatch>,
+    revoke: watch::Sender<bool>,
+    core: &Mutex<Core>,
+    interrupted: &AtomicBool,
+) {
+    let lost = tokio::select! {
+        biased;
+        _ = exit.changed() => false,
+        _ = address_watch::expired(address_watch.as_ref()) => true,
+        _ = serve => false,
+    };
+    drop(address_watch);
+    if lost {
+        revoke.send_replace(true);
+        lock(core).close_listener(true);
+        interrupted.store(true, Ordering::Release);
     }
 }
 
@@ -112,7 +189,8 @@ async fn check_request(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if request.uri().authority().is_some()
+    if !service.authorized()
+        || request.uri().authority().is_some()
         || !service.policy.allows_request(
             service.address,
             peer.ip(),
@@ -181,7 +259,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
     let mut macro_seq = 0;
     let connection = {
         let mut core = lock(&service.core);
-        if core.connections.len() >= MAX_CONNECTIONS {
+        if !service.authorized() || core.connections.len() >= MAX_CONNECTIONS {
             return;
         }
         let id = core.next_connection;
@@ -264,7 +342,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(input))) => {
                     let mut core = lock(&service.core);
-                    if !core.receive(connection, input.as_str(), &service.name) { break; }
+                    if !service.authorized() || !core.receive(connection, input.as_str(), &service.name) { break; }
                     if core.connections.get(&connection).is_some_and(|peer| peer.device.is_some()) {
                         last_input = AsyncInstant::now();
                     }

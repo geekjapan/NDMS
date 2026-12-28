@@ -57,6 +57,10 @@ impl Catalog {
         }
     }
 
+    pub(super) fn invoked(&self) -> bool {
+        self.calls != 0
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), &'static str> {
         self.transferred += bytes;
         if self.transferred > MAX_RESPONSE {

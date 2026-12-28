@@ -100,7 +100,7 @@ pub(super) fn review(
     first_line: usize,
     error_line: Option<usize>,
     reveal: bool,
-) {
+) -> egui::Id {
     let page = &source[range.clone()];
     let lines = javascript_line_breaks(page).count();
     let fonts = syntax::EditorFonts::resolve(ui);
@@ -154,6 +154,7 @@ pub(super) fn review(
             ui.scroll_to_rect(marked, Some(Align::Center));
         }
     }
+    output.response.id
 }
 
 fn display_review_text(source: &str) -> String {

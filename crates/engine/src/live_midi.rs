@@ -305,50 +305,71 @@ impl InstrumentReadback {
 }
 
 struct SoundingTrack {
-    counts: [u16; 128],
+    counts: [[u16; 16]; MIDI_PITCHES],
     bits: [u64; 2],
 }
 
 impl Default for SoundingTrack {
     fn default() -> Self {
         Self {
-            counts: [0; 128],
+            counts: [[0; 16]; MIDI_PITCHES],
             bits: [0; 2],
         }
     }
 }
 
 impl SoundingTrack {
-    fn observe(&mut self, events: &[MidiEvent], shared: &[AtomicU64; 2]) {
+    fn update_pitch(&mut self, pitch: usize) {
+        let mask = 1 << (pitch % 64);
+        if self.counts[pitch].iter().any(|&count| count > 0) {
+            self.bits[pitch / 64] |= mask;
+        } else {
+            self.bits[pitch / 64] &= !mask;
+        }
+    }
+
+    fn observe(&mut self, events: &[MidiEvent], shared: &[AtomicU64; 2], channel_panic: bool) {
         let previous = self.bits;
         for event in events {
+            let channel = if channel_panic {
+                usize::from(event.channel)
+            } else {
+                0
+            };
+            if channel >= 16 {
+                continue;
+            }
             let (pitch, down) = match event.kind {
                 MidiEventKind::NoteOn {
                     pitch, velocity, ..
                 } => (pitch, velocity > 0.0),
                 MidiEventKind::NoteOff { pitch, .. } => (pitch, false),
                 MidiEventKind::AllNotesOff => {
-                    self.counts.fill(0);
-                    self.bits = [0; 2];
+                    if channel_panic {
+                        for pitch in 0..self.counts.len() {
+                            if self.counts[pitch][channel] != 0 {
+                                self.counts[pitch][channel] = 0;
+                                self.update_pitch(pitch);
+                            }
+                        }
+                    } else {
+                        *self = Self::default();
+                    }
                     continue;
                 }
                 _ => continue,
             };
             let pitch = usize::from(pitch);
-            let Some(count) = self.counts.get_mut(pitch) else {
+            let Some(counts) = self.counts.get_mut(pitch) else {
                 continue;
             };
+            let count = &mut counts[channel];
             if down {
                 *count = count.saturating_add(1);
             } else {
                 *count = count.saturating_sub(1);
             }
-            let mask = 1 << (pitch % 64);
-            if *count == 0 {
-                self.bits[pitch / 64] &= !mask;
-            } else {
-                self.bits[pitch / 64] |= mask;
-            }
+            self.update_pitch(pitch);
         }
         for (index, word) in shared.iter().enumerate() {
             if self.bits[index] != previous[index] {
@@ -586,7 +607,15 @@ impl LiveMidi {
         if let Some(observer) = &mut self.instruments {
             let readback = &observer.shared.tracks[track];
             if sounding {
-                observer.state[track].observe(events, &readback.sounding);
+                let channel_panic = match instrument {
+                    #[cfg(any(
+                        unix,
+                        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                    ))]
+                    TrackInstrument::Hosted(_) => true,
+                    _ => false,
+                };
+                observer.state[track].observe(events, &readback.sounding, channel_panic);
             }
             if let Some(positions) = instrument.sample_playheads() {
                 for (published, position) in readback.playheads.iter().zip(positions) {

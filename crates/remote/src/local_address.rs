@@ -31,17 +31,89 @@ impl LocalAddressKind {
     }
 }
 
+/// A private IPv4 address together with the OS interface it is assigned to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalBinding {
+    pub address: Ipv4Addr,
+    pub interface_index: u32,
+    pub kind: Option<LocalAddressKind>,
+}
+
+/// The exact active binding shown when private access was approved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ApprovedBinding {
+    pub binding: LocalBinding,
+    pub automatic: bool,
+}
+
+impl ApprovedBinding {
+    pub fn matches(self, snapshot: &LocalInterfaces) -> bool {
+        let address = self.binding.address;
+        snapshot.binding(address) == Some(self.binding)
+            && (!self.automatic
+                || snapshot
+                    .suggestions()
+                    .first()
+                    .is_some_and(|link| link.address == address))
+    }
+}
+
+/// One observation of active bindings, including interfaces available by manual entry.
+#[derive(Default)]
+pub struct LocalInterfaces {
+    bindings: Vec<LocalBinding>,
+    suggestions: Vec<LocalAddress>,
+}
+
+impl LocalInterfaces {
+    pub fn new(bindings: Vec<LocalBinding>) -> Self {
+        let mut snapshot = Self {
+            bindings,
+            suggestions: Vec::new(),
+        };
+        snapshot.suggestions = ranked(
+            snapshot
+                .bindings
+                .iter()
+                .filter_map(|link| {
+                    let kind = link.kind?;
+                    snapshot.binding(link.address)?;
+                    Some(LocalAddress {
+                        address: link.address,
+                        kind,
+                    })
+                })
+                .collect(),
+        );
+        snapshot
+    }
+
+    pub fn suggestions(&self) -> &[LocalAddress] {
+        &self.suggestions
+    }
+
+    pub fn binding(&self, address: Ipv4Addr) -> Option<LocalBinding> {
+        let mut matches = self.bindings.iter().filter(|link| link.address == address);
+        let first = *matches.next()?;
+        // An explicit IPv4 socket cannot select between interfaces sharing that address.
+        matches.all(|link| *link == first).then_some(first)
+    }
+}
+
 /// List the computer's active private IPv4 endpoints in automatic selection order.
-/// Reads local OS metadata only. Starting Remote still requires explicit approval and peers.
 pub fn local_addresses() -> io::Result<Vec<LocalAddress>> {
+    local_interfaces().map(|snapshot| snapshot.suggestions)
+}
+
+/// Read the local OS interface table without probing peers or opening a listener.
+pub fn local_interfaces() -> io::Result<LocalInterfaces> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    return system::addresses().map(ranked);
+    return system::bindings().map(LocalInterfaces::new);
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn ranked(mut addresses: Vec<LocalAddress>) -> Vec<LocalAddress> {
     use std::collections::BTreeSet;
 
@@ -72,9 +144,9 @@ mod system {
         ptr,
     };
 
-    use super::LocalAddress;
     #[cfg(target_os = "linux")]
     use super::LocalAddressKind;
+    use super::LocalBinding;
 
     // Prefix common to the Linux and Darwin C ifaddrs structs.
     #[repr(C)]
@@ -86,6 +158,7 @@ mod system {
     }
 
     unsafe extern "C" {
+        fn if_nametoindex(name: *const c_char) -> u32;
         fn getifaddrs(head: *mut *const IfAddr) -> i32;
         fn freeifaddrs(head: *const IfAddr);
     }
@@ -103,27 +176,36 @@ mod system {
         find(|candidate, _| candidate == address)
     }
 
-    pub(super) fn addresses() -> io::Result<Vec<LocalAddress>> {
+    pub(super) fn bindings() -> io::Result<Vec<LocalBinding>> {
         #[cfg(target_os = "macos")]
         let media = super::macos::media();
 
-        let mut addresses = Vec::new();
+        let mut bindings = Vec::new();
         find(|address, interface| {
             const RUNNING: u32 = 0x40;
             if interface.flags & RUNNING != 0 && address.is_private() && !interface.name.is_null() {
                 // SAFETY: ifa_name is a NUL-terminated interface name owned by the list.
-                let name = unsafe { CStr::from_ptr(interface.name) }.to_string_lossy();
+                let (name, interface_index) = unsafe {
+                    (
+                        CStr::from_ptr(interface.name).to_string_lossy(),
+                        if_nametoindex(interface.name),
+                    )
+                };
                 #[cfg(target_os = "linux")]
                 let kind = linux_kind(&name);
                 #[cfg(target_os = "macos")]
                 let kind = media.get(name.as_ref()).copied();
-                if let Some(kind) = kind {
-                    addresses.push(LocalAddress { address, kind });
+                if interface_index != 0 {
+                    bindings.push(LocalBinding {
+                        address,
+                        interface_index,
+                        kind,
+                    });
                 }
             }
             false
         })?;
-        Ok(addresses)
+        Ok(bindings)
     }
 
     #[cfg(target_os = "linux")]
@@ -197,7 +279,7 @@ mod system {
 mod system {
     use std::{io, net::Ipv4Addr};
 
-    use super::{LocalAddress, LocalAddressKind, has_usb_name};
+    use super::{LocalAddressKind, LocalBinding, has_usb_name};
 
     // MIB_IFROW, including the byte description returned by GetIfEntry.
     #[repr(C)]
@@ -229,20 +311,24 @@ mod system {
         find(|candidate, _| candidate == address)
     }
 
-    pub(super) fn addresses() -> io::Result<Vec<LocalAddress>> {
-        let mut addresses = Vec::new();
-        find(|address, index| {
+    pub(super) fn bindings() -> io::Result<Vec<LocalBinding>> {
+        let mut bindings = Vec::new();
+        find(|address, interface_index| {
             if address.is_private()
-                && let Some(kind) = kind(index)
+                && let Some(row) = active_interface(interface_index)
             {
-                addresses.push(LocalAddress { address, kind });
+                bindings.push(LocalBinding {
+                    address,
+                    interface_index,
+                    kind: kind(&row),
+                });
             }
             false
         })?;
-        Ok(addresses)
+        Ok(bindings)
     }
 
-    fn kind(index: u32) -> Option<LocalAddressKind> {
+    fn active_interface(index: u32) -> Option<IfRow> {
         // SAFETY: All fields have integer representations. GetIfEntry requires only index as input.
         let mut row: IfRow = unsafe { std::mem::zeroed() };
         row.index = index;
@@ -250,6 +336,10 @@ mod system {
         if unsafe { GetIfEntry(&mut row) } != 0 || !matches!(row.oper_status, 4 | 5) {
             return None;
         }
+        Some(row)
+    }
+
+    fn kind(row: &IfRow) -> Option<LocalAddressKind> {
         let description = row.description.get(..row.description_length as usize)?;
         let description = String::from_utf8_lossy(description).to_ascii_lowercase();
         if ["virtual", "vmware", "tunnel", "loopback"]

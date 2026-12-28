@@ -26,7 +26,7 @@ const SET_TEMPO: &str = r#"export default tool({
     params: { bpm: int(20, 200, 125) },
     run({ bpm }) {
         if (typeof callerSecret !== "undefined" || nota.read_user_tool || nota.list_versions ||
-            nota.draft_user_tool || nota.draft_tool_patch ||
+            nota.draft_user_tool || nota.draft_tool_patch || nota.undo || nota.redo ||
             nota.list().some(t => t.name === "draft_user_tool" || t.name === "draft_tool_patch")) {
             throw new Error("ambient caller state");
         }
@@ -169,7 +169,10 @@ fn javascript_calls_share_staged_edits_and_one_undo_step() {
         let run = if published {
             run
         } else {
-            run.with_tool_drafts().unwrap()
+            run.with_tool_drafts()
+                .unwrap()
+                .with_history_actions(&session)
+                .unwrap()
         };
         let staged = caller_host.execute(run, &cancel).unwrap();
         assert_eq!(bpm(&session), initial);
@@ -854,4 +857,170 @@ fn a_granted_clip_call_cannot_authorize_raw_or_destructive_edits() {
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
     }
+}
+
+#[test]
+fn script_history_is_a_single_confirmed_step_or_a_no_op() {
+    use ndms_scripts::HistoryAction::{Redo, Undo};
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let undo = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        "tool({name:'Go back',can:'change',run(){return nota.undo();}});",
+    );
+    let redo = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        "tool({name:'Go forward',can:'change',run(){return nota.redo({});}});",
+    );
+    let host = host();
+    for tool in [&undo, &redo] {
+        host.approve(tool.fingerprint());
+    }
+    let before = bpm(&session);
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 142.0 }])
+        .unwrap();
+    let stamp = session.stamp();
+    let token = Cancellation::default();
+    let stage = |session: &ProjectSession, tool: &BundleScript| {
+        let run = host.prepare_bundle(session, tool, json!({})).unwrap();
+        host.execute(run.with_history_actions(session).unwrap(), &token)
+            .unwrap()
+    };
+    let staged = stage(&session, &redo);
+    assert_eq!(staged.history_action(), Some((Redo, false)));
+    let reply = host
+        .commit_history_action(&mut session, staged, &token)
+        .unwrap();
+    assert_eq!(reply.result, false);
+    assert_eq!(stamp, session.stamp());
+
+    let staged = stage(&session, &undo);
+    assert_eq!(staged.history_action(), Some((Undo, true)));
+    assert!(host.commit(&mut session, staged, &token).is_err());
+    assert_eq!(session.stamp(), stamp);
+    for (tool, expected) in [(&undo, before), (&redo, 142.0)] {
+        let staged = stage(&session, tool);
+        let reply = host
+            .commit_history_action(&mut session, staged, &token)
+            .unwrap();
+        assert_eq!(reply.result, true);
+        assert_eq!(bpm(&session), expected);
+    }
+    let stale = stage(&session, &undo);
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 146.0 }])
+        .unwrap();
+    assert!(
+        host.commit_history_action(&mut session, stale, &token)
+            .is_err()
+    );
+    let revoked = stage(&session, &undo);
+    host.revoke(undo.fingerprint());
+    assert!(matches!(
+        host.commit_history_action(&mut session, revoked, &token),
+        Err(ScriptError::Revoked(_))
+    ));
+    assert_eq!(bpm(&session), 146.0);
+}
+
+#[test]
+fn script_history_rejects_mixed_runs_and_requires_owner_and_change_access() {
+    for (access, body) in [
+        ("change", "nota.set_tempo({bpm:136}); nota.undo()"),
+        ("change", "nota.undo(); nota.set_tempo({bpm:136})"),
+        ("change", "nota.redo(); try {nota.undo()} catch(e) {}"),
+        ("change", "nota.redo({count:2})"),
+        ("read", "nota.undo()"),
+    ] {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tool = put(
+            &mut session,
+            1,
+            ScriptAssetKind::Tool,
+            &format!("tool({{name:'History',can:'{access}',run(){{{body}}}}});"),
+        );
+        let host = host();
+        host.approve(tool.fingerprint());
+        let run = host.prepare_bundle(&session, &tool, json!({})).unwrap();
+        let run = run.with_history_actions(&session).unwrap();
+        assert!(
+            host.execute(run, &Cancellation::default()).is_err(),
+            "{body}"
+        );
+    }
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let tool = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        "tool({name:'History',can:'change',run(){return [typeof nota.undo,typeof nota.redo]}});",
+    );
+    let host = host();
+    host.approve(tool.fingerprint());
+    let run = host.prepare_bundle(&session, &tool, json!({})).unwrap();
+    let token = Cancellation::default();
+    let staged = host.execute(run, &token).unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &token).unwrap().result,
+        json!(["undefined", "undefined"])
+    );
+}
+
+#[test]
+fn script_history_can_discover_other_tools_but_not_invoke_them() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let reader = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        "tool({name:'Read Tempo',can:'read',run(){return nota.get_transport().bpm;}});",
+    );
+    let discover = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        r#"tool({name:'Step',can:'change',run(){
+        const names = nota.list().map(op=>op.name);
+        if (!names.includes('user_read_tempo') || !names.includes('undo')) throw new Error('missing operation');
+        nota.describe('user_read_tempo');
+        return nota.undo();
+    }});"#,
+    );
+    let invoke = put(
+        &mut session,
+        3,
+        ScriptAssetKind::Tool,
+        "tool({name:'Mixed',can:'change',run(){nota.list(); nota.user_read_tempo(); return nota.undo();}});",
+    );
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 138.0 }])
+        .unwrap();
+    let caller = host();
+    let target = host();
+    let tools = [grant(&target, &session, &reader)];
+    let cancel = Cancellation::default();
+    let stage = |tool: &BundleScript| {
+        caller.approve(tool.fingerprint());
+        let run = caller
+            .prepare_bundle_with_tools(&session, tool, json!({}), &tools)
+            .unwrap();
+        caller.execute(run.with_history_actions(&session).unwrap(), &cancel)
+    };
+    assert!(stage(&invoke).is_err());
+    let staged = stage(&discover).unwrap();
+    assert_eq!(
+        staged.history_action(),
+        Some((ndms_scripts::HistoryAction::Undo, true))
+    );
+    target.revoke(reader.fingerprint());
+    assert!(
+        caller
+            .commit_history_action(&mut session, staged, &cancel)
+            .is_err()
+    );
+    assert_eq!(bpm(&session), 138.0);
 }

@@ -7,6 +7,29 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::ProjectError;
 
+pub(crate) fn open_sidecar(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        crate::windows_files::open_source(path).map(|(file, _)| file)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "macos")]
+            let no_follow = libc::O_NOFOLLOW_ANY;
+            #[cfg(not(target_os = "macos"))]
+            let no_follow = libc::O_NOFOLLOW;
+            // A sidecar can be replaced between the directory check and this open.
+            options.custom_flags(no_follow | libc::O_NONBLOCK);
+        }
+        options.open(path)
+    }
+}
+
 // Nota BundleContent.cs uses the first 16 digest bytes in lowercase hex.
 fn prefix(digest: &[u8; 32]) -> u128 {
     u128::from_be_bytes(*digest.first_chunk().unwrap())

@@ -32,7 +32,10 @@ pub use controls::{
     DisplayReadback, TrackControls,
 };
 pub use listener_policy::PrivateNetwork;
-pub use local_address::{LocalAddress, LocalAddressKind, local_addresses};
+pub use local_address::{
+    ApprovedBinding, LocalAddress, LocalAddressKind, LocalBinding, LocalInterfaces,
+    local_addresses, local_interfaces,
+};
 pub use pairing::{Access, Device, PairingCode};
 pub use previews::{ClipContent, ClipPreview};
 
@@ -50,6 +53,7 @@ pub struct RemoteHub {
     name: String,
     core: Arc<Mutex<Core>>,
     server: Option<network::Running>,
+    stopping: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -320,6 +324,7 @@ impl RemoteHub {
                 capabilities: HostCapabilities::default(),
             })),
             server: None,
+            stopping: None,
         }
     }
 
@@ -330,28 +335,55 @@ impl RemoteHub {
         {
             return Ok(server.address);
         }
-        self.start_listening(ListenerPolicy::Loopback, port)
+        self.start_listening(ListenerPolicy::Loopback, port, None)
     }
 
     /// Start plaintext HTTP and WebSocket on the selected local private address.
     /// Callers must show the transport risks and obtain approval for this start.
     /// Starting clears the previous pairing code and trusted devices.
     pub fn start_private(&mut self, network: PrivateNetwork, port: u16) -> io::Result<SocketAddr> {
-        self.start_listening(ListenerPolicy::Private(network), port)
+        self.start_listening(ListenerPolicy::Private(network), port, None)
     }
 
-    fn start_listening(&mut self, policy: ListenerPolicy, port: u16) -> io::Result<SocketAddr> {
+    /// Start private access using the binding that was shown in the approval UI.
+    pub fn start_private_with_binding(
+        &mut self,
+        network: PrivateNetwork,
+        port: u16,
+        approved: ApprovedBinding,
+    ) -> io::Result<SocketAddr> {
+        self.start_listening(ListenerPolicy::Private(network), port, Some(approved))
+    }
+
+    fn start_listening(
+        &mut self,
+        policy: ListenerPolicy,
+        port: u16,
+        approved: Option<ApprovedBinding>,
+    ) -> io::Result<SocketAddr> {
         if self.server.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Stop Remote before changing network access.",
             ));
         }
+        if self.is_stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Wait for the old Remote listener to stop.",
+            ));
+        }
+        self.stopping = None;
         // The listener cannot authorize a WebSocket until the previous grants are cleared.
         let mut core = lock(&self.core);
         let private = policy.is_private();
-        let server =
-            network::Running::start(policy, port, Arc::clone(&self.core), self.name.clone())?;
+        let server = network::Running::start(
+            policy,
+            port,
+            Arc::clone(&self.core),
+            self.name.clone(),
+            approved,
+        )?;
         if private {
             core.pairing.clear_grants();
             core.queue.clear();
@@ -363,22 +395,32 @@ impl RemoteHub {
 
     /// Mark every connected peer for release. Call `tick` to deliver note-offs to the host.
     pub fn stop(&mut self) {
+        self.stop_in_background();
+        if let Some(thread) = self.stopping.take() {
+            let _ = thread.join();
+        }
+    }
+
+    /// Invalidate the listener and close its clients without waiting for the socket thread.
+    /// As with `stop`, the host must tick once to deliver releases.
+    pub fn stop_in_background(&mut self) {
         let private = self.server.as_ref().is_some_and(|server| server.private);
         if let Some(server) = self.server.take() {
-            server.stop();
+            self.stopping = Some(server.request_stop());
         }
-        let mut core = lock(&self.core);
-        for peer in core.connections.values_mut() {
-            peer.close("bye");
-        }
-        core.session_previews = None;
-        core.track_colors = None;
-        if private {
-            core.pairing.clear_grants();
-            core.queue.clear();
-        } else {
-            core.pairing.invalidate_code();
-        }
+        lock(&self.core).close_listener(private);
+    }
+
+    pub fn network_interrupted(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(network::Running::network_interrupted)
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
     }
 
     pub fn address(&self) -> Option<SocketAddr> {
@@ -831,6 +873,20 @@ impl Peer {
 }
 
 impl Core {
+    fn close_listener(&mut self, private: bool) {
+        for peer in self.connections.values_mut() {
+            peer.close("bye");
+        }
+        self.session_previews = None;
+        self.track_colors = None;
+        if private {
+            self.pairing.clear_grants();
+            self.queue.clear();
+        } else {
+            self.pairing.invalidate_code();
+        }
+    }
+
     fn receive(&mut self, connection: u64, input: &str, host: &str) -> bool {
         let now = Instant::now();
         let Some(peer) = self.connections.get_mut(&connection) else {

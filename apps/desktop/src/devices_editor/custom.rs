@@ -14,6 +14,7 @@ use crate::custom_devices::{
     library::{Card, CardLibrary},
     source_edit,
 };
+use crate::scripting::DraftOrigin;
 use crate::theme::{self, WARNING};
 
 mod faceplate;
@@ -24,9 +25,16 @@ pub(super) struct Inspector {
     request: Option<Action>,
     file_request: Option<(Stamp, Device, Asset)>,
     current: Option<Selection>,
-    mcp_draft: Option<(Device, Draft, String)>,
+    proposal: Option<Proposal>,
     pending_replacement: Option<Device>,
     faceplate: faceplate::Editor,
+}
+
+struct Proposal {
+    origin: DraftOrigin,
+    target: Device,
+    draft: Draft,
+    request: String,
 }
 
 #[derive(Clone, Copy)]
@@ -61,28 +69,27 @@ struct Draft {
 }
 
 impl Inspector {
-    pub(super) fn clear_mcp_draft_if_stale(&mut self, stamp: Option<Stamp>) {
-        if self
-            .mcp_draft
-            .as_ref()
-            .is_some_and(|(_, draft, _)| Some(draft.stamp) != stamp)
-        {
-            self.mcp_draft = None;
-        }
+    pub(super) fn clear_stale_proposal(&mut self, stamp: Option<Stamp>) {
+        self.proposal.take_if(|p| Some(p.draft.stamp) != stamp);
     }
 
-    pub(super) fn stage_mcp_draft(
+    pub(super) fn revoke_mcp_draft(&mut self) {
+        self.proposal.take_if(|p| p.origin == DraftOrigin::Mcp);
+    }
+
+    pub(super) fn stage_proposal(
         &mut self,
         session: &ProjectSession,
         track: ndms_session::TrackId,
         slot: usize,
         source: &str,
         request: &str,
+        origin: DraftOrigin,
     ) -> Result<(), String> {
         let stamp = session.stamp();
-        self.clear_mcp_draft_if_stale(Some(stamp));
-        if self.mcp_draft.is_some() {
-            return Err("Review or discard the pending MCP device draft first.".into());
+        self.clear_stale_proposal(Some(stamp));
+        if self.proposal.is_some() {
+            return Err("Review or discard the pending device draft first.".into());
         }
         let stage = ndms_session::DeviceKind::Audio;
         let index = session.track_index(track).ok_or("Unknown track.")?;
@@ -96,9 +103,10 @@ impl Inspector {
             .device_id(track, stage, slot)
             .ok_or("Unknown audio effect.")?;
         validate(source, Kind::Audio)?;
-        self.mcp_draft = Some((
-            Device { track, id, stage },
-            Draft {
+        self.proposal = Some(Proposal {
+            origin,
+            target: Device { track, id, stage },
+            draft: Draft {
                 stamp,
                 source: source.to_owned(),
                 samples: Arc::default(),
@@ -106,8 +114,8 @@ impl Inspector {
                 validation: None,
                 submitted: false,
             },
-            request.to_owned(),
-        ));
+            request: request.to_owned(),
+        });
         Ok(())
     }
 
@@ -336,7 +344,7 @@ impl Inspector {
                 knobs: BTreeMap::new(),
             });
         }
-        self.clear_mcp_draft_if_stale(Some(stamp));
+        self.clear_stale_proposal(Some(stamp));
         let pending_replacement = self.replacement_pending(device);
         let selection = self.current.as_mut().expect("device selection");
         if selection.stamp != stamp {
@@ -497,26 +505,23 @@ impl Inspector {
                 });
             }
         }
-        if let Some((_, _, request)) = self
-            .mcp_draft
-            .as_ref()
-            .filter(|(target, _, _)| *target == device)
-        {
+        if let Some(proposal) = self.proposal.as_ref().filter(|p| p.target == device) {
+            let label = proposal.origin.label();
             let (open, discard) = ui
                 .horizontal_wrapped(|ui| {
-                    ui.label(format!("MCP draft · {request}"));
+                    ui.label(format!("{label} draft · {}", proposal.request));
                     (
                         ui.add_enabled(
                             selection.draft.is_none(),
-                            egui::Button::new("Review MCP draft"),
+                            egui::Button::new(format!("Review {label} draft")),
                         )
                         .clicked(),
-                        ui.button("Discard MCP draft").clicked(),
+                        ui.button(format!("Discard {label} draft")).clicked(),
                     )
                 })
                 .inner;
             if open || discard {
-                let (_, draft, _) = self.mcp_draft.take().expect("current device draft");
+                let draft = self.proposal.take().expect("current device draft").draft;
                 if open {
                     selection.draft = Some(draft);
                 }

@@ -533,6 +533,7 @@ impl ScriptPanel {
         transport: ScriptTransport,
         session_clock: Option<&Snapshot>,
         server: Option<&ndms_mcp::McpServer>,
+        devices: &mut crate::devices_editor::DeviceEditor,
     ) {
         if let Some(watch) = &mut self.watch {
             watch.observe(
@@ -542,7 +543,7 @@ impl ScriptPanel {
                 session_clock,
             );
         }
-        self.poll_run(session, ctx, transport);
+        self.poll_run(session, ctx, transport, devices);
         self.poll_midi_tools(session, ctx, transport, server);
         if let Some(watch) = &mut self.watch {
             watch.observe_values(session, ctx);

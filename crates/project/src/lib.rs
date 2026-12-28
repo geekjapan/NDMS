@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod freeze_links;
+pub use freeze_links::{FREEZE_LINKS_SIDECAR, LEGACY_FREEZE_REVISION};
 mod json;
 mod midi_geometry;
 mod midi_map;
@@ -116,6 +118,7 @@ pub struct ProjectDocument {
     removed_script_items: BTreeSet<String>,
     manifest: note_starts::NoteManifest,
     pattern_rows: pattern_rows::PatternRows,
+    freeze_links: freeze_links::FreezeSidecar,
     midi_map: midi_map::MidiMap,
     // Holding another Arc to the original manifest would force a full copy on note edits.
     source_digest: Option<[u8; 32]>,
@@ -183,6 +186,12 @@ impl ProjectDocument {
         }
         root.insert("formatVersion".into(), json!(CURRENT_VERSION));
         projection::add_defaults(root);
+        let freeze_links = freeze_links::FreezeSidecar::open(&bundle, root);
+        if matches!(freeze_links, freeze_links::FreezeSidecar::Opaque(_)) {
+            import_warnings.push(
+                "Could not verify freeze-links.json; its contents were left untouched".into(),
+            );
+        }
         let midi_map = midi_map::MidiMap::open(&bundle);
         let sample_roots = search_roots(roots)?;
         let pattern_rows = pattern_rows::PatternRows::open(&bundle);
@@ -198,6 +207,7 @@ impl ProjectDocument {
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
             pattern_rows,
+            freeze_links,
             midi_map,
             source_digest: Some(source_digest),
             manifest,
@@ -706,6 +716,7 @@ impl ProjectDocument {
             removed_script_items: self.removed_script_items.clone(),
             manifest: note_starts::NoteManifest::new(manifest),
             pattern_rows: self.pattern_rows.clone(),
+            freeze_links: self.freeze_links.clone(),
             midi_map: self.midi_map.clone(),
             source_digest: self.source_digest,
             original_version: self.original_version,
@@ -730,6 +741,7 @@ impl ProjectDocument {
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
             pattern_rows: Default::default(),
+            freeze_links: Default::default(),
             midi_map: Default::default(),
             source_digest: None,
             manifest: note_starts::NoteManifest::new(json!({

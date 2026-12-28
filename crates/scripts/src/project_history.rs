@@ -8,6 +8,47 @@ use serde_json::Value;
 
 use crate::{ScriptError, ScriptRun, wire::RunMode};
 
+/// A single owner-confirmed step in live project history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+impl HistoryAction {
+    pub(crate) fn available(self, session: &ndms_session::ProjectSession) -> bool {
+        match self {
+            Self::Undo => session.can_undo(),
+            Self::Redo => session.can_redo(),
+        }
+    }
+}
+
+impl ScriptRun {
+    /// Expose only the availability of the two steps, never past project data.
+    pub fn with_history_actions(
+        mut self,
+        session: &ndms_session::ProjectSession,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != session.stamp()
+            || !matches!(self.request.mode, RunMode::Run)
+            || self.request.project.can_annotate_versions
+        {
+            return Err(ScriptError::Input(
+                "history actions require a current local run",
+            ));
+        }
+        self.request.project.history_actions = Some(
+            [HistoryAction::Undo, HistoryAction::Redo]
+                .into_iter()
+                .filter(|action| action.available(session))
+                .collect(),
+        );
+        Ok(self)
+    }
+}
+
 pub(crate) const MAX_BYTES: usize = crate::wire::MAX_RESPONSE / 4;
 #[cfg(feature = "worker")]
 pub(crate) const ANNOTATE_OPERATION: (&str, &[&str]) = (
@@ -82,6 +123,7 @@ impl ScriptRun {
         is_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, ScriptError> {
         if self.request.project.draft_id.is_some()
+            || self.request.project.history_actions.is_some()
             || !self.request.user_tools.is_empty()
             || !self.review.as_ref().is_some_and(|review| {
                 review.project_index().is_some()

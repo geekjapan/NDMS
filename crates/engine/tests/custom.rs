@@ -388,3 +388,295 @@ fn strata_tempo_chases_custom_session_and_arrangement_voices() {
         assert_eq!(tap, [[0.0; 2]; 128]);
     }
 }
+
+const MIDI_LIFECYCLE_VOICE: &str = r#"
+    export default device({
+        kind: "instrument", voices: 4,
+        voice: { process() { return [note.pitch / 127 * note.gate, 0]; } }
+    });
+"#;
+
+const MIDI_WITH_ECHO: &str = r#"
+    export default device({
+        kind: "midi",
+        onNote(n) {
+            send({ ...n, pitch: n.pitch + 7 });
+            send({ ...n, pitch: n.pitch + 12, at: n.at + 515 });
+        }
+    });
+"#;
+
+fn midi_lifecycle_graph(script: &str, bypassed: bool) -> (Renderer, Arc<CustomTelemetry>) {
+    let voice = ndms_custom::compiler::compile(MIDI_LIFECYCLE_VOICE).unwrap();
+    let script = ndms_custom::compiler::compile(script).unwrap();
+    let mut programs = CustomPrograms::default();
+    grant(&mut programs, 1, &voice);
+    let (_, telemetry) = grant(&mut programs, 2, &script);
+    let mut effect = reference("kind", 7, 2, &script);
+    effect["bypassed"] = json!(bypassed);
+    let doc = ProjectDocument::new()
+        .with_manifest(
+            json!({"formatVersion":39,"transport":{"bpm":120},"tracks":[{
+                "type":1,"volume":1,"pan":0,
+                "instrument": reference("kind",20,1,&voice),
+                "midiEffects":[effect]
+            }]}),
+        )
+        .unwrap();
+    (
+        Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap(),
+        telemetry,
+    )
+}
+
+fn live_note(graph: &mut Renderer, on: bool, id: u64, pitch: u8) {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+    let kind = if on {
+        LiveMidiKind::NoteOn {
+            note_id: id,
+            pitch,
+            velocity: 1.0,
+        }
+    } else {
+        LiveMidiKind::NoteOff {
+            note_id: id,
+            pitch,
+            velocity: 0,
+        }
+    };
+    graph
+        .queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind,
+        })])
+        .unwrap();
+}
+
+fn lifecycle_block(graph: &mut Renderer, faulted: bool) -> [[f32; 2]; 128] {
+    let mut tap = [[0.0; 2]; 128];
+    let result = graph.process_track_tap(&mut [[0.0; 2]; 128], 0, &mut tap);
+    if faulted {
+        assert!(matches!(result, Err(ndms_engine::RenderError::CustomFault)));
+    } else {
+        result.unwrap();
+    }
+    tap
+}
+
+fn gated_pitch(pitch: u8) -> [f32; 2] {
+    [f32::from(pitch) / 127.0, 0.0]
+}
+
+#[test]
+fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
+    let replacement = r#"
+        export default device({
+            kind: "midi",
+            onNote(n) { send({ ...n, pitch: n.pitch + 7, at: n.at + 13 }); },
+            onNoteOff(n) { send({ ...n, pitch: n.pitch + 7 }); }
+        });
+    "#;
+
+    for bypassed in [false, true] {
+        let (mut before, _) = midi_lifecycle_graph(MIDI_WITH_ECHO, false);
+        live_note(&mut before, true, 1, 60);
+        assert_eq!(lifecycle_block(&mut before, false), [gated_pitch(67); 128]);
+
+        let (mut graph, _) = midi_lifecycle_graph(
+            if bypassed {
+                MIDI_WITH_ECHO
+            } else {
+                replacement
+            },
+            bypassed,
+        );
+        if graph.continue_routing_from(&mut before) {
+            graph.continue_session_wires(&mut before, true);
+        } else {
+            graph.seek_for_graph_install(before.position());
+        }
+        drop(before);
+
+        assert_eq!(graph.position(), 128);
+        assert_eq!(lifecycle_block(&mut graph, false), [[0.0; 2]; 128]);
+        live_note(&mut graph, true, 2, 60);
+        let block = lifecycle_block(&mut graph, false);
+        let (delay, pitch) = if bypassed { (0, 60) } else { (13, 67) };
+        assert!(block[..delay].iter().all(|&sample| sample == [0.0; 2]));
+        assert!(
+            block[delay..]
+                .iter()
+                .all(|&sample| sample == gated_pitch(pitch))
+        );
+
+        live_note(&mut graph, false, 1, 60);
+        for _ in 0..3 {
+            assert_eq!(
+                lifecycle_block(&mut graph, false),
+                [gated_pitch(pitch); 128]
+            );
+        }
+        live_note(&mut graph, false, 2, 60);
+        assert_eq!(lifecycle_block(&mut graph, false), [[0.0; 2]; 128]);
+    }
+}
+
+#[test]
+fn f2372_clear_releases_sounding_notes_and_cancels_pending_echoes() {
+    let (mut graph, control) = midi_lifecycle_graph(MIDI_WITH_ECHO, false);
+    live_note(&mut graph, true, 1, 60);
+    for _ in 0..4 {
+        assert_eq!(lifecycle_block(&mut graph, false), [gated_pitch(67); 128]);
+    }
+    let block = lifecycle_block(&mut graph, false);
+    assert_eq!(block[..3], [gated_pitch(67); 3]);
+    let [held, _] = gated_pitch(67);
+    let [echo, _] = gated_pitch(72);
+    assert_eq!(block[3..], [[held + echo, 0.0]; 125]);
+
+    live_note(&mut graph, true, 2, 56);
+    lifecycle_block(&mut graph, false);
+    control.request_clear();
+    for _ in 0..5 {
+        assert_eq!(lifecycle_block(&mut graph, false), [[0.0; 2]; 128]);
+    }
+    assert_eq!(control.fault().0, 0);
+}
+
+#[test]
+fn f2372_midi_fault_releases_notes_and_recovers_to_dry_input() {
+    let (mut graph, telemetry) = midi_lifecycle_graph(
+        r#"
+        export default device({
+            kind: "midi",
+            onNote(n) {
+                send({ ...n, pitch: n.pitch + 7 });
+                send({ ...n, pitch: n.pitch + 12, at: n.at + 515 });
+                if (n.pitch == 61) {
+                    for (let i = 0; i < 16; i++) {
+                        send({ ...n, at: n.at + 42 });
+                    }
+                }
+            }
+        });
+        "#,
+        false,
+    );
+    live_note(&mut graph, true, 1, 60);
+    assert_eq!(lifecycle_block(&mut graph, false), [gated_pitch(67); 128]);
+
+    live_note(&mut graph, true, 99, 61);
+    assert_eq!(lifecycle_block(&mut graph, true), [[0.0; 2]; 128]);
+    assert_ne!(telemetry.fault().0, 0);
+    assert!(!graph.faulted());
+
+    live_note(&mut graph, true, 2, 60);
+    assert_eq!(lifecycle_block(&mut graph, true), [gated_pitch(60); 128]);
+    live_note(&mut graph, false, 1, 60);
+    for _ in 0..3 {
+        assert_eq!(lifecycle_block(&mut graph, true), [gated_pitch(60); 128]);
+    }
+    live_note(&mut graph, false, 2, 60);
+    assert_eq!(lifecycle_block(&mut graph, true), [[0.0; 2]; 128]);
+}
+
+#[test]
+fn f2372_custom_instrument_panic_cancels_other_channel_echoes() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let (mut graph, _) = midi_lifecycle_graph(MIDI_WITH_ECHO, false);
+    let notes = graph.observe_instruments().unwrap().unwrap();
+    let send = |graph: &mut Renderer, channel, kind| {
+        graph
+            .queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+                frame_offset: 0,
+                track: 0,
+                role: 0,
+                channel,
+                kind,
+            })])
+            .unwrap();
+    };
+
+    send(
+        &mut graph,
+        1,
+        LiveMidiKind::NoteOn {
+            note_id: 1,
+            pitch: 60,
+            velocity: 1.0,
+        },
+    );
+    assert_eq!(lifecycle_block(&mut graph, false), [gated_pitch(67); 128]);
+    assert_eq!(notes.sounding_notes(0), Some([0, 1 << (67 - 64)]));
+
+    send(&mut graph, 0, LiveMidiKind::AllNotesOff);
+    for _ in 0..5 {
+        let block = lifecycle_block(&mut graph, false);
+        assert!(!block.iter().any(|&sample| sample != [0.0; 2]));
+        assert_eq!(notes.sounding_notes(0), Some([0, 0]));
+    }
+}
+
+#[test]
+fn f2372_synth_panic_cancels_other_channel_echoes_with_or_without_a_midi_wire() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let bytes = ndms_custom::compiler::compile(MIDI_WITH_ECHO).unwrap();
+    let mut programs = CustomPrograms::default();
+    grant(&mut programs, 2, &bytes);
+
+    for routed in [false, true] {
+        let mut tracks = vec![json!({
+            "type":1, "instrument":{"kind":0},
+            "midiEffects":[reference("kind",7,2,&bytes)]
+        })];
+        if routed {
+            tracks.push(json!({"type":1, "instrument":{"kind":0}, "midiFromTracks":[0]}));
+        }
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
+            .unwrap();
+        let mut graph = Renderer::prepare_with_custom(&document, RATE, &programs).unwrap();
+        let notes = graph.observe_instruments().unwrap().unwrap();
+        let send = |graph: &mut Renderer, channel, kind| {
+            graph
+                .queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel,
+                    kind,
+                })])
+                .unwrap();
+        };
+
+        send(
+            &mut graph,
+            1,
+            LiveMidiKind::NoteOn {
+                note_id: 1,
+                pitch: 60,
+                velocity: 1.0,
+            },
+        );
+        assert!(
+            lifecycle_block(&mut graph, false)
+                .iter()
+                .any(|&sample| sample != [0.0; 2])
+        );
+        for track in 0..tracks.len() {
+            assert_eq!(notes.sounding_notes(track), Some([0, 1 << (67 - 64)]));
+        }
+        send(&mut graph, 0, LiveMidiKind::AllNotesOff);
+        for _ in 0..5 {
+            lifecycle_block(&mut graph, false);
+            for track in 0..tracks.len() {
+                assert_eq!(notes.sounding_notes(track), Some([0, 0]));
+            }
+        }
+    }
+}

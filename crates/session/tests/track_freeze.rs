@@ -357,3 +357,569 @@ fn save_as_does_not_reinterpret_stale_links_or_opaque_nota_metadata() {
         opaque
     );
 }
+
+const LEGACY_LINKS: &[u8] = br#"[
+  { "Source": 0, "Frozen": 1, "Revision": 7 }
+]"#;
+
+fn legacy_live_freeze_project(root: &std::path::Path, sidecar: &[u8]) -> std::path::PathBuf {
+    let path = root.join("legacy.nota");
+    let sample = "samples/00000000000000000000000000000001.wav";
+    std::fs::create_dir_all(path.join("samples")).unwrap();
+    std::fs::copy(bounce([0.25, 0.125]).path(), path.join(sample)).unwrap();
+    let manifest = json!({
+        "formatVersion": 39,
+        "tracks": [
+            {"type": 1, "name": "Source", "mute": true, "solo": false, "armed": false},
+            {"type": 0, "name": "Source (frozen)", "pan": 0.25,
+             "audioClips": [{"sample": sample, "startBeat": 0, "active": true, "lengthFrames": 480}]},
+            {"type": 0, "name": "Native", "mute": true, "liveFreezeSource": 0},
+            {"type": 0, "name": "Native (frozen)", "liveFreezeBounce": 0},
+            {"type": 0, "name": "Unrelated"}
+        ]
+    });
+    std::fs::write(
+        path.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(path.join("freeze-links.json"), sidecar).unwrap();
+    path
+}
+
+fn freeze_sidecar_at(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path.join("freeze-links.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn legacy_live_freeze_roundtrips_with_stable_identity_across_save_and_history() {
+    use ndms_session::live_freeze::{Capture, Edit};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = legacy_live_freeze_project(root.path(), LEGACY_LINKS);
+    let original = std::fs::read(path.join("project.json")).unwrap();
+    let mut s = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let source = s.track_id(0).unwrap();
+    let bounce_track = s.track_id(1).unwrap();
+    let native = s.track_id(2).unwrap();
+    let native_bounce = s.track_id(3).unwrap();
+    assert!(!s.is_dirty());
+    assert!(!s.can_undo());
+    assert!(!s.live_freeze_link(source).unwrap().editing);
+    assert_eq!(s.live_freeze_link(bounce_track).unwrap().source, source);
+    assert_eq!(s.live_freeze_link(native).unwrap().bounce, native_bounce);
+    assert_eq!(std::fs::read(path.join("project.json")).unwrap(), original);
+    assert_eq!(
+        std::fs::read(path.join("freeze-links.json")).unwrap(),
+        LEGACY_LINKS
+    );
+
+    let unchanged = root.path().join("unchanged.nota");
+    ndms_storage::save_as(s.document(), &unchanged).unwrap();
+    assert_eq!(
+        std::fs::read(unchanged.join("freeze-links.json")).unwrap(),
+        LEGACY_LINKS
+    );
+
+    s.apply(
+        s.stamp(),
+        &[
+            Command::MoveTrack {
+                track: bounce_track,
+                index: 4,
+            },
+            Command::RenameTrack {
+                track: source,
+                name: "Renamed source".into(),
+            },
+        ],
+    )
+    .unwrap();
+    edit_bounce(&mut s, source, Edit::Begin);
+    s.apply(
+        s.stamp(),
+        &[
+            Command::SetSolo {
+                track: source,
+                value: true,
+            },
+            Command::SetCue {
+                track: source,
+                value: true,
+            },
+        ],
+    )
+    .unwrap();
+    let editing_tracks = s.document().manifest()["tracks"].clone();
+    let reordered = root.path().join("reordered.nota");
+    let saved = ndms_storage::save_as(s.document(), &reordered).unwrap();
+    assert_eq!(
+        freeze_sidecar_at(&reordered),
+        json!([{"Source": 0, "Frozen": 4, "Revision": 7}])
+    );
+    let projected_path = reordered.join("project.json");
+    let disk_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&projected_path).unwrap()).unwrap();
+    let links = freeze_sidecar_at(&reordered);
+    let legacy_source = links[0]["Source"].as_u64().unwrap() as usize;
+    let legacy_bounce = links[0]["Frozen"].as_u64().unwrap() as usize;
+    let disk = &disk_manifest["tracks"];
+    // ProjectService restores solo before LoadFreezeLinks mutes the source.
+    assert_eq!(disk[legacy_source]["mute"], true);
+    assert_eq!(disk[legacy_source]["solo"], false);
+    assert_eq!(disk[legacy_source]["cue"], false);
+    assert_eq!(disk[legacy_bounce]["solo"], true);
+    assert_ne!(disk[legacy_bounce]["mute"], true);
+    assert_eq!(disk[legacy_bounce]["cue"], true);
+    let reopened = ProjectSession::new(ProjectDocument::open(&reordered).unwrap());
+    for index in [legacy_source, legacy_bounce] {
+        for field in ["mute", "solo", "muteBeforeSolo", "cue", "armed", "monitor"] {
+            assert_eq!(
+                reopened.document().manifest()["tracks"][index].get(field),
+                editing_tracks[index].get(field),
+                "{field} on track {index}"
+            );
+        }
+    }
+    assert!(
+        reopened
+            .live_freeze_link(reopened.track_id(4).unwrap())
+            .unwrap()
+            .editing
+    );
+    s.mark_saved_as(saved).unwrap();
+
+    let preview = s
+        .command_snapshot()
+        .preview_track_bounce(source, Capture::Done, bounce([-0.25, -0.125]))
+        .unwrap();
+    s.commit_preview(preview).unwrap();
+    let refrozen = root.path().join("refrozen.nota");
+    let saved = ndms_storage::save_as(s.document(), &refrozen).unwrap();
+    assert_eq!(
+        freeze_sidecar_at(&refrozen),
+        json!([{"Source": 0, "Frozen": 4, "Revision": 8}])
+    );
+    s.mark_saved_as(saved).unwrap();
+
+    edit_bounce(&mut s, source, Edit::Unlink);
+    assert!(s.live_freeze_link(source).is_none());
+    let unlinked = root.path().join("unlinked.nota");
+    let saved = ndms_storage::save_as(s.document(), &unlinked).unwrap();
+    assert!(!unlinked.join("freeze-links.json").exists());
+    s.mark_saved_as(saved).unwrap();
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(s.live_freeze_link(source).unwrap().bounce, bounce_track);
+    let restored = root.path().join("restored.nota");
+    ndms_storage::save_as(s.document(), &restored).unwrap();
+    assert_eq!(
+        freeze_sidecar_at(&restored),
+        json!([{"Source": 0, "Frozen": 4, "Revision": 8}])
+    );
+    s.redo(s.stamp()).unwrap();
+    assert!(s.live_freeze_link(source).is_none());
+    assert_eq!(s.live_freeze_link(native_bounce).unwrap().source, native);
+    assert_eq!(std::fs::read(path.join("project.json")).unwrap(), original);
+    assert_eq!(
+        std::fs::read(path.join("freeze-links.json")).unwrap(),
+        LEGACY_LINKS
+    );
+}
+
+#[test]
+fn legacy_live_freeze_leaves_bad_or_unknown_sidecars_opaque() {
+    let oversized = vec![b' '; 1024 * 1024 + 1];
+    for sidecar in [
+        br#"[{"Source":0,"Frozen":1,"Revision":7,"Unknown":true}]"#.as_slice(),
+        br#"[{"Source":0,"Frozen":1,"Frozen":4,"Revision":7}]"#.as_slice(),
+        br#"[{"Source":0,"Frozen":1,"Revision":7},{"Source":4,"Frozen":1,"Revision":0}]"#
+            .as_slice(),
+        br#"[{"Source":0,"Frozen":4,"Revision":7}]"#.as_slice(),
+        br#"[{"Source":2,"Frozen":3,"Revision":7}]"#.as_slice(),
+        br#"[{"Source":0,"Frozen":99,"Revision":7}]"#.as_slice(),
+        br#"[{"Source":0,"Frozen":0,"Revision":7}]"#.as_slice(),
+        br#"[{"Source":0,"Frozen":1,"Revision":-1}]"#.as_slice(),
+        br#"[{"Source":0,"Frozen":1}"#.as_slice(),
+        oversized.as_slice(),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = legacy_live_freeze_project(root.path(), sidecar);
+        let mut s = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert!(s.live_freeze_link(s.track_id(0).unwrap()).is_none());
+        assert!(s.live_freeze_link(s.track_id(2).unwrap()).is_some());
+        let retained = root.path().join("retained.nota");
+        ndms_storage::save_as(s.document(), &retained).unwrap();
+        assert!(std::fs::read(retained.join("freeze-links.json")).unwrap() == sidecar);
+        let source = s.track_id(0).unwrap();
+        s.apply(
+            s.stamp(),
+            &[Command::MoveTrack {
+                track: source,
+                index: 3,
+            }],
+        )
+        .unwrap();
+        let unsupported = root.path().join("unsupported.nota");
+        assert!(matches!(
+            ndms_storage::save_as(s.document(), &unsupported),
+            Err(ndms_storage::SaveError::Metadata(name)) if name == "freeze-links.json"
+        ));
+        assert!(!unsupported.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_live_freeze_refuses_symlinks_and_changed_managed_source() {
+    let root = tempfile::tempdir().unwrap();
+    let path = legacy_live_freeze_project(root.path(), LEGACY_LINKS);
+    let sidecar = path.join("freeze-links.json");
+    let original = ProjectDocument::open(&path).unwrap();
+    let foreign = root.path().join("elsewhere.json");
+    std::fs::rename(&sidecar, &foreign).unwrap();
+    std::os::unix::fs::symlink(&foreign, &sidecar).unwrap();
+    let observed = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert!(
+        observed
+            .live_freeze_link(observed.track_id(0).unwrap())
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&foreign).unwrap(), LEGACY_LINKS);
+
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::write(&sidecar, br#"[{"Source":0,"Frozen":1,"Revision":8}]"#).unwrap();
+    let destination = root.path().join("rejected.nota");
+    assert!(ndms_storage::save_as(&original, &destination).is_err());
+    assert!(!destination.exists());
+    assert_eq!(
+        freeze_sidecar_at(&path),
+        json!([{"Source": 0, "Frozen": 1, "Revision": 8}])
+    );
+}
+
+#[test]
+fn legacy_live_freeze_save_cannot_activate_stale_links() {
+    let root = tempfile::tempdir().unwrap();
+    let path = legacy_live_freeze_project(root.path(), LEGACY_LINKS);
+    let manifest_path = path.join("project.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["tracks"][1]["name"] = json!("Other (frozen)");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let mut s = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert!(s.live_freeze_link(s.track_id(0).unwrap()).is_none());
+    assert!(
+        s.document()
+            .warnings()
+            .iter()
+            .any(|w| w.contains("freeze-links.json"))
+    );
+    s.apply(
+        s.stamp(),
+        &[Command::RenameTrack {
+            track: s.track_id(1).unwrap(),
+            name: "Source (frozen)".into(),
+        }],
+    )
+    .unwrap();
+
+    let destination = root.path().join("would-activate.nota");
+    assert!(matches!(
+        ndms_storage::save_as(s.document(), &destination),
+        Err(ndms_storage::SaveError::Metadata(name)) if name == "freeze-links.json"
+    ));
+    assert!(!destination.exists());
+    assert_eq!(
+        std::fs::read(path.join("freeze-links.json")).unwrap(),
+        LEGACY_LINKS
+    );
+}
+
+#[test]
+fn legacy_live_freeze_accepts_moved_and_split_bounce_with_unique_names() {
+    let root = tempfile::tempdir().unwrap();
+    let sidecar = br#"[{"Source":0,"Frozen":4,"Revision":7}]"#;
+    let path = legacy_live_freeze_project(root.path(), sidecar);
+    let manifest_path = path.join("project.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks.swap(1, 4);
+    let sample = tracks[4]["audioClips"][0]["sample"].clone();
+    tracks[4]["audioClips"] = json!([
+        {"sample": sample, "startBeat": 2.0, "sourceOffsetFrames": 0, "lengthFrames": 240},
+        {"sample": sample, "startBeat": 2.01, "sourceOffsetFrames": 240, "lengthFrames": 240}
+    ]);
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let link = session
+        .live_freeze_link(session.track_id(0).unwrap())
+        .unwrap();
+    assert_eq!(link.bounce, session.track_id(4).unwrap());
+    assert_eq!(
+        session.document().manifest()["tracks"][4]["audioClips"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!session.is_dirty());
+
+    manifest["tracks"][1]["name"] = json!("Source (frozen)");
+    manifest["tracks"][1]["audioClips"] = manifest["tracks"][4]["audioClips"].clone();
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let ambiguous = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert!(
+        ambiguous
+            .live_freeze_link(ambiguous.track_id(0).unwrap())
+            .is_none()
+    );
+    let retained = root.path().join("ambiguous.nota");
+    ndms_storage::save_as(ambiguous.document(), &retained).unwrap();
+    assert_eq!(
+        std::fs::read(retained.join("freeze-links.json")).unwrap(),
+        sidecar
+    );
+}
+
+fn legacy_live_freeze_with_external_mix(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, serde_json::Value) {
+    use ndms_session::live_freeze::Edit;
+
+    let path = legacy_live_freeze_project(root, LEGACY_LINKS);
+    let mut s = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let source = s.track_id(0).unwrap();
+    edit_bounce(&mut s, source, Edit::Begin);
+    s.apply(
+        s.stamp(),
+        &[
+            Command::SetMute {
+                track: source,
+                value: true,
+            },
+            Command::SetMute {
+                track: source,
+                value: false,
+            },
+        ],
+    )
+    .unwrap();
+    let edited = root.join("editing.nota");
+    ndms_storage::save_as(s.document(), &edited).unwrap();
+
+    let path = edited.join("project.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["tracks"][1]["mute"], false);
+    raw["tracks"][1]["mute"] = true.into();
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    (edited, raw)
+}
+
+#[test]
+fn legacy_live_freeze_keeps_external_mix_changes_when_the_saved_edit_differs() {
+    use ndms_session::live_freeze::Edit;
+
+    let root = tempfile::tempdir().unwrap();
+    let (edited, mut raw) = legacy_live_freeze_with_external_mix(root.path());
+    raw["tracks"][0]["futureFreezeData"] = json!({"keep": "unrecognized"});
+    std::fs::write(
+        edited.join("project.json"),
+        serde_json::to_vec(&raw).unwrap(),
+    )
+    .unwrap();
+
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&edited).unwrap());
+    assert!(
+        !reopened
+            .live_freeze_link(reopened.track_id(0).unwrap())
+            .unwrap()
+            .editing
+    );
+    assert_eq!(reopened.document().manifest()["tracks"][1]["mute"], true);
+    let retained = root.path().join("retained.nota");
+    ndms_storage::save_as(reopened.document(), &retained).unwrap();
+    let copy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(retained.join("project.json")).unwrap()).unwrap();
+    assert_eq!(
+        copy["tracks"][0]["futureFreezeData"],
+        raw["tracks"][0]["futureFreezeData"]
+    );
+    let source = reopened.track_id(0).unwrap();
+    edit_bounce(&mut reopened, source, Edit::Begin);
+    reopened
+        .apply(
+            reopened.stamp(),
+            &[Command::SetCue {
+                track: source,
+                value: true,
+            }],
+        )
+        .unwrap();
+    let saved =
+        ndms_storage::save_as(reopened.document(), &root.path().join("re-edit.nota")).unwrap();
+    let edited_again = ProjectSession::new(saved);
+    assert!(
+        edited_again
+            .live_freeze_link(edited_again.track_id(0).unwrap())
+            .unwrap()
+            .editing
+    );
+    assert_eq!(edited_again.document().manifest()["tracks"][0]["cue"], true);
+    let discarded = json!([raw["tracks"][0]["liveFreezeSavedEdit"]]);
+    assert_eq!(copy["liveFreezeDiscardedEdits"], discarded);
+    assert_eq!(
+        edited_again.document().manifest()["liveFreezeDiscardedEdits"],
+        discarded
+    );
+}
+
+#[test]
+fn legacy_live_freeze_unknown_edit_payload_stays_with_its_owner() {
+    assert_unknown_edit_payload_owner(None);
+}
+
+#[test]
+fn legacy_live_freeze_unknown_mix_fields_stay_with_their_owner() {
+    assert_unknown_edit_payload_owner(Some("source"));
+    assert_unknown_edit_payload_owner(Some("bounce"));
+}
+
+fn assert_unknown_edit_payload_owner(unknown_map: Option<&str>) {
+    let root = tempfile::tempdir().unwrap();
+    let (edited, mut raw) = legacy_live_freeze_with_external_mix(root.path());
+    let payload = &mut raw["tracks"][0]["liveFreezeSavedEdit"];
+    let unknown_field = match unknown_map {
+        Some(map) => &mut payload[map],
+        None => &mut *payload,
+    };
+    unknown_field["futureMix"] = json!(true);
+    let expected = payload.clone();
+    std::fs::write(
+        edited.join("project.json"),
+        serde_json::to_vec(&raw).unwrap(),
+    )
+    .unwrap();
+
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&edited).unwrap());
+    let owner = reopened.track_id(0).unwrap();
+    assert!(!reopened.live_freeze_link(owner).unwrap().editing);
+    assert_eq!(
+        reopened.document().manifest()["tracks"][0]["liveFreezeSavedEdit"],
+        expected,
+        "opaque payload on open for {unknown_map:?}"
+    );
+    reopened
+        .apply(
+            reopened.stamp(),
+            &[Command::MoveTrack {
+                track: owner,
+                index: 4,
+            }],
+        )
+        .unwrap();
+
+    let destination = root.path().join("moved.nota");
+    let saved = ndms_storage::save_as(reopened.document(), &destination).unwrap();
+    let tracks = saved.manifest()["tracks"].as_array().unwrap();
+    assert!(
+        tracks[..4]
+            .iter()
+            .all(|track| track.get("liveFreezeSavedEdit").is_none())
+    );
+    assert_eq!(tracks[4]["name"], "Source");
+    assert_eq!(tracks[4]["liveFreezeSavedEdit"], expected);
+    assert!(saved.manifest().get("liveFreezeDiscardedEdits").is_none());
+}
+
+#[test]
+fn legacy_live_freeze_reverting_external_mix_stays_frozen_on_save() {
+    let root = tempfile::tempdir().unwrap();
+    let (edited, _) = legacy_live_freeze_with_external_mix(root.path());
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&edited).unwrap());
+    reopened
+        .apply(
+            reopened.stamp(),
+            &[Command::SetMute {
+                track: reopened.track_id(1).unwrap(),
+                value: false,
+            }],
+        )
+        .unwrap();
+
+    let saved =
+        ndms_storage::save_as(reopened.document(), &root.path().join("reverted.nota")).unwrap();
+    let saved = ProjectSession::new(saved);
+    assert!(
+        !saved
+            .live_freeze_link(saved.track_id(0).unwrap())
+            .unwrap()
+            .editing
+    );
+    assert_eq!(saved.document().manifest()["tracks"][1]["mute"], false);
+}
+
+#[test]
+fn legacy_live_freeze_flatten_after_external_mix_keeps_discarded_snapshot() {
+    use ndms_session::live_freeze::Edit;
+
+    let root = tempfile::tempdir().unwrap();
+    let (edited, raw) = legacy_live_freeze_with_external_mix(root.path());
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&edited).unwrap());
+    let source = reopened.track_id(0).unwrap();
+    edit_bounce(&mut reopened, source, Edit::FlattenLink);
+
+    let destination = root.path().join("flattened.nota");
+    let saved = ndms_storage::save_as(reopened.document(), &destination).unwrap();
+    assert!(!destination.join("freeze-links.json").exists());
+    assert_eq!(saved.manifest()["tracks"][0]["type"], 0);
+    assert_eq!(saved.manifest()["tracks"][0]["mute"], true);
+    assert_eq!(
+        saved.manifest()["liveFreezeDiscardedEdits"],
+        json!([raw["tracks"][0]["liveFreezeSavedEdit"]])
+    );
+}
+
+#[test]
+fn legacy_live_freeze_shared_strip_does_not_bind_a_stale_pair() {
+    let root = tempfile::tempdir().unwrap();
+    let path = legacy_live_freeze_project(root.path(), LEGACY_LINKS);
+    let manifest_path = path.join("project.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    let mut actual_source = tracks[0].clone();
+    let mut actual_bounce = tracks[1].clone();
+    actual_source["pan"] = json!(-0.25);
+    actual_bounce["pan"] = json!(-0.25);
+    tracks[0]["name"] = json!("Guide");
+    tracks[0]["pan"] = json!(0.25);
+    tracks[1]["name"] = json!("Room tone");
+    tracks.extend([actual_source, actual_bounce]);
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert!(
+        reopened
+            .live_freeze_link(reopened.track_id(0).unwrap())
+            .is_none()
+    );
+    assert!(
+        reopened
+            .live_freeze_link(reopened.track_id(1).unwrap())
+            .is_none()
+    );
+    let destination = root.path().join("stale.nota");
+    let saved = ndms_storage::save_as(reopened.document(), &destination).unwrap();
+    assert_eq!(saved.manifest()["tracks"][0]["mute"], true);
+    assert!(
+        saved.manifest()["tracks"][0]
+            .get("liveFreezeSource")
+            .is_none()
+    );
+    assert_eq!(
+        std::fs::read(destination.join("freeze-links.json")).unwrap(),
+        LEGACY_LINKS
+    );
+}

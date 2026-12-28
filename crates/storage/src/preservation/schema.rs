@@ -88,6 +88,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             | "liveFreezeSource"
             | "liveFreezeBounce"
             | "liveFreezeEditing"
+            | ndms_project::LEGACY_FREEZE_REVISION
             | "frozenState" => Leaf,
             "midiInputs" => Array("MidiInputRouteDto"),
             "instrument" => Object("InstrumentDto"),

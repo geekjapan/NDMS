@@ -1993,7 +1993,19 @@ impl Arrangement {
                 .is_some();
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let route = &tracks[track.number - 1];
-        let frozen = crate::freeze::Edit::of(route) == Some(crate::freeze::Edit::Unfreeze);
+        let live_freeze = session.live_freeze_link(track.id);
+        let live_status = live_freeze.map(|link| {
+            track_menu
+                .language
+                .text(match (track.id == link.source, link.editing) {
+                    (true, false) => "Source asleep",
+                    (true, true) => "Editing source",
+                    (false, false) => "Bounce active",
+                    (false, true) => "Bounce on hold",
+                })
+        });
+        let frozen = live_freeze.is_none()
+            && crate::freeze::Edit::of(route) == Some(crate::freeze::Edit::Unfreeze);
         let response = ui.interact(
             target,
             ui.id().with(("track-header", track.id)),
@@ -2014,6 +2026,15 @@ impl Arrangement {
             }
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
+        let response = if let Some(status) = live_status {
+            let description = format!("{} · {status}", track_menu.language.text("Live freeze"));
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_description(description.as_str());
+            });
+            response.on_hover_text(description)
+        } else {
+            response
+        };
         if response.clicked() {
             response.request_focus();
             self.header_clicked(ui, song, outline, track);
@@ -2089,6 +2110,8 @@ impl Arrangement {
             role_color("TrackHeaderSelected", themed(SELECTED))
         } else if response.hovered() {
             themed(SELECTED)
+        } else if live_freeze.is_some() {
+            mix(themed(PANEL), themed(SOLO), 0.13)
         } else {
             themed(PANEL)
         };
@@ -2167,13 +2190,32 @@ impl Arrangement {
         {
             title_right -= takes::DISCLOSURE_WIDTH;
         }
-        let indent = (outline.depth(track).min(5) as f32 * 9.0)
-            .min((title_right - rect.left() - title_x - 25.0).max(0.0));
+        let ice = themed(SOLO);
+        let mut name_x = rect.left() + title_x;
+        if let Some(link) = live_freeze.filter(|_| !short_title || title_right - name_x >= 15.0) {
+            let source = link.source == track.id;
+            let active = source == link.editing;
+            let badge_x = if short_title {
+                name_x += 16.0;
+                name_x - 10.0
+            } else {
+                name_x - 7.0
+            };
+            let center = pos2(badge_x, rect.top() + title_y);
+            crate::freeze::paint_link_badge(
+                &painter.with_clip_rect(target),
+                center,
+                source,
+                if active { ice } else { themed(MUTED) },
+            );
+        }
+        let indent =
+            (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
         title(
             painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
-            pos2(rect.left() + title_x + indent, rect.top() + title_y),
+            pos2(name_x + indent, rect.top() + title_y),
             &track.title,
-            title_right - rect.left() - title_x - 5.0 - indent,
+            title_right - name_x - 5.0 - indent,
             if compact { 11.0 } else { 13.0 },
             themed(if compact_override { AMBER } else { INK }),
         );
@@ -2204,6 +2246,16 @@ impl Arrangement {
                 target.width() - title_x - 1.0,
                 11.0,
                 themed(MUTED),
+            );
+        }
+        if let Some(status) = live_status.filter(|_| !compact && !show_picker) {
+            title(
+                painter.with_clip_rect(target),
+                rect.left_top() + vec2(title_x, 58.0),
+                status,
+                target.width() - title_x - 5.0,
+                11.0,
+                ice,
             );
         }
         if frozen {

@@ -170,6 +170,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if let Some(reason) = state.rejected {
         return Err(reason.into());
     }
+    if state.history.is_some()
+        && (!state.edits.is_empty()
+            || state.annotation.is_some()
+            || state.draft.is_some()
+            || state.user_tools.invoked())
+    {
+        return Err("undo or redo must be the only action in a run".into());
+    }
     if state.draft.is_some() && (!state.edits.is_empty() || state.annotation.is_some()) {
         return Err("a draft must be the only edit in a run".into());
     }
@@ -180,6 +188,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         edits: std::mem::take(&mut state.edits),
         annotation: state.annotation.take(),
         draft: state.draft.take(),
+        history: state.history.take(),
         granted_edits: std::mem::take(&mut state.granted_edits),
         used_user_tools: state
             .user_tools
@@ -228,6 +237,7 @@ impl ExecutionBudget {
 struct Staging {
     edits: Vec<Edit>,
     annotation: Option<crate::VersionAnnotation>,
+    history: Option<crate::HistoryAction>,
     draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
@@ -1048,13 +1058,19 @@ fn install_bridge<'js>(
         .map(Rc::new);
     let can_draft =
         tool_id.is_none() && state.borrow().local_run && state.borrow().project.draft_id.is_some();
-    let drafts = if can_draft {
-        crate::tool_draft::OPERATIONS
-    } else {
-        &[]
-    };
+    let can_draft_device = can_draft
+        && source_snapshot
+            .as_ref()
+            .is_some_and(|view| view.has_device_source());
+    let drafts = crate::tool_draft::OPERATIONS
+        .iter()
+        .filter(|(op, _)| can_draft && (*op != "draft_custom_device" || can_draft_device));
     let annotation = crate::project_history::ANNOTATE_OPERATION;
     let can_annotate = tool_id.is_none() && state.borrow().project.can_annotate_versions;
+    let can_history = tool_id.is_none()
+        && state.borrow().local_run
+        && !can_annotate
+        && state.borrow().project.history_actions.is_some();
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         let sources = source_snapshot.clone();
@@ -1124,6 +1140,37 @@ fn install_bridge<'js>(
             })?;
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
+            if matches!(operation.as_str(), "undo" | "redo") {
+                if !can_history
+                    || !state.allow_edits
+                    || state.accepting_declarations
+                    || !matches!(
+                        state.declaration.as_ref().map(|tool| tool.can),
+                        Some(ToolAccess::Change | ToolAccess::Destroy)
+                    )
+                    || state.history.is_some()
+                    || arguments != "{}"
+                {
+                    return Err(state.reject(
+                        &ctx,
+                        "undo or redo requires a single direct change request with no arguments",
+                    ));
+                }
+                let action = if operation == "undo" {
+                    crate::HistoryAction::Undo
+                } else {
+                    crate::HistoryAction::Redo
+                };
+                state.history = Some(action);
+                return Ok(Value::new_bool(
+                    ctx,
+                    state
+                        .project
+                        .history_actions
+                        .as_ref()
+                        .is_some_and(|steps| steps.contains(&action)),
+                ));
+            }
             if is_draft {
                 return stage_tool_draft(
                     ctx,
@@ -1360,7 +1407,8 @@ fn install_bridge<'js>(
         && !state.borrow().project.transport.playing
         && state.borrow().project.midi_roles.has_output();
     let available = move |name: &str| {
-        midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")
+        (midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role"))
+            && (can_history || !matches!(name, "undo" | "redo"))
     };
     let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS
         .iter()
@@ -1844,6 +1892,7 @@ fn install_bridge<'js>(
                 && !plugin_edits.iter().any(|(operation, _)| *operation == name))
             || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
             || (!can_annotate && name == annotation.0)
+            || (!can_draft_device && name == "draft_custom_device")
             || (!can_draft
                 && crate::tool_draft::OPERATIONS
                     .iter()
@@ -2058,6 +2107,10 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         .any(|(op, _)| *op == name)
     {
         let mut tool = catalog.definition(name)?;
+        if name == "draft_custom_device" {
+            tool["description"] = "Propose a DSP script or device patch for the Custom audio effect shared for this run. The device editor validates it for owner review after this standalone run. The running effect stays unchanged.".into();
+            return Some(tool);
+        }
         tool["description"] = if name == "draft_user_tool" {
             "Propose JavaScript for owner review. Returns a reserved UUID. The desktop checks syntax without running the source after this local run succeeds. A draft must be the only edit."
         } else {

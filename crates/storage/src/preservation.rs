@@ -16,11 +16,12 @@ pub(crate) fn validate(
     bundle: &Path,
     managed_pattern: bool,
     managed_midi_map: bool,
+    managed_freeze: bool,
 ) -> Result<(), SaveError> {
     preserve(before, after, Shape::Object("ProjectDocument"), "")?;
     let sidecar = [
         "controlleroverrides.json",
-        "freeze-links.json",
+        ndms_project::FREEZE_LINKS_SIDECAR,
         "midimap.json",
         "modular-layout.json",
         ndms_project::PATTERN_ROWS_SIDECAR,
@@ -30,6 +31,7 @@ pub(crate) fn validate(
     .find(|name| {
         (!managed_pattern || *name != ndms_project::PATTERN_ROWS_SIDECAR)
             && (!managed_midi_map || *name != ndms_project::MIDI_MAP_SIDECAR)
+            && (!managed_freeze || *name != ndms_project::FREEZE_LINKS_SIDECAR)
             && bundle.join(name).exists()
     });
     if let Some(sidecar) = sidecar

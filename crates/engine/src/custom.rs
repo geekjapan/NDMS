@@ -592,12 +592,23 @@ impl CustomDevice {
         context: ProcessContext,
         emit: impl FnMut(MidiEvent),
     ) -> Result<(), CustomError> {
+        self.process_midi_with_track_panic(frames, events, context, false, emit)
+    }
+
+    pub(crate) fn process_midi_with_track_panic(
+        &mut self,
+        frames: usize,
+        events: &[MidiEvent],
+        context: ProcessContext,
+        track_panic: bool,
+        emit: impl FnMut(MidiEvent),
+    ) -> Result<(), CustomError> {
         let started = self.before();
         let result = self
             .runtime
             .as_mut()
             .ok_or(ndms_custom::Error::Unapproved)?
-            .process_midi(frames, events, context, emit);
+            .process_midi_with_track_panic(frames, events, context, track_panic, emit);
         self.after(started, &result, frames, context.beat);
         result.map_err(Into::into)
     }

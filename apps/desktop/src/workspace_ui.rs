@@ -2976,6 +2976,17 @@ impl Desktop {
                     None => {}
                 }
             }
+            Modal::LegacyFreeze(confirmation) => {
+                let result = confirmation.show(ctx, self.settings.preview().ui_language());
+                match result.inner {
+                    Some(true) => actions.push(Action::ConfirmLegacyFreeze(confirmation)),
+                    Some(false) => {}
+                    None if !result.should_close() => {
+                        self.modal = Some(Modal::LegacyFreeze(confirmation));
+                    }
+                    None => {}
+                }
+            }
             Modal::FlattenTrack(stamp, track) => {
                 let result = egui::Modal::new("flatten-track".into()).show(ctx, |ui| {
                     ui.label(crate::theme::strong(tr("Flatten track"), 21.0));

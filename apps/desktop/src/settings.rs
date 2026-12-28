@@ -1170,6 +1170,27 @@ impl Language {
             "Freeze track" => "トラックをフリーズ",
             "Freeze {count} tracks" => "{count} トラックをフリーズ",
             "Live freeze" => "ライブフリーズ",
+            "Confirm linked tracks" => "リンクされたトラックを確認",
+            "This older project linked tracks by position. Check both tracks before continuing." => {
+                "この旧形式のプロジェクトはトラックを位置でリンクしています。続行する前に両方のトラックを確認してください。"
+            }
+            "Source track" => "フリーズ元トラック",
+            "Bounced track" => "フリーズ音声トラック",
+            "Delete the bounced track and reactivate the source track." => {
+                "フリーズ音声トラックを削除し、フリーズ元トラックを有効にします。"
+            }
+            "Delete bounced track" => "フリーズ音声トラックを削除",
+            "Replace all audio clips on the bounced track with a new render of the source track." => {
+                "フリーズ元トラックを再レンダリングし、フリーズ音声トラックのすべてのオーディオクリップを置き換えます。"
+            }
+            "Replace bounced audio" => "フリーズ音声を置き換え",
+            "Delete the source track and keep the bounced audio." => {
+                "フリーズ元トラックを削除し、フリーズ音声を残します。"
+            }
+            "Source asleep" => "フリーズ元は休止中",
+            "Editing source" => "フリーズ元を編集中",
+            "Bounce active" => "フリーズ音声が有効",
+            "Bounce on hold" => "フリーズ音声は休止中",
             "Edit source" => "フリーズ元を編集",
             "Done (re-freeze)" => "完了して再フリーズ",
             "Discard" => "破棄",

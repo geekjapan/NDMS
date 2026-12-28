@@ -30,7 +30,7 @@ mod scene_capture;
 mod source_reads;
 mod versions;
 
-pub(crate) use authoring::valid_script_id;
+pub(crate) use authoring::{DraftOrigin, valid_script_id};
 pub(crate) use midi_runs::midi_tool_label;
 pub(crate) use scene_capture::SceneCapture;
 
@@ -51,6 +51,7 @@ pub(crate) struct ScriptPanel {
     watch: Option<event_watch::EventWatch>,
     feedback: Option<Result<Completion, String>>,
     draft: Option<authoring::Draft>,
+    source_editor: Option<egui::Id>,
     library: library::Library,
     mcp_draft: Option<authoring::McpDraft>,
     authoring_notice: Option<&'static str>,
@@ -179,7 +180,7 @@ enum Intent {
         arguments: serde_json::Map<String, Value>,
     },
     Cancel,
-    ResolveDestroy {
+    ResolveEdits {
         id: u64,
         confirm: bool,
     },
@@ -291,6 +292,10 @@ struct Pending {
 }
 
 impl Pending {
+    fn can_stop_script(&self) -> bool {
+        !matches!(self.purpose, Purpose::Inspect | Purpose::Event) && !self.cancel.is_cancelled()
+    }
+
     fn spawn(
         session: &ProjectSession,
         ctx: &Context,
@@ -512,7 +517,17 @@ impl Review {
         }
     }
 
-    fn show_source(&mut self, ui: &mut Ui) {
+    fn run_enabled(&self, scripts: &[Value]) -> bool {
+        self.bundle.enabled()
+            && self.validation_error.is_none()
+            && self.bundle.project_index().is_none_or(|index| {
+                scripts
+                    .get(index)
+                    .is_some_and(|entry| Entry(entry).enabled())
+            })
+    }
+
+    fn show_source(&mut self, ui: &mut Ui) -> egui::Id {
         ui.label(theme::digits(display_source(self.bundle.reference()), 12.0));
         ui.label(theme::digits(
             format!("SHA-256  {}", self.bundle.fingerprint()),
@@ -549,17 +564,20 @@ impl Review {
                 *error.first_frame.get_or_insert(frame) == frame,
             )
         });
-        theme::panel(theme::WELL, 8, 6).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ScrollArea::vertical()
-                .id_salt((self.bundle.fingerprint().to_string(), self.page))
-                .animated(!reveal)
-                .max_height(152.0)
-                .show(ui, |ui| {
-                    ui.set_min_height(92.0);
-                    code_editor::review(ui, source, start..end, first_line, error_line, reveal);
-                });
-        });
+        theme::panel(theme::WELL, 8, 6)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt((self.bundle.fingerprint().to_string(), self.page))
+                    .animated(!reveal)
+                    .max_height(152.0)
+                    .show(ui, |ui| {
+                        ui.set_min_height(92.0);
+                        code_editor::review(ui, source, start..end, first_line, error_line, reveal)
+                    })
+                    .inner
+            })
+            .inner
     }
 
     fn mark_source_error(&mut self, line: usize) -> bool {
@@ -1036,6 +1054,63 @@ impl ScriptPanel {
         review
     }
 
+    pub(crate) fn source_shortcut(
+        &self,
+        ctx: &Context,
+        session: &ProjectSession,
+    ) -> Option<ScriptAction> {
+        if self.source_editor.is_none() || self.source_editor != crate::focused_text(ctx) {
+            return None;
+        }
+        let mut intent = None;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if !modifiers.matches_exact(egui::Modifiers::CTRL)
+                    && !modifiers.matches_exact(egui::Modifiers::COMMAND)
+                {
+                    return true;
+                }
+                match key {
+                    egui::Key::S if self.draft.is_some() => {
+                        if !repeat {
+                            intent = Some(Intent::SaveDraft);
+                        }
+                    }
+                    egui::Key::Enter if self.draft.is_none() => {
+                        if !repeat {
+                            if self.pending.as_ref().is_some_and(Pending::can_stop_script) {
+                                intent = Some(Intent::Cancel);
+                            } else if !self.busy()
+                                && self.review.as_ref().is_some_and(|review| {
+                                    review.approval.is_some()
+                                        && review.run_enabled(entries(session.document()))
+                                })
+                            {
+                                intent = Some(Intent::Run);
+                            }
+                        }
+                    }
+                    _ => return true,
+                }
+                false
+            });
+        });
+        intent.map(|intent| ScriptAction {
+            stamp: session.stamp(),
+            intent,
+        })
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -1046,6 +1121,7 @@ impl ScriptPanel {
         shared_device: Option<DeviceId>,
     ) -> Option<ScriptAction> {
         self.sync_project(session);
+        self.source_editor = None;
         if self.project_trust.is_open() {
             return self
                 .project_trust
@@ -1095,7 +1171,12 @@ impl ScriptPanel {
         self.show_mcp_draft(ui, session, &mut intent);
         if let Some(draft) = &mut self.draft {
             let intent = draft
-                .show(ui, self.library.available(), &self.script_calls)
+                .show(
+                    ui,
+                    self.library.available(),
+                    &self.script_calls,
+                    &mut self.source_editor,
+                )
                 .or(intent);
             if let Some(Err(error)) = &self.feedback {
                 ui.colored_label(theme::DANGER, display_source(error));
@@ -1158,21 +1239,25 @@ impl ScriptPanel {
                                     let selected = self.review.as_ref().is_some_and(|review| {
                                         review.bundle.project_index() == Some(index)
                                     });
-                                    if ui
+                                    let verb = if selected { "Reload" } else { "Review" };
+                                    let label = format!("{verb} {}", entry.label());
+                                    let response = ui
                                         .add_enabled(
                                             self.pending.is_none()
                                                 && self.confirmation.is_none()
                                                 && self.watch.is_none()
                                                 && supported.is_ok(),
-                                            theme::quiet_button(if selected {
-                                                "Reload"
-                                            } else {
-                                                "Review"
-                                            }),
+                                            theme::quiet_button(verb),
                                         )
-                                        .on_hover_text(format!("Review {}", entry.label()))
-                                        .clicked()
-                                    {
+                                        .on_hover_text(&label);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            response.enabled(),
+                                            &label,
+                                        )
+                                    });
+                                    if response.clicked() {
                                         intent = Some(Intent::Review(index));
                                     }
                                     if authoring::has_editable_id(entry.0)
@@ -1201,14 +1286,8 @@ impl ScriptPanel {
             });
         }
         if let Some(review) = &mut self.review {
-            review.show_source(ui);
-            let enabled = review.bundle.enabled()
-                && review.validation_error.is_none()
-                && review.bundle.project_index().is_none_or(|index| {
-                    scripts
-                        .get(index)
-                        .is_some_and(|entry| Entry(entry).enabled())
-                });
+            self.source_editor = Some(review.show_source(ui));
+            let enabled = review.run_enabled(scripts);
             if let Some(error) = &review.validation_error {
                 ui.colored_label(theme::DANGER, error);
             }
@@ -1261,7 +1340,9 @@ impl ScriptPanel {
                     {
                         intent = Some(Intent::Inspect);
                     }
-                    let run = ui.add_enabled(enabled && !busy, theme::primary_button("Run script"));
+                    let run = ui
+                        .add_enabled(enabled && !busy, theme::primary_button("Run script"))
+                        .on_hover_text("Ctrl+Enter or ⌘+Enter in the source");
                     crate::midi_monitor::tool_learn::menu(&run, session.stamp());
                     if run.clicked() {
                         intent = Some(Intent::Run);
@@ -1327,29 +1408,45 @@ impl ScriptPanel {
                     });
                 }
             } else if let Some(confirmation) = &self.confirmation {
-                let operations = confirmation.staged.destructive_operations();
-                ui.colored_label(
-                    theme::DANGER,
-                    format!("Destructive operations in this run: {}", operations.len()),
-                );
-                let mut counts = BTreeMap::new();
-                for &operation in operations {
-                    *counts.entry(operation).or_insert(0) += 1;
-                }
-                for (operation, count) in counts {
-                    ui.label(format!("{operation} × {count}"));
-                }
-                ui.label(theme::secondary(
-                    "Confirm to apply the entire run in one undo step.",
-                ));
+                let labels = if let Some((step, available)) = confirmation.staged.history_action() {
+                    let verb = match step {
+                        ndms_scripts::HistoryAction::Undo => "Undo",
+                        ndms_scripts::HistoryAction::Redo => "Redo",
+                    };
+                    if available {
+                        ui.colored_label(theme::DANGER, format!("{verb} one project edit?"));
+                        ui.label(theme::secondary(
+                            "This can change an edit made outside this script.",
+                        ));
+                    } else {
+                        ui.label(format!(
+                            "{verb} is unavailable. The project will stay unchanged."
+                        ));
+                    }
+                    [if available { verb } else { "Continue" }, "Cancel"]
+                } else {
+                    let operations = confirmation.staged.destructive_operations();
+                    ui.colored_label(
+                        theme::DANGER,
+                        format!("Destructive operations in this run: {}", operations.len()),
+                    );
+                    let mut counts = BTreeMap::new();
+                    for &operation in operations {
+                        *counts.entry(operation).or_insert(0) += 1;
+                    }
+                    for (operation, count) in counts {
+                        ui.label(format!("{operation} × {count}"));
+                    }
+                    ui.label(theme::secondary(
+                        "Confirm to apply the entire run in one undo step.",
+                    ));
+                    ["Confirm destructive edits", "Cancel destructive run"]
+                };
                 ui.push_id(confirmation.id, |ui| {
                     ui.horizontal(|ui| {
-                        for (confirm, label) in [
-                            (true, "Confirm destructive edits"),
-                            (false, "Cancel destructive run"),
-                        ] {
+                        for (confirm, label) in [(true, labels[0]), (false, labels[1])] {
                             if ui.add(theme::quiet_button(label)).clicked() {
-                                intent = Some(Intent::ResolveDestroy {
+                                intent = Some(Intent::ResolveEdits {
                                     id: confirmation.id,
                                     confirm,
                                 });
@@ -1489,8 +1586,13 @@ impl ScriptPanel {
                     && !matches!(pending.purpose, Purpose::Event)
                 {
                     let cancelled = pending.cancel.is_cancelled();
+                    let (label, enabled) = if matches!(pending.purpose, Purpose::Inspect) {
+                        ("Cancel inspection", !cancelled)
+                    } else {
+                        ("Stop script", pending.can_stop_script())
+                    };
                     if ui
-                        .add_enabled(!cancelled, theme::quiet_button("Cancel run"))
+                        .add_enabled(enabled, theme::quiet_button(label))
                         .clicked()
                     {
                         intent = Some(Intent::Cancel);
@@ -1536,15 +1638,20 @@ impl ScriptPanel {
                         CompletionEffect::None => "Script completed without edits.",
                     },
                 );
-                ui.collapsing("Result and log", |ui| {
-                    let outcome = &completion.outcome;
-                    let text = format!("{}\n{}", outcome.result, outcome.log.join("\n"));
-                    let end = text.floor_char_boundary(text.len().min(OUTPUT_LIMIT));
-                    ui.monospace(display_source(&text[..end]));
-                    if end < text.len() {
-                        ui.label(theme::secondary("Output shortened to 8 KiB."));
-                    }
-                });
+                ui.label("Console");
+                ScrollArea::vertical()
+                    .id_salt("script-console")
+                    .max_height(96.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        let outcome = &completion.outcome;
+                        let text = format!("{}\n{}", outcome.result, outcome.log.join("\n"));
+                        let end = text.floor_char_boundary(text.len().min(OUTPUT_LIMIT));
+                        ui.monospace(display_source(&text[..end]));
+                        if end < text.len() {
+                            ui.label(theme::secondary("Output shortened to 8 KiB."));
+                        }
+                    });
             }
             None => {}
         }
@@ -1744,7 +1851,7 @@ impl ScriptPanel {
             Intent::ResolveAnnotation { .. } => {
                 return Err("Version annotation requires the project owner.".into());
             }
-            Intent::ResolveDestroy { id, confirm } => {
+            Intent::ResolveEdits { id, confirm } => {
                 let RunConfirmation { run, staged, .. } = self
                     .confirmation
                     .take_if(|pending| pending.id == id)
@@ -1760,14 +1867,17 @@ impl ScriptPanel {
                     .approval
                     .as_ref()
                     .ok_or("Script approval was revoked.")?;
-                let outcome = host
-                    .commit_with_destroy_confirmation_and_transport(
+                let outcome = if staged.history_action().is_some() {
+                    host.commit_history_action(session, staged, &run.cancel)
+                } else {
+                    host.commit_with_destroy_confirmation_and_transport(
                         session,
                         staged,
                         &run.cancel,
                         transport,
                     )
-                    .map_err(|error| error.to_string())?;
+                }
+                .map_err(|error| error.to_string())?;
                 self.feedback = Some(Ok(Completion::run(outcome, session.stamp() != run.stamp)));
             }
             Intent::Unpublish => {
@@ -1914,6 +2024,7 @@ impl ScriptPanel {
                 }
                 let inspect = matches!(intent, Intent::Inspect);
                 let annotate = matches!(intent, Intent::RunWithAnnotation);
+                let can_history = matches!(intent, Intent::Run);
                 let can_draft = matches!(intent, Intent::Run | Intent::RunWithSources(_));
                 if let Some(review) = &mut self.review {
                     review.source_error = None;
@@ -1999,6 +2110,12 @@ impl ScriptPanel {
                 }
                 .and_then(|run| run.with_transport(session, transport))
                 .map_err(|error| error.to_string())?;
+                let run = if can_history {
+                    run.with_history_actions(session)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    run
+                };
                 let run = if can_draft {
                     run.with_tool_drafts().map_err(|error| error.to_string())?
                 } else {
@@ -2128,6 +2245,19 @@ impl ScriptPanel {
         Ok(review)
     }
 
+    pub(crate) fn confirming_history(&self, action: &ScriptAction) -> bool {
+        matches!(action.intent, Intent::ResolveEdits { id, confirm: true }
+            if self.confirmation.as_ref().is_some_and(|pending|
+                pending.id == id && pending.staged.history_action().is_some()))
+    }
+
+    pub(crate) fn discard_history(&mut self) {
+        self.confirmation = None;
+        self.feedback = Some(Err(
+            "History request discarded. Finish the current operation first.".into(),
+        ));
+    }
+
     pub(crate) fn resolve_annotation(
         &mut self,
         action: &ScriptAction,
@@ -2186,7 +2316,12 @@ impl ScriptPanel {
 
     #[cfg(test)]
     fn poll(&mut self, session: &mut ProjectSession, ctx: &Context) -> bool {
-        self.poll_run(session, ctx, ScriptTransport::default())
+        self.poll_run(
+            session,
+            ctx,
+            ScriptTransport::default(),
+            &mut Default::default(),
+        )
     }
 
     fn poll_run(
@@ -2194,6 +2329,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
+        devices: &mut crate::devices_editor::DeviceEditor,
     ) -> bool {
         self.sync_project(session);
         self.poll_approval(session, ctx);
@@ -2320,11 +2456,12 @@ impl ScriptPanel {
                         version_writer,
                     });
                     Ok(None)
-                } else if !staged.destructive_operations().is_empty() {
+                } else if staged.history_action().is_some()
+                    || !staged.destructive_operations().is_empty()
+                {
                     if !matches!(pending.purpose, Purpose::Run) {
                         return Err(
-                            "Destructive run discarded. Start a new run to confirm its edits."
-                                .into(),
+                            "Run discarded. Start a new local run to confirm its edits.".into()
                         );
                     }
                     self.confirmation = Some(RunConfirmation {
@@ -2351,7 +2488,24 @@ impl ScriptPanel {
                         .commit_with_transport(session, staged, &pending.cancel, transport)
                         .map_err(|error| error.to_string())?;
                     if let Some(draft) = result.draft.take() {
-                        self.stage_script_draft(session, draft)?;
+                        match draft {
+                            ndms_scripts::EditorDraft::Tool(tool) => {
+                                self.stage_script_draft(session, tool)?
+                            }
+                            ndms_scripts::EditorDraft::CustomDevice {
+                                track,
+                                slot,
+                                source,
+                                request,
+                            } => devices.stage_device_draft(
+                                session,
+                                track,
+                                slot,
+                                &source,
+                                &request,
+                                DraftOrigin::Script,
+                            )?,
+                        }
                     }
                     Ok(Some(result))
                 }

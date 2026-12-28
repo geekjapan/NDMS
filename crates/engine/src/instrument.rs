@@ -1307,11 +1307,17 @@ impl MidiRender {
         } else {
             Sampling::SongGrid
         };
+        // Built-in and Custom voices treat AllNotesOff as a track-wide panic.
+        let track_panic = match &instrument.instrument {
+            TrackInstrument::Leaf(leaf) => leaf.has_device(),
+            TrackInstrument::Custom(_) => true,
+            _ => false,
+        };
         if !instrument.chain.process(
             &self.timeline,
             AutomationClock::Song { tempo, rate },
             start,
-            (frames as u32, track, activity, sampling),
+            (frames as u32, track, activity, sampling, track_panic),
             (&mut self.input, &self.live.replayed_notes),
             (&mut self.output, &mut self.intermediate),
         ) {
@@ -1530,7 +1536,7 @@ impl MidiRender {
                 volume.apply(frames, start, tempo, rate);
             }
         }
-        if !instrument.custom_faulted() {
+        if !instrument.instrument.custom_faulted() {
             if let Some(activity) = activity {
                 activity.instrument(track, frames, keys.direct);
                 if events.iter().any(is_activity_event) {

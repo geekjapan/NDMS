@@ -1276,6 +1276,143 @@ mod tests {
     }
 
     #[test]
+    fn f2372_hosted_midi_keeps_dry_releases_and_readback_after_a_custom_fault() {
+        use crate::custom::{CustomPrograms, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD};
+        use crate::routing_activity::{ActivityStripPlan, RoutingActivityPlan};
+        use crate::{
+            LiveMidiEvent, RenderError, Renderer, RoutingEndpointSerials, StreamingPolicy,
+        };
+        use ndms_custom::{Approval, Program, ProgramDigest, compiler::compile};
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let bytes = compile(
+            r#"
+            export default device({
+                kind: "midi",
+                onNote(n) {
+                    if (n.pitch == 61) {
+                        for (let i = 0; i < 17; i++) send(n);
+                    } else {
+                        send({ ...n, pitch: n.pitch + 7 });
+                    }
+                }
+            });
+            "#,
+        )
+        .unwrap();
+        let digest = ProgramDigest::of(&bytes);
+        let program = Program::load(&bytes, Some(Approval::for_reviewed_digest(digest))).unwrap();
+        let telemetry = Arc::new(CustomTelemetry::default());
+        let mut programs = CustomPrograms::default();
+        programs
+            .register(1, program, Default::default(), Arc::clone(&telemetry))
+            .unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[{
+                "type":1, "instrument":{"kind":-1,"pluginId":"vst2:42"},
+                "midiEffects":[{"kind":7, INSTANCE_FIELD:1, DIGEST_FIELD:digest.to_string()}]
+            }]}))
+            .unwrap();
+        let (hosts, sink) = instrument(RATE).unwrap();
+        let mut graph = Renderer::prepare_hosted(
+            &document,
+            RATE,
+            hosts,
+            &programs,
+            StreamingPolicy::Memory,
+            [],
+        )
+        .unwrap();
+        let notes = graph.observe_instruments().unwrap().unwrap();
+        let serials = Arc::new(RoutingEndpointSerials::default());
+        let requested = Arc::new(crate::routing_activity::RoutingActivityRequest::default());
+        graph.observe_routing_activity(RoutingActivityPlan {
+            requested: Arc::clone(&requested),
+            master: ActivityStripPlan::default(),
+            tracks: vec![ActivityStripPlan {
+                boundary: Some((0, Arc::clone(&serials))),
+                ..ActivityStripPlan::default()
+            }],
+        });
+        requested.request();
+
+        let press = |note_id, pitch| MidiEventKind::NoteOn {
+            note_id,
+            pitch,
+            velocity: 1.0,
+        };
+        let mut step = |channel, kind| {
+            graph
+                .queue_live_midi(&[LiveMidiEvent::new(Event {
+                    channel,
+                    ..event(0, kind)
+                })])
+                .unwrap();
+            graph.process_track_tap(
+                &mut [[0.0; 2]; BLOCK_FRAMES],
+                0,
+                &mut [[0.0; 2]; BLOCK_FRAMES],
+            )
+        };
+
+        step(1, press(1, 60)).unwrap();
+        assert_eq!(notes.sounding_notes(0), Some([0, 1 << (67 - 64)]));
+        assert!(matches!(
+            step(1, press(2, 61)),
+            Err(RenderError::CustomFault)
+        ));
+        assert_eq!(notes.sounding_notes(0), Some([0, 0]));
+        let before_dry = serials.midi_output_serial();
+        assert!(matches!(
+            step(1, press(3, 60)),
+            Err(RenderError::CustomFault)
+        ));
+        assert_ne!(telemetry.fault().0, 0);
+        assert_eq!(notes.sounding_notes(0), Some([1 << 60, 0]));
+        assert!(serials.midi_output_serial() > before_dry);
+
+        assert!(matches!(
+            step(0, press(4, 60)),
+            Err(RenderError::CustomFault)
+        ));
+        assert!(matches!(
+            step(0, MidiEventKind::AllNotesOff),
+            Err(RenderError::CustomFault)
+        ));
+        assert_eq!(notes.sounding_notes(0), Some([1 << 60, 0]));
+        assert!(matches!(
+            step(
+                1,
+                MidiEventKind::NoteOff {
+                    note_id: 3,
+                    pitch: 60,
+                    velocity: 27
+                }
+            ),
+            Err(RenderError::CustomFault)
+        ));
+        assert_eq!(notes.sounding_notes(0), Some([0, 0]));
+        let blocks = sink.blocks().unwrap();
+        let messages: Vec<Vec<_>> = blocks
+            .iter()
+            .map(|block| block.iter().map(|event| event.data).collect())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                vec![[0x91, 67, 127]],
+                vec![[0x81, 67, 0]],
+                vec![[0x91, 60, 127]],
+                vec![[0x90, 60, 127]],
+                vec![[0x80, 60, 0], [0xb0, 123, 0]],
+                vec![[0x81, 60, 27]],
+            ]
+        );
+    }
+
+    #[test]
     fn hosted_attach_restores_sustain_and_channel_controls() {
         use crate::{LiveMidiEvent, Renderer, StreamingPolicy};
         use ndms_project::ProjectDocument;

@@ -448,20 +448,25 @@ impl DeviceEditor {
         }
     }
 
-    pub(crate) fn stage_mcp_device_draft(
+    pub(crate) fn stage_device_draft(
         &mut self,
         session: &ProjectSession,
         track: TrackId,
         slot: usize,
         source: &str,
         request: &str,
+        origin: crate::scripting::DraftOrigin,
     ) -> Result<(), String> {
         self.custom
-            .stage_mcp_draft(session, track, slot, source, request)
+            .stage_proposal(session, track, slot, source, request, origin)
     }
 
-    pub(crate) fn clear_mcp_device_draft_if_stale(&mut self, stamp: Option<ndms_session::Stamp>) {
-        self.custom.clear_mcp_draft_if_stale(stamp);
+    pub(crate) fn clear_stale_device_draft(&mut self, stamp: Option<ndms_session::Stamp>) {
+        self.custom.clear_stale_proposal(stamp);
+    }
+
+    pub(crate) fn revoke_mcp_device_draft(&mut self) {
+        self.custom.revoke_mcp_draft();
     }
 
     pub(crate) fn poll_custom_action(&mut self) -> Option<crate::custom_devices::Action> {

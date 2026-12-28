@@ -906,7 +906,7 @@ fn f2352_grouped_review_approves_only_acknowledged_project_sources() {
         second_host.is_approved(fingerprint),
         "identical bytes have separate grants"
     );
-    view.click(&mut session, "Reload");
+    view.click(&mut session, "Reload Synthetic");
     assert!(view.panel.review.as_ref().unwrap().approval.is_none());
     for index in [1, 0, 1] {
         view.send(&mut session, Intent::Review(index)).unwrap();
@@ -985,7 +985,7 @@ fn f2352_grouped_review_keeps_existing_individual_approval_independent() {
     assert!(individual.is_approved(reviewed));
     assert!(grouped.is_approved(reviewed));
     view.click(&mut session, "Revoke approval");
-    view.click(&mut session, "Reload");
+    view.click(&mut session, "Reload Synthetic");
     assert!(!individual.is_approved(reviewed));
     assert!(view.panel.review.as_ref().unwrap().approval.is_none());
     assert!(grouped.is_approved(reviewed));

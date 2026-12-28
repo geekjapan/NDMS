@@ -8,9 +8,9 @@ use std::sync::{
     mpsc,
 };
 
-use eframe::egui::{self, Context};
+use eframe::egui::{self, Color32, Context, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 use ndms_export::{ExportError, freeze_track_with_progress};
-use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument};
+use ndms_project::{LEGACY_FREEZE_REVISION, MAX_STATE_BYTES, PreparedAudio, ProjectDocument};
 use ndms_racks::{RackKind, RackState};
 use ndms_session::{
     Command, CommandSnapshot, EditPreview, ProjectSession, Stamp, TrackId, live_freeze,
@@ -19,7 +19,8 @@ use ndms_transport::TempoMap;
 use serde_json::Value;
 
 use crate::{
-    Action, Desktop, Transition, operation_progress, playback::HostedPlan, settings::Language, song,
+    Action, Desktop, Transition, Workspace, operation_progress, playback::HostedPlan,
+    settings::Language, song,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,6 +108,84 @@ impl Edit {
         } else {
             response
         }
+    }
+}
+
+pub(crate) struct LegacyConfirmation {
+    stamp: Stamp,
+    edit: Edit,
+    target: TrackId,
+    source: TrackId,
+    bounce: TrackId,
+    source_label: String,
+    bounce_label: String,
+}
+
+impl LegacyConfirmation {
+    fn pair(session: &ProjectSession, track: TrackId) -> Option<live_freeze::Link> {
+        let link = session.live_freeze_link(track)?;
+        let index = session.track_index(link.source)?;
+        let tracks = &session.document().manifest()["tracks"];
+        (!tracks[index][LEGACY_FREEZE_REVISION].is_null()).then_some(link)
+    }
+
+    fn new(workspace: &Workspace, edit: Edit, target: TrackId, link: live_freeze::Link) -> Self {
+        let label = |id| {
+            let track = workspace
+                .song
+                .track(id)
+                .expect("linked track is in the song");
+            format!("{} · {}", track.number, track.title)
+        };
+        Self {
+            stamp: workspace.session.stamp(),
+            edit,
+            target,
+            source: link.source,
+            bounce: link.bounce,
+            source_label: label(link.source),
+            bounce_label: label(link.bounce),
+        }
+    }
+
+    pub(crate) fn show(
+        &self,
+        ctx: &Context,
+        language: Language,
+    ) -> egui::ModalResponse<Option<bool>> {
+        let tr = |label: &'static str| language.text(label);
+        let (message, confirm) = match self.edit {
+            Edit::Unlink => (
+                "Delete the bounced track and reactivate the source track.",
+                "Delete bounced track",
+            ),
+            Edit::Done => (
+                "Replace all audio clips on the bounced track with a new render of the source track.",
+                "Replace bounced audio",
+            ),
+            Edit::Flatten => (
+                "Delete the source track and keep the bounced audio.",
+                "Confirm flatten",
+            ),
+            _ => unreachable!("only destructive live freeze edits need confirmation"),
+        };
+        egui::Modal::new("legacy-live-freeze".into()).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 32.0).clamp(1.0, 420.0));
+            ui.label(crate::theme::strong(tr("Confirm linked tracks"), 21.0));
+            ui.label(tr("This older project linked tracks by position. Check both tracks before continuing."));
+            ui.label(format!("{} · {}", tr("Source track"), self.source_label));
+            ui.label(format!("{} · {}", tr("Bounced track"), self.bounce_label));
+            ui.label(tr(message));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(tr("Cancel")).clicked() {
+                    Some(false)
+                } else if ui.button(tr(confirm)).clicked() {
+                    Some(true)
+                } else {
+                    None
+                }
+            }).inner
+        })
     }
 }
 
@@ -470,6 +549,7 @@ impl Desktop {
         stamp: Stamp,
         edit: Edit,
         tracks: Vec<TrackId>,
+        confirmed_pair: Option<(TrackId, TrackId)>,
     ) {
         let language = self.settings.preview().ui_language();
         let tr = |label: &'static str| language.text(label);
@@ -501,12 +581,28 @@ impl Desktop {
             self.status(tr(reason));
             return;
         }
-        if edit == Edit::Flatten {
-            self.modal = Some(crate::Modal::FlattenTrack(
-                stamp,
-                single.expect("one flatten target"),
-            ));
-            return;
+        if matches!(edit, Edit::Unlink | Edit::Done | Edit::Flatten) {
+            let track = single.expect("one live freeze or flatten target");
+            let legacy = LegacyConfirmation::pair(&workspace.session, track);
+            if let Some(pair) = confirmed_pair {
+                if legacy.map(|link| (link.source, link.bounce)) != Some(pair) {
+                    self.status(tr("The project changed before the freeze edit."));
+                    return;
+                }
+            } else if let Some(link) = legacy {
+                self.modal = Some(crate::Modal::LegacyFreeze(LegacyConfirmation::new(
+                    workspace, edit, track, link,
+                )));
+                return;
+            }
+            if edit == Edit::Flatten {
+                if confirmed_pair.is_some() {
+                    self.confirm_flatten(ctx, stamp, track);
+                } else {
+                    self.modal = Some(crate::Modal::FlattenTrack(stamp, track));
+                }
+                return;
+            }
         }
         if edit == Edit::Unfreeze {
             let commands: Vec<_> = tracks
@@ -669,6 +765,20 @@ impl Desktop {
             }
             Err(error) => self.error(language.text("Could not change freeze state"), error),
         }
+    }
+
+    pub(crate) fn confirm_legacy_freeze(
+        &mut self,
+        ctx: &Context,
+        confirmation: LegacyConfirmation,
+    ) {
+        self.edit_track_freeze(
+            ctx,
+            confirmation.stamp,
+            confirmation.edit,
+            vec![confirmation.target],
+            Some((confirmation.source, confirmation.bounce)),
+        );
     }
 
     pub(crate) fn confirm_flatten(&mut self, ctx: &Context, stamp: Stamp, track: TrackId) {
@@ -850,6 +960,21 @@ impl Desktop {
             tr("Cancel freeze"),
         ) {
             actions.push(Action::CancelFreeze);
+        }
+    }
+}
+
+pub(crate) fn paint_link_badge(painter: &Painter, center: Pos2, source: bool, color: Color32) {
+    let stroke = Stroke::new(1.25, color);
+    if source {
+        for offset in [-3.0, 3.0] {
+            let link = Rect::from_center_size(center + vec2(offset, 0.0), vec2(5.5, 5.0));
+            painter.rect_stroke(link, 2.0, stroke, StrokeKind::Inside);
+        }
+        painter.line_segment([center - vec2(2.0, 0.0), center + vec2(2.0, 0.0)], stroke);
+    } else {
+        for axis in [vec2(0.0, 5.0), vec2(4.3, 2.5), vec2(4.3, -2.5)] {
+            painter.line_segment([center - axis, center + axis], stroke);
         }
     }
 }

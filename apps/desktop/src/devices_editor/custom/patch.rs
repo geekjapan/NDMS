@@ -1191,17 +1191,20 @@ mod tests {
            "blocks":[{"id":"input","type":"audio.in"},{"id":"output","type":"audio.out"}],
            "wires":[{"from":"input.out","to":"output.in"}]
         }"#;
+        use crate::scripting::DraftOrigin;
         let invalid = source.replace("output.in", "output.amount");
         assert!(
             inspector
-                .stage_mcp_draft(&session, track, 0, &invalid, "Test")
+                .stage_proposal(&session, track, 0, &invalid, "Test", DraftOrigin::Mcp)
                 .is_err()
         );
-        assert!(inspector.mcp_draft.is_none());
+        assert!(inspector.proposal.is_none());
         inspector
-            .stage_mcp_draft(&session, track, 0, source, "Test")
+            .stage_proposal(&session, track, 0, source, "Test", DraftOrigin::Mcp)
             .unwrap();
-        let (_, draft, request) = inspector.mcp_draft.as_ref().unwrap();
+        let proposal = inspector.proposal.as_ref().unwrap();
+        let draft = &proposal.draft;
+        let request = &proposal.request;
         assert_eq!((draft.source.as_str(), request.as_str()), (source, "Test"));
         assert_eq!(draft.stamp, before);
         assert!(draft.validation.is_none() && !draft.submitted);
@@ -1209,5 +1212,25 @@ mod tests {
         assert!(validate(&draft.source, Kind::Midi).is_err());
         assert_eq!(session.stamp(), before);
         assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+        assert!(
+            inspector
+                .stage_proposal(&session, track, 0, source, "Local", DraftOrigin::Script)
+                .is_err()
+        );
+        inspector.revoke_mcp_draft();
+        assert!(inspector.proposal.is_none());
+        assert!(
+            inspector
+                .stage_proposal(&session, track, 0, &invalid, "Local", DraftOrigin::Script)
+                .is_err()
+        );
+        inspector
+            .stage_proposal(&session, track, 0, source, "Local", DraftOrigin::Script)
+            .unwrap();
+        inspector.revoke_mcp_draft();
+        assert_eq!(inspector.proposal.as_ref().unwrap().request, "Local");
+        inspector.clear_stale_proposal(Some(ProjectSession::new(ProjectDocument::new()).stamp()));
+        assert!(inspector.proposal.is_none());
+        assert!(!session.can_undo());
     }
 }

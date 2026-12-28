@@ -614,7 +614,14 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while panel.pending.is_some() {
             assert!(Instant::now() < deadline, "event worker did not stop");
-            panel.poll_with_transport(session, &ctx, transport(playing, 0.0), None, None);
+            panel.poll_with_transport(
+                session,
+                &ctx,
+                transport(playing, 0.0),
+                None,
+                None,
+                &mut Default::default(),
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -635,10 +642,24 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     wait(&mut panel, &mut session, false);
     dispatch(&mut panel, &mut session, Intent::StartWatch);
     assert!(panel.watch.is_some());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(false, 0.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.pending.is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 2.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(true, 2.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.pending.is_some());
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(152.0));
@@ -655,7 +676,14 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     );
     assert_eq!(session.document().manifest(), &manifest);
 
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 4.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(false, 4.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.mix_previews(&session).is_empty());
     assert!(preview(&panel, &session).is_none());
     wait(&mut panel, &mut session, false);
@@ -665,17 +693,45 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     ));
     assert!(preview(&panel, &session).is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 1.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(true, 1.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(151.0));
     dispatch(&mut panel, &mut session, Intent::StopWatch);
     assert!(panel.watch.is_none());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(false, 0.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.pending.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 0.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(false, 0.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(true, 0.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.pending.is_some());
     // Same call as closing the Scripts panel in the Desktop.
     panel.suspend_interaction();
@@ -684,11 +740,39 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     assert!(panel.feedback.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 7.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(false, 0.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(true, 7.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.pending.is_some());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 8.0), None, None);
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 9.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(false, 8.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(true, 9.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(159.0));
     assert!(matches!(
@@ -696,7 +780,14 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         Some(Ok(result)) if result.outcome.log == ["[9,true,0,159,true]"]
     ));
 
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 10.0), None, None);
+    panel.poll_with_transport(
+        &mut session,
+        &ctx,
+        transport(false, 10.0),
+        None,
+        None,
+        &mut Default::default(),
+    );
     assert!(panel.pending.is_some());
     dispatch(&mut panel, &mut session, Intent::Revoke);
     wait(&mut panel, &mut session, false);
@@ -871,6 +962,7 @@ fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
                 if destructive { stopped } else { playing },
                 None,
                 None,
+                &mut Default::default(),
             );
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -879,7 +971,7 @@ fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
             assert!(!dispatch(
                 &mut panel,
                 &mut session,
-                Intent::ResolveDestroy { id, confirm: true },
+                Intent::ResolveEdits { id, confirm: true },
                 playing
             ));
         }
@@ -1180,7 +1272,14 @@ fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
     let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession| {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
-            panel.poll_with_transport(session, &ctx, transport, None, Some(&server));
+            panel.poll_with_transport(
+                session,
+                &ctx,
+                transport,
+                None,
+                Some(&server),
+                &mut Default::default(),
+            );
             if panel.pending.is_none() {
                 break;
             }
@@ -1540,6 +1639,79 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
     server.set_midi_route_view(None);
     server.share_catalogs_with_scripts(None);
     assert!(server.script_live_publication(&session).is_none());
+}
+
+#[test]
+fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
+    let (_directory, inert_path, mut session) = fixture(b"// synthetic MIDI run");
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    theme::install_offscreen(&ctx, false);
+    let mut panel = ScriptPanel::default();
+    panel.sync_project(&session);
+    panel.review = Some(Review::load(&session, 0, &[]).unwrap());
+    let host = ScriptHost::new(&inert_path).unwrap();
+    panel.begin_approval(&session, &ctx, || Ok(host)).unwrap();
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let review = panel.review.as_ref().unwrap();
+    let approval = review
+        .approval
+        .as_ref()
+        .unwrap()
+        .approval_lease(review.bundle.fingerprint())
+        .unwrap();
+    let (_sender, result) = mpsc::channel();
+    let cancel = Cancellation::default();
+    panel.pending = Some(Pending {
+        stamp: session.stamp(),
+        cancel: cancel.clone(),
+        purpose: Purpose::Midi(midi_runs::Active {
+            approval,
+            movement: None,
+        }),
+        result,
+    });
+
+    let analysis = crate::analysis::AnalysisPanel::default();
+    let frame = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            panel.show(ui, &session, false, None, &analysis, None);
+        });
+    });
+    assert!(
+        frame
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Stop script") && !node.is_disabled() })
+    );
+    let editor = panel.source_editor.expect("the reviewed source is shown");
+    ctx.memory_mut(|memory| memory.request_focus(editor));
+    let mut action = None;
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            action = panel.source_shortcut(ctx, &session);
+        },
+    );
+    panel.dispatch(
+        action.expect("Ctrl+Enter stops the pending MIDI run"),
+        &mut session,
+        &ctx,
+        ScriptTransport::default(),
+    );
+    assert!(cancel.is_cancelled());
 }
 
 #[test]
@@ -2112,4 +2284,238 @@ fn script_proposals_only_enter_review_after_an_approved_standalone_run() {
     );
     assert!(!session.can_undo());
     assert!(!host.is_approved(fingerprint));
+}
+
+#[cfg(target_os = "macos")]
+impl crate::Desktop {
+    pub(crate) fn run_script_with_selected_effect(&mut self, ctx: &Context, device: DeviceId) {
+        let stamp = self.workspace.as_ref().unwrap().session.stamp();
+        let action = |intent| crate::Action::Script(ScriptAction { stamp, intent });
+        self.dispatch(action(Intent::Review(0)), ctx);
+        self.dispatch(action(Intent::Approve), ctx);
+        wait_for_approval(
+            &mut self.scripts,
+            &mut self.workspace.as_mut().unwrap().session,
+            ctx,
+        );
+        self.dispatch(action(Intent::RunWithSources(Some(device))), ctx);
+        let limit = Instant::now() + Duration::from_secs(6);
+        while self.scripts.pending.is_some() {
+            assert!(Instant::now() < limit);
+            self.poll_panels(ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let result = self
+            .scripts
+            .feedback
+            .take()
+            .unwrap()
+            .unwrap()
+            .outcome
+            .result;
+        assert!(result.as_str().unwrap().contains("review"));
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn local_script_history_waits_for_an_exact_confirmation() {
+    let (_directory, _, mut session) =
+        fixture(br#"tool({can:"change",run(){return nota.undo();}});"#);
+    let initial = session.document().manifest().clone();
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 138.0 }])
+        .unwrap();
+    let first = session.stamp();
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    let dispatch = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
+        panel.dispatch(
+            ScriptAction {
+                stamp: session.stamp(),
+                intent,
+            },
+            session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+    };
+    for intent in [Intent::Review(0), Intent::Approve] {
+        assert!(!dispatch(&mut panel, &mut session, intent));
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let request = |panel: &mut ScriptPanel, session: &mut ProjectSession| {
+        assert!(!dispatch(panel, session, Intent::Run));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pending = panel
+            .confirmation
+            .as_ref()
+            .expect("the owner must review undo");
+        assert_eq!(
+            pending.staged.history_action(),
+            Some((ndms_scripts::HistoryAction::Undo, true))
+        );
+        pending.id
+    };
+    let cancelled = request(&mut panel, &mut session);
+    assert!(!dispatch(
+        &mut panel,
+        &mut session,
+        Intent::ResolveEdits {
+            id: cancelled,
+            confirm: false
+        }
+    ));
+    assert_eq!(session.stamp(), first);
+    let current = request(&mut panel, &mut session);
+    assert_ne!(current, cancelled);
+    assert!(!dispatch(
+        &mut panel,
+        &mut session,
+        Intent::ResolveEdits {
+            id: cancelled,
+            confirm: true
+        }
+    ));
+    assert_eq!(session.stamp(), first);
+    let action = ScriptAction {
+        stamp: session.stamp(),
+        intent: Intent::ResolveEdits {
+            id: current,
+            confirm: true,
+        },
+    };
+    assert!(panel.confirming_history(&action));
+    assert!(panel.dispatch(action, &mut session, &ctx, ScriptTransport::default()));
+    assert_eq!(*session.document().manifest(), initial);
+    assert!(session.can_redo());
+    session.redo(session.stamp()).unwrap();
+    let stale = request(&mut panel, &mut session);
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 144.0 }])
+        .unwrap();
+    let changed = session.stamp();
+    assert!(!dispatch(
+        &mut panel,
+        &mut session,
+        Intent::ResolveEdits {
+            id: stale,
+            confirm: true
+        }
+    ));
+    assert_eq!(session.stamp(), changed);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn confirmed_script_undo_keeps_a_playing_session_slot_across_gain_changes() {
+    let (_root, _, session) = fixture(br#"tool({can:"change",run(){return nota.undo()}});"#);
+    let mut manifest = session.document().manifest().clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["session"] = json!({"launchQuant":0.0});
+    manifest["tracks"] = json!([{"type":1, "volume":1.0, "instrument":{"kind":0},
+        "sessionSlots":[{"scene":0,"lengthBeats":4.0,"launchMode":0,"notes":[]}]}]);
+    let ctx = Context::default();
+    let document = session.document().with_manifest(manifest).unwrap();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+    app.show_welcome = false;
+    app.scripts_visible = true;
+    let workspace = app.workspace.as_mut().unwrap();
+    let track = workspace.session.track_id(0).unwrap();
+    workspace
+        .session
+        .apply(
+            workspace.session.stamp(),
+            &[Command::SetVolume { track, value: 0.4 }],
+        )
+        .unwrap();
+    workspace.refresh();
+    app.playback
+        .prepare_test_output(&ctx, &workspace.session, Some(0.0))
+        .unwrap();
+    let wait = |app: &mut crate::Desktop, active: bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ws = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                &ctx,
+                &mut ws.session,
+                &ws.song.tempo,
+                64.0,
+                Default::default(),
+                |_| {},
+            );
+            if app.playback.playing
+                && app.playback.studio_ready(&ws.session)
+                && (!active
+                    || app
+                        .playback
+                        .studio_runtime(&ws.session, false)
+                        .launch
+                        .ok()
+                        .and_then(|launch| launch.slots)
+                        .is_some_and(|slots| slots.active == [(track, 0)]))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected the current graph and active Session slot"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(&mut app, false);
+    app.playback
+        .studio_action(
+            &app.workspace.as_ref().unwrap().session,
+            crate::studio::StudioPlayback::LaunchSlot { track, scene: 0 },
+        )
+        .unwrap();
+    wait(&mut app, true);
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+        if let Some(Err(error)) = &app.scripts.feedback {
+            panic!("{error}");
+        }
+    };
+    dispatch(&mut app, Intent::Review(0));
+    dispatch(&mut app, Intent::Approve);
+    wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    dispatch(&mut app, Intent::Run);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.scripts.pending.is_some() {
+        assert!(Instant::now() < deadline);
+        app.scripts
+            .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let id = app.scripts.confirmation.as_ref().unwrap().id;
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["volume"],
+        1.0
+    );
+    wait(&mut app, true);
 }

@@ -634,12 +634,16 @@ unsafe fn render(
             unsafe { out.write_bytes(0, 2 * frames as usize) };
             return Ok(());
         }
-        if device_block {
+        let hybrid_began = if device_block {
             engine.prepare_simulated_hybrid()?;
+            engine
+                .cached_renderer()
+                .and_then(|renderer| renderer.begin_device_hybrid_callback())
         } else {
             engine.detach_simulated_hybrid();
             engine.runtime.stop_audition_preview();
-        }
+            None
+        };
         const BLOCK: usize = 512;
         let frames = frames as usize;
         // The monitor delay follows the host period, not the offline scratch size.
@@ -702,6 +706,12 @@ unsafe fn render(
         }
         // The host sees one callback even when its output needs several scratch buffers.
         transport::publish(engine, start_beat, leading, frames);
+        if engine.playing()
+            && let Some(began) = hybrid_began
+            && let Some(renderer) = engine.cached_renderer()
+        {
+            renderer.finish_device_hybrid_callback(frames, began);
+        }
         Ok(())
     })
 }

@@ -336,7 +336,7 @@ impl Desktop {
             self.scripts.revoke_mcp_draft();
             self.mcp.scripts = Default::default();
         }
-        self.device_editor.clear_mcp_device_draft_if_stale(None);
+        self.device_editor.revoke_mcp_device_draft();
         self.revoke_mcp_recording();
         self.revoke_mcp_scene_capture();
         self.analysis.clear_mcp();
@@ -386,6 +386,8 @@ impl Desktop {
     }
 
     pub(super) fn sync_script_views(&mut self) {
+        self.device_editor
+            .clear_stale_device_draft(self.workspace.as_ref().map(|w| w.session.stamp()));
         // A grant can be withdrawn during drawing, after this frame's MCP poll.
         self.sync_mcp_midi_view();
         if let Some(server) = &mut self.mcp.server {
@@ -492,16 +494,17 @@ impl Desktop {
         {
             let drafts = self.mcp.host.script_drafts && server.has_toolset("scripting");
             server.set_script_drafts_enabled(drafts);
-            let stamp = drafts.then_some(session.stamp());
+            self.device_editor
+                .clear_stale_device_draft(Some(session.stamp()));
             self.scripts.clear_stale_draft(session.stamp());
             if !drafts {
                 self.scripts.revoke_mcp_draft();
+                self.device_editor.revoke_mcp_device_draft();
             }
             self.mcp
                 .host
                 .javascript_checks
                 .sync(drafts, &mut self.scripts, session);
-            self.device_editor.clear_mcp_device_draft_if_stale(stamp);
         }
         self.mcp
             .host

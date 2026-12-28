@@ -124,7 +124,7 @@ fn script_cancel_click_reaps_worker_and_preserves_history() {
         &mut panel,
         &mut session,
         &ctx,
-        Some(button(&nodes, "Review")),
+        Some(button(&nodes, "Review Synthetic")),
     );
     let nodes = frame(&mut panel, &mut session, &ctx, None);
     frame(
@@ -168,7 +168,7 @@ fn script_cancel_click_reaps_worker_and_preserves_history() {
                 Some(button(&nodes, "Run script")),
             );
             let nodes = frame(&mut panel, &mut session, &ctx, None);
-            let cancel = button(&nodes, "Cancel run");
+            let cancel = button(&nodes, "Stop script");
             let worker_deadline = Instant::now() + Duration::from_millis(200);
             loop {
                 let active = workers();

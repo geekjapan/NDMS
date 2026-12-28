@@ -385,16 +385,8 @@ impl ProjectDocument {
             }
             Err(error) => return Err(error),
         };
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
-        }
-        let file = options
-            .open(&path)
-            .map_err(|error| ProjectError::io(&path, error))?;
+        let file =
+            crate::paths::open_sidecar(&path).map_err(|error| ProjectError::io(&path, error))?;
         let metadata = file
             .metadata()
             .map_err(|error| ProjectError::io(&path, error))?;

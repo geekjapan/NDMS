@@ -809,3 +809,63 @@ fn f2356_desktop_live_replacement_review_shows_exact_draft_before_approval() {
     );
     assert_eq!(editor.session().stamp(), stamp);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn script_proposal_reaches_the_selected_custom_editor_and_saves_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("Proposal.nota");
+    let (initial, _) = project(&path);
+    let mut manifest = initial.document().manifest().clone();
+    let id = ndms_scripts::new_script_id();
+    let file = format!("scripting/{id}.js");
+    super::asset(
+        &path,
+        &file,
+        r#"
+        tool({name:"Quiet",can:"change",run(){
+            const trackId = nota.get_overview().tracks[0].id;
+            if (!nota.list().some(op => op.name === "draft_custom_device" && op.safety === "change"))
+                throw Error("missing device draft");
+            if (!nota.read_custom_device({trackId,deviceIndex:0}).source)
+                throw Error("missing selected source");
+            return nota.draft_custom_device({ trackId, deviceIndex:0, request:"Quiet",
+                source:"export default device({process(l,r){return [l*0.25,r*0.25]}});" });
+        }});
+    "#,
+    );
+    manifest["scripting"]["items"] =
+        serde_json::json!([{"id":id,"file":file,"kind":"script","name":"Quiet"}]);
+    super::asset(
+        &path,
+        "project.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let mut editor = Editor::open(&path);
+    let original = editor.session().document().manifest().clone();
+    let target = device(editor.session(), DeviceKind::Audio).id;
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    editor
+        .app
+        .run_script_with_selected_effect(&editor.ctx, target);
+    editor.app.stop_mcp();
+    editor.click("Review Script draft");
+    editor.click("Validate draft");
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    assert_eq!(editor.session().document().manifest(), &original);
+    editor.click("Save source");
+    editor.frame(vec![]);
+    assert_ne!(
+        editor.session().document().manifest()["tracks"][0]["devices"][0]["state"],
+        original["tracks"][0]["devices"][0]["state"]
+    );
+    assert!(!editor.approved(DeviceKind::Audio, 0));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(editor.session().document().manifest(), &original);
+    assert!(!editor.session().can_undo());
+}

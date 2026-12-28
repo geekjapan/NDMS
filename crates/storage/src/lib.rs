@@ -5,7 +5,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ndms_project::{
-    MIDI_MAP_SIDECAR, PATTERN_ROWS_SIDECAR, PatternRowsWrite, ProjectDocument, ProjectError,
+    FREEZE_LINKS_SIDECAR, MIDI_MAP_SIDECAR, PATTERN_ROWS_SIDECAR, PatternRowsWrite,
+    ProjectDocument, ProjectError,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -106,7 +107,7 @@ fn save_as_with(
     let stage = Stage::new(&destination, &sync)?;
     let mut manifest = document.manifest().clone();
     let edited_uid = uid_of(&manifest)?;
-    let pattern_update = if !document.root().as_os_str().is_empty() {
+    let (pattern_update, freeze_update) = if !document.root().as_os_str().is_empty() {
         stage.copy_bundle(document.root())?;
         let source = ProjectDocument::open(stage.path())?;
         let mut original = source.manifest().clone();
@@ -118,28 +119,41 @@ fn save_as_with(
         let managed_midi_map = document.midi_map_tracks_managed();
         assets::apply_script_removals(document, &stage, &mut original, &manifest)?;
         let (managed_pattern, pattern_update) = document.pattern_rows_save_plan(Some(&source))?;
+        let (managed_freeze, freeze_update) = document.freeze_links_save_plan(Some(&source))?;
         preservation::validate(
             &original,
             &manifest,
             stage.path(),
             managed_pattern,
             managed_midi_map,
+            managed_freeze,
         )?;
         let uid = uid_of(source.manifest())?;
         if uid.is_some() && uid != edited_uid {
             return Err(SaveError::Uid("the source UID changed".into()));
         }
-        pattern_update
+        (pattern_update, freeze_update)
     } else {
-        document.pattern_rows_save_plan(None)?.1
+        (
+            document.pattern_rows_save_plan(None)?.1,
+            document.freeze_links_save_plan(None)?.1,
+        )
     };
     if edited_uid.is_none() {
         manifest["uid"] = Uuid::new_v4().hyphenated().to_string().into();
     }
 
     assets::prepare(document, &stage, &mut manifest)?;
+    document.project_legacy_freeze_edit_mix(&mut manifest)?;
     if let Some(rows) = document.midi_map_update() {
         stage.write_bundle_json(MIDI_MAP_SIDECAR, rows)?;
+    }
+    if let Some(links) = &freeze_update {
+        if links.as_array().is_some_and(Vec::is_empty) {
+            stage.remove_bundle_entry(&stage.path().join(FREEZE_LINKS_SIDECAR))?;
+        } else {
+            stage.write_bundle_json(FREEZE_LINKS_SIDECAR, links)?;
+        }
     }
     match pattern_update {
         PatternRowsWrite::Keep => {}
@@ -168,6 +182,9 @@ fn save_as_with(
     }
     if !document.same_pattern_rows(&staged) {
         return Err(SaveError::Metadata(PATTERN_ROWS_SIDECAR.to_owned()));
+    }
+    if !document.freeze_links_match_saved(&staged, freeze_update.as_ref()) {
+        return Err(SaveError::Metadata(FREEZE_LINKS_SIDECAR.to_owned()));
     }
     stage.publish(&destination)?;
     let committed = |source| SaveError::Committed {

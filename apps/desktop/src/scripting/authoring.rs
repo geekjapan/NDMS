@@ -20,13 +20,13 @@ mod patch_graph;
 mod patch_graph_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DraftOrigin {
+pub(crate) enum DraftOrigin {
     Mcp,
     Script,
 }
 
 impl DraftOrigin {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Mcp => "MCP",
             Self::Script => "Script",
@@ -195,6 +195,7 @@ impl Draft {
         ui: &mut Ui,
         library_available: bool,
         tools: &[Arc<CallableTool>],
+        source_editor: &mut Option<egui::Id>,
     ) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
@@ -267,16 +268,21 @@ impl Draft {
                 .id_salt(&asset.id)
                 .max_height(300.0)
                 .show(ui, |ui| {
-                    if super::code_editor::edit(ui, &mut asset.source, hint, self.error_line)
-                        .changed()
-                    {
+                    let editor =
+                        super::code_editor::edit(ui, &mut asset.source, hint, self.error_line);
+                    *source_editor = Some(editor.id);
+                    if editor.changed() {
                         self.error_line = None;
                         self.patch_graph.source_changed();
                     }
                 });
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::primary_button("Save to project")).clicked() {
+            if ui
+                .add(theme::primary_button("Save to project"))
+                .on_hover_text("Ctrl+S or ⌘+S in the source")
+                .clicked()
+            {
                 intent = Some(Intent::SaveDraft);
             }
             if ui.add(theme::quiet_button("Cancel")).clicked() {

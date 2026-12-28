@@ -202,7 +202,6 @@ impl Instrument {
                         signal,
                         Some(&mut voice.memory),
                         budget,
-                        |_| {},
                     )?;
                 }
             }
@@ -227,7 +226,6 @@ impl Instrument {
                                 signal,
                                 Some(&mut voice.memory),
                                 budget,
-                                |_| {},
                             )?;
                         }
                     }
@@ -638,12 +636,12 @@ impl Instance {
     ) -> Result<(), Error> {
         if !*initialised {
             if let Some(init) = image.entry(Role::Init) {
-                vm::run(machine, image, init, signal, None, budget, |_| {})?;
+                vm::run(machine, image, init, signal, None, budget)?;
             }
             *initialised = true;
         }
         if let Some(block) = image.entry(Role::Block) {
-            vm::run(machine, image, block, signal, None, budget, |_| {})?;
+            vm::run(machine, image, block, signal, None, budget)?;
         }
         Ok(())
     }
@@ -729,7 +727,6 @@ impl Instance {
                 &mut signal,
                 None,
                 &mut budget,
-                |_| {},
             )?;
             *output = valid_output(signal.output)?;
             self.machine.advance_buffers();
@@ -840,7 +837,6 @@ impl Instance {
                     &mut signal,
                     Some(&mut voice.memory),
                     &mut budget,
-                    |_| {},
                 )?;
                 let samples = valid_output(signal.output)?;
                 for (target, sample) in sum.iter_mut().zip(samples) {
@@ -861,16 +857,36 @@ impl Instance {
         Ok(())
     }
 
+    /// Emits releases when processing shuts down. Subsequent blocks pass valid input
+    /// through while the returned error describes the inactive program.
     pub fn process_midi(
         &mut self,
         frames: usize,
         input: &[MidiEvent],
         context: ProcessContext,
+        emit: impl FnMut(MidiEvent),
+    ) -> Result<(), Error> {
+        self.process_midi_with_track_panic(frames, input, context, false, emit)
+    }
+
+    /// Enable track-wide AllNotesOff for an instrument that silences every channel.
+    pub fn process_midi_with_track_panic(
+        &mut self,
+        frames: usize,
+        input: &[MidiEvent],
+        context: ProcessContext,
+        track_panic: bool,
         mut emit: impl FnMut(MidiEvent),
     ) -> Result<(), Error> {
         if let Err(error) = self.check(Kind::Midi, frames, context) {
             if let Some(midi) = &mut self.midi {
-                midi.release(&mut emit);
+                if matches!(error, Error::Unapproved | Error::Fault(_))
+                    && validate_events(input, frames).is_ok()
+                {
+                    midi.pass_through(context.start_frame, frames, input, track_panic, &mut emit);
+                } else {
+                    midi.release(&mut emit);
+                }
             }
             return Err(error);
         }
@@ -890,6 +906,7 @@ impl Instance {
                 globals: context.globals(self.rate, frames),
                 step: context.beat_step(self.rate),
                 start: context.start_frame,
+                track_panic,
             },
             input,
             &mut emit,

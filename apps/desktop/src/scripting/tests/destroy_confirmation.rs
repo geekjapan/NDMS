@@ -46,8 +46,8 @@ impl Offscreen {
             context,
             desktop,
         };
-        app.wait_for("Review");
-        app.click("Review");
+        app.wait_for("Review Synthetic");
+        app.click("Review Synthetic");
         app.click("Approve these bytes");
         app.wait_for("Run script");
         app
