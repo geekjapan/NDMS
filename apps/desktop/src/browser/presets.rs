@@ -6,6 +6,7 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::{library::normalize, results};
 use crate::theme;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -169,6 +170,7 @@ pub(super) struct PresetState {
     target: Option<DeviceId>,
     active: Option<usize>,
     name: String,
+    query: String,
     apply: Option<(Stamp, Vec<Command>)>,
     capture: Option<Capture>,
     pub(super) audition: Option<(u64, PresetPatch)>,
@@ -189,7 +191,12 @@ impl PresetState {
         track: Option<TrackId>,
         presets: &mut Vec<Preset>,
     ) -> bool {
-        ui.label(theme::strong("Device presets", 15.0));
+        let (count_rect, search) = results::search(
+            ui,
+            egui::TextEdit::singleline(&mut self.query).id_salt("preset-search"),
+            "Search presets",
+            0.0,
+        );
         let available = track.map_or_else(Vec::new, |track| devices(session, track));
         if !available
             .iter()
@@ -200,103 +207,138 @@ impl PresetState {
         let target = available
             .iter()
             .find(|device| Some(device.id) == self.target);
-        if available.is_empty() {
-            ui.label(theme::secondary(
-                "Select a track with a built-in effect or sampler and saved parameters.",
-            ));
-        } else {
-            egui::ComboBox::from_id_salt("preset-target")
-                .selected_text(target.map_or("Select device", |device| device.name))
-                .width((ui.available_width() - 8.0).max(0.0))
-                .show_ui(ui, |ui| {
-                    for (index, device) in available.iter().enumerate() {
-                        let label =
-                            format!("{}  {} · {}", index + 1, device.name, device.family.label());
-                        ui.selectable_value(&mut self.target, Some(device.id), label);
-                    }
-                });
-        }
+        results::controls(ui, "preset-capture-controls", |ui| {
+            if available.is_empty() {
+                ui.label(theme::secondary(
+                    "Select a track with a built-in effect or sampler and saved parameters.",
+                ));
+            } else {
+                egui::ComboBox::from_id_salt("preset-target")
+                    .selected_text(target.map_or("Select device", |device| device.name))
+                    .width((ui.available_width() - 8.0).max(0.0))
+                    .show_ui(ui, |ui| {
+                        for (index, device) in available.iter().enumerate() {
+                            let label = format!(
+                                "{}  {} · {}",
+                                index + 1,
+                                device.name,
+                                device.family.label()
+                            );
+                            ui.selectable_value(&mut self.target, Some(device.id), label);
+                        }
+                    });
+            }
+            let target = available
+                .iter()
+                .find(|device| Some(device.id) == self.target);
+            ui.horizontal_wrapped(|ui| {
+                crate::theme::text_edit(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.name)
+                        .hint_text("Preset name")
+                        .char_limit(80)
+                        .desired_width(110.0),
+                );
+                let name = self.name.trim();
+                if ui
+                    .add_enabled(
+                        target.is_some() && !name.is_empty(),
+                        theme::quiet_button("Save preset"),
+                    )
+                    .clicked()
+                    && let (Some(track), Some(device)) = (track, target)
+                {
+                    self.capture = Some(Capture {
+                        stamp: session.stamp(),
+                        track,
+                        device: device.id,
+                        name: name.to_owned(),
+                    });
+                }
+            });
+        });
         let target = available
             .iter()
             .find(|device| Some(device.id) == self.target);
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            crate::theme::text_edit(
-                ui,
-                egui::TextEdit::singleline(&mut self.name)
-                    .hint_text("Preset name")
-                    .char_limit(80)
-                    .desired_width(110.0),
-            );
-            let name = self.name.trim();
-            if ui
-                .add_enabled(
-                    target.is_some() && !name.is_empty(),
-                    theme::quiet_button("Save preset"),
-                )
-                .clicked()
-                && let (Some(track), Some(device)) = (track, target)
-            {
-                self.capture = Some(Capture {
-                    stamp: session.stamp(),
-                    track,
-                    device: device.id,
-                    name: name.to_owned(),
-                });
+        let query = normalize(&self.query);
+        let query = query.trim();
+        let rows: Vec<_> = presets
+            .iter()
+            .enumerate()
+            .filter(|(_, preset)| {
+                query.is_empty()
+                    || normalize(&preset.name).contains(query)
+                    || normalize(preset.family.label()).contains(query)
+            })
+            .collect();
+        results::count(ui, count_rect, rows.len(), "Matching presets");
+        results::status(ui, rows.len(), "preset", "presets", "");
+
+        let mut list = egui::ScrollArea::vertical()
+            .id_salt("preset-list")
+            .min_scrolled_height(0.0)
+            .max_height(results::height(ui));
+        if rows.is_empty() || search.changed() {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        let mut remove = None;
+        list.show_viewport(ui, |ui, viewport| {
+            if rows.is_empty() {
+                let message = if query.is_empty() {
+                    (
+                        "No presets yet",
+                        "Select a supported device, enter a preset name, then choose Save preset.",
+                    )
+                } else {
+                    results::NO_MATCHES
+                };
+                results::empty(ui, viewport.height(), message);
+            }
+            for (index, preset) in rows {
+                let label = format!("{}  ·  {}", preset.name, preset.family.label());
+                if ui
+                    .add(egui::Button::selectable(self.active == Some(index), label).truncate())
+                    .clicked()
+                {
+                    self.active = Some(index);
+                }
+                if self.active != Some(index) {
+                    continue;
+                }
+                let commands = target.and_then(|device| device.commands(preset));
+                let remove_clicked = ui
+                    .horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(commands.is_some(), theme::primary_button("Apply preset"))
+                            .on_disabled_hover_text("Select a matching device")
+                            .clicked()
+                            && let Some(commands) = commands
+                        {
+                            self.apply = Some((session.stamp(), commands));
+                        }
+                        if let Some(patch) = preset.audition_patch()
+                            && ui
+                                .add(theme::quiet_button("Audition preset"))
+                                .on_hover_text(
+                                    "Play a single note through the system default output",
+                                )
+                                .clicked()
+                        {
+                            self.audition = Some((session.stamp().generation, patch));
+                        }
+                        ui.add(theme::quiet_button("Remove preset")).clicked()
+                    })
+                    .inner;
+                if remove_clicked {
+                    remove = Some(index);
+                }
             }
         });
-
-        ui.separator();
-        if presets.is_empty() {
-            ui.label(theme::secondary("Saved presets appear here."));
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("preset-list")
-                .max_height((ui.available_height() - 42.0).max(70.0))
-                .show(ui, |ui| {
-                    for (index, preset) in presets.iter().enumerate() {
-                        let label = format!("{}  ·  {}", preset.name, preset.family.label());
-                        if ui
-                            .selectable_label(self.active == Some(index), label)
-                            .clicked()
-                        {
-                            self.active = Some(index);
-                        }
-                    }
-                });
+        if let Some(index) = remove {
+            presets.remove(index);
+            self.active = None;
         }
-        if let Some(index) = self.active
-            && let Some(preset) = presets.get(index)
-        {
-            let commands = target.and_then(|device| device.commands(preset));
-            let remove = ui
-                .horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(commands.is_some(), theme::primary_button("Apply preset"))
-                        .on_disabled_hover_text("Select a matching device")
-                        .clicked()
-                        && let Some(commands) = commands
-                    {
-                        self.apply = Some((session.stamp(), commands));
-                    }
-                    if let Some(patch) = preset.audition_patch()
-                        && ui
-                            .add(theme::quiet_button("Audition preset"))
-                            .on_hover_text("Play a single note through the system default output")
-                            .clicked()
-                    {
-                        self.audition = Some((session.stamp().generation, patch));
-                    }
-                    ui.add(theme::quiet_button("Remove preset")).clicked()
-                })
-                .inner;
-            if remove {
-                presets.remove(index);
-                self.active = None;
-                changed = true;
-            }
-        }
-        changed
+        remove.is_some()
     }
 
     pub(super) fn pump(

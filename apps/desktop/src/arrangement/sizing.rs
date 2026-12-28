@@ -16,6 +16,40 @@ const MAX_HEADER: f32 = 480.0;
 const MIN_LANE: f32 = 240.0;
 pub(super) const SEAM: f32 = 6.0;
 
+#[derive(Clone, Copy)]
+pub(super) struct Columns {
+    side: TrackHeadersSide,
+    pub(super) seam: f32,
+}
+
+impl Columns {
+    pub(super) fn new(bounds: Rect, side: TrackHeadersSide, width: f32) -> Self {
+        let seam = match side {
+            TrackHeadersSide::Left => bounds.left() + width,
+            TrackHeadersSide::Right => bounds.right() - width,
+        };
+        Self { side, seam }
+    }
+
+    pub(super) fn split(self, row: Rect) -> (Rect, Rect) {
+        let mut left = row;
+        let mut right = row;
+        left.max.x = self.seam.min(row.right());
+        right.min.x = self.seam.max(row.left());
+        match self.side {
+            TrackHeadersSide::Left => (left, right),
+            TrackHeadersSide::Right => (right, left),
+        }
+    }
+
+    fn width_direction(self) -> f32 {
+        match self.side {
+            TrackHeadersSide::Left => 1.0,
+            TrackHeadersSide::Right => -1.0,
+        }
+    }
+}
+
 pub(super) struct Rows(Vec<f32>);
 
 impl Rows {
@@ -93,6 +127,7 @@ enum Resize {
     Header {
         start: f32,
         x: f32,
+        direction: f32,
     },
     Rows {
         start: f32,
@@ -139,7 +174,9 @@ impl Sizing {
         changed
     }
 
-    pub(super) fn column_handle(&mut self, ui: &Ui, bounds: Rect, x: f32) {
+    pub(super) fn column_handle(&mut self, ui: &Ui, bounds: Rect, columns: Columns) {
+        let x = columns.seam;
+        let direction = columns.width_direction();
         let grip = Rect::from_min_max(
             pos2(x - SEAM / 2.0, bounds.top()),
             pos2(x + SEAM / 2.0, bounds.bottom()),
@@ -156,7 +193,7 @@ impl Sizing {
         } else if let Some(step) =
             resize_key(ui, &response, egui::Key::ArrowLeft, egui::Key::ArrowRight)
         {
-            self.set_header(self.header + step)
+            self.set_header(self.header + direction * step)
         } else {
             if response.drag_started_by(egui::PointerButton::Primary)
                 && let Some(pos) = ui.input(|input| input.pointer.press_origin())
@@ -164,6 +201,7 @@ impl Sizing {
                 self.gesture = Some(Resize::Header {
                     start: self.header,
                     x: pos.x,
+                    direction,
                 });
             }
             false
@@ -205,7 +243,11 @@ impl Sizing {
         }
         if let Some(pos) = pos {
             let changed = match &gesture {
-                Resize::Header { start, x } => self.set_header(start + pos.x - x),
+                Resize::Header {
+                    start,
+                    x,
+                    direction,
+                } => self.set_header(start + direction * (pos.x - x)),
                 Resize::Rows {
                     start,
                     y,
@@ -261,6 +303,18 @@ impl Arrangement {
         });
     }
 
+    pub(super) fn columns(&self, bounds: Rect) -> Columns {
+        Columns::new(
+            bounds,
+            self.track_headers,
+            self.sizing.header_width(bounds.width()),
+        )
+    }
+
+    pub(crate) fn timeline_rect(&self, bounds: Rect) -> Rect {
+        self.columns(bounds).split(bounds).1
+    }
+
     pub(crate) fn timeline_width(&self, width: f32) -> f32 {
         (width - self.sizing.header_width(width)).max(1.0)
     }
@@ -274,10 +328,12 @@ impl Arrangement {
         outline: &Outline,
         row_top: f32,
     ) {
-        let grip = Rect::from_min_max(
-            pos2(header.left(), header.bottom() - SEAM),
-            pos2(header.right() - SEAM / 2.0, header.bottom()),
-        );
+        let mut grip = header;
+        grip.min.y = header.bottom() - SEAM;
+        match self.track_headers {
+            TrackHeadersSide::Left => grip.max.x -= SEAM / 2.0,
+            TrackHeadersSide::Right => grip.min.x += SEAM / 2.0,
+        }
         let response = resize_handle(
             ui,
             grip,

@@ -144,33 +144,17 @@ impl Processor for Compressor {
         let knee = knee + [0.0, 6.0, 1.0, 8.0, 2.0][character];
         let atk = f64::from(atk * [1.0, 1.4, 0.5, 1.7, 0.3][character]) * 0.001;
         let rel = f64::from(rel * [1.0, 1.7, 0.8, 2.2, 0.6][character]) * 0.001;
-        let attack = retain(self.rate, atk);
-        let release = retain(self.rate, rel);
-        let slow = retain(self.rate, rel * 4.0);
-        let rms = retain(self.rate, 0.010);
-        let slope = 1.0 - 1.0 / ratio;
-        let auto_makeup = if auto_gain >= 0.5 {
-            (-thresh * slope * 0.5).max(0.0)
-        } else {
-            0.0
-        };
-        let hold = (f64::from(hold * 0.001) * self.rate) as usize;
         let key = context
             .sidechain
             .filter(|key| external >= 0.5 && key.frames.len() >= frames.len());
-        let key_gain = ((key_gain + key.map_or(0.0, |key| key.gain_db)) * 0.115_129_25).exp();
-        let linked = link >= 0.5;
-        let listen = listen >= 0.5;
         let delay = self.latency_frames();
         let self_silent = silent(frames);
         let key_silent = key.is_none_or(|key| silent(&key.frames[..frames.len()]));
-        if let Some(telemetry) = &mut self.telemetry {
-            telemetry.begin(frames.len());
-        }
         if self_silent && key_silent && self.quiet > 16384 {
-            for _ in &mut *frames {
-                self.delay.tick([0.0; 2], delay);
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.begin(frames.len());
             }
+            self.delay.write_silence(frames.len());
             if let Some(telemetry) = &mut self.telemetry {
                 telemetry.finish(
                     frames.len(),
@@ -182,6 +166,24 @@ impl Processor for Compressor {
                 );
             }
             return;
+        }
+
+        let attack = retain(self.rate, atk);
+        let release = retain(self.rate, rel);
+        let slow = retain(self.rate, rel * 4.0);
+        let rms = retain(self.rate, 0.010);
+        let slope = 1.0 - 1.0 / ratio;
+        let auto_makeup = if auto_gain >= 0.5 {
+            (-thresh * slope * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        let hold = (f64::from(hold * 0.001) * self.rate) as usize;
+        let key_gain = ((key_gain + key.map_or(0.0, |key| key.gain_db)) * 0.115_129_25).exp();
+        let linked = link >= 0.5;
+        let listen = listen >= 0.5;
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.begin(frames.len());
         }
 
         let filter = |hz: f32| {
@@ -357,6 +359,49 @@ impl Processor for Compressor {
     }
 }
 
+impl Delay {
+    fn write_silence(&mut self, count: usize) {
+        let len = self.frames.len();
+        let count_to_clear = count.min(len);
+        let first = count_to_clear.min(len - self.write);
+        self.frames[self.write..self.write + first].fill([0.0; 2]);
+        self.frames[..count_to_clear - first].fill([0.0; 2]);
+        self.write = (self.write + count % len) % len;
+    }
+}
+
 fn silent(frames: &[Frame]) -> bool {
     frames.iter().flatten().all(|sample| sample.abs() <= 1e-5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_lookahead_overwrites_only_elapsed_frames_and_keeps_the_write_position() {
+        for count in [0, 1, 3, 4, 7, 8, 27] {
+            let mut samplewise = Delay::new(7);
+            let mut batched = Delay::new(7);
+            for sample in 1..12 {
+                let sample = sample as f32;
+                for delay in [&mut samplewise, &mut batched] {
+                    delay.tick([sample, -sample], 4);
+                }
+            }
+
+            for _ in 0..count {
+                samplewise.tick([0.0; 2], 4);
+            }
+            batched.write_silence(count);
+            assert_eq!(samplewise.frames, batched.frames);
+            assert_eq!(samplewise.write, batched.write);
+
+            for sample in 12..25 {
+                let input = [sample as f32, -0.0];
+                let expected = samplewise.tick(input, 5).map(f32::to_bits);
+                assert_eq!(expected, batched.tick(input, 5).map(f32::to_bits));
+            }
+        }
+    }
 }

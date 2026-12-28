@@ -355,6 +355,7 @@ impl Language {
             "Devices are open in the detail panel." => {
                 "デバイスは下部の詳細パネルに表示されています。"
             }
+            "Track headers" => "トラックヘッダー",
             "Clip editor panel" => "クリップエディターパネル",
             "Left" => "左",
             "Right" => "右",

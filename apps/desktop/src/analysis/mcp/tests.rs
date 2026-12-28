@@ -264,9 +264,7 @@ fn warped_audio_analysis_uses_the_same_play_window_as_the_arrangement() {
         let clip = session
             .prepare_audio_clip_analysis(session.stamp(), track, index)
             .unwrap();
-        let (audio, _, beats) = read_clip(&clip, AnalysisKind::Harmony, &mut job)
-            .ok()
-            .unwrap();
+        let (audio, beats) = read_clip(&clip, &mut job).ok().unwrap();
         assert_eq!(beats, expected);
         let shown = &song.tracks[0].clips[index];
         assert_eq!(shown.end - shown.start, expected);

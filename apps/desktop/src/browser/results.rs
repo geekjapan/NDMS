@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Based on Nota's BrowserView.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Rect, Ui, vec2};
+
+use crate::theme;
+
+pub(super) const NO_MATCHES: (&str, &str) =
+    ("No matches", "Try a different search or clear the filters.");
+
+pub(super) fn search(
+    ui: &mut Ui,
+    edit: egui::TextEdit<'_>,
+    hint: &str,
+    trailing_width: f32,
+) -> (Rect, egui::Response) {
+    let width = ui.available_width() - trailing_width;
+    let stroke = ui.visuals().widgets.inactive.bg_stroke;
+    let mut field = egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+        .stroke(stroke)
+        .inner_margin(egui::Margin::symmetric(6, 0))
+        .begin(ui);
+    let (count, response) = field
+        .content_ui
+        .horizontal(|ui| {
+            let count_width = 35.0;
+            let edit_width = (width - 14.0 - count_width - ui.spacing().item_spacing.x).max(0.0);
+            let response = theme::text_edit(
+                ui,
+                edit.desired_width(edit_width)
+                    .hint_text(hint)
+                    .frame(false)
+                    .margin(egui::Margin::ZERO),
+            );
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_label(hint));
+            let (_, count) = ui.allocate_space(vec2(count_width, response.rect.height()));
+            (count, response)
+        })
+        .inner;
+    if response.has_focus() {
+        field.frame.stroke = ui.visuals().widgets.active.bg_stroke;
+    }
+    field.end(ui);
+    (count, response)
+}
+
+pub(super) fn count(ui: &mut Ui, rect: Rect, count: usize, description: &str) {
+    let response = ui
+        .new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        )
+        .label(theme::secondary(count.to_string()).size(11.0))
+        .on_hover_text(description);
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_description(description));
+}
+
+pub(super) fn status(ui: &mut Ui, count: usize, unit: &str, plural: &str, prefix: &str) {
+    let unit = if count == 1 { unit } else { plural };
+    ui.label(theme::secondary(format!("{prefix}{count} {unit}")));
+}
+
+pub(super) fn height(ui: &Ui) -> f32 {
+    ui.available_height()
+        .min(ui.clip_rect().bottom() - ui.cursor().top())
+        .max(0.0)
+}
+
+pub(super) fn controls(ui: &mut Ui, id: &str, show: impl FnOnce(&mut Ui)) {
+    // Keep room for the status and a file hit under its folder in a short dock.
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .min_scrolled_height(0.0)
+        .max_height((height(ui) - 96.0).max(0.0))
+        .show(ui, show);
+}
+
+pub(super) fn empty(ui: &mut Ui, height: f32, (label, hint): (&str, &str)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        egui::Layout::centered_and_justified(egui::Direction::TopDown).with_cross_justify(false),
+        |ui| {
+            let response = ui.add(
+                egui::Label::new(theme::secondary(label).size(10.0))
+                    .halign(egui::Align::Center)
+                    .selectable(false),
+            );
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_description(hint));
+            if response.contains_pointer() {
+                egui::Tooltip::for_widget(&response)
+                    .at_pointer()
+                    .show(|ui| {
+                        ui.label(hint);
+                    });
+            }
+        },
+    );
+}

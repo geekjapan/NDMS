@@ -4,20 +4,17 @@
 
 use std::ops::Range;
 
-use eframe::egui::Context;
-use ndms_analysis::{AnalysisError, Job, Model, Note, runtime_pin};
+use ndms_analysis::{AnalysisError, Job, Model, Note};
 use ndms_media::Audio;
 use ndms_session::{
-    AudioAnalysisEdit, AudioAnalysisReceipt, AudioClipAnalysis, ClipKind, ProjectSession,
-    SessionError, SessionMedia, Stamp, TrackId, WarpMarker, warped_audio_length,
+    AudioAnalysisEdit, AudioClipAnalysis, SessionMedia, WarpMarker, warped_audio_length,
 };
 use ndms_transport::TempoMap;
 
-use crate::{Desktop, editor::warp};
+use crate::editor::warp;
 
 use super::{
-    AnalysisPanel, Completed, Task,
-    jobs::{MAX_SECONDS, Operation, Output, run_model},
+    jobs::{MAX_SECONDS, Output, run_model},
     mcp::{ClipError, midi_notes, open_clip_audio, read_clip_frames},
 };
 
@@ -27,136 +24,18 @@ pub(crate) enum MidiMode {
     Harmony,
 }
 
-impl Desktop {
-    pub(crate) fn begin_clip_midi(
-        &mut self,
-        ctx: &Context,
-        stamp: Stamp,
-        track: TrackId,
-        index: usize,
-        mode: MidiMode,
-    ) {
-        if self.modal.is_some() || self.operation_modal_active() || self.recording.busy() {
-            return;
-        }
-        let Some(workspace) = &self.workspace else {
-            return;
-        };
-        if self.analysis.worker.is_some() || self.analysis.dialog.is_some() {
-            self.status("Finish the current audio analysis first.");
-            return;
-        }
-        let Some(folder) = self.analysis.clip_midi_model() else {
-            if self.analysis.operation != Operation::Transcription {
-                self.analysis.operation = Operation::Transcription;
-                self.analysis.output = None;
-                self.analysis.saved = None;
-            }
-            self.analysis_visible = true;
-            self.status("Select a folder with the pinned Basic Pitch model and runtime.");
-            return;
-        };
-        let session = &workspace.session;
-        let source = match session.prepare_audio_clip_analysis(stamp, track, index) {
-            Ok(source) => source,
-            Err(error) => {
-                self.error("Could not convert audio to MIDI", error);
-                return;
-            }
-        };
-        let tempo = match session.playback_tempo() {
-            Ok(tempo) => tempo,
-            Err(error) => {
-                self.error("Could not convert audio to MIDI", error);
-                return;
-            }
-        };
-        self.analysis.start(ctx, Task::ClipMidi, move |job| {
-            let result = (|| {
-                let input = MidiInput::read(&source, tempo, job)?;
-                let Output::Midi(notes) = run_model(Model::BasicPitch, &input.audio, &folder, job)?
-                else {
-                    unreachable!("Basic Pitch returns MIDI notes");
-                };
-                input.prepare_edit(source, mode, notes, job)
-            })();
-            match result {
-                Ok(edit) => Ok(Completed::ClipMidi(Box::new(edit))),
-                Err(error @ AnalysisError::Asset(_)) => Ok(Completed::InvalidModelAssets(error)),
-                Err(error) => Err(error.to_string()),
-            }
-        });
-        if self.analysis.worker.is_none()
-            && let Some(error) = self.analysis.error.take()
-        {
-            self.error("Could not convert audio to MIDI", error);
-        }
-        ctx.request_repaint();
-    }
-
-    pub(crate) fn tick_clip_midi(&mut self, ctx: &Context) {
-        if self.modal.is_some()
-            || self.pending_project_save.is_some()
-            || self.recording.busy()
-            || self.exit_approved
-        {
-            return;
-        }
-        let Some(workspace) = &mut self.workspace else {
-            return;
-        };
-        let Some(result) = self.analysis.finish_clip_midi(&mut workspace.session) else {
-            return;
-        };
-        match result {
-            Ok(AudioAnalysisReceipt::Midi { track, notes }) => {
-                self.revision_changed(ctx);
-                if let Some(workspace) = &mut self.workspace
-                    && let Some(id) = workspace.session.clip_id(track, ClipKind::Midi, 0)
-                {
-                    workspace
-                        .arrangement
-                        .select_placed(std::iter::once((track, 0, id)), true);
-                }
-                self.status(format!("Converted {notes} notes to a new MIDI track."));
-            }
-            Ok(AudioAnalysisReceipt::Stems { .. }) => {
-                unreachable!("Basic Pitch returns MIDI notes")
-            }
-            Err(error) => self.error("Could not convert audio to MIDI", error),
-        }
-    }
-}
-
-impl AnalysisPanel {
-    fn clip_midi_model(&self) -> Option<std::path::PathBuf> {
-        self.assets
-            .as_ref()
-            .filter(|assets| {
-                ndms_analysis::ONNX_ENABLED
-                    && runtime_pin().is_some()
-                    && assets.ready(Model::BasicPitch)
-            })
-            .map(|assets| assets.folder.clone())
-    }
-
-    fn finish_clip_midi(
-        &mut self,
-        session: &mut ProjectSession,
-    ) -> Option<Result<AudioAnalysisReceipt, String>> {
-        self.poll_worker();
-        self.clip_midi.take().map(|result| {
-            let edit = result?;
-            let receipt = edit.receipt();
-            edit.commit(session).map_err(|error| match error {
-                SessionError::Stale { .. } => {
-                    "The project changed while transcribing the audio clip.".into()
-                }
-                _ => error.to_string(),
-            })?;
-            Ok(receipt)
-        })
-    }
+pub(super) fn transcribe_clip(
+    source: AudioClipAnalysis,
+    tempo: TempoMap,
+    mode: MidiMode,
+    folder: &std::path::Path,
+    job: &mut Job<'_>,
+) -> Result<AudioAnalysisEdit, AnalysisError> {
+    let input = MidiInput::read(&source, tempo, job)?;
+    let Output::Midi(notes) = run_model(Model::BasicPitch, &input.audio, folder, job)? else {
+        unreachable!("Basic Pitch returns MIDI notes");
+    };
+    input.prepare_edit(source, mode, notes, job)
 }
 
 struct MidiInput {
@@ -193,7 +72,7 @@ impl MidiInput {
                 "conversion requires an unlooped clip with its own timing",
             ));
         }
-        let mut reader = open_clip_audio(source, job).map_err(clip_read_error)?;
+        let mut reader = open_clip_audio(source, job).map_err(ClipError::analysis)?;
         let rate = reader.sample_rate();
         let frames = reader.len() as f64;
         let extent =
@@ -237,7 +116,7 @@ impl MidiInput {
         }
         let reverse = clip["reversed"].as_bool().unwrap_or(false);
         let frame_zero = if reverse { read.end } else { read.start } as f64;
-        let mut audio = read_clip_frames(&mut reader, read, job).map_err(clip_read_error)?;
+        let mut audio = read_clip_frames(&mut reader, read, job).map_err(ClipError::analysis)?;
         if reverse {
             audio.frames.reverse();
         }
@@ -324,13 +203,6 @@ fn warp_beat(markers: &[WarpMarker], frame: f64) -> f64 {
 
 fn invalid_timing() -> AnalysisError {
     AnalysisError::Audio("the audio clip has invalid source or timing data")
-}
-
-fn clip_read_error(error: ClipError) -> AnalysisError {
-    match error {
-        ClipError::Analysis(error) => error,
-        ClipError::Request(_) => AnalysisError::Audio("could not read the project audio clip"),
-    }
 }
 
 #[cfg(test)]

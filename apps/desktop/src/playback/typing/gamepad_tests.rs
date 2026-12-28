@@ -22,7 +22,10 @@ fn gamepad_scale_plays_only_armed_tracks_and_overflow_releases_only_the_gamepad_
     let route = || {
         Some(gamepad::Route {
             project: graph,
-            live: true,
+            live: Some(gamepad::LiveRoute {
+                graph,
+                tracks: vec![1],
+            }),
             take: None,
         })
     };
@@ -35,7 +38,14 @@ fn gamepad_scale_plays_only_armed_tracks_and_overflow_releases_only_the_gamepad_
         };
         let poll = pad.poll();
         let active = typing.gamepad_bind(&mut output, route(), false, &poll, now);
-        typing.gamepad_events(&mut output, active, &mut octave, poll, now);
+        typing.gamepad_events(
+            &mut output,
+            active,
+            &mut octave,
+            poll,
+            Default::default(),
+            now,
+        );
         assert!(output.error.is_none());
     };
 

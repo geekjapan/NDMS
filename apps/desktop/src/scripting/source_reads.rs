@@ -3,8 +3,8 @@
 use std::sync::Weak;
 
 use ndms_scripts::{
-    BundleScriptKind, ScriptError, ScriptRun, SharedCustomDeviceSource, SharedUserToolSource,
-    ToolAccess,
+    BundleScriptKind, ScriptError, ScriptRun, SharedCustomDeviceSource, SharedUserToolDeclaration,
+    SharedUserToolSource, ToolDeclaration,
 };
 use ndms_session::ProjectSession;
 use serde_json::json;
@@ -12,15 +12,34 @@ use serde_json::json;
 use super::{Review, authoring, entries};
 
 pub(super) fn selected_id<'a>(session: &'a ProjectSession, review: &Review) -> Option<&'a str> {
+    selection(session, review).map(|(id, _)| id)
+}
+
+fn selection<'a, 'b>(
+    session: &'a ProjectSession,
+    review: &'b Review,
+) -> Option<(&'a str, Option<&'b ToolDeclaration>)> {
     let entry = entries(session.document()).get(review.bundle.index())?;
+    let inspection = review.inspection.as_ref()?;
     if !authoring::has_editable_id(entry)
         || !review.bundle.enabled()
-        || review.inspection.as_ref()?.stamp != session.stamp()
+        || inspection.stamp != session.stamp()
     {
         return None;
     }
-    review.shareable_declaration()?;
-    entry["id"].as_str()
+    let declaration = match &inspection.tool {
+        Some(_) => Some(review.shareable_declaration()?),
+        None if review.bundle.kind() == BundleScriptKind::JavaScript
+            && review
+                .approval
+                .as_ref()?
+                .is_approved(review.bundle.fingerprint()) =>
+        {
+            None
+        }
+        None => return None,
+    };
+    Some((entry["id"].as_str()?, declaration))
 }
 
 pub(super) fn attach(
@@ -30,20 +49,21 @@ pub(super) fn attach(
     has_draft: bool,
     device: Option<(SharedCustomDeviceSource, Weak<()>)>,
 ) -> Result<ScriptRun, ScriptError> {
-    let selected = selected_id(session, review).zip(review.shareable_declaration());
-    let tool = selected.map(|(id, declaration)| SharedUserToolSource {
+    let tool = selection(session, review).map(|(id, declaration)| SharedUserToolSource {
         id: id.to_owned(),
         name: review.bundle.name().to_owned(),
-        slug: declaration.mcp_name()["user_".len()..].to_owned(),
         patch: review.bundle.kind() == BundleScriptKind::ToolPatch,
         has_draft,
-        read_only: declaration.can == ToolAccess::Read,
         source: review.bundle.source().to_owned(),
-        declaration_json: json!({
-            "name": declaration.name, "description": declaration.description,
-            "can": declaration.can, "schema": declaration.input_schema(),
-        })
-        .to_string(),
+        declaration: declaration.map(|declaration| SharedUserToolDeclaration {
+            slug: declaration.mcp_name()["user_".len()..].to_owned(),
+            can: declaration.can,
+            json: json!({
+                "name": declaration.name, "description": declaration.description,
+                "can": declaration.can, "schema": declaration.input_schema(),
+            })
+            .to_string(),
+        }),
     });
     if tool.is_none() && device.is_none() {
         return Err(ScriptError::Input(

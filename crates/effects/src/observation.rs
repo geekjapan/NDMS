@@ -466,6 +466,22 @@ impl<const LAYERS: usize> WaveWriter<LAYERS> {
         *cursor = cursor.wrapping_add(1);
     }
 
+    pub(crate) fn push_repeated(&mut self, layer: usize, sample: f32, mut count: usize) {
+        let slots = &self.shared.layers[layer].samples;
+        let cursor = &mut self.cursors[layer];
+        while count != 0 {
+            let start = *cursor % slots.len();
+            let len = count
+                .min(slots.len() - start)
+                .min((usize::MAX - *cursor).saturating_add(1));
+            for slot in &slots[start..start + len] {
+                slot.store(sample.to_bits(), Ordering::Relaxed);
+            }
+            *cursor = cursor.wrapping_add(len);
+            count -= len;
+        }
+    }
+
     pub(crate) fn end(&mut self) {
         for (layer, cursor) in self.shared.layers.iter().zip(self.cursors) {
             layer.cursor.store(cursor, Ordering::Relaxed);

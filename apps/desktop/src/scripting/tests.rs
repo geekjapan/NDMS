@@ -1032,3 +1032,112 @@ fn source_share_requires_explicit_scripts_panel_run() {
     assert!(shared["draftSource"].is_null());
     assert_eq!(run(Intent::Run).unwrap().unwrap().outcome.result, "hidden");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn plain_script_reads_only_its_own_source_in_an_explicit_reviewed_run() {
+    let source = r#"
+        if (typeof nota.list_user_tools === "function" && typeof nota.read_user_tool === "function") {
+            let denied = false;
+            try { nota.read_user_tool({id: "61be3228-b042-48c9-9238-e539a2f34e13"}); }
+            catch (_) { denied = true; }
+            const list = nota.list_user_tools();
+            log(JSON.stringify({list, defaultRead: nota.read_user_tool(),
+                byId: nota.read_user_tool({id: list[0].id}), denied}));
+        } else {
+            log("hidden");
+        }
+    "#;
+    let (_directory, path, mut session) = fixture(source.as_bytes());
+    let other_id = "61be3228-b042-48c9-9238-e539a2f34e13";
+    let other_file = format!("scripting/{other_id}.js");
+    fs::write(
+        session.document().root().join(&other_file),
+        "// unreviewed sibling",
+    )
+    .unwrap();
+    let mut manifest = session.document().manifest().clone();
+    manifest["scripting"]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": other_id, "file": other_file, "kind": "script", "name": "Unreviewed sibling",
+        }));
+    session.replace(session.document().with_manifest(manifest).unwrap());
+
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    let transport = ScriptTransport::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel.handle(intent, &mut session, &ctx, transport).unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+
+    let own_id = "2ccb2eb5-0561-4051-a9ec-45b007cdb9d9";
+    let draft = ScriptHost::new(&installed_worker().unwrap())
+        .unwrap()
+        .check_javascript("// draft text".into(), &Cancellation::default())
+        .unwrap();
+    panel
+        .stage_mcp_javascript(&session, Some(own_id), draft, "draft request")
+        .unwrap();
+
+    let run = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
+        panel.handle(intent, session, &ctx, transport)?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel.feedback.take().transpose()
+    };
+    assert!(run(&mut panel, &mut session, Intent::RunWithSources(None)).is_err());
+    run(&mut panel, &mut session, Intent::Inspect).unwrap();
+    let stamp = session.stamp();
+
+    assert_eq!(
+        run(&mut panel, &mut session, Intent::Run)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .log,
+        ["hidden"]
+    );
+    let outcome = run(&mut panel, &mut session, Intent::RunWithSources(None))
+        .unwrap()
+        .unwrap()
+        .outcome;
+    assert_eq!(outcome.log.len(), 1);
+    let read = json!({
+        "id": own_id, "name": "Synthetic", "source": source,
+        "draftSource": null, "draftRequest": null, "declarationJson": null,
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(&outcome.log[0]).unwrap(),
+        json!({
+            "list": [{
+                "id": own_id, "name": "Synthetic", "slug": null, "kind": "script",
+                "can": null, "enabled": true, "trust": "allowed", "hasDraft": true,
+            }],
+            "defaultRead": read, "byId": read, "denied": true,
+        })
+    );
+    assert_eq!(
+        run(&mut panel, &mut session, Intent::Run)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .log,
+        ["hidden"]
+    );
+    assert!(panel.mcp_source_share(&session).is_none());
+    assert!(panel.palette_tool(&session).is_none());
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+
+    fs::write(path, "// changed after review").unwrap();
+    assert!(run(&mut panel, &mut session, Intent::RunWithSources(None)).is_err());
+}

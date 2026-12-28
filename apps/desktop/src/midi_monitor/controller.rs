@@ -11,11 +11,11 @@ use ndms_io::{
 };
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
-use super::hosted;
 use super::mapping::{
     Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device, track_name,
 };
 use super::profiles::{Catalog, Runtime};
+use super::{GamepadActivity, gamepad, hosted};
 use crate::theme::*;
 
 const STORAGE_KEY: &str = "midi-controller-mappings";
@@ -35,6 +35,8 @@ pub(super) struct Controller {
     cutoff: u64,
     was_enabled: bool,
     pending: Option<LearnTarget>,
+    learn_since: u64,
+    gamepads: gamepad::State,
     learn_error: Option<&'static str>,
     picker: LearnPicker,
     follow_selection: bool,
@@ -337,9 +339,7 @@ impl Controller {
                 ui.label(secondary("Move a control or press a button."));
             } else if ui
                 .add_enabled(
-                    (self.input.is_some() || self.test.is_some())
-                        && !self.listening_paused
-                        && target.is_some(),
+                    self.learn_input_available() && target.is_some(),
                     quiet_button("Learn"),
                 )
                 .clicked()
@@ -351,21 +351,21 @@ impl Controller {
         if let Some(error) = self.learn_error {
             ui.label(RichText::new(error).size(12.0).color(DANGER));
         }
-        if let Some(source) = &self.preferences.source {
+        {
+            let source = self.preferences.source.as_ref();
             let mut remove = None;
             egui::ScrollArea::vertical()
                 .id_salt("midi-learn-bindings")
                 .max_height(120.0)
                 .show(ui, |ui| {
                     for (index, binding) in self.preferences.bindings.iter_mut().enumerate() {
-                        if binding.belongs_to(source, session) {
+                        if binding.visible(source, session)
+                            && let Some(input) = binding.source_label()
+                        {
                             ui.push_id(index, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     let label = binding.label(session);
-                                    ui.label(secondary(format!(
-                                        "{} → {label}",
-                                        binding.control.label()
-                                    )));
+                                    ui.label(secondary(format!("{input} → {label}")));
                                     ui.add(
                                         egui::DragValue::new(&mut binding.range.min)
                                             .range(0.0..=1.0)
@@ -404,6 +404,38 @@ impl Controller {
             test.queued.clear();
         }
         self.cutoff = midi_host_time();
+        self.learn_since = self.cutoff;
+        self.gamepads.start_learning();
+    }
+
+    fn learn_input_available(&self) -> bool {
+        self.gamepads.connected()
+            || (self.input.is_some() || self.test.is_some()) && !self.listening_paused
+    }
+
+    pub(super) fn has_gamepad_state(&self) -> bool {
+        self.gamepads.has_input_state()
+    }
+
+    pub(super) fn gamepad_frame(
+        &mut self,
+        poll: &ndms_io::gamepad::Poll,
+        routing: gamepad::Routing<'_>,
+    ) -> (GamepadActivity, Edits) {
+        self.sync_project(routing.session);
+        let mut activity = GamepadActivity::default();
+        let edits = self.gamepads.frame(
+            poll,
+            routing,
+            gamepad::Learner {
+                preferences: &mut self.preferences,
+                pending: &mut self.pending,
+                error: &mut self.learn_error,
+                since: self.learn_since,
+            },
+            &mut activity,
+        );
+        (activity, edits)
     }
 
     fn disconnect(&mut self) {
@@ -470,9 +502,8 @@ impl Controller {
             _ => None,
         };
         hosted::CardControls {
-            available: self.preferences.source.is_some()
-                && (self.input.is_some() || self.test.is_some())
-                && !self.listening_paused,
+            available: self.gamepads.connected()
+                || self.preferences.source.is_some() && self.learn_input_available(),
             pending,
             error: self.learn_error,
         }
@@ -488,9 +519,8 @@ impl Controller {
         incoming: &mut impl FnMut(bool, u8, u8, u8),
     ) -> (Vec<Command>, Vec<hosted::Edit>) {
         self.sync_project(session);
-        let enabled = enabled && !self.listening_paused;
-        let session = session.filter(|_| enabled);
-        if !enabled {
+        let learn_enabled = enabled && (!self.listening_paused || self.gamepads.connected());
+        if !learn_enabled {
             self.pending = None;
         } else if let Some(session) = session {
             if let Some(surface) = surface {
@@ -525,6 +555,8 @@ impl Controller {
                 _ => {}
             }
         }
+        let enabled = enabled && !self.listening_paused;
+        let session = session.filter(|_| enabled);
         if !enabled || !self.was_enabled {
             self.cutoff = midi_host_time();
         }
@@ -784,6 +816,7 @@ mod tests {
     use super::*;
 
     mod device_learn;
+    mod gamepad_learn;
     mod hosted_learn;
 
     #[derive(Default)]

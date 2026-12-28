@@ -1,5 +1,7 @@
 # Rust 版の検証記録
 
+[元版の機能別の検証記録](features.md) に、[4dfcfc4](https://github.com/geekjapan/NDMS/commit/4dfcfc4dc1cf034cb968cbffc8465c7467a1736c) の時点で確認した 293 項目の内訳と差分をまとめた。27 項目の一致を確認し、147 項目に差があった。107 項目は確認不足、12 項目は実機や実モデルなどの前提がそろっていない。
+
 [ロードマップ](../roadmap.md) の実操作は [300 件の試験一覧](operations.md) で確認できる。以下に計測条件と詳しい結果を示す。合成データだけを使った。比較先は [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない実測は macOS arm64、Apple M4 Pro、Rust 1.95.0 の Release ビルドで行った。
 
 [48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) の macOS arm64 ビルドで整形検査、警告をエラー扱いにした Clippy、リリースビルドを通過した。通常テストは 1,960 件成功、0 件失敗、106 件除外。除外分のうち 99 件は必要な環境を指定して別途成功した。実画面を開く 5 件、CoreMIDI と音声出力を使う 2 件はこの版では実行していない。各行にはその計測に使った版を示す。

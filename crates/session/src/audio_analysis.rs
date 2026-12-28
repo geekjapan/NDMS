@@ -119,7 +119,6 @@ impl AudioClipAnalysis {
     pub fn prepare_stems(
         self,
         stems: [PreparedAudio; 4],
-        source_offset: f64,
     ) -> Result<AudioAnalysisEdit, SessionError> {
         let source = self.clip();
         let mut result = None;
@@ -152,7 +151,6 @@ impl AudioClipAnalysis {
                     data.remove("takeId");
                     data.remove("source");
                     clip["sample"] = json!(asset.path());
-                    clip["sourceOffsetFrames"] = json!(source_offset);
                     clip["name"] = json!(format!("{source_name} {name}"));
                     clip["active"] = json!(true);
                     let position = edit.track_index(track)?;

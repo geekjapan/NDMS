@@ -18,6 +18,13 @@ pub(crate) enum BrowserSide {
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum TrackHeadersSide {
+    #[default]
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum DetailPlacement {
     Center,
     #[default]
@@ -30,6 +37,7 @@ pub(crate) struct Placement {
     pub(crate) browser: BrowserSide,
     pub(crate) clip_panel: crate::editor::ClipPanelSide,
     pub(crate) detail: DetailPlacement,
+    pub(crate) track_headers: TrackHeadersSide,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -127,6 +135,14 @@ impl Edge {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewBlock {
+    Browser,
+    Detail,
+    TrackHeaders,
+    ClipPanel,
+}
+
 impl Placement {
     pub(crate) fn show(&mut self, ui: &mut Ui, language: crate::settings::Language) {
         let tr = |label| language.text(label);
@@ -168,6 +184,29 @@ impl Placement {
                 }
             }
         });
+        let headers = ui.horizontal_wrapped(|ui| {
+            let label = ui.label(tr("Track headers"));
+            let mut focused = false;
+            for (side, name) in [
+                (TrackHeadersSide::Left, "Left"),
+                (TrackHeadersSide::Right, "Right"),
+            ] {
+                let name = tr(name);
+                let choice = ui
+                    .selectable_value(&mut self.track_headers, side, name)
+                    .labelled_by(label.id);
+                choice.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        choice.enabled(),
+                        self.track_headers == side,
+                        name,
+                    )
+                });
+                focused |= choice.has_focus();
+            }
+            focused
+        });
         let editor = ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr("Clip editor panel"));
             for (side, name) in [
@@ -179,16 +218,27 @@ impl Placement {
             }
         });
         let pointer = ui.input(|input| input.pointer.hover_pos());
-        let hover = |rect: Rect| pointer.is_some_and(|point| rect.contains(point));
-        self.preview(
-            ui,
-            preview,
-            hover(browser.response.rect),
-            hover(editor.response.rect) && !hover(detail.response.rect),
-        );
+        let highlight = [
+            (browser.response.rect, PreviewBlock::Browser),
+            (detail.response.rect, PreviewBlock::Detail),
+            (headers.response.rect, PreviewBlock::TrackHeaders),
+            (editor.response.rect, PreviewBlock::ClipPanel),
+        ]
+        .into_iter()
+        .find_map(|(rect, block)| {
+            pointer
+                .is_some_and(|point| rect.contains(point))
+                .then_some(block)
+        })
+        .unwrap_or(if headers.inner {
+            PreviewBlock::TrackHeaders
+        } else {
+            PreviewBlock::Detail
+        });
+        self.preview(ui, preview, highlight);
     }
 
-    fn preview(&self, ui: &Ui, frame: Rect, browser_highlight: bool, editor_highlight: bool) {
+    fn preview(&self, ui: &Ui, frame: Rect, highlight: PreviewBlock) {
         let painter = ui.painter_at(frame);
         let visuals = ui.visuals();
         let edge = visuals.widgets.noninteractive.bg_stroke;
@@ -222,6 +272,12 @@ impl Placement {
                 pos2(main.right(), body.bottom()),
             )
         };
+        let mut headers = main.shrink(3.0);
+        let header_width = headers.width() * 0.22;
+        match self.track_headers {
+            TrackHeadersSide::Left => headers.max.x = headers.left() + header_width,
+            TrackHeadersSide::Right => headers.min.x = headers.right() - header_width,
+        }
         let mut editor = detail.shrink(3.0);
         let editor_width = editor.width() * 0.22;
         if self.clip_panel == crate::editor::ClipPanelSide::Left {
@@ -238,9 +294,10 @@ impl Placement {
             painter.rect(rect, 2.0, fill, stroke, StrokeKind::Inside);
         };
         tile(main, false);
-        tile(browser, browser_highlight);
-        tile(detail, !browser_highlight && !editor_highlight);
-        tile(editor, editor_highlight);
+        tile(browser, highlight == PreviewBlock::Browser);
+        tile(detail, highlight == PreviewBlock::Detail);
+        tile(headers, highlight == PreviewBlock::TrackHeaders);
+        tile(editor, highlight == PreviewBlock::ClipPanel);
     }
 }
 

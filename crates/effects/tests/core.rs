@@ -154,6 +154,35 @@ fn utility_polarity_and_true_peak_follow_pinned_reference() {
 }
 
 #[test]
+fn utility_gain_smoothing_preserves_signed_zero_and_ramps_when_gain_changes() {
+    let mut effect = Effect::prepare(&config(4, &[(2, -0.0)]), 48_000, 128).unwrap();
+    let mut signed_zero = [[-0.0; 2]; 5];
+    process(&mut effect, &mut signed_zero, 2, 48_000, 120.0);
+    for frame in signed_zero {
+        assert_eq!(
+            frame.map(f32::to_bits),
+            [0.0_f32.to_bits(), (-0.0_f32).to_bits()]
+        );
+    }
+
+    let mut effect = Effect::prepare(&config(4, &[]), 48_000, 128).unwrap();
+    let mut steady = [[0.25; 2]; 128];
+    process(&mut effect, &mut steady, 128, 48_000, 120.0);
+    assert_eq!(steady, [[0.25; 2]; 128]);
+
+    effect.set_parameter(0, 6.0);
+    let mut ramp = [[0.25; 2]; 128];
+    process(&mut effect, &mut ramp, 17, 48_000, 120.0);
+    let target = 10.0_f32.powf(6.0 * 0.05);
+    let coefficient = (1.0 - (-1.0 / (0.005 * 48_000.0_f64)).exp()) as f32;
+    let mut gain = 1.0;
+    for frame in ramp {
+        gain += (target - gain) * coefficient;
+        assert_eq!(frame, [0.25 * gain; 2]);
+    }
+}
+
+#[test]
 fn utility_gain_match_uses_the_last_measurement_window() {
     let device = config(4, &[(12, 1.0), (13, -6.0206), (14, 2.0)]);
     let mut effect = Effect::prepare(&device, 48_000, 128).unwrap();

@@ -268,6 +268,21 @@ impl Input {
         }
     }
 
+    pub fn initialize_unity(&self, source: &[Frame], destination: &mut [Frame]) -> bool {
+        if !self.enabled || self.gain != 1.0 || !self.delay.is_empty() {
+            return false;
+        }
+        // Add to positive zero exactly as the cleared destination would.
+        for (&sample, output) in source
+            .as_flattened()
+            .iter()
+            .zip(destination.as_flattened_mut())
+        {
+            *output = 0.0 + sample;
+        }
+        true
+    }
+
     pub fn add(&mut self, source: &[Frame], destination: &mut [Frame]) {
         if !self.enabled {
             return;

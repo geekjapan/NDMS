@@ -642,9 +642,13 @@ impl Processor for Eq {
         if !matches!(self.phase, Phase::Linear(_)) && silent && self.quiet_frames > 16_384 {
             if let Some(meter) = &mut self.meter {
                 meter.begin();
-                let mut peak = 0.0;
-                for index in 0..frames.len() {
-                    meter.sample([0.0; 2], [0.0; 2], key_frame(index), &mut peak);
+                if sidechain.is_some() {
+                    let mut peak = 0.0;
+                    for index in 0..frames.len() {
+                        meter.sample([0.0; 2], [0.0; 2], key_frame(index), &mut peak);
+                    }
+                } else {
+                    meter.silence(frames.len());
                 }
                 meter.end([0.0; 2], decay, auto_db, sidechain.is_some());
             }

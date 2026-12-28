@@ -58,10 +58,11 @@ impl SessionView {
                         &self.session,
                         &self.runtime,
                         TRACK_MENU,
-                        (
-                            self.preferences.session_grid,
-                            self.preferences.session_inspector,
-                        ),
+                        SessionLayout {
+                            orientation: self.preferences.session_grid,
+                            inspector: self.preferences.session_inspector,
+                            track_headers: self.preferences.dock_placement.track_headers,
+                        },
                         &self.cue_output,
                     );
                 });
@@ -239,8 +240,16 @@ fn narrow_toolbar_keeps_recording_and_inspector_reachable_and_reopens_across() {
 
 #[test]
 fn across_layout_routes_browser_midi_to_the_slot_under_the_pointer() {
+    use crate::workspace_ui::dock::TrackHeadersSide;
+    for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
+        browser_midi_drop_across(side);
+    }
+}
+
+fn browser_midi_drop_across(side: crate::workspace_ui::dock::TrackHeadersSide) {
     let mut view = SessionView::new(940.0, session());
     view.preferences.session_grid = Across;
+    view.preferences.dock_placement.track_headers = side;
     let (_, tree) = view.frame(vec![]);
     let target = control(&tree, "Queue a stop on Bass in scene 2")
         .1
@@ -339,4 +348,51 @@ fn f0418_session_cue_fits_both_orientations_and_works_with_an_unavailable_pair()
         );
         view.session.undo(view.session.stamp()).unwrap();
     }
+}
+
+#[test]
+fn f2112_right_session_headers_keep_narrow_tracks_and_launch_controls_reachable() {
+    let mut view = SessionView::new(350.0, session());
+    view.preferences.session_grid = Across;
+    view.preferences.dock_placement.track_headers =
+        crate::workspace_ui::dock::TrackHeadersSide::Right;
+    view.cue_output = crate::mixer::CueOutput::Active("Outputs 3/4".into());
+    let track = view.session.track_id(0).unwrap();
+    let (_, tree) = view.frame(vec![]);
+    let at = |label| control(&tree, label).1.bounds().unwrap();
+    let header = at("Bass");
+    let launch = at("Launch Held note on Bass in scene 1");
+    let stop = at("Stop Bass");
+    let cue = at("Cue Bass");
+    let mixer = at("Mixer · Bass");
+    assert!(launch.x0 < header.x0);
+    assert!(header.x1 <= stop.x0 && stop.x1 <= cue.x0 && cue.x1 <= mixer.x0);
+    assert!(mixer.x1 <= f64::from(view.width));
+    assert_eq!(header.y0, stop.y0);
+    assert_eq!(header.y0, mixer.y0);
+
+    let focus_on_clip = view.click("Launch Held note on Bass in scene 1");
+    assert_eq!(
+        focus_on_clip.playback,
+        Some(StudioPlayback::LaunchSlot { track, scene: 0 })
+    );
+    assert_eq!(view.click("Bass").select_track, Some(track));
+    assert_eq!(
+        view.click("Cue Bass").commands,
+        [Command::SetCue { track, value: true }]
+    );
+    assert_eq!(
+        view.click("Stop Bass").playback,
+        Some(StudioPlayback::StopSlot(track))
+    );
+    assert!(view.click("Mixer · Bass").open_mixer);
+
+    assert_eq!(view.click("Scenes across").session_grid, Some(Down));
+    let (_, tree) = view.frame(vec![]);
+    let header = control(&tree, "Bass").1.bounds().unwrap();
+    let launch = control(&tree, "Launch Held note on Bass in scene 1")
+        .1
+        .bounds()
+        .unwrap();
+    assert!(header.y1 <= launch.y0 && header.x1 > launch.x0 && header.x0 < launch.x1);
 }

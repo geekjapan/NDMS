@@ -21,10 +21,12 @@ pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
 pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
 pub(crate) const MOSAIC_SCOPE_VALUES: usize = 138;
 const MOSAIC_PEAK: usize = 6;
+pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
     Mosaic,
     Sampler([f32; 10]),
+    EnvelopePair([f32; 4]),
     Twin([f32; TWIN_SCOPE_VALUES]),
     Consort {
         mode: u32,
@@ -125,6 +127,7 @@ impl SynthScope {
             Self::Keys(values) | Self::Flux(values) => values,
             Self::Rhythm(values) => values,
             Self::Aurora(values) => values,
+            Self::EnvelopePair(values) => values,
         };
         for (slot, value) in state.values.iter().zip(samples) {
             slot.store(value.to_bits(), Relaxed);
@@ -233,6 +236,7 @@ impl ScopeTiming {
             SynthScope::Aurora(_) => (AURORA_SCOPE_VALUES, None),
             SynthScope::Mosaic => (MOSAIC_SCOPE_VALUES, None),
             SynthScope::Sampler(values) => (values.len(), None),
+            SynthScope::EnvelopePair(values) => (values.len(), None),
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };
         let readback = InstrumentScope(Arc::new(ScopeState {

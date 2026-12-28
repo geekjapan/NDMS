@@ -169,6 +169,66 @@ fn volt_stereo_stack_and_modulation_match_native() {
 }
 
 #[test]
+fn volt_note_after_idle_matches_note_after_active_preroll() {
+    let document = ProjectDocument::new();
+    let registration = REGISTRATIONS
+        .iter()
+        .find(|entry| entry.slug == "volt")
+        .unwrap();
+    let state: Vec<u8> = registration
+        .parameters
+        .iter()
+        .flat_map(|parameter| {
+            let value: f32 = match parameter.id {
+                "noise" => 0.7,
+                "lfo1rate" | "lfo1shape" | "lfo2sync" => 1.0,
+                "fil1lfo" | "fil2lfo" | "vibamt" => 0.9,
+                _ => parameter.default,
+            };
+            value.to_le_bytes()
+        })
+        .collect();
+    let make_volt = || {
+        let mut instrument =
+            Instrument::prepare_with_state(&document, &json!({"kind": 6}), Some(&state), RATE)
+                .unwrap();
+        instrument.set_transport(1.125, 24_000.0, true);
+        instrument
+    };
+    let mut idle = make_volt();
+    let mut active = make_volt();
+    let note = |note_id, pitch, offset| {
+        event(
+            offset,
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: 0.8,
+            },
+        )
+    };
+    let mut silent = [[1.0; 2]; 512];
+    let mut audible = [[0.0; 2]; 512];
+    idle.process(&mut silent, &[]);
+    assert!(silent.iter().all(|frame| *frame == [0.0; 2]));
+    active.process(&mut audible, &[note(1, 48, 0)]);
+    for _ in 0..16 {
+        idle.process(&mut silent, &[]);
+        assert!(silent.iter().all(|frame| *frame == [0.0; 2]));
+        active.process(&mut audible, &[]);
+    }
+    assert!(audible.iter().any(|frame| *frame != [0.0; 2]));
+    assert_eq!(idle.active_voices(), Some(0));
+    assert_eq!(active.active_voices(), Some(1));
+
+    let next = [event(0, MidiEventKind::AllNotesOff), note(2, 63, 0)];
+    idle.process(&mut silent, &next);
+    active.process(&mut audible, &next);
+    assert!(audible.iter().any(|frame| *frame != [0.0; 2]));
+    assert_eq!(silent, audible);
+}
+
+#[test]
 fn editable_native_states_keep_existing_bytes_and_defaults() {
     use ndms_instruments::{parameter_values, with_parameter_value};
 

@@ -284,6 +284,14 @@ impl Processor for Utility {
             }
             return;
         }
+        // An update can turn negative zero into positive zero even when the targets compare equal.
+        let smooth_gains = gains.iter().zip(target).any(|(&gain, target)| {
+            gain.to_bits() != target.to_bits() || gain.to_bits() == (-0.0_f32).to_bits()
+        });
+        let smooth_auto_gain = self
+            .meter
+            .smoothed_gain
+            .is_some_and(|gain| gain != auto_target);
         let mut peak = 0.0_f32;
         if let Some(scope) = &mut self.scope {
             scope.begin();
@@ -295,11 +303,15 @@ impl Processor for Utility {
                 3 => [frame[1], frame[0]],
                 _ => *frame,
             };
-            for (gain, target) in gains.iter_mut().zip(target) {
-                *gain += (target - *gain) * self.smooth;
+            if smooth_gains {
+                for (gain, target) in gains.iter_mut().zip(target) {
+                    *gain += (target - *gain) * self.smooth;
+                }
             }
             let auto_gain = self.meter.smoothed_gain.get_or_insert(auto_target);
-            *auto_gain += (auto_target - *auto_gain) * self.auto_smooth;
+            if smooth_auto_gain {
+                *auto_gain += (auto_target - *auto_gain) * self.auto_smooth;
+            }
             let applied_gain = gains[0] * *auto_gain;
             let mid = 0.5 * (left + right) * gains[3];
             let side = 0.5 * (left - right);
@@ -509,6 +521,7 @@ struct Level {
 struct Meter {
     input_filters: [[Biquad; 2]; 2],
     output_filters: [[Biquad; 2]; 2],
+    shared_weighting: bool,
     input: Level,
     output: Level,
     history: [[Level; 2]; 30],
@@ -543,6 +556,7 @@ impl Meter {
         Self {
             input_filters: [[shelf, pass]; 2],
             output_filters: [[shelf, pass]; 2],
+            shared_weighting: true,
             input: Level::default(),
             output: Level::default(),
             history: [[Level::default(); 2]; 30],
@@ -567,6 +581,7 @@ impl Meter {
                 filter.z = [0.0; 2];
             }
         }
+        self.shared_weighting = true;
         self.clear_windows();
         self.smoothed_gain = None;
     }
@@ -582,6 +597,30 @@ impl Meter {
         self.auto_db = 0.0;
     }
 
+    fn k_weight(&mut self, input: Frame, output: Frame) -> [Frame; 2] {
+        if self.shared_weighting {
+            let other = [input[1], output[0], output[1]];
+            if other.map(f32::to_bits) == [input[0].to_bits(); 3] {
+                let [shelf, pass] = &mut self.input_filters[0];
+                return [[pass.run(shelf.run(input[0])); 2]; 2];
+            }
+            // An IIR retains its history after the samples diverge.
+            self.input_filters[1] = self.input_filters[0];
+            self.output_filters = self.input_filters;
+            self.shared_weighting = false;
+        }
+        [
+            (input, &mut self.input_filters),
+            (output, &mut self.output_filters),
+        ]
+        .map(|(frame, filters)| {
+            std::array::from_fn(|ch| {
+                let [shelf, pass] = &mut filters[ch];
+                pass.run(shelf.run(frame[ch]))
+            })
+        })
+    }
+
     fn measure(
         &mut self,
         input: Frame,
@@ -590,13 +629,13 @@ impl Meter {
         limiting: f32,
         params: &[f32; 18],
     ) -> Option<[Level; 2]> {
-        for (samples, filters, level) in [
-            (input, &mut self.input_filters, &mut self.input),
-            (output, &mut self.output_filters, &mut self.output),
+        let [weighted_input, weighted_output] = self.k_weight(input, output);
+        for (samples, weighted, level) in [
+            (input, weighted_input, &mut self.input),
+            (output, weighted_output, &mut self.output),
         ] {
-            for (sample, stages) in samples.into_iter().zip(filters) {
-                let weighted = stages[0].run(sample);
-                let weighted = f64::from(stages[1].run(weighted));
+            for (sample, weighted) in samples.into_iter().zip(weighted) {
+                let weighted = f64::from(weighted);
                 level.weighted += weighted * weighted;
                 level.energy += f64::from(sample) * f64::from(sample);
                 level.peak = level.peak.max(sample.abs());
@@ -678,5 +717,36 @@ impl Meter {
             / count as f64;
         let correction = if mode == 0 { 0.691 } else { 0.0 };
         (10.0 * mean.log10() - correction).max(-120.0) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighting_matches_independent_channels_when_input_and_output_diverge() {
+        let mut meter = Meter::new(48_000.0);
+        let mut independent = Meter::new(48_000.0);
+        for amplitude in [2.0, f32::MIN_POSITIVE, f32::from_bits(1)] {
+            meter.reset();
+            independent.reset();
+            independent.shared_weighting = false;
+            for n in 0..181 {
+                let sample = amplitude * ((n * 17 % 29) as f32 / 17.0 - 1.0);
+                let input = [sample; 2];
+                let output = if (23..45).contains(&n) {
+                    [sample * 0.25, sample * 0.5]
+                } else {
+                    input
+                };
+                let bits = |frame: Frame| frame.map(f32::to_bits);
+                assert_eq!(
+                    meter.k_weight(input, output).map(bits),
+                    independent.k_weight(input, output).map(bits),
+                    "sample {n}"
+                );
+            }
+        }
     }
 }

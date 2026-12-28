@@ -392,3 +392,77 @@ fn f1992_show_devices_uses_the_bottom_dock_and_keeps_the_inspector_independent()
     assert!(rect(&frame, "Pop out").is_some());
     assert!(rect(&frame, CLIP).is_none());
 }
+
+fn choose_track_header_side(app: &mut Harness, side: &str) -> Rect {
+    let frame = app.frame(Vec::new());
+    let tree = frame.platform_output.accesskit_update.unwrap();
+    let group = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == accesskit::Role::Label && node.value() == Some("Track headers")
+        })
+        .expect("Track headers row in Layout")
+        .0;
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(side) && node.labelled_by().contains(&group))
+        .and_then(|(_, node)| node.bounds())
+        .expect("side choice labelled by the Track headers row");
+    let pointer_at = pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    app.frame(vec![
+        Event::PointerMoved(pointer_at),
+        pointer(pointer_at, true),
+    ]);
+    app.frame(vec![pointer(pointer_at, false)]);
+    highlighted_detail(app)
+}
+
+#[test]
+fn f2112_track_header_draft_moves_both_views_and_only_apply_persists() {
+    let mut storage = Storage::default();
+    eframe::Storage::set_string(
+        &mut storage,
+        "preferences",
+        "(dock_placement:(browser:Right,clip_panel:Right,detail:Center))".into(),
+    );
+    let mut app = Harness::new(Preferences::load(Some(&storage)));
+    app.app.settings.current.session_grid = crate::settings::SessionGridOrientation::Across;
+    let lane = "Keys arrangement lane";
+    let slot = "Edit slot on Keys in scene 1";
+    assert!(app.edge("Keys").right() <= app.edge(lane).left());
+    app.app.view = crate::View::Session;
+    assert!(app.edge("Keys").right() <= app.edge(slot).left());
+    app.app.view = crate::View::Arrangement;
+
+    app.app.settings.open();
+    app.activate("Layout");
+    let left_preview = choose_track_header_side(&mut app, "Left");
+    let right_preview = choose_track_header_side(&mut app, "Right");
+    assert!((left_preview.size() - right_preview.size()).length() < 0.01);
+    assert_eq!(left_preview.top(), right_preview.top());
+    assert!(left_preview.right() < right_preview.left());
+    assert!(app.edge(lane).right() <= app.edge("Keys").left());
+    app.app.view = crate::View::Session;
+    assert!(app.edge(slot).right() <= app.edge("Keys").left());
+    app.activate("Cancel");
+    assert!(app.edge("Keys").right() <= app.edge(slot).left());
+
+    app.app.settings.open();
+    app.activate("Layout");
+    choose_track_header_side(&mut app, "Right");
+    eframe::App::save(&mut app.app, &mut storage);
+    let mut saved_during_draft = Harness::new(Preferences::load(Some(&storage)));
+    assert!(saved_during_draft.edge("Keys").right() <= saved_during_draft.edge(lane).left());
+
+    app.activate("Apply");
+    eframe::App::save(&mut app.app, &mut storage);
+    let mut reopened = Harness::new(Preferences::load(Some(&storage)));
+    assert!(reopened.edge(lane).right() <= reopened.edge("Keys").left());
+    reopened.app.view = crate::View::Session;
+    assert!(reopened.edge(slot).right() <= reopened.edge("Keys").left());
+}

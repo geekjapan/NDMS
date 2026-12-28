@@ -4,11 +4,15 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use ndms_analysis::Cancellation;
 use ndms_project::ProjectDocument;
-use ndms_session::Command;
+use ndms_session::{AudioAnalysisReceipt, Command, ProjectSession};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::analysis::Worker;
+use crate::{
+    Desktop,
+    analysis::{AnalysisPanel, ClipAnalysis, Completed, Task, Worker},
+};
+use eframe::egui::Context;
 
 #[test]
 fn synthetic_transcription_commits_the_trimmed_clip_at_its_tempo_in_one_undo_step() {
@@ -43,7 +47,7 @@ fn synthetic_transcription_commits_the_trimmed_clip_at_its_tempo_in_one_undo_ste
         .unwrap();
     post_synthetic_result(&mut panel, edit);
     let AudioAnalysisReceipt::Midi { notes, track } =
-        panel.finish_clip_midi(&mut session).unwrap().unwrap()
+        panel.finish_clip_analysis(&mut session).unwrap().1.unwrap()
     else {
         panic!("expected the new MIDI track");
     };
@@ -58,7 +62,7 @@ fn synthetic_transcription_commits_the_trimmed_clip_at_its_tempo_in_one_undo_ste
     assert_eq!(result["notes"][0]["start"], 1.5);
     assert_eq!(result["notes"][0]["length"], 1.0);
     assert_eq!(result["notes"][0]["pitch"], 60);
-    assert!(panel.finish_clip_midi(&mut session).is_none());
+    assert!(panel.finish_clip_analysis(&mut session).is_none());
     assert_eq!(
         std::fs::read(scratch.path().join("source.wav")).unwrap(),
         original
@@ -231,7 +235,7 @@ fn synthetic_transcription_uses_live_tempo_and_rejects_a_resumed_tempo_lane() {
     session.reenable_all_automation(stamp).unwrap();
     assert_eq!(session.stamp().generation, stamp.generation);
     assert!(session.stamp().revision > stamp.revision);
-    assert!(panel.finish_clip_midi(&mut session).unwrap().is_err());
+    assert!(panel.finish_clip_analysis(&mut session).unwrap().1.is_err());
     assert!(session.track_id(2).is_none());
 }
 
@@ -254,7 +258,7 @@ fn cancelled_and_stale_synthetic_completions_leave_the_project_unchanged() {
 
     let cancellation = post_synthetic_result(&mut panel, make_edit(&session, &mut job));
     cancellation.cancel();
-    assert!(panel.finish_clip_midi(&mut session).unwrap().is_err());
+    assert!(panel.finish_clip_analysis(&mut session).unwrap().1.is_err());
     assert!(!session.can_undo());
 
     post_synthetic_result(&mut panel, make_edit(&session, &mut job));
@@ -269,7 +273,12 @@ fn cancelled_and_stale_synthetic_completions_leave_the_project_unchanged() {
         )
         .unwrap();
     assert_eq!(
-        panel.finish_clip_midi(&mut session).unwrap().err().unwrap(),
+        panel
+            .finish_clip_analysis(&mut session)
+            .unwrap()
+            .1
+            .err()
+            .unwrap(),
         "The project changed while transcribing the audio clip."
     );
     assert_eq!(
@@ -281,7 +290,7 @@ fn cancelled_and_stale_synthetic_completions_leave_the_project_unchanged() {
     post_synthetic_result(&mut panel, make_edit(&session, &mut job));
     panel.poll_worker();
     panel.discard_conversion();
-    assert!(panel.finish_clip_midi(&mut session).is_none());
+    assert!(panel.finish_clip_analysis(&mut session).is_none());
     assert!(session.track_id(1).is_none());
 }
 
@@ -299,7 +308,7 @@ fn arrangement_action_with_no_verified_model_opens_setup_without_editing() {
     let stamp = session.stamp();
     let track = session.track_id(0).unwrap();
     desktop.dispatch(
-        crate::Action::ConvertAudioClip(stamp, track, 0, MidiMode::Harmony),
+        crate::Action::AnalyzeAudioClip(stamp, track, 0, ClipAnalysis::Midi(MidiMode::Harmony)),
         &ctx,
     );
     assert!(desktop.analysis_visible);
@@ -354,11 +363,11 @@ fn post_synthetic_result(panel: &mut AnalysisPanel, edit: AudioAnalysisEdit) -> 
     let (send, result) = mpsc::sync_channel(1);
     let cancellation = Arc::new(Cancellation::default());
     panel.worker = Some(Worker {
-        task: Task::ClipMidi,
+        task: Task::Clip(ClipAnalysis::Midi(MidiMode::Harmony)),
         cancellation: cancellation.clone(),
         progress: Arc::new(Mutex::new(None)),
         result,
     });
-    assert!(send.send(Ok(Completed::ClipMidi(Box::new(edit)))).is_ok());
+    assert!(send.send(Ok(Completed::Clip(Box::new(edit)))).is_ok());
     cancellation
 }

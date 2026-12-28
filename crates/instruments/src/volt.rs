@@ -145,7 +145,7 @@ impl Phase {
         self.cycle = base as i64;
     }
 
-    fn sample(&mut self, lfo: &Lfo, step: f64, salt: u64) -> f64 {
+    fn advance(&mut self, step: f64) -> f64 {
         if self.angle >= 1.0 {
             let cycles = self.angle.floor();
             self.angle -= cycles;
@@ -153,6 +153,11 @@ impl Phase {
         }
         let angle = self.angle;
         self.angle += step;
+        angle
+    }
+
+    fn sample(&mut self, lfo: &Lfo, step: f64, salt: u64) -> f64 {
+        let angle = self.advance(step);
         match lfo.shape {
             LfoShape::Triangle => {
                 if angle < 0.5 {
@@ -628,6 +633,12 @@ impl Volt {
         self.sustain = Sustain::default();
         self.global = [0.0; 3];
     }
+
+    fn advance_noise(&mut self, coefficient: f32) -> f32 {
+        let white = xorshift32(&mut self.rng) * 2.0 - 1.0;
+        self.noise_state += coefficient * (white - self.noise_state);
+        white
+    }
 }
 
 impl VoiceEngine for Volt {
@@ -786,19 +797,34 @@ impl VoiceEngine for Volt {
         if self.samples_per_beat > 0.0 {
             self.beat += output.len() as f64 / self.samples_per_beat;
         }
+        let color_coefficient = (0.02 + 0.9 * self.noise_color) as f32;
+        if self
+            .voices
+            .iter()
+            .all(|voice| voice.amp.stage == Stage::Off)
+        {
+            // These clocks and the noise filter also shape the first note after silence.
+            for _ in 0..output.len() {
+                self.lfo_states[0].advance(lfo_steps[0]);
+                self.lfo_states[1].advance(lfo_steps[1]);
+                self.vibrato_phase = phase_wrap(self.vibrato_phase + self.vibrato_step);
+                self.advance_noise(color_coefficient);
+            }
+            return;
+        }
         let vibrato_depth = if self.vibrato_wheel {
             self.vibrato_depth * f64::from(self.mod_wheel)
         } else {
             self.vibrato_depth
         };
         let wheel_lfo = f64::from(self.wheel_lfo * self.mod_wheel) * 2.0;
-        let color_coefficient = (0.02 + 0.9 * self.noise_color) as f32;
         let rate_inverse = self.rate.recip();
 
         for output in output {
-            let lfo: [f64; 2] = std::array::from_fn(|i| {
-                self.lfo_states[i].sample(&self.lfos[i], lfo_steps[i], i as u64 + 1)
-            });
+            let lfo = [
+                self.lfo_states[0].sample(&self.lfos[0], lfo_steps[0], 1),
+                self.lfo_states[1].sample(&self.lfos[1], lfo_steps[1], 2),
+            ];
             let vibrato = if vibrato_depth > 0.0 {
                 (vibrato_depth * (TAU * self.vibrato_phase).sin() / 1200.0).exp2()
             } else {
@@ -806,8 +832,7 @@ impl VoiceEngine for Volt {
             };
             self.vibrato_phase = phase_wrap(self.vibrato_phase + self.vibrato_step);
 
-            let white = xorshift32(&mut self.rng) * 2.0 - 1.0;
-            self.noise_state += color_coefficient * (white - self.noise_state);
+            let white = self.advance_noise(color_coefficient);
             let noise = (f64::from(self.noise_state) * (1.0 - self.noise_color)
                 + f64::from(white) * self.noise_color) as f32
                 * self.noise_level;

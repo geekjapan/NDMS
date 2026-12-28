@@ -12,7 +12,9 @@ use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{BrowserTarget, audition::DevicePreview, factory_presets, library::normalize, tags};
+use super::{
+    BrowserTarget, audition::DevicePreview, factory_presets, library::normalize, results, tags,
+};
 use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
 use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
 use crate::theme;
@@ -583,7 +585,17 @@ impl State {
         ui.spacing_mut().interact_size.y = 20.0;
         let count_rect = ui
             .horizontal(|ui| {
-                let count_rect = search_field(ui, title, title_label.id, &mut page.query);
+                let (count_rect, search) = results::search(
+                    ui,
+                    egui::TextEdit::singleline(&mut page.query)
+                        .id_salt(("device browser search", title))
+                        .char_limit(128),
+                    "Search devices",
+                    44.0,
+                );
+                search
+                    .labelled_by(title_label.id)
+                    .on_hover_text("Search devices by name, category, format, vendor, or tag");
                 let response = ui
                     .menu_button("⋮", |ui| {
                         changed |= ui
@@ -679,7 +691,7 @@ impl State {
                 || page.plugins.format.is_some()
                 || page.plugins.vendor.is_some();
             let (label, hint) = match (filtered, stage) {
-                (true, _) => ("No matches", "Try a different search or clear the filters."),
+                (true, _) => results::NO_MATCHES,
                 (false, DeviceKind::Instrument) => (
                     "No instruments yet",
                     "Choose and approve a VST3 instrument in the track's VST plug-ins section to add it here.",
@@ -707,29 +719,8 @@ impl State {
         list.id_salt(("browser devices", title))
             .auto_shrink([false; 2])
             .show_viewport(ui, |ui, viewport| {
-                if let Some((label, hint)) = empty {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), viewport.height()),
-                        egui::Layout::centered_and_justified(egui::Direction::TopDown)
-                            .with_cross_justify(false),
-                        |ui| {
-                            let response = ui.add(
-                                egui::Label::new(theme::secondary(label).size(10.0))
-                                    .halign(egui::Align::Center)
-                                    .selectable(false),
-                            );
-                            ui.ctx().accesskit_node_builder(response.id, |node| {
-                                node.set_description(hint);
-                            });
-                            if response.contains_pointer() {
-                                egui::Tooltip::for_widget(&response)
-                                    .at_pointer()
-                                    .show(|ui| {
-                                        ui.label(hint);
-                                    });
-                            }
-                        },
-                    );
+                if let Some(message) = empty {
+                    results::empty(ui, viewport.height(), message);
                     return;
                 }
                 let group_by_vendor = page.plugins.group_by_vendor;
@@ -901,13 +892,12 @@ impl State {
                     show_section(ui, &rows);
                 }
             });
-        ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(count_rect)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        )
-        .label(theme::secondary((builtin + plugins + preset_rows).to_string()).size(11.0))
-        .on_hover_text("Matching devices and presets");
+        results::count(
+            ui,
+            count_rect,
+            builtin + plugins + preset_rows,
+            "Matching devices and presets",
+        );
         let plugin_label = if plugins == 1 { "plug-in" } else { "plug-ins" };
         ui.new_child(egui::UiBuilder::new().max_rect(status_rect))
             .label(theme::secondary(format!(
@@ -931,43 +921,6 @@ impl State {
         self.notice = None;
         self.instrument_click = None;
     }
-}
-
-fn search_field(ui: &mut Ui, title: &str, label: egui::Id, query: &mut String) -> egui::Rect {
-    let width = (ui.available_width() - 44.0).max(0.0);
-    let stroke = ui.visuals().widgets.inactive.bg_stroke;
-    let mut field = egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
-        .stroke(stroke)
-        .inner_margin(egui::Margin::symmetric(6, 0))
-        .begin(ui);
-    let (count, focused) = field
-        .content_ui
-        .horizontal(|ui| {
-            let count_width = 35.0;
-            let edit_width = (width - 14.0 - count_width - ui.spacing().item_spacing.x).max(0.0);
-            let response = theme::text_edit(
-                ui,
-                egui::TextEdit::singleline(query)
-                    .id_salt(("device browser search", title))
-                    .char_limit(128)
-                    .desired_width(edit_width)
-                    .hint_text("Search devices")
-                    .frame(false)
-                    .margin(egui::Margin::ZERO),
-            )
-            .labelled_by(label)
-            .on_hover_text("Search devices by name, category, format, vendor, or tag");
-            let (_, count) = ui.allocate_space(egui::vec2(count_width, response.rect.height()));
-            (count, response.has_focus())
-        })
-        .inner;
-    if focused {
-        field.frame.stroke = ui.visuals().widgets.active.bg_stroke;
-    }
-    field.end(ui);
-    count
 }
 
 fn device_row(

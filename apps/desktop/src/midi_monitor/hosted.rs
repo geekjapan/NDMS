@@ -102,7 +102,7 @@ pub(crate) fn card_controls(ui: &mut egui::Ui, address: Address, name: &str, rea
             .unwrap_or_default()
     });
     let intent = if controls.pending == Some(address) {
-        ui.label("Move a MIDI control");
+        ui.label("Move a control or press a button.");
         ui.small_button("Cancel learning")
             .clicked()
             .then_some(Intent::Cancel(address))
@@ -112,7 +112,9 @@ pub(crate) fn card_controls(ui: &mut egui::Ui, address: Address, name: &str, rea
                 controls.available && readable,
                 egui::Button::new("MIDI Learn").small(),
             )
-            .on_disabled_hover_text("Connect a MIDI controller and wait for the parameter value.");
+            .on_disabled_hover_text(
+                "Connect a MIDI controller or enable a gamepad, and wait for the parameter value.",
+            );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,

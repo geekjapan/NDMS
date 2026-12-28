@@ -262,6 +262,15 @@ impl Index {
         self.entries.get(path).map(|e| e.facts)
     }
 
+    pub(super) fn analysing(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub(super) fn clear_filters(&mut self) {
+        self.filter = Filter::default();
+        self.similar = None;
+    }
+
     pub(super) fn filtered(&self) -> bool {
         self.filter != Filter::default() || self.similar.is_some()
     }

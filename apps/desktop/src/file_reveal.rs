@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Locate behavior adapted from Nota, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::path::Path;
+use std::process::Command;
+
+use eframe::egui::{Button, Ui};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+pub(crate) enum ClipLocation {
+    Browser(String),
+    FileManager(String),
+}
+
+pub(crate) fn manager_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Finder"
+    } else if cfg!(windows) {
+        "Explorer"
+    } else {
+        "file manager"
+    }
+}
+
+pub(crate) fn clip_menu(
+    ui: &mut Ui,
+    document: &ProjectDocument,
+    clip: &Value,
+    location: &mut Option<ClipLocation>,
+) {
+    ui.menu_button("Locate", |ui| {
+        let sample = clip["sample"].as_str().and_then(|reference| {
+            document
+                .resolve_sample(reference)
+                .ok()
+                .map(|path| (reference, path))
+        });
+        let original = clip["source"]
+            .as_str()
+            .filter(|reference| document.resolve_sample(reference).is_ok())
+            .or_else(|| {
+                sample.as_ref().and_then(|(reference, path)| {
+                    (document.root().as_os_str().is_empty() || !path.starts_with(document.root()))
+                        .then_some(*reference)
+                })
+            });
+        let reveal = original.or(sample.map(|(reference, _)| reference));
+        if ui
+            .add_enabled(original.is_some(), Button::new("In browser"))
+            .clicked()
+            && let Some(reference) = original
+        {
+            *location = Some(ClipLocation::Browser(reference.to_owned()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                reveal.is_some(),
+                Button::new(format!("In {}", manager_name())),
+            )
+            .clicked()
+            && let Some(reference) = reveal
+        {
+            *location = Some(ClipLocation::FileManager(reference.to_owned()));
+            ui.close();
+        }
+    });
+}
+
+pub(crate) fn reveal(path: &Path) -> Result<(), String> {
+    let mut child = command(path)?
+        .spawn()
+        .map_err(|error| format!("Could not show the file: {error}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+fn command(path: &Path) -> Result<Command, String> {
+    if !path.is_absolute()
+        || !path.canonicalize().is_ok_and(|resolved| resolved == path)
+        || !path.is_file()
+    {
+        return Err("The file is unavailable or its location changed.".into());
+    }
+    #[cfg(target_os = "macos")]
+    return Ok({
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-R").arg(path);
+        open
+    });
+    #[cfg(target_os = "linux")]
+    return Ok({
+        let mut open = Command::new("xdg-open");
+        open.arg(path.parent().expect("absolute file has a parent"));
+        open
+    });
+    #[cfg(windows)]
+    return Ok({
+        use std::os::windows::process::CommandExt;
+
+        let path = path.to_str().ok_or("The file path must be Unicode.")?;
+        let path = if let Some(network) = path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{network}")
+        } else {
+            path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+        };
+        if path.contains('"') {
+            return Err("Explorer cannot reveal a file path containing a quote.".into());
+        }
+        // Explorer parses its comma-separated options itself.
+        let windows = std::env::var_os("SystemRoot").ok_or("Windows directory unavailable.")?;
+        let mut open = Command::new(std::path::PathBuf::from(windows).join("explorer.exe"));
+        open.raw_arg(format!(r#"/select,"{path}""#));
+        open
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    Err("Showing the file in a file manager is unavailable on this OS.".into())
+}
+
+#[cfg(test)]
+mod tests;

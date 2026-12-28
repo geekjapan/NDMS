@@ -499,6 +499,51 @@ fn tapped_block_receives_each_nodes_post_insert_signal_before_its_fader() {
 }
 
 #[test]
+fn inserts_receive_unclipped_unity_input_and_master_limits_the_result() {
+    let smallest = f32::from_bits(1);
+    let input = [
+        [-0.0, 0.0],
+        [smallest, -smallest],
+        [f32::NAN, f32::INFINITY],
+        [2.0, -3.0],
+    ];
+    let doc = document(json!([{"devices":[{"builtinKind":4}]}]));
+    let mut mixer =
+        Mixer::prepare_inserts(&doc, &TempoMap::constant(120.0).unwrap(), 48_000, 3, |_| 0)
+            .unwrap();
+    let mut observed = 0;
+    let mut main = [[f32::NAN; 2]; 4];
+    mixer.process_inserts(
+        0,
+        &mut main,
+        None,
+        |_, start, frames| {
+            let start = start as usize;
+            frames.copy_from_slice(&input[start..start + frames.len()]);
+        },
+        |id, start, frames, _, _| {
+            assert_eq!(id.node, NodeId::Track(0));
+            assert_eq!(id.slot, Some(0));
+            for (frame, expected) in frames.iter().zip(&input[start as usize..]) {
+                for (&sample, &expected) in frame.iter().zip(expected) {
+                    if expected.is_nan() {
+                        assert!(sample.is_nan());
+                    } else {
+                        assert_eq!(sample.to_bits(), (0.0 + expected).to_bits());
+                    }
+                }
+                observed += 1;
+            }
+        },
+    );
+    assert_eq!(observed, input.len());
+    assert_eq!(main[0].map(f32::to_bits), [0; 2]);
+    assert_eq!(main[1], [smallest, -smallest]);
+    assert_eq!(main[2], [0.0, 0.0]);
+    assert_eq!(main[3], [1.0, -1.0]);
+}
+
+#[test]
 fn static_stereo_pan_keeps_master_clipping_and_nonfinite_handling() {
     let doc = document(json!([{"pan":-1.0}]));
     let mut manifest = doc.manifest().clone();

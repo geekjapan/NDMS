@@ -240,6 +240,11 @@ fn opt_in_observation_does_not_allocate_or_free_during_processing() {
         let count = HEAP_OPS.with(|operations| {
             operations.set(Some(0));
             render(&mut effect, 12, 440.0, 0.75, 0);
+            if kind == 4 {
+                effect.set_parameter(1, 0.3);
+                let [left, right] = render(&mut effect, 12, 440.0, 0.75, 12 * 256)[255];
+                assert_ne!(left, right);
+            }
             effect.reset();
             operations.replace(None).unwrap()
         });

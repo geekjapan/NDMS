@@ -124,20 +124,7 @@ impl Typing {
             self.stamp = target;
             self.armed.clear();
             if let Some(w) = ready {
-                self.armed.extend(
-                    array(&w.document().manifest()["tracks"])
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, track)| {
-                            track["type"] == 1
-                                && track["armed"] == true
-                                && ndms_session::MidiInputRouting::from_track(track)
-                                    .channels_for(None)
-                                    & 1
-                                    != 0
-                        })
-                        .map(|(i, _)| i),
-                );
+                self.armed.extend(armed_tracks(w));
             }
         }
     }
@@ -156,6 +143,15 @@ impl Typing {
         let tracks = row_track
             .as_ref()
             .map_or(self.armed.as_slice(), std::slice::from_ref);
+        Self::send_note(control, graph, tracks, kind)
+    }
+
+    fn send_note(
+        control: &mut Control,
+        graph: GraphStamp,
+        tracks: &[usize],
+        kind: MidiEventKind,
+    ) -> Result<(), LiveMidiSubmitError> {
         let batch = tracks
             .iter()
             .map(|&track| {
@@ -169,7 +165,8 @@ impl Typing {
             })
             .collect::<Vec<_>>();
         let result = control.enqueue_live_midi(graph, &batch);
-        if !down && result == Err(LiveMidiSubmitError::Full) {
+        if matches!(kind, MidiEventKind::NoteOff { .. }) && result == Err(LiveMidiSubmitError::Full)
+        {
             control.seek(control.snapshot().position);
         }
         result
@@ -362,6 +359,35 @@ impl Desktop {
                     &w.session, edit, commands,
                 ))
             });
+        let poll = self.playback.typing.gamepads.poll(ctx, gamepad_enabled);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let (mapped, commands) = self.midi_monitor.map_gamepads(
+            ctx,
+            &poll,
+            self.workspace.as_ref().map(|w| &w.session),
+            self.workspace
+                .as_ref()
+                .and_then(crate::Workspace::selected_track),
+            (available && !self.recording.busy(), gamepad_available),
+            &mut self.device_editor,
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        let mapped = crate::midi_monitor::GamepadActivity::default();
+        let route = self
+            .workspace
+            .as_ref()
+            .filter(|_| gamepad_available)
+            .map(|w| gamepad::Route {
+                project: stamp(&w.session),
+                live: self
+                    .playback
+                    .gamepad_graph(&w.session)
+                    .map(|graph| gamepad::LiveRoute {
+                        graph,
+                        tracks: armed_tracks(&w.session).collect(),
+                    }),
+                take: take.as_ref().map(|(path, _)| path.clone()),
+            });
         let typing = &mut self.playback.typing;
         let mut control = self.playback.output.as_mut().map(|output| output.control());
         if let Err(error) =
@@ -371,17 +397,6 @@ impl Desktop {
         {
             self.playback.error = Some(error);
         }
-        let poll = typing.gamepads.poll(ctx, gamepad_enabled);
-        let graph = ready.map(|w| stamp(&w.session));
-        let route = self
-            .workspace
-            .as_ref()
-            .filter(|_| gamepad_available)
-            .map(|w| gamepad::Route {
-                project: stamp(&w.session),
-                live: graph.is_some(),
-                take: take.as_ref().map(|(path, _)| path.clone()),
-            });
         let now = gamepad::host_time();
         let mut output = gamepad::Output {
             control,
@@ -452,6 +467,7 @@ impl Desktop {
             receiving,
             &mut self.settings.current.gamepad_octave,
             poll,
+            mapped,
             now,
         );
         self.recording
@@ -462,10 +478,35 @@ impl Desktop {
             self.playback.error =
                 Some("Gamepad input overflowed. Held notes were released.".into());
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if !commands.is_empty() {
+            let before = self.workspace.as_ref().map(|w| stamp(&w.session));
+            self.edit_with_routing(ctx, true, |session| {
+                session.apply_manual(session.stamp(), &commands)
+            });
+            if let Some(previous) = before
+                && let Some(workspace) = &self.workspace
+            {
+                self.playback
+                    .continue_gamepad_route(previous, stamp(&workspace.session));
+            }
+        }
         if previous != self.playback.keyboard_pitches() {
             ctx.request_repaint();
         }
     }
+}
+
+fn armed_tracks(session: &ndms_session::ProjectSession) -> impl Iterator<Item = usize> + '_ {
+    array(&session.document().manifest()["tracks"])
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            (track["type"] == 1
+                && track["armed"] == true
+                && ndms_session::MidiInputRouting::from_track(track).channels_for(None) & 1 != 0)
+                .then_some(index)
+        })
 }
 
 fn typing_key_token(key: Key) -> i32 {

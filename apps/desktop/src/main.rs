@@ -9,6 +9,7 @@ mod devices_editor;
 mod downloads;
 mod edit_grid;
 mod editor;
+mod file_reveal;
 mod files;
 mod freeze;
 #[cfg(target_os = "macos")]
@@ -211,6 +212,7 @@ enum Action {
     OpenHelp(workspace_ui::help::Dialog),
     OpenPicker,
     OpenBrowserProject(PathBuf),
+    LocateClip(ndms_session::Stamp, file_reveal::ClipLocation),
     Save,
     SaveAs {
         version: bool,
@@ -245,7 +247,7 @@ enum Action {
     ClipClipboard(arrangement::ClipClipboardAction),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
-    ConvertAudioClip(ndms_session::Stamp, TrackId, usize, analysis::MidiMode),
+    AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
     HostedApproval(devices_editor::HostedApproval),
     #[cfg(any(
         target_os = "macos",
@@ -1220,6 +1222,17 @@ impl Desktop {
             &mut ProjectSession,
         ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
     ) {
+        self.edit_with_routing(ctx, false, edit);
+    }
+
+    fn edit_with_routing(
+        &mut self,
+        ctx: &Context,
+        route_while_stopped: bool,
+        edit: impl FnOnce(
+            &mut ProjectSession,
+        ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
+    ) {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -1232,8 +1245,13 @@ impl Desktop {
             Ok(stamp) if stamp != previous => {
                 let change = match routing {
                     Some(before) if before.fold_only(&workspace.session) => GraphChange::DeviceFold,
+                    Some(before)
+                        if (self.playback.playing || route_while_stopped)
+                            && before.matches(&workspace.session) =>
+                    {
+                        GraphChange::Routing
+                    }
                     Some(_) if !self.playback.playing => GraphChange::Replace,
-                    Some(before) if before.matches(&workspace.session) => GraphChange::Routing,
                     Some(before) => before
                         .resized_session_slot(&workspace.session)
                         .map_or(GraphChange::Replace, GraphChange::SessionSlotLength),
@@ -1833,7 +1851,7 @@ impl Desktop {
                     | Action::ClipClipboard(_)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
-                    | Action::ConvertAudioClip(..)
+                    | Action::AnalyzeAudioClip(..)
                     | Action::Save
                     | Action::SaveAs { .. }
                     | Action::PlayStop
@@ -1958,6 +1976,33 @@ impl Desktop {
                 self.mcp.error = None;
                 self.status("Local MCP server stopped");
             }
+            Action::LocateClip(stamp, location) => {
+                let Some(workspace) = &self.workspace else {
+                    return;
+                };
+                if stamp != workspace.session.stamp() {
+                    return;
+                }
+                let document = workspace.session.document();
+                let result = match location {
+                    file_reveal::ClipLocation::Browser(reference) => document
+                        .resolve_sample(&reference)
+                        .map_err(|error| error.to_string())
+                        .and_then(|path| self.browser.locate_clip_file(path))
+                        .map(|()| {
+                            self.clip_maximized = false;
+                            self.browser_visible = true;
+                            ctx.request_repaint();
+                        }),
+                    file_reveal::ClipLocation::FileManager(reference) => document
+                        .resolve_sample(&reference)
+                        .map_err(|error| error.to_string())
+                        .and_then(|path| file_reveal::reveal(&path)),
+                };
+                if let Err(error) = result {
+                    self.status(error);
+                }
+            }
             Action::ImportAudio => {
                 self.clip_maximized = false;
                 self.browser_visible = true;
@@ -2008,8 +2053,8 @@ impl Desktop {
                 self.edit_arrangement_tracks(ctx, stamp, edit, &tracks);
             }
             Action::ConsolidateClips => self.begin_consolidation(ctx),
-            Action::ConvertAudioClip(stamp, track, index, mode) => {
-                self.begin_clip_midi(ctx, stamp, track, index, mode);
+            Action::AnalyzeAudioClip(stamp, track, index, kind) => {
+                self.begin_clip_analysis(ctx, stamp, track, index, kind);
             }
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
@@ -2731,7 +2776,7 @@ impl Desktop {
         );
         self.tick_export(ctx);
         self.tick_freeze(ctx);
-        self.tick_clip_midi(ctx);
+        self.tick_clip_analysis(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_consolidation(ctx);

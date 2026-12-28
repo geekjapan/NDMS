@@ -7,7 +7,7 @@ use serde_json::Value;
 #[cfg(feature = "worker")]
 use serde_json::json;
 
-use crate::{Fingerprint, ScriptError, ScriptRun, wire::RunMode};
+use crate::{Fingerprint, ScriptError, ScriptRun, ToolAccess, wire::RunMode};
 
 pub(crate) const MAX_BYTES: usize = crate::wire::MAX_RESPONSE;
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
@@ -25,18 +25,24 @@ pub(crate) fn check(publication: Option<&(dyn Fn() -> bool + Send)>) -> Result<(
     Ok(())
 }
 
-/// The single owner-selected tool. Source and declaration must come from the reviewed version.
+/// The single owner-selected script. Source and any declaration come from the reviewed version.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedUserToolSource {
     pub id: String,
     pub name: String,
-    pub slug: String,
     pub patch: bool,
     pub has_draft: bool,
-    pub read_only: bool,
     pub source: String,
-    pub declaration_json: String,
+    pub declaration: Option<SharedUserToolDeclaration>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedUserToolDeclaration {
+    pub slug: String,
+    pub can: ToolAccess,
+    pub json: String,
 }
 
 impl SharedUserToolSource {
@@ -44,14 +50,24 @@ impl SharedUserToolSource {
         self.id.len() == 36
             && uuid::Uuid::parse_str(&self.id).is_ok()
             && (1..=256).contains(&self.name.len())
+            && Fingerprint::of(&self.source).is_ok()
+            && match &self.declaration {
+                Some(declaration) => declaration.valid(),
+                None => !self.patch,
+            }
+    }
+}
+
+impl SharedUserToolDeclaration {
+    fn valid(&self) -> bool {
+        self.can != ToolAccess::Destroy
             && (1..=64).contains(&self.slug.len())
             && self
                 .slug
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            && Fingerprint::of(&self.source).is_ok()
-            && self.declaration_json.len() <= 32 * 1024
-            && serde_json::from_str::<Value>(&self.declaration_json).is_ok_and(|v| v.is_object())
+            && self.json.len() <= 32 * 1024
+            && serde_json::from_str::<Value>(&self.json).is_ok_and(|v| v.is_object())
     }
 }
 
@@ -183,14 +199,15 @@ impl SourceSnapshot {
         match operation {
             "list_user_tools" | "read_user_tool" => {
                 let tool = self.tool.as_ref().ok_or("No approved user tool source")?;
+                let declaration = tool.declaration.as_ref();
                 if operation == "list_user_tools" {
                     if !args.as_object().is_some_and(|fields| fields.is_empty()) {
                         return Err("expected empty user tool list arguments");
                     }
                     return Ok(json!([{
-                        "id": tool.id, "name": tool.name, "slug": tool.slug,
+                        "id": tool.id, "name": tool.name, "slug": declaration.map(|item| &item.slug),
                         "kind": if tool.patch { "toolPatch" } else { "script" },
-                        "can": if tool.read_only { "read" } else { "change" },
+                        "can": declaration.map(|item| item.can),
                         "enabled": true, "trust": "allowed", "hasDraft": tool.has_draft,
                     }]));
                 }
@@ -210,7 +227,8 @@ impl SourceSnapshot {
                 }
                 Ok(json!({
                     "id": tool.id, "name": tool.name, "source": tool.source,
-                    "draftSource": null, "draftRequest": null, "declarationJson": tool.declaration_json,
+                    "draftSource": null, "draftRequest": null,
+                    "declarationJson": declaration.map(|item| &item.json),
                 }))
             }
             "read_custom_device" => {

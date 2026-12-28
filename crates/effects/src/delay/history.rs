@@ -44,11 +44,7 @@ impl EchoMeter {
         self.wave.push(2, wet_mono);
         self.count += 1;
         if self.count >= self.bucket {
-            for (channel, peak) in self.column.iter().enumerate() {
-                self.wave.push(channel, 20.0 * peak.max(1e-6).log10());
-            }
-            self.column = [0.0; 2];
-            self.count = 0;
+            self.flush_column();
         }
         self.current[0] = self.current[0].max(peak(wet) * wet_gain);
         self.current[1] = self.current[1].max(output[0].abs());
@@ -70,6 +66,34 @@ impl EchoMeter {
         self.end();
     }
 
+    pub fn push_silence(&mut self, frames: usize, rate: f64) {
+        self.begin(frames, rate);
+        self.wave.push_repeated(2, 0.0, frames);
+
+        let until_column = self.bucket - self.count;
+        if frames >= until_column {
+            self.flush_column();
+            let remaining = frames - until_column;
+            let columns = remaining / self.bucket;
+            for layer in 0..2 {
+                self.wave
+                    .push_repeated(layer, 20.0 * 1e-6_f32.log10(), columns);
+            }
+            self.count = remaining % self.bucket;
+        } else {
+            self.count += frames;
+        }
+        self.end();
+    }
+
+    fn flush_column(&mut self) {
+        for (channel, peak) in self.column.iter().enumerate() {
+            self.wave.push(channel, 20.0 * peak.max(1e-6).log10());
+        }
+        self.column = [0.0; 2];
+        self.count = 0;
+    }
+
     pub fn readback(&self) -> LayerWaves {
         self.wave.readback()
     }
@@ -80,5 +104,44 @@ impl EchoMeter {
         self.current = [0.0; 3];
         self.peaks = [0.0; 3];
         self.wave.fill([-120.0, -120.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_history_keeps_partial_columns_and_resumes_at_the_same_position() {
+        let rate = 1000.0;
+        let mut samplewise = EchoMeter::new(rate);
+        let mut batched = EchoMeter::new(rate);
+
+        for silent_frames in [0, 1, 3, 5, LENGTHS[2] + 17, LENGTHS[0] * 4 + 4] {
+            for meter in [&mut samplewise, &mut batched] {
+                meter.begin(1, rate);
+                meter.push([0.25, -0.5], [-0.75, 0.25], [0.125, -0.25], -0.25, 0.5);
+                meter.end();
+            }
+            samplewise.silence(silent_frames, rate);
+            batched.push_silence(silent_frames, rate);
+
+            assert_eq!(
+                samplewise.peaks.map(f32::to_bits),
+                batched.peaks.map(f32::to_bits)
+            );
+            for (layer, len) in LENGTHS.into_iter().enumerate() {
+                let mut expected = vec![0.0; len];
+                let mut actual = vec![0.0; len];
+                assert_eq!(samplewise.readback().read(layer as i32, &mut expected), len);
+                assert_eq!(batched.readback().read(layer as i32, &mut actual), len);
+                assert!(
+                    expected
+                        .iter()
+                        .zip(actual)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
     }
 }

@@ -222,6 +222,7 @@ impl Arrangement {
         scale: Scale<'_>,
         canonical_scale: Scale<'_>,
         row: Rect,
+        columns: super::Columns,
         tempo_response: Option<&egui::Response>,
         mapping: &super::tempo_mapping::MappingState,
         playing: bool,
@@ -235,8 +236,7 @@ impl Arrangement {
         } else {
             LaneKind::Parameter
         });
-        let header = Rect::from_min_max(row.min, pos2(scale.left, row.bottom()));
-        let canvas = Rect::from_min_max(pos2(scale.left, row.top()), row.max);
+        let (header, canvas) = columns.split(row);
         ui.painter()
             .hline(row.x_range(), row.top(), Stroke::new(1.0, LINE));
         ui.painter()
@@ -256,6 +256,7 @@ impl Arrangement {
             .scope_builder(
                 egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))),
                 |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(header));
                     let selected = ui
                         .horizontal(|ui| {
                             let selected = ui

@@ -141,9 +141,10 @@ pub struct PreparedAudioInfo {
     pub digest: [u8; 32],
 }
 
-const MAX_VERIFIED_SAMPLE_FRAMES: usize = 16_000_000;
-
 impl PreparedAudio {
+    /// Maximum source length that can be verified as a prepared asset.
+    pub const MAX_VERIFIED_FRAMES: usize = 16_000_000;
+
     /// Create a private backing WAV. Call this on the import worker before publishing completion.
     pub fn stage(audio: Arc<Audio>, channels: u16) -> Result<Self, ProjectError> {
         if audio.sample_rate == 0
@@ -365,12 +366,12 @@ fn read_info(path: &Path) -> Result<PreparedAudioInfo, ProjectError> {
     let file = File::open(path).map_err(|error| ProjectError::io(path, error))?;
     let (audio, channels) = Audio::read_wav_file_with_decoded_limit(
         &file,
-        Some(MAX_VERIFIED_SAMPLE_FRAMES as u64 * 2 * 4),
+        Some(PreparedAudio::MAX_VERIFIED_FRAMES as u64 * 2 * 4),
     )
     .map_err(|error| {
         ProjectError::InvalidManifest(format!("could not verify prepared sample: {error}"))
     })?;
-    if audio.frames.is_empty() || audio.frames.len() > MAX_VERIFIED_SAMPLE_FRAMES {
+    if audio.frames.is_empty() || audio.frames.len() > PreparedAudio::MAX_VERIFIED_FRAMES {
         return Err(ProjectError::InvalidManifest(
             "prepared sample exceeds frame bounds".into(),
         ));

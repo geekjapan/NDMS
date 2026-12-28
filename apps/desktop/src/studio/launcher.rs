@@ -12,10 +12,11 @@ use crate::mixer::group_link::{self, GroupLinks};
 use crate::settings::{Language, SessionGridOrientation};
 use crate::song::array;
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
+use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
-    MAX_SCENES, StudioInput, StudioLaunch, StudioPlayback, StudioRuntime, index, label,
-    project_tracks, scene_count, track_name,
+    MAX_SCENES, SessionLayout, StudioInput, StudioLaunch, StudioPlayback, StudioRuntime, index,
+    label, project_tracks, scene_count, track_name,
 };
 
 use super::authoring::Target;
@@ -255,15 +256,17 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         runtime: &StudioRuntime,
-        (stamp, held): (Stamp, &mut Option<HeldSlot>),
+        (session, held): (&ProjectSession, &mut Option<HeldSlot>),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
-        ((orientation, inspector), selected, show_cue): (
-            (SessionGridOrientation, bool),
-            Option<Target>,
-            bool,
-        ),
+        (layout, selected, show_cue): (SessionLayout, Option<Target>, bool),
     ) -> StudioInput {
+        let SessionLayout {
+            orientation,
+            inspector,
+            track_headers,
+        } = layout;
+        let stamp = session.stamp();
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
         let mut input = StudioInput::default();
@@ -496,6 +499,7 @@ impl SessionGrid {
         }
         let selected = input.selection.or(selected);
         let mut controls = GridControls {
+            session,
             runtime,
             launch,
             stamp,
@@ -511,7 +515,9 @@ impl SessionGrid {
         };
         match orientation {
             SessionGridOrientation::Down => self.show_down(ui, &visible, &mut controls),
-            SessionGridOrientation::Across => self.show_across(ui, &visible, &mut controls),
+            SessionGridOrientation::Across => {
+                self.show_across(ui, &visible, &mut controls, track_headers);
+            }
         }
         input
     }
@@ -565,7 +571,13 @@ impl SessionGrid {
             });
     }
 
-    fn show_across(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
+    fn show_across(
+        &self,
+        ui: &mut Ui,
+        tracks: &[&TrackColumn],
+        controls: &mut GridControls<'_>,
+        side: TrackHeadersSide,
+    ) {
         let language = controls.track_menu.language;
         let track_width = (ui.available_width() * 0.26).clamp(74.0, TRACK_WIDTH);
         let end_width = 98.0 + controls.cue_room();
@@ -589,20 +601,11 @@ impl SessionGrid {
                 }
                 let spacing = ui.spacing().item_spacing;
                 ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        for row in rows.clone() {
-                            lane_cell(ui, track_width, |ui| {
-                                if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
-                                    ui.push_id(track.id, |ui| {
-                                        controls.track_header(self, ui, track, track_width, false);
-                                    });
-                                } else {
-                                    ui.label(theme::strong(language.text("Scene"), 13.0));
-                                }
-                            });
-                        }
-                    });
-                    let grid_width = (ui.available_width() - end_width - spacing.x).max(1.0);
+                    let grid_width =
+                        (ui.available_width() - track_width - end_width - 2.0 * spacing.x).max(1.0);
+                    if side == TrackHeadersSide::Left {
+                        self.show_across_headers(ui, tracks, rows.clone(), controls, track_width);
+                    }
                     ui.allocate_ui_with_layout(
                         egui::vec2(grid_width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
@@ -662,6 +665,9 @@ impl SessionGrid {
                                 });
                         },
                     );
+                    if side == TrackHeadersSide::Right {
+                        self.show_across_headers(ui, tracks, rows.clone(), controls, track_width);
+                    }
                     ui.vertical(|ui| {
                         for row in rows {
                             lane_cell(ui, end_width, |ui| {
@@ -694,6 +700,32 @@ impl SessionGrid {
                     });
                 });
             });
+    }
+
+    fn show_across_headers(
+        &self,
+        ui: &mut Ui,
+        tracks: &[&TrackColumn],
+        rows: std::ops::Range<usize>,
+        controls: &mut GridControls<'_>,
+        width: f32,
+    ) {
+        ui.vertical(|ui| {
+            for row in rows {
+                lane_cell(ui, width, |ui| {
+                    if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
+                        ui.push_id(track.id, |ui| {
+                            controls.track_header(self, ui, track, width, false);
+                        });
+                    } else {
+                        ui.label(theme::strong(
+                            controls.track_menu.language.text("Scene"),
+                            13.0,
+                        ));
+                    }
+                });
+            }
+        });
     }
 
     fn show_group_slot(
@@ -874,6 +906,7 @@ impl SessionGrid {
 }
 
 struct GridControls<'a> {
+    session: &'a ProjectSession,
     runtime: &'a StudioRuntime,
     launch: Option<&'a StudioLaunch>,
     stamp: Stamp,
@@ -937,8 +970,7 @@ impl GridControls<'_> {
                 width,
             );
             if let Some(slot) = track.slots.get(&scene)
-                && track.kind == TrackKind::Midi
-                && !slot.audio
+                && (slot.audio || track.kind == TrackKind::Midi)
             {
                 let fallback;
                 let menu = if launch.enabled() {
@@ -958,6 +990,26 @@ impl GridControls<'_> {
                 let valid =
                     |beats| (0.25..=256. * f64::from(beats_per_bar) + 1e-9).contains(&beats);
                 menu.context_menu(|ui| {
+                    if slot.audio {
+                        let document = self.session.document();
+                        let track_index =
+                            self.session.track_index(track.id).expect("visible track");
+                        let slots =
+                            array(&document.manifest()["tracks"][track_index]["sessionSlots"]);
+                        if let Some(authored) = slots
+                            .iter()
+                            .rev()
+                            .find(|row| index(&row["scene"]).unwrap_or(0) == scene)
+                        {
+                            crate::file_reveal::clip_menu(
+                                ui,
+                                document,
+                                &authored["audio"],
+                                &mut self.input.clip_location,
+                            );
+                        }
+                        return;
+                    }
                     for (label, length_beats) in [
                         ("Double length", slot.length * 2.),
                         ("Halve length", slot.length / 2.),

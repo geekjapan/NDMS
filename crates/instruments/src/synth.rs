@@ -155,6 +155,7 @@ pub struct Synth {
     pulse_width: f64,
     tuning: f64,
     unison: usize,
+    stereo_unison: bool,
     oscillators: [Oscillator; OSCILLATORS],
     unison_norm: f64,
     glide: f64,
@@ -251,6 +252,7 @@ impl Synth {
             pulse_width: 0.05 + f64::from(pulse_width) * 0.90,
             tuning: 2.0_f64.powf(f64::from(((octave - 0.5) * 4.0).round())),
             unison,
+            stereo_unison: unison > 1 && spread > 0.0,
             oscillators,
             unison_norm: 1.0 / (unison as f64).sqrt(),
             glide,
@@ -448,6 +450,8 @@ impl crate::VoiceEngine for Synth {
             let mut coefficient_expr = 0.0;
             let mut bend_at = 0.0;
             let mut bend_multiplier = 1.0;
+            let velocity =
+                f64::from((1.0 - self.velocity_gain) + self.velocity_gain * voice.velocity);
             for (frame, output) in output.iter_mut().enumerate() {
                 voice.expression.tick(self.global, self.expression_coeff);
                 if voice.expression.bend() != bend_at {
@@ -501,13 +505,15 @@ impl crate::VoiceEngine for Synth {
                         coefficient_age = 16;
                         coefficient_expr = expression;
                     }
-                    for (sample, filter) in signal.iter_mut().zip(&mut voice.filters) {
-                        *sample = coefficients.tick(filter, *sample, self.filter);
-                    }
+                    signal[0] = coefficients.tick(&mut voice.filters[0], signal[0], self.filter);
+                    signal[1] = if self.stereo_unison {
+                        coefficients.tick(&mut voice.filters[1], signal[1], self.filter)
+                    } else {
+                        // With no unison spread, both inputs are identical before the final pan.
+                        signal[0]
+                    };
                 }
 
-                let velocity =
-                    f64::from((1.0 - self.velocity_gain) + self.velocity_gain * voice.velocity);
                 let gain = f64::from(voice.env.level)
                     * (velocity * (1.0 + 0.5 * pressure))
                     * f64::from(self.gain)

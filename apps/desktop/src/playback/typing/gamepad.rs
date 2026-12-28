@@ -13,7 +13,7 @@ use ndms_midi::MidiEventKind;
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 
 use super::Typing;
-use crate::settings::Language;
+use crate::{midi_monitor::GamepadActivity, settings::Language};
 
 const NOTE_PITCHES: [i16; 8] = [60, 62, 64, 65, 67, 69, 71, 72];
 
@@ -60,11 +60,38 @@ impl Action {
     }
 }
 
-#[derive(PartialEq, Eq)]
+enum Activity {
+    Default(Action),
+    Mapped(String),
+}
+
+impl Activity {
+    fn label(&self, language: Language) -> String {
+        match self {
+            Self::Default(action) => action.label(language),
+            Self::Mapped(target) => format!("→ {target}"),
+        }
+    }
+}
+
+pub(super) struct LiveRoute {
+    pub graph: GraphStamp,
+    pub tracks: Vec<usize>,
+}
+
 pub(super) struct Route {
     pub project: GraphStamp,
-    pub live: bool,
+    pub live: Option<LiveRoute>,
     pub take: Option<PathBuf>,
+}
+
+impl Route {
+    fn accepts(&self, other: &Self) -> bool {
+        self.project == other.project
+            && self.take == other.take
+            && self.live.as_ref().map(|live| &live.tracks)
+                == other.live.as_ref().map(|live| &live.tracks)
+    }
 }
 
 #[derive(Default)]
@@ -72,7 +99,7 @@ pub(super) struct Gamepads {
     input: Gamepad,
     enabled: bool,
     devices: Vec<Device>,
-    activity: BTreeMap<PadId, (Action, Instant)>,
+    activity: BTreeMap<PadId, (Activity, Instant)>,
     pub(super) held: BTreeMap<(PadId, i32), u8>,
     route: Option<Route>,
     seen_take_start: Option<u64>,
@@ -87,6 +114,15 @@ pub(super) fn host_time() -> u64 {
 
 impl Gamepads {
     pub(super) fn advance_fold(&mut self, previous: GraphStamp, next: GraphStamp) {
+        self.continue_route(previous, next);
+        if let Some(live) = self.route.as_mut().and_then(|route| route.live.as_mut())
+            && live.graph == previous
+        {
+            live.graph = next;
+        }
+    }
+
+    pub(super) fn continue_route(&mut self, previous: GraphStamp, next: GraphStamp) {
         if let Some(route) = &mut self.route
             && route.project == previous
         {
@@ -178,7 +214,20 @@ impl Output<'_> {
             self.notes
                 .push((host_time, typing.note_kind(None, pitch, down)));
         }
-        if live && let Err(error) = typing.send(self.control.as_deref_mut(), None, pitch, down) {
+        if live
+            && let Some(control) = self.control.as_deref_mut()
+            && let Some(route) = &typing.gamepads.route
+            && let Some(live) = &route.live
+            && let Err(error) = Typing::send_note(
+                control,
+                live.graph,
+                &live.tracks,
+                typing.note_kind(None, pitch, down),
+            )
+        {
+            if down && live.graph != route.project && error == LiveMidiSubmitError::Stale {
+                return true;
+            }
             self.error = Some(error);
             return record;
         }
@@ -199,7 +248,19 @@ impl Typing {
         let new_take = self.gamepads.seen_take_start != start;
         self.gamepads.seen_take_start = start;
         let since = route.as_ref().map(|_| start.unwrap_or(0));
-        if self.gamepads.route == route && !rebind_keys && !poll.overrun {
+        let same_route = match (&self.gamepads.route, &route) {
+            (None, None) => true,
+            (Some(before), Some(after)) => before.accepts(after),
+            _ => false,
+        };
+        if same_route && !rebind_keys && !poll.overrun {
+            if let (Some(before), Some(after)) = (&self.gamepads.route, &route)
+                && let (Some(old), Some(new)) = (&before.live, &after.live)
+                && old.graph != new.graph
+            {
+                self.restore_gamepad_notes(output, new);
+            }
+            self.gamepads.route = route;
             return since;
         }
         if !poll.overrun {
@@ -212,26 +273,72 @@ impl Typing {
         since.filter(|_| new_take && start.is_some() && !poll.overrun)
     }
 
+    fn restore_gamepad_notes(&self, output: &mut Output<'_>, route: &LiveRoute) {
+        let Some(control) = output.control.as_deref_mut() else {
+            return;
+        };
+        // A graph can install before a queued press reaches the old renderer.
+        let held = self
+            .gamepads
+            .held
+            .values()
+            .fold(0u128, |mask, pitch| mask | (1 << pitch));
+        if held == 0 {
+            return;
+        }
+        let pressed: Vec<_> = route
+            .tracks
+            .iter()
+            .map(|&track| (track, control.pressed_pitches(route.graph, track)))
+            .collect();
+        for pitch in (0..128).filter(|pitch| held & (1 << pitch) != 0) {
+            let missing: Vec<_> = pressed
+                .iter()
+                .filter_map(|&(track, pressed)| (pressed & (1 << pitch) == 0).then_some(track))
+                .collect();
+            if !missing.is_empty()
+                && let Err(error) = Typing::send_note(
+                    control,
+                    route.graph,
+                    &missing,
+                    self.note_kind(None, pitch, true),
+                )
+            {
+                output.error = Some(error);
+            }
+        }
+    }
+
     pub(super) fn gamepad_events(
         &mut self,
         output: &mut Output<'_>,
         accepting_since: Option<u64>,
         octave: &mut i8,
         poll: Poll,
+        mapped: GamepadActivity,
         now: u64,
     ) {
         self.gamepads.devices = poll.devices;
-        let attached = |id| self.gamepads.devices.iter().any(|pad| pad.id == id);
-        self.gamepads.activity.retain(|&id, _| attached(id));
+        let attached = |devices: &[Device], id| devices.iter().any(|pad| pad.id == id);
+        self.gamepads
+            .activity
+            .retain(|&id, _| attached(&self.gamepads.devices, id));
 
         for event in poll.events {
             match event {
                 Event::Button(edge) if edge.pressed => {
-                    if let Some(action) = Action::for_button(edge.button, *octave) {
-                        if self.gamepads.devices.iter().any(|pad| pad.id == edge.pad) {
+                    if let Some(target) = mapped.buttons.get(&(edge.pad, edge.button)) {
+                        if attached(&self.gamepads.devices, edge.pad) {
+                            self.gamepads.activity.insert(
+                                edge.pad,
+                                (Activity::Mapped(target.clone()), Instant::now()),
+                            );
+                        }
+                    } else if let Some(action) = Action::for_button(edge.button, *octave) {
+                        if attached(&self.gamepads.devices, edge.pad) {
                             self.gamepads
                                 .activity
-                                .insert(edge.pad, (action, Instant::now()));
+                                .insert(edge.pad, (Activity::Default(action), Instant::now()));
                         }
                         if accepting_since.is_some_and(|start| edge.host_time >= start) {
                             self.gamepad_action(output, octave, edge, action);
@@ -240,6 +347,11 @@ impl Typing {
                 }
                 event => self.gamepad_release_event(output, event),
             }
+        }
+        for (pad, target) in mapped.axes {
+            self.gamepads
+                .activity
+                .insert(pad, (Activity::Mapped(target), Instant::now()));
         }
         // The worker can stop without delivering its final disconnect events.
         let missing = self
@@ -314,6 +426,43 @@ impl Typing {
 }
 
 impl super::super::Playback {
+    pub(super) fn gamepad_graph(
+        &self,
+        session: &ndms_session::ProjectSession,
+    ) -> Option<GraphStamp> {
+        let target = super::stamp(session);
+        if self.studio_ready(session) {
+            Some(target)
+        } else if self
+            .routing_release
+            .as_ref()
+            .is_some_and(|release| release.target == target)
+        {
+            // Compatible routing keeps the old track indexes until the prepared graph arrives.
+            self.snapshot
+                .filter(|snapshot| {
+                    snapshot.stamp.generation == target.generation
+                        && !snapshot.closed
+                        && !snapshot.faulted
+                        && !snapshot.render_faulted
+                })
+                .map(|snapshot| snapshot.stamp)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn continue_gamepad_route(&mut self, previous: GraphStamp, next: GraphStamp) {
+        if self.output.is_none()
+            || self
+                .routing_release
+                .as_ref()
+                .is_some_and(|release| release.target == next)
+        {
+            self.typing.gamepads.continue_route(previous, next);
+        }
+    }
+
     pub(crate) fn show_gamepads(&self, ui: &mut Ui, language: Language) {
         self.typing.gamepads.show(ui, language);
     }

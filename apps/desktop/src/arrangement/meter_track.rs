@@ -8,7 +8,7 @@ use eframe::egui::{
 use ndms_session::{Command, ProjectSession, Stamp};
 use ndms_transport::{MeterMap, MeterMarker};
 
-use super::{Arrangement, Grid, Scale};
+use super::{Arrangement, Columns, Grid, Scale};
 use crate::{settings::Language, theme::*};
 
 const HEIGHT: f32 = 30.0;
@@ -147,7 +147,7 @@ impl MeterTrack {
         ui: &mut Ui,
         session: &ProjectSession,
         meter: &MeterMap,
-        scale: Scale<'_>,
+        (scale, columns): (Scale<'_>, Columns),
         grid: &Grid,
         playhead: f64,
     ) -> Option<Command> {
@@ -168,7 +168,7 @@ impl MeterTrack {
         let language = self.language;
         let tr = |text| language.text(text);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
-        let lane = Rect::from_min_max(pos2(scale.left.min(row.right()), row.top()), row.max);
+        let (mut header, lane) = columns.split(row);
         ui.painter().rect_filled(row, 0.0, PANEL);
         let painter = ui.painter().with_clip_rect(lane);
         grid.lines(&painter, lane, scale);
@@ -178,8 +178,9 @@ impl MeterTrack {
             egui::Stroke::new(1.0, LINE),
         );
 
-        let header = Rect::from_min_max(row.min + vec2(12.0, 0.0), lane.left_bottom());
+        header.min.x += 12.0;
         let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
+        header_ui.set_clip_rect(header_ui.clip_rect().intersect(header));
         let add = header_ui
             .horizontal_centered(|ui| {
                 ui.label(secondary(tr("Time signatures")));

@@ -19,7 +19,8 @@ use std::sync::{
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     Cancellation, Fingerprint, ScriptError, ScriptHost, SharedCustomDeviceSource,
-    SharedCustomDeviceState, SharedUserToolSource, review_session_script,
+    SharedCustomDeviceState, SharedUserToolDeclaration, SharedUserToolSource, ToolAccess,
+    review_session_script,
 };
 use ndms_session::{DeviceKind, ProjectSession, Stamp};
 use serde_json::{Value, json};
@@ -81,12 +82,14 @@ fn tool() -> SharedUserToolSource {
     SharedUserToolSource {
         id: ID.into(),
         name: "Example".into(),
-        slug: "example".into(),
         patch: false,
         has_draft: true,
-        read_only: true,
         source: "log('reviewed');".into(),
-        declaration_json: r#"{"name":"Example","can":"read"}"#.into(),
+        declaration: Some(SharedUserToolDeclaration {
+            slug: "example".into(),
+            can: ToolAccess::Read,
+            json: r#"{"name":"Example","can":"read"}"#.into(),
+        }),
     }
 }
 

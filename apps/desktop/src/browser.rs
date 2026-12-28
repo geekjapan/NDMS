@@ -12,6 +12,9 @@ mod library;
 mod navigation;
 mod presets;
 mod projects;
+#[cfg(test)]
+mod result_tests;
+mod results;
 mod sample_index;
 mod sample_player;
 mod tags;
@@ -72,6 +75,7 @@ enum Request {
     StopAudition,
     DeviceAudition(u64, audition::DevicePreview),
     Folder(folders::Action),
+    RevealFile(PathBuf),
     Prepare {
         source: PathBuf,
         from_library: bool,
@@ -255,6 +259,26 @@ impl BrowserState {
 
     pub(crate) fn in_approved_folder(&self, path: &Path) -> bool {
         self.roots().any(|root| path.starts_with(root))
+    }
+
+    pub(crate) fn locate_clip_file(&mut self, path: PathBuf) -> Result<(), String> {
+        if !self.in_approved_folder(&path) || !self.library.iter().any(|entry| entry.path == path) {
+            return Err("The source file is not indexed in an approved Browser folder.".into());
+        }
+        self.select_tab(Tab::Files);
+        self.index.clear_filters();
+        self.query.clear();
+        self.files.change_mode(Mode::Browse, None);
+        self.files.go(path.parent().map(Path::to_owned));
+        self.files.cursor = Some(path.clone());
+        self.files.scroll_to_cursor = true;
+        self.files.scroll_to_top = false;
+        self.files.focus_list = true;
+        self.stop_audition();
+        self.tag_input.clear();
+        self.selected = Some(path);
+        self.reload_sample(false);
+        Ok(())
     }
 
     pub(crate) fn take_midi_open(&mut self) -> Option<PathBuf> {
@@ -668,38 +692,70 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) {
+        let (count_rect, search) = results::search(
+            ui,
+            egui::TextEdit::singleline(&mut self.query).id_salt("sample-browser-query"),
+            "Search files and tags",
+            0.0,
+        );
+        self.files.scroll_to_top |= search.changed();
+        let mut mode = if self.files.key == Some(KeyAction::EditPath) {
+            Mode::Browse
+        } else {
+            self.files.mode
+        };
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Import audio…").clicked() {
-                self.request_import();
-            }
-            if ui.small_button("Add folder…").clicked() {
-                self.requests.push(Request::ChooseFolder);
-            }
-            if !session.document().warnings().is_empty()
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 3.0;
+            ui.selectable_value(&mut mode, Mode::Tree, "Tree");
+            ui.selectable_value(&mut mode, Mode::Browse, "Browse");
+            if mode == Mode::Tree
                 && ui
-                    .add_enabled(self.relink.is_none(), theme::quiet_button("Relink WAV…"))
-                    .on_hover_text(
-                        "Restore missing samples matching the audio content of a selected WAV.",
+                    .checkbox(
+                        &mut self.preferences.favorites_only,
+                        egui::RichText::new("Favorites only").size(12.0),
                     )
-                    .clicked()
+                    .changed()
             {
-                self.requests.push(Request::Relink);
+                self.dirty = true;
+                self.files.scroll_to_top = true;
             }
         });
-        crate::theme::text_edit(
-            ui,
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search files and tags")
-                .desired_width(f32::INFINITY)
-                .id_salt("sample-browser-query"),
-        );
-        self.show_file_navigation(ui);
-        if (!self.library.is_empty() || self.index.filtered())
-            && self.index.controls(ui, session.document(), start_beat)
-        {
-            self.files.scroll_to_top = true;
+        if mode != self.files.mode {
+            let default = self.default_folder().cloned();
+            self.files.change_mode(mode, default);
+            if self.files.cursor.is_none() {
+                self.select_sample(None);
+            }
+            self.files.focus_list = true;
         }
-        self.index.status(ui);
+        results::controls(ui, "sample-browser-controls", |ui| {
+            self.show_file_navigation(ui);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Import audio…").clicked() {
+                    self.request_import();
+                }
+                if ui.small_button("Add folder…").clicked() {
+                    self.requests.push(Request::ChooseFolder);
+                }
+                if !session.document().warnings().is_empty()
+                    && ui
+                        .add_enabled(self.relink.is_none(), theme::quiet_button("Relink WAV…"))
+                        .on_hover_text(
+                            "Restore missing samples matching the audio content of a selected WAV.",
+                        )
+                        .clicked()
+                {
+                    self.requests.push(Request::Relink);
+                }
+            });
+            if (!self.library.is_empty() || self.index.filtered())
+                && self.index.controls(ui, session.document(), start_beat)
+            {
+                self.files.scroll_to_top = true;
+            }
+            self.index.status(ui);
+        });
         let key = self.files.key.take();
         let mut focus_list = std::mem::take(&mut self.files.focus_list);
         let query = normalize(&self.query);
@@ -730,46 +786,64 @@ impl BrowserState {
                     folders::matches(&self.preferences, path, query)
                 })
         };
-        let count = if self.files.mode == Mode::Tree
-            && !self.index.filtered()
-            && query.is_empty()
-            && !self.preferences.favorites_only
-        {
-            self.library.len()
-        } else {
-            entries.iter().filter(|row| row.file.is_some()).count()
-        };
-        let unit = if count == 1 { "file" } else { "files" };
-        let scanning = if self.scans.is_empty() {
+        results::count(ui, count_rect, entries.len(), "Matching files and folders");
+        let count = entries.iter().filter(|row| row.file.is_some()).count();
+        let prefix = if self.scans.is_empty() {
             ""
         } else {
             "Scanning folders…  "
         };
-        ui.label(theme::secondary(format!("{scanning}{count} {unit}")));
-        if entries.is_empty() {
-            ui.label(theme::secondary(if self.roots().next().is_none() {
-                "Add a local folder to browse audio and MIDI."
+        results::status(ui, count, "file", "files", prefix);
+        let empty = entries.is_empty().then(|| {
+            if self.index.filtered() && self.index.analysing() {
+                (
+                    "No matches yet",
+                    "Sample analysis is still running. More matches may appear as it progresses.",
+                )
+            } else if !query.is_empty()
+                || self.index.filtered()
+                || (self.files.mode == Mode::Tree && self.preferences.favorites_only)
+            {
+                results::NO_MATCHES
+            } else if self.files.mode == Mode::Browse && self.files.location.is_some() {
+                if self.files.location.as_ref().is_some_and(|path| {
+                    self.folders
+                        .unavailable
+                        .iter()
+                        .any(|root| path.starts_with(root))
+                }) {
+                    (
+                        "Cannot read this folder",
+                        "Reconnect the folder and try again.",
+                    )
+                } else {
+                    (
+                        "No audio or MIDI files here",
+                        "Browse another folder or add audio or MIDI files to this folder.",
+                    )
+                }
             } else {
-                "No matching files or folders."
-            }));
-        }
+                (
+                    "No samples yet",
+                    "Choose Add folder to browse a local folder containing audio or MIDI files.",
+                )
+            }
+        });
 
-        let available = ui
-            .available_height()
-            .min(ui.clip_rect().bottom() - ui.cursor().top())
-            .max(0.0);
-        let details_height = if self.selected.is_some() {
+        let available = results::height(ui);
+        let current = self
+            .files
+            .cursor
+            .as_deref()
+            .and_then(|path| entries.iter().position(|row| row.path == path));
+        let details_height = if current.is_some() && self.selected.is_some() {
             (available - 64.0).clamp(0.0, 166.0)
         } else {
             0.0
         };
         let height = (available - details_height - 12.0).max(0.0);
         let focused = ui.memory(|memory| memory.has_focus(files_focus()));
-        let current = self
-            .files
-            .cursor
-            .as_deref()
-            .and_then(|path| entries.iter().position(|row| row.path == path));
+        let key = (height > 0.0).then_some(key).flatten();
         let next = next_row(&entries, current, key, &self.files);
         let selected = next.or(current);
         let mut selection = next.map(|index| {
@@ -833,7 +907,8 @@ impl BrowserState {
         }
         let default_folder = self.default_folder();
         let mut folder_action = None;
-        let output = list.show_rows(ui, row_height, entries.len(), |ui, rows| {
+        let mut reveal_file = None;
+        let show_rows = |ui: &mut Ui, rows: std::ops::Range<usize>| {
             for index in rows {
                 let row = &entries[index];
                 ui.push_id(row.path, |ui| {
@@ -926,6 +1001,17 @@ impl BrowserState {
                                 similar = Some(row.path.to_owned());
                                 ui.close();
                             }
+                            if row.file.is_some()
+                                && ui
+                                    .button(format!(
+                                        "Show in {}",
+                                        crate::file_reveal::manager_name()
+                                    ))
+                                    .clicked()
+                            {
+                                reveal_file = Some(row.path.to_owned());
+                                ui.close();
+                            }
                             if let Some(path) = row.path.to_str()
                                 && ui.button("Copy path").clicked()
                             {
@@ -956,36 +1042,50 @@ impl BrowserState {
                     });
                 });
             }
-        });
-        let focus = ui.interact(
-            output.inner_rect,
-            files_focus(),
-            Sense::focusable_noninteractive(),
-        );
-        if focus_list {
-            focus.request_focus();
-        }
-        ui.memory_mut(|memory| {
-            memory.set_focus_lock_filter(
-                files_focus(),
-                egui::EventFilter {
-                    vertical_arrows: true,
-                    horizontal_arrows: true,
-                    ..Default::default()
-                },
-            )
-        });
-        if focused {
-            ui.painter().rect_stroke(
+        };
+        let output = if let Some(message) = empty {
+            list.vertical_scroll_offset(0.0)
+                .auto_shrink([false; 2])
+                .show_viewport(ui, |ui, viewport| {
+                    results::empty(ui, viewport.height(), message)
+                })
+        } else {
+            list.show_rows(ui, row_height, entries.len(), show_rows)
+        };
+        if height > 0.0 {
+            let focus = ui.interact(
                 output.inner_rect,
-                2.0,
-                Stroke::new(1.0, ui.visuals().selection.stroke.color),
-                egui::StrokeKind::Inside,
+                files_focus(),
+                Sense::focusable_noninteractive(),
             );
+            if focus_list {
+                focus.request_focus();
+            }
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    files_focus(),
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            if focused {
+                ui.painter().rect_stroke(
+                    output.inner_rect,
+                    2.0,
+                    Stroke::new(1.0, ui.visuals().selection.stroke.color),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
 
         if let Some(action) = folder_action {
             self.requests.push(Request::Folder(action));
+        }
+        if let Some(path) = reveal_file {
+            self.requests.push(Request::RevealFile(path));
         }
         self.files.scroll_offset = output.state.offset.y;
         self.files.scroll_to_cursor = false;
@@ -1065,30 +1165,6 @@ impl BrowserState {
     }
 
     fn show_file_navigation(&mut self, ui: &mut Ui) {
-        let mut mode = if self.files.key == Some(KeyAction::EditPath) {
-            Mode::Browse
-        } else {
-            self.files.mode
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut mode, Mode::Tree, "Tree");
-            ui.selectable_value(&mut mode, Mode::Browse, "Browse");
-            if mode == Mode::Tree
-                && ui
-                    .checkbox(&mut self.preferences.favorites_only, "Favorites only")
-                    .changed()
-            {
-                self.dirty = true;
-            }
-        });
-        if mode != self.files.mode {
-            let default = self.default_folder().cloned();
-            self.files.change_mode(mode, default);
-            if self.files.cursor.is_none() {
-                self.select_sample(None);
-            }
-            self.files.focus_list = true;
-        }
         if self.files.mode != Mode::Browse {
             return;
         }
@@ -1248,12 +1324,11 @@ impl BrowserState {
         let query = normalize(&self.query);
         let terms = query.split_whitespace().collect::<Vec<_>>();
         let matches = |entry: &&Entry| self.sample_matches(entry, &terms);
+        let favorites_only = self.files.mode == Mode::Tree && self.preferences.favorites_only;
         if let Some(similar) = self.index.similar() {
             similar
                 .iter()
-                .filter(|path| {
-                    !self.preferences.favorites_only || self.preferences.favorites.contains(path)
-                })
+                .filter(|path| !favorites_only || self.preferences.favorites.contains(path))
                 .filter_map(|path| {
                     self.library
                         .binary_search_by(|entry| entry.path.cmp(path))
@@ -1262,7 +1337,7 @@ impl BrowserState {
                 })
                 .filter(matches)
                 .collect()
-        } else if self.preferences.favorites_only {
+        } else if favorites_only {
             self.preferences
                 .favorites
                 .iter()
@@ -1615,6 +1690,15 @@ impl BrowserState {
                     Ok(())
                 }
                 Request::Folder(action) => self.folder_action(ctx, action),
+                Request::RevealFile(path) => {
+                    if self.in_approved_folder(&path)
+                        && self.library.iter().any(|entry| entry.path == path)
+                    {
+                        crate::file_reveal::reveal(&path)
+                    } else {
+                        Err("The file is no longer in an approved Browser folder.".to_owned())
+                    }
+                }
                 Request::Prepare {
                     source,
                     from_library,
@@ -2295,6 +2379,79 @@ mod tests {
             vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
         );
         desktop_frame(ctx, desktop, vec![pointer_button(pos, false)]);
+    }
+
+    #[test]
+    fn f1839_files_menu_requests_reveal_for_the_selected_literal_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("Drum - (take).wav");
+        fs::write(&path, []).unwrap();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let document = ProjectDocument::new()
+            .with_sample_file(&root, &path)
+            .unwrap();
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        desktop.browser.preferences.roots.push(root);
+        desktop
+            .browser
+            .library
+            .push(Entry::new(path.clone(), String::new()));
+        desktop.browser.rebuild_files();
+        desktop.browser.query = "filters out the clip".to_owned();
+        desktop.browser.preferences.sample_player.auto = true;
+
+        let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+        desktop.dispatch(
+            crate::Action::LocateClip(
+                stamp,
+                crate::file_reveal::ClipLocation::Browser(path.to_str().unwrap().to_owned()),
+            ),
+            &ctx,
+        );
+        assert!(desktop.browser_visible);
+        assert_eq!(desktop.browser.selected.as_ref(), Some(&path));
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        let browser = &mut desktop.browser;
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(720., 540.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| browser.show_files(ui, session, None, 0.));
+                },
+            )
+        };
+        let result = frame(vec![]);
+        let row = label_position(&result, "Drum - (take).wav").expect("located file row");
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(row),
+                egui::Event::PointerButton {
+                    pos: row,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let menu = frame(vec![]);
+        let label = format!("Show in {}", crate::file_reveal::manager_name());
+        let reveal = label_position(&menu, &label).expect("show file menu action");
+        frame(vec![
+            egui::Event::PointerMoved(reveal),
+            pointer_button(reveal, true),
+        ]);
+        frame(vec![pointer_button(reveal, false)]);
+        assert!(
+            matches!(browser.requests.as_slice(), [Request::RevealFile(file)] if *file == path)
+        );
     }
 
     #[test]

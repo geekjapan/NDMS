@@ -329,3 +329,58 @@ fn f1006_v1_layout_keeps_sizing_and_imports_only_missing_lane_visibility() {
         layout["automationShown"] = json!([]);
     }
 }
+
+#[test]
+fn f2112_right_arrangement_gestures_use_the_rendered_columns() {
+    let mut ui = bare();
+    ui.app.settings.current.dock_placement.track_headers = TrackHeadersSide::Right;
+    ui.app.settings.current.arrangement_show_meter_track = true;
+    let initial = ui.frame(vec![]);
+    let ruler = widget(&initial, RULER_CONTROL);
+    let lead = lane(&initial, "Lead");
+    let seam = widget(&initial, WIDTH);
+    assert_eq!(ruler.x_range(), lead.x_range());
+    assert_eq!(
+        widget(&initial, "Time signature lane").x_range(),
+        ruler.x_range()
+    );
+    assert_eq!(widget(&initial, "Lead").left(), ruler.right());
+    assert!(widget(&initial, "Master").left() >= ruler.right());
+    let from = pos2(seam.center().x, seam.top() + 10.0);
+    drag(&mut ui, from, from - vec2(90.0, 0.0), Modifiers::NONE);
+    let wider = ui.frame(vec![]);
+    let ruler_after = widget(&wider, RULER_CONTROL);
+    assert_eq!(ruler_after.left(), ruler.left());
+    assert_eq!(ruler_after.right(), ruler.right() - 90.0);
+    assert_eq!(lane(&wider, "Lead").right(), ruler_after.right());
+
+    let from = grip(&wider, "Lead");
+    assert!(from.x > ruler_after.right());
+    drag(&mut ui, from, from + vec2(0.0, 54.0), Modifiers::NONE);
+    let taller = ui.frame(vec![]);
+    assert_eq!(lane(&taller, "Lead").height(), 128.0);
+    let ruler_press = pos2(ruler_after.left() + 48.0 * 5.0, ruler_after.center().y);
+    click(&mut ui, ruler_press, Modifiers::NONE);
+    assert_eq!(ui.app.playback.beat, 5.0);
+
+    let phrase = widget(&taller, "Phrase").center();
+    let stamp = ui.workspace().session.stamp();
+    drag(
+        &mut ui,
+        phrase,
+        widget(&taller, "Other").center(),
+        Modifiers::NONE,
+    );
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+
+    let target_lane = lane(&taller, "Other");
+    let drop = pos2(phrase.x + 96.0, target_lane.center().y);
+    drag(&mut ui, phrase, drop, Modifiers::NONE);
+    let manifest = ui.workspace().session.document().manifest();
+    assert!(crate::song::array(&manifest["tracks"][0]["midiClips"]).is_empty());
+    assert!(
+        crate::song::array(&manifest["tracks"][2]["midiClips"])
+            .iter()
+            .any(|clip| clip["name"] == "Phrase" && clip["startBeat"] == 3.0)
+    );
+}

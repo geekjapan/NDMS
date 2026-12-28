@@ -730,17 +730,48 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     let output = frame(Vec::new());
     frame(vec![click(&output, "MIDI Effects")]);
     let output = frame(Vec::new());
-    let arp = text_position(&output, "Arp").unwrap();
-    frame(pointer(arp, egui::PointerButton::Secondary, true));
-    frame(pointer(arp, egui::PointerButton::Secondary, false));
+    assert!(text_position(&output, "MIDI effect").is_some());
+    let chord = text_position(&output, "Chord").unwrap();
+    frame(pointer(chord, egui::PointerButton::Secondary, true));
+    frame(pointer(chord, egui::PointerButton::Secondary, false));
     let output = frame(Vec::new());
     frame(vec![click(&output, "Add to Favorites")]);
     let output = frame(Vec::new());
-    frame(vec![click(&output, "Device view options")]);
+    assert!(
+        text_position(&output, "★ Chord").unwrap().y < text_position(&output, "Arp").unwrap().y
+    );
+    frame(vec![click(&output, "Shape")]);
     let output = frame(Vec::new());
-    let chips = text_position(&output, "Show categories").unwrap();
-    frame(pointer(chips, egui::PointerButton::Primary, true));
-    frame(pointer(chips, egui::PointerButton::Primary, false));
+    assert!(text_position(&output, "Arp").is_none());
+    frame(vec![click(&output, "Instruments")]);
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "Keys & physical")]);
+    let output = frame(Vec::new());
+    assert!(text_position(&output, "Volt").is_none());
+
+    let options = [
+        "Show categories",
+        "Show type tags",
+        "Group by source",
+        "Favorites first",
+    ];
+    for label in options {
+        let mut output = frame(Vec::new());
+        if text_position(&output, label).is_none() {
+            frame(vec![click(&output, "Device view options")]);
+            output = frame(Vec::new());
+        }
+        let option = text_position(&output, label).unwrap();
+        frame(pointer(option, egui::PointerButton::Primary, true));
+        frame(pointer(option, egui::PointerButton::Primary, false));
+    }
+    let output = frame(Vec::new());
+    frame(vec![click(&output, "MIDI Effects")]);
+    let output = frame(Vec::new());
+    assert!(
+        text_position(&output, "Arp").is_some(),
+        "hidden categories must not keep filtering"
+    );
 
     let mut session = ProjectSession::new(ProjectDocument::new());
     desktop
@@ -749,22 +780,46 @@ fn device_favorites_and_view_options_survive_browser_restart() {
             panic!("Browser view options must not start audition");
         })
         .unwrap();
-    desktop.browser = BrowserState::default();
+    drop(desktop);
+    let ctx = context();
+    let mut desktop = Desktop::empty(None, Vec::new());
     desktop.browser.configure(Some(settings.path().to_owned()));
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    desktop.browser_visible = true;
+    desktop.show_inspector = false;
 
     let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
     let output = frame(Vec::new());
     frame(vec![click(&output, "MIDI Effects")]);
     let output = frame(Vec::new());
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(!tree.nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.starts_with("Built-in ("))
+    }));
     assert!(text_position(&output, "Generate").is_none());
-    assert!(text_position(&output, "★ Arp").is_some());
+    assert!(text_position(&output, "MIDI effect").is_none());
+    assert!(
+        text_position(&output, "Arp").unwrap().y < text_position(&output, "★ Chord").unwrap().y
+    );
+    frame(vec![click(&output, "Device view options")]);
+    let output = frame(Vec::new());
+    let menu = output.platform_output.accesskit_update.as_ref().unwrap();
+    for label in options {
+        assert!(
+            menu.nodes.iter().any(|(_, node)| {
+                node.label() == Some(label) && node.toggled() == Some(accesskit::Toggled::False)
+            }),
+            "Missing unchecked {label}"
+        );
+    }
     let favorites = text_position(&output, "Favorites").unwrap();
     frame(pointer(favorites, egui::PointerButton::Primary, true));
     frame(pointer(favorites, egui::PointerButton::Primary, false));
     let output = frame(Vec::new());
     assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
-    assert!(text_position(&output, "★ Arp").is_some());
-    assert!(text_position(&output, "Chord").is_none());
+    assert!(text_position(&output, "★ Chord").is_some());
+    assert!(text_position(&output, "Arp").is_none());
 }
 
 #[test]

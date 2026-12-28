@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod clip;
 mod clip_midi;
+mod clip_stems;
 mod jobs;
 mod mcp;
 mod sharing;
-pub(crate) use {clip_midi::MidiMode, sharing::SampleCandidate};
+pub(crate) use {clip::ClipAnalysis, clip_midi::MidiMode, sharing::SampleCandidate};
 
 use std::{
     future::Future,
@@ -22,6 +24,8 @@ use ndms_analysis::{
 
 use crate::settings::Language;
 
+use ndms_session::AudioAnalysisEdit;
+
 use jobs::{
     AUDIO_EXTENSIONS, Assets, MAX_CANDIDATES, MAX_SECONDS, Operation, Output, SampleProfile,
     file_label,
@@ -38,7 +42,7 @@ pub(crate) struct AnalysisPanel {
     saved: Option<PathBuf>,
     dialog: Option<Dialog>,
     worker: Option<Worker>,
-    clip_midi: Option<Result<Box<ndms_session::AudioAnalysisEdit>, String>>,
+    clip_edit: Option<(ClipAnalysis, Result<Box<AudioAnalysisEdit>, String>)>,
     error: Option<String>,
     latest_samples: Option<Arc<[SampleProfile]>>,
     retain_sample_audio: bool,
@@ -60,19 +64,19 @@ enum Task {
     Verify,
     Analyze,
     Convert,
-    ClipMidi,
+    Clip(ClipAnalysis),
     Save,
 }
 
 impl Task {
     fn converting(self) -> bool {
-        matches!(self, Self::Convert | Self::ClipMidi)
+        matches!(self, Self::Convert | Self::Clip(_))
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Verify => "Checking asset sizes and SHA-256",
-            Self::Analyze | Self::Convert | Self::ClipMidi => "Analyzing audio",
+            Self::Analyze | Self::Convert | Self::Clip(_) => "Analyzing audio",
             Self::Save => "Writing the new project",
         }
     }
@@ -82,7 +86,7 @@ enum Completed {
     Assets(Assets),
     Analysis(Output),
     McpAnalysis(Result<Box<ndms_session::AudioAnalysisEdit>, ndms_mcp::HostRequestError>),
-    ClipMidi(Box<ndms_session::AudioAnalysisEdit>),
+    Clip(Box<AudioAnalysisEdit>),
     InvalidModelAssets(AnalysisError),
     Saved(PathBuf),
 }
@@ -152,7 +156,7 @@ impl AnalysisPanel {
     }
 
     pub(crate) fn converting(&self) -> bool {
-        self.clip_midi.is_some()
+        self.clip_edit.is_some()
             || self
                 .worker
                 .as_ref()
@@ -160,7 +164,7 @@ impl AnalysisPanel {
     }
 
     pub(crate) fn discard_conversion(&mut self) {
-        self.clip_midi = None;
+        self.clip_edit = None;
         if self
             .worker
             .as_ref()
@@ -183,7 +187,10 @@ impl AnalysisPanel {
         if crate::operation_progress::show(
             ctx,
             "audio-conversion-progress",
-            language.text("Converting audio"),
+            language.text(match worker.task {
+                Task::Clip(ClipAnalysis::Stems) => "Separating stems",
+                _ => "Converting audio",
+            }),
             (language.text(label), fraction),
             worker
                 .cancellation
@@ -572,8 +579,22 @@ impl AnalysisPanel {
             }
         };
         let cancelled = worker.cancellation.is_cancelled();
-        let clip_midi = matches!(worker.task, Task::ClipMidi);
+        let task = worker.task;
         self.worker = None;
+        if let Task::Clip(kind) = task {
+            let edit = match result {
+                _ if cancelled => Err(AnalysisError::Cancelled.to_string()),
+                Ok(Completed::Clip(edit)) => Ok(edit),
+                Ok(Completed::InvalidModelAssets(error)) => {
+                    self.invalidate_model_sharing();
+                    Err(error.to_string())
+                }
+                Err(error) => Err(error),
+                _ => unreachable!("clip analysis returns an edit"),
+            };
+            self.clip_edit = Some((kind, edit));
+            return;
+        }
         match result {
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
             Ok(Completed::Analysis(_)) if cancelled => {
@@ -595,23 +616,12 @@ impl AnalysisPanel {
                     });
                 }
             }
-            Ok(Completed::ClipMidi(edit)) => {
-                self.clip_midi = Some(if cancelled {
-                    Err(AnalysisError::Cancelled.to_string())
-                } else {
-                    Ok(edit)
-                });
-            }
+            Ok(Completed::Clip(_)) => unreachable!("only clip analysis returns a local edit"),
             Ok(Completed::InvalidModelAssets(error)) => {
                 self.invalidate_model_sharing();
-                if clip_midi {
-                    self.clip_midi = Some(Err(error.to_string()));
-                } else {
-                    self.error = Some(error.to_string());
-                }
+                self.error = Some(error.to_string());
             }
             Ok(Completed::Saved(path)) => self.saved = Some(path),
-            Err(error) if clip_midi => self.clip_midi = Some(Err(error)),
             Err(error) => {
                 if self.mcp_analysis_running() {
                     self.mcp.completed = Some(Err(ndms_mcp::HostRequestError::Failed));

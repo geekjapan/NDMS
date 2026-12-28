@@ -15,12 +15,13 @@ use std::{
 mod macos;
 
 pub const AXES: usize = 6;
+pub const STICK_AXES: usize = 4;
 pub const DPAD_UP: i32 = -1000;
 pub const DPAD_DOWN: i32 = -1001;
 pub const DPAD_LEFT: i32 = -1002;
 pub const DPAD_RIGHT: i32 = -1003;
 
-const BUTTON_IDS: [i32; 12] = [
+pub const BUTTON_IDS: [i32; 12] = [
     1, 2, 3, 4, 5, 6, 7, 8, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT,
 ];
 const MAX_PADS: usize = 8;
@@ -48,6 +49,7 @@ pub struct Sample<'a> {
 pub struct Device {
     pub id: PadId,
     pub name: CString,
+    pub connected_at: u64,
     /// Left and right stick x/y (centred at 64), then left and right triggers (resting at 0).
     pub axes: [i32; AXES],
 }
@@ -131,6 +133,7 @@ impl Input {
                     device: Device {
                         id: PadId(self.next_uid),
                         name: frame.name.to_owned(),
+                        connected_at: host_time,
                         axes: [0; AXES],
                     },
                     token: frame.token,
@@ -166,7 +169,7 @@ impl Input {
 
 fn axis_value(axis: usize, value: f32) -> i32 {
     let value = if value.is_finite() { value } else { 0.0 };
-    if axis >= 4 {
+    if axis >= STICK_AXES {
         return (value.clamp(0.0, 1.0) * 127.0).round() as i32;
     }
     let deadzone = 0.10;

@@ -41,7 +41,7 @@ macOS arm64 から始める。[P01](#p01) で元版の出力と比較方法を�
 
 | 対象 | 観測した結果 | 移植時に残る確認 |
 |---|---|---|
-| [機能記述](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/FEATURES.md) | 16 章に最上位の箇条書き 293 項目 | 下位の操作、例外、ショートカットも含めて照合する |
+| [機能記述](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/FEATURES.md) | 16 章に最上位の箇条書き [293 項目](verification/features.md) | 下位の操作、例外、ショートカットも含めて照合する |
 | [組み込み機器](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/native/nota.engine/modules/devices/src/Registration.cpp) | 音声効果 31、楽器 21、MIDI 効果 8。ラックとカスタムを含む計 60 登録 | 種別、識別子、音、保存状態、編集操作を比較する |
 | [C API](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/native/nota.engine/modules/c_abi/include/nota/nota_engine.h) | C 宣言、C# の参照、公開シンボルが 1,264 名で一致 | 各 OS・CPU でレイアウト、寿命、戻り値と実動作を調べる |
 | [形式変換](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Infrastructure/Persistence/ProjectMigrations.cs) | 版省略と v1〜v39 の最小 JSON 40 件を読込。v40 は拒否 | 旧版で実際に保存した曲を素材やラックごと往復する |

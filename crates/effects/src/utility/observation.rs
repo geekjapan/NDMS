@@ -34,8 +34,7 @@ pub(super) struct Scope {
     levels: WaveWriter<6>,
     output: [Level; 30],
     true_peak: [f32; 30],
-    peak_filters: [TruePeak; 2],
-    coefficients: TruePeakCoeffs,
+    peak_filter: StereoTruePeak,
     block_stereo: [f64; 3],
     stereo: [f32; 4],
     correlation: f32,
@@ -44,6 +43,44 @@ pub(super) struct Scope {
     hold_limit: f32,
     peaks: [f32; 2],
     current_peaks: [f32; 2],
+}
+
+struct StereoTruePeak {
+    filters: [TruePeak; 2],
+    coefficients: TruePeakCoeffs,
+    equal_samples: usize,
+}
+
+impl StereoTruePeak {
+    fn new() -> Self {
+        let coefficients = true_peak_coeffs();
+        Self {
+            filters: [TruePeak::default(); 2],
+            equal_samples: coefficients[0].len(),
+            coefficients,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.filters = [TruePeak::default(); 2];
+        self.equal_samples = self.coefficients[0].len();
+    }
+
+    fn detect(&mut self, [left, right]: Frame) -> f32 {
+        let equal = left.to_bits() == right.to_bits();
+        let [left_filter, right_filter] = &mut self.filters;
+        if self.equal_samples == self.coefficients[0].len() {
+            if equal {
+                return left_filter.detect(left, &self.coefficients);
+            }
+            // The left filter holds the complete shared window when stereo resumes.
+            *right_filter = *left_filter;
+        }
+        self.equal_samples = if equal { self.equal_samples + 1 } else { 0 };
+        left_filter
+            .detect(left, &self.coefficients)
+            .max(right_filter.detect(right, &self.coefficients))
+    }
 }
 
 struct View {
@@ -112,8 +149,7 @@ impl Scope {
             levels,
             output: [Level::default(); 30],
             true_peak: [0.0; 30],
-            peak_filters: [TruePeak::default(); 2],
-            coefficients: true_peak_coeffs(),
+            peak_filter: StereoTruePeak::new(),
             block_stereo: [0.0; 3],
             stereo: [0.0; 4],
             correlation: 0.0,
@@ -128,7 +164,7 @@ impl Scope {
     pub(super) fn reset(&mut self) {
         self.output.fill(Level::default());
         self.true_peak.fill(0.0);
-        self.peak_filters = [TruePeak::default(); 2];
+        self.peak_filter.reset();
         self.stereo = [0.0; 4];
         self.correlation = 0.0;
         self.block_peak = 0.0;
@@ -168,9 +204,7 @@ impl Scope {
         for (sum, value) in self.block_stereo.iter_mut().zip([l * l, r * r, l * r]) {
             *sum += value;
         }
-        let peak = self.peak_filters[0]
-            .detect(output[0], &self.coefficients)
-            .max(self.peak_filters[1].detect(output[1], &self.coefficients));
+        let peak = self.peak_filter.detect(output);
         self.block_peak = self.block_peak.max(peak);
         self.block_limit = self.block_limit.min(limiting);
     }
@@ -510,5 +544,35 @@ impl Analysis {
         }
         self.last = Some(now);
         self.cursor = cursor;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn true_peak_matches_independent_channels_on_mono_and_stereo_transitions() {
+        let coefficients = true_peak_coeffs();
+        let mut stereo = StereoTruePeak::new();
+        for amplitude in [2.0, f32::MIN_POSITIVE, f32::from_bits(1)] {
+            stereo.reset();
+            let mut scalar = [TruePeak::default(); 2];
+            for n in 0..181 {
+                let left = amplitude * ((n * 17 % 29) as f32 / 17.0 - 1.0);
+                let right = match n % 50 {
+                    17..30 | 45 => amplitude * ((n * 31 % 41) as f32 / 19.0 - 1.0),
+                    _ => left,
+                };
+                let expected = scalar[0]
+                    .detect(left, &coefficients)
+                    .max(scalar[1].detect(right, &coefficients));
+                assert_eq!(
+                    stereo.detect([left, right]).to_bits(),
+                    expected.to_bits(),
+                    "sample {n}"
+                );
+            }
+        }
     }
 }

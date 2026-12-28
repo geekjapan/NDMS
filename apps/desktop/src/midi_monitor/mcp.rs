@@ -264,16 +264,19 @@ impl Monitor {
                     }
                     let mut remove = None;
                     for (position, binding) in bindings.iter_mut().enumerate() {
-                        if !binding.belongs_to(source, Some(session)) {
+                        let Some(control) = binding
+                            .midi_control()
+                            .filter(|_| binding.belongs_to(source, Some(session)))
+                        else {
                             continue;
-                        }
+                        };
                         match action {
                             Mappings => rows.push(json!({
                                 "index": index, "control": binding.label(Some(session)),
-                                "sourceKind": kind_name(binding.control.kind, false), "channel": binding.control.channel,
-                                "number": binding.control.number, "source": format!(
-                                    "{} {} · ch{}", kind_name(binding.control.kind, true),
-                                    binding.control.number, binding.control.channel + 1,
+                                "sourceKind": kind_name(control.kind, false), "channel": control.channel,
+                                "number": control.number, "source": format!(
+                                    "{} {} · ch{}", kind_name(control.kind, true),
+                                    control.number, control.channel + 1,
                                 ), "rangeMin": binding.range.min, "rangeMax": binding.range.max, "invert": binding.range.invert,
                             })),
                             RemoveMapping(target) if *target == index => remove = Some(position),

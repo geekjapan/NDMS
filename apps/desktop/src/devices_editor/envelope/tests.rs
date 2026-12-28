@@ -215,3 +215,140 @@ fn curve_drag_targets_the_decay_bend_and_scope_draws_a_sustain_dot() {
         ndms_instruments::read_parameter_values(session.document(), instrument(&session)).unwrap();
     assert!((values[index] - 0.65).abs() < 1e-6);
 }
+
+#[test]
+fn bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
+    use ndms_engine::{LiveMidiEvent, Renderer};
+    use ndms_midi::{MidiEvent, MidiEventKind};
+
+    let near = |actual: f32, expected: f32| {
+        assert!((actual - expected).abs() < 0.03, "{actual} != {expected}");
+    };
+    for (kind, max_attack, minimum_decay, [first, second]) in [
+        (7, 2.0_f64, 0.002_f64, ["", "f"]),
+        (13, 10.0, 0.004, ["f", "a"]),
+    ] {
+        let mut session = session(kind as u32);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let mut commands = Vec::new();
+        for (prefix, attack, sustain) in [(first, 0.020_f64, 0.25), (second, 0.040_f64, 0.75)] {
+            for (id, value) in [
+                ("attack", (attack / 0.001).ln() / (max_attack / 0.001).ln()),
+                ("decay", 0.0),
+                ("sustain", sustain),
+                ("envexp", 1.0),
+            ] {
+                commands.push(Command::SetDeviceParameter {
+                    device,
+                    index: parameter_index(kind, &format!("{prefix}{id}")),
+                    value,
+                });
+            }
+            if kind == 7 {
+                commands.push(Command::SetDeviceParameter {
+                    device,
+                    index: parameter_index(kind, &format!("{prefix}release")),
+                    value: 2.0_f64.ln() / 2500.0_f64.ln(),
+                });
+            }
+        }
+        if kind == 13 {
+            commands.push(Command::SetDeviceParameter {
+                device,
+                index: parameter_index(kind, "decayon"),
+                value: 0.0,
+            });
+        }
+        session.apply(session.stamp(), &commands).unwrap();
+        let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+        let reader = renderer.observe_instruments().unwrap().unwrap();
+        let ctx = Context::default();
+        let draw = || {
+            let mut scope = [0.0; 8];
+            let n = reader.scope(0, &mut scope);
+            assert_eq!(n, 4);
+            let (output, commands) = frame(&ctx, &session, Vec::new(), &scope[..n]);
+            assert!(commands.is_empty());
+            output
+        };
+        let queue = |renderer: &mut Renderer, kind| {
+            renderer
+                .queue_live_midi(&[LiveMidiEvent::new(MidiEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind,
+                })])
+                .unwrap();
+        };
+        let idle = draw();
+        assert!(circles(&idle, 3.2).is_empty());
+        let handles = circles(&idle, 3.5);
+        let attacks = [handles[0], handles[if kind == 7 { 3 } else { 2 }]];
+        let decays = [handles[1], handles[if kind == 7 { 4 } else { 3 }]];
+        let releases = if kind == 7 {
+            [handles[2], handles[5]]
+        } else {
+            circles(&idle, 2.0).try_into().unwrap()
+        };
+        // The common time scale clamps these contours' span to 50 ms.
+        assert!(0.040 + minimum_decay + 0.004 < 0.050);
+        let plot_width = 448.0;
+        let pixels_per_second = plot_width * 0.82 / 0.050;
+        for (attack_node, time) in attacks.into_iter().zip([0.020, 0.040]) {
+            near(attack_node.x, 16.0 + time * pixels_per_second);
+        }
+
+        queue(
+            &mut renderer,
+            MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch: 57,
+                velocity: 0.9,
+            },
+        );
+        let mut output = [[0.0; 2]; 192];
+        for block in [1, 2] {
+            renderer.process_live_preview(&mut output, None);
+            assert!(output.iter().flatten().any(|sample| sample.abs() > 1e-6));
+            let dots = circles(&draw(), 3.2);
+            assert_eq!(dots.len(), 2);
+            for ((dot, peak), time) in dots.into_iter().zip(attacks).zip([0.020, 0.040]) {
+                let progress = (0.004 * block as f32) / time;
+                near(dot.x, 16.0 + time * pixels_per_second * progress);
+                near(dot.y, peak.y + 68.0 * (1.0 - progress).powf(3.4));
+            }
+        }
+        for _ in 0..16 {
+            renderer.process_live_preview(&mut output, None);
+        }
+        let held = circles(&draw(), 3.2);
+        assert_eq!(held.len(), 2);
+        for (dot, node) in held.into_iter().zip(decays) {
+            near(dot.x, node.x + plot_width * 0.09);
+            near(dot.y, node.y);
+        }
+
+        queue(
+            &mut renderer,
+            MidiEventKind::NoteOff {
+                note_id: 1,
+                pitch: 57,
+                velocity: 0,
+            },
+        );
+        renderer.process_live_preview(&mut output[..24], None);
+        let dots = circles(&draw(), 3.2);
+        assert_eq!(dots.len(), 2);
+        for ((dot, end), sustain) in dots.into_iter().zip(releases).zip([0.25, 0.75]) {
+            let remaining = 1.0 - 0.0005 / (0.004 * sustain);
+            near(dot.x, end.x - 0.004 * pixels_per_second * remaining);
+            near(dot.y, end.y - 68.0 * sustain * remaining.powf(3.4));
+        }
+        renderer.process_live_preview(&mut output, None);
+        assert!(circles(&draw(), 3.2).is_empty());
+        assert!(output.last().unwrap().iter().all(|sample| *sample == 0.0));
+    }
+}

@@ -66,6 +66,12 @@ impl Meter {
         }
     }
 
+    pub(super) fn silence(&mut self, frames: usize) {
+        for layer in 0..3 {
+            self.wave.push_repeated(layer, 0.0, frames);
+        }
+    }
+
     pub(super) fn end(&mut self, peaks: [f32; 2], decay: f32, auto_db: f32, has_key: bool) {
         self.wave.end();
         for ((held, peak), slot) in self.peaks.iter_mut().zip(peaks).zip(&self.readback.header) {
@@ -131,5 +137,50 @@ impl Readback {
         output[5] = u8::from(valid).into();
         output[8] = u8::from(key).into();
         HEADER + spectrum.write(&mut output[HEADER..], mode, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_analyzer_input_preserves_all_history_and_time() {
+        let rate = 48_000.0;
+        let size = fft_size(rate);
+        let mut samplewise = Meter::new(rate, 0);
+        let mut batched = Meter::new(rate, 0);
+        let mut expected = vec![vec![0.0; size]; 3];
+        let mut actual = expected.clone();
+        let mut end = 0;
+
+        for frames in [0, size / 2, size / 2, size + 7, 23] {
+            for meter in [&mut samplewise, &mut batched] {
+                meter.begin();
+                meter.sample([0.5; 2], [0.25; 2], [-0.125; 2], &mut 0.0);
+                meter.end([0.5, 0.25], 0.99, 0.0, true);
+                meter.begin();
+            }
+            for _ in 0..frames {
+                samplewise.sample([0.0; 2], [0.0; 2], [0.0; 2], &mut 0.0);
+            }
+            batched.silence(frames);
+            for meter in [&mut samplewise, &mut batched] {
+                meter.end([0.0; 2], 0.98, 0.0, false);
+            }
+
+            end += frames + 1;
+            assert_eq!(
+                samplewise.readback.wave.read_aligned(&mut expected),
+                Some(end)
+            );
+            assert_eq!(batched.readback.wave.read_aligned(&mut actual), Some(end));
+            assert_eq!(expected, actual);
+            let mut previous = [0.0; HEADER];
+            let mut current = [0.0; HEADER];
+            samplewise.readback.read(&mut previous);
+            batched.readback.read(&mut current);
+            assert_eq!(previous.map(f32::to_bits), current.map(f32::to_bits));
+        }
     }
 }

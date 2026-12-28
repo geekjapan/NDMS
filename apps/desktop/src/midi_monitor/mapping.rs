@@ -8,7 +8,7 @@ use ndms_session::{Command, DeviceId, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::hosted;
+use super::{gamepad::PadControl, hosted};
 
 pub(super) mod device;
 
@@ -303,12 +303,51 @@ impl DevicePersistence {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Binding {
-    port: Port,
-    pub control: Control,
+    #[serde(
+        default,
+        with = "bare_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    port: Option<Port>,
+    #[serde(
+        default,
+        with = "bare_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    control: Option<Control>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gamepad: Option<PadControl>,
     parameter: Parameter,
     scope: Scope,
     #[serde(default)]
     pub range: MappingRange,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source<'a> {
+    Midi(&'a Port, Control),
+    Gamepad(PadControl),
+}
+
+// Keep the original bare RON port and control fields for existing MIDI bindings.
+mod bare_optional {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_ref()
+            .ok_or_else(|| ser::Error::custom("missing MIDI binding field"))?
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        T::deserialize(deserializer).map(Some)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -345,22 +384,56 @@ impl MappingRange {
 }
 
 impl Binding {
-    pub fn belongs_to(&self, port: &Port, session: Option<&ProjectSession>) -> bool {
-        self.port == *port
-            && match &self.scope {
-                Scope::Selected => true,
-                Scope::Fixed { id, location } => {
-                    id.is_some()
-                        || location.as_ref().is_some_and(|location| {
-                            session.and_then(project_path) == Some(&location.project)
-                        })
-                }
-                Scope::Device {
-                    location, target, ..
-                } => {
-                    target.is_some() || session.is_some_and(|session| location.belongs_to(session))
-                }
+    fn source(&self) -> Option<Source<'_>> {
+        match (&self.port, self.control, self.gamepad) {
+            (Some(port), Some(control), None) if control.is_valid() => {
+                Some(Source::Midi(port, control))
             }
+            (None, None, Some(control)) if control.is_valid() => Some(Source::Gamepad(control)),
+            _ => None,
+        }
+    }
+
+    pub fn midi_control(&self) -> Option<Control> {
+        match self.source()? {
+            Source::Midi(_, control) => Some(control),
+            Source::Gamepad(_) => None,
+        }
+    }
+
+    pub fn source_label(&self) -> Option<String> {
+        match self.source()? {
+            Source::Midi(_, control) => Some(control.label()),
+            Source::Gamepad(control) => Some(format!("Gamepad · {}", control.label())),
+        }
+    }
+
+    pub fn visible(&self, port: Option<&Port>, session: Option<&ProjectSession>) -> bool {
+        let has_input = match self.source() {
+            Some(Source::Midi(source, _)) => port == Some(source),
+            Some(Source::Gamepad(_)) => true,
+            None => false,
+        };
+        has_input && self.in_project(session)
+    }
+
+    pub fn belongs_to(&self, port: &Port, session: Option<&ProjectSession>) -> bool {
+        self.midi_control().is_some() && self.visible(Some(port), session)
+    }
+
+    fn in_project(&self, session: Option<&ProjectSession>) -> bool {
+        match &self.scope {
+            Scope::Selected => true,
+            Scope::Fixed { id, location } => {
+                id.is_some()
+                    || location.as_ref().is_some_and(|location| {
+                        session.and_then(project_path) == Some(&location.project)
+                    })
+            }
+            Scope::Device {
+                location, target, ..
+            } => target.is_some() || session.is_some_and(|session| location.belongs_to(session)),
+        }
     }
 
     fn session_only(&self) -> bool {
@@ -428,12 +501,61 @@ pub(super) fn track_name(session: &ProjectSession, track: TrackId) -> Option<&st
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(from = "StoredPreferences", into = "StoredPreferences")]
 pub(super) struct Preferences {
     pub source: Option<Port>,
     pub destination: Option<Port>,
     pub auto_mixer: bool,
     pub bindings: Vec<Binding>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct StoredPreferences {
+    source: Option<Port>,
+    destination: Option<Port>,
+    auto_mixer: bool,
+    bindings: Vec<Binding>,
+    // Older builds can still read and save their MIDI-only table.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gamepad_bindings: Vec<Binding>,
+}
+
+impl From<StoredPreferences> for Preferences {
+    fn from(stored: StoredPreferences) -> Self {
+        Self {
+            source: stored.source,
+            destination: stored.destination,
+            auto_mixer: stored.auto_mixer,
+            bindings: stored
+                .bindings
+                .into_iter()
+                .filter(|binding| binding.midi_control().is_some())
+                .chain(
+                    stored
+                        .gamepad_bindings
+                        .into_iter()
+                        .filter(|binding| matches!(binding.source(), Some(Source::Gamepad(_)))),
+                )
+                .collect(),
+        }
+    }
+}
+
+impl From<Preferences> for StoredPreferences {
+    fn from(preferences: Preferences) -> Self {
+        let (bindings, gamepad_bindings) = preferences
+            .bindings
+            .into_iter()
+            .partition(|binding| binding.midi_control().is_some());
+        Self {
+            source: preferences.source,
+            destination: preferences.destination,
+            auto_mixer: preferences.auto_mixer,
+            bindings,
+            gamepad_bindings,
+        }
+    }
 }
 
 impl Preferences {
@@ -444,7 +566,7 @@ impl Preferences {
             {
                 binding.range = MappingRange::default();
             }
-            binding.control.is_valid()
+            binding.source().is_some()
                 && !matches!(binding.scope, Scope::Fixed { location: None, .. })
                 && (binding.parameter == Parameter::Device)
                     == matches!(binding.scope, Scope::Device { .. })
@@ -549,6 +671,26 @@ impl Preferences {
         session: &ProjectSession,
         hosted: Option<&hosted::Surface<'_>>,
     ) -> Result<(), &'static str> {
+        self.bind_source(Source::Midi(&source, control), target, session, hosted)
+    }
+
+    pub fn bind_gamepad(
+        &mut self,
+        control: PadControl,
+        target: LearnTarget,
+        session: &ProjectSession,
+        hosted: Option<&hosted::Surface<'_>>,
+    ) -> Result<(), &'static str> {
+        self.bind_source(Source::Gamepad(control), target, session, hosted)
+    }
+
+    fn bind_source(
+        &mut self,
+        source: Source<'_>,
+        target: LearnTarget,
+        session: &ProjectSession,
+        hosted: Option<&hosted::Surface<'_>>,
+    ) -> Result<(), &'static str> {
         let (parameter, scope) = match target {
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
             LearnTarget::Fixed(id, parameter) => {
@@ -588,8 +730,13 @@ impl Preferences {
             }
         };
         let conflicts = |binding: &Binding| {
-            binding.belongs_to(&source, Some(session))
-                && (binding.control == control
+            binding.in_project(Some(session))
+                && binding.source().is_some_and(|old| match (old, source) {
+                    (Source::Midi(old, _), Source::Midi(new, _)) => old == new,
+                    (Source::Gamepad(_), Source::Gamepad(_)) => true,
+                    _ => false,
+                })
+                && (binding.source() == Some(source)
                     || binding.parameter == parameter
                         && match (&binding.scope, &scope) {
                             (Scope::Selected, Scope::Selected) => true,
@@ -618,9 +765,14 @@ impl Preferences {
             });
         }
         self.bindings.retain(|binding| !conflicts(binding));
+        let (port, control, gamepad) = match source {
+            Source::Midi(port, control) => (Some(port.clone()), Some(control), None),
+            Source::Gamepad(control) => (None, None, Some(control)),
+        };
         self.bindings.push(Binding {
-            port: source,
+            port,
             control,
+            gamepad,
             parameter,
             scope,
             range: MappingRange::default(),
@@ -634,10 +786,22 @@ impl Preferences {
         control: Control,
         session: &ProjectSession,
     ) -> Option<&Binding> {
+        self.find_binding(Source::Midi(port, control), session)
+    }
+
+    pub fn gamepad_binding(
+        &self,
+        control: PadControl,
+        session: &ProjectSession,
+    ) -> Option<&Binding> {
+        self.find_binding(Source::Gamepad(control), session)
+    }
+
+    fn find_binding(&self, source: Source<'_>, session: &ProjectSession) -> Option<&Binding> {
         self.bindings
             .iter()
             .rev()
-            .find(|binding| binding.control == control && binding.belongs_to(port, Some(session)))
+            .find(|binding| binding.source() == Some(source) && binding.in_project(Some(session)))
     }
 
     pub fn has_target(
@@ -665,23 +829,10 @@ impl Preferences {
         hosted: Option<&hosted::Surface<'a>>,
     ) -> Option<(Destination<'a>, MappingRange)> {
         if let Some(binding) = self.binding(port, control, session) {
-            let target = match &binding.scope {
-                Scope::Device {
-                    target, location, ..
-                } => {
-                    let target = (*target)?;
-                    if target.is_hosted() {
-                        let address = target.hosted(session)?;
-                        let parameter =
-                            hosted?.mapped_parameter(address, location.parameter_name())?;
-                        Destination::Hosted(address, parameter)
-                    } else {
-                        Destination::Device(target)
-                    }
-                }
-                _ => Destination::Track(binding.track(selected)?, binding.parameter),
-            };
-            return Some((target, binding.range));
+            return Some((
+                binding.destination(session, selected, hosted)?,
+                binding.range,
+            ));
         }
         let parameter = match control {
             Control {
@@ -715,7 +866,8 @@ impl Preferences {
         let mapped = self.bindings.iter().filter_map(|binding| {
             binding
                 .belongs_to(port, Some(session))
-                .then_some(binding.control)
+                .then(|| binding.midi_control())
+                .flatten()
         });
         let auto = [7, 10].map(|number| Control {
             kind: Kind::Cc,
@@ -755,54 +907,116 @@ impl Preferences {
         else {
             return;
         };
-        let (track, parameter) = match target {
-            Destination::Hosted(address, _) => {
-                if signal.learnable() {
-                    edits.hosted.insert(
-                        (address.device.id, address.parameter),
-                        hosted::Edit {
-                            address,
-                            normalized: range.apply(signal.value),
-                        },
-                    );
+        apply(
+            target,
+            range,
+            session,
+            ValueChange {
+                normalized: signal.value,
+                edges: Some((was_pressed, signal.pressed())),
+                write_continuous: signal.learnable(),
+            },
+            edits,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ValueChange {
+    pub normalized: f64,
+    pub edges: Option<(bool, bool)>,
+    pub write_continuous: bool,
+}
+
+impl Binding {
+    pub fn apply(
+        &self,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+        hosted: Option<&hosted::Surface<'_>>,
+        change: ValueChange,
+        edits: &mut Edits,
+    ) -> bool {
+        self.destination(session, selected, hosted)
+            .is_some_and(|target| apply(target, self.range, session, change, edits))
+    }
+
+    fn destination<'a>(
+        &self,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+        hosted: Option<&hosted::Surface<'a>>,
+    ) -> Option<Destination<'a>> {
+        match &self.scope {
+            Scope::Device {
+                target, location, ..
+            } => {
+                let target = (*target)?;
+                if target.is_hosted() {
+                    let address = target.hosted(session)?;
+                    let parameter = hosted?.mapped_parameter(address, location.parameter_name())?;
+                    Some(Destination::Hosted(address, parameter))
+                } else {
+                    Some(Destination::Device(target))
                 }
-                return;
             }
-            Destination::Device(target) => {
-                if signal.learnable()
-                    && let Some(parameter) = target.parameter(session)
-                {
-                    edits.devices.insert(
-                        (parameter.id, parameter.index),
-                        (
-                            parameter.current,
-                            parameter.value(range.apply(signal.value)),
-                        ),
-                    );
-                }
-                return;
-            }
-            Destination::Track(track, parameter) => (track, parameter),
-        };
-        let Some(current) = current(session, track, parameter) else {
-            return;
-        };
-        if parameter.is_button() {
-            let active_at_start = range.apply(if was_pressed { 1.0 } else { 0.0 }) >= 0.5;
-            let active_now = range.apply(if signal.pressed() { 1.0 } else { 0.0 }) >= 0.5;
-            if active_now && !active_at_start {
-                let position = edits
-                    .tracks
-                    .entry((track, parameter))
-                    .or_insert((current, current));
-                position.1 = 1.0 - position.1;
-            }
-        } else if signal.learnable() {
-            edits
-                .tracks
-                .insert((track, parameter), (current, range.apply(signal.value)));
+            _ => Some(Destination::Track(self.track(selected)?, self.parameter)),
         }
     }
+}
+
+fn apply(
+    target: Destination<'_>,
+    range: MappingRange,
+    session: &ProjectSession,
+    change: ValueChange,
+    edits: &mut Edits,
+) -> bool {
+    let value = range.apply(change.normalized);
+    match target {
+        Destination::Hosted(address, _) => {
+            if change.write_continuous {
+                edits.hosted.insert(
+                    (address.device.id, address.parameter),
+                    hosted::Edit {
+                        address,
+                        normalized: value,
+                    },
+                );
+            }
+        }
+        Destination::Device(target) => {
+            let Some(parameter) = target.parameter(session) else {
+                return false;
+            };
+            if change.write_continuous {
+                edits.devices.insert(
+                    (parameter.id, parameter.index),
+                    (parameter.current, parameter.value(value)),
+                );
+            }
+        }
+        Destination::Track(track, parameter) => {
+            let Some(current) = current(session, track, parameter) else {
+                return false;
+            };
+            if parameter.is_button() {
+                if let Some((before, after)) = change.edges {
+                    let active = |pressed| range.apply(if pressed { 1.0 } else { 0.0 }) >= 0.5;
+                    if active(after) && !active(before) {
+                        let position = edits
+                            .tracks
+                            .entry((track, parameter))
+                            .or_insert((current, current));
+                        position.1 = 1.0 - position.1;
+                    }
+                }
+            } else if change.write_continuous {
+                edits.tracks.insert((track, parameter), (current, value));
+            }
+        }
+    }
+    true
 }
 
 enum Destination<'a> {

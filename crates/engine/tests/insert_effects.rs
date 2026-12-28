@@ -79,6 +79,34 @@ fn compare_paths(doc: &ProjectDocument, frames: usize) -> Vec<Frame> {
 }
 
 #[test]
+fn silent_volt_with_inserts_advances_and_renders_a_scheduled_note() {
+    let note_frame = 2_400;
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{
+                "type":1,
+                "instrument":{"kind":6},
+                "devices":[{"builtinKind":0},{"builtinKind":1},{"builtinKind":3}],
+                "midiClips":[{
+                    "startBeat":0,
+                    "lengthBeats":1,
+                    "notes":[{"pitch":60,"start":0.1,"length":0.125,"velocity":0.75}]
+                }]
+            }]
+        }))
+        .unwrap();
+    let output = compare_paths(&document, note_frame + 512);
+    assert!(output[..note_frame].iter().all(|frame| *frame == [0.0; 2]));
+    assert!(
+        output[note_frame..]
+            .iter()
+            .flatten()
+            .any(|sample| sample.abs() > 1e-5)
+    );
+}
+
+#[test]
 fn serial_track_and_master_inserts_align_the_unprocessed_path() {
     let mut signal = [[0.0; 2]; 1024];
     signal[23] = [0.25, -0.125];

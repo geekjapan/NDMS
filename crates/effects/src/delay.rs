@@ -526,7 +526,7 @@ impl Processor for Delay {
         if in_silent && !freeze && self.sleep.idle {
             self.phase = (self.phase + phase_inc * frames.len() as f64).fract();
             if let Some(meter) = &mut self.meter {
-                meter.silence(frames.len(), self.rate);
+                meter.push_silence(frames.len(), self.rate);
             }
             return;
         }

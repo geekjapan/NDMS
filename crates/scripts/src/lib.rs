@@ -44,7 +44,10 @@ pub use bundle::{
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
-pub use source_reads::{SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolSource};
+pub use source_reads::{
+    SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
+    SharedUserToolSource,
+};
 mod theme;
 mod track_inputs;
 mod track_instrument;

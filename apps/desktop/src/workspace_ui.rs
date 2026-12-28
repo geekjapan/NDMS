@@ -1110,10 +1110,11 @@ impl Desktop {
                             &workspace.session,
                             &runtime,
                             track_menu,
-                            (
-                                self.settings.current.session_grid,
-                                self.settings.current.session_inspector,
-                            ),
+                            crate::studio::SessionLayout {
+                                orientation: self.settings.current.session_grid,
+                                inspector: self.settings.current.session_inspector,
+                                track_headers: self.settings.preview().dock_placement.track_headers,
+                            },
                             &mixer::CueOutput::read(&self.playback),
                         )
                     } else {
@@ -1154,6 +1155,9 @@ impl Desktop {
                             workspace.session.stamp(),
                             input.commands,
                         ));
+                    }
+                    if let Some(location) = input.clip_location {
+                        actions.push(Action::LocateClip(stamp, location));
                     }
                     if let Some(action) = input.playback {
                         actions.push(Action::Studio(action));
@@ -1244,6 +1248,8 @@ impl Desktop {
                     .show_meter_track(self.settings.current.arrangement_show_meter_track, language);
                 workspace.arrangement.grid_settings = self.settings.current.arrangement_grid;
                 workspace.arrangement.phrase_bars = self.settings.preview().phrase_bars;
+                workspace.arrangement.track_headers =
+                    self.settings.preview().dock_placement.track_headers;
                 workspace.arrangement.show_time = self.settings.current.transport_show_time;
                 workspace.arrangement.freeze_availability = freeze_availability;
                 let input = workspace.arrangement.show(
@@ -1277,11 +1283,14 @@ impl Desktop {
                 if let Some((edit, tracks)) = input.track_freeze {
                     actions.push(Action::TrackFreeze(stamp, edit, tracks));
                 }
+                if let Some(location) = input.clip_location {
+                    actions.push(Action::LocateClip(stamp, location));
+                }
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);
                 }
-                if let Some((track, index, mode)) = input.clip_midi {
-                    actions.push(Action::ConvertAudioClip(stamp, track, index, mode));
+                if let Some((track, index, kind)) = input.clip_analysis {
+                    actions.push(Action::AnalyzeAudioClip(stamp, track, index, kind));
                 }
                 if let Some((drop, track, beat)) = input.midi_drop {
                     actions.push(Action::ImportMidi(
@@ -1299,9 +1308,10 @@ impl Desktop {
                     });
                 }
                 if workspace.song.tracks.is_empty() {
+                    let canvas = workspace.arrangement.timeline_rect(timeline_bounds);
                     let rect = Rect::from_min_max(
-                        timeline_bounds.min + vec2(235.0, 92.0),
-                        timeline_bounds.max - vec2(28.0, 28.0),
+                        canvas.min + vec2(31.0, 92.0),
+                        canvas.max - vec2(28.0, 28.0),
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         ui.label(strong(tr("No tracks in this project"), 21.0));

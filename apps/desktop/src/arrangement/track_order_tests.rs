@@ -123,6 +123,12 @@ fn ui_order(output: &FullOutput, names: &[&str]) {
 
 #[test]
 fn header_drag_moves_group_subtree_and_persists_hierarchy_and_routes() {
+    for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
+        drag_group_subtree(side);
+    }
+}
+
+fn drag_group_subtree(side: TrackHeadersSide) {
     let mut ui = project(json!([
         {"type":3, "name":"Outer", "editLink":true},
         {"type":2, "name":"Ambience", "returnIndex":0},
@@ -133,6 +139,7 @@ fn header_drag_moves_group_subtree_and_persists_hierarchy_and_routes() {
         {"type":0, "name":"Bus"},
         {"type":2, "name":"Echo", "returnIndex":1}
     ]));
+    ui.app.settings.current.dock_placement.track_headers = side;
     let initial = ui.frame(vec![]);
     ui_order(
         &initial,
@@ -179,6 +186,7 @@ fn header_drag_moves_group_subtree_and_persists_hierarchy_and_routes() {
     );
 
     ui = project(before["tracks"].clone());
+    ui.app.settings.current.dock_placement.track_headers = side;
     let output = ui.frame(vec![]);
     let outer = row(&output, "Outer");
     let bus = title(row(&output, "Bus"));

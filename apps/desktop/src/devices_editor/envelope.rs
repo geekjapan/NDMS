@@ -75,18 +75,10 @@ fn specs(kind: i32, selection: usize) -> Vec<Spec> {
             second.ids[6] = "exp";
             vec![spec("Envelope 1", "", times, Some(6)), second]
         }
-        6 | 7 => {
-            let offset = (kind == 6).then_some(0);
-            vec![
-                spec("Amplitude envelope", "", VOLT, offset),
-                spec(
-                    "Filter envelope",
-                    "f",
-                    VOLT,
-                    offset.map(|offset| offset + 2),
-                ),
-            ]
-        }
+        6 | 7 => vec![
+            spec("Amplitude envelope", "", VOLT, Some(0)),
+            spec("Filter envelope", "f", VOLT, Some(2)),
+        ],
         9 => {
             let times = [(0.001, 4.0), (0.002, 6.0), (0.002, 8.0)];
             let mut operator = spec(
@@ -100,11 +92,12 @@ fn specs(kind: i32, selection: usize) -> Vec<Spec> {
         }
         13 => {
             let times = [(0.001, 10.0), (0.004, 20.0), (0.004, 20.0)];
-            let mut filter = spec("Filter contour", "f", times, None);
+            let mut filter = spec("Filter contour", "f", times, Some(0));
             filter.ids[3] = "decay";
             let amp = Spec {
                 title: "Loudness contour",
                 prefix: "a",
+                scope: Some(2),
                 ..filter
             };
             vec![filter, amp]
@@ -416,6 +409,10 @@ pub(super) fn show(
     else {
         return;
     };
+    if matches!(kind, 7 | 13) && scope.len() >= 4 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(32));
+    }
     ui.push_id(("instrument-envelope", card.id, stamp.generation), |ui| {
         let mut selection = 0;
         let options: &[&str] = match kind {

@@ -20,7 +20,7 @@ use ndms_session::SessionMedia;
 use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 
-use super::{BrowserState, Request, library::normalize};
+use super::{BrowserState, Request, library::normalize, results};
 use crate::{files, theme, workspace_ui::time_ruler::time_text};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -75,6 +75,7 @@ fn bundle_name(path: &Path) -> bool {
 
 #[derive(Default)]
 pub(super) struct Projects {
+    query: String,
     sources: Sources,
     interactive: bool,
     open: Option<PathBuf>,
@@ -140,26 +141,35 @@ impl BrowserState {
     }
 
     pub(super) fn show_projects(&mut self, ui: &mut Ui, current: &Path) {
+        let (count_rect, search) = results::search(
+            ui,
+            egui::TextEdit::singleline(&mut self.projects.query).id_salt("project-search"),
+            "Search projects",
+            0.0,
+        );
         let sort = self.preferences.projects_sort;
-        ui.add_enabled_ui(self.projects.interactive, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Projects folder…").clicked() {
-                    self.requests.push(Request::ChooseProjectsFolder);
-                }
-                if self.preferences.projects_folder.is_some() && ui.small_button("Clear").clicked()
-                {
-                    self.preferences.projects_folder = None;
-                    self.dirty = true;
-                }
+        results::controls(ui, "project-browser-controls", |ui| {
+            ui.add_enabled_ui(self.projects.interactive, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Projects folder…").clicked() {
+                        self.requests.push(Request::ChooseProjectsFolder);
+                    }
+                    if self.preferences.projects_folder.is_some()
+                        && ui.small_button("Clear").clicked()
+                    {
+                        self.preferences.projects_folder = None;
+                        self.dirty = true;
+                    }
+                });
             });
-        });
-        if let Some(path) = &self.preferences.projects_folder {
-            ui.add(egui::Label::new(theme::secondary(path.to_string_lossy())).truncate())
-                .on_hover_text(path.to_string_lossy());
-        }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Date, "Date");
-            ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Name, "Name");
+            if let Some(path) = &self.preferences.projects_folder {
+                ui.add(egui::Label::new(theme::secondary(path.to_string_lossy())).truncate())
+                    .on_hover_text(path.to_string_lossy());
+            }
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Date, "Date");
+                ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Name, "Name");
+            });
         });
         self.dirty |= sort != self.preferences.projects_sort;
 
@@ -177,65 +187,88 @@ impl BrowserState {
         }
         state.poll(ui.ctx(), self.state_root.as_deref());
 
+        let query = normalize(&state.query);
+        let query = query.trim();
         let mut rows: Vec<_> = state
             .rows
             .iter()
             .filter(|(path, _)| state.sources.contains(path))
-            .map(|(path, details)| (normalize(&files::title(path)), path, details))
+            .filter_map(|(path, entry)| {
+                let title = files::title(path);
+                let name = normalize(&title);
+                let detail = entry.detail();
+                (query.is_empty() || name.contains(query) || normalize(&detail).contains(query))
+                    .then_some((name, path, entry.stamp.modified, title, detail))
+            })
             .collect();
-        rows.sort_by(|(a, a_path, a_entry), (b, b_path, b_entry)| {
+        rows.sort_by(|(a, a_path, a_date, _, _), (b, b_path, b_date, _, _)| {
             let date = match self.preferences.projects_sort {
-                SortOrder::Date => b_entry.stamp.modified.cmp(&a_entry.stamp.modified),
+                SortOrder::Date => b_date.cmp(a_date),
                 SortOrder::Name => std::cmp::Ordering::Equal,
             };
             date.then_with(|| a.cmp(b)).then_with(|| a_path.cmp(b_path))
         });
 
-        if rows.is_empty() {
-            let status = if state.worker.is_some() {
-                "Reading projects…"
-            } else {
-                "No projects found."
-            };
-            ui.label(theme::secondary(status));
-        }
-        egui::ScrollArea::vertical()
+        results::count(ui, count_rect, rows.len(), "Matching projects");
+        let reading = state.worker.is_some();
+        let prefix = if reading { "Reading projects…  " } else { "" };
+        results::status(ui, rows.len(), "project", "projects", prefix);
+        let mut list = egui::ScrollArea::vertical()
             .id_salt("browser-projects")
-            .show(ui, |ui| {
-                for (_, path, entry) in rows {
-                    let is_open = path == current;
-                    let title = files::title(path);
-                    let detail = entry.detail();
-                    let response = ui
-                        .push_id(path, |ui| {
-                            ui.add_enabled_ui(state.interactive && !is_open, |ui| {
-                                ui.horizontal(|ui| {
-                                    if is_open {
-                                        ui.label(theme::secondary("●").color(theme::AMBER))
-                                            .on_hover_text("Current project");
-                                    }
-                                    ui.add(egui::Button::new(&title).frame(false).truncate())
-                                        .on_hover_text(path.to_string_lossy())
-                                })
-                                .inner
+            .min_scrolled_height(0.0)
+            .max_height(results::height(ui));
+        if rows.is_empty() || search.changed() {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        list.show_viewport(ui, |ui, viewport| {
+            if rows.is_empty() {
+                let message = if reading {
+                    (
+                        "Reading projects…",
+                        "Projects appear here as their summaries are read.",
+                    )
+                } else if !query.is_empty() {
+                    results::NO_MATCHES
+                } else {
+                    (
+                        "No projects yet",
+                        "Choose a Projects folder and save a project there to see it here.",
+                    )
+                };
+                results::empty(ui, viewport.height(), message);
+            }
+            for (_, path, _, title, detail) in rows {
+                let is_open = path == current;
+                let response = ui
+                    .push_id(path, |ui| {
+                        ui.add_enabled_ui(state.interactive && !is_open, |ui| {
+                            ui.horizontal(|ui| {
+                                if is_open {
+                                    ui.label(theme::secondary("●").color(theme::AMBER))
+                                        .on_hover_text("Current project");
+                                }
+                                ui.add(egui::Button::new(&title).frame(false).truncate())
+                                    .on_hover_text(path.to_string_lossy())
                             })
                             .inner
                         })
-                        .inner;
-                    ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_description(if is_open {
-                            format!("Current project · {detail}")
-                        } else {
-                            detail.clone()
-                        });
+                        .inner
+                    })
+                    .inner;
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_description(if is_open {
+                        format!("Current project · {detail}")
+                    } else {
+                        detail.clone()
                     });
-                    ui.add(egui::Label::new(theme::secondary(&detail)).truncate())
-                        .on_hover_text(detail);
-                    if response.clicked() {
-                        state.open = Some(path.clone());
-                    }
+                });
+                ui.add(egui::Label::new(theme::secondary(&detail)).truncate())
+                    .on_hover_text(detail);
+                if response.clicked() {
+                    state.open = Some(path.clone());
                 }
-            });
+            }
+        });
     }
 }
 

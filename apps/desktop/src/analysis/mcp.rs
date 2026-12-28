@@ -2,13 +2,12 @@
 // Melody selection and clip timing adapted from Nota Transcription at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{fs::File, path::Path, sync::Arc, time::Duration};
+use std::{fs::File, path::Path, time::Duration};
 
 use eframe::egui::{self, Context};
-use ndms_analysis::{AnalysisError, Job, Model, Note, Stem, fit_stem};
+use ndms_analysis::{AnalysisError, Job, Model, Note};
 use ndms_mcp::{AnalysisAction, AnalysisKind, HostAction, HostRequest, HostRequestError};
 use ndms_media::{Audio, WavReader};
-use ndms_project::PreparedAudio;
 use ndms_session::{
     AudioAnalysisEdit, AudioClipAnalysis, ProjectSession, SessionNote, warped_audio_length,
 };
@@ -16,6 +15,7 @@ use ndms_transport::TempoMap;
 
 use super::{
     AnalysisPanel, Completed, Task,
+    clip_stems::separate_clip,
     jobs::{self, MAX_SECONDS, Output},
 };
 
@@ -218,7 +218,9 @@ impl AnalysisPanel {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum ClipError {
+    InvalidInput(&'static str),
     Analysis(AnalysisError),
     Request(HostRequestError),
 }
@@ -230,8 +232,17 @@ impl From<AnalysisError> for ClipError {
 }
 
 impl ClipError {
+    pub(super) fn analysis(self) -> AnalysisError {
+        match self {
+            Self::InvalidInput(error) => AnalysisError::Audio(error),
+            Self::Analysis(error) => error,
+            Self::Request(_) => AnalysisError::Audio("could not read the project audio clip"),
+        }
+    }
+
     fn receipt(self) -> HostRequestError {
         match self {
+            Self::InvalidInput(_) => HostRequestError::Unavailable,
             Self::Analysis(AnalysisError::Cancelled) => HostRequestError::Disconnected,
             Self::Analysis(_) => HostRequestError::Failed,
             Self::Request(error) => error,
@@ -245,42 +256,24 @@ fn analyze_clip(
     folder: &Path,
     job: &mut Job<'_>,
 ) -> Result<AudioAnalysisEdit, ClipError> {
-    let fail = |_| ClipError::Request(HostRequestError::Failed);
-    let (audio, offset, beats) = read_clip(&source, kind, job)?;
-    match jobs::run_model(model_for(kind), &audio, folder, job)? {
-        Output::Midi(notes) => {
-            let seconds = audio.frames.len() as f64 / f64::from(audio.sample_rate);
-            let notes = clip_notes(notes, kind, seconds, beats, job)?;
-            if notes.is_empty() {
-                return Err(ClipError::Request(HostRequestError::NoAnalysisNotes));
-            }
-            source.prepare_midi(beats, notes).map_err(fail)
-        }
-        Output::Stems(stems) => {
-            drop(audio);
-            let mut assets = Vec::with_capacity(Stem::ALL.len());
-            for stem in Stem::ALL {
-                let audio = fit_stem(&stems, stem, job.cancellation)
-                    .map_err(|_| ClipError::Request(HostRequestError::Failed))?;
-                assets.push(
-                    PreparedAudio::stage(Arc::new(audio), 2)
-                        .map_err(|_| ClipError::Request(HostRequestError::Failed))?,
-                );
-            }
-            job.cancellation.check()?;
-            source
-                .prepare_stems(assets.try_into().expect("four separated stems"), offset)
-                .map_err(fail)
-        }
-        Output::Matches { .. } => unreachable!("only pinned model inference is available"),
+    if kind == AnalysisKind::Stems {
+        return separate_clip(source, folder, job);
     }
+    let (audio, beats) = read_clip(&source, job)?;
+    let Output::Midi(notes) = jobs::run_model(Model::BasicPitch, &audio, folder, job)? else {
+        unreachable!("Basic Pitch returns MIDI notes");
+    };
+    let seconds = audio.frames.len() as f64 / f64::from(audio.sample_rate);
+    let notes = clip_notes(notes, kind, seconds, beats, job)?;
+    if notes.is_empty() {
+        return Err(ClipError::Request(HostRequestError::NoAnalysisNotes));
+    }
+    source
+        .prepare_midi(beats, notes)
+        .map_err(|_| ClipError::Request(HostRequestError::Failed))
 }
 
-fn read_clip(
-    source: &AudioClipAnalysis,
-    kind: AnalysisKind,
-    job: &mut Job<'_>,
-) -> Result<(Audio, f64, f64), ClipError> {
+fn read_clip(source: &AudioClipAnalysis, job: &mut Job<'_>) -> Result<(Audio, f64), ClipError> {
     let unavailable = || ClipError::Request(HostRequestError::Unavailable);
     let mut reader = open_clip_audio(source, job)?;
     let rate = reader.sample_rate();
@@ -298,27 +291,11 @@ fn read_clip(
             .len()
             .min(start.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)))
     };
-    let warped = clip["warpEnabled"].as_i64().unwrap_or(0) != 0;
-    let (from, to) = match (kind, warped) {
-        (AnalysisKind::Stems, true) => (0, reader.len()),
-        (AnalysisKind::Stems, false) => {
-            let margin = rate as usize;
-            (
-                start.saturating_sub(margin),
-                end.saturating_add(margin).min(reader.len()),
-            )
-        }
-        _ => (start, end),
-    };
-    if end == start
-        || end - start > MAX_SECONDS as usize * rate as usize
-        || to - from > (MAX_SECONDS as usize + 2) * rate as usize
-        || kind == AnalysisKind::Stems && to - from < rate as usize / 10
-    {
+    if end == start || end - start > MAX_SECONDS as usize * rate as usize {
         return Err(unavailable());
     }
-    let audio = read_clip_frames(&mut reader, from..to, job)?;
-    let beats = if warped {
+    let audio = read_clip_frames(&mut reader, start..end, job)?;
+    let beats = if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
         warped_audio_length(clip, Some(reader.len() as u64)).map_err(|_| unavailable())?
     } else {
         let tempo =
@@ -328,7 +305,7 @@ fn read_clip(
         let seconds = (end - start) as f64 / (f64::from(rate) * (pitch / 12.0).exp2());
         tempo.beat_at_seconds(tempo.seconds_at(beat) + seconds) - beat
     };
-    Ok((audio, offset - from as f64, beats))
+    Ok((audio, beats))
 }
 
 pub(super) fn open_clip_audio(

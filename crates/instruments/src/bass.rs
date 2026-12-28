@@ -12,7 +12,8 @@ use crate::dsp::{
     exp2_fast, glide, note_frequency, phase_wrap, pitch_ratio, poly_blep, sin_phase_fast, steps,
     subtractive_env, tanh_precise, velocity, voice_slot, xorshift32,
 };
-use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
+use crate::scope::IDLE_ENVELOPE_PAIR;
+use crate::{InstrumentError, Parameter, Registration, SynthScope, VoiceEngine, decode_params};
 
 macro_rules! declare_parameters {
     ($($name:ident $id:literal $default:expr, $units:literal;)*) => {
@@ -108,6 +109,8 @@ pub(crate) struct Bass {
     filter: Adsr,
     last_pitch: f64,
     voices: [Voice; VOICES],
+    last_voice: Option<usize>,
+    envelope_trace: [f32; 4],
     held: Held<32>,
     sustain: Sustain,
     mod_wheel: f32,
@@ -148,6 +151,8 @@ impl Bass {
             sample_rate,
             parameters,
             voices: [Voice::default(); VOICES],
+            last_voice: None,
+            envelope_trace: IDLE_ENVELOPE_PAIR,
             held: Held::default(),
             sustain: crate::dsp::Sustain::default(),
             last_pitch: 0.0,
@@ -199,6 +204,7 @@ impl Bass {
         voice.target = target;
         voice.key_octave = (f64::from(key.pitch) - 60.0) / 12.0;
         if !legato {
+            self.last_voice = Some(index);
             voice.velocity = vel;
             voice.amp.start();
             voice.filter.start();
@@ -231,6 +237,10 @@ impl Bass {
 }
 
 impl VoiceEngine for Bass {
+    fn synth_scope(&self) -> Option<SynthScope> {
+        Some(SynthScope::EnvelopePair(self.envelope_trace))
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         let key = |id, pitch| Key {
             id,
@@ -285,6 +295,8 @@ impl VoiceEngine for Bass {
 
     fn release_for_playback_seek(&mut self) {
         self.voices.fill(Voice::default());
+        self.last_voice = None;
+        self.envelope_trace = IDLE_ENVELOPE_PAIR;
         self.held = Held::default();
         self.sustain = Sustain::default();
     }
@@ -368,11 +380,11 @@ impl VoiceEngine for Bass {
                 if voice.amp.stage == Stage::Off {
                     continue;
                 }
-                voice.amp.tick(&self.amp);
+                voice.amp.tick_tracked(&self.amp);
                 if voice.amp.stage == Stage::Off {
                     continue;
                 }
-                voice.filter.tick(&self.filter);
+                voice.filter.tick_tracked(&self.filter);
                 voice.pitch += (voice.target - voice.pitch) * glide;
                 let base = voice.pitch * pitch_mod * inv_rate;
 
@@ -428,6 +440,15 @@ impl VoiceEngine for Bass {
             frame[0] += signal * pan[0];
             frame[1] += signal * pan[1];
         }
+        self.envelope_trace = self
+            .last_voice
+            .map(|index| &mut self.voices[index])
+            .filter(|voice| voice.amp.stage != Stage::Off)
+            .map_or(IDLE_ENVELOPE_PAIR, |voice| {
+                let [amp_stage, amp_progress] = voice.amp.trace(self.amp.sustain);
+                let [filter_stage, filter_progress] = voice.filter.trace(self.filter.sustain);
+                [amp_stage, amp_progress, filter_stage, filter_progress]
+            });
     }
 }
 

@@ -4,6 +4,8 @@ use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod gamepad;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod hosted;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mapping;
@@ -16,6 +18,12 @@ mod controller;
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod profiles;
+
+#[derive(Default)]
+pub(crate) struct GamepadActivity {
+    pub buttons: std::collections::BTreeMap<(ndms_io::gamepad::PadId, i32), String>,
+    pub axes: std::collections::BTreeMap<ndms_io::gamepad::PadId, String>,
+}
 
 #[derive(Default)]
 pub struct Monitor {
@@ -139,6 +147,65 @@ impl Monitor {
     pub(crate) fn prepare_hosted_card(&self, _ctx: &Context, _session: Option<&ProjectSession>) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         hosted::prepare_card(_ctx, self.controller.card_controls(_session));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn map_gamepads(
+        &mut self,
+        ctx: &Context,
+        poll: &ndms_io::gamepad::Poll,
+        session: Option<&ProjectSession>,
+        selected: Option<TrackId>,
+        (editing, receiving): (bool, bool),
+        editor: &mut crate::devices_editor::DeviceEditor,
+    ) -> (GamepadActivity, Vec<Command>) {
+        if poll.devices.is_empty() && poll.events.is_empty() && !self.controller.has_gamepad_state()
+        {
+            return (GamepadActivity::default(), Vec::new());
+        }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        let surface = session.and_then(|session| editor.hosted_midi_surface(session));
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        let surface: Option<hosted::Surface<'_>> = None;
+        let (activity, mut edits) = self.controller.gamepad_frame(
+            poll,
+            gamepad::Routing {
+                session,
+                selected,
+                surface: surface.as_ref(),
+                editing,
+                receiving,
+            },
+        );
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if !edits.hosted.is_empty()
+            && let Some(session) = session
+        {
+            editor.stage_hosted_midi(
+                ctx,
+                session,
+                std::mem::take(&mut edits.hosted).into_values().collect(),
+            );
+        }
+        (activity, edits.commands())
     }
 
     pub(crate) fn poll_hosted(

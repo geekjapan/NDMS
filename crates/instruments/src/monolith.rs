@@ -13,7 +13,8 @@ use crate::dsp::{
     Adsr, Envelope, Stage, exp_map, note_frequency, phase_wrap, pitch_ratio, poly_blep, rate,
     steps, velocity, wheel, xorshift32,
 };
-use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
+use crate::scope::IDLE_ENVELOPE_PAIR;
+use crate::{InstrumentError, Parameter, Registration, SynthScope, VoiceEngine, decode_params};
 
 const UNISON: usize = 7;
 const MIX_PAN_SCALE: f32 = 70_711.0 / 100_000.0;
@@ -210,6 +211,7 @@ pub(crate) struct Monolith {
     amp: Adsr,
     filter: Adsr,
     voice: Voice,
+    envelope_trace: [f32; 4],
     bend: f32,
     mod_wheel: f32,
 }
@@ -223,6 +225,7 @@ impl Monolith {
         self.voice.filter = Envelope::default();
         self.voice.pedal_channels = 0;
         self.voice.deferred.fill(false);
+        self.envelope_trace = IDLE_ENVELOPE_PAIR;
     }
 
     pub(crate) fn prepare(
@@ -278,6 +281,7 @@ impl Monolith {
             bend: params.bend,
             mod_wheel: params.modwheel,
             voice: Voice::default(),
+            envelope_trace: IDLE_ENVELOPE_PAIR,
             params,
             sample_rate,
         })
@@ -348,6 +352,10 @@ impl Monolith {
 }
 
 impl VoiceEngine for Monolith {
+    fn synth_scope(&self) -> Option<SynthScope> {
+        Some(SynthScope::EnvelopePair(self.envelope_trace))
+    }
+
     fn needs_stopped_idle_render(&self) -> bool {
         !self.voice.asleep
     }
@@ -459,8 +467,8 @@ impl VoiceEngine for Monolith {
         let drift_depth = f64::from(p.drift) * 0.012;
 
         for frame in output {
-            v.amp.tick(&self.amp);
-            v.filter.tick(&self.filter);
+            v.amp.tick_tracked(&self.amp);
+            v.filter.tick_tracked(&self.filter);
             v.drift_phase += 0.7 / sr;
             if v.drift_phase >= 1.0 {
                 v.drift_phase -= 1.0;
@@ -542,6 +550,9 @@ impl VoiceEngine for Monolith {
         }
         // The native zero-hangover gate freezes the ladder control clock on silence.
         v.asleep = v.amp.stage == Stage::Off && v.held_count == 0;
+        let [filter_stage, filter_progress] = v.filter.trace(self.filter.sustain);
+        let [amp_stage, amp_progress] = v.amp.trace(self.amp.sustain);
+        self.envelope_trace = [filter_stage, filter_progress, amp_stage, amp_progress];
     }
 
     fn release_for_playback_seek(&mut self) {
@@ -551,6 +562,7 @@ impl VoiceEngine for Monolith {
 
     fn reset(&mut self) {
         self.voice = Voice::default();
+        self.envelope_trace = IDLE_ENVELOPE_PAIR;
         self.bend = self.params.bend;
         self.mod_wheel = self.params.modwheel;
     }

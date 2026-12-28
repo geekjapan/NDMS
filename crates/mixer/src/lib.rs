@@ -459,8 +459,9 @@ impl Mixer {
                     ..
                 } = &mut rest[0];
                 let buffer = &mut buffer[..block.len()];
-                buffer.fill([0.0; 2]);
+                let mut consumed = 0;
                 if let graph::Operation::Source(Some(track), _) = operation {
+                    buffer.fill([0.0; 2]);
                     let input = key
                         .as_mut()
                         .map(|key| key.instrument_key(ready, block.len(), history_offset));
@@ -492,8 +493,14 @@ impl Mixer {
                             *frame = own_delay.push(*frame);
                         }
                     }
+                } else if let Some(first) = inputs.first()
+                    && first.initialize_unity(&ready[first.from].buffer[..block.len()], buffer)
+                {
+                    consumed = 1;
+                } else {
+                    buffer.fill([0.0; 2]);
                 }
-                for input in inputs {
+                for input in &mut inputs[consumed..] {
                     input.add(&ready[input.from].buffer[..block.len()], buffer);
                 }
                 if let Some(aux) = aux {

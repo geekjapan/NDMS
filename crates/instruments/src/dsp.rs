@@ -135,6 +135,42 @@ impl Envelope {
     }
 
     pub fn tick(&mut self, params: &Adsr) {
+        self.advance::<false>(params);
+    }
+
+    pub(crate) fn tick_tracked(&mut self, params: &Adsr) {
+        self.advance::<true>(params);
+    }
+
+    pub(crate) fn trace(&mut self, sustain: f32) -> [f32; 2] {
+        if self.stage == Stage::Off {
+            return [4.0, 0.0];
+        }
+        if self.stage != self.previous {
+            // Nota samples the origin at the first publication of an all-straight stage.
+            self.previous = self.stage;
+            self.from = self.level;
+            self.progress = -1.0;
+        }
+        let progress = if self.progress >= 0.0 {
+            self.progress
+        } else {
+            let (done, span) = match self.stage {
+                Stage::Attack => (self.level - self.from, 1.0 - self.from),
+                Stage::Decay => (self.from - self.level, self.from - sustain),
+                Stage::Release => (self.from - self.level, self.from),
+                Stage::Sustain | Stage::Off => return [self.stage as u8 as f32, 0.0],
+            };
+            if span > 1e-6 {
+                (done / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        [self.stage as u8 as f32, progress]
+    }
+
+    fn advance<const TRACK: bool>(&mut self, params: &Adsr) {
         let (target, rate, bend, next) = match self.stage {
             Stage::Attack => (1.0, params.attack, params.bends[0], Stage::Decay),
             Stage::Decay => (
@@ -147,13 +183,18 @@ impl Envelope {
             Stage::Off | Stage::Sustain => return,
         };
         if bend == 0.0 {
+            if TRACK && self.stage != self.previous && params.bends != [0.0; 3] {
+                self.previous = self.stage;
+                self.from = self.level;
+                self.progress = -1.0;
+            }
             self.level += rate;
             if (rate > 0.0 && self.level >= target) || (rate < 0.0 && self.level <= target) {
                 self.level = target;
                 self.stage = next;
             }
         } else {
-            if self.stage != self.previous {
+            if self.stage != self.previous || (TRACK && self.progress < 0.0) {
                 self.previous = self.stage;
                 self.progress = 0.0;
                 self.from = self.level;

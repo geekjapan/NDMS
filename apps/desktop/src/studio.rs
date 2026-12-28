@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::arrangement::add_track::{AddTrack, TrackMenu};
 use crate::settings::{Language, SessionGridOrientation};
 use crate::song::array;
+use crate::workspace_ui::dock::TrackHeadersSide;
 
 mod authoring;
 mod cv;
@@ -14,6 +15,13 @@ mod launcher;
 mod routing;
 
 const MAX_SCENES: usize = 65_536;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionLayout {
+    pub(crate) orientation: SessionGridOrientation,
+    pub(crate) inspector: bool,
+    pub(crate) track_headers: TrackHeadersSide,
+}
 
 #[derive(Default)]
 pub(crate) struct StudioState {
@@ -31,6 +39,7 @@ pub(crate) struct StudioInput {
     pub(crate) select_track: Option<TrackId>,
     pub(crate) add_track: Option<AddTrack>,
     pub(crate) playback: Option<StudioPlayback>,
+    pub(crate) clip_location: Option<crate::file_reveal::ClipLocation>,
     pub(crate) record_slot: Option<(TrackId, usize)>,
     pub(crate) stop_slot_recording: bool,
     pub(crate) open_session_recording: bool,
@@ -150,7 +159,7 @@ impl StudioState {
         session: &ProjectSession,
         runtime: &StudioRuntime,
         track_menu: TrackMenu<'_>,
-        layout: (SessionGridOrientation, bool),
+        layout: SessionLayout,
         cue_output: &crate::mixer::CueOutput,
     ) -> StudioInput {
         let language = track_menu.language;
@@ -179,7 +188,7 @@ impl StudioState {
                 grid.show(
                     ui,
                     runtime,
-                    (stamp, &mut self.held),
+                    (session, &mut self.held),
                     &mut edit,
                     track_menu,
                     (

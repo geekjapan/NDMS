@@ -148,6 +148,53 @@ fn pinned_synth_attack_release_and_legacy_state() {
 }
 
 #[test]
+fn synth_unison_spread_preserves_mono_and_stereo_filtering() {
+    let document = ProjectDocument::new();
+    let events = [
+        note_on(7, 1, 57, 91),
+        note_on(13, 2, 69, 100),
+        event(
+            31,
+            MidiEventKind::Expression {
+                note_id: 1,
+                pitch: 57,
+                dimension: ExpressionDimension::Timbre,
+                value: 0.8,
+            },
+        ),
+        note_off(417, 2, 69),
+        note_off(509, 1, 57),
+    ];
+    let mut rendered = [[[0.0; 2]; 1024]; 3];
+    for (spread, output) in [0.0, f32::EPSILON, 1.0].into_iter().zip(&mut rendered) {
+        let mut state = SYNTH_STATE.to_vec();
+        for (id, value) in [("unison", 1.0), ("spread", spread), ("filenv", 0.7)] {
+            let index = REGISTRATIONS[0]
+                .parameters
+                .iter()
+                .position(|parameter| parameter.id == id)
+                .unwrap();
+            state = ndms_instruments::with_parameter_value(0, Some(&state), index, value).unwrap();
+        }
+        let mut synth =
+            Instrument::prepare_with_state(&document, &json!({"kind": 0}), Some(&state), RATE)
+                .unwrap();
+        COUNTS.with(|counts| counts.set(Some((0, 0))));
+        synth.process(output, &events);
+        assert_eq!(COUNTS.with(|counts| counts.replace(None)), Some((0, 0)));
+    }
+    let [mono, narrow, wide] = rendered;
+    assert!(mono.iter().any(|frame| frame[0].abs() > 1e-3));
+    assert!(wide.iter().any(|frame| (frame[0] - frame[1]).abs() > 1e-3));
+    for (mono, narrow) in mono.into_iter().zip(narrow) {
+        assert_eq!(mono[0], mono[1]);
+        for (mono, narrow) in mono.into_iter().zip(narrow) {
+            assert!((mono - narrow).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
 fn pinned_sampler_trim_and_legacy_params_without_state() {
     let temp = tempfile::tempdir().unwrap();
     for (version, instrument) in [
