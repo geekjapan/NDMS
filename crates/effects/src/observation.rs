@@ -22,6 +22,11 @@ pub enum ScopeLayout {
     /// Readback for the Rust device editor. The public C scope remains empty.
     Desktop(usize),
     Truncated(usize),
+    /// A legacy public prefix followed by editor-only readback.
+    DesktopTail {
+        size: usize,
+        public: usize,
+    },
     TruncatedWithMinimum {
         size: usize,
         minimum: usize,
@@ -42,7 +47,7 @@ impl ScopeLayout {
         match self {
             Self::GainOnly | Self::Deferred => 0,
             Self::Fixed(size) | Self::Desktop(size) | Self::Truncated(size) => size,
-            Self::TruncatedWithMinimum { size, .. } => size,
+            Self::TruncatedWithMinimum { size, .. } | Self::DesktopTail { size, .. } => size,
             Self::Sections(sizes) => sizes.last().copied().unwrap_or_default(),
             Self::History { header, .. } | Self::CompleteHistory { header, .. } => header,
         }
@@ -51,6 +56,7 @@ impl ScopeLayout {
     fn readable(self, max: usize) -> usize {
         match self {
             Self::Truncated(size) => size.min(max),
+            Self::DesktopTail { public, .. } => public.min(max),
             Self::TruncatedWithMinimum { size, minimum } if max >= minimum => size.min(max),
             Self::History { header, .. } => header.min(max),
             Self::CompleteHistory { header, .. } if header <= max => header,
@@ -258,6 +264,7 @@ impl EffectObserver {
         }
         let count = match shared.layout {
             ScopeLayout::Desktop(size) if desktop && size <= output.len() => size,
+            ScopeLayout::DesktopTail { size, .. } if desktop && size <= output.len() => size,
             layout => layout.readable(output.len()),
         };
         if count == 0 {

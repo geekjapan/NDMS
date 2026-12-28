@@ -1289,3 +1289,181 @@ fn rack_child_header_drag_and_device_clipboard_follow_the_selected_surface() {
         3
     );
 }
+
+#[test]
+fn f1647_rack_plugin_submenu_places_a_bypassed_effect_without_a_host() {
+    use crate::browser::device_drop::Request;
+    use crate::settings::plugin_visibility::Visibility;
+    use ndms_plugins::{PluginDescriptor, PluginId};
+
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(
+                json!({"formatVersion":39, "tracks":[{"type":0,"devices":[{"builtinKind":5}]}]}),
+            )
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::AddChain {
+                instrument_kind: None,
+            }),
+            edit(RackEdit::AddChain {
+                instrument_kind: None,
+            }),
+            edit(RackEdit::AddChild {
+                chain: 1,
+                kind: DeviceKind::Audio,
+                builtin_kind: 4,
+            }),
+        ],
+    );
+    let initial = session.rack_state(rack).unwrap();
+
+    let plugin = PluginId::Vst3([23; 16]);
+    let hidden = PluginId::Vst2(123);
+    let catalog = [
+        (plugin, "Fixture Effect", false),
+        (hidden, "Hidden Effect", false),
+        (PluginId::Vst3([24; 16]), "Fixture Instrument", true),
+    ]
+    .map(|(id, name, instrument)| PluginDescriptor {
+        id,
+        name: name.into(),
+        instrument,
+        vendor: None,
+        category: None,
+        version: 1,
+    });
+    let visibility: Visibility =
+        serde_json::from_value(json!({"disabled":[hidden.to_string()]})).unwrap();
+    let ctx = test_context();
+    let mut inspector = RackInspector::default();
+    let mut paint = |session: &ProjectSession, plugins: &[PluginDescriptor], events| {
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+        let node = &tracks[0];
+        let card = Card {
+            id: rack,
+            stage: DeviceKind::Audio,
+            slot: 0,
+            value: &node["devices"][0],
+        };
+        let stamp = session.stamp();
+        inspector.loaded = Some((
+            CacheKey {
+                stamp,
+                device: rack,
+            },
+            Ok(RackDetails::from_state(&session.rack_state(rack).unwrap())),
+        ));
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(740.0, 620.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::right("f1647-rack")
+                    .exact_width(248.0)
+                    .show(ctx, |ui| {
+                        let mut commands = Vec::new();
+                        inspector.show(
+                            ui,
+                            Chain {
+                                session,
+                                track,
+                                tracks,
+                                node,
+                                len: 1,
+                                language: Default::default(),
+                            },
+                            card,
+                            &mut commands,
+                            RackSurface {
+                                dock: None,
+                                meters: None,
+                                drum_audition: false,
+                                plugins,
+                                plugin_visibility: &visibility,
+                            },
+                        );
+                        assert!(commands.is_empty());
+                    });
+            },
+        )
+        .shapes
+    };
+    let clicks = |at| {
+        vec![
+            egui::Event::PointerMoved(at),
+            pointer_button(at, true),
+            pointer_button(at, false),
+        ]
+    };
+    let shapes = paint(&session, &[], vec![]);
+    let chain = text_position(&shapes, "Chain 2");
+    paint(&session, &[], clicks(chain));
+    let shapes = paint(&session, &[], vec![]);
+    let add = text_position(&shapes, "Add chain audio effect");
+    paint(&session, &[], clicks(add));
+    let shapes = paint(&session, &[], vec![]);
+    let menu = text_position(&shapes, "Plug-ins");
+    paint(&session, &[], vec![egui::Event::PointerMoved(menu)]);
+    let shapes = paint(&session, &[], vec![]);
+    assert!(find_text_position(&shapes, "No approved effect plug-ins available.").is_some());
+    assert!(Request::take(&ctx).is_none());
+
+    let shapes = paint(&session, &catalog, vec![]);
+    let effect = text_position(&shapes, "Fixture Effect (VST3)");
+    assert!(find_text_position(&shapes, "Hidden Effect (VST2)").is_none());
+    assert!(find_text_position(&shapes, "Fixture Instrument (VST3)").is_none());
+    paint(&session, &catalog, clicks(effect));
+    let request = Request::take(&ctx).expect("plug-in menu queues a checked placement");
+    assert_eq!(request.plugin(), Some(plugin));
+    let plan = request.plan(&session).unwrap();
+    apply(&mut session, &plan.commands);
+
+    let edited = session.rack_state(rack).unwrap();
+    assert_eq!(edited.chains[0], initial.chains[0]);
+    assert_eq!(edited.chains[1].effects[..1], initial.chains[1].effects);
+    let child = &edited.chains[1].effects[1];
+    assert_eq!(child.kind, -1);
+    assert_eq!(child.plugin_id, plugin.to_string());
+    assert!(child.bypassed);
+    assert!(request.plan(&session).is_err());
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply_manual(
+                stamp,
+                &[edit(RackEdit::SetChildBypass {
+                    chain: 1,
+                    kind: DeviceKind::Audio,
+                    slot: 1,
+                    bypassed: false,
+                })]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+
+    session.undo(stamp).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), initial);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), edited);
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("hosted-effect.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let rack = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(rack).unwrap(), edited);
+}

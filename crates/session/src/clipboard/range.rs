@@ -119,7 +119,12 @@ impl ProjectSession {
                 let rounding = media.arrangement_rounding_seconds(&piece, &span, from, to);
                 let automation =
                     capture_automation(manifest, &self.current.ids.0, track, from, to, rounding)?;
-                let pos = ClipPosition { track, kind, index };
+                let pos = ClipPosition {
+                    track,
+                    kind,
+                    index,
+                    session: false,
+                };
                 saved.push(self.capture_clip(pos, &piece, Some(automation))?);
             }
         }

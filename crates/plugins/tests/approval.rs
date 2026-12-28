@@ -227,3 +227,27 @@ fn snapshot_preserves_macos_quarantine_metadata() {
     let read = rustix::fs::fgetxattr(&snapshot, "com.apple.quarantine", &mut data[..]).unwrap();
     assert_eq!(&data[..read], flag);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_native_bundles_reject_cross_format_and_withdraw_changed_source_approval() {
+    let scratch = tempfile::tempdir().unwrap();
+    for (format, wrong_format, extension) in [
+        (BinaryFormat::Au, BinaryFormat::Vst2, "component"),
+        (BinaryFormat::Vst2, BinaryFormat::Au, "vst"),
+    ] {
+        let bundle = scratch.path().join("Fixture").with_extension(extension);
+        let executable = bundle.join("Contents/MacOS/Instrument");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"synthetic binary").unwrap();
+        assert!(StagedBinary::stage(wrong_format, &bundle).is_err());
+        let approval = StagedBinary::stage(format, &bundle).unwrap().approve();
+        let approved_path = approval.validate_for_launch().unwrap().to_owned();
+        assert_eq!(
+            fs::read(approved_path.join("Contents/MacOS/Instrument")).unwrap(),
+            b"synthetic binary"
+        );
+        fs::write(&executable, b"modified binary").unwrap();
+        assert!(approval.validate_for_launch().is_err());
+    }
+}

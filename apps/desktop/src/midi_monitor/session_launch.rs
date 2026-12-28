@@ -410,7 +410,7 @@ mod tests {
         let (commands, _, launches, _) = controller.poll_with_hosted(
             context,
             (Some(session), None),
-            enabled,
+            (enabled, false),
             (None, None),
             &mut |_, _, _, _| {},
             Some(recording.as_slice()),
@@ -761,7 +761,7 @@ mod tests {
                     &gamepad.poll(),
                     app.workspace.as_ref().map(|ws| &ws.session),
                     None,
-                    (true, receiving, &[]),
+                    (true, false, receiving, &[]),
                     &mut app.device_editor,
                 );
                 assert!(commands.is_empty());
@@ -907,6 +907,7 @@ mod tests {
                     selected: None,
                     surface: None,
                     editing,
+                    writing_parameters: false,
                     receiving: true,
                 },
                 recording.as_slice(),

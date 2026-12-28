@@ -809,13 +809,18 @@ pub(super) fn supported(card: Card<'_>) -> bool {
 
 pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
     let plugin: PluginId = card.value["pluginId"].as_str()?.parse().ok()?;
-    if !cfg!(target_os = "macos") && plugin.binary_format().is_none() {
+    if !cfg!(target_os = "macos")
+        && matches!(
+            plugin.binary_format(),
+            None | Some(ndms_plugins::BinaryFormat::Au)
+        )
+    {
         return None;
     }
     match card.stage {
         DeviceKind::Audio if card.value["builtinKind"].as_i64() == Some(-1) => Some(plugin),
         DeviceKind::Instrument
-            if card.value["kind"].as_i64() == Some(-1) && matches!(plugin, PluginId::Vst3(_)) =>
+            if card.value["kind"].as_i64() == Some(-1) && plugin.binary_format().is_some() =>
         {
             Some(plugin)
         }

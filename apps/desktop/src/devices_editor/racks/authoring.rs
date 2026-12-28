@@ -7,6 +7,7 @@ use ndms_racks::{Chain, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
+use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
 use super::super::{Card, array, available_devices, device_name, sidechain};
@@ -85,6 +86,8 @@ pub(super) struct RackEditor<'a> {
     outer_chain: Option<usize>,
     drum_audition: bool,
     meters: Option<&'a crate::playback::DeviceMeters>,
+    plugins: &'a [ndms_plugins::PluginDescriptor],
+    plugin_visibility: &'a Visibility,
     stamp: Stamp,
     track: TrackId,
     commands: &'a mut Vec<Command>,
@@ -146,6 +149,8 @@ impl<'a> RackEditor<'a> {
             outer_chain: None,
             drum_audition: surface.drum_audition,
             meters: surface.meters,
+            plugins: surface.plugins,
+            plugin_visibility: surface.plugin_visibility,
             stamp: session.stamp(),
             track,
             commands,
@@ -161,6 +166,8 @@ impl<'a> RackEditor<'a> {
             outer_chain: Some(outer_chain),
             drum_audition: false,
             meters: self.meters,
+            plugins: &[],
+            plugin_visibility: self.plugin_visibility,
             stamp: self.stamp,
             track: self.track,
             commands: self.commands,
@@ -557,6 +564,7 @@ impl ChainControls {
                             && !matches!(code, 1 | 3 | 20)
                             && (code != 4 || kind == RackKind::Instrument)
                     },
+                    |_| {},
                 )
             {
                 let set = RackEdit::SetChainInstrument {
@@ -579,10 +587,17 @@ impl ChainControls {
                 );
             }
             if kind == RackKind::Midi || (kind == RackKind::Instrument && chain < 16) {
-                add_effect(ui, edit, chain, DeviceKind::Midi, self.midi_count);
+                add_effect(ui, edit, chain, DeviceKind::Midi, self.midi_count, false);
             }
             if kind != RackKind::Midi {
-                add_effect(ui, edit, chain, DeviceKind::Audio, self.audio_count);
+                add_effect(
+                    ui,
+                    edit,
+                    chain,
+                    DeviceKind::Audio,
+                    self.audio_count,
+                    kind == RackKind::Audio,
+                );
             }
         });
     }
@@ -770,18 +785,29 @@ fn add_effect(
     chain: usize,
     kind: DeviceKind,
     count: usize,
+    show_plugins: bool,
 ) {
     let label = if kind == DeviceKind::Midi {
         "Add chain MIDI effect"
     } else {
         "Add chain audio effect"
     };
-    if let Some(builtin_kind) = device_menu(ui, label, kind, count < CHILD_LIMIT, |code| match kind
-    {
-        DeviceKind::Audio => !matches!(code, 5 | 28),
-        DeviceKind::Midi => !matches!(code, 6 | 7),
-        DeviceKind::Instrument => false,
-    }) {
+    if let Some(builtin_kind) = device_menu(
+        ui,
+        label,
+        kind,
+        count < CHILD_LIMIT,
+        |code| match kind {
+            DeviceKind::Audio => !matches!(code, 5 | 28),
+            DeviceKind::Midi => !matches!(code, 6 | 7),
+            DeviceKind::Instrument => false,
+        },
+        |ui| {
+            if show_plugins {
+                rack_plugin_menu(ui, edit, chain);
+            }
+        },
+    ) {
         edit.apply(RackEdit::AddChild {
             chain,
             kind,
@@ -790,16 +816,62 @@ fn add_effect(
     }
 }
 
+fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, chain: usize) {
+    ui.separator();
+    ui.menu_button("Plug-ins", |ui| {
+        let mut plugins: Vec<_> = edit
+            .plugins
+            .iter()
+            .filter(|plugin| !plugin.instrument && edit.plugin_visibility.enabled(plugin.id))
+            .collect();
+        plugins.sort_by(|left, right| left.name.cmp(&right.name));
+        if plugins.is_empty() {
+            ui.label("No approved effect plug-ins available.");
+            return;
+        }
+        ui.label("Rack plug-ins are added bypassed.");
+        egui::ScrollArea::vertical()
+            .max_height(240.0)
+            .show(ui, |ui| {
+                for plugin in plugins {
+                    let label = format!("{} ({})", plugin.name, Format::of(plugin.id).label());
+                    if ui.push_id(plugin.id, |ui| ui.button(label)).inner.clicked() {
+                        device_drop::Source::Plugin(
+                            DeviceKind::Audio,
+                            plugin.id,
+                            plugin.name.clone(),
+                        )
+                        .queue(
+                            ui.ctx(),
+                            edit.stamp,
+                            device_drop::Target::Rack {
+                                track: edit.track,
+                                rack: RackTarget {
+                                    device: edit.rack,
+                                    outer_chain: None,
+                                    kind: RackKind::Audio,
+                                    placement: RackPlacement::Chain(chain),
+                                },
+                            },
+                        );
+                        ui.close();
+                    }
+                }
+            });
+    });
+}
+
 fn device_menu(
     ui: &mut Ui,
     label: &str,
     kind: DeviceKind,
     enabled: bool,
     accept: impl Fn(i32) -> bool,
+    tail: impl FnOnce(&mut Ui),
 ) -> Option<i32> {
     ui.add_enabled_ui(enabled, |ui| {
         ui.menu_button(label, |ui| {
-            egui::ScrollArea::vertical()
+            let selected = egui::ScrollArea::vertical()
                 .max_height(240.0)
                 .show(ui, |ui| {
                     for (code, slug) in available_devices(kind) {
@@ -810,7 +882,9 @@ fn device_menu(
                     }
                     None
                 })
-                .inner
+                .inner;
+            tail(ui);
+            selected
         })
         .inner
         .flatten()

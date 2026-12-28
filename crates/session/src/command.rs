@@ -611,6 +611,13 @@ pub enum Command {
         scene: usize,
         notes: Vec<SessionNote>,
     },
+    #[serde(skip)]
+    EditSessionClip {
+        track: TrackId,
+        scene: usize,
+        clip: ClipId,
+        edits: Vec<Command>,
+    },
     ClearSessionSlot {
         track: TrackId,
         scene: usize,
@@ -1132,6 +1139,11 @@ pub enum Command {
         expected: crate::AutomationLaneKey,
         action: crate::BuiltinAutomationEdit,
     },
+    /// Hand back supported built-in automation without writing a project document edit.
+    ReenableBuiltinAutomation {
+        track: Option<TrackId>,
+        index: Option<usize>,
+    },
     RemoveAutomationLane {
         track: Option<TrackId>,
         index: usize,
@@ -1222,6 +1234,12 @@ pub enum Command {
         edit: crate::RackEdit,
     },
     #[serde(skip)]
+    AddPreparedSessionAudio {
+        track: TrackId,
+        scene: usize,
+        sample: crate::session_slots::PreparedSessionAudio,
+    },
+    #[serde(skip)]
     CreateHostedInstrumentTrack {
         name: String,
         plugin_id: ndms_plugins::PluginId,
@@ -1242,6 +1260,11 @@ pub enum Command {
         index: Option<usize>,
         plugin_id: ndms_plugins::PluginId,
         name: String,
+    },
+    #[serde(skip)]
+    EditTrackBounce {
+        track: TrackId,
+        edit: crate::live_freeze::Edit,
     },
     #[serde(skip)]
     SetTrackFreeze {
@@ -1282,6 +1305,20 @@ impl Command {
         Self::LoadInstrumentSample {
             track,
             sample: InstrumentSample::new(kind, asset, root, name),
+        }
+    }
+
+    /// Add owner-approved prepared audio to a vacant Session slot.
+    pub fn add_prepared_session_audio(
+        track: TrackId,
+        scene: usize,
+        asset: PreparedAudio,
+        length_beats: f64,
+    ) -> Self {
+        Self::AddPreparedSessionAudio {
+            track,
+            scene,
+            sample: crate::session_slots::PreparedSessionAudio::new(asset, length_beats),
         }
     }
 

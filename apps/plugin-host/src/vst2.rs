@@ -3,8 +3,9 @@
 use crate::backend::PluginBackend;
 use libloading::Library;
 use ndms_plugins::{
-    AudioBlock, BLOCK_FRAMES, ParameterEvent, ParameterInfo, ParameterTiming, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
+    AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
+    wire::MAX_MIDI_EVENTS,
 };
 use std::{
     cell::{Cell, UnsafeCell},
@@ -15,8 +16,9 @@ use std::{
 };
 use vst::{
     api::{
-        AEffect, DispatcherProc, GetParameterProc, HostCallbackProc, PluginFlags, ProcessLevel,
-        ProcessProc, SetParameterProc, TimeInfo, TimeInfoFlags, consts::VST_MAGIC,
+        AEffect, DispatcherProc, Event, EventType, GetParameterProc, HostCallbackProc,
+        MidiEvent as NativeMidiEvent, PluginFlags, ProcessLevel, ProcessProc, SetParameterProc,
+        TimeInfo, TimeInfoFlags, consts::VST_MAGIC,
     },
     host::OpCode as HostOp,
     plugin::{Category, OpCode},
@@ -103,7 +105,11 @@ extern "C" fn host_callback(
             Ok(HostOp::GetTime) => host.time.get() as isize,
             Ok(HostOp::CanDo) if !data.is_null() => {
                 let capability = unsafe { CStr::from_ptr(data.cast()) };
-                isize::from(capability == c"sendVstTimeInfo")
+                isize::from(
+                    capability == c"sendVstTimeInfo"
+                        || capability == c"sendVstEvents"
+                        || capability == c"sendVstMidiEvent",
+                )
             }
             _ => 0,
         }
@@ -121,6 +127,16 @@ struct Effect {
 
 impl Effect {
     fn load(path: &Path, id: Option<u32>, sample_rate: u32) -> Result<Self, PluginError> {
+        #[cfg(target_os = "macos")]
+        let bundle_executable;
+        #[cfg(target_os = "macos")]
+        let path = if path.is_dir() {
+            let info = crate::mac_bundle::info(path)?;
+            bundle_executable = crate::mac_bundle::executable(path, &info)?;
+            bundle_executable.as_path()
+        } else {
+            path
+        };
         if !path.is_absolute() || !path.is_file() {
             return Err(PluginError::InvalidRequest(
                 "expected an explicit absolute path to a VST2 binary",
@@ -207,8 +223,11 @@ impl Effect {
         } else {
             None
         };
+        let flags = unsafe { addr_of!((*raw).flags).read() };
+        let category = self.category();
         Ok(PluginDescriptor {
-            instrument: false,
+            instrument: PluginFlags::from_bits_truncate(flags).contains(PluginFlags::IS_SYNTH)
+                || category == Some("Synth"),
             id: PluginId::Vst2(id),
             name: if name.is_empty() {
                 format!("VST2 {id:08x}")
@@ -216,7 +235,7 @@ impl Effect {
                 name
             },
             vendor,
-            category: self.category().map(str::to_owned),
+            category: category.map(str::to_owned),
             version: unsafe { addr_of!((*raw).version).read() } as u32,
         })
     }
@@ -399,7 +418,7 @@ impl Vst2Unit {
             transport: None,
             previous_transport: None,
             info: PluginInfo {
-                instrument: false,
+                instrument: descriptor.instrument,
                 descriptor,
                 sample_rate,
                 latency_frames,
@@ -459,6 +478,51 @@ impl Vst2Unit {
         }
     }
 
+    fn send_midi(&self, midi: &[MidiEvent]) {
+        #[repr(C)]
+        struct EventBatch {
+            count: i32,
+            reserved: isize,
+            events: [*mut Event; MAX_MIDI_EVENTS],
+        }
+        let mut batch = EventBatch {
+            count: midi.len() as i32,
+            reserved: 0,
+            events: [ptr::null_mut(); MAX_MIDI_EVENTS],
+        };
+        let mut native: [NativeMidiEvent; MAX_MIDI_EVENTS] = std::array::from_fn(|index| {
+            let message = midi.get(index).copied().unwrap_or_default();
+            NativeMidiEvent {
+                event_type: EventType::Midi,
+                byte_size: std::mem::size_of::<NativeMidiEvent>() as i32,
+                delta_frames: message.frame_offset as i32,
+                flags: 0,
+                note_length: 0,
+                note_offset: 0,
+                midi_data: message.data,
+                _midi_reserved: 0,
+                detune: 0,
+                note_off_velocity: if message.data[0] & 0xf0 == 0x80 {
+                    message.data[2]
+                } else {
+                    0
+                },
+                _reserved1: 0,
+                _reserved2: 0,
+            }
+        });
+        for (pointer, message) in batch.events.iter_mut().zip(&mut native[..midi.len()]) {
+            *pointer = ptr::from_mut(message).cast();
+        }
+        self.plugin.dispatch(
+            OpCode::ProcessEvents,
+            0,
+            0,
+            ptr::from_mut(&mut batch).cast(),
+            0.0,
+        );
+    }
+
     fn native_chunk(&self) -> Result<Vec<u8>, PluginError> {
         let mut data = ptr::null::<u8>();
         let length =
@@ -485,6 +549,24 @@ impl PluginBackend for Vst2Unit {
         input: &AudioBlock,
         events: &[ParameterEvent],
     ) -> Result<AudioBlock, PluginError> {
+        self.process_with_midi(input, events, &[])
+    }
+
+    fn process_with_midi(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        if (!self.info.instrument && !midi.is_empty())
+            || midi.len() > MAX_MIDI_EVENTS
+            || midi.iter().any(|event| !event.is_valid())
+            || midi
+                .windows(2)
+                .any(|pair| pair[0].frame_offset > pair[1].frame_offset)
+        {
+            return Err(PluginError::InvalidRequest("invalid VST2 MIDI block"));
+        }
         if events.len() > MAX_EVENTS
             || events.iter().any(|event| event.frame_offset != 0)
             || input.iter().flatten().any(|value| !value.is_finite())
@@ -532,6 +614,9 @@ impl PluginBackend for Vst2Unit {
         } else {
             ProcessLevel::Realtime as i32
         });
+        if !midi.is_empty() {
+            self.send_midi(midi);
+        }
         host.invoke(|| {
             (self.process_fn)(
                 raw,

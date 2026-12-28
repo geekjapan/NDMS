@@ -247,7 +247,7 @@ impl Entry {
     fn scanned(descriptor: ndms_plugins::PluginDescriptor, binary: Option<&Path>) -> Self {
         use ndms_plugins::PluginId;
         let format = match descriptor.id {
-            PluginId::AppleLowPass => "AudioUnit",
+            PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AudioUnit",
             PluginId::Vst2(_) => "VST2",
             PluginId::Vst3(_) => "VST3",
         };
@@ -258,10 +258,11 @@ impl Entry {
         let category = if instrument { "Instrument" } else { "Effect" };
         let path = binary.and_then(Path::to_str).unwrap_or("");
         let xml = format!(
-            "<PLUGIN name=\"{}\" format=\"{format}\" manufacturer=\"{}\" category=\"{category}\" isInstrument=\"{}\" notaId=\"{identifier}\" version=\"{}\" file=\"{}\"/>",
+            "<PLUGIN name=\"{}\" format=\"{format}\" manufacturer=\"{}\" category=\"{category}\" isInstrument=\"{}\" notaId=\"{}\" version=\"{}\" file=\"{}\"/>",
             escape(&name),
             escape(&vendor),
             i32::from(instrument),
+            escape(&identifier),
             descriptor.version,
             escape(path),
         );

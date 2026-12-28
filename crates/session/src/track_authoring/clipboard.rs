@@ -31,6 +31,14 @@ impl ProjectSession {
         if selected.iter().any(|&index| is_return(&rows[index])) {
             return Err(SessionError::InvalidEdit("return buses cannot be copied"));
         }
+        if selected
+            .iter()
+            .any(|&index| crate::live_freeze::is_member(rows, index))
+        {
+            return Err(SessionError::InvalidEdit(
+                "unlink live-frozen tracks before copying them",
+            ));
+        }
         let mut pattern_positions = vec![None; rows.len()];
         for &index in &selected {
             pattern_positions[index] = Some(index);
@@ -128,6 +136,7 @@ impl ProjectSession {
                         }
                     })
                     .collect::<Vec<_>>();
+                crate::live_freeze::before_remove(edit, &positions)?;
                 let mut kept = positions.iter();
                 edit.tracks_mut()?
                     .retain(|_| kept.next().is_some_and(Option::is_some));

@@ -12,7 +12,7 @@ use ndms_transport::{ClickAccent, MeterMap, MeterMarker, TempoMap};
 
 use crate::{Frame, MIX_FRAMES, instrument::ClockPoint};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum ClickDestination {
     #[default]
     Main,

@@ -125,6 +125,7 @@ pub(crate) struct Editor {
 
 #[derive(Clone, Copy)]
 struct SelectedClip<'a> {
+    session_slot: Option<usize>,
     id: ClipId,
     clip: &'a Clip,
     track: &'a Track,
@@ -139,6 +140,7 @@ impl<'a> SelectedClip<'a> {
         let track = song.track(selection.track)?;
         let index = selection.clip?;
         Some(Self {
+            session_slot: None,
             id: clip_id(session, track, index)?,
             clip: track.clips.get(index)?,
             track,
@@ -148,6 +150,11 @@ impl<'a> SelectedClip<'a> {
             session,
         })
     }
+}
+
+enum DetailSelection<'a> {
+    Arrangement(Option<Selection>),
+    Session(SelectedClip<'a>),
 }
 
 struct PendingNoteCopy {
@@ -381,13 +388,84 @@ impl Editor {
         selection: Option<Selection>,
         transport: impl Into<EditorTransport<'a>>,
     ) -> Vec<Command> {
-        let commands = self.content(ui, session, song, assets, selection, &mut transport.into());
+        let commands = self.content(
+            ui,
+            session,
+            song,
+            assets,
+            DetailSelection::Arrangement(selection),
+            &mut transport.into(),
+        );
         if self.floating {
             self.cancel_gestures();
             audio_view::publish_editor_preview(ui.ctx(), None);
             return Vec::new();
         }
         self.publish_adsr_preview(ui.ctx());
+        commands
+    }
+
+    pub(crate) fn show_session_slot(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        song: &Song,
+        assets: &Assets,
+        (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
+    ) -> Vec<Command> {
+        let Some(id) = session.session_clip_id(track, scene) else {
+            return Vec::new();
+        };
+        let Some(track_view) = song.track(track) else {
+            return Vec::new();
+        };
+        let data = match clip.content {
+            ClipContent::Midi(_) => row,
+            ClipContent::Audio { .. } => &row["audio"],
+        };
+        let target = SelectedClip {
+            session_slot: Some(scene),
+            id,
+            clip,
+            track: track_view,
+            track_data: &session.document().manifest()["tracks"][track_view.number - 1],
+            data,
+            song,
+            session,
+        };
+        let commands = self.content(
+            ui,
+            session,
+            song,
+            assets,
+            DetailSelection::Session(target),
+            &mut (-1.0).into(),
+        );
+        if !ui.is_enabled() {
+            self.cancel_gestures();
+            self.publish_adsr_preview(ui.ctx());
+            return Vec::new();
+        }
+        self.publish_adsr_preview(ui.ctx());
+        let (track_edits, clip_edits): (Vec<_>, Vec<_>) =
+            commands.into_iter().partition(|command| {
+                matches!(
+                    command,
+                    Command::EditPatternRows { .. }
+                        | Command::SetPianoFold { .. }
+                        | Command::SetTrackArticulationMap { .. }
+                        | Command::SetTrackMidiOffset { .. }
+                )
+            });
+        let mut commands = track_edits;
+        if !clip_edits.is_empty() {
+            commands.push(Command::EditSessionClip {
+                track,
+                scene,
+                clip: id,
+                edits: clip_edits,
+            });
+        }
         commands
     }
 
@@ -427,8 +505,14 @@ impl Editor {
                 let content = |ui: &mut Ui| {
                     dock = ui.button("Dock clip editor").clicked();
                     if !dock {
-                        commands =
-                            self.content(ui, session, song, assets, selection, &mut transport);
+                        commands = self.content(
+                            ui,
+                            session,
+                            song,
+                            assets,
+                            DetailSelection::Arrangement(selection),
+                            &mut transport,
+                        );
                         self.publish_adsr_preview(ui.ctx());
                     }
                 };
@@ -470,7 +554,7 @@ impl Editor {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        selection: Option<Selection>,
+        selection: DetailSelection<'_>,
         transport: &mut EditorTransport<'_>,
     ) -> Vec<Command> {
         let position = transport.beat;
@@ -496,11 +580,19 @@ impl Editor {
             self.follow_end = 0.0;
             self.follow_origin = None;
         }
-        let track_mode = self.clip_panel.track_mode;
+        let (selection, mut requested, session_slot) = match selection {
+            DetailSelection::Arrangement(selection) => (
+                selection,
+                selection.and_then(|selection| SelectedClip::resolve(session, song, selection)),
+                false,
+            ),
+            DetailSelection::Session(target) => (None, Some(target), true),
+        };
+        let previous_track_mode = self.clip_panel.track_mode;
+        let track_mode = previous_track_mode && !session_slot;
         let prior_track = self.multi_clip.track;
-        let mut requested =
-            selection.and_then(|selection| SelectedClip::resolve(session, song, selection));
-        if !track_mode
+        if !session_slot
+            && !track_mode
             && !self.reference_clips.is_empty()
             && let Some(previous) = self.target
             && let Some(&(id, previous_selection)) =
@@ -655,7 +747,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(format!("{} / {}", track.title, clip.title)));
                 ui.separator();
-                if midi && page == Page::Clip {
+                if midi && page == Page::Clip && !session_slot {
                     for (on, text, name) in
                         [(false, "Clip", "Clip mode"), (true, "Track", "Track mode")]
                     {
@@ -685,7 +777,11 @@ impl Editor {
                     }
                     ui.selectable_value(&mut page, Page::Expression, "MPE & CC");
                 }
-                ui.selectable_value(&mut page, Page::Automation, "Automation");
+                if !session_slot {
+                    ui.selectable_value(&mut page, Page::Automation, "Automation");
+                } else if page == Page::Automation {
+                    page = Page::Clip;
+                }
                 self.switch_page(page);
                 if midi
                     && self.page == Page::Clip
@@ -733,7 +829,8 @@ impl Editor {
                         };
                     }
                 }
-                if !self.floating
+                if !session_slot
+                    && !self.floating
                     && ui
                         .button("Float")
                         .on_hover_text("Open clip editor in a separate window")
@@ -742,7 +839,7 @@ impl Editor {
                     self.floating = true;
                 }
             });
-            if track_mode != self.clip_panel.track_mode {
+            if previous_track_mode != self.clip_panel.track_mode {
                 self.tool_clips.clear();
                 self.cancel_gestures();
                 ui.ctx().request_repaint();
@@ -780,7 +877,7 @@ impl Editor {
                     self.pattern.show(
                         ui,
                         target,
-                        self.pattern_playing.then_some(position),
+                        (self.pattern_playing && !session_slot).then_some(position),
                         self.anchor,
                         pads.as_deref().map(Vec::as_slice),
                         &mut commands,
@@ -820,7 +917,7 @@ impl Editor {
         {
             GridTarget::Clip.activate(ui.ctx());
         }
-        if self.page == Page::Clip && midi && track_mode == self.clip_panel.track_mode {
+        if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {
             let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
             if let Some(command) =
                 self.pitch_expression
@@ -2302,6 +2399,10 @@ impl Editor {
     ) {
         let clip = target.id;
         let length = (target.clip.end - target.clip.start).max(MIN_LENGTH);
+        if target.session_slot.is_some() {
+            ui.label(secondary(format!("Length  ·  {length} beats")));
+            return;
+        }
         let region = midi_loop(target.data);
         let mut enabled = region.is_some();
         if ui.checkbox(&mut enabled, "Loop source").changed() {
@@ -2438,7 +2539,9 @@ impl Editor {
                     as u64
             })
         };
-        let can_split = audio_split_supported(target.data) && (1..length).contains(&split_frame);
+        let can_split = target.session_slot.is_none()
+            && audio_split_supported(target.data)
+            && (1..length).contains(&split_frame);
         let playback = |ui: &mut Ui, out: &mut Vec<Command>| {
             ui.horizontal_wrapped(|ui| {
                 if let Some(gain) = numeric_edit(ui, "Gain", *gain, 0.0..=8.0, 0.01) {
@@ -2451,19 +2554,22 @@ impl Editor {
             });
         };
         let mut clip_controls = |ui: &mut Ui, out: &mut Vec<Command>, in_panel| {
-            let mut active = target.clip.active;
-            if ui.checkbox(&mut active, "Active").changed() {
-                out.push(Command::SetClipActive { clip, active });
+            if target.session_slot.is_none() {
+                let mut active = target.clip.active;
+                if ui.checkbox(&mut active, "Active").changed() {
+                    out.push(Command::SetClipActive { clip, active });
+                }
+                take_control(ui, target, out);
             }
-            take_control(ui, target, out);
             if let Some(wave) = wave.filter(|_| length > 0 && !warped) {
                 let trim = |ui: &mut Ui, out: &mut Vec<Command>| {
                     audio_trim(ui, target, wave, offset, length, out);
                 };
-                if ui
-                    .add_enabled(can_split, egui::Button::new("Split"))
-                    .on_hover_text("Split at the marked waveform position or playhead")
-                    .clicked()
+                if target.session_slot.is_none()
+                    && ui
+                        .add_enabled(can_split, egui::Button::new("Split"))
+                        .on_hover_text("Split at the marked waveform position or playhead")
+                        .clicked()
                 {
                     out.push(Command::SplitAudioClip { clip, split_frame });
                     self.anchor = 0.0;
@@ -2570,7 +2676,11 @@ impl Editor {
                 if self.audio_tools.envelope() {
                     "Audio clip envelope"
                 } else {
-                    "Audio waveform split position"
+                    if target.session_slot.is_some() {
+                        "Audio waveform"
+                    } else {
+                        "Audio waveform split position"
+                    }
                 },
             )
         });
@@ -3423,6 +3533,7 @@ mod tests {
         let track = &song.tracks[0];
         let id = clip_id(&session, track, 0).unwrap();
         let target = SelectedClip {
+            session_slot: None,
             id,
             clip: &track.clips[0],
             song: &song,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{ClipId, Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::add_track::{AddTrack, TrackMenu};
@@ -29,7 +29,23 @@ pub(crate) struct StudioState {
     routing: routing::RoutingEditor,
     held: Option<launcher::HeldSlot>,
     authoring: authoring::Editor,
-    selection: Option<(Stamp, authoring::Target)>,
+    clip_detail: authoring::Editor,
+    detail_preview: Option<ClipDetailPreview>,
+    selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy)]
+struct Selection {
+    stamp: Stamp,
+    target: authoring::Target,
+    clip: Option<ClipId>,
+}
+
+struct ClipDetailPreview {
+    stamp: Stamp,
+    track: TrackId,
+    scene: usize,
+    clip: crate::song::Clip,
 }
 
 #[derive(Default)]
@@ -50,7 +66,14 @@ pub(crate) struct StudioInput {
     pub(crate) session_grid: Option<SessionGridOrientation>,
     pub(crate) session_inspector: Option<bool>,
     pub(crate) open_mixer: bool,
+    pub(crate) clip_detail: Option<SessionClipDetail>,
     selection: Option<authoring::Target>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum SessionClipDetail {
+    Follow,
+    Open,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,14 +140,17 @@ pub(crate) enum SessionSelection {
 }
 
 pub(super) fn slot_audio(session: &ProjectSession, track: TrackId, scene: usize) -> Option<&Value> {
+    let audio = &filled_slot(session, track, scene)?["audio"];
+    audio.is_object().then_some(audio)
+}
+
+fn filled_slot(session: &ProjectSession, track: TrackId, scene: usize) -> Option<&Value> {
     let track = session.track_index(track)?;
     let slots = &session.document().manifest()["tracks"][track]["sessionSlots"];
-    let row = array(slots)
+    array(slots)
         .iter()
         .rev()
-        .find(|row| index(&row["scene"]).unwrap_or(0) == scene)?;
-    let audio = &row["audio"];
-    audio.is_object().then_some(audio)
+        .find(|row| index(&row["scene"]).unwrap_or(0) == scene)
 }
 
 impl StudioState {
@@ -134,21 +160,161 @@ impl StudioState {
     }
 
     pub(crate) fn select_slot(&mut self, stamp: Stamp, track: TrackId, scene: usize) {
-        self.selection = Some((stamp, authoring::Target::Slot { track, scene }));
+        self.selection = Some(Selection {
+            stamp,
+            target: authoring::Target::Slot { track, scene },
+            clip: None,
+        });
+    }
+
+    fn select_target(&mut self, session: &ProjectSession, target: authoring::Target) {
+        let clip = match target {
+            authoring::Target::Slot { track, scene } => session.session_clip_id(track, scene),
+            _ => None,
+        };
+        self.selection = Some(Selection {
+            stamp: session.stamp(),
+            target,
+            clip,
+        });
+    }
+
+    pub(crate) fn follow_track(&mut self, track: Option<TrackId>) -> bool {
+        if let Some(Selection {
+            target: authoring::Target::Slot {
+                track: selected, ..
+            },
+            ..
+        }) = self.selection
+            && Some(selected) != track
+        {
+            self.selection = None;
+            self.close_clip_detail();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn keep_selection_after_auto_arm(
+        &mut self,
+        before: Stamp,
+        after: Stamp,
+        track: TrackId,
+    ) {
+        if let Some(selection) = &mut self.selection
+            && matches!(selection.target, authoring::Target::Slot { track: selected, .. } if selected == track)
+            && selection.stamp == before
+            && before.generation == after.generation
+            && before.revision.checked_add(1) == Some(after.revision)
+        {
+            selection.stamp = after;
+            self.authoring
+                .keep_draft_after_auto_arm(before, after, selection.target);
+            self.clip_detail
+                .keep_draft_after_auto_arm(before, after, selection.target);
+        }
+    }
+
+    pub(crate) fn keep_selection_after_slot_landing(
+        &mut self,
+        before: Stamp,
+        session: &ProjectSession,
+        landed_track: TrackId,
+        landed_scene: usize,
+    ) {
+        let Some(selection) = self.selection.filter(|selection| selection.stamp == before) else {
+            return;
+        };
+        if let authoring::Target::Slot { track, scene } = selection.target
+            && (track == landed_track && scene == landed_scene
+                || selection.clip == session.session_clip_id(track, scene))
+        {
+            self.select_target(session, selection.target);
+        }
     }
 
     pub(crate) fn session_selection(&self, session: &ProjectSession) -> Option<SessionSelection> {
-        let (stamp, target) = self.selection?;
-        if stamp != session.stamp() {
+        let selection = self.selection?;
+        if selection.stamp != session.stamp() {
             return None;
         }
-        match target {
+        match selection.target {
             authoring::Target::Scene(scene) => Some(SessionSelection::Scene(scene)),
             authoring::Target::Slot { track, scene } if session.track_index(track).is_some() => {
                 Some(SessionSelection::Slot { track, scene })
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn selected_clip_slot(&self, session: &ProjectSession) -> Option<(TrackId, usize)> {
+        let SessionSelection::Slot { track, scene } = self.session_selection(session)? else {
+            return None;
+        };
+        (scene < scene_count(session) && session.session_clip_id(track, scene).is_some())
+            .then_some((track, scene))
+    }
+
+    pub(crate) fn clip_detail_data<'s>(
+        &mut self,
+        session: &'s ProjectSession,
+        track: TrackId,
+        scene: usize,
+    ) -> Option<(&crate::song::Clip, &'s Value)> {
+        let slot = filled_slot(session, track, scene)?;
+        let stamp = session.stamp();
+        if self.detail_preview.as_ref().is_none_or(|preview| {
+            (preview.stamp, preview.track, preview.scene) != (stamp, track, scene)
+        }) {
+            self.detail_preview = Some(ClipDetailPreview {
+                stamp,
+                track,
+                scene,
+                clip: crate::song::Clip::session_slot(slot),
+            });
+        }
+        Some((&self.detail_preview.as_ref()?.clip, slot))
+    }
+
+    pub(crate) fn follow_clip_revision(&mut self, session: &ProjectSession) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let stamp = session.stamp();
+        if selection.stamp.generation != stamp.generation {
+            self.selection = None;
+            return;
+        }
+        let authoring::Target::Slot { track, scene } = selection.target else {
+            return;
+        };
+        let clip = session.session_clip_id(track, scene);
+        if selection.clip.is_some() && selection.clip == clip {
+            selection.stamp = stamp;
+        } else if selection.clip.is_none() && selection.stamp == stamp {
+            selection.clip = clip;
+        } else {
+            self.selection = None;
+        }
+    }
+
+    pub(crate) fn show_clip_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &ProjectSession,
+        blocked: bool,
+        language: Language,
+    ) -> Vec<Command> {
+        let target = self
+            .selected_clip_slot(session)
+            .map(|(track, scene)| authoring::Target::Slot { track, scene });
+        self.clip_detail
+            .show_dock(ui, session, target, blocked, language)
+    }
+
+    pub(crate) fn close_clip_detail(&mut self) {
+        self.clip_detail = authoring::Editor::default();
+        self.detail_preview = None;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -210,8 +376,8 @@ impl StudioState {
         let mut edit = None;
         let selected = self
             .selection
-            .filter(|(selected, _)| *selected == stamp)
-            .map(|(_, target)| target);
+            .filter(|selected| selected.stamp == stamp)
+            .map(|selected| selected.target);
         let mut input = ui
             .push_id(("session", stamp.generation), |ui| {
                 grid.show(
@@ -233,7 +399,7 @@ impl StudioState {
             .or(edit)
             .filter(|target| !matches!(target, authoring::Target::Settings))
         {
-            self.selection = Some((stamp, target));
+            self.select_target(session, target);
         }
         if let Some(target) = edit {
             self.authoring.open(session, target);
@@ -264,6 +430,27 @@ impl StudioState {
         commands: &[Command],
     ) {
         let target = match commands {
+            [Command::EditSessionClip { track, scene, .. }] => authoring::Target::Slot {
+                track: *track,
+                scene: *scene,
+            },
+            [Command::SetSessionSlot { track, scene, .. }]
+            | [
+                Command::SetSessionSlot { track, scene, .. },
+                Command::SetSessionSlotLength { .. },
+            ] if self.clip_detail.targets(
+                previous,
+                authoring::Target::Slot {
+                    track: *track,
+                    scene: *scene,
+                },
+            ) =>
+            {
+                authoring::Target::Slot {
+                    track: *track,
+                    scene: *scene,
+                }
+            }
             [Command::SetSessionSlotLength { track, scene, .. }] => authoring::Target::Slot {
                 track: *track,
                 scene: *scene,
@@ -283,11 +470,13 @@ impl StudioState {
             }
             _ => return,
         };
-        if self.selection == Some((previous, target))
+        if let Some(selection) = &mut self.selection
+            && selection.stamp == previous
+            && selection.target == target
             && previous.generation == current.generation
             && previous.revision.checked_add(1) == Some(current.revision)
         {
-            self.selection = Some((current, target));
+            selection.stamp = current;
         }
     }
 
@@ -315,6 +504,24 @@ impl StudioState {
 
     pub(crate) fn save_routing_layout(&mut self, session: &ProjectSession) -> std::io::Result<()> {
         self.routing.save_layout(session)
+    }
+
+    pub(crate) fn palette_canvas_position(
+        &self,
+        ctx: &egui::Context,
+        stamp: Stamp,
+        track: Option<TrackId>,
+    ) -> Option<egui::Pos2> {
+        self.routing.palette_position(ctx, stamp, track)
+    }
+
+    pub(crate) fn reveal_palette_modulator(
+        &mut self,
+        track: TrackId,
+        id: i32,
+        position: Option<egui::Pos2>,
+    ) {
+        self.routing.reveal_palette_modulator(track, id, position);
     }
 
     pub(crate) fn show_modular(

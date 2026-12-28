@@ -52,6 +52,46 @@ pub struct Clip {
     pub content: ClipContent,
 }
 
+impl Clip {
+    pub(crate) fn session_slot(slot: &Value) -> Self {
+        let audio = &slot["audio"];
+        let (title, content) = if audio.is_object() {
+            (
+                name(&audio["name"]).unwrap_or("Audio clip"),
+                ClipContent::Audio {
+                    reference: audio["sample"].as_str().unwrap_or_default().into(),
+                    source_start: number(&audio["sourceOffsetFrames"], 0.0).max(0.0) as usize,
+                    gain: number(&audio["gain"], 1.0),
+                    reverse: audio["reversed"].as_bool().unwrap_or(false),
+                },
+            )
+        } else {
+            let notes = array(&slot["notes"])
+                .iter()
+                .map(|note| {
+                    let start = number(&note["start"], 0.0);
+                    Note {
+                        start,
+                        end: start + number(&note["length"], 0.0).max(0.0),
+                        pitch: number(&note["pitch"], 60.0).clamp(0.0, 127.0) as f32,
+                    }
+                })
+                .collect();
+            ("MIDI clip", ClipContent::Midi(notes))
+        };
+        Self {
+            title: name(&slot["name"]).unwrap_or(title).into(),
+            start: 0.0,
+            end: slot["lengthBeats"]
+                .as_f64()
+                .filter(|length| *length > 0.0)
+                .unwrap_or(4.0),
+            active: true,
+            content,
+        }
+    }
+}
+
 pub enum ClipContent {
     Audio {
         reference: String,

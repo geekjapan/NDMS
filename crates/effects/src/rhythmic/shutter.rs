@@ -9,6 +9,10 @@ use crate::{DeviceState, EffectError, Frame, MidiKey, ProcessContext, Processor}
 
 use super::{exp_map, parameter_index, parameters, steps};
 
+const TELEMETRY: usize = 24;
+const HISTORY: usize = 128;
+const PATTERN_SCOPE: usize = TELEMETRY + 3 * HISTORY;
+const PUBLIC_SCOPE: usize = PATTERN_SCOPE + 8;
 const STEP_ONE: usize = 28;
 const VIEW: usize = STEP_ONE + 32;
 const DEFAULTS: [f32; VIEW + 1] = [
@@ -92,8 +96,8 @@ struct Shutter {
 
 struct GateMeter {
     levels: [f32; 3],
-    column: [f32; 3],
-    history: [[f32; 128]; 3],
+    column: [f32; 4],
+    history: [[f32; HISTORY]; 4],
     column_samples: usize,
     cursor: usize,
     triggers: [u64; 64],
@@ -111,8 +115,13 @@ impl Default for GateMeter {
     fn default() -> Self {
         Self {
             levels: [0.0; 3],
-            column: [0.0, 1.0, 0.0],
-            history: [[-120.0; 128], [0.0; 128], [-120.0; 128]],
+            column: [0.0, 1.0, 0.0, 0.0],
+            history: [
+                [-120.0; HISTORY],
+                [1.0; HISTORY],
+                [-120.0; HISTORY],
+                [-120.0; HISTORY],
+            ],
             column_samples: 0,
             cursor: 0,
             triggers: [0; 64],
@@ -133,6 +142,13 @@ fn meter_db(level: f32) -> f32 {
 }
 
 impl GateMeter {
+    fn update_openings(&mut self, end: u64, frames_per_bar: f64) {
+        self.recent_triggers = self.triggers[..self.trigger_count.min(self.triggers.len())]
+            .iter()
+            .filter(|&&trigger| trigger <= end && (end - trigger) as f64 <= frames_per_bar)
+            .count();
+    }
+
     fn sample(
         &mut self,
         levels: [f32; 3],
@@ -152,13 +168,15 @@ impl GateMeter {
         self.column[0] = self.column[0].max(levels[0]);
         self.column[1] = self.column[1].min(gain);
         self.column[2] = self.column[2].max(detector);
+        self.column[3] = self.column[3].max(levels[1]);
         self.column_samples += 1;
         if self.column_samples >= column_size {
             self.history[0][self.cursor] = meter_db(self.column[0]);
             self.history[1][self.cursor] = self.column[1];
             self.history[2][self.cursor] = meter_db(self.column[2]);
-            self.cursor = (self.cursor + 1) % 128;
-            self.column = [0.0, 1.0, 0.0];
+            self.history[3][self.cursor] = meter_db(self.column[3]);
+            self.cursor = (self.cursor + 1) % HISTORY;
+            self.column = [0.0, 1.0, 0.0, 0.0];
             self.column_samples = 0;
         }
     }
@@ -369,6 +387,36 @@ impl Processor for Shutter {
         Some(text)
     }
 
+    fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
+        if value != 0.0 {
+            return false;
+        }
+        match (id, index) {
+            (0, 0) => {
+                if let Some(meter) = &mut self.meter {
+                    **meter = GateMeter {
+                        bpm: meter.bpm,
+                        external: meter.external,
+                        gain: meter.gain,
+                        ..GateMeter::default()
+                    };
+                }
+            }
+            (1, 0..=2) => {
+                self.window = [0.25, 1.0, 4.0][index as usize];
+                if let Some(meter) = &mut self.meter {
+                    meter.history = GateMeter::default().history;
+                    meter.column = [0.0, 1.0, 0.0, 0.0];
+                    meter.cursor = 0;
+                    meter.column_samples = 0;
+                }
+            }
+            _ => return false,
+        }
+        self.quiet = 0;
+        true
+    }
+
     fn set_midi_key(&mut self, key: MidiKey) {
         if let MidiKey::Trigger(trigger) = key {
             self.midi_trigger = trigger;
@@ -456,7 +504,7 @@ impl Processor for Shutter {
         let output_beat = context.beat - lookahead as f64 / spb;
         let meter_release = pole(80.0, self.rate);
         let ratio_release = pole((self.window * 1000.0) as f32, self.rate);
-        let column_size = (self.window * self.rate / 128.0).round().max(1.0) as usize;
+        let column_size = (self.window * self.rate / HISTORY as f64).round().max(1.0) as usize;
         if let Some(meter) = &mut self.meter {
             meter.bpm = context.bpm as f32;
             meter.external = sidechain.is_some();
@@ -468,6 +516,10 @@ impl Processor for Shutter {
             is_silent(frames) && sidechain.is_none_or(|key| is_silent(&key.frames[..frames.len()]));
         if silent && self.quiet > quiet_limit {
             if let Some(meter) = &mut self.meter {
+                meter.update_openings(
+                    context.start_frame.saturating_add(frames.len() as u64),
+                    bar * spb,
+                );
                 for _ in 0..frames.len() {
                     meter.sample(
                         [0.0; 3],
@@ -626,10 +678,7 @@ impl Processor for Shutter {
         }
         if let Some(meter) = &mut self.meter {
             let end = context.start_frame.saturating_add(frames.len() as u64);
-            meter.recent_triggers = meter.triggers[..meter.trigger_count.min(64)]
-                .iter()
-                .filter(|&&trigger| trigger <= end && (end - trigger) as f64 <= bar * spb)
-                .count();
+            meter.update_openings(end, bar * spb);
             meter.peak_reduction = meter.peak_reduction.max(self.reduction);
         }
         if silent
@@ -645,7 +694,10 @@ impl Processor for Shutter {
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
-        Some(crate::ScopeLayout::Truncated(416))
+        Some(crate::ScopeLayout::DesktopTail {
+            size: PUBLIC_SCOPE + HISTORY,
+            public: PUBLIC_SCOPE,
+        })
     }
 
     fn enable_scope_sampling(&mut self) {
@@ -675,7 +727,7 @@ impl Processor for Shutter {
         } else {
             0.0
         };
-        output[..24].copy_from_slice(&[
+        output[..TELEMETRY].copy_from_slice(&[
             meter_db(meter.levels[0]),
             meter.gain,
             self.reduction,
@@ -701,13 +753,16 @@ impl Processor for Shutter {
             meter.peak_reduction,
             meter.bpm,
             self.window as f32,
-            128.0,
+            HISTORY as f32,
             self.gate.envelope,
             0.0,
         ]);
-        for (output, history) in output[24..408].chunks_exact_mut(128).zip(&meter.history) {
+        for (output, history) in output[TELEMETRY..PATTERN_SCOPE]
+            .chunks_exact_mut(HISTORY)
+            .zip(&meter.history)
+        {
             for (i, sample) in output.iter_mut().enumerate() {
-                *sample = history[(meter.cursor + i) % 128];
+                *sample = history[(meter.cursor + i) % HISTORY];
             }
         }
         let target = steps(p[16], 2);
@@ -718,9 +773,10 @@ impl Processor for Shutter {
         } else {
             1.0 - p[18] * (1.0 - self.pattern.value)
         };
-        output[408..].copy_from_slice(&[
+        let (step, _) = pattern_cell(phase * count as f32, count, p[21] * 0.375);
+        output[PATTERN_SCOPE..PUBLIC_SCOPE].copy_from_slice(&[
             phase,
-            ((phase * count as f32) as usize).min(count - 1) as f32,
+            step as f32,
             if target == 1 { value } else { 1.0 },
             value,
             target as f32,
@@ -728,6 +784,9 @@ impl Processor for Shutter {
             meter.pattern_beats,
             0.0,
         ]);
+        for (i, sample) in output[PUBLIC_SCOPE..].iter_mut().enumerate() {
+            *sample = meter.history[3][(meter.cursor + i) % HISTORY];
+        }
     }
 
     fn observed_gain(&self) -> f32 {
@@ -801,8 +860,8 @@ fn db_gain(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
-fn pattern_value(values: &[f32], position: f32, smooth: f32, swing: f32) -> f32 {
-    let mut index = (position as usize).min(values.len() - 1);
+fn pattern_cell(position: f32, count: usize, swing: f32) -> (usize, f32) {
+    let mut index = (position as usize).min(count - 1);
     let mut elapsed = position - index as f32;
     if index % 2 == 1 {
         if elapsed < swing {
@@ -812,6 +871,11 @@ fn pattern_value(values: &[f32], position: f32, smooth: f32, swing: f32) -> f32 
             elapsed -= swing;
         }
     }
+    (index, elapsed)
+}
+
+fn pattern_value(values: &[f32], position: f32, smooth: f32, swing: f32) -> f32 {
+    let (index, elapsed) = pattern_cell(position, values.len(), swing);
     let current = values[index];
     if smooth <= 1.0e-4 || elapsed >= smooth {
         return current;

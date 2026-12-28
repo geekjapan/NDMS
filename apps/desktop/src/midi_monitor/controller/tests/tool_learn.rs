@@ -92,7 +92,7 @@ fn f2327_midi_run_context_menu_learns_midi_edges_and_keeps_tool_id_on_reopen() {
         let (commands, hosted, launches, tools) = controller.poll_with_hosted(
             &ctx,
             (Some(session), None),
-            true,
+            (true, false),
             (None, None),
             &mut |_, _, _, _| {},
             Some(&[]),

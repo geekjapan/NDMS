@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_number, validate_number};
+use crate::identity::{ClipIdentity, items};
 use crate::session_slots::{MAX_SCENES, Slot, scene_count};
 use crate::{Command, SessionError};
 
@@ -86,13 +87,13 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             })?;
         }
         InsertSessionScene { scene } => {
-            change_layout(&mut edit.manifest, SceneEdit::Insert(*scene), &[])?;
+            change_layout(edit, SceneEdit::Insert(*scene), &[])?;
         }
         DeleteSessionScene { scene } => {
-            change_layout(&mut edit.manifest, SceneEdit::Delete(*scene), &[])?;
+            change_layout(edit, SceneEdit::Delete(*scene), &[])?;
         }
         DuplicateSessionScene { scene } => {
-            change_layout(&mut edit.manifest, SceneEdit::Duplicate(*scene), &[])?;
+            change_layout(edit, SceneEdit::Duplicate(*scene), &[])?;
         }
         CaptureSessionScene { at, active } => {
             let track_count = edit.ids.0.len();
@@ -109,11 +110,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     ));
                 }
             }
-            change_layout(&mut edit.manifest, SceneEdit::Insert(*at), &captured)?;
+            change_layout(edit, SceneEdit::Insert(*at), &captured)?;
         }
         MoveSessionScene { from, to } => {
             change_layout(
-                &mut edit.manifest,
+                edit,
                 SceneEdit::Move {
                     from: *from,
                     to: *to,
@@ -205,10 +206,11 @@ impl SceneEdit {
 }
 
 fn change_layout(
-    manifest: &mut Value,
+    candidate: &mut Candidate<'_>,
     edit: SceneEdit,
     captured: &[Option<usize>],
 ) -> Result<(), SessionError> {
+    let manifest = &mut candidate.manifest;
     let count = scene_count(manifest)?;
     let next = edit.new_count(count)?;
     if matches!(edit, SceneEdit::Move { from, to } if from == to) {
@@ -227,7 +229,28 @@ fn change_layout(
                 .map(|from| (from, at)),
             _ => duplicate,
         };
+        // remap_rows retains storage order and inserts each copy immediately after its source.
+        let affected = match edit {
+            SceneEdit::Delete(at) => Some(at),
+            _ => duplicate.map(|(source, _)| source),
+        };
+        let position = affected.and_then(|at| {
+            items(&track["sessionSlots"])
+                .iter()
+                .position(|slot| slot["scene"].as_u64().unwrap_or_default() == at as u64)
+        });
         remap_track_scenes(track, edit, count, duplicate)?;
+        if let Some(position) = position {
+            let slots = &mut candidate.ids.0[index].slots;
+            if duplicate.is_some() {
+                slots.insert(
+                    position + 1,
+                    ClipIdentity::from_clip(&track["sessionSlots"][position + 1]),
+                );
+            } else {
+                slots.remove(position);
+            }
+        }
     }
     if count != next {
         manifest["sceneCount"] = json!(next);

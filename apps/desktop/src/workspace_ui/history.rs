@@ -9,6 +9,7 @@ use eframe::egui::{
     self, Button, Context, Label, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
 use ndms_history::{HistoryIndex, VersionAnnotation};
+use ndms_session::{ProjectSession, Stamp};
 
 use crate::settings::Language;
 use crate::theme::{AMBER, DANGER, SUBTLE, quiet_button, secondary, strong};
@@ -37,13 +38,80 @@ struct Draft {
     note: String,
 }
 
-enum Choice {
+pub(crate) enum Choice {
     Copy(String),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Switch(String),
     Annotate(String, VersionAnnotation),
     Remove(Vec<String>),
     Close,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DockControls {
+    language: Language,
+    can_switch: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Docked {
+    source: Option<(PathBuf, Stamp)>,
+    view: Option<Result<HistoryBrowser, String>>,
+    pub(crate) choice: Option<Choice>,
+}
+
+impl Docked {
+    pub(crate) fn invalidate(&mut self) {
+        self.source = None;
+        self.view = None;
+        self.choice = None;
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut Ui, session: &ProjectSession, controls: DockControls) {
+        let root = session.document().root();
+        let stamp = session.stamp();
+        let language = controls.language;
+        let refresh = !root.as_os_str().is_empty() && {
+            let button = ui.add(quiet_button(language.text("Refresh")));
+            super::project_focus(ui, button).clicked()
+        };
+        if refresh
+            || self
+                .source
+                .as_ref()
+                .is_none_or(|(path, drawn)| path != root || *drawn != stamp)
+        {
+            self.source = Some((root.to_owned(), stamp));
+            self.view = Some(if root.as_os_str().is_empty() {
+                Ok(HistoryBrowser::new(HistoryIndex::default()))
+            } else {
+                ndms_history::read_history(root)
+                    .map(|index| HistoryBrowser::new(index).for_project(root.to_owned(), stamp))
+                    .map_err(|error| {
+                        format!(
+                            "{} — {error}",
+                            language.text("Could not read version history")
+                        )
+                    })
+            });
+        }
+        self.choice = egui::ScrollArea::vertical()
+            .id_salt("browser-history")
+            .show(ui, |ui| match self.view.as_mut()? {
+                Ok(view) => view.show_contents(
+                    ui,
+                    language,
+                    controls.can_switch,
+                    controls.can_switch,
+                    false,
+                ),
+                Err(error) => {
+                    ui.label(secondary(error.as_str()).color(DANGER));
+                    None
+                }
+            })
+            .inner;
+    }
 }
 
 impl HistoryBrowser {
@@ -87,8 +155,19 @@ impl HistoryBrowser {
         can_switch: bool,
         can_remove: bool,
     ) -> Option<Choice> {
-        let tr = |s: &'static str| language.text(s);
         ui.set_width(460.0);
+        self.show_contents(ui, language, can_switch, can_remove, true)
+    }
+
+    fn show_contents(
+        &mut self,
+        ui: &mut Ui,
+        language: Language,
+        can_switch: bool,
+        can_remove: bool,
+        modal: bool,
+    ) -> Option<Choice> {
+        let tr = |s: &'static str| language.text(s);
         ui.label(strong(tr("Version history"), 21.0));
         if let Some(ids) = &self.remove {
             ui.label(tr("Remove these versions from the history? The current version and audio will be kept."));
@@ -107,7 +186,7 @@ impl HistoryBrowser {
                     }
                 });
             let (remove, cancel) = ui
-                .horizontal(|ui| {
+                .horizontal_wrapped(|ui| {
                     (
                         ui.add_enabled(
                             can_remove,
@@ -132,7 +211,7 @@ impl HistoryBrowser {
             self.confirm_switch &= can_switch;
             let browsing = self.draft.is_none() && !self.confirm_switch;
             ui.add_enabled_ui(browsing, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .checkbox(&mut self.starred_only, tr("Starred only"))
                         .changed()
@@ -189,9 +268,7 @@ impl HistoryBrowser {
         if let Some(error) = &self.error {
             ui.label(RichText::new(error).color(DANGER));
         }
-        ui.add(quiet_button(tr("Close")))
-            .clicked()
-            .then_some(Choice::Close)
+        (modal && ui.add(quiet_button(tr("Close"))).clicked()).then_some(Choice::Close)
     }
 
     fn rows(&mut self, ui: &mut Ui, language: Language, can_remove: bool) {
@@ -214,7 +291,7 @@ impl HistoryBrowser {
         let lane_width = if self.starred_only {
             12.0
         } else {
-            (120.0 / self.graph.lanes as f32).min(12.0)
+            (ui.available_width().min(360.0) / 3.0 / self.graph.lanes as f32).min(12.0)
         };
         let graph_width = if self.starred_only {
             12.0
@@ -286,6 +363,7 @@ impl HistoryBrowser {
                         [ui.available_width(), HEIGHT],
                         Button::selectable(self.selected.contains(&row), caption).truncate(),
                     );
+                    let response = super::project_focus(ui, response);
                     if response.clicked() {
                         clicked = Some(display_row);
                     }
@@ -404,7 +482,7 @@ impl HistoryBrowser {
         if self.confirm_switch {
             ui.label(tr("Switch this working copy to the selected version? The previous copy will be kept beside it."));
             return ui
-                .horizontal(|ui| {
+                .horizontal_wrapped(|ui| {
                     if ui.add(quiet_button(tr("Cancel"))).clicked() {
                         self.confirm_switch = false;
                     }
@@ -535,24 +613,9 @@ impl Desktop {
         self.update_save_location(false);
     }
 
-    pub(super) fn show_version_history(
-        &mut self,
-        ctx: &Context,
-        actions: &mut Vec<Action>,
-        mut browser: Box<HistoryBrowser>,
-    ) {
-        let language = self.settings.preview().language;
-        if let Some((path, stamp)) = &browser.source
-            && !self.workspace.as_ref().is_some_and(|workspace| {
-                workspace.path() == Some(path.as_path()) && workspace.session.stamp() == *stamp
-            })
-        {
-            self.status(language.text("The project changed. Reopen version history."));
-            return;
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let target = self
-            .workspace
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn history_switch_target(&self) -> Option<&ndms_history::WorkingCopy> {
+        self.workspace
             .as_ref()
             .filter(|w| {
                 !w.session.is_dirty()
@@ -562,16 +625,86 @@ impl Desktop {
                     && self.after_export.is_none()
                     && self.pending_project_save.is_none()
             })
-            .and_then(|w| w.working_copy.as_ref());
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let can_switch = target.is_some();
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let can_switch = false;
+            .and_then(|w| w.working_copy.as_ref())
+    }
+
+    pub(super) fn history_dock_controls(&self) -> DockControls {
+        DockControls {
+            language: self.settings.preview().language,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            can_switch: self.history_switch_target().is_some(),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            can_switch: false,
+        }
+    }
+
+    fn history_source_current(&self, browser: &HistoryBrowser) -> bool {
+        browser.source.as_ref().is_none_or(|(path, stamp)| {
+            self.workspace.as_ref().is_some_and(|workspace| {
+                workspace.path() == Some(path.as_path()) && workspace.session.stamp() == *stamp
+            })
+        })
+    }
+
+    pub(super) fn show_version_history(
+        &mut self,
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+        mut browser: Box<HistoryBrowser>,
+    ) {
+        let DockControls {
+            language,
+            can_switch,
+        } = self.history_dock_controls();
+        if !self.history_source_current(&browser) {
+            self.status(language.text("The project changed. Reopen version history."));
+            return;
+        }
         let can_remove = can_switch && browser.source.is_some();
         let result = egui::Modal::new("version-history".into())
             .show(ctx, |ui| browser.show(ui, language, can_switch, can_remove));
-        match result.inner {
-            Some(Choice::Copy(id)) => {
+        let keep = match result.inner {
+            Some(choice) => self.apply_history_choice(ctx, actions, &mut browser, choice),
+            None => !result.should_close(),
+        };
+        if keep {
+            self.modal = Some(Modal::Versions(browser));
+        }
+    }
+
+    pub(crate) fn apply_docked_history(&mut self, ctx: &Context, choice: Choice) {
+        let Some(Ok(mut view)) = self.browser.history.view.take() else {
+            return;
+        };
+        if !self.history_source_current(&view) || view.source.is_none() {
+            self.browser.history.invalidate();
+            return;
+        }
+        let mut actions = Vec::new();
+        if self.apply_history_choice(ctx, &mut actions, &mut view, choice) {
+            self.browser.history.view = Some(Ok(view));
+        } else {
+            self.browser.history.invalidate();
+        }
+        for action in actions {
+            self.dispatch(action, ctx);
+        }
+    }
+
+    fn apply_history_choice(
+        &mut self,
+        #[cfg_attr(
+            not(any(target_os = "macos", target_os = "linux")),
+            allow(unused_variables)
+        )]
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+        browser: &mut HistoryBrowser,
+        choice: Choice,
+    ) -> bool {
+        let language = self.settings.preview().language;
+        match choice {
+            Choice::Copy(id) => {
                 if let Some(destination) = files::choose_destination(
                     language.text("Save version as a new project"),
                     &format!("{} version", self.title()),
@@ -579,17 +712,17 @@ impl Desktop {
                     self.parent(),
                 ) {
                     actions.push(Action::Transition(Transition::Checkout { id, destination }));
-                    return;
+                    return false;
                 }
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Some(Choice::Switch(id)) => {
+            Choice::Switch(id) => {
                 browser.confirm_switch = false;
-                if let Some(copy) = target {
+                if let Some(copy) = self.history_switch_target() {
                     match copy.switch_version(&browser.index, &id) {
                         Ok((document, backup)) => {
                             self.adopt_switched_version(document, &backup, ctx);
-                            return;
+                            return false;
                         }
                         Err(error) => {
                             browser.error = Some(format!(
@@ -600,13 +733,13 @@ impl Desktop {
                     }
                 }
             }
-            Some(Choice::Annotate(id, annotation)) => {
+            Choice::Annotate(id, annotation) => {
                 let Some(workspace) = &mut self.workspace else {
-                    return;
+                    return false;
                 };
                 let path = workspace.session.document().root();
                 if path.as_os_str().is_empty() {
-                    return;
+                    return false;
                 }
                 let annotate =
                     || ndms_history::annotate_version(path, &browser.index, &id, &annotation);
@@ -634,9 +767,10 @@ impl Desktop {
                     }
                 }
             }
-            Some(Choice::Remove(ids)) => {
+            Choice::Remove(ids) => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if can_remove
+                if browser.source.is_some()
+                    && self.history_switch_target().is_some()
                     && let Some(copy) = self
                         .workspace
                         .as_mut()
@@ -660,10 +794,8 @@ impl Desktop {
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let _ = ids;
             }
-            Some(Choice::Close) => return,
-            None if result.should_close() => return,
-            None => {}
+            Choice::Close => return false,
         }
-        self.modal = Some(Modal::Versions(browser));
+        true
     }
 }

@@ -305,17 +305,36 @@ fn stage_edit<'js>(
     if matches!(edit, Edit::LoadMosaicPreset { .. }) {
         return stage_factory_mosaic(ctx, state, edit);
     }
-    if let Some(assignment) = crate::sample_info::import::Assignment::parse(&edit)
-        .map_err(|reason| state.reject(&ctx, reason))?
-    {
-        if !state.local_run
+    let assignment = crate::sample_info::import::Assignment::parse(&edit)
+        .map_err(|reason| state.reject(&ctx, reason))?;
+    if (assignment.is_some() || matches!(edit, Edit::AddSessionAudioFile { .. }))
+        && (!state.local_run
             || !matches!(
                 state.declaration.as_ref().map(|tool| tool.can),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
-            )
-        {
-            return Err(state.reject(&ctx, "sample import requires a local change tool"));
-        }
+            ))
+    {
+        return Err(state.reject(&ctx, "sample import requires a local change tool"));
+    }
+    if let Edit::AddSessionAudioFile {
+        track_id,
+        scene,
+        ref path,
+    } = edit
+    {
+        crate::sample_info::import::stage_slot(
+            &state.project,
+            &mut state.arrangement,
+            track_id,
+            scene,
+            path,
+            &mut state.sample_frames,
+        )
+        .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return true.into_js(&ctx);
+    }
+    if let Some(assignment) = assignment {
         let new = assignment.track.is_none();
         let Some(track) = assignment
             .track
@@ -561,6 +580,24 @@ fn stage_project_edit(
     if let Some((_, reply)) = edit.stage_device_move(project, arrangement)? {
         state.edits.push(edit);
         return Ok(Some(reply));
+    }
+    if let Edit::ReenableAutomation {
+        track_id,
+        lane_index,
+    } = edit
+    {
+        let mut automation = std::mem::take(&mut state.project.automation);
+        let resumed = automation.reenable(
+            &mut state.project,
+            track_id,
+            lane_index.and_then(|index| usize::try_from(index).ok()),
+        );
+        state.project.automation = automation;
+        let resumed = resumed?;
+        if resumed != 0 {
+            state.edits.push(edit);
+        }
+        return Ok(Some(serde_json::json!(resumed)));
     }
     if let Some((id, action)) = edit.automation_edit()? {
         let mut automation = std::mem::take(&mut state.project.automation);
@@ -1705,7 +1742,11 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         .any(|(operation, _)| *operation == name)
     {
         let mut tool = catalog.definition(name)?;
-        tool["description"] = "Load the single sample reference approved for this run. Use the opaque path returned by search_samples. Adding a track returns its ID; loading an instrument returns true.".into();
+        tool["description"] = if name == "add_session_audio_file" {
+            "Load the sample approved for this local run into a vacant Session audio slot using the opaque path from search_samples. The loop length uses the tempo at dispatch. Returns true on success."
+        } else {
+            "Load the single sample reference approved for this run. Use the opaque path returned by search_samples. Adding a track returns its ID; loading an instrument returns true."
+        }.into();
         return Some(tool);
     }
     if crate::factory_kits::OPERATIONS

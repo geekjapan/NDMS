@@ -4,12 +4,13 @@
 use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::iter::Peekable;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::command::note_moves;
+use crate::curves::overrides::ManualTarget;
 use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
 use crate::{
     ClipId, ClipKind, Command, DeviceKind, ExpressionDimension, NoteId, SessionError, TrackId,
@@ -48,6 +49,7 @@ pub(crate) struct Candidate<'a> {
     pub(crate) manifest: Value,
     pub(crate) ids: CandidateIds,
     pub(crate) original_ids: &'a Identities,
+    session_clip: Option<ClipPosition>,
     sidecar_track_ids: Option<Vec<TrackId>>,
     pub(crate) prepared_samples: Vec<PreparedAudio>,
     pub(crate) state_prune_candidates: BTreeSet<String>,
@@ -55,6 +57,8 @@ pub(crate) struct Candidate<'a> {
     pub(crate) validate_audio_routes: bool,
     pub(crate) validate_midi_routes: bool,
     pub(crate) grouping_budget: Option<ndms_racks::RackReadBudget>,
+    pub(crate) automation_overrides: Option<&'a HashSet<ManualTarget>>,
+    pub(crate) automation_resumes: HashSet<ManualTarget>,
 }
 
 impl<'a> Candidate<'a> {
@@ -67,6 +71,7 @@ impl<'a> Candidate<'a> {
                 shared: ids.clone(),
             },
             original_ids: ids,
+            session_clip: None,
             sidecar_track_ids: None,
             prepared_samples: Vec::new(),
             state_prune_candidates: BTreeSet::new(),
@@ -74,6 +79,8 @@ impl<'a> Candidate<'a> {
             validate_audio_routes: false,
             validate_midi_routes: false,
             grouping_budget: None,
+            automation_overrides: None,
+            automation_resumes: HashSet::new(),
         }
     }
 
@@ -89,6 +96,7 @@ impl<'a> Candidate<'a> {
     pub fn finish(
         mut self,
     ) -> Result<(Cow<'a, ProjectDocument>, Value, Arc<Identities>), SessionError> {
+        crate::live_freeze::validate(&self.manifest)?;
         if self.validate_audio_routes {
             routing::validate_audio(&self.manifest)?;
         }
@@ -183,12 +191,7 @@ impl<'a> Candidate<'a> {
         moves: &mut Peekable<impl Iterator<Item = (NoteId, f64)>>,
     ) -> Result<(), SessionError> {
         let note_ids = &self.ids.clip(position).notes;
-        let track = list(&mut self.manifest, "tracks")?
-            .get_mut(position.track)
-            .ok_or(SessionError::MalformedField("tracks"))?;
-        let clip = list(track, "midiClips")?
-            .get_mut(position.index)
-            .ok_or(SessionError::MalformedField("midiClips"))?;
+        let clip = clip_mut(&mut self.manifest, position)?;
         let notes = list(clip, "notes")?;
         let mut index = first_index;
         while let Some(&(note, start)) = moves.peek() {
@@ -213,6 +216,14 @@ impl<'a> Candidate<'a> {
     fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
         use Command::*;
         match command {
+            EditSessionClip {
+                track,
+                scene,
+                clip,
+                edits,
+            } => {
+                self.edit_session_clip(*track, *scene, *clip, edits)?;
+            }
             EditPatternRows { track, edit } => {
                 let index = self.track_index(*track)?;
                 if self.tracks()[index]["type"].as_u64() != Some(1) {
@@ -267,6 +278,7 @@ impl<'a> Candidate<'a> {
             SetTempo { bpm } => {
                 validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
                 set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
+                self.automation_resumes.remove(&ManualTarget::Tempo);
             }
             MapTempoBoundary {
                 beat,
@@ -346,6 +358,11 @@ impl<'a> Candidate<'a> {
                 sample.install(self, track)?;
             }
             LoadInstrumentSample { track, sample } => sample.install(self, *track)?,
+            AddPreparedSessionAudio {
+                track,
+                scene,
+                sample,
+            } => sample.install(self, *track, *scene)?,
             CreateInstrumentTrack { kind } => {
                 crate::track_authoring::instrument(self, *kind, None)?
             }
@@ -536,6 +553,7 @@ impl<'a> Candidate<'a> {
                     track,
                     kind: ClipKind::Midi,
                     index: *index,
+                    session: false,
                 };
                 if self.ids.0[track]
                     .clips(ClipKind::Midi)
@@ -784,6 +802,10 @@ impl<'a> Candidate<'a> {
                 expected,
                 action,
             } => crate::curves::builtin::apply(self, *track, *expected, action)?,
+            ReenableBuiltinAutomation { track, index } => {
+                let track = track.map(|track| self.track_index(track)).transpose()?;
+                self.reenable_builtin_automation(track, *index);
+            }
             RemoveAutomationLane { track, index } => {
                 crate::curves::remove_automation(self, *track, *index)?
             }
@@ -866,6 +888,7 @@ impl<'a> Candidate<'a> {
                 Some(index) => crate::hosted::insert(self, *track, *index, *plugin_id, Some(name))?,
                 None => crate::hosted::insert_instrument(self, *track, *plugin_id, Some(name))?,
             },
+            EditTrackBounce { track, edit } => crate::live_freeze::apply(self, *track, *edit)?,
             SetTrackFreeze { track, state } => {
                 let index = self.track_index(*track)?;
                 let row = &self.tracks()[index];
@@ -1056,18 +1079,19 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    fn delete_track(&mut self, id: TrackId) -> Result<(), SessionError> {
+    pub(crate) fn delete_track(&mut self, id: TrackId) -> Result<(), SessionError> {
         let index = self.track_index(id)?;
         let count = self.tracks().len();
         let return_slot = self.tracks()[..index]
             .iter()
             .filter(|track| track_is_return(track))
             .count();
-        let removed = self.tracks_mut()?.remove(index);
-        self.ids.0.remove(index);
         let positions: Vec<_> = (0..count)
             .map(|old| (old != index).then(|| if old < index { old } else { old - 1 }))
             .collect();
+        crate::live_freeze::before_remove(self, &positions)?;
+        let removed = self.tracks_mut()?.remove(index);
+        self.ids.0.remove(index);
         routing::remap(&mut self.manifest, &positions)?;
         if track_is_return(&removed) {
             routing::remove_return(&mut self.manifest, &removed, return_slot)?;
@@ -1075,29 +1099,112 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
+    fn edit_session_clip(
+        &mut self,
+        track: TrackId,
+        scene: usize,
+        clip: ClipId,
+        commands: &[Command],
+    ) -> Result<(), SessionError> {
+        use Command::*;
+        if commands.iter().any(|command| {
+            !matches!(
+                command,
+                CreateNote { .. }
+                    | MoveNote { .. }
+                    | MoveNotes { .. }
+                    | DuplicateNote { .. }
+                    | DeleteNote { .. }
+                    | SplitNote { .. }
+                    | SetNoteMute { .. }
+                    | SetNotePitch { .. }
+                    | SetNoteLength { .. }
+                    | SetNoteVelocity { .. }
+                    | SetNoteArticulation { .. }
+                    | SetNoteExpression { .. }
+                    | TransformMidiNotes { .. }
+                    | ReplaceClipControllerCurve { .. }
+                    | GenerateNoteVibrato { .. }
+                    | StoreNoteLilt { .. }
+                    | SetNoteLiltBypass { .. }
+                    | RemoveNoteLilt { .. }
+                    | SetControllerPoint { .. }
+                    | SetClipGain { .. }
+                    | SetClipReversed { .. }
+                    | SetAudioClipTrim { .. }
+                    | SetClipEnvelope { .. }
+                    | SetAudioClipAdsr { .. }
+                    | SetAudioClipWarpMode { .. }
+                    | SetAudioClipWarp { .. }
+            )
+        }) {
+            return Err(SessionError::InvalidEdit(
+                "edit is unavailable for Session clips",
+            ));
+        }
+        let slot = crate::session_slots::Slot::resolve(self, track, scene)?;
+        let index = slot.existing(self)?;
+        let (pos, id) = self
+            .ids
+            .session_clip(&self.manifest, track, scene)
+            .ok_or(SessionError::UnknownClip(clip))?;
+        if pos.index != index || id.id != clip {
+            return Err(SessionError::UnknownClip(clip));
+        }
+        self.session_clip = Some(pos);
+        if pos.kind == ClipKind::Midi && self.clip(pos)["notes"].is_null() {
+            let data = self.clip_mut(pos)?;
+            if data.get("notes").is_some() {
+                data["notes"] = json!([]);
+            }
+        }
+        let result = self.apply_all(commands);
+        self.session_clip = None;
+        result
+    }
+
     pub(crate) fn clip_position(&self, id: ClipId) -> Result<ClipPosition, SessionError> {
+        if let Some(pos) = self.session_clip {
+            return (self.ids.clip(pos).id == id)
+                .then_some(pos)
+                .ok_or(SessionError::UnknownClip(id));
+        }
         self.ids
             .clip_position(id)
             .ok_or(SessionError::UnknownClip(id))
     }
 
     fn note_position(&self, id: NoteId) -> Result<(ClipPosition, usize), SessionError> {
+        if let Some(pos) = self.session_clip {
+            return self
+                .ids
+                .clip(pos)
+                .notes
+                .binary_search(&id)
+                .map(|index| (pos, index))
+                .map_err(|_| SessionError::UnknownNote(id));
+        }
         self.ids
             .note_position(id)
             .ok_or(SessionError::UnknownNote(id))
     }
 
     pub(crate) fn clip(&self, position: ClipPosition) -> &Value {
-        &self.tracks()[position.track][position.kind.field()][position.index]
+        let track = &self.tracks()[position.track];
+        if position.session {
+            let slot = &track["sessionSlots"][position.index];
+            if position.kind == ClipKind::Audio {
+                &slot["audio"]
+            } else {
+                slot
+            }
+        } else {
+            &track[position.kind.field()][position.index]
+        }
     }
 
     pub(crate) fn clip_mut(&mut self, position: ClipPosition) -> Result<&mut Value, SessionError> {
-        list(
-            &mut self.tracks_mut()?[position.track],
-            position.kind.field(),
-        )?
-        .get_mut(position.index)
-        .ok_or(SessionError::MalformedField(position.kind.field()))
+        clip_mut(&mut self.manifest, position)
     }
 
     pub(crate) fn clip_track(&self, track: usize, kind: ClipKind) -> Result<(), SessionError> {
@@ -1292,13 +1399,14 @@ impl<'a> Candidate<'a> {
         }
         let original = self.clip(position);
         let mut peers = vec![position];
-        if let Some(group) = source_id(original)? {
+        if let Some(group) = source_id(original)?.filter(|_| !position.session) {
             for (track, value) in self.tracks().iter().enumerate() {
                 for (index, clip) in items(&value["midiClips"]).iter().enumerate() {
                     let peer = ClipPosition {
                         track,
                         kind: ClipKind::Midi,
                         index,
+                        session: false,
                     };
                     if peer != position && clip["clipSourceId"].as_u64() == Some(group) {
                         let notes = items(&original["notes"]);
@@ -1379,6 +1487,7 @@ impl<'a> Candidate<'a> {
             track,
             kind: ClipKind::Midi,
             index,
+            session: false,
         };
         let clip = self.clip_mut(position)?;
         if clip["controllers"].is_null() {
@@ -1906,6 +2015,25 @@ pub(crate) fn object<'a>(
     value
         .as_object_mut()
         .ok_or(SessionError::MalformedField(field))
+}
+
+fn clip_mut(manifest: &mut Value, position: ClipPosition) -> Result<&mut Value, SessionError> {
+    let track = list(manifest, "tracks")?
+        .get_mut(position.track)
+        .ok_or(SessionError::MalformedField("tracks"))?;
+    let field = if position.session {
+        "sessionSlots"
+    } else {
+        position.kind.field()
+    };
+    let clip = list(track, field)?
+        .get_mut(position.index)
+        .ok_or(SessionError::MalformedField(field))?;
+    if position.session && position.kind == ClipKind::Audio {
+        Ok(&mut clip["audio"])
+    } else {
+        Ok(clip)
+    }
 }
 
 pub(crate) fn list<'a>(

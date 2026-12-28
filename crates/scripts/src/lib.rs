@@ -865,6 +865,30 @@ impl ScriptHost {
                     })
                     .map_err(ScriptError::Input)?;
                 staged.append_commands(&mut ids, reservation, &mut commands)?;
+            } else if let wire::Edit::AddSessionAudioFile {
+                track_id,
+                scene,
+                path,
+            } = &edit
+            {
+                let asset = sample
+                    .as_ref()
+                    .ok_or(ScriptError::Input("sample import requires owner approval"))?;
+                let length = sample_info::import::stage_slot(
+                    &project,
+                    &mut arrangement,
+                    *track_id,
+                    *scene,
+                    path,
+                    &mut sample_frames,
+                )
+                .map_err(ScriptError::Input)?;
+                commands.push(Command::add_prepared_session_audio(
+                    track_order::resolve_track(&ids, *track_id)?,
+                    *scene,
+                    asset.clone(),
+                    length,
+                ));
             } else if let Some(assignment) =
                 sample_info::import::Assignment::parse(&edit).map_err(ScriptError::Input)?
             {

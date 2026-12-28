@@ -163,9 +163,13 @@ pub fn select_binary(format: BinaryFormat, path: &Path) -> Result<PathBuf, Plugi
     let metadata = artifact.metadata()?;
     let extension = artifact.extension().and_then(|value| value.to_str());
     let valid = match format {
+        BinaryFormat::Au => {
+            cfg!(target_os = "macos") && metadata.is_dir() && extension == Some("component")
+        }
         BinaryFormat::Vst3 => metadata.is_dir() && extension == Some("vst3"),
         BinaryFormat::Vst2 => {
-            metadata.is_file() && matches!(extension, Some("dylib" | "so" | "dll"))
+            (metadata.is_file() && matches!(extension, Some("dylib" | "so" | "dll")))
+                || (cfg!(target_os = "macos") && metadata.is_dir() && extension == Some("vst"))
         }
     };
     if !valid {

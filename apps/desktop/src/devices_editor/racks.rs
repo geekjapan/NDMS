@@ -35,6 +35,8 @@ pub(super) struct RackSurface<'a> {
     pub(super) dock: Option<DockControls>,
     pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
     pub(super) drum_audition: bool,
+    pub(super) plugins: &'a [ndms_plugins::PluginDescriptor],
+    pub(super) plugin_visibility: &'a crate::settings::plugin_visibility::Visibility,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -545,7 +547,9 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     if child.bypassed {
         name.push_str(" · Bypassed");
     }
-    let parameters = if child.plugin_id.is_empty() && rack.is_none() {
+    let parameters = if stage == DeviceKind::Audio && !child.plugin_id.is_empty() {
+        Err("Plug-in processing and editing are unavailable in this rack.".into())
+    } else if child.plugin_id.is_empty() && rack.is_none() {
         child_parameters(child, stage)
     } else {
         Ok(Vec::new())

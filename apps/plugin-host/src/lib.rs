@@ -18,6 +18,8 @@ mod editor;
 ))]
 #[path = "portable_editor.rs"]
 mod editor;
+#[cfg(target_os = "macos")]
+mod mac_bundle;
 #[cfg(any(
     target_os = "macos",
     all(
@@ -165,6 +167,11 @@ mod hosted {
             .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?;
         let path = wire::select_binary(format, path)?;
         match format {
+            #[cfg(target_os = "macos")]
+            BinaryFormat::Au => Unit::open_bundle(&path, id, sample_rate)
+                .map(|unit| Box::new(unit) as Box<dyn PluginBackend>),
+            #[cfg(not(target_os = "macos"))]
+            BinaryFormat::Au => Err(PluginError::Rejected("Audio Units require macOS".into())),
             BinaryFormat::Vst2 => vst2::Vst2Unit::open(&path, id, sample_rate)
                 .map(|unit| Box::new(unit) as Box<dyn PluginBackend>),
             BinaryFormat::Vst3 => vst3::Vst3Unit::open(&path, id, sample_rate)
@@ -207,6 +214,12 @@ mod hosted {
             }
             Some(Request::ScanBinary { format, path }) => wire::select_binary(format, &path)
                 .and_then(|path| match format {
+                    #[cfg(target_os = "macos")]
+                    BinaryFormat::Au => au::scan_bundle(&path, f64::from(SAMPLE_RATE)),
+                    #[cfg(not(target_os = "macos"))]
+                    BinaryFormat::Au => {
+                        Err(PluginError::Rejected("Audio Units require macOS".into()))
+                    }
                     BinaryFormat::Vst2 => vst2::scan(&path),
                     BinaryFormat::Vst3 => vst3::scan(&path),
                 })

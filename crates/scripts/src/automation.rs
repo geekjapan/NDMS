@@ -433,6 +433,50 @@ mod editing {
             }).collect::<Vec<_>>()))
         }
 
+        #[cfg(feature = "worker")]
+        pub(crate) fn reenable(
+            &mut self,
+            project: &mut ProjectView,
+            id: u32,
+            index: Option<usize>,
+        ) -> Result<usize, &'static str> {
+            if project.automation_track(id).is_err() {
+                return Ok(0);
+            }
+            let owner = self.owner(id)?;
+            let tempo = AutomationLaneKey(6, -1, -1);
+            let mut resumed = Vec::new();
+            for (lane_index, lane) in owner.lanes.iter().enumerate() {
+                let Some(key) = lane.key else { continue };
+                if index.is_some_and(|index| index != lane_index)
+                    || lane.concealed
+                    || lane.count == 0
+                    || range(project, id, key).is_err()
+                    || !(owner.overridden.contains(&key)
+                        || key == tempo
+                            && project.initial_tempo_curve
+                            && project.tempo_override_requested)
+                {
+                    continue;
+                }
+                if key == tempo {
+                    let points = lane
+                        .points
+                        .as_deref()
+                        .ok_or("tempo curve exceeds the snapshot limit")?;
+                    project.transport.bpm =
+                        ndms_session::automation_tempo_at(points, project.transport.position_beats)
+                            .map_err(|_| "project tempo map is invalid")?;
+                    project.tempo_override_requested = false;
+                    project.tempo_automated = true;
+                }
+                resumed.push(key);
+            }
+            let owner = self.owners.get_mut(&id).unwrap().as_mut().unwrap();
+            owner.overridden.retain(|key| !resumed.contains(key));
+            Ok(resumed.len())
+        }
+
         pub(crate) fn stage(
             &mut self,
             project: &ProjectView,

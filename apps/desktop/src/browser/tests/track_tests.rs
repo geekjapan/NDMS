@@ -269,3 +269,137 @@ fn f1741_track_inspector_uses_the_instrument_articulation_controls() {
     ui.click("Bus");
     assert!(control(&ui.frame(), "Edit maps…").is_none());
 }
+
+#[test]
+fn f1741_inspector_live_freeze_edit_discard_done_and_confirm_flatten() {
+    let mut ui = Inspector::open(document(json!([
+        {"type":1,"name":"Lead","instrument":{"kind":0},"midiClips":[
+            {"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":0.5,"velocity":0.8}]}
+        ]}
+    ])));
+    wait_for(|| {
+        let ws = ui.app.workspace.as_mut().unwrap();
+        if ws.assets.poll() {
+            ws.refresh();
+        }
+        ws.assets.validation.is_some()
+    });
+    ui.click("Lead");
+    ui.click("Live freeze");
+    assert!(ui.app.freeze.is_some());
+    wait_for(|| {
+        ui.app.tick_freeze(&ui.ctx);
+        ui.app.freeze.is_none()
+    });
+    let before = ui.manifest().clone();
+    assert_eq!(before["tracks"][1]["name"], "Lead (frozen)");
+    assert_eq!(before["tracks"][0]["mute"], true);
+    assert!(before["tracks"][0]["instrument"].is_object());
+    let first = before["tracks"][1]["audioClips"][0]["sample"].clone();
+    assert!(first.is_string());
+
+    ui.click("Lead (frozen)");
+    ui.click("Edit source");
+    assert_eq!(ui.manifest()["tracks"][1]["mute"], true);
+    ui.click("Discard");
+    assert_eq!(ui.manifest(), &before);
+
+    ui.click("Edit source");
+    {
+        let ws = ui.app.workspace.as_mut().unwrap();
+        let source = ws.session.track_id(0).unwrap();
+        let clip = ws
+            .session
+            .clip_id(source, ndms_session::ClipKind::Midi, 0)
+            .unwrap();
+        let note = ws.session.note_id(clip, 0).unwrap();
+        ws.session
+            .apply(
+                ws.session.stamp(),
+                &[ndms_session::Command::SetNotePitch { note, pitch: 72 }],
+            )
+            .unwrap();
+    }
+    ui.app.revision_changed(&ui.ctx);
+    wait_for(|| {
+        let ws = ui.app.workspace.as_mut().unwrap();
+        if ws.assets.poll() {
+            ws.refresh();
+        }
+        ws.assets.validation.is_some()
+    });
+    ui.click("Done (re-freeze)");
+    assert!(ui.app.freeze.is_some());
+    wait_for(|| {
+        ui.app.tick_freeze(&ui.ctx);
+        ui.app.freeze.is_none()
+    });
+    assert_ne!(ui.manifest()["tracks"][1]["audioClips"][0]["sample"], first);
+    assert_eq!(
+        ui.manifest()["tracks"][1]["audioClips"][0]["lengthFrames"],
+        before["tracks"][1]["audioClips"][0]["lengthFrames"],
+    );
+
+    ui.activate("Edit source");
+    let ws = ui.app.workspace.as_mut().unwrap();
+    let source = ws.session.track_id(0).unwrap();
+    assert!(ws.session.live_freeze_link(source).unwrap().editing);
+    let clip = ws
+        .session
+        .clip_id(source, ndms_session::ClipKind::Midi, 0)
+        .unwrap();
+    ws.session
+        .apply(
+            ws.session.stamp(),
+            &[ndms_session::Command::DeleteClip { clip }],
+        )
+        .unwrap();
+    ui.app.revision_changed(&ui.ctx);
+    wait_for(|| {
+        let ws = ui.app.workspace.as_mut().unwrap();
+        if ws.assets.poll() {
+            ws.refresh();
+        }
+        ws.assets.validation.is_some()
+    });
+    ui.activate("Done (re-freeze)");
+    assert!(ui.app.freeze.is_some());
+    wait_for(|| {
+        ui.app.tick_freeze(&ui.ctx);
+        ui.app.freeze.is_none()
+    });
+    let ws = ui.app.workspace.as_ref().unwrap();
+    let document = ws.session.document();
+    assert!(!ws.session.live_freeze_link(source).unwrap().editing);
+    let old_bounce = &before["tracks"][1]["audioClips"][0];
+    let new_bounce = &document.manifest()["tracks"][1]["audioClips"][0];
+    assert_eq!(new_bounce["lengthFrames"], old_bounce["lengthFrames"]);
+    let sample = document
+        .resolve_sample(new_bounce["sample"].as_str().unwrap())
+        .unwrap();
+    let (pcm, _) = document.resident_sample(&sample).unwrap();
+    assert!(pcm.frames.iter().all(|&frame| frame == [0.0; 2]));
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live-frozen.nota");
+    ui.save(&path);
+    let mut reopened = Inspector::open(ProjectDocument::open(&path).unwrap());
+    reopened.click("Lead");
+    let linked = reopened.manifest().clone();
+    reopened.click("Flatten");
+    reopened.click("Cancel");
+    assert_eq!(reopened.manifest(), &linked);
+
+    reopened.activate("Flatten");
+    assert!(matches!(
+        reopened.app.modal,
+        Some(crate::Modal::FlattenTrack(..))
+    ));
+    reopened.click("Confirm flatten");
+    assert_eq!(reopened.manifest()["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(reopened.manifest()["tracks"][0]["name"], "Lead");
+    assert!(reopened.manifest()["tracks"][0]["instrument"].is_null());
+    let ws = reopened.app.workspace.as_mut().unwrap();
+    ws.session.undo(ws.session.stamp()).unwrap();
+    assert_eq!(reopened.manifest(), &linked);
+}

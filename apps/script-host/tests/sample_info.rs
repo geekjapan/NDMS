@@ -653,3 +653,104 @@ fn replacing_legacy_and_empty_stateful_samplers_reads_the_new_receipt_and_actual
         assert_eq!(result[i]["frames"], 4800);
     }
 }
+
+#[test]
+fn session_audio_import_preserves_the_sample_grant_and_slot_edit_boundary() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = ProjectSession::new(document(json!([{"type":0,"name":"Audio"}])));
+    let source = r#"
+        tool({can:'change',run() {
+            const {path} = nota.search_samples({}).samples[0];
+            const trackId = nota.get_overview().tracks[0].id;
+            const added = nota.add_session_audio_file({trackId,scene:1,path});
+            const {lengthBeats, loop, scene} = nota.get_session().filledSlots[0];
+            return {added,lengthBeats,loop,scene};
+        }})
+    "#;
+    let original = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let current = Arc::new(AtomicBool::new(true));
+    let lease = current.clone();
+    let run = approved_import(&host, &session, source, move || {
+        lease.load(Ordering::Acquire)
+    });
+    let staged = host.execute(run, &cancel).unwrap();
+    current.store(false, Ordering::Release);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().sample_files().count(), 0);
+
+    let run = approved_import(&host, &session, source, || true);
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    let committed = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        committed.result,
+        json!({"added":true,"lengthBeats":0.2,"loop":true,"scene":1})
+    );
+    let added = session.document().manifest()["tracks"][0]["sessionSlots"][0].clone();
+    assert_eq!(added["lengthBeats"], 0.2);
+    assert_eq!(added["audio"]["lengthFrames"], 4800);
+    assert_eq!(added["audio"]["sourceOffsetFrames"], 0.0);
+    let reference = added["audio"]["sample"].as_str().unwrap();
+    assert!(
+        session
+            .document()
+            .resolve_sample(reference)
+            .unwrap()
+            .is_file()
+    );
+    assert_eq!(session.document().sample_files().count(), 1);
+
+    for (script, message) in [
+        (source, "destination session slot is occupied"),
+        (
+            r#"tool({can:'change',run(){
+            const trackId = nota.get_overview().tracks[0].id;
+            try { nota.add_session_audio_file({trackId,scene:0,path:'/unapproved.wav'}); } catch {}
+        }})"#,
+            "sample is not approved for this local run",
+        ),
+    ] {
+        let run = approved_import(&host, &session, script, || true);
+        let Err(error) = host.execute(run, &cancel) else {
+            panic!("invalid import staged");
+        };
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(session.stamp(), committed.stamp);
+    }
+
+    let source = r#"
+        tool({can:'destroy',run() {
+            const {path} = nota.search_samples({}).samples[0];
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.clear_session_slot({trackId,scene:1});
+            return nota.add_session_audio_file({trackId,scene:1,path});
+        }})
+    "#;
+    let run = approved_import(&host, &session, source, || true);
+    let staged = host.execute(run, &cancel).unwrap();
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.stamp(), committed.stamp);
+    let run = approved_import(&host, &session, source, || true);
+    let staged = host.execute(run, &cancel).unwrap();
+    let replaced = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(replaced.result, true);
+    session.undo(replaced.stamp).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["sessionSlots"][0],
+        added
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert_eq!(session.document().sample_files().count(), 0);
+    assert!(!session.can_undo());
+}

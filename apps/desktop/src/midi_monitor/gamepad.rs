@@ -205,7 +205,8 @@ impl State {
             self.receiving = false;
             self.generation = generation;
         }
-        let receiving = routing.receiving && routing.editing && !poll.overrun;
+        let mapping = routing.editing || routing.writing_parameters;
+        let receiving = routing.receiving && mapping && !poll.overrun;
         let was_receiving = std::mem::replace(&mut self.receiving, receiving);
         let receiving = receiving && was_receiving;
         let launch_enabled = routing.receiving
@@ -247,7 +248,7 @@ impl State {
         for hold in self.holds.values_mut() {
             hold.pads.retain(|&id| attached(id) && receiving);
         }
-        if routing.editing {
+        if mapping {
             self.holds.retain(|_, hold| {
                 if hold.pads.is_empty() {
                     routing.write_button(hold, false, false, &mut edits);
@@ -296,6 +297,7 @@ impl State {
                 .is_none_or(|pad| pad.connected_at == edge.host_time);
             let live = receiving && !initial;
             let captured = live
+                && routing.editing
                 && edge.host_time >= learner.since
                 && learner.bind(control, session, routing.surface, &mut edits);
             if let Some(launch) = launch.filter(|_| launch_receiving && !initial)
@@ -333,7 +335,7 @@ impl State {
 
         let learned_axis = poll
             .sampled_at
-            .filter(|&time| receiving && time >= learner.since)
+            .filter(|&time| receiving && routing.editing && time >= learner.since)
             .and_then(|_| {
                 axes.iter()
                     .filter(|axis| axis.deliberate)
@@ -423,6 +425,7 @@ pub(super) struct Routing<'a> {
     pub selected: Option<TrackId>,
     pub surface: Option<&'a hosted::Surface<'a>>,
     pub editing: bool,
+    pub writing_parameters: bool,
     pub receiving: bool,
 }
 

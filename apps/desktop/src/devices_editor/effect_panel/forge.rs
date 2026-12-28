@@ -7,7 +7,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 use ndms_effects::{Effect, ProcessContext};
 
-use super::{Panel, tabs};
+use super::{Panel, oversampling, tabs};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
 const AMOUNT: usize = 0;
@@ -25,15 +25,7 @@ const CURVES: usize = HEADER + 4 * HARMONICS;
 const SCOPE: usize = CURVES + 8 * POINTS;
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let mut selection = choice(panel.value(OVERSAMPLE), 3);
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Oversample");
-        for (i, label) in ["Off", "2×", "4×", "8×"].into_iter().enumerate() {
-            if ui.selectable_value(&mut selection, i, label).changed() {
-                panel.set(OVERSAMPLE, i as f64 / 3.0);
-            }
-        }
-    });
+    let selection = oversampling(ui, panel, OVERSAMPLE, "OVERSAMPLE");
     let active = [0, 1, 2].map(|stage| panel.value(STAGE_ON + stage * STAGE_STRIDE) >= 0.5);
     if selection == 0
         && active.iter().enumerate().any(|(stage, &on)| {

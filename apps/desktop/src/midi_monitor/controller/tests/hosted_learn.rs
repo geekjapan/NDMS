@@ -97,7 +97,7 @@ fn simulate(
     let (commands, edits, _, _) = controller.poll_with_hosted(
         &Context::default(),
         (Some(session), session.track_id(1)),
-        true,
+        (true, false),
         (surface, intent),
         &mut |_, _, _, _| {},
         None,

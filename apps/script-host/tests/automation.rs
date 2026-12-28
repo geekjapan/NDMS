@@ -319,3 +319,116 @@ fn published_changes_work_but_published_destruction_and_watch_edits_fail() {
         assert_eq!(session.document().manifest(), &before);
     }
 }
+
+#[test]
+fn script_reenables_only_selected_builtin_automation_at_commit() {
+    use ndms_scripts::ScriptTransport;
+
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = project(json!([{
+        "type":0,"name":"Audio","automation":[
+            {"target":0,"points":[{"beat":0,"value":0.5}]},
+            {"target":1,"points":[{"beat":0,"value":0.25}]}
+        ]
+    }]));
+    let track = session.track_id(0).unwrap();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[
+                Command::SetVolume { track, value: 0.75 },
+                Command::SetPan { track, value: -0.5 },
+            ],
+        )
+        .unwrap();
+    let source = r#"
+        tool({can:"change",run() {
+            const trackId=nota.get_overview().tracks[0].id;
+            const lanes=()=>nota.list_automation({trackId}).map(lane=>lane.overridden);
+            const before=lanes();
+            const single=nota.reenable_automation({trackId,laneIndex:1});
+            const between=lanes();
+            const absent=nota.reenable_automation({trackId,laneIndex:15});
+            const all=nota.reenable_automation({trackId});
+            const repeated=nota.reenable_automation({trackId});
+            return {before,single,between,absent,all,repeated,after:lanes()};
+        }})
+    "#;
+    let original = session.document().manifest().clone();
+    session.mark_saved();
+    let stamp = session.stamp();
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.overridden_automation(Some(track)).count(), 2);
+
+    host.revoke(Fingerprint::of(source).unwrap());
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Revoked(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.overridden_automation(Some(track)).count(), 2);
+
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let committed = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        committed.result,
+        json!({
+            "before":[true,true],"single":1,"between":[true,false],"absent":0,
+            "all":1,"repeated":0,"after":[false,false]
+        })
+    );
+    assert_ne!(committed.stamp, stamp);
+    assert_eq!(session.overridden_automation(Some(track)).count(), 0);
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.is_dirty());
+    session.undo(committed.stamp).unwrap();
+    assert!(!session.can_undo());
+
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["automation"] = json!([{
+        "target": 6, "points": [{"beat":0,"value":100},{"beat":8,"value":144}]
+    }]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let source = r#"
+        tool({can:"change",run({lastTempo}) {
+            const trackId=nota.get_overview().masterTrackId;
+            nota.set_tempo({bpm:151});
+            const before=nota.get_transport().bpm;
+            const count=nota.reenable_automation({trackId});
+            const resumed=nota.get_transport().bpm;
+            if (lastTempo) nota.set_tempo({bpm:160});
+            return {before,count,resumed,overridden:nota.list_automation({trackId})[0].overridden};
+        }})
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    for last_tempo in [false, true] {
+        let original = session.document().manifest().clone();
+        let run = host
+            .prepare(&session, source, json!({"lastTempo": last_tempo}))
+            .unwrap()
+            .with_transport(
+                &session,
+                ScriptTransport {
+                    position_beats: 4.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        let committed = host.commit(&mut session, staged, &cancel).unwrap();
+        assert_eq!(
+            committed.result,
+            json!({
+                "before":151,"count":1,"resumed":122,"overridden":last_tempo
+            })
+        );
+        assert_eq!(session.tempo_overridden(), last_tempo);
+        let bpm = session.playback_tempo().unwrap().bpm_at(4.0);
+        assert!((bpm - if last_tempo { 160.0 } else { 122.0 }).abs() < 1e-10);
+        session.undo(committed.stamp).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+    }
+}

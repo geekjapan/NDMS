@@ -110,6 +110,7 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         (DeviceKind::Instrument, 11) => Some(("Vector X", "vecx", 0.0, 1.0)),
         _ => None,
     };
+    let shutter = (stage, kind) == (DeviceKind::Audio, 19);
     let midi_scaled = match (stage, kind) {
         (DeviceKind::Midi, 0) => Some(("Gate", 3, 0.0, 200.0, 100.0)),
         (DeviceKind::Midi, 3) => Some(("Gate", 1, 0.0, 200.0, 100.0)),
@@ -121,7 +122,8 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         .nodes
         .iter()
         .find_map(|(id, node)| {
-            if scaled.is_some_and(|(label, ..)| node.label() != Some(label))
+            if (shutter && node.label() != Some("Floor dB"))
+                || scaled.is_some_and(|(label, ..)| node.label() != Some(label))
                 || midi_scaled.is_some_and(|(label, ..)| node.label() != Some(label))
             {
                 return None;
@@ -169,6 +171,13 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
             "{title}: {edits:?}"
         );
         f64::from(wanted as f32 / factor)
+    } else if shutter {
+        assert_eq!((min, max), (-120.0, 0.0), "{title}");
+        assert!(matches!(
+            &edits[..],
+            [Command::SetDeviceParameter { index: 5, .. }]
+        ));
+        if wanted == max { 1.0 } else { 0.0 }
     } else {
         wanted
     };
@@ -183,7 +192,10 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
     assert_ne!(*session.document().manifest(), before, "{title}");
     let read = |tree: accesskit::TreeUpdate| {
         // Revision-bound controls get a fresh ID to discard gestures from the prior edit.
-        if let Some((label, ..)) = scaled {
+        if let Some(label) = scaled
+            .map(|(label, ..)| label)
+            .or(shutter.then_some("Floor dB"))
+        {
             let mut numeric = tree
                 .nodes
                 .iter()

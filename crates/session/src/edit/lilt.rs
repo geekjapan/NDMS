@@ -54,9 +54,17 @@ impl Settings {
 impl ProjectSession {
     /// The playback state of an existing version-5 LILT take on an editable note.
     pub fn note_lilt_bypassed(&self, note: NoteId) -> Option<bool> {
-        let (clip, index) = self.current.ids.note_position(note)?;
-        let note = &self.document().manifest()["tracks"][clip.track][clip.kind.field()][clip.index]
-            ["notes"][index];
+        let ids = &self.current.ids;
+        let (clip, index) = ids
+            .note_position(note)
+            .or_else(|| ids.note_position_in(note, true))?;
+        let field = if clip.session {
+            "sessionSlots"
+        } else {
+            clip.kind.field()
+        };
+        let note =
+            &self.document().manifest()["tracks"][clip.track][field][clip.index]["notes"][index];
         if note["muted"].as_bool() == Some(true) {
             return None;
         }

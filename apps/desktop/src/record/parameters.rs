@@ -9,7 +9,10 @@ use ndms_session::{
     ProjectSession, SessionError, Stamp,
 };
 
-use crate::Desktop;
+use super::{Capture, Phase, capture::ParameterPosition};
+use crate::{Action, Desktop};
+
+pub(super) type Write = (Command, Vec<Point>);
 
 pub(crate) const AUTOMATION_POINTS_REDUCED: &str =
     "Automation recorded with reduced point density to fit the lane limit.";
@@ -85,7 +88,7 @@ impl Pass {
         Ok(())
     }
 
-    fn finish(&self, end: f64) -> Result<(Command, Vec<Point>), SessionError> {
+    fn finish(&self, end: f64) -> Result<Write, SessionError> {
         if !(self.last_beat..=1e8).contains(&end) {
             return Err(SessionError::InvalidEdit(
                 "automation write crossed a seek or loop",
@@ -128,6 +131,51 @@ pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: boo
 }
 
 impl ParameterRecording {
+    fn advance_take(&mut self, capture: &mut Capture, position: ParameterPosition) -> bool {
+        let mut simplified = false;
+        if let Some(mut previous) = capture.parameter_lap {
+            while previous.index < position.index {
+                simplified |= self.finish_lap(capture, previous, previous.end_beat);
+                let Some(next) = capture
+                    .parameter_position_at(previous.next_frame)
+                    .filter(|next| next.index > previous.index)
+                else {
+                    break;
+                };
+                for pass in self.pointer.iter_mut().chain(&mut self.latched) {
+                    let value = pass.samples.last().unwrap().value;
+                    pass.samples.clear();
+                    pass.samples.push(Point {
+                        beat: next.start_beat,
+                        value,
+                        curve: 0.0,
+                    });
+                    pass.last_beat = next.start_beat;
+                    pass.simplified = false;
+                }
+                previous = next;
+            }
+        }
+        capture.parameter_lap = Some(position);
+        simplified
+    }
+
+    fn finish_lap(&self, capture: &mut Capture, position: ParameterPosition, end: f64) -> bool {
+        let mut simplified = false;
+        let writes = self
+            .pointer
+            .iter()
+            .chain(&self.latched)
+            .filter(|pass| pass.stamp == position.stamp)
+            .filter_map(|pass| {
+                simplified |= pass.simplified;
+                pass.finish(end.clamp(pass.last_beat, 1e8)).ok()
+            })
+            .collect();
+        capture.write_parameters(position.index, writes);
+        simplified
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.cancel_pointer();
         self.latched.clear();
@@ -265,18 +313,55 @@ impl Desktop {
         self.modal.is_none()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
-            && self.parameter_write_clock_available()
+            && self.parameter_write_position().is_some()
     }
 
-    fn parameter_write_clock_available(&self) -> bool {
-        self.tempo_recording.armed
+    fn parameter_write_position(&self) -> Option<f64> {
+        if self.freeze.is_some() || self.script_scene_capture.is_some() {
+            return None;
+        }
+        let session = &self.workspace.as_ref()?.session;
+        if let Some((stamp, beat)) = self.recording.arrangement_parameter_position() {
+            return (stamp == session.stamp()).then_some(beat);
+        }
+        (self.tempo_recording.armed
             && self.playback.playing
             && !self.recording.busy()
-            && self.freeze.is_none()
-            && self.script_scene_capture.is_none()
-            && self.workspace.as_ref().is_some_and(|workspace| {
-                self.playback.parameter_write_available(&workspace.session)
-            })
+            && self.playback.parameter_write_available(session))
+        .then_some(self.playback.beat)
+    }
+
+    fn advance_arrangement_parameter_lap(&mut self) -> Option<f64> {
+        let Phase::Capturing(capture) = &mut self.recording.phase else {
+            return None;
+        };
+        let position = capture.parameter_position()?;
+        if self.parameter_recording.advance_take(capture, position) {
+            self.status(AUTOMATION_POINTS_REDUCED);
+        }
+        Some(position.beat)
+    }
+
+    pub(crate) fn arrangement_parameter_action(&self, action: &Action) -> bool {
+        if !self.recording.arrangement_captures_parameters() || !self.parameter_write_available() {
+            return false;
+        }
+        let session = &self.workspace.as_ref().unwrap().session;
+        let recordable = |command: &Command| session.recordable_parameter(command).is_some();
+        match action {
+            Action::ControllerCommands(_) => true,
+            Action::PanelCommands(stamp, commands) => {
+                *stamp == session.stamp() && !commands.is_empty() && commands.iter().all(recordable)
+            }
+            Action::DeviceEditorEdit(crate::devices_editor::DeviceEditorEdit::Local(command)) => {
+                recordable(command)
+            }
+            Action::ControlAutomation(
+                stamp,
+                crate::control_automation::Request::Reset(command),
+            ) => *stamp == session.stamp() && recordable(command),
+            _ => false,
+        }
     }
 
     pub(crate) fn publish_graph_recording(&self, ctx: &Context) {
@@ -296,6 +381,7 @@ impl Desktop {
     }
 
     fn sample_parameter(&mut self, stamp: Stamp, command: Command, latched: bool, immediate: bool) {
+        let take_beat = self.advance_arrangement_parameter_lap();
         let Some(session) = self.workspace.as_ref().map(|workspace| &workspace.session) else {
             return;
         };
@@ -305,7 +391,9 @@ impl Desktop {
         let Some((target, value)) = session.recordable_parameter(&command) else {
             return;
         };
-        let beat = self.playback.beat;
+        let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
+            return;
+        };
         let recording = &mut self.parameter_recording;
         let (passes, other) = if latched {
             (&mut recording.latched, &recording.pointer)
@@ -346,19 +434,24 @@ impl Desktop {
                 || input.pointer.button_pressed(egui::PointerButton::Secondary)
                 || input.pointer.secondary_clicked()
         });
-        let clock_available = self.parameter_write_clock_available();
-        let can_touch = self.parameter_write_available() && !cancelled;
-        if cancelled || (clock_available && !can_touch) {
+        if cancelled {
             self.parameter_recording.cancel_pointer();
         }
-        let beat = self.playback.beat;
+        let take_beat = self.advance_arrangement_parameter_lap();
+        let beat = take_beat.or_else(|| self.parameter_write_position());
+        let clock_available = beat.is_some();
+        let can_touch = self.parameter_write_available() && !cancelled;
+        if !cancelled && clock_available && !can_touch {
+            self.parameter_recording.cancel_pointer();
+        }
         let recording = &self.parameter_recording;
         if !clock_available
-            || recording
-                .pointer
-                .iter()
-                .chain(&recording.latched)
-                .any(|pass| beat < pass.last_beat)
+            || take_beat.is_none()
+                && recording
+                    .pointer
+                    .iter()
+                    .chain(&recording.latched)
+                    .any(|pass| beat.is_some_and(|beat| beat < pass.last_beat))
         {
             self.finish_parameter_recording(ctx);
         } else if can_touch {
@@ -465,7 +558,8 @@ impl Desktop {
 
     pub(crate) fn controller_parameter_commands(&mut self, commands: Vec<Command>) -> Vec<Command> {
         let writing = self.parameter_write_available();
-        if !writing && !self.parameter_recording_pending() {
+        let taking = self.recording.arrangement_captures_parameters();
+        if !taking && !writing && !self.parameter_recording_pending() {
             return commands;
         }
         let stamp = self.workspace.as_ref().unwrap().session.stamp();
@@ -474,17 +568,18 @@ impl Desktop {
             .filter_map(|command| {
                 let session = &self.workspace.as_ref().unwrap().session;
                 let Some((target, _)) = session.recordable_parameter(&command) else {
-                    return Some(command);
+                    return (!taking).then_some(command);
                 };
                 if writing {
                     self.sample_parameter(stamp, command, true, false);
                     return None;
                 }
-                (!self
-                    .parameter_recording
-                    .latched
-                    .iter()
-                    .any(|pass| pass.target == target))
+                (!taking
+                    && !self
+                        .parameter_recording
+                        .latched
+                        .iter()
+                        .any(|pass| pass.target == target))
                 .then_some(command)
             })
             .collect()
@@ -517,7 +612,10 @@ impl Desktop {
     }
 
     pub(crate) fn hold_parameter_latches(&mut self) {
-        let beat = self.playback.beat;
+        let take_beat = self.advance_arrangement_parameter_lap();
+        let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
+            return;
+        };
         let stamp = self
             .workspace
             .as_ref()
@@ -536,6 +634,9 @@ impl Desktop {
     }
 
     pub(crate) fn finish_parameter_recording(&mut self, ctx: &Context) -> bool {
+        if self.recording.arrangement_captures_parameters() {
+            return true;
+        }
         let Some(workspace) = &mut self.workspace else {
             return true;
         };
@@ -563,8 +664,26 @@ impl Desktop {
         }
     }
 
+    pub(super) fn finish_take_parameters(&mut self, capture: &mut Capture, ctx: &Context) {
+        let recording = &mut self.parameter_recording;
+        if let Some(position) = capture.parameter_end() {
+            let reduced = recording.advance_take(capture, position);
+            if recording.finish_lap(capture, position, position.beat) || reduced {
+                self.status(AUTOMATION_POINTS_REDUCED);
+            }
+            capture.keep_parameters();
+        }
+        self.parameter_recording.cancel();
+        self.midi_monitor.end_automation_pass();
+        ctx.request_repaint();
+    }
+
     fn commit_parameter_passes(&mut self, stamp: Stamp, passes: Vec<Pass>, ctx: &Context) -> bool {
-        let end = self.playback.beat;
+        let position = match &self.recording.phase {
+            Phase::Capturing(capture) => capture.parameter_lap,
+            _ => None,
+        };
+        let end = position.map_or(self.playback.beat, |position| position.beat);
         let mut simplified = false;
         let writes = passes
             .into_iter()
@@ -582,6 +701,15 @@ impl Desktop {
                 return false;
             }
         };
+        if let Phase::Capturing(capture) = &mut self.recording.phase
+            && let Some(position) = position
+        {
+            capture.write_parameters(position.index, writes);
+            if simplified {
+                self.status(AUTOMATION_POINTS_REDUCED);
+            }
+            return true;
+        }
         let mut accepted = false;
         self.edit(ctx, |session| {
             let (after, reduced_at_splice) = session.apply_recorded_parameters(stamp, &writes)?;

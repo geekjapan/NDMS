@@ -2,10 +2,11 @@
 // Frozen audio wire layout and tempo placement adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::sync::Arc;
+use std::{fs::File, io::Read, sync::Arc};
 
 use crate::RenderError;
 use ndms_media::Audio;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_transport::{TempoMap, TempoPoint};
 use serde_json::Value;
 
@@ -105,6 +106,58 @@ struct Point {
 }
 
 impl Frozen {
+    /// Read the checked, portable frozen state for an arrangement track.
+    pub fn read_track(doc: &ProjectDocument, index: usize, rate: f64) -> Result<Self, RenderError> {
+        let invalid = |detail: &str| {
+            RenderError::InvalidSetting(format!("Track {}.frozenState: {detail}", index + 1))
+        };
+        let reference = doc.manifest()["tracks"][index]["frozenState"]
+            .as_str()
+            .filter(|path| path.replace('\\', "/").starts_with("plugin-states/"))
+            .ok_or_else(|| invalid("expected a plugin-states/ bundle reference"))?;
+        let decode = |bytes: &[u8]| {
+            Self::decode_project(bytes, rate)
+                .ok_or_else(|| invalid("unsupported or corrupt frozen audio"))
+        };
+        if let Some(bytes) = doc.staged_plugin_bytes(reference) {
+            return decode(bytes);
+        }
+        let path = doc
+            .resolve_bundle_file(reference)
+            .map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
+        let mut bytes = Vec::new();
+        let file = File::open(path).map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
+        let max = i32::MAX as u64;
+        let len = file
+            .metadata()
+            .map_err(|error| invalid(&format!("{reference:?}: {error}")))?
+            .len();
+        if len > max {
+            return Err(invalid("frozen audio exceeds the wire size limit"));
+        }
+        file.take(max + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
+        if bytes.len() as u64 > max {
+            return Err(invalid("frozen audio exceeds the wire size limit"));
+        }
+        decode(&bytes)
+    }
+
+    /// Materialize the frozen track at its current playback tempo as a plain WAV source.
+    pub fn flattened_audio(&self, tempo: &TempoMap, rate: u32) -> Result<Arc<Audio>, RenderError> {
+        if self.routing_latency(f64::from(rate)) != 0 {
+            return Err(RenderError::InvalidSetting(
+                "flattening a capture with plug-in or routing latency is unavailable".into(),
+            ));
+        }
+        let audio =
+            self.for_playback_limited(tempo, f64::from(rate), PreparedAudio::MAX_VERIFIED_FRAMES)?;
+        Ok(Arc::new(Audio {
+            sample_rate: rate,
+            frames: Arc::unwrap_or_clone(audio).frames,
+        }))
+    }
     pub fn routing_latency(&self, rate: f64) -> usize {
         self.routing.as_ref().map_or(0, |routing| {
             (f64::from(routing.latency) * rate / routing.rate)
@@ -238,6 +291,15 @@ impl Frozen {
         tempo: &TempoMap,
         rate: f64,
     ) -> Result<Arc<Audio<f64>>, RenderError> {
+        self.for_playback_limited(tempo, rate, MAX_FRAMES)
+    }
+
+    fn for_playback_limited(
+        &self,
+        tempo: &TempoMap,
+        rate: f64,
+        max_frames: usize,
+    ) -> Result<Arc<Audio<f64>>, RenderError> {
         if valid_rate(rate).is_none() {
             return Err(RenderError::InvalidSampleRate);
         }
@@ -254,6 +316,7 @@ impl Frozen {
         let playback_clock = retained_clock.as_ref().unwrap_or(tempo);
         if source_clock.is_none()
             && start == 0.0
+            && self.audio.frames.len() <= max_frames
             && !playback_clock.has_tempo_lane()
             && self.audio.sample_rate == rate
             && (self.samples_per_beat * playback_clock.bpm_at(0.0) / 60.0 - rate).abs() < 1e-8
@@ -269,7 +332,7 @@ impl Frozen {
             |clock| clock.beat_at_seconds(origin + frames / capture_rate),
         );
         let length = (playback_clock.seconds_at(end_beat) * rate).ceil();
-        if !(1.0..=MAX_FRAMES as f64).contains(&length) {
+        if !(1.0..=max_frames as f64).contains(&length) {
             return Err(RenderError::InvalidSetting(
                 "frozen audio length is out of range".into(),
             ));

@@ -28,7 +28,7 @@ mod orbit;
 mod prism;
 mod reverb;
 mod shifter;
-mod shutter;
+pub(super) mod shutter;
 mod strata;
 #[cfg(test)]
 mod tests;
@@ -388,4 +388,23 @@ fn tabs(ui: &mut Ui, labels: &[&str]) -> usize {
     });
     ui.data_mut(|data| data.insert_temp(id, active));
     active
+}
+
+fn oversampling(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, title: &str) -> usize {
+    let labels = ["Off", "2×", "4×", "8×"];
+    let last = labels.len() - 1;
+    let mut selected = (panel.value(index) as f32 * last as f32).round() as usize;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(title);
+        for (step, label) in labels.into_iter().enumerate() {
+            if ui
+                .selectable_value(&mut selected, step, label)
+                .on_hover_text("Oversampling reduces aliasing during saturation")
+                .changed()
+            {
+                panel.set(index, step as f64 / last as f64);
+            }
+        }
+    });
+    selected
 }

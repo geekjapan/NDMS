@@ -62,11 +62,15 @@ impl DesktopBrowser {
     }
 
     fn tab(&mut self, text: &str) -> FullOutput {
-        let output = self.frame(vec![]);
+        let mut output = self.frame(vec![]);
         if visible_text(&output, text).is_none() {
             let rail = visible_text(&output, "Files").expect("visible Files rail tab");
-            self.frame(vec![Event::PointerMoved(rail), scroll(-180.0)]);
-            self.wait_for(text);
+            for _ in 0..16 {
+                output = self.frame(vec![Event::PointerMoved(rail), scroll(-24.0)]);
+                if visible_text(&output, text).is_some() {
+                    break;
+                }
+            }
         }
         self.click(text)
     }

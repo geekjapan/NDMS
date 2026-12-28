@@ -76,6 +76,29 @@ impl Monitor {
             .invalidate_device_locations(session);
     }
 
+    pub(crate) fn show_mappings(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+    ) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            self.controller.sync_project(Some(session));
+            eframe::egui::ScrollArea::vertical()
+                .id_salt("browser-midi-map")
+                .show(ui, |ui| {
+                    self.controller.mapping_ui(ui, Some(session), selected);
+                    self.controller.session_mapping_ui(ui, Some(session));
+                });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (session, selected);
+            ui.label("MIDI Learn is unavailable on this platform.");
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub fn show(
         &mut self,
@@ -192,7 +215,12 @@ impl Monitor {
         poll: &ndms_io::gamepad::Poll,
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
-        (editing, receiving, recording): (bool, bool, &[ndms_session::LaunchTarget]),
+        (editing, writing_parameters, receiving, recording): (
+            bool,
+            bool,
+            bool,
+            &[ndms_session::LaunchTarget],
+        ),
         editor: &mut crate::devices_editor::DeviceEditor,
     ) -> (
         GamepadActivity,
@@ -216,7 +244,9 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        let surface = session.and_then(|session| editor.hosted_midi_surface(session));
+        let surface = session
+            .filter(|_| editing)
+            .and_then(|session| editor.hosted_midi_surface(session));
         #[cfg(not(any(
             target_os = "macos",
             all(
@@ -233,6 +263,7 @@ impl Monitor {
                 selected,
                 surface: surface.as_ref(),
                 editing,
+                writing_parameters,
                 receiving,
             },
             recording,
@@ -244,7 +275,8 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        if !edits.hosted.is_empty()
+        if editing
+            && !edits.hosted.is_empty()
             && let Some(session) = session
         {
             editor.stage_hosted_midi(
@@ -265,7 +297,7 @@ impl Monitor {
         ctx: &Context,
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
-        (enabled, recording): (bool, &[ndms_session::LaunchTarget]),
+        (enabled, writing_parameters, recording): (bool, bool, &[ndms_session::LaunchTarget]),
         _editor: &mut crate::devices_editor::DeviceEditor,
         mut incoming: impl FnMut(bool, u8, u8, u8),
     ) -> (
@@ -281,11 +313,13 @@ impl Monitor {
             )
         ))]
         {
-            let surface = session.and_then(|session| _editor.hosted_midi_surface(session));
+            let surface = session
+                .filter(|_| enabled)
+                .and_then(|session| _editor.hosted_midi_surface(session));
             let (mut commands, edits, launches, tools) = self.controller.poll_with_hosted(
                 ctx,
                 (session, selected),
-                enabled,
+                (enabled, writing_parameters),
                 (surface.as_ref(), hosted::take_intent(ctx)),
                 &mut incoming,
                 Some(recording),
@@ -294,13 +328,18 @@ impl Monitor {
                 _editor.stage_hosted_midi(ctx, session, edits);
             }
             for controller in self.simulated.values_mut() {
-                commands.extend(controller.poll(
-                    ctx,
-                    session,
-                    selected,
-                    enabled,
-                    &mut |_, _, _, _| {},
-                ));
+                commands.extend(
+                    controller
+                        .poll_with_hosted(
+                            ctx,
+                            (session, selected),
+                            (enabled, writing_parameters),
+                            (None, None),
+                            &mut |_, _, _, _| {},
+                            None,
+                        )
+                        .0,
+                );
             }
             (commands, launches, tools)
         }
@@ -315,7 +354,7 @@ impl Monitor {
             let (commands, _, launches, tools) = self.controller.poll_with_hosted(
                 ctx,
                 (session, selected),
-                enabled,
+                (enabled, writing_parameters),
                 (None, None),
                 &mut incoming,
                 Some(recording),

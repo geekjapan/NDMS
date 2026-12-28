@@ -74,6 +74,28 @@ impl Stream {
     }
 }
 
+impl OutputNegotiation {
+    /// Use a saved Cue pair only when the prepared ASIO device can carry it.
+    pub fn restore_asio_cue(&mut self, cue: ChannelPair) -> bool {
+        let Device::Asio(driver) = &self.device else {
+            return false;
+        };
+        if !cue.supported_by(&driver.config().supported_outputs)
+            || (OutputSettings {
+                pair: self.config.pair,
+                cue_pair: Some(cue),
+                ..Default::default()
+            })
+            .validate_channels(self.config.channels)
+            .is_err()
+        {
+            return false;
+        }
+        self.config.cue_pair = Some(cue);
+        true
+    }
+}
+
 impl Output {
     /// Only call after an explicit driver selection. Preparing an ASIO device initializes its COM server.
     pub fn negotiate_asio(

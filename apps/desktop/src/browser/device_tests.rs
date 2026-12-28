@@ -305,9 +305,12 @@ fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
 }
 
 #[test]
-fn instrument_double_click_creates_one_track_without_replacing_edited_instruments() {
+fn f1814_instrument_activation_respects_selection_modifiers_and_history() {
     for (selected, second_click_alt, frame_alt, blocked, new_track) in [
-        (Some(0), false, false, false, true),
+        (Some(0), false, false, false, false),
+        (Some(2), false, false, false, true),
+        (Some(3), false, false, false, true),
+        (Some(4), false, false, false, false),
         (Some(1), true, false, false, true),
         (Some(1), false, true, false, false),
         (None, false, false, false, true),
@@ -321,7 +324,11 @@ fn instrument_double_click_creates_one_track_without_replacing_edited_instrument
         let document = ProjectDocument::new()
             .with_manifest(json!({"formatVersion":39, "tracks":[
                 {"type":1,"name":"Edited","instrument":{"kind":6,"params":[0.25]}},
-                {"type":1,"name":"Empty","instrument":{"kind":-2}}
+                {"type":1,"name":"Empty","instrument":{"kind":-2}},
+                {"type":0,"name":"Audio"},
+                {"type":1,"name":"Rack","instrument":{"kind":3}},
+                {"type":1,"name":"Hosted","instrument":{"kind":-1,"bypassed":true,
+                    "pluginId":PluginId::Vst3([16; 16]).to_string()}}
             ]}))
             .unwrap();
         let mut session = ProjectSession::new(document);
@@ -347,7 +354,8 @@ fn instrument_double_click_creates_one_track_without_replacing_edited_instrument
                     );
                 });
             });
-            (output, edits)
+            assert!(edits.is_empty());
+            (output, device_drop::Request::take(&ctx))
         };
         let (output, _) = draw(Vec::new());
         let aurora = text_position(&output, "Aurora").unwrap();
@@ -356,7 +364,7 @@ fn instrument_double_click_creates_one_track_without_replacing_edited_instrument
             assert!(
                 draw(pointer(pos, egui::PointerButton::Primary, true))
                     .1
-                    .is_empty()
+                    .is_none()
             );
             draw(vec![Event::PointerButton {
                 pos,
@@ -370,12 +378,12 @@ fn instrument_double_click_creates_one_track_without_replacing_edited_instrument
             .1
         };
 
-        assert!(click_row(aurora, false).is_empty());
-        assert!(click_row(consort, !second_click_alt).is_empty());
+        assert!(click_row(aurora, false).is_none());
+        assert!(click_row(consort, !second_click_alt).is_none());
         let edits = click_row(consort, second_click_alt);
-        assert!(click_row(consort, false).is_empty());
+        assert!(click_row(consort, false).is_none());
         if blocked {
-            assert!(edits.is_empty());
+            assert!(edits.is_none());
             assert_eq!(session.document().manifest(), &before);
             continue;
         }
@@ -400,31 +408,220 @@ fn instrument_double_click_creates_one_track_without_replacing_edited_instrument
                 },
             };
             activations.push((draw(vec![enter(true)]).1, new_track));
-            assert!(draw(vec![enter(true)]).1.is_empty());
-            assert!(draw(vec![enter(false)]).1.is_empty());
+            assert!(draw(vec![enter(true)]).1.is_none());
+            assert!(draw(vec![enter(false)]).1.is_none());
             activations.push((draw(vec![click(&output, "Consort")]).1, false));
         }
-        for (edits, new_track) in activations {
-            assert_eq!(edits.len(), 1);
-            session.apply_manual(session.stamp(), &edits).unwrap();
-            let rows = session.document().manifest()["tracks"].as_array().unwrap();
-            assert_eq!(rows[0], before["tracks"][0]);
-            if new_track {
-                assert_eq!(rows[1], before["tracks"][1]);
-                assert_eq!(rows.len(), 3);
-                assert_eq!(rows[2]["instrument"]["kind"], 15);
+        let plans: Vec<_> = activations
+            .into_iter()
+            .map(|(request, new_track)| (request.unwrap().plan(&session).unwrap(), new_track))
+            .collect();
+        for (plan, new_track) in &plans {
+            assert_eq!(
+                plan.confirmation.is_some(),
+                !new_track && matches!(selected, Some(0 | 4))
+            );
+            let preview = session.preview(plan.stamp, &plan.commands).unwrap();
+            let mut expected = before.clone();
+            let after = preview.document().manifest();
+            if *new_track {
+                let created = &after["tracks"][5];
+                assert_eq!(created["instrument"]["kind"], 15);
+                assert_eq!(created["midiClips"][0]["startBeat"], 0.0);
+                assert_eq!(created["midiClips"][0]["lengthBeats"], 4.0);
+                expected["tracks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(created.clone());
             } else {
-                assert_eq!(rows.len(), 2);
-                assert_eq!(rows[1]["instrument"]["kind"], 15);
+                let index = selected.unwrap();
+                assert_eq!(after["tracks"][index]["instrument"]["kind"], 15);
+                expected["tracks"][index]["instrument"] =
+                    after["tracks"][index]["instrument"].clone();
             }
-            session.undo(session.stamp()).unwrap();
-            assert_eq!(session.document().manifest(), &before);
+            assert_eq!(after, &expected);
         }
+        let plan = &plans[0].0;
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
     }
 }
 
 #[test]
+fn f1814_confirmed_double_click_preserves_tracks_effects_clips_and_routing() {
+    let ctx = context();
+    let mut app = Desktop::empty(None, Vec::new());
+    app.browser_visible = true;
+    app.browser.tab = Tab::Instruments;
+    app.show_inspector = false;
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":1,"name":"Edited","instrument":{"kind":6,"params":[0.25]},
+                 "devices":[{"builtinKind":0}],"midiEffects":[{"kind":1}],
+                 "midiClips":[{"startBeat":2.0,"lengthBeats":3.0,"name":"Keep","notes":[]}]},
+                {"type":3,"name":"Bus"},
+                {"type":1,"name":"MIDI Source"},
+                {"type":2,"name":"Room","returnIndex":0}
+            ]
+        }))
+        .unwrap();
+    let mut workspace = Workspace::new(document, &ctx, false);
+    let track = workspace.session.track_id(0).unwrap();
+    let bus = workspace.session.track_id(1).unwrap();
+    let source = workspace.session.track_id(2).unwrap();
+    workspace
+        .session
+        .apply_manual(
+            workspace.session.stamp(),
+            &[
+                Command::SetTrackGroup {
+                    track,
+                    group: Some(bus),
+                },
+                Command::SetTrackMidiSources {
+                    track,
+                    sources: vec![source],
+                },
+                Command::SetSend {
+                    track,
+                    bus: 0,
+                    value: 0.35,
+                },
+            ],
+        )
+        .unwrap();
+    let edited_device = workspace
+        .session
+        .device_id(track, ndms_session::DeviceKind::Instrument, 0);
+    let effect = workspace
+        .session
+        .device_id(track, ndms_session::DeviceKind::Audio, 0);
+    let before = workspace.session.document().manifest().clone();
+    let stamp = workspace.session.stamp();
+    app.workspace = Some(workspace);
+    app.dispatch(Action::SelectTrack(track), &ctx);
+
+    let open_replace = |app: &mut Desktop| {
+        let frame = desktop_draw(&ctx, app, Vec::new());
+        let position = text_position(&frame, "Consort").unwrap();
+        for _ in 0..2 {
+            desktop_draw(
+                &ctx,
+                app,
+                pointer(position, egui::PointerButton::Primary, true),
+            );
+            desktop_draw(
+                &ctx,
+                app,
+                pointer(position, egui::PointerButton::Primary, false),
+            );
+        }
+        desktop_draw(&ctx, app, Vec::new())
+    };
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let field = text_position(&frame, "Search devices").unwrap();
+    desktop_draw(
+        &ctx,
+        &mut app,
+        pointer(field, egui::PointerButton::Primary, true),
+    );
+    desktop_draw(
+        &ctx,
+        &mut app,
+        pointer(field, egui::PointerButton::Primary, false),
+    );
+    desktop_draw(&ctx, &mut app, vec![Event::Text("Conso".into())]);
+    let dialog = open_replace(&mut app);
+    assert!(
+        matches!(
+            app.modal,
+            Some(crate::Modal::BrowserDeviceDrop {
+                question: "Replace the current instrument sound?",
+                ..
+            })
+        ),
+        "replacement dialog did not open: {:?}",
+        app.notice.as_ref().map(|notice| &notice.message),
+    );
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    desktop_draw(&ctx, &mut app, vec![click(&dialog, "Cancel")]);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+
+    let dialog = open_replace(&mut app);
+    desktop_draw(&ctx, &mut app, vec![click(&dialog, "Replace")]);
+    let workspace = app.workspace.as_ref().unwrap();
+    let after = workspace.session.document().manifest().clone();
+    let mut expected = before.clone();
+    assert_eq!(after["tracks"][0]["instrument"]["kind"], 15);
+    expected["tracks"][0]["instrument"] = after["tracks"][0]["instrument"].clone();
+    assert_eq!(after, expected);
+    assert_eq!(workspace.session.stamp().revision, stamp.revision + 1);
+    assert_eq!(workspace.selected_track(), Some(track));
+    assert_eq!(
+        workspace
+            .session
+            .device_id(track, ndms_session::DeviceKind::Audio, 0),
+        effect
+    );
+    assert_ne!(
+        workspace
+            .session
+            .device_id(track, ndms_session::DeviceKind::Instrument, 0),
+        edited_device
+    );
+
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &after
+    );
+    app.dispatch(Action::Undo, &ctx);
+    let dialog = open_replace(&mut app);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let changed = session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 131.0 }])
+        .unwrap();
+    desktop_draw(&ctx, &mut app, vec![click(&dialog, "Replace")]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), changed);
+    assert_eq!(session.document().manifest()["tracks"], before["tracks"]);
+}
+
+#[test]
 fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
+    let count = if cfg!(target_os = "macos") { 3 } else { 2 };
+    for index in 0..count {
+        check_instrument_insert(index, count);
+    }
+}
+
+fn check_instrument_insert(index: usize, count: usize) {
     let ctx = context();
     let mut browser = BrowserState::default();
     let mut session = ProjectSession::new(ProjectDocument::new());
@@ -449,7 +646,15 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
         },
         PluginDescriptor {
             id: PluginId::Vst2(42),
-            name: "Unsupported Synth".into(),
+            name: "VST2 Synth".into(),
+            instrument: true,
+            vendor: None,
+            category: None,
+            version: 1,
+        },
+        PluginDescriptor {
+            id: "au:aumu:NDN1:Ndms".parse().unwrap(),
+            name: "AU Synth".into(),
             instrument: true,
             vendor: None,
             category: None,
@@ -495,16 +700,26 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
     let output = frame(Vec::new());
     frame(vec![click(&output, "Other")]);
     let output = frame(Vec::new());
-    assert!(text_position(&output, "0 built-in · 1 plug-in").is_some());
+    assert!(text_position(&output, &format!("0 built-in · {count} plug-ins")).is_some());
+    assert_eq!(
+        text_position(&output, "AU Synth").is_some(),
+        cfg!(target_os = "macos")
+    );
     assert!(text_position(&output, "Synth Fixture").is_some());
-    assert!(text_position(&output, "Unsupported Synth").is_none());
+    assert!(text_position(&output, "VST2 Synth").is_some());
     assert!(text_position(&output, "Effect Fixture").is_none());
     assert!(text_position(&output, "VST3").is_some());
-    frame(vec![click(&output, "Synth Fixture")]);
-    assert_eq!(commands.len(), 1);
-    session.apply_manual(session.stamp(), &commands).unwrap();
+    assert!(text_position(&output, "VST2").is_some());
+    frame(vec![click(&output, &plugins[index].name)]);
+    assert!(commands.is_empty());
+    let plan = device_drop::Request::take(&ctx)
+        .unwrap()
+        .plan(&session)
+        .unwrap();
+    assert!(plan.confirmation.is_none());
+    session.apply_manual(plan.stamp, &plan.commands).unwrap();
     let instrument = &session.document().manifest()["tracks"][0]["instrument"];
-    assert_eq!(instrument["pluginId"], plugins[0].id.to_string());
+    assert_eq!(instrument["pluginId"], plugins[index].id.to_string());
     assert_eq!(instrument["bypassed"], true);
 }
 
@@ -925,7 +1140,7 @@ fn files_chips_and_similar_menu_filter_live_analysed_rows_without_audition() {
 }
 
 #[test]
-fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
+fn f1748_category_chips_combine_with_search_favorites_and_tags_per_tab() {
     let ctx = context();
     let mut browser = BrowserState::default();
     let session = ProjectSession::new(ProjectDocument::new());
@@ -944,6 +1159,10 @@ fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
         ),
         (PluginId::Vst2(3), "Soft Echo", false, "RoomFx"),
         (PluginId::Vst3([4; 16]), "Soft Mystery", false, "Fx|Unknown"),
+        (PluginId::AppleLowPass, "Soft Lowpass", false, "Effect"),
+        (PluginId::Vst2(6), "Soft Meter", false, "Analysis"),
+        (PluginId::Vst2(7), "Soft Surround", false, "SurroundFx"),
+        (PluginId::Vst2(8), "Soft Spatializer", false, "Spacializer"),
     ];
     let plugins = descriptors.map(|(id, name, instrument, category)| PluginDescriptor {
         id,
@@ -992,6 +1211,9 @@ fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
         frame(Vec::new())
     };
     press("Instruments");
+    let output = press("External");
+    assert!(text_position(&output, "External MIDI").is_some());
+    assert!(text_position(&output, "Soft Piano").is_none());
     let output = press("Keys & physical");
     assert!(text_position(&output, "Soft Piano").is_some());
     assert!(text_position(&output, "Volt").is_none());
@@ -1008,13 +1230,22 @@ fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
     press("Audio Effects");
     let output = press("Other");
     assert!(text_position(&output, "★ Soft Mystery").is_some());
-    assert!(text_position(&output, "Soft Echo").is_none());
+    for label in [
+        "Soft Echo",
+        "Soft Lowpass",
+        "Soft Meter",
+        "Soft Surround",
+        "Soft Spatializer",
+    ] {
+        assert!(text_position(&output, label).is_some(), "{label}");
+    }
+    assert!(text_position(&output, "★ Soft Reverb").is_none());
     let output = press("Reverb & delay");
-    assert!(text_position(&output, "Soft Echo").is_some());
+    assert!(text_position(&output, "Soft Echo").is_none());
     assert!(text_position(&output, "★ Soft Reverb").is_some());
     assert!(text_position(&output, "★ Soft Mystery").is_none());
     let output = press("space");
-    assert!(text_position(&output, "0 built-in · 2 plug-ins").is_some());
+    assert!(text_position(&output, "0 built-in · 1 plug-in").is_some());
     let output = press("Favorites");
     assert!(text_position(&output, "0 built-in · 1 plug-in").is_some());
     assert!(text_position(&output, "Soft Echo").is_none());
@@ -1243,6 +1474,111 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
             .source,
         source
     );
+}
+
+#[test]
+fn f1814_saved_patch_replacement_rechecks_package_and_is_undoable() {
+    let ctx = context();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let path = root.join("Fixture.notadevice");
+    let id = "cb188481-6179-457a-a53b-cd1c824961c0";
+    let source = "export default device({kind:'instrument', voice:{process(){return [0,0];}}});";
+    std::fs::write(
+        &path,
+        json!({
+            "format":"nota.device", "formatVersion":1, "id":id,
+            "kind":"instrument", "name":"Saved Fixture", "source":source,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut browser = BrowserState {
+        tab: Tab::Instruments,
+        ..Default::default()
+    };
+    browser.saved_devices.configure(Some(&root)).unwrap();
+    browser.saved_devices.import(&path).unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "tracks":[
+            {"type":1,"name":"Edited","instrument":{"kind":6,"params":[0.25]},
+             "devices":[{"builtinKind":0}],
+             "automation":[{"target":3,"deviceIndex":-1,"paramIndex":0,
+                 "points":[{"beat":2,"value":0.5}]}],
+             "midiClips":[{"startBeat":2.0,"lengthBeats":3.0,"notes":[]}]}
+        ]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let mut draw = |events| {
+        ctx.run(input(events, 450.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let edits = browser.show_with_target(
+                    ui,
+                    BrowserTarget {
+                        session: &session,
+                        selected_track: Some(track),
+                        plugins: &[],
+                        plugin_visibility: &Default::default(),
+                        master_selected: false,
+                        blocked: false,
+                    },
+                    0.0,
+                );
+                assert!(edits.is_empty());
+            });
+        })
+    };
+    let output = draw(Vec::new());
+    let search = text_position(&output, "Search devices").unwrap();
+    draw(pointer(search, egui::PointerButton::Primary, true));
+    draw(pointer(search, egui::PointerButton::Primary, false));
+    let output = draw(vec![Event::Text("Saved Fix".into())]);
+    let row = text_position(&output, "Saved Fixture").unwrap();
+    for _ in 0..2 {
+        draw(pointer(row, egui::PointerButton::Primary, true));
+        draw(pointer(row, egui::PointerButton::Primary, false));
+    }
+    let request = device_drop::Request::take(&ctx).unwrap();
+    let plan = request.plan(&session).unwrap();
+    assert_eq!(
+        plan.confirmation,
+        Some("Replace the current instrument and clear its incompatible routing or automation?")
+    );
+    assert_eq!(session.document().manifest(), &before);
+
+    let installed = root
+        .join("scripting/devices/library")
+        .join(format!("{id}.notadevice"));
+    let original = std::fs::read(&installed).unwrap();
+    std::fs::write(&installed, b"{}").unwrap();
+    assert!(request.plan(&session).is_err());
+    assert_eq!(session.document().manifest(), &before);
+    std::fs::write(installed, original).unwrap();
+
+    let plan = request.plan(&session).unwrap();
+    session.apply_manual(plan.stamp, &plan.commands).unwrap();
+    let after = session.document().manifest();
+    let mut expected_track = before["tracks"][0].clone();
+    expected_track["instrument"] = after["tracks"][0]["instrument"].clone();
+    expected_track["automation"] = json!([]);
+    assert_eq!(after["tracks"], json!([expected_track]));
+    assert_eq!(after["tracks"][0]["instrument"]["kind"], 20);
+    let stage = DeviceKind::Instrument;
+    let device = crate::custom_devices::Device {
+        track,
+        id: session.device_id(track, stage, 0).unwrap(),
+        stage,
+    };
+    assert_eq!(
+        crate::custom_devices::Review::read(&session, device)
+            .unwrap()
+            .source,
+        source
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
 }
 
 #[path = "device_drop_tests.rs"]

@@ -168,6 +168,7 @@ pub(super) fn apply(
             Ok(changed)
         }
         RackEdit::AddChild { .. }
+        | RackEdit::AddHostedEffect { .. }
         | RackEdit::RemoveChild { .. }
         | RackEdit::SetChildBypass { .. } => child::apply(rack, manifest, owner, host, edit),
         _ => unreachable!(),

@@ -38,7 +38,16 @@ fn prepared_audio(ctx: &Context, desktop: &mut Desktop) -> Vec<[f32; 2]> {
             })
             .unwrap();
         assert!(!changed);
-        assert!(Instant::now() < deadline, "preview did not render");
+        assert!(
+            Instant::now() < deadline,
+            "preview did not render (active {:?}, notice {:?})",
+            desktop
+                .browser
+                .audition
+                .as_ref()
+                .map(|task| &task.plan.preview.name),
+            desktop.browser.notice,
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     let frames = audio.unwrap().frames;
@@ -312,4 +321,133 @@ fn device_preview_respects_a_silent_output_and_leaves_the_song_clock_stopped() {
     );
     assert!(!desktop.playback.playing);
     assert_eq!(desktop.playback.beat, 7.5);
+}
+
+#[test]
+fn browser_auditions_drum_rack_and_rhythm_kit_without_inserting_a_track() {
+    let mut rendered = Vec::new();
+    for device in ["Drum Rack", "Rhythm"] {
+        let ctx = context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut desktop = Desktop::empty(None, Vec::new());
+        desktop.browser_visible = true;
+        desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+        let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+        key_click(&ctx, &mut desktop, "Instruments");
+        key_click(&ctx, &mut desktop, &format!("Expand {device} presets"));
+        key_click(&ctx, &mut desktop, &format!("Preview Kompakt · {device}"));
+        let frames = prepared_audio(&ctx, &mut desktop);
+        assert!(
+            frames[48_000..]
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.001)
+        );
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert!(session.track_id(0).is_none());
+        assert!(!session.can_undo());
+        rendered.push(frames);
+    }
+    assert!(
+        rendered[0]
+            .iter()
+            .zip(&rendered[1])
+            .any(|(rack, rhythm)| { (rack[0] - rhythm[0]).abs() > 0.005 })
+    );
+}
+
+#[test]
+fn browser_preview_auto_off_keeps_a_focused_selection_silent_and_prefetches_one_row() {
+    let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let generation = desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .stamp()
+        .generation;
+    key_click(&ctx, &mut desktop, "Instruments");
+    let output = desktop_draw(&ctx, &mut desktop, vec![]);
+    let target = control(&output, "Aurora", accesskit::Action::Focus).unwrap();
+    desktop_draw(
+        &ctx,
+        &mut desktop,
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target,
+            data: None,
+        })],
+    );
+    let browser = &mut desktop.browser;
+    assert!(browser.audition.is_none());
+    let next = browser
+        .preset_preview
+        .next
+        .clone()
+        .expect("next visible preview");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while browser.preset_preview.cached(&next, generation).is_none() {
+        browser
+            .preset_preview
+            .warm(&ctx, browser.audition.as_ref(), generation);
+        assert!(Instant::now() < deadline, "neighbor did not render");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(browser.audition.is_none());
+    let output = desktop_draw(&ctx, &mut desktop, vec![]);
+    let auto = control(&output, "Auto preview", accesskit::Action::Click).unwrap();
+    desktop_draw(
+        &ctx,
+        &mut desktop,
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target: auto,
+            data: None,
+        })],
+    );
+    desktop_draw(
+        &ctx,
+        &mut desktop,
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target,
+            data: None,
+        })],
+    );
+    desktop_draw(
+        &ctx,
+        &mut desktop,
+        vec![Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    let instant = desktop
+        .browser
+        .pump_with_audition(&ctx, session, None, 0.0, |audition, _| {
+            assert!(
+                audition.plan == next,
+                "expected {}, heard {}",
+                next.preview.name,
+                audition.plan.preview.name
+            );
+            assert!(
+                audition.render_prepared()?.is_some(),
+                "the next row was already prepared"
+            );
+            Ok(true)
+        })
+        .unwrap();
+    assert!(!instant);
+    assert!(desktop.browser.audition.is_some());
+    assert!(session.track_id(0).is_none());
 }

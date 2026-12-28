@@ -48,6 +48,57 @@ fn synth() -> Renderer {
 }
 
 #[test]
+fn f2062_recording_count_ins_apply_live_click_output_with_metronome_off() {
+    use ndms_engine::ClickDestination;
+
+    for recording in ["Arrangement", "Session"] {
+        let (mut control, mut audio) = connect(synth(), FIRST);
+        let mix: Box<CountInMixer> = Box::new(|main, _| main.fill([0.5, -0.25]));
+        if recording == "Arrangement" {
+            control
+                .play_after_arrangement_count_in(FIRST, 0, 24, mix)
+                .unwrap();
+        } else {
+            control
+                .play_after_session_count_in(FIRST, 0, (0, 0), 24, mix)
+                .unwrap();
+        }
+        let mut process = || {
+            let mut samples = [f32::NAN; 4 * 8];
+            assert_eq!(
+                memory_operations(|| {
+                    audio.process_interleaved_with_cue(
+                        &mut samples,
+                        4,
+                        [0, 1, 2, 3],
+                        |sample| sample,
+                        |_, _, _, _| {},
+                    );
+                }),
+                (0, 0)
+            );
+            samples
+        };
+
+        for (destination, gain, expected) in [
+            (ClickDestination::Cue, 0.5, [0.0, 0.0, 0.25, -0.125]),
+            (
+                ClickDestination::Both,
+                0.25,
+                [0.125, -0.0625, 0.125, -0.0625],
+            ),
+            (ClickDestination::Main, 0.0, [0.0; 4]),
+        ] {
+            control.set_click_output(destination, gain);
+            assert!(
+                process().chunks_exact(4).all(|frame| frame == expected),
+                "{recording} recording count-in with {destination:?} at {gain}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rolling_capture_arms_without_restarting_audio_or_capturing_the_prefix() {
     let (mut control, mut audio) = connect(synth(), FIRST);
     let (mut reference_control, mut reference) = connect(synth(), FIRST);

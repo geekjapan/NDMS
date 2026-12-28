@@ -240,3 +240,49 @@ fn invalid_sample_commands_leave_the_whole_batch_uncommitted() {
     assert_eq!(session.stamp(), newer);
     assert!(session.track_id(0).is_none());
 }
+
+#[test]
+fn prepared_session_audio_saves_only_final_slot_assets() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Audio"}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let discarded = audio(1024);
+    let retained = audio(4096);
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::add_prepared_session_audio(track, 0, discarded, 1.0),
+                Command::ClearSessionSlot { track, scene: 0 },
+                Command::add_prepared_session_audio(track, 1, retained.clone(), 2.0),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .document()
+            .sample_files()
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>(),
+        [retained.path()]
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Slots.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    let rows = reopened.manifest()["tracks"][0]["sessionSlots"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["scene"], 1);
+    assert_eq!(rows[0]["lengthBeats"], 2.0);
+    let reference = rows[0]["audio"]["sample"].as_str().unwrap();
+    assert!(reference.starts_with("samples/"));
+    let (saved, channels) =
+        Audio::read_with_channels(&reopened.resolve_sample(reference).unwrap()).unwrap();
+    assert_eq!(channels, retained.channels());
+    assert_eq!(saved.frames, retained.audio().frames);
+}

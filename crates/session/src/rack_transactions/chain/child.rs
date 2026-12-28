@@ -53,6 +53,21 @@ pub(super) fn apply(
             });
             Ok(true)
         }
+        RackEdit::AddHostedEffect { chain, plugin_id } => {
+            if rack.kind != RackKind::Audio {
+                return Err(unsupported());
+            }
+            let list = children(rack, chain, DeviceKind::Audio)?;
+            if list.len() >= 1024 {
+                return Err(SessionError::InvalidEdit("rack child capacity reached"));
+            }
+            list.push(Child {
+                plugin_id: plugin_id.to_string(),
+                bypassed: true,
+                ..Child::default()
+            });
+            Ok(true)
+        }
         RackEdit::RemoveChild { chain, kind, slot } => {
             let list = children(rack, chain, kind)?;
             if slot >= list.len() {
@@ -92,6 +107,11 @@ pub(super) fn apply(
             let child = children(rack, chain, kind)?
                 .get_mut(slot)
                 .ok_or_else(unknown)?;
+            if !bypassed && !child.plugin_id.is_empty() {
+                return Err(SessionError::InvalidEdit(
+                    "hosted rack effects cannot be enabled by a rack edit",
+                ));
+            }
             Ok(set(&mut child.bypassed, bypassed))
         }
         _ => unreachable!(),

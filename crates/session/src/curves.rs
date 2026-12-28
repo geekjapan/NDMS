@@ -4,6 +4,7 @@ pub(crate) mod builtin;
 pub(crate) mod mapping;
 pub(crate) mod overrides;
 mod recording;
+pub use recording::{ParameterCheckpoint, RecordedParameters};
 
 use serde_json::{Value, json};
 

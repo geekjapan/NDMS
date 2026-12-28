@@ -4,15 +4,25 @@ set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ] ||
     { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ] && [ "$2" != "--editor" ] &&
+        [ "$2" != "--vst2-instrument" ] && [ "$2" != "--au-instrument" ] &&
         [ "$2" != "--vst2-editor" ] && [ "$2" != "--transport" ] &&
         [ "$2" != "--mode" ] && [ "$2" != "--mode-instrument" ]; }; then
-    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor | --vst2-editor | --transport | --mode | --mode-instrument]" >&2
+    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --vst2-instrument | --au-instrument | --editor | --vst2-editor | --transport | --mode | --mode-instrument]" >&2
     exit 2
 fi
 
 fixture_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 output_dir=$(CDPATH= cd -- "$1" && pwd)
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+if [ "$#" -eq 2 ] && [ "$2" = "--au-instrument" ]; then
+    bundle="$output_dir/NDMS Note.component"
+    mkdir -p "$bundle/Contents/MacOS"
+    cp "$fixture_dir/au/Info.plist" "$bundle/Contents/Info.plist"
+    clang -bundle -O2 -framework AudioToolbox -framework CoreFoundation \
+        "$fixture_dir/au/note.c" -o "$bundle/Contents/MacOS/NDMSNote"
+    printf '%s\n' "$bundle"
+    exit
+fi
 if [ "$#" -eq 2 ] && [ "$2" = "--vst2-editor" ]; then
     target="$output_dir/vst2-editor"
     for feature in editor invalid-editor; do
@@ -36,13 +46,16 @@ if [ "$#" -eq 2 ]; then
     elif [ "$2" = "--mode-instrument" ]; then
         features=instrument,mode
         label=ModeNote
-    elif [ "$2" = "--transport" ]; then
-        features=transport
-        label=Transport
+    elif [ "$2" = "--transport" ] || [ "$2" = "--vst2-instrument" ]; then
+        if [ "$2" = "--transport" ]; then
+            features=transport
+            label=Transport
+        fi
         target="$output_dir/vst2-$label"
         cargo build --release --manifest-path "$fixture_dir/vst2/Cargo.toml" \
             --features "$features" --target-dir "$target"
         printf '%s\n' "$target/release/libndms_fixture_vst2.dylib"
+        if [ "$2" = "--vst2-instrument" ]; then exit; fi
     fi
     target="$output_dir/vst3-$label"
     cargo build --release --manifest-path "$fixture_dir/vst3/Cargo.toml" \

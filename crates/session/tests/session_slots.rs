@@ -649,3 +649,219 @@ fn session_audio_lands_as_one_pass_and_failed_conversion_preserves_redo() {
     assert_eq!(manifest(&session), &before);
     assert!(session.can_redo());
 }
+
+#[test]
+fn session_clip_edits_preserve_note_identity_and_reject_cross_clip_commands() {
+    let note = json!({"pitch": 60, "start": 0.25, "length": 1.0, "velocity": 0.8,
+        "opaqueNote": {"index": 4}});
+    let mut session = fixture(json!([{
+        "type": 1,
+        "midiClips": [{"startBeat": 0.0, "lengthBeats": 4.0, "notes": [note]}],
+        "sessionSlots": [{"scene": 0, "lengthBeats": 4.0, "notes": [note]}]
+    }]));
+    let track = session.track_id(0).unwrap();
+    let arrangement = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let clip = session.session_clip_id(track, 0).unwrap();
+    assert_ne!(clip, arrangement);
+    let note = session.note_id(clip, 0).unwrap();
+    let arrangement_note = session.note_id(arrangement, 0).unwrap();
+    let edit = |edits| Command::EditSessionClip {
+        track,
+        scene: 0,
+        clip,
+        edits,
+    };
+    let initial = session.stamp();
+    let movement = Command::MoveNote { note, start: 1.25 };
+    let before = manifest(&session).clone();
+    assert!(
+        session
+            .apply(initial, std::slice::from_ref(&movement))
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(
+                initial,
+                &[edit(vec![
+                    movement.clone(),
+                    Command::DeleteNote {
+                        note: arrangement_note
+                    },
+                ])]
+            )
+            .is_err()
+    );
+    assert_eq!(manifest(&session), &before);
+    apply(
+        &mut session,
+        &[edit(vec![
+            movement.clone(),
+            Command::SetNotePitch { note, pitch: 65 },
+        ])],
+    );
+    let after = manifest(&session).clone();
+    assert_eq!(
+        after["tracks"][0]["sessionSlots"][0]["notes"][0]["start"],
+        1.25
+    );
+    assert_eq!(
+        after["tracks"][0]["sessionSlots"][0]["notes"][0]["pitch"],
+        65
+    );
+    assert_eq!(
+        after["tracks"][0]["sessionSlots"][0]["notes"][0]["opaqueNote"],
+        json!({"index": 4})
+    );
+    assert_eq!(
+        after["tracks"][0]["midiClips"],
+        before["tracks"][0]["midiClips"]
+    );
+    assert_eq!(session.note_id(clip, 0), Some(note));
+    assert!(session.apply(initial, &[edit(vec![movement])]).is_err());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &after);
+    assert_eq!(session.note_id(clip, 0), Some(note));
+}
+
+#[test]
+fn replacing_notes_after_an_edit_in_the_same_batch_cannot_leave_dangling_ids() {
+    let mut session = fixture(json!([{"type": 1, "sessionSlots": [
+        {"scene": 0, "lengthBeats": 4.0, "notes": [{"pitch": 60, "length": 1.0}]}
+    ]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.session_clip_id(track, 0).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    let append = Command::EditSessionClip {
+        track,
+        scene: 0,
+        clip,
+        edits: vec![Command::CreateNote {
+            clip,
+            pitch: 62,
+            start: 2.0,
+            length: 0.5,
+            velocity: 0.8,
+        }],
+    };
+    let clear = Command::ReplaceSessionNotes {
+        track,
+        scene: 0,
+        notes: vec![],
+    };
+    apply(&mut session, &[append, clear]);
+    let current = session.session_clip_id(track, 0).unwrap();
+    assert!(session.note_ids(current).unwrap().is_empty());
+    let stale = Command::EditSessionClip {
+        track,
+        scene: 0,
+        clip: current,
+        edits: vec![Command::SetNotePitch { note, pitch: 67 }],
+    };
+    assert!(
+        session
+            .apply(session.stamp(), std::slice::from_ref(&stale))
+            .is_err()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.note_id(clip, 0), Some(note));
+    session.redo(session.stamp()).unwrap();
+    assert!(session.note_ids(current).unwrap().is_empty());
+    assert!(session.apply(session.stamp(), &[stale]).is_err());
+}
+
+#[test]
+fn scene_changes_follow_the_original_clip_and_never_reuse_a_replaced_slot() {
+    let mut session = fixture(json!([{"type": 1, "sessionSlots": [
+        {"scene": 0, "lengthBeats": 4.0, "name": "A", "notes": [{"pitch": 60, "length": 1.0}]},
+        {"scene": 1, "lengthBeats": 8.0, "name": "A", "notes": [{"pitch": 60, "length": 1.0}]}
+    ]}]));
+    let track = session.track_id(0).unwrap();
+    let first = session.session_clip_id(track, 0).unwrap();
+    let second = session.session_clip_id(track, 1).unwrap();
+    let note = session.note_id(first, 0).unwrap();
+    let edit = |scene| Command::EditSessionClip {
+        track,
+        scene,
+        clip: first,
+        edits: vec![Command::SetNotePitch { note, pitch: 65 }],
+    };
+    apply(
+        &mut session,
+        &[Command::MoveSessionScene { from: 0, to: 1 }],
+    );
+    assert_eq!(session.session_clip_id(track, 0), Some(second));
+    assert_eq!(session.session_clip_id(track, 1), Some(first));
+    assert!(session.apply(session.stamp(), &[edit(0)]).is_err());
+    apply(
+        &mut session,
+        &[Command::DuplicateSessionScene { scene: 1 }, edit(1)],
+    );
+    let copy = session.session_clip_id(track, 2).unwrap();
+    assert_ne!(copy, first);
+    assert_ne!(session.note_id(copy, 0), Some(note));
+    apply(&mut session, &[Command::DeleteSessionScene { scene: 0 }]);
+    assert_eq!(session.session_clip_id(track, 0), Some(first));
+    assert_eq!(session.session_clip_id(track, 1), Some(copy));
+    assert!(session.note_ids(second).is_none());
+    let replace = [
+        Command::ClearSessionSlot { track, scene: 0 },
+        Command::CopySessionSlot {
+            source_track: track,
+            source_scene: 1,
+            track,
+            scene: 0,
+            move_slot: false,
+        },
+        edit(0),
+    ];
+    assert!(session.apply(session.stamp(), &replace).is_err());
+    assert_eq!(session.session_clip_id(track, 0), Some(first));
+}
+
+#[test]
+fn session_lilt_state_follows_the_selected_note_through_bypass_and_undo() {
+    let mpe = json!({"liltSettings": [
+        0, 5, 1, 11, 2, 12, 3, 13, 4, 14, 5, 5.5, 6, 35, 7, 0.7, 8, 0.2, 9, 0.15, 10, 0.35,
+        11, 0.25, 12, 0.75, 13, 1, 14, 0.15, 15, 1536, 16, 0, 17, 0
+    ], "liltVibrato": [0, 0, 0.5, 0.25, 1, 0], "bend": [0, 0, 0.5, 0.25, 1, 0]});
+    let mut session = fixture(json!([{
+        "type": 1, "midiClips": [{"lengthBeats": 4.0, "notes": [{"length": 1.0}]}],
+        "sessionSlots": [{"scene": 2, "lengthBeats": 4.0, "notes": [
+            {"length": 1.0, "pitch": 60, "mpe": mpe}
+        ]}]
+    }]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.session_clip_id(track, 2).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    assert_eq!(session.note_lilt_bypassed(note), Some(false));
+    let bypass = Command::SetNoteLiltBypass {
+        clip,
+        notes: vec![note],
+        bypassed: true,
+    };
+    assert!(
+        session
+            .apply(session.stamp(), std::slice::from_ref(&bypass))
+            .is_err()
+    );
+    apply(
+        &mut session,
+        &[Command::EditSessionClip {
+            track,
+            scene: 2,
+            clip,
+            edits: vec![bypass],
+        }],
+    );
+    assert_eq!(session.note_lilt_bypassed(note), Some(true));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.note_lilt_bypassed(note), Some(false));
+    apply(
+        &mut session,
+        &[Command::ClearSessionSlot { track, scene: 2 }],
+    );
+    assert_eq!(session.note_lilt_bypassed(note), None);
+}

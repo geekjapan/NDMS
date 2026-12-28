@@ -456,6 +456,8 @@ impl DeviceEditor {
                                             dock: Some(DockControls::window(language)),
                                             meters: self.device_meters.as_ref(),
                                             drum_audition: false,
+                                            plugins: &[],
+                                            plugin_visibility: &self.rack_plugin_visibility,
                                         },
                                     ) {
                                         self.open_child(ui.ctx(), card, chain, address);

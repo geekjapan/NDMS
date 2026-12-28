@@ -391,6 +391,10 @@ impl Desktop {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let inactive_poll = ndms_io::gamepad::Poll::default();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let writing_parameters =
+            available && self.recording.arrangement_parameter_position().is_some();
+
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let (mapped, commands, launches, tools) = self.midi_monitor.map_gamepads(
             ctx,
             if gamepad_enabled {
@@ -404,6 +408,7 @@ impl Desktop {
                 .and_then(crate::Workspace::selected_track),
             (
                 available && !self.recording.busy(),
+                writing_parameters,
                 gamepad_mapping_available,
                 controller_slots.as_slice(),
             ),
@@ -522,7 +527,9 @@ impl Desktop {
             self.controller_launch(ctx, launch);
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if !commands.is_empty() && !self.recording.busy() {
+        if !commands.is_empty() && writing_parameters {
+            self.dispatch(crate::Action::ControllerCommands(commands), ctx);
+        } else if !commands.is_empty() && !self.recording.busy() {
             let commands = self.controller_parameter_commands(commands);
             let before = self.workspace.as_ref().map(|w| stamp(&w.session));
             self.edit_with_routing(ctx, true, |session| {
@@ -536,7 +543,7 @@ impl Desktop {
             }
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if let Some(workspace) = &self.workspace {
+        if !writing_parameters && let Some(workspace) = &self.workspace {
             self.scripts
                 .queue_midi_tools(&workspace.session, ctx, tools);
         }

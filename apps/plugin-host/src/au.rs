@@ -4,14 +4,16 @@ use std::{
     cell::Cell,
     ffi::c_void,
     mem::{MaybeUninit, size_of},
+    path::Path,
     ptr::{self, NonNull},
     rc::Rc,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use ndms_plugins::{
-    AudioBlock, BLOCK_FRAMES, ParameterEvent, ParameterInfo, ParameterTiming, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState, PluginTransport, wire::MAX_EVENTS,
+    AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
+    wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 use objc2_audio_toolbox::*;
 use objc2_core_audio_types::*;
@@ -20,6 +22,7 @@ use objc2_core_foundation::{
     CFPropertyListFormat, CFRetained, CFRunLoop, CFString, CFType, kCFRunLoopDefaultMode,
 };
 
+mod bundle;
 mod transport;
 
 use transport::TransportFrame;
@@ -27,6 +30,7 @@ use transport::TransportFrame;
 const GLOBAL: u32 = kAudioUnitScope_Global;
 const FRAMES: u32 = BLOCK_FRAMES as u32;
 const SAMPLE_BYTES: u32 = size_of::<f32>() as u32;
+const MUSIC_DEVICE_MIDI_EVENT_SELECTOR: i16 = 0x0101;
 
 fn status(operation: &str, value: i32) -> Result<(), PluginError> {
     if value != 0 {
@@ -37,18 +41,40 @@ fn status(operation: &str, value: i32) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn component_description() -> AudioComponentDescription {
+fn component_description(id: PluginId) -> AudioComponentDescription {
+    let (kind, subtype, manufacturer) = match id {
+        PluginId::AuInstrument {
+            subtype,
+            manufacturer,
+        } => (
+            kAudioUnitType_MusicDevice,
+            u32::from_be_bytes(subtype),
+            u32::from_be_bytes(manufacturer),
+        ),
+        _ => (
+            kAudioUnitType_Effect,
+            kAudioUnitSubType_LowPassFilter,
+            kAudioUnitManufacturer_Apple,
+        ),
+    };
     AudioComponentDescription {
-        componentType: kAudioUnitType_Effect,
-        componentSubType: kAudioUnitSubType_LowPassFilter,
-        componentManufacturer: kAudioUnitManufacturer_Apple,
+        componentType: kind,
+        componentSubType: subtype,
+        componentManufacturer: manufacturer,
         componentFlags: 0,
         componentFlagsMask: 0,
     }
 }
 
+pub(crate) fn scan_bundle(
+    path: &Path,
+    sample_rate: f64,
+) -> Result<Vec<PluginDescriptor>, PluginError> {
+    bundle::scan(path, sample_rate)
+}
+
 fn find(id: PluginId) -> Result<Option<AudioComponent>, PluginError> {
-    let mut wanted = component_description();
+    let mut wanted = component_description(id);
     // Only query the exact approved type, subtype and manufacturer.
     let component = unsafe { AudioComponentFindNext(ptr::null_mut(), NonNull::from(&mut wanted)) };
     if component.is_null() {
@@ -135,6 +161,16 @@ unsafe extern "C" {
         listener: *mut c_void,
         object: *mut c_void,
         event: *const GestureEvent,
+    ) -> i32;
+}
+
+unsafe extern "C-unwind" {
+    fn MusicDeviceMIDIEvent(
+        unit: AudioUnit,
+        status: u32,
+        data1: u32,
+        data2: u32,
+        offset: u32,
     ) -> i32;
 }
 
@@ -252,6 +288,46 @@ impl Instance {
 }
 
 impl Instance {
+    fn parameter_ids(&self) -> Result<Vec<u32>, PluginError> {
+        let mut bytes = 0;
+        let property = kAudioUnitProperty_ParameterList;
+        let result = unsafe {
+            AudioUnitGetPropertyInfo(self.0, property, GLOBAL, 0, &mut bytes, ptr::null_mut())
+        };
+        if result == kAudioUnitErr_InvalidProperty {
+            return Ok(Vec::new());
+        }
+        status("AudioUnitGetPropertyInfo ParameterList", result)?;
+        if bytes == 0 {
+            return Ok(Vec::new());
+        }
+        if !bytes.is_multiple_of(4) || bytes > 4096 {
+            return Err(PluginError::Protocol(
+                "invalid Audio Unit parameter list size",
+            ));
+        }
+        let mut parameters = vec![0u32; bytes as usize / 4];
+        let mut actual = bytes;
+        status("AudioUnitGetProperty ParameterList", unsafe {
+            AudioUnitGetProperty(
+                self.0,
+                property,
+                GLOBAL,
+                0,
+                NonNull::new(parameters.as_mut_ptr()).unwrap().cast(),
+                NonNull::from(&mut actual),
+            )
+        })?;
+        if actual != bytes {
+            return Err(PluginError::Protocol(
+                "unexpected Audio Unit parameter list size",
+            ));
+        }
+        parameters.sort_unstable();
+        parameters.dedup();
+        Ok(parameters)
+    }
+
     fn close(&mut self) -> Result<(), PluginError> {
         let unit = std::mem::replace(&mut self.0, ptr::null_mut());
         if unit.is_null() {
@@ -294,12 +370,25 @@ impl Unit {
                 "expected the approved stock Audio Unit",
             ));
         }
+        let component =
+            find(id)?.ok_or_else(|| PluginError::Worker(format!("Audio Unit {id} is missing")))?;
+        Self::open_component(component, descriptor(id, component)?, sample_rate)
+    }
+
+    pub fn open_bundle(path: &Path, id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
+        let (component, descriptor) = bundle::open(path, id)?;
+        Self::open_component(component, descriptor, sample_rate)
+    }
+
+    fn open_component(
+        component: AudioComponent,
+        descriptor: PluginDescriptor,
+        sample_rate: f64,
+    ) -> Result<Self, PluginError> {
         if !(8_000.0..=192_000.0).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
         }
-        let component =
-            find(id)?.ok_or_else(|| PluginError::Worker(format!("Audio Unit {id} is missing")))?;
-        let descriptor = descriptor(id, component)?;
+        let instrument = descriptor.instrument;
         let mut handle = ptr::null_mut();
         status("AudioComponentInstanceNew", unsafe {
             AudioComponentInstanceNew(component, NonNull::from(&mut handle))
@@ -315,14 +404,35 @@ impl Unit {
         let instance = Instance(handle);
         // Nota's AU wrapper captures the normalized parameter ranges before setting
         // the render format. The Low Pass cutoff range follows the AU's sample rate.
-        let parameters = [
-            (kLowPassParam_CutoffFrequency, "Cutoff Frequency"),
-            (kLowPassParam_Resonance, "Resonance"),
-        ]
-        .into_iter()
-        .map(|(id, name)| {
+        let parameter_ids = if instrument {
+            if !unsafe { AudioComponentInstanceCanDo(handle, MUSIC_DEVICE_MIDI_EVENT_SELECTOR) } {
+                return Err(PluginError::Rejected(
+                    "Audio Unit music device has no MIDI input".into(),
+                ));
+            }
+            if !unsafe { AudioComponentInstanceCanDo(handle, kAudioUnitRenderSelect as i16) } {
+                return Err(PluginError::Rejected(
+                    "Audio Unit music device has no audio render method".into(),
+                ));
+            }
+            instance.parameter_ids()?
+        } else {
+            vec![kLowPassParam_CutoffFrequency, kLowPassParam_Resonance]
+        };
+        let mut parameters = Vec::new();
+        for id in parameter_ids {
             let native: AudioUnitParameterInfo =
                 unsafe { instance.get(kAudioUnitProperty_ParameterInfo, GLOBAL, id)? };
+            let native_name = if instrument
+                && native
+                    .flags
+                    .contains(AudioUnitParameterOptions::Flag_HasCFNameString)
+            {
+                NonNull::new(native.cfNameString.cast_mut())
+                    .map(|name| unsafe { name.as_ref() }.to_string())
+            } else {
+                None
+            };
             if native
                 .flags
                 .contains(AudioUnitParameterOptions::Flag_CFNameRelease)
@@ -334,10 +444,15 @@ impl Unit {
                     drop(unsafe { CFRetained::from_raw(value) });
                 }
             }
-            if !native.flags.contains(
+            let editable = native.flags.contains(
                 AudioUnitParameterOptions::Flag_IsReadable
                     | AudioUnitParameterOptions::Flag_IsWritable,
-            ) || !native.minValue.is_finite()
+            );
+            if instrument && !editable {
+                continue;
+            }
+            if !editable
+                || !native.minValue.is_finite()
                 || !native.maxValue.is_finite()
                 || !(native.minValue..=native.maxValue).contains(&native.defaultValue)
             {
@@ -345,15 +460,33 @@ impl Unit {
                     "invalid Audio Unit parameter metadata",
                 ));
             }
-            Ok(ParameterInfo {
+            let name = if instrument {
+                native_name.unwrap_or_else(|| {
+                    let bytes: Vec<_> = native
+                        .name
+                        .iter()
+                        .map(|byte| *byte as u8)
+                        .take_while(|byte| *byte != 0)
+                        .collect();
+                    if bytes.is_empty() {
+                        format!("Parameter {id}")
+                    } else {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                })
+            } else if id == kLowPassParam_CutoffFrequency {
+                "Cutoff Frequency".into()
+            } else {
+                "Resonance".into()
+            };
+            parameters.push(ParameterInfo {
                 id,
-                name: name.to_owned(),
+                name,
                 min: native.minValue,
                 max: native.maxValue,
                 default: native.defaultValue,
-            })
-        })
-        .collect::<Result<Vec<_>, PluginError>>()?;
+            });
+        }
         let format = AudioStreamBasicDescription {
             mSampleRate: sample_rate,
             mFormatID: kAudioFormatLinearPCM,
@@ -366,11 +499,13 @@ impl Unit {
             mReserved: 0,
         };
         instance.set(kAudioUnitProperty_MaximumFramesPerSlice, GLOBAL, &FRAMES)?;
-        instance.set(
-            kAudioUnitProperty_StreamFormat,
-            kAudioUnitScope_Input,
-            &format,
-        )?;
+        if !instrument {
+            instance.set(
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input,
+                &format,
+            )?;
+        }
         instance.set(
             kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Output,
@@ -381,18 +516,23 @@ impl Unit {
             inputProc: Some(pull_input),
             inputProcRefCon: user_data,
         };
-        instance.set(
-            kAudioUnitProperty_SetRenderCallback,
-            kAudioUnitScope_Input,
-            &callback,
-        )?;
+        if !instrument {
+            instance.set(
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input,
+                &callback,
+            )?;
+        }
         transport::install(&instance, user_data)?;
         status("AudioUnitInitialize", unsafe {
             AudioUnitInitialize(handle)
         })?;
 
         if sample_rate.fract() != 0.0 {
-            for scope in [kAudioUnitScope_Input, kAudioUnitScope_Output] {
+            for scope in [kAudioUnitScope_Output, kAudioUnitScope_Input]
+                .into_iter()
+                .take(if instrument { 1 } else { 2 })
+            {
                 let actual: AudioStreamBasicDescription =
                     unsafe { instance.get(kAudioUnitProperty_StreamFormat, scope, 0)? };
                 if actual.mSampleRate != sample_rate {
@@ -429,7 +569,7 @@ impl Unit {
             native_blocks: 0,
             idle: false,
             info: PluginInfo {
-                instrument: false,
+                instrument,
                 descriptor,
                 sample_rate,
                 latency_frames: latency_frames as u32,
@@ -469,14 +609,14 @@ impl Unit {
         {
             return Ok(unsafe { CFRetained::<CFString>::from_raw(text) }.to_string());
         }
-        let unit = if id == kLowPassParam_CutoffFrequency {
+        let unit = if self.info.descriptor.id != PluginId::AppleLowPass {
+            ""
+        } else if id == kLowPassParam_CutoffFrequency {
             " Hz"
         } else if id == kLowPassParam_Resonance {
             " dB"
         } else {
-            return Err(PluginError::InvalidRequest(
-                "unknown stock Audio Unit parameter",
-            ));
+            ""
         };
         Ok(format!("{value}{unit}"))
     }
@@ -596,7 +736,7 @@ impl Unit {
         }
         .and_then(|object| object.downcast::<CFDictionary>().ok())
         .ok_or(PluginError::InvalidState)?;
-        let description = component_description();
+        let description = component_description(self.info.descriptor.id);
         // A parsed property list has CF object values and CFString dictionary keys.
         let fields = unsafe { state.cast_unchecked::<CFString, CFType>() };
         for (key, expected) in [
@@ -619,17 +759,18 @@ impl Unit {
         )
     }
 
-    pub fn process(
+    fn render(
         &mut self,
         input: &AudioBlock,
         events: &[ParameterEvent],
+        midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {
         if events.len() > MAX_EVENTS
             || events.iter().any(|event| event.frame_offset != 0)
             || input.iter().flatten().any(|value| !value.is_finite())
         {
             return Err(PluginError::InvalidRequest(
-                "AULowpass automation is limited to block boundaries",
+                "Audio Unit automation is limited to block boundaries",
             ));
         }
         for event in events {
@@ -671,19 +812,27 @@ impl Unit {
                 .map(|samples| samples.as_mut_ptr()),
         }));
         let mut flags = AudioUnitRenderActionFlags::empty();
-        // AUv2 pulls input synchronously within AudioUnitRender.
-        let result = unsafe {
-            AudioUnitRender(
-                self.instance.0,
-                &mut flags,
-                NonNull::from(&mut time),
-                0,
-                FRAMES,
-                NonNull::from(&mut buffers).cast(),
-            )
-        };
+        let result = (|| {
+            for event in midi {
+                let [message, data1, data2] = event.data.map(u32::from);
+                status("MusicDeviceMIDIEvent", unsafe {
+                    MusicDeviceMIDIEvent(self.instance.0, message, data1, data2, event.frame_offset)
+                })?;
+            }
+            // AUv2 pulls input synchronously within AudioUnitRender.
+            status("AudioUnitRender", unsafe {
+                AudioUnitRender(
+                    self.instance.0,
+                    &mut flags,
+                    NonNull::from(&mut time),
+                    0,
+                    FRAMES,
+                    NonNull::from(&mut buffers).cast(),
+                )
+            })
+        })();
         self.context.call.set(None);
-        status("AudioUnitRender", result)?;
+        result?;
         if buffers.count != 2
             || buffers
                 .buffers
@@ -779,7 +928,26 @@ impl crate::backend::PluginBackend for Unit {
         input: &AudioBlock,
         events: &[ParameterEvent],
     ) -> Result<AudioBlock, PluginError> {
-        let quiet = !self.editor_visible
+        self.process_with_midi(input, events, &[])
+    }
+
+    fn process_with_midi(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        if (!self.info.instrument && !midi.is_empty())
+            || midi.len() > MAX_MIDI_EVENTS
+            || midi.iter().any(|event| !event.is_valid())
+            || midi
+                .windows(2)
+                .any(|pair| pair[0].frame_offset > pair[1].frame_offset)
+        {
+            return Err(PluginError::InvalidRequest("invalid Audio Unit MIDI block"));
+        }
+        let quiet = !self.info.instrument
+            && !self.editor_visible
             && events.is_empty()
             && input.iter().flatten().all(|sample| *sample == 0.0);
         if self.automatic_sleep && quiet && self.quiet_frames >= self.sleep_frames {
@@ -787,7 +955,7 @@ impl crate::backend::PluginBackend for Unit {
             self.idle = true;
             return Ok([[0.; 2]; BLOCK_FRAMES]);
         }
-        let output = Unit::process(self, input, events)?;
+        let output = self.render(input, events, midi)?;
         self.native_blocks = self.native_blocks.saturating_add(1);
         self.idle = false;
         self.quiet_frames = if quiet && output.iter().flatten().all(|sample| sample.abs() < 1e-8) {

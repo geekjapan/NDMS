@@ -69,6 +69,7 @@ pub(super) struct RetiredSlotTake {
 fn previous_issue(finished: &Finished) -> String {
     [
         finished.report.problem.clone(),
+        finished.report.parameter_recovery_note.clone(),
         finished.recording.as_ref().err().map(ToString::to_string),
     ]
     .into_iter()

@@ -20,6 +20,12 @@ impl VirtualEndpoint {
         let endpoint = Self(reference);
         let status = unsafe { MIDIObjectSetIntegerProperty(reference, kMIDIPropertyPrivate, 1) };
         check("make test endpoint private", status)?;
+        let mut value = 0;
+        let status = unsafe {
+            MIDIObjectGetIntegerProperty(reference, kMIDIPropertyPrivate, NonNull::from(&mut value))
+        };
+        check("read test endpoint privacy", status)?;
+        assert_eq!(value, 1);
         Ok(endpoint)
     }
 }
@@ -118,6 +124,23 @@ fn private_coremidi_loopback_preserves_events_and_reports_loss() -> Result<(), B
     let mut output = MidiOutput::connect(dest_id, destination.0)?;
     assert_eq!(input.endpoint, source.0);
     assert_eq!(output.endpoint, destination.0);
+
+    let words: Vec<u32> = (0..16)
+        .flat_map(|channel| {
+            [0x2090_3c40, 0x20b0_010c, 0x2080_3c00].map(|word| word | (channel << 16))
+        })
+        .collect();
+    for word in &words {
+        output.send(MidiEvent::new(0, &[*word])?)?;
+    }
+    for expected in words {
+        let MidiInputPoll::Event(event) = next(&mut input) else {
+            panic!("private loopback interrupted");
+        };
+        assert_ne!(event.host_time, 0);
+        assert_eq!(event.words(), &[expected]);
+    }
+    assert_eq!(input.poll(), MidiInputPoll::Empty);
 
     let mut held = BTreeSet::new();
     let mut sent = Vec::new();

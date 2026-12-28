@@ -168,6 +168,14 @@ impl Default for ChannelPair {
 }
 
 impl ChannelPair {
+    /// Whether both distinct channels can carry PCM on this device.
+    pub fn supported_by(self, outputs: &[bool]) -> bool {
+        self.left != self.right
+            && [self.left, self.right]
+                .into_iter()
+                .all(|index| outputs.get(usize::from(index)) == Some(&true))
+    }
+
     fn validate(self, channels: u16) -> Result<(), IoError> {
         if self.left == self.right {
             return Err(IoError::DuplicateChannels);
@@ -299,6 +307,7 @@ pub struct OutputStatus {
 
 #[derive(Default)]
 struct Counters {
+    output_pairs: AtomicU64,
     problem: AtomicU8,
     callback_count: AtomicU64,
     error_count: AtomicU64,
@@ -331,6 +340,29 @@ impl Counters {
         {
             self.error_count.fetch_add(1, Relaxed);
         }
+    }
+
+    fn set_output_pairs(&self, main: ChannelPair, cue: Option<ChannelPair>) {
+        let [cue_left, cue_right] = cue.map_or([u16::MAX; 2], |cue| [cue.left, cue.right]);
+        let [left, right, cue_left, cue_right] =
+            [main.left, main.right, cue_left, cue_right].map(u64::from);
+        self.output_pairs.store(
+            left | (right << 16) | (cue_left << 32) | (cue_right << 48),
+            Relaxed,
+        );
+    }
+
+    fn output_pairs(&self, config: &OutputConfig) -> (ChannelPair, Option<ChannelPair>) {
+        let value = self.output_pairs.load(Relaxed);
+        if value == 0 {
+            return (config.pair, config.cue_pair);
+        }
+        let pair = |offset| ChannelPair {
+            left: (value >> offset) as u16,
+            right: (value >> (offset + 16)) as u16,
+        };
+        let cue = pair(32);
+        (pair(0), (cue.left != u16::MAX).then_some(cue))
     }
 
     fn notify_xrun(&self) {
@@ -640,6 +672,38 @@ impl Output {
         &mut self.control
     }
 
+    /// Change the physical Main and Cue channels at the next callback without reopening.
+    /// False means that the open stream cannot carry the requested routes.
+    pub fn set_output_pairs(&mut self, main: ChannelPair, cue: Option<ChannelPair>) -> bool {
+        if !self.is_available() || self.config.is_silent() {
+            return false;
+        }
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(asio) = self.asio() {
+            let supported = &asio.config().supported_outputs;
+            if self.config.pair.left == self.config.pair.right
+                || !main.supported_by(supported)
+                || cue.is_some_and(|cue| !cue.supported_by(supported))
+            {
+                return false;
+            }
+        }
+        if (OutputSettings {
+            pair: main,
+            cue_pair: cue,
+            ..Default::default()
+        })
+        .validate_channels(self.config.channels)
+        .is_err()
+        {
+            return false;
+        }
+        self.counters.set_output_pairs(main, cue);
+        self.config.pair = main;
+        self.config.cue_pair = cue;
+        true
+    }
+
     pub fn config(&self) -> &OutputConfig {
         &self.config
     }
@@ -785,7 +849,8 @@ fn write_output<T: Copy>(
     let audition = monitor.audition.refresh();
     let convert = |sample| convert(normalized(sample));
     let stereo = monitor.stereo.as_ref().filter(|stereo| stereo.is_enabled());
-    if config.cue_pair.is_some()
+    let (main, cue) = counters.output_pairs(config);
+    if cue.is_some()
         || audition
         || monitor.active.is_some()
         || monitor.mix.is_some()
@@ -805,9 +870,8 @@ fn write_output<T: Copy>(
                 stereo.observe(frames, config.sample_rate);
             }
         };
-        if let Some(cue) = config.cue_pair {
-            let routes =
-                [config.pair.left, config.pair.right, cue.left, cue.right].map(usize::from);
+        if let Some(cue) = cue {
+            let routes = [main.left, main.right, cue.left, cue.right].map(usize::from);
             endpoint.process_interleaved_with_cue(output, channels, routes, convert, mix_main);
         } else {
             endpoint.process_interleaved_with_monitor(output, channels, convert, mix_main);
@@ -815,8 +879,8 @@ fn write_output<T: Copy>(
     } else {
         endpoint.process_interleaved_with(output, channels, convert);
     }
-    if config.cue_pair.is_none() && config.pair != ChannelPair::default() {
-        route_pair(output, channels, config.pair, silence);
+    if cue.is_none() && main != ChannelPair::default() {
+        route_pair(output, channels, main, silence);
     }
     if let Some(start) = cpu_start
         && let Some(elapsed) = thread_cpu_nanos().and_then(|end| end.checked_sub(start))
@@ -939,6 +1003,151 @@ mod tests {
         assert_eq!(&output[6 * 641..], &[0.0, 0.0]);
         assert_eq!(control.snapshot().position, 641);
         assert_eq!(control.snapshot().peak, [0.0; 2]);
+    }
+
+    #[test]
+    fn f2062_live_pairs_change_on_the_next_block_without_restarting() {
+        let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+        let (mut control, mut endpoint) = ndms_realtime::connect(
+            renderer,
+            GraphStamp {
+                generation: 1,
+                revision: 0,
+            },
+        );
+        let (_, _, mut monitor) = monitor::connect();
+        let counters = Counters::default();
+        let config = OutputConfig {
+            device_id: "test".into(),
+            device_name: "Test".into(),
+            sample_rate: 48_000,
+            channels: 6,
+            pair: ChannelPair::default(),
+            cue_pair: None,
+            buffer_frames: None,
+            latency_frames: None,
+            sample_format: "f32".into(),
+        };
+        control
+            .play_after_count_in(
+                5,
+                Box::new(|main, cue| {
+                    main.fill([0.25, -0.5]);
+                    if let Some(cue) = cue {
+                        cue.fill([0.125, -0.25]);
+                    }
+                }),
+            )
+            .unwrap();
+        let mut render = || {
+            let mut frame = [f32::NAN; 6];
+            write_output(
+                &mut endpoint,
+                &mut frame,
+                &config,
+                &counters,
+                &mut monitor,
+                std::convert::identity,
+            );
+            frame
+        };
+        assert_eq!(render(), [0.25, -0.5, 0.0, 0.0, 0.0, 0.0]);
+
+        let main = ChannelPair { left: 4, right: 1 };
+        counters.set_output_pairs(main, Some(ChannelPair { left: 3, right: 0 }));
+        assert_eq!(render(), [-0.25, -0.5, 0.0, 0.125, 0.25, 0.0]);
+
+        counters.set_output_pairs(main, None);
+        assert_eq!(render(), [0.0, -0.5, 0.0, 0.0, 0.25, 0.0]);
+        render();
+        render();
+        assert_eq!(render(), [0.0; 6]);
+        assert_eq!(control.snapshot().position, 1);
+        assert_eq!(counters.callback_count.load(Relaxed), 6);
+    }
+
+    #[test]
+    fn f2062_live_click_changes_destination_and_gain_across_graph_replacement() {
+        use ndms_engine::ClickDestination;
+
+        let doc = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120, "metronomeOn": true}
+            }))
+            .unwrap();
+        let renderer = || Renderer::prepare(&doc, 48_000).unwrap();
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (mut control, mut endpoint) = ndms_realtime::connect(renderer(), stamp);
+        let (_, _, mut monitor) = monitor::connect();
+        let counters = Counters::default();
+        let config = OutputConfig {
+            device_id: "test".into(),
+            device_name: "Test".into(),
+            sample_rate: 48_000,
+            channels: 6,
+            pair: ChannelPair { left: 4, right: 1 },
+            cue_pair: Some(ChannelPair { left: 3, right: 0 }),
+            buffer_frames: None,
+            latency_frames: None,
+            sample_format: "f32".into(),
+        };
+        let mut render = || {
+            let mut block = [f32::NAN; 6 * 16];
+            write_output(
+                &mut endpoint,
+                &mut block,
+                &config,
+                &counters,
+                &mut monitor,
+                std::convert::identity,
+            );
+            block
+        };
+        control.play();
+        let original = render();
+        assert!(original[6 + 4] > 0.0);
+        assert_eq!(original[6 + 3], 0.0);
+
+        control.set_click_output(ClickDestination::Cue, 0.5);
+        control.seek(0);
+        let cue = render();
+        assert_eq!(cue[6 + 4], 0.0);
+        assert_eq!(cue[6 + 3], original[6 + 4] * 0.5);
+        assert_eq!(cue[6], cue[6 + 3]);
+
+        control.set_click_output(ClickDestination::Both, 0.5);
+        let replacement = GraphStamp {
+            revision: 1,
+            ..stamp
+        };
+        control.publish(replacement, renderer()).unwrap();
+        control.seek(0);
+        let both = render();
+        assert_eq!(control.snapshot().stamp, replacement);
+        assert_eq!(both[6 + 4], original[6 + 4] * 0.5);
+        assert_eq!(both[6 + 3], cue[6 + 3]);
+        assert!(
+            both.chunks_exact(6)
+                .all(|frame| frame[2] == 0.0 && frame[5] == 0.0)
+        );
+
+        control.set_click_output(ClickDestination::Main, 0.0);
+        control.seek(0);
+        assert_eq!(render(), [0.0; 6 * 16]);
+    }
+
+    #[test]
+    fn f2062_live_route_checks_supported_driver_lanes() {
+        let supported = [true, true, false, true, true, true];
+        assert!(ChannelPair { left: 4, right: 5 }.supported_by(&supported));
+        assert!(ChannelPair { left: 3, right: 0 }.supported_by(&supported));
+        assert!(!ChannelPair { left: 2, right: 3 }.supported_by(&supported));
+        assert!(!ChannelPair { left: 5, right: 6 }.supported_by(&supported));
+        assert!(!ChannelPair { left: 4, right: 4 }.supported_by(&supported));
     }
 
     #[test]

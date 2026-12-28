@@ -8,13 +8,14 @@ use eframe::egui::{self, Align2, FontId, Painter, Rect, Shape, Stroke, Ui};
 use ndms_effects::Effect;
 use serde_json::json;
 
-use super::{Gesture, Panel, tabs};
+use super::{Gesture, Panel, oversampling, tabs};
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
 
 const GAIN: usize = 1;
 const MIDDLE: usize = 3;
 const CAB_ON: usize = 8;
 const AXIS: usize = 11;
+const OVERSAMPLE: usize = 13;
 const MID_FREQ: usize = 14;
 const DISTANCE: usize = 15;
 const RESPONSE_START: usize = 32;
@@ -26,7 +27,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Amp", "Cab", "Harmonics"]) {
         1 => response(ui, panel, &CAB),
         2 => harmonics_tab(ui, panel),
-        _ => response(ui, panel, &AMP),
+        _ => {
+            response(ui, panel, &AMP);
+            oversampling(ui, panel, OVERSAMPLE, "OS");
+        }
     }
 }
 

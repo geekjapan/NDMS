@@ -16,8 +16,8 @@ use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNIN
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
-    MAX_SCENES, SessionLayout, StudioInput, StudioLaunch, StudioPlayback, StudioRuntime, index,
-    label, project_tracks, scene_count, track_name,
+    MAX_SCENES, SessionClipDetail, SessionLayout, StudioInput, StudioLaunch, StudioPlayback,
+    StudioRuntime, index, label, project_tracks, scene_count, track_name,
 };
 
 use super::authoring::Target;
@@ -1123,7 +1123,7 @@ impl GridControls<'_> {
             if edit.clicked() {
                 *self.edit = Some(target);
             }
-            self.cell_focus(ui, target, &launch, Some(&edit));
+            self.cell_focus(ui, target, &launch, None, Some(&edit));
         });
     }
 
@@ -1143,7 +1143,7 @@ impl GridControls<'_> {
             };
             if track.kind == TrackKind::Group {
                 let launch = grid.show_group_slot(ui, track, scene, self, width);
-                self.cell_focus(ui, target, &launch, None);
+                self.cell_focus(ui, target, &launch, None, None);
                 return;
             }
             let editable = track.kind.editable();
@@ -1152,6 +1152,8 @@ impl GridControls<'_> {
             } else {
                 width
             };
+            let filled = track.slots.get(&scene).filter(|_| editable);
+            let launch_only = filled.is_some();
             let launch = show_slot(
                 ui,
                 track,
@@ -1159,8 +1161,43 @@ impl GridControls<'_> {
                 self.runtime,
                 self.input,
                 (self.stamp, self.held),
-                width,
+                if launch_only { EDIT_WIDTH } else { width },
             );
+            let body = filled.map(|slot| {
+                let response = ui.add_sized(
+                    [width - EDIT_WIDTH - EDIT_GAP, ROW_HEIGHT],
+                    Button::selectable(self.selected == Some(target), &slot.title).truncate(),
+                );
+                let caption = format!("{} · {} · Scene {}", slot.title, track.name, scene + 1);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        response.enabled(),
+                        self.selected == Some(target),
+                        &caption,
+                    )
+                });
+                if response.clicked() {
+                    self.input.selection = Some(target);
+                    self.input.select_track = Some(track.id);
+                    self.input.clip_detail = Some(SessionClipDetail::Follow);
+                }
+                if response.double_clicked()
+                    || response.clicked() && !response.clicked_by(egui::PointerButton::Primary)
+                {
+                    self.input.clip_detail = Some(SessionClipDetail::Open);
+                }
+                mark_color(
+                    ui,
+                    &response,
+                    slot.color
+                        .map_or(track.effective_color, |color| color as usize),
+                );
+                response.on_hover_text(caption)
+            });
+            let slot_rect = body
+                .as_ref()
+                .map_or(launch.rect, |body| launch.rect.union(body.rect));
             if let Some(slot) = track.slots.get(&scene)
                 && (slot.audio || track.kind == TrackKind::Midi)
             {
@@ -1175,11 +1212,8 @@ impl GridControls<'_> {
                     );
                     &fallback
                 };
-                if menu.secondary_clicked() {
-                    self.input.selection = Some(target);
-                }
                 let meter = grid.slot_meter(self.launch);
-                menu.context_menu(|ui| {
+                let mut show_menu = |ui: &mut Ui| {
                     if slot.audio {
                         if let Some(audio) = super::slot_audio(self.session, track.id, scene) {
                             crate::file_reveal::clip_menu(
@@ -1188,6 +1222,10 @@ impl GridControls<'_> {
                                 audio,
                                 &mut self.input.clip_location,
                             );
+                            if self.input.clip_location.is_some() {
+                                self.input.selection = Some(target);
+                                self.input.select_track = Some(track.id);
+                            }
                         }
                         return;
                     }
@@ -1205,6 +1243,7 @@ impl GridControls<'_> {
                             .clicked()
                         {
                             self.input.selection = Some(target);
+                            self.input.select_track = Some(track.id);
                             self.input.commands.push(Command::SetSessionSlotLength {
                                 track: track.id,
                                 scene,
@@ -1213,7 +1252,11 @@ impl GridControls<'_> {
                             ui.close();
                         }
                     }
-                });
+                };
+                menu.context_menu(&mut show_menu);
+                if let Some(body) = &body {
+                    body.context_menu(show_menu);
+                }
             }
             if track.kind == TrackKind::Audio
                 && !track.slots.contains_key(&scene)
@@ -1226,7 +1269,7 @@ impl GridControls<'_> {
             {
                 self.input.audio_drop = Some((drop, track.id, scene));
             }
-            if let Some((drop, _)) = crate::midi_drop::take(ui, launch.rect) {
+            if let Some((drop, _)) = crate::midi_drop::take(ui, slot_rect) {
                 self.input.midi_drop = Some((drop, track.id, scene));
             }
             let edit = editable.then(|| {
@@ -1236,21 +1279,33 @@ impl GridControls<'_> {
                 )
             });
             if edit.as_ref().is_some_and(Response::clicked) {
+                self.input.selection = Some(target);
+                self.input.select_track = Some(track.id);
                 *self.edit = Some(target);
             }
             let rect = edit
                 .as_ref()
-                .map_or(launch.rect, |edit| launch.rect.union(edit.rect));
+                .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if track.kind == TrackKind::Midi {
                 self.take_kit_drop(ui, rect, Some(track.id));
             }
             self.track_device_drop(ui, rect, track.id, scene);
-            self.cell_focus(ui, target, &launch, edit.as_ref());
+            self.cell_focus(ui, target, &launch, body.as_ref(), edit.as_ref());
         });
     }
 
-    fn cell_focus(&mut self, ui: &Ui, target: Target, launch: &Response, edit: Option<&Response>) {
-        let rect = edit.map_or(launch.rect, |edit| launch.rect.union(edit.rect));
+    fn cell_focus(
+        &mut self,
+        ui: &Ui,
+        target: Target,
+        launch: &Response,
+        body: Option<&Response>,
+        edit: Option<&Response>,
+    ) {
+        let rect = [body, edit]
+            .into_iter()
+            .flatten()
+            .fold(launch.rect, |rect, response| rect.union(response.rect));
         if self.selected == Some(target) {
             ui.painter().rect_stroke(
                 rect.expand(1.0),
@@ -1262,8 +1317,8 @@ impl GridControls<'_> {
         let fallback;
         let primary = if launch.enabled() && launch.sense.is_focusable() {
             launch
-        } else if let Some(edit) = edit {
-            edit
+        } else if let Some(response) = body.or(edit) {
+            response
         } else {
             fallback = ui.interact(
                 rect,
@@ -1272,18 +1327,30 @@ impl GridControls<'_> {
             );
             &fallback
         };
+        let editor = body.or(edit);
         if self.navigation.request == Some(target) {
-            primary.request_focus();
-            primary.scroll_to_me(None);
+            let focus = if self.navigation.editor {
+                editor.unwrap_or(primary)
+            } else {
+                primary
+            };
+            focus.request_focus();
+            focus.scroll_to_me(None);
             self.navigation.request = None;
-            ui.data_mut(|data| data.remove::<Target>(self.navigation.id.with("pending")));
+            ui.data_mut(|data| data.remove::<(Target, bool)>(self.navigation.id.with("pending")));
         }
-        if let Some(focus) = [Some(primary), edit]
+        if let Some(focus) = [Some(primary), Some(launch), body, edit]
             .into_iter()
             .flatten()
             .find(|response| response.has_focus())
         {
-            ui.data_mut(|data| data.insert_temp(self.navigation.id, (focus.id, target)));
+            let editor_focused = body
+                .into_iter()
+                .chain(edit)
+                .any(|button| button.id == focus.id);
+            ui.data_mut(|data| {
+                data.insert_temp(self.navigation.id, (focus.id, target, editor_focused))
+            });
             ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
                     focus.id,
@@ -1368,6 +1435,7 @@ impl GridControls<'_> {
 struct GridNavigation {
     id: egui::Id,
     request: Option<Target>,
+    editor: bool,
 }
 
 impl GridNavigation {
@@ -1379,13 +1447,11 @@ impl GridNavigation {
         scenes: usize,
     ) -> Self {
         let id = ui.make_persistent_id(("session-grid-focus", stamp.revision, orientation.label()));
-        let focus = ui.data(|data| data.get_temp::<(egui::Id, Target)>(id));
-        let target = focus
-            .filter(|(widget, _)| ui.memory(|memory| memory.has_focus(*widget)))
-            .map(|(_, target)| target);
+        let focus = ui.data(|data| data.get_temp::<(egui::Id, Target, bool)>(id));
+        let focus = focus.filter(|(widget, _, _)| ui.memory(|memory| memory.has_focus(*widget)));
         let pending = id.with("pending");
-        let mut request = ui.data(|data| data.get_temp::<Target>(pending));
-        if let Some(target) = target.filter(|_| !egui::Popup::is_any_open(ui.ctx())) {
+        let mut request = ui.data(|data| data.get_temp::<(Target, bool)>(pending));
+        if let Some((_, target, editor)) = focus.filter(|_| !egui::Popup::is_any_open(ui.ctx())) {
             let arrow = ui.input_mut(|input| {
                 if !input.focused {
                     return None;
@@ -1400,14 +1466,19 @@ impl GridNavigation {
                 .find(|key| input.consume_key(egui::Modifiers::NONE, *key))
             });
             if let Some(arrow) = arrow {
-                request = Self::step(target, arrow, orientation, tracks, scenes);
-                if let Some(target) = request {
-                    ui.data_mut(|data| data.insert_temp(pending, target));
+                request = Self::step(target, arrow, orientation, tracks, scenes)
+                    .map(|target| (target, editor));
+                if let Some(request) = request {
+                    ui.data_mut(|data| data.insert_temp(pending, request));
                     ui.ctx().request_repaint();
                 }
             }
         }
-        Self { id, request }
+        Self {
+            id,
+            request: request.map(|(target, _)| target),
+            editor: request.is_some_and(|(_, editor)| editor),
+        }
     }
 
     fn scene(&self) -> Option<usize> {
@@ -1645,7 +1716,15 @@ fn show_slot(
     let (response, learning) = launch_button(
         ui,
         width,
-        format!("{title}{suffix}"),
+        if slot.is_some() && track.kind.editable() {
+            match slot_state {
+                LaunchState::Queued => "×",
+                LaunchState::Active | LaunchState::Ready => "▶",
+            }
+            .into()
+        } else {
+            format!("{title}{suffix}")
+        },
         slot_state,
         live.is_some() && (reason.is_none() || is_cancel),
         &tooltip,
@@ -1658,7 +1737,7 @@ fn show_slot(
             &track.name,
         ),
     );
-    if let Some(slot) = slot {
+    if let Some(slot) = slot.filter(|_| !track.kind.editable()) {
         let color = slot
             .color
             .map_or(track.effective_color, |color| color as usize);

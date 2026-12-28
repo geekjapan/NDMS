@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{self, ScrollArea, Ui};
+use eframe::egui::{self, Ui};
 use ndms_assistant::{
     ActProposal, Cancellation, Decision, ManualHit, preview_model_act, propose_act, search_manual,
 };
@@ -11,6 +11,7 @@ use crate::{scripting::ScriptPanel, theme};
 
 mod history;
 mod local;
+pub(crate) mod manual;
 mod semantic;
 use local::{Context, LocalPanel, Target};
 
@@ -23,6 +24,7 @@ enum Mode {
 
 pub(crate) enum AssistantAction {
     Search,
+    Guide(&'static str),
     Preview(Stamp),
     Apply(Stamp),
     Discard,
@@ -33,6 +35,8 @@ pub(crate) struct AssistantPanel {
     mode: Mode,
     search: String,
     search_results: Option<Vec<ManualHit>>,
+    manual_reader: manual::Reader,
+    manual_guidance: Option<&'static str>,
     semantic: Option<semantic::Worker>,
     draft: Draft,
     proposal: Option<Proposal>,
@@ -71,6 +75,7 @@ impl AssistantPanel {
     pub(crate) fn project_opened(&mut self, document: &ndms_project::ProjectDocument) {
         self.mode = Mode::Ask;
         self.history.open_project(document);
+        self.end_manual_walk();
     }
 
     pub(crate) fn project_saved(
@@ -85,6 +90,8 @@ impl AssistantPanel {
         self.semantic = None;
         self.search.clear();
         self.search_results = None;
+        self.manual_reader = manual::Reader::default();
+        self.end_manual_walk();
         self.proposal = None;
         self.local.reset();
         self.draft = Draft::default();
@@ -98,6 +105,7 @@ impl AssistantPanel {
     }
 
     pub(crate) fn close_model(&mut self) {
+        self.end_manual_walk();
         self.semantic = None;
         self.local.cancel();
         if self
@@ -131,6 +139,7 @@ impl AssistantPanel {
             self.proposal = None;
             self.draft = Draft::default();
             self.local.clear_question();
+            self.end_manual_walk();
             self.status = None;
         }
         if self.mode == Mode::Ask {
@@ -141,6 +150,7 @@ impl AssistantPanel {
             ui.selectable_value(&mut self.mode, Mode::Ask, "Ask");
             ui.selectable_value(&mut self.mode, Mode::Act, "Act · Project edits");
             if previous != self.mode {
+                self.end_manual_walk();
                 self.proposal = None;
                 self.local.cancel();
                 self.status = None;
@@ -258,53 +268,6 @@ impl AssistantPanel {
         }
     }
 
-    fn show_ask(&mut self, ui: &mut Ui) -> Option<AssistantAction> {
-        ui.label(theme::secondary("Search the manual included with NDMS."));
-        let submit = ui
-            .horizontal(|ui| {
-                let input = crate::theme::text_edit(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search manual")
-                        .char_limit(256)
-                        .desired_width((ui.available_width() - 94.0).max(90.0)),
-                );
-                if input.changed() {
-                    self.search_results = None;
-                }
-                let clicked = ui
-                    .add_enabled(
-                        !self.search.trim().is_empty(),
-                        theme::primary_button("Search"),
-                    )
-                    .clicked();
-                clicked || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            })
-            .inner;
-        if let Some(results) = &self.search_results {
-            if results.is_empty() {
-                ui.label(theme::secondary("No manual topics matched."));
-            } else {
-                ScrollArea::vertical()
-                    .id_salt("manual-results")
-                    .max_height(250.0)
-                    .show(ui, |ui| {
-                        for result in results {
-                            theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(theme::strong(result.title, 14.0));
-                                ui.label(result.excerpt.replace("**", "").replace('`', ""));
-                                if let Some((_, lines)) = result.source.rsplit_once('#') {
-                                    ui.label(theme::secondary(format!("Nota reference · {lines}")));
-                                }
-                            });
-                        }
-                    });
-            }
-        }
-        (submit && !self.search.trim().is_empty()).then_some(AssistantAction::Search)
-    }
-
     fn show_act(
         &mut self,
         ui: &mut Ui,
@@ -397,6 +360,8 @@ impl AssistantPanel {
         let cancel = Cancellation::default();
         match action {
             AssistantAction::Search if self.mode == Mode::Ask => {
+                self.manual_reader = manual::Reader::default();
+                self.manual_guidance = None;
                 self.search_results = None;
                 let query = ndms_assistant::manual_query_prefix(&self.search);
                 self.search_results =

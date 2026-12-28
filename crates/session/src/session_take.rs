@@ -276,15 +276,8 @@ impl ProjectSession {
                         ));
                     }
                 }
-                let row = &mut candidate.manifest["tracks"][track];
-                if row["sessionSlots"].is_null() {
-                    row["sessionSlots"] = json!([]);
-                }
-                row["sessionSlots"]
-                    .as_array_mut()
-                    .ok_or(SessionError::InvalidEdit("invalid Session slot list"))?
-                    .push(slot);
-                Ok(())
+                crate::session_slots::Slot::resolve(candidate, plan.track, plan.scene)?
+                    .insert(candidate, slot)
             },
             false,
         )?;

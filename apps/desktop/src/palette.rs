@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Palette and tool form workflow adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::time::Instant;
+
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui};
 use ndms_scripts::{ParameterKind, ToolAccess, ToolParameter};
-use ndms_session::{ClipId, Stamp};
+use ndms_session::{ClipId, DeviceKind, Stamp, TrackId};
 use serde_json::{Map, Value};
 
 use crate::editor::Editor;
@@ -22,14 +24,106 @@ pub(crate) struct Palette {
     index: usize,
     selected_tool: Option<PaletteTool>,
     selected_device: Option<devices::ItemId>,
+    selected_navigation: Option<UsageKey>,
+    modular: Option<ModularTarget>,
     device_target: devices::Target,
     device_notice: Option<String>,
     focus_search: bool,
     form: Option<Form>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageKey {
+    Command(PaletteCommand),
+    Track(u64, Option<TrackId>),
+    Builtin(DeviceKind, i32),
+    Plugin(ndms_plugins::PluginId),
+    Factory(&'static str),
+    Modular(u8),
+}
+
+#[derive(Default)]
+pub(crate) struct Usage {
+    recent: Vec<UsageKey>,
+    counts: Vec<(UsageKey, u32, Instant)>,
+}
+
+impl Usage {
+    pub(crate) fn record(&mut self, key: UsageKey, from_palette: bool) {
+        let count = self
+            .counts
+            .iter()
+            .position(|(old, _, _)| *old == key)
+            .map_or(1, |index| self.counts.remove(index).1.saturating_add(1));
+        self.counts.insert(0, (key, count, Instant::now()));
+        self.counts.truncate(400);
+        if from_palette {
+            self.recent.retain(|other| *other != key);
+            self.recent.insert(0, key);
+            self.recent.truncate(5);
+        }
+    }
+
+    fn score(&self, key: Option<UsageKey>) -> f32 {
+        self.counts
+            .iter()
+            .find(|(old, _, _)| Some(*old) == key)
+            .map_or(0.0, |(_, count, last)| {
+                let weeks = last.elapsed().as_secs_f32() / 604_800.0;
+                ((1.0 + *count as f32).log2() / 4.0).min(1.0) * 0.5_f32.powf(weeks)
+            })
+    }
+}
+
+pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageKey> {
+    use ndms_session::Command;
+    if let Some(id) = commands.iter().find_map(|command| match command {
+        Command::ApplyDevicePreset {
+            tag: Some((id, _)), ..
+        } => Some(id),
+        _ => None,
+    }) {
+        return ndms_session::preset::factory_catalog()
+            .iter()
+            .find(|preset| preset.id == *id)
+            .map(|preset| UsageKey::Factory(&preset.id));
+    }
+    commands.iter().find_map(|command| match command {
+        Command::InsertNamedHostedPlugin { plugin_id, .. } => Some(UsageKey::Plugin(*plugin_id)),
+        Command::InsertDevice {
+            kind, builtin_kind, ..
+        } => Some(UsageKey::Builtin(*kind, *builtin_kind)),
+        Command::ReplaceBuiltinInstrument { kind, .. } => {
+            Some(UsageKey::Builtin(DeviceKind::Instrument, *kind as i32))
+        }
+        _ => None,
+    })
+}
+
 #[derive(Clone, Copy)]
-enum PaletteCommand {
+struct ModularTarget {
+    track: Option<TrackId>,
+    position: Option<egui::Pos2>,
+}
+
+pub(crate) const MODULAR_NODES: [(&str, &str); 7] = [
+    ("LFO", "oscillator wobble modulation"),
+    (
+        "Envelope Follower",
+        "env peak controller ducking loudness level modulation",
+    ),
+    (
+        "MIDI → CV",
+        "midi cv velocity note pitch converter modulation",
+    ),
+    ("ADSR", "attack decay sustain release envelope modulation"),
+    ("Macro", "macro knob control modulation"),
+    ("Math", "add multiply mixer attenuverter modulation"),
+    ("Scope", "oscilloscope monitor modulation"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaletteCommand {
     TapTempo,
     RetryTake,
     ToggleAutomationMode,
@@ -54,12 +148,21 @@ enum ResultItem<'a> {
         description: &'static str,
         target: Option<(Stamp, ClipId)>,
     },
+    Track {
+        id: Option<TrackId>,
+        name: &'a str,
+        kind: &'static str,
+    },
+    Node {
+        kind: u8,
+        enabled: bool,
+    },
     Tool(&'a PaletteTool),
     Device(&'a devices::Entry),
 }
 
 impl ResultItem<'_> {
-    fn text(&self) -> (&str, &str, &'static str) {
+    fn text(&self) -> (&str, &str, &str) {
         match self {
             Self::Command {
                 name,
@@ -70,6 +173,11 @@ impl ResultItem<'_> {
             Self::Transform {
                 name, description, ..
             } => (name, description, "Piano roll · Transform"),
+            Self::Track { name, kind, .. } => (name, "Track", kind),
+            Self::Node { kind, .. } => {
+                let (name, aliases) = MODULAR_NODES[usize::from(*kind)];
+                (name, aliases, "Modular")
+            }
             Self::Device(device) => (&device.name, "", device.category()),
             Self::Tool(tool) => (
                 &tool.title,
@@ -79,7 +187,20 @@ impl ResultItem<'_> {
         }
     }
 
-    fn matches(&self, query: &str) -> bool {
+    fn usage_key(&self, generation: u64) -> Option<UsageKey> {
+        match self {
+            Self::Track { id, .. } => Some(UsageKey::Track(generation, *id)),
+            Self::Node { kind, .. } => Some(UsageKey::Modular(*kind)),
+            Self::Command { command, .. } => Some(UsageKey::Command(*command)),
+            Self::Device(entry) => entry.usage_key(),
+            _ => None,
+        }
+    }
+
+    fn score(&self, query: &str) -> Option<u8> {
+        if let Self::Device(device) = self {
+            return device.score(query);
+        }
         let (name, description, category) = self.text();
         let search = match self {
             Self::Tool(tool) => format!(
@@ -90,15 +211,74 @@ impl ResultItem<'_> {
             _ => format!("{name} {description} {category}"),
         }
         .to_lowercase();
-        query.split_whitespace().all(|word| search.contains(word))
+        if matches!(self, Self::Track { .. } | Self::Node { .. }) {
+            devices::score(query, &name.to_lowercase(), &search)
+        } else if query == name.to_lowercase() {
+            Some(0)
+        } else {
+            query
+                .split_whitespace()
+                .all(|word| search.contains(word))
+                .then_some(1)
+        }
     }
 
     fn enabled(&self) -> bool {
         !matches!(
             self,
-            Self::Transform { target: None, .. } | Self::Command { enabled: false, .. }
+            Self::Transform { target: None, .. }
+                | Self::Command { enabled: false, .. }
+                | Self::Node { enabled: false, .. }
         )
     }
+}
+
+fn alternate_layout(query: &str) -> String {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+    let (from, to) = if query.chars().any(|ch| matches!(ch, 'а'..='я' | 'ё')) {
+        (RU, EN)
+    } else {
+        (EN, RU)
+    };
+    query
+        .chars()
+        .map(|ch| {
+            from.chars()
+                .zip(to.chars())
+                .find_map(|(key, mapped)| (key == ch).then_some(mapped))
+                .unwrap_or(ch)
+        })
+        .collect()
+}
+
+fn split_prefix(query: &str) -> (Option<char>, &str) {
+    let query = query.trim();
+    let prefix = query
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '>' | '@' | '+' | '#' | '~'));
+    (
+        prefix,
+        if prefix.is_some() {
+            query[1..].trim()
+        } else {
+            query
+        },
+    )
+}
+
+fn modular_track(workspace: &Workspace, target: ModularTarget) -> Result<TrackId, &'static str> {
+    let track = target.track.ok_or("Select a track in Modular.")?;
+    let row = workspace
+        .session
+        .track_index(track)
+        .ok_or("The original track was removed.")?;
+    let track_data = &workspace.session.document().manifest()["tracks"][row];
+    if !track_data["frozenState"].is_null() && track_data["frozenState"] != "" {
+        return Err("The target track is frozen.");
+    }
+    Ok(track)
 }
 
 pub(crate) fn shortcut(ctx: &Context) -> bool {
@@ -149,8 +329,17 @@ impl Desktop {
             && let Some(workspace) = &self.workspace
         {
             self.palette_return_focus = ctx.memory(|memory| memory.focused());
-            let target = devices::Target::snapshot(self, ctx, workspace);
-            self.palette = Some(Palette::new(workspace, target));
+            let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
+            let modular =
+                (self.view == crate::View::Modular && !from_chain).then(|| ModularTarget {
+                    track: workspace.selected_track(),
+                    position: self.studio.palette_canvas_position(
+                        ctx,
+                        workspace.session.stamp(),
+                        workspace.selected_track(),
+                    ),
+                });
+            self.palette = Some(Palette::new(workspace, target, modular));
         }
         ctx.request_repaint();
     }
@@ -182,6 +371,16 @@ impl Desktop {
         };
         let language = self.settings.preview().language;
         let workspace = self.workspace.as_ref().expect("palette requires a project");
+        let plugins: Vec<_> = if can_insert {
+            self.device_editor
+                .browser_plugin_catalog(workspace.session.stamp().generation)
+                .iter()
+                .filter(|item| self.settings.current.plugin_visibility.enabled(item.id))
+                .filter_map(devices::plugin_entry)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let arrangement = self.view == crate::View::Arrangement;
         let midi_selection = Editor::palette_target(
             &workspace.session,
@@ -279,7 +478,9 @@ impl Desktop {
             palette.focus_search = true;
         }
         let modal = egui::Modal::new(Id::new("command-palette")).show(ctx, |ui| {
-            ui.set_width((ui.ctx().content_rect().width() - 36.0).clamp(0.0, 484.0));
+            let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
+            ui.set_width(width);
+            ui.set_max_width(width);
             ui.heading("Command palette");
             if let Some(form) = &mut palette.form {
                 let current = tools.iter().find(|tool| **tool == form.tool);
@@ -297,13 +498,17 @@ impl Desktop {
                     ui,
                     &tools,
                     can_edit.then_some(workspace),
-                    can_insert.then_some(user_presets.as_slice()),
+                    can_insert.then_some((plugins.as_slice(), user_presets.as_slice())),
                     commands,
+                    &mut self.palette_usage,
                 )
             }
         });
         if let Some(action) = modal.inner {
-            if !matches!(action, Action::InsertPaletteItem(_)) {
+            if !matches!(
+                action,
+                Action::InsertPaletteItem(_) | Action::AddPaletteModulator(..)
+            ) {
                 self.toggle_palette(ctx);
             }
             actions.push(action);
@@ -317,6 +522,96 @@ impl Desktop {
                 self.toggle_palette(ctx);
             }
         }
+    }
+
+    pub(crate) fn navigate_palette_track(
+        &mut self,
+        generation: u64,
+        track: Option<TrackId>,
+        devices: bool,
+        ctx: &Context,
+    ) {
+        if !self.palette_available() || !ctx.input(|input| input.focused) {
+            return;
+        }
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        if workspace.session.stamp().generation != generation {
+            return;
+        }
+        if let Some(track) = track {
+            let Some(row) = workspace.song.track(track) else {
+                return;
+            };
+            let is_return = row.kind == "Return";
+            workspace.arrangement.select_added_track(track);
+            if self.view == crate::View::Session {
+                self.view = crate::View::Arrangement;
+            }
+            if devices {
+                self.show_devices_detail();
+            } else if is_return {
+                self.show_mixer = true;
+            }
+        } else {
+            workspace.arrangement.select_master();
+            self.show_mixer = true;
+        }
+        self.palette_usage
+            .record(UsageKey::Track(generation, track), true);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn add_palette_modulator(
+        &mut self,
+        stamp: Stamp,
+        track: TrackId,
+        kind: u8,
+        keep_open: bool,
+        ctx: &Context,
+    ) {
+        let Some(palette) = &self.palette else { return };
+        let Some(target) = palette.modular else {
+            return;
+        };
+        if !self.palette_available()
+            || self.device_editing_blocked()
+            || self.recording.busy()
+            || self.view != crate::View::Modular
+            || self.ime_active
+            || self.ime_input
+            || !ctx.input(|input| input.focused)
+            || egui::Popup::is_any_open(ctx)
+            || target.track != Some(track)
+        {
+            return;
+        }
+        let Some((name, _)) = MODULAR_NODES.get(usize::from(kind)) else {
+            return;
+        };
+        let mut id = None;
+        self.edit(ctx, |session| {
+            id = Some(session.add_modulator(stamp, track, kind)?);
+            Ok(session.stamp())
+        });
+        let Some(id) = id else { return };
+        let workspace = self.workspace.as_mut().unwrap();
+        workspace.arrangement.select(track);
+        self.studio
+            .reveal_palette_modulator(track, id, target.position);
+        self.palette_usage.record(UsageKey::Modular(kind), true);
+        self.palette_undo = Some(UndoNotice {
+            stamp: workspace.session.stamp(),
+            message: format!("Added {name}"),
+            expires: ctx.input(|input| input.time) + 5.0,
+        });
+        if keep_open {
+            self.palette.as_mut().unwrap().focus_search = true;
+        } else {
+            self.toggle_palette(ctx);
+        }
+        ctx.request_repaint();
     }
 
     pub(crate) fn open_palette_transform(
@@ -347,7 +642,11 @@ fn palette_target(workspace: &Workspace) -> Option<(Stamp, ClipId)> {
 }
 
 impl Palette {
-    fn new(workspace: &Workspace, device_target: devices::Target) -> Self {
+    fn new(
+        workspace: &Workspace,
+        device_target: devices::Target,
+        modular: Option<ModularTarget>,
+    ) -> Self {
         Self {
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
@@ -355,6 +654,8 @@ impl Palette {
             index: 0,
             selected_tool: None,
             selected_device: None,
+            selected_navigation: None,
+            modular,
             device_target,
             device_notice: None,
             focus_search: true,
@@ -367,10 +668,11 @@ impl Palette {
         ui: &mut Ui,
         tools: &[PaletteTool],
         workspace: Option<&Workspace>,
-        user_presets: Option<&[devices::Entry]>,
+        device_entries: Option<(&[devices::Entry], &[devices::Entry])>,
         commands: [ResultItem<'_>; N],
+        usage: &mut Usage,
     ) -> Option<Action> {
-        let (up, down, enter, enter_press, apply_mode, mode) = ui.input_mut(|input| {
+        let (up, down, enter, enter_press, apply_mode, mode, tab) = ui.input_mut(|input| {
             let enter_modifiers = input.events.iter().find_map(|event| match event {
                 egui::Event::Key {
                     key: Key::Enter,
@@ -391,49 +693,101 @@ impl Palette {
                 enter_modifiers == Some(Modifiers::NONE),
                 enter_modifiers.map(devices::Mode::from),
                 devices::Mode::from(enter_modifiers.unwrap_or(input.modifiers)),
+                if input.consume_key(Modifiers::SHIFT, Key::Tab) {
+                    Some(-1)
+                } else if input.consume_key(Modifiers::NONE, Key::Tab) {
+                    Some(1)
+                } else {
+                    None
+                },
             )
         });
+        if let Some(step) = tab {
+            let filters = [None, Some('>'), Some('@'), Some('+'), Some('#'), Some('~')];
+            let filters = if self.modular.is_some() {
+                &filters[..]
+            } else {
+                &filters[..5]
+            };
+            let (prefix, query) = split_prefix(&self.query);
+            let index = filters.iter().position(|item| *item == prefix).unwrap_or(0);
+            let index = (index as isize + step).rem_euclid(filters.len() as isize) as usize;
+            self.query = filters[index].into_iter().chain(query.chars()).collect();
+            self.focus_search = true;
+        }
         let search = theme::text_edit(
             ui,
             egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search commands, devices and presets")
+                .hint_text("Search commands, tracks, devices and presets")
                 .desired_width(f32::INFINITY)
                 .char_limit(256),
         );
         if std::mem::take(&mut self.focus_search) {
             search.request_focus();
         }
-        if search.changed() {
+        if tab.is_some()
+            && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), search.id)
+        {
+            let end = egui::text::CCursor::new(self.query.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), search.id);
+        }
+        let query_changed = search.changed() || tab.is_some();
+        if query_changed {
             self.index = 0;
             self.selected_tool = None;
             self.selected_device = None;
+            self.selected_navigation = None;
             self.device_notice = None;
         }
         if let Some(notice) = &self.device_notice {
             ui.label(notice);
         }
-        let query = self.query.trim_start().to_lowercase();
-        let prefix = query
-            .chars()
-            .next()
-            .filter(|ch| matches!(ch, '+' | '#' | '>'));
-        if query.is_empty() {
-            ui.label("+ Devices · # Presets");
+        let query = self.query.to_lowercase();
+        let (prefix, query) = split_prefix(&query);
+        let empty = query.is_empty() && prefix.is_none();
+        if empty {
+            ui.label(if self.modular.is_some() {
+                "> Commands · @ Tracks · + Devices · # Presets · ~ Modular"
+            } else {
+                "> Commands · @ Tracks · + Devices · # Presets"
+            });
         }
-        let query = if prefix.is_some() {
-            query[1..].trim()
-        } else {
-            query.trim()
-        };
+        let corrected = alternate_layout(query);
         let target = self
             .target
             .filter(|target| Some(*target) == workspace.and_then(palette_target));
-        let device_results = if prefix != Some('>') {
-            user_presets.map_or_else(Vec::new, |user| devices::search(query, prefix, user))
-        } else {
-            Vec::new()
-        };
-        let results: Vec<_> = tools
+        let tracks = workspace.into_iter().flat_map(|workspace| {
+            workspace
+                .song
+                .tracks
+                .iter()
+                .map(|track| ResultItem::Track {
+                    id: Some(track.id),
+                    name: &track.title,
+                    kind: track.kind,
+                })
+                .chain(std::iter::once(ResultItem::Track {
+                    id: None,
+                    name: "Master",
+                    kind: "Track",
+                }))
+        });
+        let modular = self
+            .modular
+            .and_then(|target| workspace.map(|ws| modular_track(ws, target)));
+        let nodes = modular.into_iter().flat_map(|target| {
+            (0..MODULAR_NODES.len() as u8).map(move |kind| ResultItem::Node {
+                kind,
+                enabled: target.is_ok() && device_entries.is_some(),
+            })
+        });
+        let devices = device_entries.into_iter().flat_map(|(plugins, user)| {
+            devices::entries(prefix, plugins, user).map(ResultItem::Device)
+        });
+        let items = tools
             .iter()
             .map(ResultItem::Tool)
             .chain(
@@ -451,13 +805,65 @@ impl Palette {
                     .into_iter()
                     .filter(|item| workspace.is_some() || item.enabled()),
             )
-            .filter(|item| !matches!(prefix, Some('+' | '#')) && item.matches(query))
-            .chain(device_results.into_iter().map(ResultItem::Device))
+            .chain(tracks)
+            .chain(nodes)
+            .chain(devices);
+        let mut hits: Vec<_> = items
+            .filter_map(|item| {
+                let in_filter = match &item {
+                    ResultItem::Track { .. } => matches!(prefix, None | Some('@')),
+                    ResultItem::Node { .. } => matches!(prefix, None | Some('~')),
+                    ResultItem::Device(_) => matches!(prefix, None | Some('+' | '#')),
+                    _ => matches!(prefix, None | Some('>')),
+                };
+                if !in_filter {
+                    return None;
+                }
+                let key = item.usage_key(self.generation);
+                let recent = empty
+                    .then(|| usage.recent.iter().position(|recent| Some(*recent) == key))
+                    .flatten();
+                if empty
+                    && recent.is_none()
+                    && matches!(item, ResultItem::Track { .. } | ResultItem::Device(_))
+                {
+                    return None;
+                }
+                let direct = item.score(query);
+                let alternate = (corrected != query)
+                    .then(|| item.score(&corrected))
+                    .flatten()
+                    .map(|score| score.saturating_add(1));
+                let layout_won =
+                    alternate.is_some_and(|alt| direct.is_none_or(|score| alt < score));
+                let score = if layout_won { alternate? } else { direct? };
+                Some((recent, score, usage.score(key), layout_won, item))
+            })
             .collect();
+        hits.sort_by(|a, b| {
+            a.0.unwrap_or(usize::MAX)
+                .cmp(&b.0.unwrap_or(usize::MAX))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| match (&a.4, &b.4) {
+                    (ResultItem::Device(left), ResultItem::Device(right)) => {
+                        left.name.cmp(&right.name)
+                    }
+                    (ResultItem::Device(_), _) => std::cmp::Ordering::Greater,
+                    (_, ResultItem::Device(_)) => std::cmp::Ordering::Less,
+                    _ => std::cmp::Ordering::Equal,
+                })
+        });
+        if hits.first().is_some_and(|hit| hit.3) {
+            ui.label(format!("Keyboard layout · {corrected}"));
+        }
+        let recent_count = hits.iter().take_while(|hit| hit.0.is_some()).count();
+        let results: Vec<_> = hits.into_iter().take(60).map(|hit| hit.4).collect();
 
         if results.is_empty() {
             self.selected_tool = None;
             self.selected_device = None;
+            self.selected_navigation = None;
             ui.label("No matching results");
             return None;
         }
@@ -478,6 +884,16 @@ impl Palette {
                 device_disappeared = true;
             }
         }
+        if let Some(selected) = self.selected_navigation {
+            if let Some(index) = results
+                .iter()
+                .position(|item| item.usage_key(self.generation) == Some(selected))
+            {
+                self.index = index;
+            } else {
+                device_disappeared = true;
+            }
+        }
         self.index = self
             .index
             .saturating_sub(usize::from(up))
@@ -493,7 +909,13 @@ impl Palette {
             ResultItem::Device(entry) => Some(entry.id()),
             _ => None,
         };
-        let mut picked = if self.selected_device.is_some() {
+        self.selected_navigation = match &results[self.index] {
+            item @ (ResultItem::Track { .. } | ResultItem::Node { .. }) => {
+                item.usage_key(self.generation)
+            }
+            _ => None,
+        };
+        let mut picked = if self.selected_device.is_some() || self.selected_navigation.is_some() {
             (apply_mode.is_some() && (!device_disappeared || up || down)).then_some(self.index)
         } else {
             (enter
@@ -518,10 +940,29 @@ impl Palette {
                 "Alt+Enter Replace · Shift+Enter Keep open".into()
             });
         }
+        if let ResultItem::Node { .. } = results[self.index]
+            && let Some(target) = modular
+        {
+            let text = match target {
+                Ok(track) => {
+                    let name = workspace
+                        .and_then(|ws| ws.song.track(track))
+                        .map_or("Track", |row| &row.title);
+                    format!("→ {name} · canvas, unconnected")
+                }
+                Err(reason) => reason.into(),
+            };
+            ui.label(text);
+        }
         egui::ScrollArea::vertical()
             .max_height((ui.ctx().content_rect().height() - 170.0).clamp(48.0, 260.0))
             .show(ui, |ui| {
                 for (index, item) in results.iter().enumerate() {
+                    if recent_count > 0 && index == 0 {
+                        ui.strong("Recent");
+                    } else if recent_count > 0 && index == recent_count {
+                        ui.separator();
+                    }
                     let (name, description, category) = item.text();
                     let mut button = egui::Button::selectable(
                         index == self.index,
@@ -551,7 +992,7 @@ impl Palette {
                             .on_hover_text(description)
                             .on_disabled_hover_text("Select a MIDI clip");
                     }
-                    if (search.changed() || up || down) && index == self.index {
+                    if (query_changed || up || down) && index == self.index {
                         row.scroll_to_me(None);
                     }
                     if row.clicked() {
@@ -560,13 +1001,13 @@ impl Palette {
                 }
             });
         let item = results.get(picked?)?;
-        if !item.enabled() {
+        if !item.enabled() || !ui.input(|input| input.focused) || egui::Popup::is_any_open(ui.ctx())
+        {
             return None;
         }
         match item {
-            ResultItem::Command { command, .. }
-                if ui.input(|input| input.focused) && !egui::Popup::is_any_open(ui.ctx()) =>
-            {
+            ResultItem::Command { command, .. } => {
+                usage.record(UsageKey::Command(*command), true);
                 Some(match command {
                     PaletteCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
                     PaletteCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
@@ -586,12 +1027,19 @@ impl Palette {
                     ),
                 })
             }
-            ResultItem::Command { .. } => None,
+            ResultItem::Track { id, .. } => Some(Action::NavigatePaletteTrack(
+                self.generation,
+                *id,
+                mode.new_track,
+            )),
+            ResultItem::Node { kind, .. } => Some(Action::AddPaletteModulator(
+                workspace?.session.stamp(),
+                modular?.ok()?,
+                *kind,
+                mode.keep_open,
+            )),
             ResultItem::Device(entry) => {
                 let workspace = workspace?;
-                if !ui.input(|input| input.focused) || egui::Popup::is_any_open(ui.ctx()) {
-                    return None;
-                }
                 self.device_target
                     .destination(entry, mode, workspace)
                     .ok()?;

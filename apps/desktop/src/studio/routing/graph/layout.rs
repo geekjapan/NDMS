@@ -2,7 +2,7 @@
 // Bundle sidecar shape follows Nota ModularView.Global.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -37,6 +37,7 @@ impl Placement {
 #[derive(Default)]
 pub(super) struct Layout {
     pub(super) positions: BTreeMap<NodeId, Placement>,
+    pub(super) canvas_placements: BTreeSet<NodeId>,
     pub(super) scroll: Vec2,
     pub(super) changed: bool,
     managed: BTreeMap<NodeId, String>,
@@ -59,6 +60,9 @@ impl Layout {
                 let mut placement = Placement::default_for(node, row);
                 // Track edits keep offsets relative to the node's current chain position.
                 if let Some(edit) = self.positions.get(&node.id) {
+                    if self.canvas_placements.contains(&node.id) {
+                        return (node, *edit);
+                    }
                     placement.position += edit.position.to_vec2();
                     placement.size = edit.size;
                 }

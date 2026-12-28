@@ -44,13 +44,14 @@ pub(super) fn apply(
         .chain(additions.iter().filter_map(|&(index, _)| index))
         .collect();
     let mut peers = vec![position];
-    if let Some(group) = source_id(original)? {
+    if let Some(group) = source_id(original)?.filter(|_| !position.session) {
         for (track, value) in candidate.tracks().iter().enumerate() {
             for (index, clip) in items(&value["midiClips"]).iter().enumerate() {
                 let peer = ClipPosition {
                     track,
                     kind: ClipKind::Midi,
                     index,
+                    session: false,
                 };
                 if peer != position && clip["clipSourceId"].as_u64() == Some(group) {
                     let peer_notes = items(&clip["notes"]);

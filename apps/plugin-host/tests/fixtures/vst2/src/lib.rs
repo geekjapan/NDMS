@@ -27,12 +27,17 @@ const PROBE: bool = cfg!(all(feature = "editor", target_os = "macos"));
 #[cfg(feature = "transport")]
 mod transport;
 
-const ID: i32 = i32::from_be_bytes(*b"NDG2");
+const INSTRUMENT: bool = cfg!(feature = "instrument");
+const ID: i32 = i32::from_be_bytes(if INSTRUMENT { *b"NDN2" } else { *b"NDG2" });
 const FRAMES: i32 = 64;
 const BLOCK_SIZE: isize = 64;
 
 struct Gain {
     host: HostCallbackProc,
+    #[cfg(feature = "instrument")]
+    notes: [Option<f32>; 64],
+    #[cfg(feature = "instrument")]
+    note_level: f32,
     bytes: [u8; 4],
     ready: bool,
     rate: f32,
@@ -59,6 +64,10 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
     }
     let gain = Box::new(Gain {
         host,
+        #[cfg(feature = "instrument")]
+        notes: [None; 64],
+        #[cfg(feature = "instrument")]
+        note_level: 0.0,
         bytes: 0.5_f32.to_le_bytes(),
         ready: false,
         rate: 0.0,
@@ -77,9 +86,14 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
         getParameter: parameter,
         numPrograms: 1,
         numParams: if PROBE { 2 } else { 1 },
-        numInputs: 2,
+        numInputs: if INSTRUMENT { 0 } else { 2 },
         numOutputs: 2,
         flags: (PluginFlags::CAN_REPLACING
+            | if INSTRUMENT {
+                PluginFlags::IS_SYNTH
+            } else {
+                PluginFlags::empty()
+            }
             | PluginFlags::PROGRAM_CHUNKS
             | if EDITOR {
                 PluginFlags::HAS_EDITOR
@@ -122,8 +136,27 @@ extern "C" fn dispatch(
     let gain = unsafe { &mut *(*effect).object.cast::<Gain>() };
     match OpCode::try_from(opcode) {
         Ok(OpCode::GetApiVersion) => 2400,
+        Ok(OpCode::GetCategory) if INSTRUMENT => Category::Synth as isize,
         Ok(OpCode::GetCategory) => Category::Mastering as isize,
+        Ok(OpCode::GetProductName) if INSTRUMENT => text(data, b"NDMS Note\0"),
         Ok(OpCode::GetProductName) => text(data, b"NDMS Gain\0"),
+        #[cfg(feature = "instrument")]
+        Ok(OpCode::ProcessEvents) if !data.is_null() => {
+            let events = unsafe { &*data.cast::<vst::api::Events>() };
+            for event in events.events() {
+                if let vst::event::Event::Midi(event) = event {
+                    let [status, _, velocity] = event.data;
+                    if let Some(level) = gain.notes.get_mut(event.delta_frames as usize) {
+                        match status & 0xf0 {
+                            0x80 => *level = Some(0.0),
+                            0x90 => *level = Some(f32::from(velocity) / 64.0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            1
+        }
         Ok(OpCode::GetVendorName) => text(data, b"NDMS\0"),
         Ok(OpCode::GetParameterName) if index == 0 => text(data, b"Gain\0"),
         Ok(OpCode::GetParameterDisplay) if index == 0 => {
@@ -155,6 +188,11 @@ extern "C" fn dispatch(
         }
         Ok(OpCode::StateChanged) => {
             gain.ready = value != 0;
+            #[cfg(feature = "instrument")]
+            if !gain.ready {
+                gain.notes.fill(None);
+                gain.note_level = 0.0;
+            }
             1
         }
         Ok(OpCode::GetData) if !data.is_null() => {
@@ -245,6 +283,23 @@ extern "C" fn process(
         f32::NAN
     };
     if !(0..=FRAMES).contains(&frames) {
+        return;
+    }
+    #[cfg(feature = "instrument")]
+    if INSTRUMENT {
+        let gain = unsafe { &mut *(*effect).object.cast::<Gain>() };
+        for frame in 0..frames as usize {
+            if let Some(level) = gain.notes[frame].take() {
+                gain.note_level = level;
+            }
+            for channel in 0..2 {
+                unsafe {
+                    (*outputs.add(channel))
+                        .add(frame)
+                        .write(gain.note_level * volume)
+                };
+            }
+        }
         return;
     }
     #[cfg(feature = "transport")]

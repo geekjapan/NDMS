@@ -64,8 +64,23 @@ impl Drag {
         }
         let stage = self.entry.stage();
         let index = destination(session, track, stage)?;
+        self.insert_at(track, index)
+    }
+
+    pub(crate) fn instrument_command(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Result<Command, String> {
+        if self.stamp != session.stamp() || self.entry.stage() != DeviceKind::Instrument {
+            return Err("Select the saved instrument again.".into());
+        }
+        self.insert_at(track, 0)
+    }
+
+    fn insert_at(&self, track: TrackId, index: usize) -> Result<Command, String> {
         let library = Library {
-            path: Some(self.path),
+            path: Some(self.path.clone()),
             ..Library::default()
         };
         library.insert(&self.entry, Some(track), index)

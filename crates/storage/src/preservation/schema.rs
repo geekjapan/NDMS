@@ -83,7 +83,11 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             | "midiOffsetMs"
             | "articulationMap"
             | "sends"
+            | "sendPre"
             | "sessionNoStop"
+            | "liveFreezeSource"
+            | "liveFreezeBounce"
+            | "liveFreezeEditing"
             | "frozenState" => Leaf,
             "midiInputs" => Array("MidiInputRouteDto"),
             "instrument" => Object("InstrumentDto"),

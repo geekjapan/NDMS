@@ -500,6 +500,12 @@ impl ProjectDocument {
         self.manifest.raw()
     }
 
+    /// Identifies the exact manifest used to address tracks and devices in a recording journal.
+    pub fn manifest_digest(&self) -> Result<[u8; 32], serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(serde_json::to_vec(self.manifest())?).into())
+    }
+
     pub fn project_key(&self) -> Option<ProjectKey> {
         self.manifest()["transport"]["key"]
             .as_str()

@@ -82,6 +82,43 @@ pub(crate) fn label(language: Language) -> &'static str {
     }
 }
 
+pub(crate) fn reference_url(target: &str) -> Option<String> {
+    let Some(reference) = target.strip_prefix("nota-manual:") else {
+        return target.starts_with("https://").then(|| target.to_owned());
+    };
+    let (folder, reference) = match reference.split_once('/') {
+        Some(("en", rest)) => ("", rest),
+        Some(("fr", rest)) => ("fr/", rest),
+        Some(("ru", rest)) => ("ru/", rest),
+        _ => ("", reference),
+    };
+    let (page, fragment) = reference.split_once('#').unwrap_or((reference, ""));
+    if !page
+        .split('/')
+        .all(|part| part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+    {
+        return None;
+    }
+    let slash = if page.is_empty() || page.ends_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    let mut url = format!("{MANUAL}{folder}{page}{slash}");
+    if !fragment.is_empty() {
+        use std::fmt::Write as _;
+        url.push('#');
+        for byte in fragment.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'-' {
+                url.push(char::from(byte));
+            } else {
+                write!(url, "%{byte:02X}").unwrap();
+            }
+        }
+    }
+    Some(url)
+}
+
 pub(crate) enum Page {
     Home,
     FirstTrack,

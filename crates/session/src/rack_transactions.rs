@@ -99,6 +99,11 @@ pub enum RackEdit {
         kind: DeviceKind,
         builtin_kind: i32,
     },
+    #[serde(skip)]
+    AddHostedEffect {
+        chain: usize,
+        plugin_id: crate::PluginId,
+    },
     RemoveChild {
         chain: usize,
         kind: DeviceKind,
@@ -334,6 +339,7 @@ pub(crate) fn apply(
         | RackEdit::SetChainPad { .. }
         | RackEdit::SetChainZone { .. }
         | RackEdit::AddChild { .. }
+        | RackEdit::AddHostedEffect { .. }
         | RackEdit::RemoveChild { .. }
         | RackEdit::SetChildBypass { .. } => {
             chain::apply(rack, &mut batch.manifest, owner, host, edit)?

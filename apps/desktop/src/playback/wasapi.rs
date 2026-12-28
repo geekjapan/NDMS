@@ -59,8 +59,9 @@ impl super::Playback {
         &mut self,
         ctx: &eframe::egui::Context,
         session: &ndms_session::ProjectSession,
-        route: OutputRoute,
+        mut route: OutputRoute,
     ) -> Result<(), String> {
+        let pairs_device = self.restore_output_pairs(&mut route);
         let negotiation = match ndms_io::Output::negotiate_wasapi_exclusive(&route.settings) {
             Ok(negotiation) => negotiation,
             Err(error) => {
@@ -70,6 +71,7 @@ impl super::Playback {
                 };
             }
         };
+        Self::verify_pairs_device(pairs_device.as_deref(), &negotiation)?;
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, route, None)
     }
@@ -142,7 +144,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        action = devices.show(ctx, &playback, Some(&session), None, &mut midi);
+                        action =
+                            devices.show(ctx, &playback, Some(&session), None, &mut midi, false);
                     },
                 )
                 .platform_output

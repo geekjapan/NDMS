@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering::Relaxed},
     mpsc::{self, Receiver, TryRecvError},
 };
@@ -10,15 +10,60 @@ use std::time::Duration;
 use eframe::egui::{self, Context, Ui};
 use ndms_io::SamplePreview;
 use ndms_media::Audio;
-use ndms_project::ProjectDocument;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_session::preset::{PresetPatch, PresetTarget};
 use ndms_session::{ClipKind, Command, DeviceKind, ProjectSession, TrackKind};
 
 use crate::{playback::Playback, theme, workspace_ui::project_focus};
 
+mod demo;
+pub(super) mod rows;
+
+pub(super) use demo::{Demo, SampleInput};
+
+#[derive(Clone, PartialEq)]
 pub(super) struct DevicePreview {
     pub(super) name: String,
-    pub(super) patch: PresetPatch,
+    pub(super) subject: Subject,
+    phrase_hint: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum Subject {
+    Preset(PresetPatch),
+    Kit { id: String, rhythm: bool },
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Plan {
+    pub(super) preview: DevicePreview,
+    pub(super) demo: Demo,
+    pub(super) sample: Option<SampleInput>,
+}
+
+impl Plan {
+    pub(super) fn new(preview: DevicePreview, demo: Demo, sample: Option<SampleInput>) -> Self {
+        let demo = preview
+            .effect_kind()
+            .map_or(Demo::Auto, |kind| demo.resolve(kind));
+        Self {
+            preview,
+            demo,
+            sample: if demo == Demo::Sample { sample } else { None },
+        }
+    }
+
+    fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
+        let name = &self.preview.phrase_hint;
+        match self.preview.subject {
+            Subject::Preset(patch) if patch.kind == DeviceKind::Audio => {
+                let input = self.demo.render(self.sample, cancelled)?;
+                render_audio_effect(patch, input, cancelled)
+            }
+            Subject::Preset(patch) => render_excerpt(patch, name, cancelled),
+            Subject::Kit { id, rhythm } => render(kit_excerpt(&id, rhythm, cancelled)?, cancelled),
+        }
+    }
 }
 
 impl DevicePreview {
@@ -36,10 +81,41 @@ impl DevicePreview {
     pub(super) fn builtin(name: &str, kind: DeviceKind, builtin_kind: i32) -> Option<Self> {
         let defaults = kind.builtin_parameter_defaults(builtin_kind)?;
         let patch = PresetPatch::from_values(kind, builtin_kind, &defaults)?;
-        Some(Self {
+        Some(Self::preset(name, patch))
+    }
+
+    pub(super) fn preset(name: &str, patch: PresetPatch) -> Self {
+        Self {
             name: name.into(),
-            patch,
-        })
+            subject: Subject::Preset(patch),
+            phrase_hint: name.into(),
+        }
+    }
+
+    fn factory(preset: &ndms_session::preset::FactoryPreset, patch: PresetPatch) -> Self {
+        let mut preview = Self::preset(preset.name(), patch);
+        if !preset.category.is_empty() {
+            preview.phrase_hint.clone_from(&preset.category);
+        }
+        preview
+    }
+
+    pub(super) fn kit(name: &str, id: &str, rhythm: bool) -> Self {
+        Self {
+            name: name.into(),
+            phrase_hint: String::new(),
+            subject: Subject::Kit {
+                id: id.into(),
+                rhythm,
+            },
+        }
+    }
+
+    pub(super) fn effect_kind(&self) -> Option<i32> {
+        match &self.subject {
+            Subject::Preset(patch) if patch.kind == DeviceKind::Audio => Some(patch.builtin_kind),
+            _ => None,
+        }
     }
 
     pub(super) fn button(ui: &mut Ui, name: &str, enabled: bool, reason: Option<&str>) -> bool {
@@ -108,21 +184,50 @@ struct Excerpt {
 
 pub(super) struct Audition {
     pub(super) generation: u64,
+    pub(super) plan: Plan,
     state: State,
 }
 
 enum State {
     Preparing(Preparation),
-    Playing(SamplePreview),
+    Ready(Pcm),
+    Playing(Pcm, SamplePreview),
+}
+
+#[derive(Clone)]
+pub(super) struct Pcm {
+    frames: Arc<Vec<[f32; 2]>>,
+    rate: u32,
+    peaks: [f32; 80],
+}
+
+impl Pcm {
+    fn new(audio: Audio) -> Self {
+        let mut peaks = [0.0; 80];
+        let block = audio.frames.len().div_ceil(peaks.len()).max(1);
+        for (peak, frames) in peaks.iter_mut().zip(audio.frames.chunks(block)) {
+            *peak = frames
+                .iter()
+                .flatten()
+                .map(|sample| sample.abs())
+                .fold(0.0, f32::max)
+                .min(1.0);
+        }
+        Self {
+            frames: Arc::new(audio.frames),
+            rate: audio.sample_rate,
+            peaks,
+        }
+    }
 }
 
 struct Preparation {
-    receiver: Receiver<Result<Audio, String>>,
+    receiver: Receiver<Result<Pcm, String>>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Preparation {
-    fn poll(&self) -> Result<Option<Audio>, String> {
+    fn poll(&self) -> Result<Option<Pcm>, String> {
         match self.receiver.try_recv() {
             Ok(prepared) => prepared.map(Some),
             Err(TryRecvError::Empty) => Ok(None),
@@ -137,54 +242,129 @@ impl Drop for Preparation {
     }
 }
 
-impl Audition {
-    pub(super) fn preset(
-        ctx: &Context,
-        patch: PresetPatch,
-        generation: u64,
-    ) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = cancelled.clone();
-        let ctx = ctx.clone();
+struct Work {
+    ctx: Context,
+    plan: Plan,
+    cancelled: Arc<AtomicBool>,
+    sender: mpsc::Sender<Result<Pcm, String>>,
+}
+
+#[derive(Default)]
+enum Pending {
+    #[default]
+    Idle,
+    Render(Box<Work>),
+    Closed,
+}
+
+pub(super) struct Worker(Arc<(Mutex<Pending>, Condvar)>);
+
+impl Worker {
+    pub(super) fn new() -> Result<Self, String> {
+        let shared = Arc::new((Mutex::new(Pending::Idle), Condvar::new()));
+        let task = shared.clone();
         std::thread::Builder::new()
             .name("ndms-audition".into())
             .spawn(move || {
-                let result = render_excerpt(patch, &worker_cancelled);
-                if !worker_cancelled.load(Relaxed) && sender.send(result).is_ok() {
-                    ctx.request_repaint();
+                let (queue, wake) = &*task;
+                loop {
+                    let work = {
+                        let queue = wake
+                            .wait_while(queue.lock().expect("audition queue"), |state| {
+                                matches!(state, Pending::Idle)
+                            })
+                            .expect("audition queue");
+                        let mut queue = queue;
+                        match std::mem::replace(&mut *queue, Pending::Idle) {
+                            Pending::Render(work) => work,
+                            Pending::Closed => return,
+                            Pending::Idle => unreachable!(),
+                        }
+                    };
+                    let result = work.plan.render(&work.cancelled).map(Pcm::new);
+                    if !work.cancelled.load(Relaxed) && work.sender.send(result).is_ok() {
+                        work.ctx.request_repaint();
+                    }
                 }
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self {
+        Ok(Self(shared))
+    }
+
+    fn start(&self, ctx: &Context, plan: Plan) -> Preparation {
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (queue, wake) = &*self.0;
+        *queue.lock().expect("audition queue") = Pending::Render(Box::new(Work {
+            ctx: ctx.clone(),
+            plan,
+            cancelled: cancelled.clone(),
+            sender,
+        }));
+        wake.notify_one();
+        Preparation {
+            receiver,
+            cancelled,
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let (queue, wake) = &*self.0;
+        *queue.lock().expect("audition queue") = Pending::Closed;
+        wake.notify_one();
+    }
+}
+
+impl Audition {
+    pub(super) fn prepare(worker: &Worker, ctx: &Context, plan: Plan, generation: u64) -> Self {
+        Self {
             generation,
-            state: State::Preparing(Preparation {
-                receiver,
-                cancelled,
-            }),
+            state: State::Preparing(worker.start(ctx, plan.clone())),
+            plan,
+        }
+    }
+
+    pub(super) fn ready(&mut self) -> Result<bool, String> {
+        if let State::Preparing(preparation) = &self.state {
+            let Some(pcm) = preparation.poll()? else {
+                return Ok(false);
+            };
+            self.state = State::Ready(pcm);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn replay(&self) -> Option<Self> {
+        let pcm = match &self.state {
+            State::Ready(pcm) | State::Playing(pcm, _) => pcm.clone(),
+            State::Preparing(_) => return None,
+        };
+        Some(Self {
+            generation: self.generation,
+            plan: self.plan.clone(),
+            state: State::Ready(pcm),
         })
     }
 
     pub(super) fn pump(&mut self, ctx: &Context, playback: &mut Playback) -> Result<bool, String> {
+        if !self.ready()? {
+            return Ok(true);
+        }
         match &self.state {
-            State::Preparing(preparation) => {
-                let Some(audio) = preparation.poll()? else {
-                    return Ok(true);
-                };
+            State::Ready(pcm) => {
                 if !playback.browser_preview_output_available() {
                     return Err(
                         "Connect an audio output to hear device and preset previews.".into(),
                     );
                 }
-                self.state = State::Playing(playback.start_browser_preview(
-                    Arc::new(audio.frames),
-                    audio.sample_rate,
-                    0,
-                    false,
-                    1.0,
-                )?);
+                self.state = State::Playing(
+                    pcm.clone(),
+                    playback.start_browser_preview(pcm.frames.clone(), pcm.rate, 0, false, 1.0)?,
+                );
             }
-            State::Playing(voice) => {
+            State::Playing(_, voice) => {
                 if !playback.browser_preview_output_available() {
                     return Err("The audio output disconnected.".into());
                 }
@@ -192,29 +372,118 @@ impl Audition {
                     return Ok(false);
                 }
             }
+            State::Preparing(_) => unreachable!(),
         }
         ctx.request_repaint_after(Duration::from_millis(30));
         Ok(true)
     }
 
+    pub(super) fn graph(&self, ui: &mut Ui, spectrum: bool) {
+        let (pcm, position) = match &self.state {
+            State::Preparing(_) => return,
+            State::Ready(pcm) => (pcm, None),
+            State::Playing(pcm, voice) => (pcm, voice.position_seconds()),
+        };
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), 28.0),
+            egui::Sense::hover(),
+        );
+        let color = theme::color(theme::AMBER);
+        let painter = ui.painter_at(rect);
+        if spectrum {
+            if let Some(position) = position {
+                let band_power = spectrum_bands(pcm, position);
+                for (index, value) in band_power.iter().enumerate() {
+                    let x =
+                        rect.left() + rect.width() * (index as f32 + 0.5) / band_power.len() as f32;
+                    painter.line_segment(
+                        [
+                            egui::pos2(x, rect.bottom()),
+                            egui::pos2(x, rect.bottom() - rect.height() * value),
+                        ],
+                        egui::Stroke::new(2.0, color),
+                    );
+                }
+            }
+        } else {
+            for (index, peak) in pcm.peaks.iter().enumerate() {
+                let x = rect.left() + rect.width() * (index as f32 + 0.5) / pcm.peaks.len() as f32;
+                let height = rect.height() * peak * 0.5;
+                painter.line_segment(
+                    [
+                        egui::pos2(x, rect.center().y - height),
+                        egui::pos2(x, rect.center().y + height),
+                    ],
+                    egui::Stroke::new(1.0, color),
+                );
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn render_prepared(&mut self) -> Result<Option<Audio>, String> {
-        let State::Preparing(preparation) = &self.state else {
-            panic!("expected an audition pending PCM");
+        if !self.ready()? {
+            return Ok(None);
+        }
+        let State::Ready(pcm) = &self.state else {
+            panic!("expected prepared PCM");
         };
-        preparation.poll()
+        Ok(Some(Audio {
+            frames: pcm.frames.as_ref().clone(),
+            sample_rate: pcm.rate,
+        }))
     }
 }
 
-fn render_excerpt(patch: PresetPatch, cancelled: &AtomicBool) -> Result<Audio, String> {
-    const SAMPLE_RATE: u32 = 48_000;
+fn spectrum_bands(pcm: &Pcm, position: f64) -> [f32; 24] {
+    const WINDOW: usize = 1024;
+    let end = (position * f64::from(pcm.rate)) as usize;
+    let begin = end.saturating_sub(WINDOW);
+    let frames = &pcm.frames[begin.min(pcm.frames.len())..end.min(pcm.frames.len())];
+    let mut window = [[0.0; 2]; WINDOW];
+    for (index, (sample, weighted)) in frames.iter().zip(&mut window).enumerate() {
+        let weight = 0.5 - 0.5 * (std::f32::consts::TAU * index as f32 / WINDOW as f32).cos();
+        *weighted = [sample[0] * weight, sample[1] * weight];
+    }
+    std::array::from_fn(|index| {
+        let hz = 55.0 * 2.0_f32.powf(index as f32 * 0.35);
+        if hz >= pcm.rate as f32 * 0.5 {
+            return 0.0;
+        }
+        let omega = std::f32::consts::TAU * hz / pcm.rate as f32;
+        let coefficient = 2.0 * omega.cos();
+        let [mut last, mut before] = [[0.0; 2]; 2];
+        for sample in window {
+            let next = std::array::from_fn(|ch| sample[ch] + coefficient * last[ch] - before[ch]);
+            before = last;
+            last = next;
+        }
+        let energy: f32 = last
+            .into_iter()
+            .zip(before)
+            .map(|(last, before)| last * last + before * before - coefficient * last * before)
+            .sum();
+        let magnitude = energy.max(0.0).sqrt() * 4.0 / WINDOW as f32;
+        ((20.0 * magnitude.max(1.0e-6).log10() + 65.0) / 65.0).clamp(0.0, 1.0)
+    })
+}
+
+fn render_excerpt(patch: PresetPatch, name: &str, cancelled: &AtomicBool) -> Result<Audio, String> {
     if cancelled.load(Relaxed) {
         return Err("Audition cancelled.".into());
     }
     if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
         return Err(reason.into());
     }
-    let excerpt = preset_excerpt(patch)?;
+    render(preset_excerpt_named(patch, name)?, cancelled)
+}
+
+const SAMPLE_RATE: u32 = 48_000;
+
+fn render(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, String> {
+    if cancelled.load(Relaxed) {
+        return Err("Audition cancelled.".into());
+    }
     let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE)
         .map_err(|error| error.to_string())?;
     let frame_count = (excerpt.duration.as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
@@ -227,6 +496,9 @@ fn render_excerpt(patch: PresetPatch, cancelled: &AtomicBool) -> Result<Audio, S
             .process_offline(block)
             .map_err(|error| error.to_string())?;
     }
+    if !frames.iter().flatten().all(|sample| sample.is_finite()) {
+        return Err("Preview audio contains invalid samples.".into());
+    }
     if !frames.iter().flatten().any(|&sample| sample != 0.0) {
         return Err("This device or preset produced no preview audio.".into());
     }
@@ -236,15 +508,32 @@ fn render_excerpt(patch: PresetPatch, cancelled: &AtomicBool) -> Result<Audio, S
     })
 }
 
+#[cfg(test)]
 fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
+    preset_excerpt_named(patch, "")
+}
+
+fn preset_excerpt_named(patch: PresetPatch, name: &str) -> Result<Excerpt, String> {
+    let phrase = phrase(&patch, name);
+    preset_phrase(patch, phrase, 120.0)
+}
+
+fn preset_phrase(
+    patch: PresetPatch,
+    phrase: &[(u8, f64, f64)],
+    bpm: f64,
+) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
         let mut session = ProjectSession::new(ProjectDocument::new());
         session.apply(
             session.stamp(),
-            &[Command::CreateTrack {
-                kind: TrackKind::Instrument,
-                name: "Preset audition".into(),
-            }],
+            &[
+                Command::SetTempo { bpm },
+                Command::CreateTrack {
+                    kind: TrackKind::Instrument,
+                    name: "Preset audition".into(),
+                },
+            ],
         )?;
         let track = session.track_id(0).expect("audition track");
         let (builtin_kind, target) = if patch.kind == DeviceKind::Instrument {
@@ -280,19 +569,177 @@ fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
         let clip = session
             .clip_id(track, ClipKind::Midi, 0)
             .expect("audition clip");
-        session.apply(
-            session.stamp(),
-            &[Command::CreateNote {
+        let notes = phrase
+            .iter()
+            .map(|&(pitch, start, length)| Command::CreateNote {
                 clip,
-                pitch: 60,
-                start: 0.0,
-                length: 1.0,
+                pitch,
+                start,
+                length,
                 velocity: 0.7,
-            }],
-        )?;
+            })
+            .collect::<Vec<_>>();
+        session.apply(session.stamp(), &notes)?;
         Ok(Excerpt {
             document: session.document().clone(),
-            duration: Duration::from_secs(2),
+            duration: Duration::from_secs_f64(240.0 / bpm),
+        })
+    };
+    result().map_err(|error| error.to_string())
+}
+
+fn phrase(patch: &PresetPatch, name: &str) -> &'static [(u8, f64, f64)] {
+    if patch.kind == DeviceKind::Midi {
+        return &[
+            (60, 0.0, 1.5),
+            (65, 0.0, 1.5),
+            (69, 0.0, 1.5),
+            (67, 2.0, 0.75),
+        ];
+    }
+    let name = name.to_ascii_lowercase();
+    if name.contains("bass") {
+        &[
+            (43, 0.0, 0.5),
+            (43, 0.75, 0.25),
+            (46, 1.5, 0.5),
+            (41, 2.75, 0.5),
+        ]
+    } else if ["pad", "pendulum", "consort"]
+        .iter()
+        .any(|word| name.contains(word))
+    {
+        &[(55, 0.0, 2.75), (60, 0.0, 2.75), (64, 0.0, 2.75)]
+    } else if ["pluc", "bell", "mallet"]
+        .iter()
+        .any(|word| name.contains(word))
+    {
+        &[
+            (60, 0.0, 0.5),
+            (67, 0.5, 0.5),
+            (64, 1.0, 0.5),
+            (72, 1.5, 0.5),
+        ]
+    } else if name.contains("lead") {
+        &[
+            (65, 0.0, 0.75),
+            (62, 1.0, 0.5),
+            (67, 1.75, 0.5),
+            (64, 2.75, 0.5),
+        ]
+    } else {
+        &[(60, 0.0, 1.0)]
+    }
+}
+
+fn render_audio_effect(
+    patch: PresetPatch,
+    input: Audio,
+    cancelled: &AtomicBool,
+) -> Result<Audio, String> {
+    let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
+        if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
+            return Err(reason.into());
+        }
+        let duration =
+            Duration::from_secs_f64(input.frames.len() as f64 / f64::from(input.sample_rate))
+                + Duration::from_millis(500);
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session.apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Effect audition".into(),
+            }],
+        )?;
+        let track = session.track_id(0).expect("audition audio track");
+        session.apply(
+            session.stamp(),
+            &[Command::ApplyDevicePreset {
+                target: PresetTarget::Append(track),
+                patch,
+                tag: None,
+            }],
+        )?;
+        let asset = PreparedAudio::stage(Arc::new(input), 2)?;
+        let (document, _) = session.document().with_prepared_audio_clip(0, asset, 0.0)?;
+        Ok(Excerpt { document, duration })
+    };
+    render(result().map_err(|error| error.to_string())?, cancelled)
+}
+
+fn kit_excerpt(id: &str, rhythm: bool, cancelled: &AtomicBool) -> Result<Excerpt, String> {
+    let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
+        let kit = ndms_instruments::factory_kits::factory_kits()
+            .iter()
+            .find(|kit| kit.id == id)
+            .ok_or("Unknown factory drum kit.")?;
+        let recipe = ndms_session::FactoryKitRecipe::find(id).ok_or("Unknown factory drum kit.")?;
+        let prepared = recipe.prepare(|| cancelled.load(Relaxed))?;
+        let bpm = demo::kit_tempo(&kit.blurb);
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let reservation = session.reserve_track();
+        session.apply(
+            session.stamp(),
+            &[
+                Command::SetTempo { bpm },
+                Command::CreateReservedFactoryKitTrack {
+                    reservation,
+                    rhythm,
+                    kit: prepared,
+                },
+                Command::SetVolume {
+                    track: reservation.id(),
+                    value: 0.5,
+                },
+                Command::CreateMidiClip {
+                    track: reservation.id(),
+                    start_beat: 0.0,
+                    length_beats: 8.0,
+                },
+            ],
+        )?;
+        let clip = session
+            .clip_id(reservation.id(), ClipKind::Midi, 0)
+            .expect("audition kit clip");
+        let mut notes = Vec::new();
+        for beat in 0..8 {
+            let beat = f64::from(beat);
+            notes.extend([
+                Command::CreateNote {
+                    clip,
+                    pitch: if beat % 2.0 == 0.0 { 36 } else { 38 },
+                    start: beat,
+                    length: 0.25,
+                    velocity: 0.8,
+                },
+                Command::CreateNote {
+                    clip,
+                    pitch: 42,
+                    start: beat + 0.25 + f64::from(kit.swing) * 0.125,
+                    length: 0.125,
+                    velocity: 0.45,
+                },
+                Command::CreateNote {
+                    clip,
+                    pitch: if beat == 3.0 { 46 } else { 42 },
+                    start: beat + 0.5,
+                    length: 0.125,
+                    velocity: 0.55,
+                },
+            ]);
+        }
+        notes.push(Command::CreateNote {
+            clip,
+            pitch: 41,
+            start: 7.75,
+            length: 0.25,
+            velocity: 0.7,
+        });
+        session.apply(session.stamp(), &notes)?;
+        Ok(Excerpt {
+            document: session.document().clone(),
+            duration: Duration::from_secs_f64(8.0 * 60.0 / bpm + 0.75),
         })
     };
     result().map_err(|error| error.to_string())
@@ -302,6 +749,59 @@ fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
 mod tests {
     use super::super::presets::Preset;
     use super::*;
+
+    fn patch(preview: DevicePreview) -> PresetPatch {
+        match preview.subject {
+            Subject::Preset(patch) => patch,
+            Subject::Kit { .. } => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn effect_demo_changes_the_input_and_rejects_a_stale_sample() {
+        let ctx = AtomicBool::new(false);
+        let preview = DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap();
+        let keys = Plan::new(preview.clone(), Demo::Keys, None)
+            .render(&ctx)
+            .unwrap();
+        let bass = Plan::new(preview.clone(), Demo::Bass, None)
+            .render(&ctx)
+            .unwrap();
+        assert!(
+            keys.frames
+                .iter()
+                .zip(bass.frames)
+                .any(|(keys, bass)| (keys[0] - bass[0]).abs() > 0.05)
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("tone.wav");
+        let frames = (0..48_000)
+            .map(|index| {
+                let tone = (std::f32::consts::TAU * 440.0 * index as f32 / 48_000.0).sin() * 0.25;
+                [tone, -tone]
+            })
+            .collect();
+        Audio {
+            sample_rate: 48_000,
+            frames,
+        }
+        .write_wav(&path)
+        .unwrap();
+        let selected = SampleInput::new(path.clone()).unwrap();
+        let plan = Plan::new(preview, Demo::Sample, Some(selected));
+        let audio = plan.clone().render(&ctx).unwrap();
+        let pcm = Pcm::new(audio);
+        let spectrum = spectrum_bands(&pcm, 0.5);
+        let (peak, value) = spectrum
+            .into_iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        assert!((8..=9).contains(&peak) && value > 0.6, "{peak} = {value}");
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(plan.render(&ctx), Err(message) if message.contains("changed")));
+    }
 
     #[test]
     fn browser_play_defaults_produce_audio_for_each_offered_device() {
@@ -313,7 +813,7 @@ mod tests {
                 }
                 let preview = DevicePreview::builtin(slug, stage, kind)
                     .unwrap_or_else(|| panic!("no preview for {slug}"));
-                let excerpt = preset_excerpt(preview.patch).unwrap();
+                let excerpt = preset_excerpt(patch(preview)).unwrap();
                 let mut renderer =
                     ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
                 let rendered = renderer.render(48_000, 128).unwrap();
@@ -332,10 +832,8 @@ mod tests {
 
     #[test]
     fn arpeggiator_renders_a_bounded_audible_excerpt() {
-        let patch = DevicePreview::builtin("Arp", DeviceKind::Midi, 0)
-            .unwrap()
-            .patch;
-        let pcm = render_excerpt(patch, &AtomicBool::new(false)).unwrap();
+        let patch = patch(DevicePreview::builtin("Arp", DeviceKind::Midi, 0).unwrap());
+        let pcm = render_excerpt(patch, "Arp", &AtomicBool::new(false)).unwrap();
         assert_eq!(pcm.frames.len() as f64 / f64::from(pcm.sample_rate), 2.0);
         assert!(
             pcm.frames
@@ -404,5 +902,128 @@ mod tests {
         let mut muted = params.clone();
         muted[6] = 1.0;
         assert!(peak(&muted) < 1e-6);
+    }
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    pub(super) auto: bool,
+    pub(super) demo: Demo,
+    pub(super) spectrum: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    pub(super) selected: Option<egui::Id>,
+    pub(super) scroll: Option<egui::Id>,
+    pub(super) generation: Option<u64>,
+    pub(super) current: Option<Result<Plan, &'static str>>,
+    pub(super) next: Option<Plan>,
+    pub(super) sample: Option<std::path::PathBuf>,
+    warm: Option<Audition>,
+    cache: std::collections::VecDeque<Audition>,
+    failed: Option<Plan>,
+    worker: Option<Worker>,
+}
+
+impl Panel {
+    pub(super) fn retire(&mut self) {
+        self.warm = None;
+        self.failed = None;
+    }
+
+    pub(super) fn reset_selection(&mut self) {
+        self.selected = None;
+        self.scroll = None;
+        self.current = None;
+        self.next = None;
+        self.cache.clear();
+        self.retire();
+    }
+
+    pub(super) fn cancel_unrelated(&mut self) {
+        if self.warm.as_ref().is_some_and(|work| {
+            self.current.as_ref().and_then(|plan| plan.as_ref().ok()) != Some(&work.plan)
+                && self.next.as_ref() != Some(&work.plan)
+        }) {
+            self.warm = None;
+        }
+    }
+
+    fn prepare(&mut self, ctx: &Context, plan: Plan, generation: u64) -> Result<Audition, String> {
+        if self.worker.is_none() {
+            self.worker = Some(Worker::new()?);
+        }
+        Ok(Audition::prepare(
+            self.worker.as_ref().expect("audition worker"),
+            ctx,
+            plan,
+            generation,
+        ))
+    }
+
+    pub(super) fn play(
+        &mut self,
+        ctx: &Context,
+        plan: Plan,
+        generation: u64,
+    ) -> Result<Audition, String> {
+        if let Some(audition) = self.cached(&plan, generation).and_then(Audition::replay) {
+            return Ok(audition);
+        }
+        if let Some(warm) = self.warm.take()
+            && warm.generation == generation
+            && warm.plan == plan
+        {
+            return Ok(warm);
+        }
+        self.prepare(ctx, plan, generation)
+    }
+
+    pub(super) fn warm(&mut self, ctx: &Context, active: Option<&Audition>, generation: u64) {
+        if let Some(warm) = &mut self.warm {
+            match warm.ready() {
+                Ok(false) => return,
+                Ok(true) => {
+                    if let Some(ready) = self.warm.take() {
+                        self.remember(ready);
+                    }
+                }
+                Err(_) => self.failed = self.warm.take().map(|warm| warm.plan),
+            }
+        }
+        if active.is_some_and(|task| task.replay().is_none()) {
+            return;
+        }
+        let candidate = self
+            .current
+            .as_ref()
+            .and_then(|plan| plan.as_ref().ok())
+            .into_iter()
+            .chain(self.next.as_ref())
+            .find(|plan| {
+                self.cached(plan, generation).is_none()
+                    && self.failed.as_ref() != Some(*plan)
+                    && active.is_none_or(|task| &task.plan != *plan)
+            });
+        if let Some(plan) = candidate {
+            self.warm = self.prepare(ctx, plan.clone(), generation).ok();
+        }
+    }
+
+    pub(super) fn cached(&self, plan: &Plan, generation: u64) -> Option<&Audition> {
+        self.cache
+            .iter()
+            .find(|item| &item.plan == plan && item.generation == generation)
+    }
+
+    pub(super) fn remember(&mut self, task: Audition) {
+        self.cache
+            .retain(|item| item.plan != task.plan || item.generation != task.generation);
+        self.cache.push_back(task);
+        if self.cache.len() > 2 {
+            self.cache.pop_front();
+        }
     }
 }

@@ -64,7 +64,12 @@ impl Playback {
         self.asio_fallback = None;
         self.asio_recovery = None;
         self.release_output();
-        let settings = selection.settings();
+        let mut settings = selection.settings();
+        let id = settings.device_id.as_ref().unwrap().clone();
+        let saved = self.output_pairs.entry(id).or_default();
+        saved.main = settings.pair;
+        *saved = saved.available(u16::MAX);
+        settings.cue_pair = saved.cue;
         self.route = settings.clone().into();
         self.open_asio(ctx, session, &selection, settings, None)?;
         if self.asio_fallback.is_none() {
@@ -78,10 +83,18 @@ impl Playback {
         ctx: &Context,
         session: &ProjectSession,
         selection: &Selection,
-        settings: OutputSettings,
+        mut settings: OutputSettings,
         start_at: Option<f64>,
     ) -> Result<(), String> {
-        let negotiation =
+        if let Some(pairs) = settings
+            .device_id
+            .as_ref()
+            .and_then(|id| self.output_pairs.get(id))
+        {
+            pairs.write(&mut settings);
+        }
+        let cue = settings.cue_pair.take();
+        let mut negotiation =
             match Output::negotiate_asio(&selection.driver.id, selection.input_pair, &settings) {
                 Ok(negotiation) => negotiation,
                 Err(error) if can_fallback(&error) => {
@@ -95,9 +108,12 @@ impl Playback {
                 }
                 Err(error) => return Err(error.to_string()),
             };
-        if negotiation.config().pair.left != settings.pair.left {
-            return Err("The selected ASIO output pair is unavailable.".into());
+        if let Some(cue) = cue
+            && negotiation.restore_asio_cue(cue)
+        {
+            settings.cue_pair = Some(cue);
         }
+        settings.pair = negotiation.config().pair;
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, settings.into(), start_at)
     }
@@ -191,13 +207,15 @@ impl Playback {
             reason: format!("Selected ASIO driver {driver} failed. {error}"),
             silent: false,
         });
-        let settings = OutputSettings::default();
-        let negotiation = match Output::negotiate(&settings) {
+        let mut route = OutputRoute::default();
+        let pairs_device = self.restore_output_pairs(&mut route);
+        let negotiation = match Output::negotiate(&route.settings) {
             Ok(negotiation) => negotiation,
             Err(error) => return self.fallback_to_silent(ctx, session, error, start_at),
         };
+        Self::verify_pairs_device(pairs_device.as_deref(), &negotiation)?;
         let plan = self.hosted_plan(session)?;
-        self.prepare_open(ctx, session, plan, negotiation, settings.into(), start_at)
+        self.prepare_open(ctx, session, plan, negotiation, route, start_at)
     }
 
     pub(super) fn fallback_to_silent(
@@ -267,6 +285,7 @@ impl Devices {
         ui: &mut Ui,
         playback: &Playback,
         has_project: bool,
+        capture_active: bool,
     ) -> Option<Action> {
         ui.label(strong("ASIO", 16.0));
         let drivers = self
@@ -295,7 +314,11 @@ impl Devices {
             });
         if previous != self.driver_id {
             self.input_pair = 0;
-            self.output_pair = 0;
+            self.output_pair = self
+                .driver_id
+                .as_ref()
+                .and_then(|id| playback.output_pairs.get(&format!("asio:{id}")))
+                .map_or(0, |pairs| pairs.main.left.min(1023));
         }
         let driver = drivers
             .iter()
@@ -312,16 +335,61 @@ impl Devices {
             }
             _ => {}
         }
-        if driver.is_some() {
-            ui.horizontal(|ui| {
-                pair(ui, "First input channel", &mut self.input_pair);
-                pair(ui, "First output channel", &mut self.output_pair);
-            });
+        let mut action = None;
+        if let Some(driver) = driver {
+            let id = format!("asio:{}", driver.id);
+            let connected = playback
+                .output
+                .as_ref()
+                .filter(|output| output.config().device_id == id)
+                .and_then(|output| {
+                    playback
+                        .active_asio()
+                        .map(|active| (output.config(), active.config()))
+                });
+            let live = output_routing::asio_pair_fields(
+                ui,
+                connected.map(|(output, _)| output.pair),
+                &mut self.input_pair,
+                &mut self.output_pair,
+            );
+            if let Some((output, channels)) = connected {
+                let saved = playback
+                    .output_pairs
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(OutputPairs {
+                        main: output.pair,
+                        cue: output.cue_pair,
+                    });
+                if live {
+                    self.output_pair = saved.main.left.min(1023);
+                }
+                let mut pairs = saved;
+                let mut click = playback.output_click.get(&id).copied().unwrap_or_default();
+                let before_click = click;
+                ui.add_enabled_ui(!capture_active && !playback.preparing, |ui| {
+                    if live {
+                        output_routing::asio_output_pairs(
+                            ui,
+                            &channels.output_channels,
+                            &channels.supported_outputs,
+                            &mut pairs,
+                        );
+                    }
+                    click.picker(ui, pairs.cue.is_some());
+                });
+                if pairs != saved {
+                    self.output_pair = pairs.main.left;
+                    action = Some(Action::SetOutputPairs(id, pairs));
+                } else if click != before_click {
+                    action = Some(Action::SetClickOutput(id, click));
+                }
+            }
             ui.label(secondary(
                 "Pairs use adjacent channels. Drivers may buffer all available inputs.",
             ));
         }
-        let mut action = None;
         if ui
             .add_enabled(
                 driver.is_some() && has_project && !playback.preparing,
@@ -373,17 +441,6 @@ impl Devices {
             ui.label(secondary(status));
         }
         action
-    }
-}
-
-fn pair(ui: &mut Ui, label: &str, zero_based: &mut u16) {
-    ui.label(secondary(label));
-    let mut one_based = *zero_based + 1;
-    if ui
-        .add(egui::DragValue::new(&mut one_based).range(1..=1024))
-        .changed()
-    {
-        *zero_based = one_based - 1;
     }
 }
 

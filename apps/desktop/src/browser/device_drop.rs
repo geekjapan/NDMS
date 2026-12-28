@@ -23,6 +23,7 @@ pub(crate) enum Source {
     Plugin(DeviceKind, PluginId, String),
     Factory(&'static FactoryPreset),
     User(PresetPatch, String),
+    SavedInstrument(crate::custom_devices::library::Drag),
 }
 
 impl Source {
@@ -33,7 +34,7 @@ impl Source {
         });
     }
 
-    pub(super) fn queue(self, ctx: &Context, stamp: Stamp, target: Target) {
+    pub(crate) fn queue(self, ctx: &Context, stamp: Stamp, target: Target) {
         Request {
             stamp,
             source: self,
@@ -47,6 +48,7 @@ impl Source {
             Self::Builtin(stage, _) | Self::Plugin(stage, _, _) => *stage,
             Self::Factory(preset) => preset.kind,
             Self::User(patch, _) => patch.kind,
+            Self::SavedInstrument(_) => DeviceKind::Instrument,
         }
     }
 
@@ -62,7 +64,7 @@ impl Source {
             Self::Builtin(_, kind) => Some(*kind),
             Self::Factory(preset) => Some(preset.builtin_kind),
             Self::User(patch, _) => Some(patch.builtin_kind),
-            Self::Plugin(..) => None,
+            Self::Plugin(..) | Self::SavedInstrument(_) => None,
         }
     }
 
@@ -80,21 +82,27 @@ impl Source {
         Ok(Some(preset))
     }
 
-    fn insert(&self, track: TrackId, index: usize) -> Command {
-        match self {
+    fn insert(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        index: usize,
+    ) -> Result<Command, String> {
+        Ok(match self {
             Self::Plugin(stage, plugin_id, name) => Command::InsertNamedHostedPlugin {
                 track,
                 index: (*stage == DeviceKind::Audio).then_some(index),
                 plugin_id: *plugin_id,
                 name: name.clone(),
             },
+            Self::SavedInstrument(saved) => return saved.instrument_command(session, track),
             _ => Command::InsertDevice {
                 track,
                 kind: self.stage(),
                 builtin_kind: self.builtin().expect("built-in or preset"),
                 index,
             },
-        }
+        })
     }
 }
 
@@ -109,6 +117,7 @@ pub(crate) enum Placement {
     End,
     Insert(usize),
     Replace(usize),
+    ActivateInstrument,
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +158,29 @@ impl Target {
             track,
             scene: 0,
             placement: Placement::End,
+        }
+    }
+
+    pub(super) fn instrument_activation(browser: &super::BrowserTarget<'_>, alt: bool) -> Self {
+        if !alt
+            && !browser.master_selected
+            && let Some(track) = browser.selected_track
+            && track_node(browser.session, track).is_some_and(|node| {
+                node["type"] == 1
+                    && (node["frozenState"].is_null() || node["frozenState"] == "")
+                    && !matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4))
+            })
+        {
+            Self::Track {
+                track,
+                scene: 0,
+                placement: Placement::ActivateInstrument,
+            }
+        } else {
+            Self::NewTrack {
+                beat: 0.0,
+                after: None,
+            }
         }
     }
 
@@ -232,7 +264,7 @@ impl Request {
                     kind: TrackKind::Instrument,
                     name,
                 });
-                commands.push(self.source.insert(track, 0));
+                commands.push(self.source.insert(session, track, 0)?);
                 self.apply_preset(track, 0, &mut commands)?;
                 commands.push(Command::CreateMidiClip {
                     track,
@@ -266,11 +298,21 @@ impl Request {
                 let stage = self.source.stage();
                 let node = track_node(session, track).expect("accepted track");
                 if stage == DeviceKind::Instrument {
-                    self.instrument(session, track, node, &mut commands, &mut confirmation)?;
+                    self.instrument(
+                        session,
+                        track,
+                        node,
+                        placement,
+                        &mut commands,
+                        &mut confirmation,
+                    )?;
                 } else {
                     let values = stage_values(node, stage);
                     let index = match placement {
                         Placement::End => values.len(),
+                        Placement::ActivateInstrument => {
+                            return Err("This action requires an instrument.".into());
+                        }
                         Placement::Insert(index) => index,
                         Placement::Replace(index) => {
                             let current =
@@ -299,7 +341,7 @@ impl Request {
                             index
                         }
                     };
-                    commands.push(self.source.insert(track, index));
+                    commands.push(self.source.insert(session, track, index)?);
                     self.apply_preset(track, index, &mut commands)?;
                 }
             }
@@ -318,11 +360,14 @@ impl Request {
         session: &ProjectSession,
         track: TrackId,
         node: &Value,
+        placement: Placement,
         commands: &mut Vec<Command>,
         confirmation: &mut Option<&'static str>,
     ) -> Result<(), String> {
         let current = &node["instrument"];
-        if hosted(current) || current["kind"] == 20 {
+        let activation = matches!(placement, Placement::ActivateInstrument);
+        let special = hosted(current) || current["kind"] == 20;
+        if special && !activation {
             return Err("Drop onto an empty instrument track to keep the current hosted or Custom instrument.".into());
         }
         if matches!(current["kind"].as_i64(), Some(3 | 4)) {
@@ -352,26 +397,45 @@ impl Request {
             *confirmation = Some("Replace the current instrument sound?");
         }
         if !same_preset_kind {
-            match self.source.builtin() {
-                Some(kind) if !empty && kind != 20 => {
-                    commands.push(Command::ReplaceBuiltinInstrument {
-                        track,
-                        kind: kind as u32,
-                    });
+            if let Some(kind) = self.source.builtin()
+                && !empty
+                && !special
+                && kind != 20
+            {
+                commands.push(Command::ReplaceBuiltinInstrument {
+                    track,
+                    kind: kind as u32,
+                });
+            } else {
+                if !empty
+                    && !pristine_instrument(current)
+                    && (activation || self.source.builtin().is_none())
+                {
+                    let device = session
+                        .device_id(track, DeviceKind::Instrument, 0)
+                        .ok_or("The instrument no longer exists.")?;
+                    commands.push(Command::RemoveDevice { device });
                 }
-                Some(_) => commands.push(self.source.insert(track, 0)),
-                None => {
-                    if !empty && !pristine_instrument(current) {
-                        let device = session
-                            .device_id(track, DeviceKind::Instrument, 0)
-                            .ok_or("The instrument no longer exists.")?;
-                        commands.push(Command::RemoveDevice { device });
-                    }
-                    commands.push(self.source.insert(track, 0));
-                }
+                commands.push(self.source.insert(session, track, 0)?);
             }
         }
-        self.apply_preset(track, 0, commands)
+        self.apply_preset(track, 0, commands)?;
+        if activation && !empty {
+            let preview = session
+                .preview(self.stamp, commands)
+                .map_err(|error| error.to_string())?;
+            let index = session.track_index(track).expect("accepted track");
+            let after = preview.document().manifest();
+            let before = session.document().manifest();
+            let mut tracks = before["tracks"].clone();
+            tracks[index]["instrument"] = after["tracks"][index]["instrument"].clone();
+            if tracks != after["tracks"] || before["master"] != after["master"] {
+                *confirmation = Some(
+                    "Replace the current instrument and clear its incompatible routing or automation?",
+                );
+            }
+        }
+        Ok(())
     }
 
     fn apply_preset(
@@ -414,6 +478,19 @@ impl Request {
         };
         if rack.kind != target.kind {
             return Err("The drop target no longer contains the same kind of rack.".into());
+        }
+
+        if let (Source::Plugin(DeviceKind::Audio, plugin_id, _), RackPlacement::Chain(chain)) =
+            (&self.source, target.placement)
+        {
+            if rack.chains.get(chain).is_none() {
+                return Err("The rack chain no longer exists.".into());
+            }
+            commands.push(target.command(RackEdit::AddHostedEffect {
+                chain,
+                plugin_id: *plugin_id,
+            }));
+            return Ok(());
         }
 
         let stage = self.source.stage();
@@ -502,7 +579,10 @@ impl Request {
 impl RackTarget {
     fn accepts(self, source: &Source) -> bool {
         let Some(kind) = source.builtin() else {
-            return false;
+            return matches!(source, Source::Plugin(DeviceKind::Audio, ..))
+                && self.kind == RackKind::Audio
+                && self.outer_chain.is_none()
+                && matches!(self.placement, RackPlacement::Chain(_));
         };
         match (self.kind, source.stage()) {
             (RackKind::Instrument | RackKind::Drum, DeviceKind::Instrument) => {

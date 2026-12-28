@@ -71,6 +71,8 @@ struct Origin {
     stamp: Stamp,
     document: ProjectDocument,
     manual_bpm: Option<f64>,
+    parameter_snapshot: ndms_session::CommandSnapshot,
+    parameters: std::collections::BTreeMap<usize, Vec<parameters::Write>>,
 }
 
 impl Origin {
@@ -79,6 +81,8 @@ impl Origin {
             stamp: session.stamp(),
             document: session.document().clone(),
             manual_bpm: session.manual_tempo_bpm(),
+            parameter_snapshot: session.command_snapshot(),
+            parameters: Default::default(),
         }
     }
 }
@@ -95,11 +99,23 @@ impl Review {
         destination: &Path,
         record_version: bool,
     ) -> Result<(ProjectDocument, ndms_session::RecordedPass), String> {
-        let snapshot = ProjectSession::new(self.origin.document.clone());
-        let (project, pass) = self
+        let writes = self
             .recording
-            .prepare_for_adoption(&snapshot, snapshot.stamp())
-            .map_err(|error| error.to_string())?;
+            .selected_take()
+            .and_then(|index| self.origin.parameters.get(&index));
+        let candidate = if let Some(writes) = writes {
+            let (parameters, _) = self
+                .origin
+                .parameter_snapshot
+                .prepare_recorded_parameters(writes)
+                .map_err(|error| error.to_string())?;
+            self.recording.prepare_with_parameters(&parameters)
+        } else {
+            let snapshot = ProjectSession::new(self.origin.document.clone());
+            self.recording
+                .prepare_for_adoption(&snapshot, snapshot.stamp())
+        };
+        let (project, pass) = candidate.map_err(|error| error.to_string())?;
         Ok((
             crate::files::save_copy(&project, destination, record_version)?,
             pass,
@@ -300,6 +316,19 @@ impl RecordingState {
                 || capture.arrangement_beat().is_some()))
     }
 
+    pub(crate) fn arrangement_captures_parameters(&self) -> bool {
+        matches!(&self.phase, Phase::Capturing(capture) if capture.takes_parameters())
+    }
+
+    pub(crate) fn arrangement_parameter_position(&self) -> Option<(Stamp, f64)> {
+        match &self.phase {
+            Phase::Capturing(capture) => capture
+                .parameter_position()
+                .map(|position| (position.stamp, position.beat)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn arrangement_count_in_transport(&self) -> bool {
         matches!(&self.phase, Phase::Capturing(capture) if capture.owns_count_in_transport())
     }
@@ -497,6 +526,10 @@ impl Desktop {
                 if let Phase::Review(review) = &mut self.recording.phase
                     && review.recording.discard_latest_take()
                 {
+                    review
+                        .origin
+                        .parameters
+                        .remove(&review.recording.takes().len());
                     self.recording.message =
                         Some("Latest take excluded. Its recovery files are retained.".into());
                 }
@@ -504,10 +537,15 @@ impl Desktop {
             RecordingAction::Save => self.save_recording(ctx),
             RecordingAction::KeepJournal => {
                 if let Phase::Review(review) = &self.recording.phase {
-                    self.recording.message = Some(format!(
+                    let mut message = format!(
                         "Recovery journal kept at {}",
                         review.recording.directory().display()
-                    ));
+                    );
+                    if let Some(note) = &review.report.parameter_recovery_note {
+                        message.push(' ');
+                        message.push_str(note);
+                    }
+                    self.recording.message = Some(message);
                     self.recording.phase = Phase::Idle;
                 }
             }
@@ -518,6 +556,9 @@ impl Desktop {
     fn authorize_recording(&mut self, ctx: &Context, intent: Intent) -> Result<(), String> {
         if self.playback.connecting_output() {
             return Err("Wait for the audio output connection before recording.".into());
+        }
+        if !self.finish_parameter_recording(ctx) {
+            return Err("Finish the current automation pass before recording.".into());
         }
         self.recording.sync_asio_input(self.playback.asio_input());
         let workspace = self
@@ -706,6 +747,9 @@ impl Desktop {
             }
             capture
         };
+        if capture.takes_parameters() {
+            self.midi_monitor.end_automation_pass();
+        }
         self.recording.phase = Phase::Capturing(Box::new(capture));
         Ok(())
     }
@@ -798,6 +842,9 @@ impl Desktop {
                 };
                 let journal = capture.directory().to_owned();
                 let mut capture = capture;
+                if capture.takes_parameters() {
+                    self.finish_take_parameters(&mut capture, ctx);
+                }
                 if capture.monitoring()
                     && let Err(error) = self.playback.set_record_monitor(None)
                 {
@@ -1426,6 +1473,14 @@ impl RecordingState {
                 .color(WARNING),
             );
         }
+        if let Some(note) = review
+            .report
+            .parameter_recovery_note
+            .as_deref()
+            .or_else(|| recording.parameter_recovery_issue())
+        {
+            ui.label(secondary(note).color(WARNING));
+        }
         draw_monitor_status(ui, &review.report, false);
         let stats = recording.stats();
         if stats.dropped_audio_frames > 0 {
@@ -1558,6 +1613,17 @@ fn draw_channels(
                 .max_height(220.0)
                 .show(ui, |ui| {
                     if let Some(layout) = layout {
+                        if let Some(AudioSource::Physical(first, width)) = current
+                            && !layout.is_standard_choice(first, width)
+                        {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::selectable(
+                                    true,
+                                    layout.track_caption(first, width, language),
+                                ),
+                            );
+                        }
                         for (first, width) in layout.choices() {
                             ui.selectable_value(
                                 &mut selected,

@@ -60,6 +60,16 @@ impl FrozenTrack {
         )?)
     }
 
+    /// A plain audio clip cannot preserve delay compensation from the frozen graph.
+    pub fn into_audio(self) -> Result<Arc<Audio>, ExportError> {
+        if self.latency != 0 {
+            return Err(ExportError::Invalid(
+                "live freeze of a capture with plug-in or routing latency is unavailable",
+            ));
+        }
+        Ok(self.audio)
+    }
+
     pub fn unfreeze(self) -> ProjectDocument {
         self.original
     }

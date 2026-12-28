@@ -23,6 +23,21 @@ pub struct AutomationBreakpoint {
     pub curve: f64,
 }
 
+pub fn automation_tempo_at(
+    points: &[AutomationBreakpoint],
+    beat: f64,
+) -> Result<f64, ndms_transport::TimeError> {
+    let points: Vec<_> = points
+        .iter()
+        .map(|point| ndms_transport::TempoPoint {
+            beat: point.beat,
+            bpm: point.value,
+            curve: point.curve,
+        })
+        .collect();
+    ndms_transport::TempoMap::from_points(&points).map(|map| map.bpm_at(beat))
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BuiltinAutomationEdit {

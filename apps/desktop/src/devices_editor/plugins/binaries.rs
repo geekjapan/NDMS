@@ -226,8 +226,13 @@ impl BinaryInspector {
         index: usize,
         commands: &mut Vec<Command>,
     ) {
-        ui.collapsing("VST plug-ins", |ui| {
-            for format in [BinaryFormat::Vst3, BinaryFormat::Vst2] {
+        ui.collapsing("Native plug-ins", |ui| {
+            for format in [
+                BinaryFormat::Vst3,
+                BinaryFormat::Vst2,
+                #[cfg(target_os = "macos")]
+                BinaryFormat::Au,
+            ] {
                 self.choose(ui, session, track, format, None);
             }
             self.review(ui, track, None, false);
@@ -293,7 +298,8 @@ impl BinaryInspector {
     ) {
         let label = match format {
             BinaryFormat::Vst3 => "Choose VST3 bundle…",
-            BinaryFormat::Vst2 => "Choose VST2 library…",
+            BinaryFormat::Vst2 => "Choose VST2 plug-in…",
+            BinaryFormat::Au => "Choose Audio Unit bundle…",
         };
         if ui
             .add_enabled(self.can_choose(), egui::Button::new(label))
@@ -421,6 +427,106 @@ mod tests {
     use ndms_session::TrackKind;
 
     #[test]
+    fn instrument_processing_approval_is_per_device_and_withdrawn_with_the_binary() {
+        use super::super::{Card, HostedApproval, PluginInspector};
+        use ndms_session::DeviceKind;
+
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::CreateTrack {
+                        kind: TrackKind::Instrument,
+                        name: "One".into(),
+                    },
+                    Command::CreateTrack {
+                        kind: TrackKind::Instrument,
+                        name: "Two".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        for (format, plugin) in [
+            (BinaryFormat::Vst2, PluginId::Vst2(23)),
+            #[cfg(target_os = "macos")]
+            (BinaryFormat::Au, "au:aumu:NDN1:Ndms".parse().unwrap()),
+        ] {
+            let mut session = ProjectSession::new(session.document().clone());
+            let tracks = [session.track_id(0).unwrap(), session.track_id(1).unwrap()];
+            session
+                .apply(
+                    session.stamp(),
+                    &tracks
+                        .iter()
+                        .map(|track| Command::InsertHostedInstrument {
+                            track: *track,
+                            plugin_id: plugin,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let card = |track| {
+                let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+                let (_, value) = session.hosted_device(track, id, plugin).unwrap();
+                assert_eq!(value["bypassed"], true);
+                Card {
+                    id,
+                    stage: DeviceKind::Instrument,
+                    slot: 0,
+                    value,
+                }
+            };
+            let scratch = tempfile::tempdir().unwrap();
+            let path = if format == BinaryFormat::Au {
+                let path = scratch.path().join("Fixture.component");
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("fixture"), b"synthetic").unwrap();
+                path
+            } else {
+                let extension = if cfg!(windows) { "dll" } else { "so" };
+                let path = scratch.path().join("Fixture").with_extension(extension);
+                std::fs::write(&path, b"synthetic").unwrap();
+                path
+            };
+            let binary = StagedBinary::stage(format, &path).unwrap().approve();
+            let descriptor = PluginDescriptor {
+                id: plugin,
+                name: "Fixture".into(),
+                vendor: None,
+                category: None,
+                version: 1,
+                instrument: true,
+            };
+            let ctx = Context::default();
+            let mut inspector = PluginInspector::default();
+            inspector.binaries.poll(&ctx, Some(&session));
+            assert!(!inspector.processing_allowed(&session, card(tracks[0])));
+            inspector
+                .binaries
+                .approved
+                .insert(plugin, (descriptor, binary.clone()));
+            assert!(!inspector.processing_allowed(&session, card(tracks[0])));
+            inspector.confirm_processing(&HostedApproval {
+                stamp: session.stamp(),
+                track: tracks[0],
+                device: card(tracks[0]).id,
+                plugin_id: plugin,
+                binary: Some(binary),
+            });
+            assert!(inspector.processing_allowed(&session, card(tracks[0])));
+            assert!(!inspector.processing_allowed(&session, card(tracks[1])));
+            inspector.poll(&ctx, None);
+            assert!(!inspector.processing_allowed(&session, card(tracks[0])));
+            assert!(
+                inspector
+                    .browser_catalog(session.stamp().generation)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn plugin_scan_discovered_binary_and_editor_require_exact_approval() {
         let mut session = ProjectSession::new(ProjectDocument::new());
         session
@@ -543,7 +649,7 @@ mod tests {
             )
             .1
         };
-        click(&mut editor, &session, "VST plug-ins");
+        click(&mut editor, &session, "Native plug-ins");
         let start = |editor: &mut DeviceEditor, session: &ProjectSession, worker: &Path| {
             click(editor, session, "Choose VST3 bundle…");
             let (request, _) = editor.take_binary_selection_request().unwrap();

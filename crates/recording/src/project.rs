@@ -8,8 +8,8 @@ use std::path::Path;
 use ndms_midi::{ExpressionDimension, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    Command, ProjectSession, RecordedPass, SessionTakeFollow, SessionTakeKind, SessionTakeMaterial,
-    SessionTakePlan, Stamp,
+    Command, ProjectSession, RecordedParameters, RecordedPass, SessionTakeFollow, SessionTakeKind,
+    SessionTakeMaterial, SessionTakePlan, Stamp,
 };
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
@@ -155,7 +155,32 @@ impl Recording {
         expected: Stamp,
     ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
         let snapshot = session.preview(expected, &[])?;
-        let document = snapshot.document();
+        if let Some(checkpoint) = &self.parameters
+            && let Some(parameters) = checkpoint.prepare(session, expected, self.selected)?
+        {
+            return self.prepare_with_parameters(&parameters);
+        }
+        self.prepare_project(snapshot.document(), None)
+    }
+
+    /// Prepare media and parameter edits from the same Arrangement take.
+    pub fn prepare_with_parameters(
+        &self,
+        parameters: &RecordedParameters,
+    ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
+        if self.config.session_slots {
+            return Err(RecordingError::Data(
+                "parameters require an Arrangement take",
+            ));
+        }
+        self.prepare_project(parameters.document(), Some(parameters))
+    }
+
+    fn prepare_project(
+        &self,
+        document: &ProjectDocument,
+        parameters: Option<&RecordedParameters>,
+    ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
         let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
         let mut timeline = Timeline::new(self.take_tempo(document)?, self.config.sample_rate);
         let mut manifest = document.manifest().clone();
@@ -171,7 +196,10 @@ impl Recording {
                     timeline.capture_tempo(events, selected.capture_start, &mut manifest)?;
             }
         }
-        let mut pass = RecordedPass::new(opening_bpm);
+        let mut pass = match parameters {
+            Some(parameters) => RecordedPass::with_parameters(parameters.clone()),
+            None => RecordedPass::new(opening_bpm),
+        };
         let input = self.place_midi(array(&mut manifest["tracks"])?, selected, &timeline)?;
         if self.config.session_slots {
             // Retained audio follows the final render clock. Only Undo uses the opening clock.
@@ -180,7 +208,7 @@ impl Recording {
             pass.apply_to(&mut manifest)?;
         }
         self.place_audio(array(&mut manifest["tracks"])?, selected, &timeline)?;
-        if &manifest == document.manifest() {
+        if parameters.is_none() && &manifest == document.manifest() {
             return Err(RecordingError::Empty);
         }
 

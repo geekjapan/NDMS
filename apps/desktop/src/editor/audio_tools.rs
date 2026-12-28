@@ -82,6 +82,9 @@ impl AudioTools {
     }
 
     pub(super) fn bar(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+        if target.session_slot.is_some() && self.primary == Tool::Split {
+            self.primary = Tool::Select;
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_value(&mut self.lane, None, "Sample")
@@ -122,6 +125,9 @@ impl AudioTools {
             }
             let mut palette = |ui: &mut Ui| {
                 for (tool, key, label) in TOOLS {
+                    if target.session_slot.is_some() && tool == Tool::Split {
+                        continue;
+                    }
                     let response = ui
                         .selectable_value(&mut self.primary, tool, label)
                         .on_hover_text(format!("{label} ({})", key.name()));
@@ -608,6 +614,9 @@ impl Frame<'_> {
 }
 
 pub(super) fn split(target: SelectedClip<'_>, beat: f64, out: &mut Vec<Command>) {
+    if target.session_slot.is_some() {
+        return;
+    }
     if beat > target.clip.start + 1e-6 && beat < target.clip.end - 1e-6 {
         out.push(Command::SplitAudioClipAtBeat {
             clip: target.id,

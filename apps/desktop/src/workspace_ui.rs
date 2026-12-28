@@ -165,11 +165,27 @@ impl Desktop {
     }
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let anchor = self.assistant.manual_anchor();
+        if !self.assistant_visible
+            || anchor.is_some()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.assistant.end_manual_walk();
+        }
+        ctx.data_mut(|data| {
+            let id = egui::Id::new("manual-anchor");
+            if let Some(anchor) = self.assistant.manual_anchor() {
+                data.insert_temp(id, anchor);
+            } else {
+                data.remove::<&'static str>(id);
+            }
+        });
         if self.clip_maximized && !self.can_maximize_clip() {
             self.clip_maximized = false;
             self.focus_clip_toggle = false;
         }
         self.live_midi_takes = self.workspace.as_ref().map_or_else(Vec::new, |workspace| {
+            self.studio.follow_clip_revision(&workspace.session);
             self.recording.midi_takes(&workspace.session)
         });
         if let Some(workspace) = &mut self.workspace {
@@ -180,6 +196,7 @@ impl Desktop {
         self.top(ctx, actions);
         self.footer(ctx, actions);
         let mut mixer_visible = false;
+        self.device_editor.rack_plugin_visibility = self.settings.current.plugin_visibility.clone();
         self.device_editor.device_meters = self
             .workspace
             .as_ref()
@@ -284,6 +301,7 @@ impl Desktop {
                 self.workspace.as_ref().map(|ws| &ws.session),
                 self.workspace.as_ref().and_then(Workspace::selected_track),
                 &mut self.midi_monitor,
+                self.recording.capturing(),
             )
         {
             actions.push(action);
@@ -709,7 +727,7 @@ impl Desktop {
                                 } else {
                                     quiet_button(play)
                                 };
-                                if ui
+                                let play_button = ui
                                     .add_enabled_ui(
                                         (play_ready && !self.playback.preparing) || playing,
                                         |ui| ui.add_sized([64.0, 34.0], button),
@@ -733,24 +751,32 @@ impl Desktop {
                                     ))
                                     .on_disabled_hover_text(tr(
                                         "Play needs a supported audio arrangement",
-                                    ))
-                                    .clicked()
-                                {
+                                    ));
+                                crate::connections::assistant_manual::outline(
+                                    ui,
+                                    &play_button,
+                                    "ui:transport.play",
+                                );
+                                if play_button.clicked() {
                                     actions.push(if playing {
                                         Action::PlayPause
                                     } else {
                                         Action::PlayStop
                                     });
                                 }
-                                if ui
+                                let stop_button = ui
                                     .add_sized([52.0, 34.0], quiet_button(tr("Stop")))
                                     .on_hover_text(format!(
                                         "{}  ·  {}",
                                         tr("Stop and rewind"),
                                         self.settings.current.label(ctx, Shortcut::Stop)
-                                    ))
-                                    .clicked()
-                                {
+                                    ));
+                                crate::connections::assistant_manual::outline(
+                                    ui,
+                                    &stop_button,
+                                    "ui:transport.stop",
+                                );
+                                if stop_button.clicked() {
                                     actions.push(Action::Stop);
                                 }
                                 ui.add_space(6.0);
@@ -771,6 +797,11 @@ impl Desktop {
                                     let field = ui.add_enabled_ui(!click_disabled, |ui| {
                                         transport_readouts::tempo(ui, bpm, stamp, language)
                                     });
+                                    crate::connections::assistant_manual::outline(
+                                        ui,
+                                        &field.response,
+                                        "ui:transport.tempo",
+                                    );
                                     if field.inner.is_some() || self.tempo_recording.in_progress() {
                                         actions.push(Action::TempoGesture(stamp, field.inner));
                                     }
@@ -851,6 +882,11 @@ impl Desktop {
                                             language,
                                         )
                                     });
+                                    crate::connections::assistant_manual::outline(
+                                        ui,
+                                        &field.response,
+                                        "ui:transport.time-signature",
+                                    );
                                     if let Some(command) = field.inner {
                                         actions.push(Action::PanelCommands(stamp, vec![command]));
                                     }
@@ -876,7 +912,11 @@ impl Desktop {
                                     }
                                     let mut mixer_visible = self.show_mixer
                                         && (self.detached || !self.clip_maximized && fits);
-                                    if ui.toggle_value(&mut mixer_visible, tr("Mixer")).changed() {
+                                    let mixer = ui.toggle_value(&mut mixer_visible, tr("Mixer"));
+                                    crate::connections::assistant_manual::outline(
+                                        ui, &mixer, "ui:mixer",
+                                    );
+                                    if mixer.changed() {
                                         self.show_mixer = mixer_visible;
                                         if !self.detached && mixer_visible {
                                             self.clip_maximized = false;
@@ -904,6 +944,11 @@ impl Desktop {
                                             tr("Automation"),
                                         )
                                     });
+                                    crate::connections::assistant_manual::outline(
+                                        ui,
+                                        &automation,
+                                        "ui:transport.automation",
+                                    );
                                     if automation.clicked() {
                                         actions.push(Action::ToggleAutomationMode);
                                     }
@@ -985,7 +1030,16 @@ impl Desktop {
             .show(ctx, |ui| {
                 panel(worn_surface(BASE, self.settings.preview().classic), 11, 3).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.view, View::Arrangement, tr("Arrangement"));
+                        let arrangement_tab = ui.selectable_value(
+                            &mut self.view,
+                            View::Arrangement,
+                            tr("Arrangement"),
+                        );
+                        crate::connections::assistant_manual::outline(
+                            ui,
+                            &arrangement_tab,
+                            "ui:arrangement",
+                        );
                         let session_tab =
                             ui.selectable_value(&mut self.view, View::Session, tr("Session"));
                         if self.view == View::Arrangement
@@ -994,7 +1048,19 @@ impl Desktop {
                         {
                             self.view = View::Session;
                         }
-                        ui.selectable_value(&mut self.view, View::Modular, tr("Modular"));
+                        let modular_tab =
+                            ui.selectable_value(&mut self.view, View::Modular, tr("Modular"));
+                        crate::connections::assistant_manual::outline(
+                            ui,
+                            &session_tab,
+                            "ui:session",
+                        );
+                        crate::connections::assistant_manual::outline(
+                            ui,
+                            &modular_tab,
+                            "ui:modular",
+                        );
+                        self.browser.set_modular_context(self.view == View::Modular);
                     });
                 });
                 if self.view != View::Arrangement {
@@ -1059,6 +1125,18 @@ impl Desktop {
                     }
                     if input.open_mixer {
                         self.show_mixer = true;
+                    }
+                    if let Some(detail) = input.clip_detail
+                        && (detail == crate::studio::SessionClipDetail::Open
+                            || self.settings.current.open_detail_on_select
+                                && !self.editor_visible
+                                && !self.devices_detail_visible)
+                        && !workspace.editor.is_floating()
+                    {
+                        self.editor_visible = true;
+                        self.devices_detail_visible = false;
+                        workspace.editor.select_detail_tab(false);
+                        ctx.request_repaint();
                     }
                     if let Some((drop, track, scene)) = input.midi_drop {
                         actions.push(Action::ImportMidi(
@@ -1288,6 +1366,8 @@ impl Desktop {
     }
 
     fn browser_panel(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.browser.set_modular_context(self.view == View::Modular);
+        let history = self.history_dock_controls();
         let blocked = self.device_editing_blocked();
         let freeze = self.freeze_availability();
         let can_edit = !blocked && self.pending_project_save.is_none();
@@ -1337,7 +1417,7 @@ impl Desktop {
             ))
             .show(ctx, |ui| {
                 let mut content = ui.new_child(egui::UiBuilder::new());
-                let commands = self.browser.show_with_inspector(
+                let commands = self.browser.show_with_controls(
                     &mut content,
                     crate::browser::BrowserTarget {
                         session: &workspace.session,
@@ -1348,17 +1428,26 @@ impl Desktop {
                         blocked,
                     },
                     self.playback.beat,
-                    Some(crate::browser::TrackInspectorControls {
-                        arrangement: &mut workspace.arrangement,
-                        articulation: &mut self.articulation,
-                        actions,
-                        freeze,
-                        language: self.settings.preview().language,
-                        can_edit,
-                        input_layout: self
-                            .recording
-                            .input_layout(self.playback.asio_input(), &self.settings.current),
-                    }),
+                    crate::browser::Controls {
+                        inspector: Some(crate::browser::TrackInspectorControls {
+                            arrangement: &mut workspace.arrangement,
+                            articulation: &mut self.articulation,
+                            actions,
+                            freeze,
+                            language: self.settings.preview().language,
+                            can_edit,
+                            input_layout: self
+                                .recording
+                                .input_layout(self.playback.asio_input(), &self.settings.current),
+                        }),
+                        monitor: Some(&mut self.midi_monitor),
+                        history,
+                    },
+                );
+                crate::connections::assistant_manual::outline(
+                    ui,
+                    &content.response(),
+                    "ui:browser",
                 );
                 edge.show(
                     ui,
@@ -1371,6 +1460,12 @@ impl Desktop {
             .inner;
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(stamp, commands));
+        }
+        if let Some(insert) = self.browser.modular.insert.take() {
+            actions.push(Action::AddBrowserModulator(insert));
+        }
+        if let Some(choice) = self.browser.history.choice.take() {
+            actions.push(Action::BrowserHistory(choice));
         }
         if let Some(path) = self.browser.take_midi_open() {
             actions.push(Action::ImportMidi(
@@ -1389,14 +1484,19 @@ impl Desktop {
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
-        let pitches = workspace
-            .arrangement
-            .selection
-            .filter(|selection| selection.clip.is_some())
-            .and_then(|selection| {
-                self.playback
-                    .pressed_pitches(&workspace.session, selection.track)
-            });
+        let track = if self.view == View::Session && !workspace.editor.is_floating() {
+            self.studio
+                .selected_clip_slot(&workspace.session)
+                .map(|(track, _)| track)
+        } else {
+            workspace
+                .arrangement
+                .selection
+                .filter(|selection| selection.clip.is_some())
+                .map(|selection| selection.track)
+        };
+        let pitches =
+            track.and_then(|track| self.playback.pressed_pitches(&workspace.session, track));
         // The computer keyboard still drives the roll when no audio graph is available.
         workspace.editor.pressed_pitches =
             pitches.unwrap_or_else(|| self.playback.keyboard_pitches());
@@ -1412,6 +1512,7 @@ impl Desktop {
             self.editor_visible = false;
             workspace.editor.cancel_gestures();
         }
+        self.studio.close_clip_detail();
         self.devices_detail_visible = false;
         self.clip_maximized = false;
         self.focus_clip_toggle = false;
@@ -1435,13 +1536,20 @@ impl Desktop {
             .workspace
             .as_ref()
             .expect("a dock requires a workspace");
-        let clip = workspace.arrangement.selection.and_then(|selection| {
-            workspace
-                .song
-                .track(selection.track)?
-                .clips
-                .get(selection.clip?)
-        });
+        let session_view = self.view == View::Session;
+        let session_slot = session_view
+            .then(|| self.studio.selected_clip_slot(&workspace.session))
+            .flatten();
+        let clip = (!session_view)
+            .then_some(workspace.arrangement.selection)
+            .flatten()
+            .and_then(|selection| {
+                workspace
+                    .song
+                    .track(selection.track)?
+                    .clips
+                    .get(selection.clip?)
+            });
         let recording = MidiTake::editor_target(
             &self.live_midi_takes,
             (self.view == View::Session)
@@ -1452,8 +1560,11 @@ impl Desktop {
                 .flatten(),
         );
         let live_midi = recording.is_some();
-        let midi =
-            live_midi || clip.is_some_and(|clip| matches!(clip.content, ClipContent::Midi(_)));
+        let midi = live_midi
+            || clip.is_some_and(|clip| matches!(clip.content, ClipContent::Midi(_)))
+            || session_slot.is_some_and(|(track, scene)| {
+                crate::studio::slot_audio(&workspace.session, track, scene).is_none()
+            });
         let tab = if self.devices_detail_visible {
             Tab::Devices
         } else if !live_midi && midi && workspace.editor.pattern_is_active() {
@@ -1461,7 +1572,8 @@ impl Desktop {
         } else {
             Tab::Clip
         };
-        let clip_available = (clip.is_some() || live_midi) && !workspace.editor.is_floating();
+        let clip_available = (clip.is_some() || session_slot.is_some() || live_midi)
+            && !workspace.editor.is_floating();
         let area = ctx.available_rect();
         let edge = dock::Edge::Clip(tab);
         let mixer_space = if mixer_docked {
@@ -1563,6 +1675,7 @@ impl Desktop {
                         }
                     });
                 });
+                crate::connections::assistant_manual::outline(panel, &ui.response(), "ui:detail");
                 if close {
                     self.close_detail_dock(ctx);
                     return;
@@ -1608,6 +1721,37 @@ impl Desktop {
                     }
                     return;
                 }
+                if session_view && !live_midi {
+                    let slot_options = session_slot.map(|slot| {
+                        let id = ui.id().with((
+                            "slot-options",
+                            workspace.session.stamp().generation,
+                            slot,
+                        ));
+                        let mut open = ui
+                            .data(|data| data.get_temp::<bool>(id))
+                            .unwrap_or_default();
+                        if next == Tab::Clip
+                            && ui.toggle_value(&mut open, tr("Slot settings")).changed()
+                        {
+                            workspace.editor.cancel_gestures();
+                            ui.data_mut(|data| data.insert_temp(id, open));
+                        }
+                        open && next == Tab::Clip
+                    });
+                    if slot_options != Some(false) {
+                        workspace.editor.grid_available = false;
+                        let commands =
+                            self.studio
+                                .show_clip_detail(ui, &workspace.session, blocked, language);
+                        if !commands.is_empty() {
+                            actions
+                                .push(Action::PanelCommands(workspace.session.stamp(), commands));
+                        }
+                        edge.show(panel, area, height, tr("Reset clip editor height"));
+                        return;
+                    }
+                }
                 workspace.editor.dock_tabs = true;
                 workspace.editor.show_time = self.settings.current.transport_show_time;
                 workspace.editor.set_pattern_playing(self.playback.playing);
@@ -1624,26 +1768,45 @@ impl Desktop {
                         .arrangement
                         .additional_midi_selections(&workspace.session, &workspace.song),
                 );
-                let commands = workspace.editor.show(
-                    ui,
-                    &workspace.session,
-                    &workspace.song,
-                    &workspace.assets,
-                    workspace.arrangement.selection,
-                    crate::editor::EditorTransport {
-                        beat: self.playback.beat,
-                        recording: MidiTake::editor_target(
-                            &self.live_midi_takes,
-                            (self.view == View::Session)
-                                .then(|| self.studio.session_selection(&workspace.session))
-                                .flatten(),
-                            (self.view == View::Arrangement)
-                                .then_some(workspace.arrangement.selection)
-                                .flatten(),
-                        ),
-                        arrangement: Some(&mut workspace.arrangement),
-                    },
-                );
+                let commands = if session_view
+                    && !live_midi
+                    && let Some((track, scene)) = session_slot
+                    && let Some((clip, row)) =
+                        self.studio
+                            .clip_detail_data(&workspace.session, track, scene)
+                {
+                    ui.add_enabled_ui(!blocked, |ui| {
+                        workspace.editor.show_session_slot(
+                            ui,
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            (track, scene, clip, row),
+                        )
+                    })
+                    .inner
+                } else {
+                    workspace.editor.show(
+                        ui,
+                        &workspace.session,
+                        &workspace.song,
+                        &workspace.assets,
+                        workspace.arrangement.selection,
+                        crate::editor::EditorTransport {
+                            beat: self.playback.beat,
+                            recording: MidiTake::editor_target(
+                                &self.live_midi_takes,
+                                (self.view == View::Session)
+                                    .then(|| self.studio.session_selection(&workspace.session))
+                                    .flatten(),
+                                (self.view == View::Arrangement)
+                                    .then_some(workspace.arrangement.selection)
+                                    .flatten(),
+                            ),
+                            arrangement: Some(&mut workspace.arrangement),
+                        },
+                    )
+                };
                 self.settings.current.clip_grid = workspace.editor.grid_settings;
                 self.settings.current.clip_panel = workspace.editor.clip_panel;
                 self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
@@ -2747,6 +2910,29 @@ impl Desktop {
                     Some(false) => {}
                     None if !result.should_close() => {
                         self.modal = Some(Modal::BrowserDeviceDrop { request, question });
+                    }
+                    None => {}
+                }
+            }
+            Modal::FlattenTrack(stamp, track) => {
+                let result = egui::Modal::new("flatten-track".into()).show(ctx, |ui| {
+                    ui.label(crate::theme::strong(tr("Flatten track"), 21.0));
+                    ui.label(tr("Flatten keeps the rendered audio and removes the original source. You can undo this edit."));
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("Cancel")).clicked() {
+                            Some(false)
+                        } else if ui.button(tr("Confirm flatten")).clicked() {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }).inner
+                });
+                match result.inner {
+                    Some(true) => actions.push(Action::ConfirmFlatten(stamp, track)),
+                    Some(false) => {}
+                    None if !result.should_close() => {
+                        self.modal = Some(Modal::FlattenTrack(stamp, track))
                     }
                     None => {}
                 }

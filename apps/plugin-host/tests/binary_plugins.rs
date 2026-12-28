@@ -167,6 +167,7 @@ fn exercise(
     assert_eq!(
         catalog[0].category.as_deref(),
         Some(match format {
+            BinaryFormat::Au => "Synth",
             BinaryFormat::Vst2 => "Mastering",
             BinaryFormat::Vst3 => "Fx|Dynamics|EQ",
         })

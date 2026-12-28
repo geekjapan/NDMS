@@ -24,7 +24,7 @@ impl Format {
         match id {
             PluginId::Vst3(_) => Self::Vst3,
             PluginId::Vst2(_) => Self::Vst2,
-            PluginId::AppleLowPass => Self::AudioUnit,
+            PluginId::AppleLowPass | PluginId::AuInstrument { .. } => Self::AudioUnit,
         }
     }
 
@@ -34,6 +34,16 @@ impl Format {
             Self::Vst2 => "VST2",
             Self::AudioUnit => "AU",
         }
+    }
+}
+
+pub(crate) fn plugin_stage(plugin: &PluginDescriptor) -> Option<ndms_session::DeviceKind> {
+    use ndms_session::DeviceKind;
+    match (plugin.id, plugin.instrument) {
+        (PluginId::AppleLowPass, true) | (PluginId::AuInstrument { .. }, false) => None,
+        (PluginId::AuInstrument { .. }, true) if !cfg!(target_os = "macos") => None,
+        (_, true) => Some(DeviceKind::Instrument),
+        (_, false) => Some(DeviceKind::Audio),
     }
 }
 

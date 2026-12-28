@@ -779,12 +779,19 @@ impl Desktop {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
+        let before = workspace.session.stamp();
         match recording.commit_session_slot_lane(
             &mut workspace.session,
             &active.plan,
             self.recording.previous_slot_landing,
         ) {
             Ok((stamp, follow)) => {
+                self.studio.keep_selection_after_slot_landing(
+                    before,
+                    &workspace.session,
+                    active.plan.track,
+                    active.plan.scene,
+                );
                 self.recording.previous_slot_landing = Some(stamp);
                 if let Some(primary) = &mut self.recording.active_slot {
                     primary.plan.stamp = stamp;
@@ -1176,6 +1183,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (first, _) = app.plan_slot(tracks[0], 0).unwrap();
+        app.studio.select_slot_for_test(stamp, tracks[0], 0);
         app.start_slot_plan(stamp, first, None, None, Capture::synthetic_slot)
             .unwrap();
         assert!(!app.recording.can_join_slot(tracks[0]));
@@ -1237,6 +1245,7 @@ mod tests {
         );
         assert!(app.playback.playing);
         let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(app.studio.selected_clip_slot(session), Some((tracks[0], 0)));
         assert_eq!(
             session.document().manifest()["tracks"][0]["sessionSlots"][0]["scene"],
             0
@@ -1262,6 +1271,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(app.studio.selected_clip_slot(session), Some((tracks[0], 0)));
         let rows = session.document().manifest()["tracks"].as_array().unwrap();
         for (index, scene, signal) in [(0, 0, 0.25), (1, 1, -0.5)] {
             let slot = &rows[index]["sessionSlots"][0];

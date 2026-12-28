@@ -14,7 +14,7 @@ use crate::edit::{
     Candidate, list, object, set_number, validate_note_expression_length, validate_number,
     validate_span,
 };
-use crate::identity::{ClipPosition, items};
+use crate::identity::{ClipIdentity, ClipPosition, items};
 use crate::{ClipKind, Command, SessionError, SessionNote, TrackId, TrackKind};
 
 const DEFAULT_SCENE_COUNT: usize = 8;
@@ -87,7 +87,12 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if index >= ids.clips(kind).len() {
                 return Err(SessionError::InvalidEdit("unknown arrangement clip index"));
             }
-            let pos = ClipPosition { track, kind, index };
+            let pos = ClipPosition {
+                track,
+                kind,
+                index,
+                session: false,
+            };
             copy_arrangement_clip(edit, pos, *scene, Some(*expected_length))?;
         }
         SessionSlotToArrangement {
@@ -101,6 +106,50 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         _ => unreachable!(),
     }
     Ok(())
+}
+
+/// An approved asset and its captured launch length. The worker never receives the audio.
+#[derive(Clone)]
+pub struct PreparedSessionAudio {
+    asset: PreparedAudio,
+    length_beats: f64,
+}
+
+impl std::fmt::Debug for PreparedSessionAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSessionAudio")
+            .field("length_beats", &self.length_beats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PreparedSessionAudio {
+    fn eq(&self, other: &Self) -> bool {
+        self.asset.path() == other.asset.path() && self.length_beats == other.length_beats
+    }
+}
+
+impl PreparedSessionAudio {
+    pub(crate) fn new(asset: PreparedAudio, length_beats: f64) -> Self {
+        Self {
+            asset,
+            length_beats,
+        }
+    }
+
+    pub(crate) fn install(
+        &self,
+        edit: &mut Candidate<'_>,
+        track: TrackId,
+        scene: usize,
+    ) -> Result<(), SessionError> {
+        let slot = Slot::resolve(edit, track, scene)?;
+        slot.require_kind(ClipKind::Audio)?;
+        slot.vacant(edit)?;
+        write_prepared_audio(edit, slot, self.asset.clone(), self.length_beats, None)?;
+        edit.prepared_samples.push(self.asset.clone());
+        Ok(())
+    }
 }
 
 pub(crate) fn add_prepared_audio(
@@ -117,6 +166,17 @@ pub(crate) fn add_prepared_audio(
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
     let info = asset.info();
     let length = info.frames as f64 / f64::from(info.sample_rate) * tempo.bpm_at(beat) / 60.0;
+    let existing = slot.index(edit)?.map(|_| slot.existing(edit)).transpose()?;
+    write_prepared_audio(edit, slot, asset, length, existing)
+}
+
+fn write_prepared_audio(
+    edit: &mut Candidate<'_>,
+    slot: Slot,
+    asset: PreparedAudio,
+    length: f64,
+    existing: Option<usize>,
+) -> Result<(), SessionError> {
     if !(0.0 < length && length <= MAX_BEAT) {
         return Err(SessionError::InvalidEdit(
             "invalid Session audio file length",
@@ -126,14 +186,17 @@ pub(crate) fn add_prepared_audio(
         "prepared sample has non-UTF-8 reference",
     ))?;
     let audio = json!({
-        "sample": reference, "sourceOffsetFrames": 0.0, "lengthFrames": info.frames, "gain": 1.0
+        "sample": reference, "sourceOffsetFrames": 0.0, "lengthFrames": asset.info().frames, "gain": 1.0
     });
-    let existing = slot.index(edit)?.map(|_| slot.existing(edit)).transpose()?;
+    if edit.document.prepared_audio(asset.path()).is_none() {
+        edit.sample_prune_candidates.insert(reference.into());
+    }
     edit.document = std::borrow::Cow::Owned(edit.document.with_prepared_audio_asset(asset)?);
     if let Some(index) = existing {
         let row = &mut edit.manifest["tracks"][slot.track][SLOTS][index];
         row["lengthBeats"] = json!(length);
         row["audio"] = audio;
+        edit.ids.0[slot.track].slots[index] = ClipIdentity::from_clip(row);
     } else {
         slot.insert(edit, json!({"lengthBeats":length,"audio":audio}))?;
     }
@@ -184,6 +247,7 @@ pub(crate) fn import_midi(
         let row = &mut edit.manifest["tracks"][slot.track][SLOTS][index];
         row["lengthBeats"] = json!(length);
         row["notes"] = json!(notes);
+        edit.ids.0[slot.track].slots[index] = ClipIdentity::from_clip(row);
     } else {
         slot.insert(edit, json!({"lengthBeats": length, "notes": notes}))?;
     }
@@ -283,13 +347,20 @@ impl Slot {
         Ok(())
     }
 
-    fn insert(self, edit: &mut Candidate<'_>, mut clip: Value) -> Result<(), SessionError> {
+    pub(crate) fn insert(
+        self,
+        edit: &mut Candidate<'_>,
+        mut clip: Value,
+    ) -> Result<(), SessionError> {
         self.vacant(edit)?;
         object(&mut clip, SLOTS)?.insert("scene".into(), json!(self.scene));
         let track = &mut edit.manifest["tracks"][self.track];
         if track.get(SLOTS).is_some_and(Value::is_null) {
             track[SLOTS] = json!([]);
         }
+        edit.ids.0[self.track]
+            .slots
+            .push(ClipIdentity::from_clip(&clip));
         list(track, SLOTS)?.push(clip);
         self.restore_stop_button(track)
     }
@@ -298,6 +369,7 @@ impl Slot {
         let index = self.existing(edit)?;
         let track = &mut edit.manifest["tracks"][self.track];
         list(track, SLOTS)?.remove(index);
+        edit.ids.0[self.track].slots.remove(index);
         self.restore_stop_button(track)
     }
 
@@ -410,8 +482,11 @@ fn replace_notes(
         }
     }
     let current = &mut edit.manifest["tracks"][slot.track][SLOTS][position];
-    if !output.is_empty() || !current[NOTES].is_null() {
+    if (!output.is_empty() || !current[NOTES].is_null())
+        && current[NOTES].as_array() != Some(&output)
+    {
         current[NOTES] = Value::Array(output);
+        edit.ids.0[slot.track].slots[position] = ClipIdentity::from_clip(current);
     }
     Ok(())
 }

@@ -45,6 +45,7 @@ fn capture_midi_channels(track: &serde_json::Value, uid: Option<&str>, channel: 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,11 +60,11 @@ use ndms_recording::{
     AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
     RecordingError, RecordingSpan as Range, Source,
 };
-use ndms_session::{ProjectSession, SessionTakePlan};
+use ndms_session::{ProjectSession, SessionTakePlan, Stamp};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
-use super::{Finished, Origin, RECORDING_STOP_GRACE};
+use super::{Finished, Origin, RECORDING_STOP_GRACE, parameters::Write};
 use crate::playback::{ArrangementCountIn, ArrangementRolling, Playback};
 use crate::settings::input_setup::channels_enabled;
 
@@ -351,6 +352,7 @@ pub(super) struct CaptureReport {
     pub(super) device_lost: u64,
     pub(super) bus_dropped: u64,
     pub(super) problem: Option<String>,
+    pub(super) parameter_recovery_note: Option<String>,
     pub(super) monitor_note: Option<String>,
     pub(super) disabled_tracks: usize,
     pub(super) monitor_dropped: u64,
@@ -367,6 +369,9 @@ pub(super) struct Capture {
     midi: Option<midi::Source>,
     rate: u32,
     span: Range,
+    parameter_tempo: Option<TempoMap>,
+    parameter_writes: BTreeMap<usize, Vec<Write>>,
+    pub(super) parameter_lap: Option<ParameterPosition>,
     arrangement_beat: Option<f64>,
     count_in: Option<ArrangementCountIn>,
     count_in_waiting: bool,
@@ -377,6 +382,16 @@ pub(super) struct Capture {
     report: CaptureReport,
     session: Option<Session>,
     monitoring: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ParameterPosition {
+    pub(super) stamp: Stamp,
+    pub(super) index: usize,
+    pub(super) beat: f64,
+    pub(super) start_beat: f64,
+    pub(super) end_beat: f64,
+    pub(super) next_frame: u64,
 }
 
 struct RollingTake {
@@ -752,6 +767,7 @@ impl Capture {
             midi: midi_routes,
             session_slots: false,
         };
+        let parameter_tempo = slot.is_none().then(|| tempo.clone());
         let (mut stream, recorder, mut rolling) = if let Some(plan) = rolling {
             let timing = Arc::new(RollingTiming {
                 plan,
@@ -875,6 +891,9 @@ impl Capture {
                 rate,
                 now: span.start,
                 span,
+                parameter_tempo,
+                parameter_writes: BTreeMap::new(),
+                parameter_lap: None,
                 arrangement_beat: (slot.is_none() && rolling.is_none()).then_some(beat),
                 rolling,
                 count_in_waiting: count_in.is_some(),
@@ -938,6 +957,9 @@ impl Capture {
             midi: None,
             rate,
             span,
+            parameter_tempo: None,
+            parameter_writes: BTreeMap::new(),
+            parameter_lap: None,
             arrangement_beat: None,
             count_in: None,
             count_in_waiting: false,
@@ -1010,6 +1032,9 @@ impl Capture {
                 rate,
                 now: span.start,
                 span,
+                parameter_tempo: arrangement.then(|| session.playback_tempo().unwrap()),
+                parameter_writes: BTreeMap::new(),
+                parameter_lap: None,
                 arrangement_beat: arrangement.then_some(0.0),
                 count_in: None,
                 count_in_waiting: false,
@@ -1121,6 +1146,9 @@ impl Capture {
                 rate: plan.rate,
                 now: end,
                 span,
+                parameter_tempo: None,
+                parameter_writes: BTreeMap::new(),
+                parameter_lap: None,
                 arrangement_beat: None,
                 count_in: None,
                 count_in_waiting: false,
@@ -1404,6 +1432,60 @@ impl Capture {
             frame
         };
         frame
+    }
+
+    pub(super) fn takes_parameters(&self) -> bool {
+        self.parameter_tempo.is_some()
+    }
+
+    pub(super) fn parameter_position(&self) -> Option<ParameterPosition> {
+        if self.stopping() || self.count_in_waiting {
+            return None;
+        }
+        self.arrangement_beat?;
+        self.parameter_position_at(self.current_frame())
+    }
+
+    pub(super) fn parameter_position_at(&self, frame: u64) -> Option<ParameterPosition> {
+        self.mapped_parameter_position(frame, false)
+    }
+
+    fn mapped_parameter_position(
+        &self,
+        frame: u64,
+        exclusive_end: bool,
+    ) -> Option<ParameterPosition> {
+        let tempo = self.parameter_tempo.as_ref()?;
+        let take = self
+            .span
+            .take_frame(frame, self.input.is_some() || self.bus.is_some())?;
+        let beat = |frame| tempo.frame_to_beat(frame, self.rate);
+        Some(ParameterPosition {
+            stamp: self.origin.stamp,
+            index: take.index,
+            beat: beat(take.frame.saturating_add(u64::from(exclusive_end))),
+            start_beat: beat(take.start),
+            end_beat: beat(take.frame.saturating_add(take.remaining)),
+            next_frame: frame.saturating_add(take.remaining),
+        })
+    }
+
+    pub(super) fn parameter_end(&self) -> Option<ParameterPosition> {
+        let end = self.stop.map_or(self.now, |(end, _)| end.min(self.now));
+        self.mapped_parameter_position(end.checked_sub(1)?, true)
+    }
+
+    pub(super) fn write_parameters(&mut self, index: usize, writes: Vec<Write>) {
+        if !writes.is_empty() {
+            self.parameter_writes
+                .entry(index)
+                .or_default()
+                .extend(writes);
+        }
+    }
+
+    pub(super) fn keep_parameters(&mut self) {
+        self.origin.parameters = std::mem::take(&mut self.parameter_writes);
     }
 
     pub(super) fn arrangement_beat(&self) -> Option<f64> {
@@ -1773,7 +1855,20 @@ pub(super) struct Finalize {
 }
 
 impl Finalize {
-    pub(super) fn finish(self) -> Finished {
+    pub(super) fn finish(mut self) -> Finished {
+        if !self.origin.parameters.is_empty() {
+            let result = self
+                .origin
+                .parameter_snapshot
+                .checkpoint_parameters(&self.origin.parameters)
+                .map_err(RecordingError::from)
+                .and_then(|checkpoint| self.recorder.checkpoint_parameters(&checkpoint));
+            if let Err(error) = result {
+                self.report.parameter_recovery_note = Some(format!(
+                    "Automation could not be saved to the recovery journal. {error}"
+                ));
+            }
+        }
         Finished {
             origin: self.origin,
             recording: self.recorder.finish(self.end),
@@ -1843,11 +1938,348 @@ mod tests {
     }
 
     #[test]
-    fn arrangement_rolling_record_retry_and_stop_preserve_playback_and_land_callback_takes() {
+    fn f1022_arrangement_midi_take_keeps_released_pointer_and_latched_controller_together() {
+        use crate::record::{Phase, RecordingAction, Saved, parameters};
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_midi::{MidiEvent, MidiEventKind};
+        use ndms_project::ProjectDocument;
+        use ndms_session::Command;
+
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "uid": "68d18f77-eef5-4bf4-b9f1-0afa96b11a87",
+                "transport": {"bpm": 120},
+                "tracks": [{"type": 1, "armed": true, "volume": 1.0, "pan": 0.0, "devices": [{"builtinKind": 4}]}]
+            }))
+            .unwrap();
+        let before = document.manifest().clone();
+        for discard in [false, true] {
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let track = session.track_id(0).unwrap();
+            let device = session
+                .device_id(track, ndms_session::DeviceKind::Audio, 0)
+                .unwrap();
+            let (capture, mut input) = Capture::synthetic_midi_preview(
+                tmp.path(),
+                session,
+                Range {
+                    start: 0,
+                    punch_in: Some(24_000),
+                    punch_out: Some(120_000),
+                    loop_frames: None,
+                    project_loop: None,
+                },
+                &[0],
+                true,
+            );
+            app.recording.phase = Phase::Capturing(Box::new(capture));
+            let command = |value| Command::SetVolume { track, value };
+            // A move before the punch must leave neither an edit nor a take contribution.
+            app.dispatch(Action::ControllerCommands(vec![command(0.9)]), &ctx);
+            let drive_clock = |app: &mut Desktop, frame| {
+                let Phase::Capturing(capture) = &mut app.recording.phase else {
+                    panic!("expected capturing take");
+                };
+                capture.preview_test_clock(frame);
+            };
+            let event = |kind| MidiEvent {
+                frame_offset: 0,
+                role: 0,
+                channel: 0,
+                track: 0,
+                kind,
+            };
+            assert_eq!(
+                input.push(
+                    stamp.generation,
+                    24_000,
+                    &[event(MidiEventKind::NoteOn {
+                        note_id: 1,
+                        pitch: 60,
+                        velocity: 0.75,
+                    })]
+                ),
+                1
+            );
+            assert_eq!(
+                input.push(
+                    stamp.generation,
+                    72_000,
+                    &[event(MidiEventKind::NoteOff {
+                        note_id: 1,
+                        pitch: 60,
+                        velocity: 0,
+                    })]
+                ),
+                1
+            );
+            drive_clock(&mut app, 24_000);
+            app.dispatch(
+                Action::ControllerCommands(vec![
+                    command(0.25),
+                    Command::SetMute { track, value: true },
+                ]),
+                &ctx,
+            );
+            let pan = |value| Command::SetPan { track, value };
+            let _ = ctx.run(Default::default(), |ctx| {
+                parameters::touch(ctx, stamp, pan(-0.25), false);
+                app.record_parameter_drags(ctx);
+            });
+            drive_clock(&mut app, 48_000);
+            let _ = ctx.run(Default::default(), |ctx| {
+                parameters::touch(ctx, stamp, pan(0.5), true);
+                app.record_parameter_drags(ctx);
+                app.dispatch(Action::PanelCommands(stamp, vec![pan(0.5)]), ctx);
+                app.finish_parameter_pointer(ctx);
+            });
+            drive_clock(&mut app, 72_000);
+            app.dispatch(
+                Action::ControllerCommands(vec![
+                    command(0.75),
+                    Command::SetDeviceParameter {
+                        device,
+                        index: 0,
+                        value: -3.0,
+                    },
+                ]),
+                &ctx,
+            );
+            drive_clock(&mut app, 96_000);
+            assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+            assert_eq!(
+                app.workspace
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .document()
+                    .manifest(),
+                &before
+            );
+            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while app.recording.capturing() {
+                app.recording_tick(&ctx);
+                assert!(Instant::now() < deadline, "{:?}", app.recording.message);
+                std::thread::yield_now();
+            }
+            let target = tmp.path().join("joined-midi.nota");
+            if discard {
+                app.dispatch(Action::Recording(RecordingAction::DiscardLatest), &ctx);
+                let Phase::Review(review) = &app.recording.phase else {
+                    panic!("expected take review");
+                };
+                assert!(review.recording.takes().is_empty());
+                assert!(review.save_to(&target, false).is_err());
+                assert!(review.origin.parameters.is_empty());
+                assert_eq!(
+                    app.workspace
+                        .as_ref()
+                        .unwrap()
+                        .session
+                        .document()
+                        .manifest(),
+                    &before
+                );
+                continue;
+            }
+            let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+                panic!("expected take review: {:?}", app.recording.message);
+            };
+            let journal = review.recording.directory();
+            let restored = ndms_recording::recover(journal).unwrap();
+            assert!(restored.parameter_recovery_issue().is_none());
+            let fresh = ProjectSession::new(document.clone());
+            assert_ne!(fresh.track_id(0), Some(track));
+            assert_ne!(
+                fresh.device_id(
+                    fresh.track_id(0).unwrap(),
+                    ndms_session::DeviceKind::Audio,
+                    0
+                ),
+                Some(device)
+            );
+            let (restored_document, _) = restored
+                .prepare_for_adoption(&fresh, fresh.stamp())
+                .unwrap();
+            let restored_track = &restored_document.manifest()["tracks"][0];
+            assert_eq!(restored_track["midiClips"][0]["notes"][0]["pitch"], 60);
+            assert_eq!(
+                restored_track["automation"][2]["points"],
+                json!([
+                    {"beat":3.0,"value":0.0}, {"beat":3.0,"value":-3.0}, {"beat":4.0,"value":-3.0}
+                ])
+            );
+            let mut changed = fresh.document().manifest().clone();
+            changed["tracks"][0]["volume"] = json!(0.99);
+            let stale = ProjectSession::new(fresh.document().with_manifest(changed).unwrap());
+            assert!(matches!(
+                restored.prepare_for_adoption(&stale, stale.stamp()),
+                Err(RecordingError::Session(
+                    ndms_session::SessionError::SavedDocumentMismatch
+                ))
+            ));
+            std::fs::write(journal.join("parameters.json"), b"{invalid checkpoint").unwrap();
+            let malformed = ndms_recording::recover(journal).unwrap();
+            assert!(
+                malformed
+                    .parameter_recovery_issue()
+                    .unwrap()
+                    .contains("Automation could not be recovered")
+            );
+            let (media, _) = malformed
+                .prepare_for_adoption(&fresh, fresh.stamp())
+                .unwrap();
+            let media_track = &media.manifest()["tracks"][0];
+            assert_eq!(media_track["midiClips"][0]["notes"][0]["pitch"], 60);
+            assert!(media_track.get("automation").is_none());
+            let document = review.save_to(&target, false);
+            app.finish_recording_save(&ctx, Saved { review, document });
+            let track = &app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["tracks"][0];
+            assert_eq!(track["midiClips"][0]["notes"][0]["pitch"], 60);
+            assert_eq!(
+                track["automation"][0]["points"],
+                json!([
+                    {"beat":1.0,"value":0.0}, {"beat":1.0,"value":-0.25}, {"beat":2.0,"value":0.5}
+                ])
+            );
+            assert_eq!(
+                track["automation"][1]["points"],
+                json!([
+                    {"beat":1.0,"value":1.0}, {"beat":1.0,"value":0.25},
+                    {"beat":3.0,"value":0.75}, {"beat":4.0,"value":0.75}
+                ])
+            );
+            assert_eq!(track["automation"], restored_track["automation"]);
+            assert!(track.get("mute").is_none());
+            app.dispatch(Action::Undo, &ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert!(!session.can_undo());
+            assert_eq!(session.document().manifest(), &before);
+            app.dispatch(Action::Redo, &ctx);
+            let track = &app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["tracks"][0];
+            assert_eq!(track["midiClips"][0]["notes"][0]["pitch"], 60);
+            assert_eq!(track["volume"], 0.75);
+            assert_eq!(track["pan"], 0.5);
+        }
+    }
+
+    #[test]
+    fn f1022_loop_take_selection_and_discard_keep_the_matching_automation() {
+        use crate::record::live_midi::tests::event;
         use crate::record::{Phase, RecordingAction};
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_project::ProjectDocument;
+        use ndms_session::Command;
+
+        let ctx = Context::default();
+        let temp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [{"type": 1, "armed": true, "volume": 1.0}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let (capture, mut input) = Capture::synthetic_midi_preview(
+            temp.path(),
+            session,
+            Range {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: Some(24_000),
+                project_loop: None,
+            },
+            &[0],
+            true,
+        );
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+        for frame in [0, 24_000] {
+            assert_eq!(
+                input.push(stamp.generation, frame + 1, &[event(0, false)]),
+                1
+            );
+            assert_eq!(
+                input.push(stamp.generation, frame + 6_000, &[event(0, true)]),
+                1
+            );
+        }
+        for (frame, value) in [(12_000, Some(0.25)), (36_000, Some(0.75)), (48_000, None)] {
+            let Phase::Capturing(capture) = &mut app.recording.phase else {
+                panic!("expected capturing take");
+            };
+            capture.preview_test_clock(frame);
+            if let Some(value) = value {
+                app.dispatch(
+                    Action::ControllerCommands(vec![Command::SetVolume { track, value }]),
+                    &ctx,
+                );
+            }
+        }
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.recording.capturing() {
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline, "{:?}", app.recording.message);
+            std::thread::yield_now();
+        }
+        let saved_points = |app: &Desktop, file: &str| {
+            let Phase::Review(review) = &app.recording.phase else {
+                panic!("expected take review");
+            };
+            let (project, _) = review.save_to(&temp.path().join(file), false).unwrap();
+            project.manifest()["tracks"][0]["automation"][0]["points"].clone()
+        };
+        assert_eq!(
+            saved_points(&app, "latest.nota"),
+            json!([
+                {"beat":0.0,"value":0.25},
+                {"beat":0.5,"value":0.75}, {"beat":1.0,"value":0.75}
+            ])
+        );
+        app.recording_action(RecordingAction::SelectTake(0), &ctx);
+        let earlier = json!([
+            {"beat":0.5,"value":1.0}, {"beat":0.5,"value":0.25}, {"beat":1.0,"value":0.25}
+        ]);
+        assert_eq!(saved_points(&app, "earlier.nota"), earlier);
+        app.recording_action(RecordingAction::SelectTake(1), &ctx);
+        app.recording_action(RecordingAction::DiscardLatest, &ctx);
+        assert_eq!(saved_points(&app, "after-discard.nota"), earlier);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+
+    #[test]
+    fn arrangement_rolling_record_retry_and_stop_preserve_playback_and_land_callback_takes() {
+        use crate::Action;
+        use crate::record::{Phase, RecordingAction, Saved};
         use eframe::egui::Context;
         use ndms_media::Audio;
         use ndms_project::ProjectDocument;
+        use ndms_session::Command;
 
         let ctx = Context::default();
         let tmp = tempfile::tempdir().unwrap();
@@ -1859,7 +2291,8 @@ mod tests {
         let document = ProjectDocument::new()
             .with_asset_roots(&[tmp.path().to_owned()]).unwrap()
             .with_manifest(json!({
-                "formatVersion": 39, "transport": {"bpm": 120},
+                "formatVersion": 39, "uid": "68d18f77-eef5-4bf4-b9f1-0afa96b11a87",
+                "transport": {"bpm": 120},
                 "tracks": [
                     {"type": 0, "audioClips": [{"sample":"source.wav","startBeat":0,"lengthFrames":96000,"gain":1}]},
                     {"type": 0, "armed": true, "recordInput": -1}
@@ -1899,6 +2332,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         };
         assert!(start >= before);
+        let before_manifest = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone();
+        let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetPan { track, value: 0.75 }]),
+            &ctx,
+        );
         app.recording_action(RecordingAction::RetryTake, &ctx);
         let start = loop {
             app.recording_tick(&ctx);
@@ -1917,6 +2363,10 @@ mod tests {
         assert!(!app.playback.slot_count_pending());
         let previous = ndms_recording::recover(&first_journal).unwrap();
         assert!(previous.takes()[0].start_frame >= before);
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.5 }]),
+            &ctx,
+        );
         app.recording_action(RecordingAction::Stop, &ctx);
         while app.recording.capturing() && Instant::now() < until {
             app.recording_tick(&ctx);
@@ -1942,6 +2392,35 @@ mod tests {
         assert_eq!(audio.frames, expected);
         let (_, after) = app.playback.input_clock().unwrap();
         assert!(after >= take.start_frame + take.frame_count);
+        let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+            unreachable!();
+        };
+        let document = review.save_to(&tmp.path().join("joined-audio.nota"), false);
+        app.finish_recording_save(&ctx, Saved { review, document });
+        let row = &app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][1];
+        assert_eq!(row["audioClips"].as_array().unwrap().len(), 1);
+        assert_eq!(row["automation"].as_array().unwrap().len(), 1);
+        assert_eq!(row["automation"][0]["target"], 0);
+        assert_eq!(row["volume"], 0.5);
+        assert!(row.get("pan").is_none());
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let mut after_undo = session.document().manifest().clone();
+        let rebased_clip = &mut after_undo["tracks"][0]["audioClips"][0];
+        let source = session
+            .document()
+            .resolve_sample(rebased_clip["sample"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(Audio::read(&source).unwrap().frames, asset.frames);
+        rebased_clip["sample"] = before_manifest["tracks"][0]["audioClips"][0]["sample"].clone();
+        assert_eq!(after_undo, before_manifest);
+        assert!(!session.can_undo());
     }
 
     #[test]
@@ -2509,6 +2988,9 @@ mod tests {
             midi: None,
             rate,
             span,
+            parameter_tempo: None,
+            parameter_writes: BTreeMap::new(),
+            parameter_lap: None,
             arrangement_beat: Some(0.0),
             count_in: None,
             count_in_waiting: false,
@@ -2780,6 +3262,9 @@ mod tests {
                 loop_frames: None,
                 project_loop: None,
             },
+            parameter_tempo: None,
+            parameter_writes: BTreeMap::new(),
+            parameter_lap: None,
             arrangement_beat: Some(1.0),
             count_in: None,
             count_in_waiting: false,

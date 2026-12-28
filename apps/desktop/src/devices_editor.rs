@@ -117,6 +117,8 @@ pub(crate) struct EffectTarget {
 
 #[derive(Default)]
 pub(crate) struct DeviceEditor {
+    #[cfg(test)]
+    pub(crate) palette_catalog_fixture: Vec<ndms_plugins::PluginDescriptor>,
     selected: Option<DeviceId>,
     pub(crate) effect_request: Option<EffectTarget>,
     reveal: Option<DeviceId>,
@@ -132,6 +134,7 @@ pub(crate) struct DeviceEditor {
     sampler: sampler::Editor,
     mosaic: mosaic::Editor,
     pub(crate) device_meters: Option<crate::playback::DeviceMeters>,
+    pub(crate) rack_plugin_visibility: crate::settings::plugin_visibility::Visibility,
     grain: grain::Editor,
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
@@ -172,6 +175,10 @@ impl DeviceEditor {
         &self,
         generation: u64,
     ) -> Vec<ndms_plugins::PluginDescriptor> {
+        #[cfg(test)]
+        if !self.palette_catalog_fixture.is_empty() {
+            return self.palette_catalog_fixture.clone();
+        }
         #[cfg(any(
             target_os = "macos",
             all(
@@ -931,7 +938,16 @@ impl DeviceEditor {
             .corner_radius(4.0)
             .stroke(egui::Stroke::new(1.0, border))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let width = if card.stage == DeviceKind::Audio
+                    && kind(card) == Some(19)
+                    && !is_plugin(card)
+                {
+                    ui.available_width()
+                        .min(effect_panel::shutter::preferred_width(card.value))
+                } else {
+                    ui.available_width()
+                };
+                ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.spacing_mut().interact_size.y = 22.0;
 
@@ -1126,7 +1142,12 @@ impl DeviceEditor {
                     );
                     return;
                 }
-                if rack_kind(card).is_some() {
+                if let Some(rack_kind) = rack_kind(card) {
+                    let plugins = if rack_kind == ndms_racks::RackKind::Audio {
+                        self.browser_plugin_catalog(chain.session.stamp().generation)
+                    } else {
+                        Vec::new()
+                    };
                     if let Some(address) = self.racks.show(
                         ui,
                         chain,
@@ -1136,6 +1157,8 @@ impl DeviceEditor {
                             dock,
                             meters: self.device_meters.as_ref(),
                             drum_audition: !in_window,
+                            plugins: &plugins,
+                            plugin_visibility: &self.rack_plugin_visibility,
                         },
                     ) {
                         self.open_child(ui.ctx(), card, chain, address);
@@ -1151,7 +1174,8 @@ impl DeviceEditor {
                     return;
                 }
                 if card.stage == DeviceKind::Audio
-                    && kind(card).is_some_and(DeviceKind::builtin_sidechain)
+                    && kind(card)
+                        .is_some_and(|kind| kind != 19 && DeviceKind::builtin_sidechain(kind))
                 {
                     let label = ui.label(theme::secondary("Sidechain source"));
                     commands.extend(sidechain::effect(
@@ -1342,6 +1366,7 @@ impl DeviceEditor {
                             }
                         }
                         if card.stage != DeviceKind::Midi
+                            && !(card.stage == DeviceKind::Audio && kind(card) == Some(19))
                             && !matches!(
                                 instrument_kind,
                                 Some(

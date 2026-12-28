@@ -10,8 +10,8 @@ use super::{
     CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvSource, channel, integer, read_link,
 };
 use crate::{
-    DeviceKind, ProjectSession, SessionError,
-    edit::Candidate,
+    Command, DeviceKind, ProjectSession, SessionError, Stamp, TrackId,
+    edit::{Candidate, list},
     identity::{Identities, items},
 };
 
@@ -49,6 +49,12 @@ impl CvInput {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CvEdit {
+    #[serde(skip)]
+    AddModulator {
+        track: TrackId,
+        id: i32,
+        kind: u8,
+    },
     Connect {
         source: CvRouteSource,
         target: CvParameter,
@@ -78,6 +84,33 @@ const STALE: SessionError = SessionError::InvalidEdit("CV endpoints changed");
 const CYCLE: SessionError = SessionError::InvalidEdit("CV connection would create a cycle");
 
 impl ProjectSession {
+    pub fn add_modulator(
+        &mut self,
+        stamp: Stamp,
+        track: TrackId,
+        kind: u8,
+    ) -> Result<i32, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let row = &self.document().manifest()["tracks"][index];
+        let id = items(&row["modulators"])
+            .iter()
+            .filter_map(|row| integer(row, "id", -1).and_then(|id| i32::try_from(id).ok()))
+            .max()
+            .unwrap_or(-1)
+            .max(-1)
+            .checked_add(1)
+            .ok_or(SessionError::InvalidEdit("No modulator IDs remain"))?;
+        self.apply(
+            stamp,
+            &[Command::EditCv {
+                edit: CvEdit::AddModulator { track, id, kind },
+            }],
+        )?;
+        Ok(id)
+    }
+
     pub fn cv_parameters(&self, device: CvDevice) -> impl Iterator<Item = (usize, ParameterInfo)> {
         let manifest = self.document().manifest();
         locate_audio(manifest, &self.current.ids, device)
@@ -377,6 +410,29 @@ fn connect(
 
 pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<(), SessionError> {
     match action {
+        CvEdit::AddModulator { track, id, kind } => {
+            let index = edit
+                .ids
+                .track_index(track)
+                .ok_or(SessionError::UnknownTrack(track))?;
+            let row = channel_mut(&mut edit.manifest, Some(index))?;
+            if id < 0 || kind > 6 || (!row["frozenState"].is_null() && row["frozenState"] != "") {
+                return Err(SessionError::InvalidEdit(
+                    "This track cannot add the modulator",
+                ));
+            }
+            if row["modulators"].is_null() {
+                row["modulators"] = json!([]);
+            }
+            let modulators = list(row, "modulators")?;
+            if modulators
+                .iter()
+                .any(|row| integer(row, "id", -1) == Some(i64::from(id)))
+            {
+                return Err(STALE);
+            }
+            modulators.push(json!({"id": id, "kind": kind}));
+        }
         CvEdit::Connect { source, target } => {
             let (owner, source) = match source {
                 CvRouteSource::Modulator { owner, id } => {
@@ -426,7 +482,6 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Command;
     use ndms_project::ProjectDocument;
 
     #[test]

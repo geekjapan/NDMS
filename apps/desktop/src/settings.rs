@@ -967,6 +967,34 @@ impl Language {
             "Cancelling…" => "キャンセル中…",
             "Freeze track" => "トラックをフリーズ",
             "Freeze {count} tracks" => "{count} トラックをフリーズ",
+            "Live freeze" => "ライブフリーズ",
+            "Edit source" => "フリーズ元を編集",
+            "Done (re-freeze)" => "完了して再フリーズ",
+            "Discard" => "破棄",
+            "Flatten" => "一体化",
+            "Flatten track" => "トラックを一体化",
+            "Confirm flatten" => "一体化を確定",
+            "Flatten keeps the rendered audio and removes the original source. You can undo this edit." => {
+                "一体化するとレンダリング済みのオーディオが残り、元のトラックが削除されます。この操作は取り消せます。"
+            }
+            "Stop playback before flattening a track." => {
+                "トラックを一体化する前に再生を停止してください。"
+            }
+            "Live freeze and flatten require arrangement-only playback without track inputs, sidechains, or cross-track modulation." => {
+                "ライブフリーズと一体化は、トラック入力、サイドチェイン、トラック間モジュレーションを使用しないアレンジメント再生に対応しています。"
+            }
+            "Live freeze and flatten do not support automated mixer controls." => {
+                "ミキサーがオートメーションされているトラックでは、ライブフリーズと一体化は使用できません。"
+            }
+            "Track unfrozen" => "トラックのフリーズを解除しました",
+            "Editing the live freeze source" => "ライブフリーズ元を編集中",
+            "Restored the previous bounce" => "前回のレンダリング結果に戻しました",
+            "Could not change freeze state" => "フリーズ状態を変更できませんでした",
+            "Could not flatten track" => "トラックを一体化できませんでした",
+            "Flattening track…" => "トラックを一体化しています…",
+            "Track flattened to audio" => "トラックをオーディオに一体化しました",
+            "Track live frozen" => "トラックをライブフリーズしました",
+            "Track re-frozen" => "トラックを再フリーズしました",
             "Unfreeze track" => "トラックのフリーズを解除",
             "Unfreeze {count} tracks" => "{count} トラックのフリーズを解除",
             "Frozen" => "フリーズ済み",

@@ -44,17 +44,17 @@ impl ApprovedOutput {
         Some(Self::Device(route))
     }
 
-    fn negotiate(&self) -> Result<(OutputRoute, OutputNegotiation), String> {
+    fn negotiate(&self, playback: &Playback) -> Result<(OutputRoute, OutputNegotiation), String> {
         match self {
             Self::Device(route) => {
-                let negotiated =
-                    Output::negotiate(&route.settings).map_err(|error| error.to_string())?;
+                let (restored, negotiated) =
+                    playback.negotiate_profiled_native_route(route.clone())?;
                 if route.settings.device_id.as_deref()
                     != Some(negotiated.config().device_id.as_str())
                 {
                     return Err("The selected audio output changed. Connect it again.".into());
                 }
-                Ok((route.clone(), negotiated))
+                Ok((restored, negotiated))
             }
             #[cfg(any(
                 target_os = "linux",
@@ -114,7 +114,7 @@ impl Playback {
             .mapped_output
             .as_ref()
             .ok_or("Connect an audio output before launching Session clips from a controller.")?
-            .negotiate()?;
+            .negotiate(self)?;
         self.prepare_open(
             ctx,
             session,

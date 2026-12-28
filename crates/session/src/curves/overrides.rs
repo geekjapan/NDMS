@@ -11,7 +11,7 @@ use super::{ParameterId, automation_owner};
 use crate::{
     AutomationBreakpoint, AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command,
     DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot, Stamp, TrackId,
-    identity::items,
+    identity::{Identities, items},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -39,15 +39,23 @@ impl ManualTarget {
     }
 
     pub(crate) fn locate(self, snapshot: &Snapshot) -> Option<(Option<usize>, usize)> {
+        self.locate_in(snapshot.document.manifest(), &snapshot.ids)
+    }
+
+    pub(crate) fn locate_in(
+        self,
+        manifest: &Value,
+        ids: &Identities,
+    ) -> Option<(Option<usize>, usize)> {
         let mut parameter_id = None;
         let (track, target, device, parameter) = match self {
-            Self::Volume(track) => (Some(snapshot.ids.track_index(track)?), 0, -1, -1),
-            Self::Pan(track) => (Some(snapshot.ids.track_index(track)?), 1, -1, -1),
+            Self::Volume(track) => (Some(ids.track_index(track)?), 0, -1, -1),
+            Self::Pan(track) => (Some(ids.track_index(track)?), 1, -1, -1),
             Self::MasterPan => (None, 1, -1, -1),
             Self::Tempo => (None, 6, -1, -1),
             Self::HostedParameter(device, plugin, parameter) => {
-                let pos = snapshot.ids.device_position(device)?;
-                let node = crate::device::node(snapshot.document.manifest(), pos);
+                let pos = ids.device_position(device)?;
+                let node = crate::device::node(manifest, pos);
                 if crate::hosted::id(node).ok()?? != plugin {
                     return None;
                 }
@@ -60,12 +68,12 @@ impl ManualTarget {
                 (Some(pos.track), 3, index, -1)
             }
             Self::Parameter(device, parameter) => {
-                let pos = snapshot.ids.device_position(device)?;
+                let pos = ids.device_position(device)?;
                 let (target, device) = match pos.kind {
                     DeviceKind::Audio => (2, pos.index as i64),
                     DeviceKind::Midi => (4, pos.index as i64),
                     DeviceKind::Instrument => {
-                        let node = crate::device::node(snapshot.document.manifest(), pos);
+                        let node = crate::device::node(manifest, pos);
                         parameter_id = ndms_instruments::named_automation_parameter(
                             crate::device::code(node, pos.kind).ok()?,
                             parameter,
@@ -77,7 +85,7 @@ impl ManualTarget {
                 (Some(pos.track), target, device, parameter as i64)
             }
         };
-        let owner = automation_owner(snapshot.document.manifest(), track);
+        let owner = automation_owner(manifest, track);
         let mut matching = items(&owner["automation"])
             .iter()
             .enumerate()
@@ -98,6 +106,38 @@ impl ManualTarget {
             && lane["suppressRead"] != true
             && !items(&lane["points"]).is_empty())
         .then_some((track, index))
+    }
+}
+
+impl crate::edit::Candidate<'_> {
+    pub(crate) fn reenable_builtin_automation(
+        &mut self,
+        track: Option<usize>,
+        index: Option<usize>,
+    ) {
+        let owner = automation_owner(&self.manifest, track);
+        let lanes = items(&owner["automation"]);
+        let targets = self.automation_overrides.into_iter().flatten().copied();
+        // An earlier set_tempo in this batch may have taken over the opening tempo curve.
+        self.automation_resumes
+            .extend(
+                targets
+                    .chain(std::iter::once(ManualTarget::Tempo))
+                    .filter(|target| {
+                        let Some((target_track, lane_index)) =
+                            target.locate_in(&self.manifest, &self.ids)
+                        else {
+                            return false;
+                        };
+                        if target_track != track || index.is_some_and(|index| index != lane_index) {
+                            return false;
+                        }
+                        let lane = &lanes[lane_index];
+                        !AutomationLaneKey::concealed(lane)
+                            && AutomationLaneKey::from_lane(lane)
+                                .is_some_and(|key| key.owner_range(owner, track.is_none()).is_ok())
+                    }),
+            );
     }
 }
 
@@ -131,6 +171,9 @@ impl ProjectSession {
 
     /// Commit an already validated manual tempo edit after its owner rechecks approval.
     pub fn commit_tempo_preview(&mut self, preview: EditPreview) -> Result<Stamp, SessionError> {
+        if preview.automation_resumes.contains(&ManualTarget::Tempo) {
+            return self.commit_preview(preview);
+        }
         self.apply_with_overrides(
             preview.stamp,
             std::iter::once(ManualTarget::Tempo),
@@ -149,6 +192,7 @@ impl ProjectSession {
         let continuing = previous == Some(before) && self.last_controller_edit == previous;
         let records_history = preview.record_history
             && !std::sync::Arc::ptr_eq(&preview.snapshot.document, &self.current.document);
+        let tempo = tempo && !preview.automation_resumes.contains(&ManualTarget::Tempo);
         let commit = |session: &mut Self| session.commit_preview_with_history(preview, continuing);
         let stamp = if tempo {
             self.apply_with_overrides(before, std::iter::once(ManualTarget::Tempo), commit)?

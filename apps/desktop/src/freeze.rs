@@ -10,9 +10,12 @@ use std::sync::{
 
 use eframe::egui::{self, Context};
 use ndms_export::{ExportError, freeze_track_with_progress};
-use ndms_project::{MAX_STATE_BYTES, ProjectDocument};
+use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument};
 use ndms_racks::{RackKind, RackState};
-use ndms_session::{Command, CommandSnapshot, EditPreview, Stamp, TrackId};
+use ndms_session::{
+    Command, CommandSnapshot, EditPreview, ProjectSession, Stamp, TrackId, live_freeze,
+};
+use ndms_transport::TempoMap;
 use serde_json::Value;
 
 use crate::{
@@ -23,6 +26,12 @@ use crate::{
 pub(crate) enum Edit {
     Freeze,
     Unfreeze,
+    LiveFreeze,
+    Unlink,
+    BeginSource,
+    Done,
+    Discard,
+    Flatten,
 }
 
 impl Edit {
@@ -42,6 +51,24 @@ impl Edit {
         .then_some(Self::Freeze)
     }
 
+    pub(crate) fn entries(session: &ProjectSession, track: TrackId) -> &'static [Self] {
+        if let Some(link) = session.live_freeze_link(track) {
+            return if link.editing {
+                &[Self::Unlink, Self::Done, Self::Discard, Self::Flatten]
+            } else {
+                &[Self::Unlink, Self::BeginSource, Self::Flatten]
+            };
+        }
+        let Some(index) = session.track_index(track) else {
+            return &[];
+        };
+        match Self::of(&session.document().manifest()["tracks"][index]) {
+            Some(Self::Freeze) => &[Self::Freeze, Self::LiveFreeze],
+            Some(Self::Unfreeze) => &[Self::Unfreeze, Self::Flatten],
+            _ => &[],
+        }
+    }
+
     pub(crate) fn label(self, count: usize, language: Language) -> String {
         match (self, count) {
             (Self::Freeze, 1) => language.text("Freeze track").into(),
@@ -52,6 +79,33 @@ impl Edit {
             (Self::Unfreeze, _) => language
                 .text("Unfreeze {count} tracks")
                 .replace("{count}", &count.to_string()),
+            (Self::LiveFreeze | Self::Unlink, _) => language.text("Live freeze").into(),
+            (Self::BeginSource, _) => language.text("Edit source").into(),
+            (Self::Done, _) => language.text("Done (re-freeze)").into(),
+            (Self::Discard, _) => language.text("Discard").into(),
+            (Self::Flatten, _) => language.text("Flatten").into(),
+        }
+    }
+    pub(crate) fn control(
+        self,
+        ui: &mut egui::Ui,
+        count: usize,
+        language: Language,
+        blocked: Option<&'static str>,
+    ) -> egui::Response {
+        let label = self.label(count, language);
+        let response = if matches!(self, Self::LiveFreeze | Self::Unlink) {
+            ui.add_enabled(
+                blocked.is_none(),
+                egui::Checkbox::new(&mut (self == Self::Unlink), label),
+            )
+        } else {
+            ui.add_enabled(blocked.is_none(), egui::Button::new(label))
+        };
+        if let Some(reason) = blocked {
+            response.on_disabled_hover_text(language.text(reason))
+        } else {
+            response
         }
     }
 }
@@ -60,14 +114,45 @@ impl Edit {
 pub(crate) struct Availability {
     pub(crate) edit_block: Option<&'static str>,
     pub(crate) capture_block: Option<&'static str>,
+    changing_playback: bool,
 }
 
 impl Availability {
     pub(crate) fn blocked(self, edit: Edit) -> Option<&'static str> {
         match edit {
-            Edit::Freeze => self.edit_block.or(self.capture_block),
-            Edit::Unfreeze => self.edit_block,
+            Edit::Freeze | Edit::LiveFreeze | Edit::Done => self.edit_block.or(self.capture_block),
+            Edit::Flatten if self.changing_playback => self
+                .edit_block
+                .or(Some("Stop playback before flattening a track.")),
+            _ => self.edit_block,
         }
+    }
+
+    pub(crate) fn blocked_for(
+        self,
+        edit: Edit,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&'static str> {
+        self.blocked(edit).or_else(|| {
+            if !matches!(
+                edit,
+                Edit::LiveFreeze | Edit::BeginSource | Edit::Done | Edit::Flatten
+            ) {
+                return None;
+            }
+            let manifest = session.document().manifest();
+            let blocked = |id| {
+                session
+                    .track_index(id)
+                    .and_then(|index| live_freeze::bounce_block(manifest, index))
+            };
+            if let Some(link) = session.live_freeze_link(track) {
+                blocked(link.source).or_else(|| blocked(link.bounce))
+            } else {
+                blocked(track)
+            }
+        })
     }
 }
 
@@ -85,6 +170,7 @@ struct Capture<P> {
     tracks: Vec<(TrackId, usize)>,
     end_frame: u64,
     sample_rate: u32,
+    edit: Edit,
 }
 
 #[derive(Debug)]
@@ -103,6 +189,8 @@ impl From<ExportError> for Failure {
 pub(crate) struct Job {
     stamp: Stamp,
     count: usize,
+    edit: Edit,
+    select_row: Option<usize>,
     pub(crate) transition: Option<Transition>,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
@@ -113,14 +201,19 @@ impl Job {
     fn start(
         ctx: &Context,
         stamp: Stamp,
-        capture: Capture<
-            impl FnOnce(&ProjectDocument) -> Result<HostedPlan, String> + Send + 'static,
-        >,
+        edit: Edit,
+        count: usize,
+        select_row: Option<usize>,
+        render: impl FnOnce(&AtomicBool, &mut dyn FnMut(Progress)) -> Result<EditPreview, Failure>
+        + Send
+        + 'static,
     ) -> std::io::Result<Self> {
         let (sender, result) = mpsc::channel();
         let job = Self {
             stamp,
-            count: capture.tracks.len(),
+            count,
+            edit,
+            select_row,
             transition: None,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(Progress::default())),
@@ -132,7 +225,7 @@ impl Job {
         std::thread::Builder::new()
             .name("ndms-freeze".into())
             .spawn(move || {
-                let result = capture.render(&cancel, |progress| {
+                let result = render(&cancel, &mut |progress| {
                     if let Ok(mut latest) = latest.lock() {
                         *latest = progress;
                     }
@@ -231,6 +324,19 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
                 )
             }?;
             check_cancel(cancel)?;
+            if let Some(mode) = match self.edit {
+                Edit::LiveFreeze => Some(live_freeze::Capture::Start),
+                Edit::Done => Some(live_freeze::Capture::Done),
+                _ => None,
+            } {
+                let asset =
+                    PreparedAudio::stage(frozen.into_audio()?, 2).map_err(ExportError::from)?;
+                check_cancel(cancel)?;
+                return self
+                    .snapshot
+                    .preview_track_bounce(track, mode, asset)
+                    .map_err(Failure::Edit);
+            }
             commands.push(Command::SetTrackFreeze {
                 track,
                 state: Some(frozen.into_state()?),
@@ -313,7 +419,8 @@ impl Desktop {
         } else {
             None
         };
-        let capture_block = if self.playback.playing || self.playback.preparing {
+        let changing_playback = self.playback.playing || self.playback.preparing;
+        let capture_block = if changing_playback {
             Some("Stop playback before freezing tracks.")
         } else if self
             .workspace
@@ -333,6 +440,7 @@ impl Desktop {
         Availability {
             edit_block,
             capture_block,
+            changing_playback,
         }
     }
 
@@ -356,45 +464,130 @@ impl Desktop {
             self.status(tr("The project changed before the freeze edit."));
             return;
         }
-        let rows = &workspace.session.document().manifest()["tracks"];
-        let target_rows: Option<Vec<_>> = tracks
-            .into_iter()
-            .map(|track| {
-                let row = workspace.session.track_index(track)?;
-                (Edit::of(&rows[row]) == Some(edit)).then_some((track, row))
-            })
-            .collect();
-        let Some(tracks) = target_rows.filter(|tracks| !tracks.is_empty()) else {
+        let single = tracks.first().copied().filter(|_| tracks.len() == 1);
+        if tracks.is_empty()
+            || (!matches!(edit, Edit::Freeze | Edit::Unfreeze) && single.is_none())
+            || !tracks
+                .iter()
+                .all(|&track| Edit::entries(&workspace.session, track).contains(&edit))
+        {
             self.status(tr("The selected tracks cannot change freeze state."));
             return;
-        };
+        }
+        if let Some(reason) = single.and_then(|track| {
+            self.freeze_availability()
+                .blocked_for(edit, &workspace.session, track)
+        }) {
+            self.status(tr(reason));
+            return;
+        }
+        if edit == Edit::Flatten {
+            self.modal = Some(crate::Modal::FlattenTrack(
+                stamp,
+                single.expect("one flatten target"),
+            ));
+            return;
+        }
         if edit == Edit::Unfreeze {
             let commands: Vec<_> = tracks
                 .into_iter()
-                .map(|(track, _)| Command::SetTrackFreeze { track, state: None })
+                .map(|track| Command::SetTrackFreeze { track, state: None })
                 .collect();
-            let workspace = self.workspace.as_mut().expect("workspace checked above");
-            match workspace.session.apply(stamp, &commands) {
-                Ok(_) => {
-                    self.revision_changed(ctx);
-                    self.status(tr("Tracks unfrozen"));
-                }
-                Err(error) => self.error(tr("Could not unfreeze tracks"), error),
-            }
+            self.apply_freeze_edit(ctx, stamp, &commands, None, "Tracks unfrozen");
             return;
         }
+        if let Some((link_edit, status)) = match edit {
+            Edit::Unlink => Some((live_freeze::Edit::Unlink, "Track unfrozen")),
+            Edit::BeginSource => Some((live_freeze::Edit::Begin, "Editing the live freeze source")),
+            Edit::Discard => Some((live_freeze::Edit::Discard, "Restored the previous bounce")),
+            _ => None,
+        } {
+            let track = single.expect("one live freeze target");
+            let source = workspace
+                .session
+                .live_freeze_link(track)
+                .expect("linked target checked")
+                .source;
+            self.apply_freeze_edit(
+                ctx,
+                stamp,
+                &[Command::EditTrackBounce {
+                    track,
+                    edit: link_edit,
+                }],
+                Some(source),
+                status,
+            );
+            return;
+        }
+        let tracks: Vec<_> = tracks
+            .into_iter()
+            .map(|track| {
+                let track = workspace
+                    .session
+                    .live_freeze_link(track)
+                    .map_or(track, |link| link.source);
+                (
+                    track,
+                    workspace.session.track_index(track).expect("track checked"),
+                )
+            })
+            .collect();
         let sample_rate = self
             .playback
             .active_render_sample_rate()
             .unwrap_or(song::EXPORT_RATE);
-        let end_frame = workspace
-            .song
-            .tempo
-            .beat_to_frame(workspace.song.end_beat, sample_rate);
+        let end_beat = if matches!(edit, Edit::LiveFreeze | Edit::Done) {
+            workspace
+                .song
+                .tracks
+                .iter()
+                .filter(|row| {
+                    workspace
+                        .session
+                        .live_freeze_link(row.id)
+                        .is_none_or(|link| link.bounce != row.id)
+                })
+                .flat_map(|row| &row.clips)
+                .map(|clip| clip.end)
+                .fold(0.0, f64::max)
+        } else {
+            workspace.song.end_beat
+        };
+        let clock = &workspace.song.tempo;
+        let mut end_frame = clock.beat_to_frame(end_beat, sample_rate);
+        if end_frame == 0 && edit == Edit::Done {
+            let prior = workspace
+                .session
+                .live_freeze_link(tracks[0].0)
+                .and_then(|link| {
+                    workspace
+                        .song
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == link.bounce)
+                })
+                .and_then(|track| {
+                    track
+                        .clips
+                        .iter()
+                        .map(|clip| clip.end)
+                        .max_by(f64::total_cmp)
+                });
+            if let Some(prior) = prior {
+                end_frame = clock
+                    .beat_to_frame(prior, sample_rate)
+                    .saturating_sub(2 * u64::from(sample_rate))
+                    .max(1);
+            }
+        }
         // PCM alone must fit. FrozenState also checks the encoded tempo and routing metadata.
-        if end_frame.saturating_add(2 * u64::from(sample_rate))
-            >= (MAX_STATE_BYTES / size_of::<[f32; 2]>()) as u64
-        {
+        let limit = if edit == Edit::Freeze {
+            MAX_STATE_BYTES / size_of::<[f32; 2]>()
+        } else {
+            PreparedAudio::MAX_VERIFIED_FRAMES
+        };
+        if end_frame.saturating_add(2 * u64::from(sample_rate)) >= limit as u64 {
             self.status(tr("The arrangement is too long to freeze."));
             return;
         }
@@ -414,8 +607,17 @@ impl Desktop {
                 tracks,
                 end_frame,
                 sample_rate,
+                edit,
             };
-            Job::start(ctx, stamp, capture).map_err(|error| error.to_string())
+            Job::start(
+                ctx,
+                stamp,
+                edit,
+                capture.tracks.len(),
+                None,
+                move |cancel, report| capture.render(cancel, report),
+            )
+            .map_err(|error| error.to_string())
         })();
         match job {
             Ok(job) => {
@@ -424,6 +626,102 @@ impl Desktop {
                 ctx.request_repaint();
             }
             Err(error) => self.error(tr("Could not freeze tracks"), error),
+        }
+    }
+
+    fn apply_freeze_edit(
+        &mut self,
+        ctx: &Context,
+        stamp: Stamp,
+        commands: &[Command],
+        selection: Option<TrackId>,
+        status: &'static str,
+    ) {
+        let workspace = self.workspace.as_mut().expect("workspace checked");
+        let language = self.settings.preview().language;
+        match workspace.session.apply(stamp, commands) {
+            Ok(_) => {
+                if let Some(track) = selection {
+                    workspace.arrangement.select(track);
+                }
+                self.revision_changed(ctx);
+                self.status(language.text(status));
+            }
+            Err(error) => self.error(language.text("Could not change freeze state"), error),
+        }
+    }
+
+    pub(crate) fn confirm_flatten(&mut self, ctx: &Context, stamp: Stamp, track: TrackId) {
+        let language = self.settings.preview().language;
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        if workspace.session.stamp() != stamp
+            || !Edit::entries(&workspace.session, track).contains(&Edit::Flatten)
+        {
+            self.status(language.text("The project changed before the freeze edit."));
+            return;
+        }
+        if let Some(reason) =
+            self.freeze_availability()
+                .blocked_for(Edit::Flatten, &workspace.session, track)
+        {
+            self.status(language.text(reason));
+            return;
+        }
+        if let Some(link) = workspace.session.live_freeze_link(track) {
+            self.apply_freeze_edit(
+                ctx,
+                stamp,
+                &[Command::EditTrackBounce {
+                    track,
+                    edit: live_freeze::Edit::FlattenLink,
+                }],
+                Some(link.bounce),
+                "Track flattened to audio",
+            );
+            return;
+        }
+        let row = workspace.session.track_index(track).expect("track checked");
+        let sample_rate = self
+            .playback
+            .active_render_sample_rate()
+            .unwrap_or(song::EXPORT_RATE);
+        let snapshot = workspace.session.command_snapshot();
+        let document = match workspace.session.playback_document() {
+            Ok(document) => document.into_owned(),
+            Err(error) => {
+                self.error(language.text("Could not flatten track"), error);
+                return;
+            }
+        };
+        let job = Job::start(ctx, stamp, Edit::Flatten, 1, Some(row), move |cancel, _| {
+            check_cancel(cancel)?;
+            let stage = || -> Result<PreparedAudio, ExportError> {
+                let frozen = ndms_engine::freeze_blob::Frozen::read_track(
+                    &document,
+                    row,
+                    sample_rate.into(),
+                )?;
+                let tempo = TempoMap::from_manifest(document.manifest())?;
+                Ok(PreparedAudio::stage(
+                    frozen.flattened_audio(&tempo, sample_rate)?,
+                    2,
+                )?)
+            };
+            let asset = stage()?;
+            check_cancel(cancel)?;
+            snapshot
+                .preview_track_bounce(track, live_freeze::Capture::Flatten, asset)
+                .map_err(Failure::Edit)
+        });
+        match job {
+            Ok(job) => {
+                self.freeze = Some(job);
+                self.status(language.text("Flattening track…"));
+                ctx.request_repaint();
+            }
+            Err(error) => self.error(language.text("Could not flatten track"), error),
         }
     }
 
@@ -461,7 +759,11 @@ impl Desktop {
         {
             self.status(tr("Track freeze cancelled"));
         } else {
-            let error_title = tr("Could not freeze tracks");
+            let error_title = tr(if job.edit == Edit::Flatten {
+                "Could not flatten track"
+            } else {
+                "Could not freeze tracks"
+            });
             match result {
                 Ok(preview) => {
                     let workspace = self
@@ -470,8 +772,19 @@ impl Desktop {
                         .expect("current project stamp checked");
                     match workspace.session.commit_preview(preview) {
                         Ok(_) => {
+                            if let Some(track) = job
+                                .select_row
+                                .and_then(|row| workspace.session.track_id(row))
+                            {
+                                workspace.arrangement.select(track);
+                            }
                             self.revision_changed(ctx);
-                            self.status(tr("Tracks frozen"));
+                            self.status(tr(match job.edit {
+                                Edit::Flatten => "Track flattened to audio",
+                                Edit::LiveFreeze => "Track live frozen",
+                                Edit::Done => "Track re-frozen",
+                                _ => "Tracks frozen",
+                            }));
                         }
                         Err(error) => self.error(error_title, error),
                     }
@@ -500,7 +813,11 @@ impl Desktop {
         if operation_progress::show(
             ctx,
             "track-freeze-progress",
-            tr("Freezing tracks…"),
+            tr(if job.edit == Edit::Flatten {
+                "Flattening track…"
+            } else {
+                "Freezing tracks…"
+            }),
             (
                 if p.total == 0 {
                     tr("Preparing track freeze…")
@@ -525,29 +842,26 @@ pub(crate) fn menu(
     targets: &[TrackId],
     action: &mut Option<(Edit, Vec<TrackId>)>,
 ) {
-    let rows = &session.document().manifest()["tracks"];
-    for edit in [Edit::Freeze, Edit::Unfreeze] {
+    let edits = if let [track] = targets {
+        Edit::entries(session, *track)
+    } else {
+        &[Edit::Freeze, Edit::Unfreeze]
+    };
+    for &edit in edits {
         let tracks: Vec<_> = targets
             .iter()
             .copied()
-            .filter(|&id| {
-                session
-                    .track_index(id)
-                    .is_some_and(|row| Edit::of(&rows[row]) == Some(edit))
-            })
+            .filter(|&track| Edit::entries(session, track).contains(&edit))
             .collect();
         if tracks.is_empty() {
             continue;
         }
-        let blocked = availability.blocked(edit);
-        let mut response = ui.add_enabled(
-            blocked.is_none(),
-            egui::Button::new(edit.label(tracks.len(), language)),
-        );
-        if let Some(reason) = blocked {
-            response = response.on_disabled_hover_text(language.text(reason));
-        }
-        if response.clicked() {
+        let blocked = if let [track] = tracks.as_slice() {
+            availability.blocked_for(edit, session, *track)
+        } else {
+            availability.blocked(edit)
+        };
+        if edit.control(ui, tracks.len(), language, blocked).clicked() {
             *action = Some((edit, tracks));
             ui.close();
         }

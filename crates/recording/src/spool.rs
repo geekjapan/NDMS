@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, SlotCapture};
+use ndms_session::ParameterCheckpoint;
 use rtrb::Consumer;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,6 +18,8 @@ use crate::{CaptureStats, RecordingConfig, RecordingError};
 const AUDIO_BYTES: usize = 16;
 pub(crate) const MAX_TAKES: usize = 4096;
 const MAX_EVENTS: usize = 1_048_576;
+const PARAMETER_CHECKPOINT: &str = "parameters.json";
+const MAX_PARAMETER_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct AudioFrame {
     pub frame: u64,
@@ -386,6 +389,8 @@ pub struct Recording {
     pub(crate) config: RecordingConfig,
     pub(crate) manual_bpm: Option<f64>,
     pub(crate) events: Vec<Event>,
+    pub(crate) parameters: Option<ParameterCheckpoint>,
+    parameter_recovery_issue: Option<String>,
     directory: PathBuf,
     pub(crate) assets: PathBuf,
     pub(crate) takes: Vec<Take>,
@@ -420,6 +425,10 @@ impl Recording {
     pub fn stats(&self) -> CaptureStats {
         self.stats
     }
+    pub fn parameter_recovery_issue(&self) -> Option<&str> {
+        self.parameter_recovery_issue.as_deref()
+    }
+
     pub fn interrupted(&self) -> bool {
         self.interrupted
     }
@@ -435,6 +444,9 @@ impl Recording {
     /// Discards the most recent pass from this candidate, retaining recovery files.
     pub fn discard_latest_take(&mut self) -> bool {
         let removed = self.takes.pop().is_some();
+        if removed && let Some(parameters) = &mut self.parameters {
+            parameters.discard(self.takes.len());
+        }
         self.selected = self.selected.min(self.takes.len().saturating_sub(1));
         removed
     }
@@ -618,6 +630,35 @@ pub fn recover(directory: &Path) -> Result<Recording, RecordingError> {
     recover_locked(&directory, stop)
 }
 
+pub(crate) fn write_parameter_checkpoint(
+    directory: &Path,
+    parameters: &ParameterCheckpoint,
+) -> Result<(), RecordingError> {
+    let path = directory.join(PARAMETER_CHECKPOINT);
+    let bytes = serde_json::to_vec(parameters).map_err(|source| RecordingError::Journal {
+        path: path.clone(),
+        source,
+    })?;
+    if bytes.len() as u64 > MAX_PARAMETER_CHECKPOINT_BYTES {
+        return Err(RecordingError::Data("automation checkpoint too large"));
+    }
+    atomic_bytes(&path, &bytes, false)
+}
+
+fn read_parameter_checkpoint(
+    directory: &Path,
+) -> Result<Option<ParameterCheckpoint>, RecordingError> {
+    let path = directory.join(PARAMETER_CHECKPOINT);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(info) if info.is_file() && info.len() <= MAX_PARAMETER_CHECKPOINT_BYTES => {
+            read_json(&path).map(Some)
+        }
+        Ok(_) => Err(RecordingError::Data("invalid automation checkpoint file")),
+        Err(source) => Err(RecordingError::Io { path, source }),
+    }
+}
+
 fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, RecordingError> {
     let JournalConfig {
         capture: mut config,
@@ -625,6 +666,17 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     } = read_json(&directory.join("config.json"))?;
     config.validate()?;
     validate_manual_bpm(manual_bpm)?;
+    let (parameters, parameter_recovery_issue) = if config.session_slots {
+        (None, None)
+    } else {
+        match read_parameter_checkpoint(directory) {
+            Ok(parameters) => (parameters, None),
+            Err(error) => (
+                None,
+                Some(format!("Automation could not be recovered. {error}")),
+            ),
+        }
+    };
     let stats = stop.map_or(CaptureStats::default(), |stop| stop.stats);
     if stats.dropped_midi_events > 0 || stats.dropped_session_events > 0 {
         return Err(RecordingError::EventLoss(stats));
@@ -710,6 +762,9 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     events.retain(|event| event.frame() < end);
     if begin == end
         || config.audio.is_empty()
+            && parameters
+                .as_ref()
+                .is_none_or(ParameterCheckpoint::is_empty)
             && !events.iter().any(|event| match event {
                 Event::Midi { frame, .. } => *frame >= begin,
                 Event::Tempo { frame, initial, .. } => {
@@ -723,6 +778,8 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             config,
             manual_bpm,
             events,
+            parameters,
+            parameter_recovery_issue,
             directory: directory.to_owned(),
             assets: directory.to_owned(),
             takes: Vec::new(),
@@ -793,6 +850,8 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         config,
         manual_bpm,
         events,
+        parameters,
+        parameter_recovery_issue,
         directory: directory.to_owned(),
         assets,
         takes,
@@ -1000,11 +1059,15 @@ fn atomic_json(path: &Path, value: &impl Serialize, replace: bool) -> Result<(),
         path: path.to_owned(),
         source,
     })?;
+    atomic_bytes(path, &bytes, replace)
+}
+
+fn atomic_bytes(path: &Path, bytes: &[u8], replace: bool) -> Result<(), RecordingError> {
     let mut file = at(
         path,
         tempfile::NamedTempFile::new_in(path.parent().expect("journal file has a directory")),
     )?;
-    at(path, file.write_all(&bytes))?;
+    at(path, file.write_all(bytes))?;
     at(path, file.as_file().sync_all())?;
     let persisted = if replace {
         file.persist(path)

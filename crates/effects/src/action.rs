@@ -111,6 +111,7 @@ pub(crate) fn effect_filter(effect: &str) -> Option<fn(u32, i32) -> bool> {
         "delay" | "reverb" | "auto-filter" | "chorus" | "flanger" | "phaser" | "beat-repeat" => {
             |id, _| id <= 1
         }
+        "shutter" => |id, index| matches!((id, index), (0, 0) | (1, 0..=2)),
         "auto-shift" => |id, index| id == 0 || (id == 1 && matches!(index, 1 | 2)),
         _ => return None,
     })

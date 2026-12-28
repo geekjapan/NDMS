@@ -16,13 +16,20 @@ use serde::{Deserialize, Serialize};
 
 use super::Language;
 
-const FORMATS: [BinaryFormat; 2] = [BinaryFormat::Vst3, BinaryFormat::Vst2];
+const FORMAT_COUNT: usize = if cfg!(target_os = "macos") { 3 } else { 2 };
+const FORMATS: [BinaryFormat; FORMAT_COUNT] = [
+    BinaryFormat::Vst3,
+    BinaryFormat::Vst2,
+    #[cfg(target_os = "macos")]
+    BinaryFormat::Au,
+];
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Paths {
     vst3: Option<Vec<PathBuf>>,
     vst2: Option<Vec<PathBuf>>,
+    au: Option<Vec<PathBuf>>,
 }
 
 impl Paths {
@@ -30,6 +37,7 @@ impl Paths {
         match format {
             BinaryFormat::Vst3 => &mut self.vst3,
             BinaryFormat::Vst2 => &mut self.vst2,
+            BinaryFormat::Au => &mut self.au,
         }
     }
 }
@@ -38,6 +46,7 @@ fn label(format: BinaryFormat) -> &'static str {
     match format {
         BinaryFormat::Vst3 => "VST3",
         BinaryFormat::Vst2 => "VST2",
+        BinaryFormat::Au => "AU",
     }
 }
 
@@ -57,6 +66,7 @@ fn defaults(format: BinaryFormat) -> Vec<PathBuf> {
             let relative = match format {
                 BinaryFormat::Vst3 => "Library/Audio/Plug-Ins/VST3",
                 BinaryFormat::Vst2 => "Library/Audio/Plug-Ins/VST",
+                BinaryFormat::Au => "Library/Audio/Plug-Ins/Components",
             };
             add(home(), relative);
             add(Some("/".into()), relative);
@@ -75,6 +85,7 @@ fn defaults(format: BinaryFormat) -> Vec<PathBuf> {
             let folder = match format {
                 BinaryFormat::Vst3 => "vst3",
                 BinaryFormat::Vst2 => "vst",
+                BinaryFormat::Au => return paths,
             };
             add(home(), &format!(".{folder}"));
             add(Some("/usr/local/lib".into()), folder);
@@ -101,6 +112,11 @@ fn restore(paths: &mut Vec<PathBuf>, defaults: &[PathBuf]) {
 
 fn candidate(format: BinaryFormat, path: &Path, kind: fs::FileType) -> bool {
     match format {
+        BinaryFormat::Au => {
+            cfg!(target_os = "macos")
+                && kind.is_dir()
+                && path.extension().is_some_and(|ext| ext == "component")
+        }
         BinaryFormat::Vst3 => kind.is_dir() && path.extension().is_some_and(|ext| ext == "vst3"),
         BinaryFormat::Vst2 => {
             let extension = match std::env::consts::OS {
@@ -108,17 +124,20 @@ fn candidate(format: BinaryFormat, path: &Path, kind: fs::FileType) -> bool {
                 "windows" => "dll",
                 _ => "so",
             };
-            kind.is_file() && path.extension().is_some_and(|ext| ext == extension)
+            (kind.is_file() && path.extension().is_some_and(|ext| ext == extension))
+                || (cfg!(target_os = "macos")
+                    && kind.is_dir()
+                    && path.extension().is_some_and(|ext| ext == "vst"))
         }
     }
 }
 
 struct Results {
-    candidates: [BTreeSet<PathBuf>; 2],
+    candidates: [BTreeSet<PathBuf>; FORMAT_COUNT],
     incomplete: bool,
 }
 
-fn discover(roots: [Vec<PathBuf>; 2]) -> Results {
+fn discover(roots: [Vec<PathBuf>; FORMAT_COUNT]) -> Results {
     let mut results = Results {
         candidates: Default::default(),
         incomplete: false,
@@ -162,7 +181,11 @@ fn discover(roots: [Vec<PathBuf>; 2]) -> Results {
                 };
                 if candidate(format, &path, kind) {
                     found.insert(path);
-                } else if kind.is_dir() && path.extension().is_none_or(|ext| ext != "vst3") {
+                } else if kind.is_dir()
+                    && path
+                        .extension()
+                        .is_none_or(|ext| ext != "vst3" && ext != "vst" && ext != "component")
+                {
                     pending.push((path, depth + 1));
                 }
             }
@@ -404,11 +427,33 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&bundle, nested.join("alias.vst3")).unwrap();
 
-        let results = discover([vec![root.clone(), nested], vec![root]]);
+        #[cfg(target_os = "macos")]
+        let (vst_bundle, au_bundle) = {
+            let vst_bundle = nested.join("Instrument.vst");
+            let au_bundle = nested.join("Instrument.component");
+            fs::create_dir(&vst_bundle).unwrap();
+            fs::create_dir(&au_bundle).unwrap();
+            (vst_bundle, au_bundle)
+        };
+        let results = discover([
+            vec![root.clone(), nested],
+            vec![root.clone()],
+            #[cfg(target_os = "macos")]
+            vec![root],
+        ]);
         assert!(!results.incomplete);
         assert_eq!(
             results.candidates,
-            [BTreeSet::from([bundle]), BTreeSet::from([binary])]
+            [
+                BTreeSet::from([bundle]),
+                BTreeSet::from([
+                    binary,
+                    #[cfg(target_os = "macos")]
+                    vst_bundle,
+                ]),
+                #[cfg(target_os = "macos")]
+                BTreeSet::from([au_bundle]),
+            ]
         );
     }
 }

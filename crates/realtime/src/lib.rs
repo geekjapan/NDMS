@@ -923,6 +923,11 @@ impl Control {
         true
     }
 
+    /// Set the device click destination and gain on the next callback, including after graph replacement.
+    pub fn set_click_output(&mut self, destination: ndms_engine::ClickDestination, gain: f32) {
+        self.click.set_output(destination, gain);
+    }
+
     pub fn click_preview_requested(&self) -> bool {
         self.click.requested()
     }
@@ -1798,6 +1803,7 @@ impl AudioEndpoint {
         if let Some(graph) = &mut self.active {
             graph.previews.apply(&mut graph.renderer);
             self.click.apply_sounds(&mut graph.renderer);
+            self.click.apply_output(&mut graph.renderer);
         }
         let intent = self.shared.intent.read().map(Intent::from_words);
         let Some(intent) = intent else { return };
@@ -1956,7 +1962,7 @@ impl AudioEndpoint {
                 let (prefix, tail) = cue.split_at_mut(prefix_len);
                 (Some(prefix), Some(tail))
             });
-            let click_output = boundary.map(|_| graph.renderer.click_output());
+            let click_output = boundary.map(|_| self.click.output(&graph.renderer));
             let mix_cue = if click_output.is_none() {
                 cue_prefix.as_deref_mut()
             } else {

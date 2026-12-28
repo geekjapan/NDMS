@@ -10,9 +10,12 @@ mod folders;
 #[cfg(test)]
 mod import_progress_tests;
 mod library;
+mod modular;
 mod navigation;
 mod presets;
 mod projects;
+#[cfg(test)]
+mod rail_tests;
 #[cfg(test)]
 mod result_tests;
 mod results;
@@ -21,6 +24,7 @@ mod sample_player;
 mod tags;
 mod track;
 
+pub(crate) use modular::Insert as ModularInsert;
 pub(crate) use track::Controls as TrackInspectorControls;
 
 use std::collections::BTreeMap;
@@ -168,7 +172,7 @@ enum Request {
     ChooseProjectsFolder,
     Refresh,
     StopAudition,
-    DeviceAudition(u64, audition::DevicePreview),
+    DeviceAudition(u64, audition::Plan),
     SavedDevice(devices::SavedAction),
     Folder(folders::Action),
     RevealFile(PathBuf),
@@ -202,6 +206,16 @@ enum Tab {
     AudioEffects,
     MidiEffects,
     TrackInspector,
+    Modular,
+    Map,
+    History,
+}
+
+#[derive(Default)]
+pub(crate) struct Controls<'a> {
+    pub(crate) inspector: Option<TrackInspectorControls<'a>>,
+    pub(crate) monitor: Option<&'a mut crate::midi_monitor::Monitor>,
+    pub(crate) history: crate::workspace_ui::history::DockControls,
 }
 
 #[derive(Clone)]
@@ -251,7 +265,13 @@ impl OriginPaths {
 pub(crate) struct BrowserState {
     pub(crate) side: crate::workspace_ui::dock::BrowserSide,
     tab: Tab,
+    other_tab: Option<Tab>,
+    in_modular: bool,
+    tool_bounds: Option<egui::Rect>,
+    pub(crate) modular: modular::Browser,
+    pub(crate) history: crate::workspace_ui::history::Docked,
     audition: Option<Audition>,
+    preset_preview: audition::Panel,
     sample_player: sample_player::Player,
     state_root: Option<PathBuf>,
     ephemeral: Option<tempfile::TempDir>,
@@ -495,6 +515,9 @@ impl BrowserState {
         self.files.focus_list = true;
         self.stop_audition();
         self.tag_input.clear();
+        if supported(&path) && self.in_approved_folder(&path) {
+            self.preset_preview.sample = Some(path.clone());
+        }
         self.selected = Some(path);
         self.reload_sample(false);
         Ok(())
@@ -629,18 +652,72 @@ impl BrowserState {
         self.reload_sample(false);
         self.notice = None;
         self.presets.reset();
+        self.preset_preview.reset_selection();
         self.factory_kits = Default::default();
         self.devices.clear_notice();
     }
 
+    pub(crate) fn reveal_manual_tab(&mut self, anchor: &str) -> bool {
+        let tab = match anchor {
+            "ui:browser.tab.instruments" => Tab::Instruments,
+            "ui:browser.tab.audio-effects" => Tab::AudioEffects,
+            "ui:browser.tab.midi-effects" => Tab::MidiEffects,
+            "ui:browser.tab.files" => Tab::Files,
+            "ui:browser.tab.presets" => Tab::Presets,
+            "ui:browser.tab.projects" => Tab::Projects,
+            "ui:browser.tab.history" => Tab::History,
+            "ui:browser.tab.midi-map" => Tab::Map,
+            "ui:browser.tab.modular" => {
+                self.set_modular_context(true);
+                Tab::Modular
+            }
+            "ui:browser.tab.track" => Tab::TrackInspector,
+            _ => return false,
+        };
+        self.select_tab(tab);
+        true
+    }
+
+    pub(crate) fn set_modular_context(&mut self, in_modular: bool) {
+        if self.in_modular != in_modular {
+            self.in_modular = in_modular;
+            let default = if in_modular {
+                Tab::Modular
+            } else {
+                Tab::default()
+            };
+            let tab = self.other_tab.replace(self.tab).unwrap_or(default);
+            self.select_tab(tab);
+        }
+    }
+
+    pub(crate) fn tool_has_focus(&self, ctx: &Context) -> bool {
+        self.tool_bounds
+            .zip(
+                ctx.memory(|memory| memory.focused())
+                    .and_then(|id| ctx.read_response(id)),
+            )
+            .is_some_and(|(bounds, response)| {
+                response.enabled()
+                    && response.sense.senses_click()
+                    && bounds.contains_rect(response.rect)
+            })
+    }
+
     fn select_tab(&mut self, tab: Tab) {
         if self.tab != tab {
+            self.tool_bounds = None;
             match self.tab {
                 Tab::Files => self.stop_sample_player(),
-                Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => {
-                    self.dismiss_device_audition()
+                Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects | Tab::Presets => {
+                    self.dismiss_device_audition();
+                    self.preset_preview.reset_selection();
                 }
+                Tab::History => self.history.invalidate(),
                 _ => {}
+            }
+            if tab == Tab::Projects {
+                self.projects.refresh();
             }
             self.tab = tab;
         }
@@ -661,10 +738,13 @@ impl BrowserState {
 
     pub(crate) fn stop_audition(&mut self) {
         self.stop_sample_player();
-        if self.audition.take().is_some() {
+        if let Some(task) = self.audition.take() {
+            if let Some(ready) = task.replay() {
+                self.preset_preview.remember(ready);
+            }
             self.notice = None;
         }
-        self.presets.audition = None;
+        self.preset_preview.retire();
         self.requests
             .retain(|request| !matches!(request, Request::DeviceAudition(..)));
     }
@@ -708,20 +788,20 @@ impl BrowserState {
         target: BrowserTarget<'_>,
         start_beat: f64,
     ) -> Vec<Command> {
-        self.show_with_inspector(ui, target, start_beat, None)
+        self.show_with_controls(ui, target, start_beat, Controls::default())
     }
 
-    pub(crate) fn show_with_inspector(
+    pub(crate) fn show_with_controls(
         &mut self,
         ui: &mut Ui,
         target: BrowserTarget<'_>,
         start_beat: f64,
-        inspector: Option<TrackInspectorControls<'_>>,
+        controls: Controls<'_>,
     ) -> Vec<Command> {
         let session = target.session;
+        self.sync_preset_preview_generation(session.stamp().generation);
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
-        let previous_tab = self.tab == Tab::Projects;
         let scope = theme::panel(theme::PANEL, 10, 9).show(ui, |ui| {
             if ui.available_height().is_finite() {
                 ui.set_min_height(ui.available_height());
@@ -737,22 +817,38 @@ impl BrowserState {
                 self.show_rail(ui, right);
                 ui.vertical(|ui| {
                     ui.set_min_width(ui.available_width());
-                    if self.audition.is_some() {
-                        let stop = ui.add(theme::quiet_button("Stop preview"));
-                        if crate::workspace_ui::project_focus(ui, stop).clicked() {
-                            self.requests.push(Request::StopAudition);
-                        }
-                    }
+                    let generation = session.stamp().generation;
+                    let preview_tab = matches!(
+                        self.tab,
+                        Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects | Tab::Presets
+                    );
+                    let mut preview_rows =
+                        audition::rows::Rows::new(self.preset_preview.scroll.take());
+                    let (source_changed, playing) = if preview_tab
+                        && (self.preset_preview.current.is_some() || self.audition.is_some())
+                    {
+                        egui::TopBottomPanel::bottom(ui.id().with("browser-preset-preview"))
+                            .resizable(false)
+                            .frame(egui::Frame::NONE)
+                            .show_inside(ui, |ui| {
+                                self.show_preset_preview(ui, generation, target.blocked)
+                            })
+                            .inner
+                    } else {
+                        (false, false)
+                    };
                     if let Some(error) = &self.settings_error {
                         ui.label(theme::secondary(error).color(theme::WARNING));
                     }
-                    if let Some(notice) = &self.notice {
+                    if self.audition.is_none()
+                        && let Some(notice) = &self.notice
+                    {
                         match notice {
                             Ok(status) => ui.label(theme::secondary(status).color(theme::MUTED)),
                             Err(error) => ui.label(theme::secondary(error).color(theme::DANGER)),
                         };
                     }
-                    match self.tab {
+                    let show_tab = |ui: &mut Ui| match self.tab {
                         Tab::Files => {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.spacing_mut().interact_size.y = 20.0;
@@ -764,49 +860,66 @@ impl BrowserState {
                                 session,
                                 selected_track,
                                 &mut self.preferences.presets,
+                                &mut preview_rows,
                             );
                         }
                         Tab::Projects => {
-                            if !previous_tab {
-                                self.projects.refresh();
-                            }
                             self.show_projects(ui, session.document().root());
                         }
                         Tab::Settings => self.show_settings(ui),
                         Tab::TrackInspector => {
-                            commands = self.track_inspector.show(ui, &target, inspector)
+                            commands = self.track_inspector.show(ui, &target, controls.inspector)
                         }
+                        Tab::Modular => self.modular.show(ui, &target),
+                        Tab::Map => {
+                            if let Some(monitor) = controls.monitor {
+                                monitor.show_mappings(ui, session, selected_track);
+                            }
+                        }
+                        Tab::History => self.history.show(ui, session, controls.history),
                         Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => {
                             let stage = match self.tab {
                                 Tab::Instruments => DeviceKind::Instrument,
                                 Tab::AudioEffects => DeviceKind::Audio,
                                 _ => DeviceKind::Midi,
                             };
-                            let (changed, edits, preview, saved) = self.devices.show(
+                            let (changed, edits, saved) = self.devices.show(
                                 ui,
                                 stage,
                                 &target,
                                 &mut self.preferences.devices,
                                 &self.saved_devices,
+                                &mut preview_rows,
                             );
                             if let Some(saved) = saved {
                                 self.requests.push(Request::SavedDevice(saved));
                             }
                             self.dirty |= changed;
-                            if !edits.is_empty() {
-                                self.dismiss_device_audition();
-                            } else if let Some(preview) = preview {
-                                self.requests.push(Request::DeviceAudition(
-                                    session.stamp().generation,
-                                    preview,
-                                ));
-                            }
                             commands = edits;
                         }
+                    };
+                    if preview_tab {
+                        let id = ui.make_persistent_id("browser-preview-result-rows");
+                        ui.scope_builder(egui::UiBuilder::new().id(id), show_tab);
+                    } else {
+                        show_tab(ui);
+                    }
+                    if preview_tab && !target.blocked && commands.is_empty() {
+                        self.select_preview_row(
+                            ui,
+                            preview_rows,
+                            generation,
+                            source_changed && playing,
+                        );
+                    } else if preview_tab {
+                        self.dismiss_device_audition();
+                        self.preset_preview.reset_selection();
                     }
                 });
             });
         });
+        self.tool_bounds = matches!(self.tab, Tab::Map | Tab::History)
+            .then(|| scope.response.rect.intersect(ui.clip_rect()));
         if matches!(self.tab, Tab::Files | Tab::Settings)
             && ui.input(|input| {
                 input
@@ -865,13 +978,19 @@ impl BrowserState {
                             (Tab::Instruments, "Inst", "Instruments"),
                             (Tab::AudioEffects, "FX", "Audio Effects"),
                             (Tab::MidiEffects, "MIDI", "MIDI Effects"),
+                            (Tab::Modular, "Nodes", "Modular"),
                             (Tab::Files, "Files", "Files"),
                             (Tab::Presets, "Presets", "Presets"),
                             (Tab::Projects, "Projects", "Projects"),
+                            (Tab::Map, "Map", "Map"),
+                            (Tab::History, "History", "History"),
                             (Tab::Settings, "Settings", "Settings"),
                             (Tab::TrackInspector, "Track", "Track inspector"),
                         ] {
-                            if tab == Tab::Files {
+                            if tab == Tab::Modular && !self.in_modular {
+                                continue;
+                            }
+                            if matches!(tab, Tab::Files | Tab::Map | Tab::TrackInspector) {
                                 ui.separator();
                             }
                             let active = self.tab == tab;
@@ -892,6 +1011,20 @@ impl BrowserState {
                                     name,
                                 )
                             });
+                            let anchor = match tab {
+                                Tab::Instruments => "ui:browser.tab.instruments",
+                                Tab::AudioEffects => "ui:browser.tab.audio-effects",
+                                Tab::MidiEffects => "ui:browser.tab.midi-effects",
+                                Tab::Files => "ui:browser.tab.files",
+                                Tab::Presets => "ui:browser.tab.presets",
+                                Tab::Projects => "ui:browser.tab.projects",
+                                Tab::History => "ui:browser.tab.history",
+                                Tab::Map => "ui:browser.tab.midi-map",
+                                Tab::Modular => "ui:browser.tab.modular",
+                                Tab::TrackInspector => "ui:browser.tab.track",
+                                Tab::Settings => "ui:browser.settings",
+                            };
+                            crate::connections::assistant_manual::outline(ui, &response, anchor);
                             if active {
                                 let x = if right {
                                     response.rect.left() + 1.0
@@ -1413,6 +1546,12 @@ impl BrowserState {
         if self.selected != selected {
             self.tag_input.clear();
             self.stop_audition();
+            if let Some(path) = &selected
+                && supported(path)
+                && self.in_approved_folder(path)
+            {
+                self.preset_preview.sample = Some(path.clone());
+            }
             self.selected = selected;
             self.reload_sample(self.preferences.sample_player.auto);
         }
@@ -1807,6 +1946,185 @@ impl BrowserState {
         }
     }
 
+    fn show_preset_preview(&mut self, ui: &mut Ui, generation: u64, blocked: bool) -> (bool, bool) {
+        let row_focused = self
+            .preset_preview
+            .selected
+            .is_some_and(|row| ui.memory(|memory| memory.has_focus(row)));
+        let space = row_focused
+            && !blocked
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        let current = self
+            .preset_preview
+            .current
+            .as_ref()
+            .and_then(|item| item.as_ref().ok());
+        let playing = self.audition.is_some();
+        let preferences = &mut self.preferences.preset_preview;
+        let mut source_changed = false;
+        let sample_name = current
+            .filter(|plan| plan.preview.effect_kind().is_some())
+            .and(self.preset_preview.sample.as_ref())
+            .filter(|path| {
+                self.preferences
+                    .roots
+                    .iter()
+                    .chain(&self.pack_roots)
+                    .any(|root| path.starts_with(root))
+            })
+            .and_then(|path| audition::SampleInput::new(path.clone()))
+            .map(|sample| sample.name());
+        ui.horizontal_wrapped(|ui| {
+            let button = ui.add_enabled(
+                !blocked && (playing || current.is_some()),
+                theme::quiet_button(if playing {
+                    "Stop preview"
+                } else {
+                    "Play preview"
+                }),
+            );
+            if crate::workspace_ui::project_focus(ui, button).clicked() || space {
+                if playing {
+                    self.requests.push(Request::StopAudition);
+                } else if let Some(plan) = current {
+                    self.requests
+                        .push(Request::DeviceAudition(generation, plan.clone()));
+                }
+            }
+            let auto = ui.checkbox(&mut preferences.auto, "Auto");
+            auto.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Checkbox,
+                    auto.enabled(),
+                    preferences.auto,
+                    "Auto preview",
+                )
+            });
+            self.dirty |= crate::workspace_ui::project_focus(ui, auto).changed();
+            let view = ui
+                .add(theme::quiet_button(if preferences.spectrum {
+                    "SPEC"
+                } else {
+                    "WAVE"
+                }))
+                .on_hover_text("Switch preview waveform and spectrum");
+            if crate::workspace_ui::project_focus(ui, view).clicked() {
+                preferences.spectrum = !preferences.spectrum;
+                self.dirty = true;
+            }
+            if let Some(kind) = current.and_then(|plan| plan.preview.effect_kind()) {
+                let demo = preferences.demo;
+                let choices = audition::Demo::CHOICES
+                    .into_iter()
+                    .filter(|choice| *choice != audition::Demo::Sample || sample_name.is_some())
+                    .collect::<Vec<_>>();
+                let menu = egui::ComboBox::from_id_salt("preset-preview-demo")
+                    .selected_text(format!("Demo input · {}", demo.resolve(kind).label()))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for choice in &choices {
+                            let name = if *choice == audition::Demo::Sample {
+                                format!("Files sample · {}", sample_name.as_deref().unwrap_or(""))
+                            } else {
+                                choice.label().to_owned()
+                            };
+                            ui.selectable_value(&mut preferences.demo, *choice, name);
+                        }
+                    });
+                if menu.response.hovered() {
+                    let wheel = ui.input(|input| input.raw_scroll_delta.y);
+                    if wheel != 0.0
+                        && let Some(index) = choices.iter().position(|choice| *choice == demo)
+                    {
+                        let delta = if wheel > 0.0 { -1 } else { 1 };
+                        let index =
+                            (index as isize + delta).rem_euclid(choices.len() as isize) as usize;
+                        preferences.demo = choices[index];
+                    }
+                }
+                source_changed = demo != preferences.demo;
+                self.dirty |= source_changed;
+            }
+        });
+        if let Some(Err(reason)) = &self.preset_preview.current {
+            ui.label(theme::secondary(*reason));
+        }
+        if let Some(plan) = current
+            && let Some(audition) = self
+                .audition
+                .as_ref()
+                .or_else(|| self.preset_preview.cached(plan, generation))
+        {
+            audition.graph(ui, preferences.spectrum);
+        }
+        (source_changed, playing)
+    }
+
+    fn select_preview_row(
+        &mut self,
+        ui: &Ui,
+        rows: audition::rows::Rows,
+        generation: u64,
+        restart: bool,
+    ) {
+        let movement = rows.movement(ui);
+        let selected = rows
+            .manual
+            .or(if movement.is_some() {
+                self.preset_preview.selected
+            } else {
+                rows.selection
+            })
+            .or(self.preset_preview.selected);
+        let mut index = selected.and_then(|id| rows.items.iter().position(|(row, _)| *row == id));
+        if let Some(step) = movement
+            && let Some(now) = index
+        {
+            index = Some(now.saturating_add_signed(step).min(rows.items.len() - 1));
+            let id = rows.items[index.expect("preview row index")].0;
+            self.preset_preview.scroll = Some(id);
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        self.preset_preview.selected = index.map(|index| rows.items[index].0);
+        let plan = |item: &audition::rows::Item| {
+            item.preview(&self.preferences.presets).map(|preview| {
+                let sample = if preview.effect_kind().is_some()
+                    && self.preferences.preset_preview.demo == audition::Demo::Sample
+                {
+                    self.preset_preview
+                        .sample
+                        .as_ref()
+                        .filter(|path| self.in_approved_folder(path))
+                        .and_then(|path| audition::SampleInput::new(path.clone()))
+                } else {
+                    None
+                };
+                audition::Plan::new(preview, self.preferences.preset_preview.demo, sample)
+            })
+        };
+        let current = index.map(|index| plan(&rows.items[index].1));
+        let next = index
+            .and_then(|index| rows.items.get(index + 1))
+            .and_then(|(_, item)| plan(item).ok());
+        let changed = self.preset_preview.current != current;
+        self.preset_preview.current = current;
+        self.preset_preview.next = next;
+        self.preset_preview.cancel_unrelated();
+        if changed {
+            if let Some(ready) = self.audition.take().and_then(|task| task.replay()) {
+                self.preset_preview.remember(ready);
+            }
+            self.notice = None;
+            ui.ctx().request_repaint();
+        }
+        if (rows.manual.is_some() || (changed && (restart || self.preferences.preset_preview.auto)))
+            && let Some(Ok(plan)) = &self.preset_preview.current
+        {
+            self.requests
+                .push(Request::DeviceAudition(generation, plan.clone()));
+        }
+    }
+
     pub(crate) fn pump_previews(
         &mut self,
         ctx: &Context,
@@ -1817,6 +2135,21 @@ impl BrowserState {
                 .pump(ctx, &self.preferences.sample_player, playback);
         }
         let _ = self.pump_audition(ctx, |audition, ctx| audition.pump(ctx, playback));
+        if let Some(generation) = self.preset_preview.generation {
+            self.preset_preview
+                .warm(ctx, self.audition.as_ref(), generation);
+        }
+    }
+
+    fn sync_preset_preview_generation(&mut self, generation: u64) {
+        if self.preset_preview.generation == Some(generation) {
+            return;
+        }
+        self.preset_preview.generation = Some(generation);
+        self.preset_preview.reset_selection();
+        if self.audition.take().is_some() {
+            self.notice = None;
+        }
     }
 
     fn pump_audition(
@@ -1832,7 +2165,9 @@ impl BrowserState {
             Ok(false) => self.notice = None,
             Err(error) => self.notice = Some(Err(error)),
         }
-        self.audition = None;
+        if let Some(ready) = self.audition.take().and_then(|task| task.replay()) {
+            self.preset_preview.remember(ready);
+        }
         ctx.request_repaint();
         if let Some(Err(error)) = &self.notice {
             return Err(error.clone());
@@ -1866,27 +2201,13 @@ impl BrowserState {
         start_beat: f64,
     ) -> Result<bool, String> {
         let generation = session.stamp().generation;
-        if self
-            .audition
-            .as_ref()
-            .is_some_and(|audition| audition.generation != generation)
-        {
-            self.audition = None;
-            self.notice = None;
-        }
+        self.sync_preset_preview_generation(generation);
         let (mut changed, preset_saved) =
             self.presets.pump(session, &mut self.preferences.presets)?;
         self.dirty |= preset_saved;
-        if self.factory_kits.pump(ctx, session)? {
+        changed |= self.factory_kits.pump(ctx, session)?;
+        if changed {
             self.dismiss_device_audition();
-            changed = true;
-        }
-        if let Some((requested, patch)) = self.presets.audition.take()
-            && requested == generation
-        {
-            self.stop_sample_player();
-            self.audition = Some(Audition::preset(ctx, patch, generation)?);
-            self.notice = Some(Ok("Preset audition".into()));
         }
         for request in std::mem::take(&mut self.requests) {
             let result = match request {
@@ -1931,12 +2252,16 @@ impl BrowserState {
                     self.notice = None;
                     Ok(())
                 }
-                Request::DeviceAudition(requested, preview) if requested == generation => {
-                    self.stop_audition();
-                    Audition::preset(ctx, preview.patch, generation).map(|audition| {
-                        self.audition = Some(audition);
-                        self.notice = Some(Ok(format!("Previewing {}", preview.name)));
-                    })
+                Request::DeviceAudition(requested, plan) if requested == generation => {
+                    self.stop_sample_player();
+                    self.audition = None;
+                    let message = format!("Previewing {}", plan.preview.name);
+                    self.preset_preview
+                        .play(ctx, plan, generation)
+                        .map(|audition| {
+                            self.audition = Some(audition);
+                            self.notice = Some(Ok(message));
+                        })
                 }
                 Request::DeviceAudition(..) => Ok(()),
                 Request::SavedDevice(action) => {

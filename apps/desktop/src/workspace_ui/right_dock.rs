@@ -174,6 +174,91 @@ impl Desktop {
         surrender_pane_focus(ctx, SCRIPTS);
     }
 
+    pub(crate) fn reveal_manual_anchor(&mut self, ctx: &Context, anchor: &'static str) {
+        if self.assistant.manual_anchor() != Some(anchor) || !self.assistant_visible {
+            return;
+        }
+        let guidance = if self.workspace.is_none() || self.show_welcome {
+            Some("First, open a project to see this control.")
+        } else {
+            match anchor {
+                "ui:view.arrangement" | "ui:arrangement" | "cmd:view.arrangement" => {
+                    self.view = crate::View::Arrangement;
+                    None
+                }
+                "ui:view.session" | "ui:session" | "cmd:view.session" => {
+                    self.view = crate::View::Session;
+                    None
+                }
+                "ui:view.modular" | "ui:modular" | "cmd:view.modular" => {
+                    self.view = crate::View::Modular;
+                    None
+                }
+                "ui:transport.mixer" | "ui:mixer" | "cmd:view.mixer" => {
+                    self.show_mixer = true;
+                    None
+                }
+                "ui:browser"
+                | "ui:browser.search"
+                | "ui:browser.collapse"
+                | "cmd:view.toggleBrowser" => {
+                    self.browser_visible = true;
+                    None
+                }
+                anchor if self.browser.reveal_manual_tab(anchor) => {
+                    if anchor == "ui:browser.tab.modular" {
+                        self.view = crate::View::Modular;
+                    }
+                    self.browser_visible = true;
+                    None
+                }
+                "ui:transport.play"
+                | "ui:transport.stop"
+                | "ui:transport.tempo"
+                | "ui:transport.time-signature"
+                | "ui:transport.automation" => None,
+                "ui:detail" | "ui:detail.devices"
+                    if self
+                        .workspace
+                        .as_ref()
+                        .and_then(crate::Workspace::selected_track)
+                        .is_some() =>
+                {
+                    self.show_devices_detail();
+                    None
+                }
+                "ui:detail"
+                | "ui:detail.devices"
+                | "ui:detail.freeze"
+                | "ui:detail.live-freeze" => {
+                    Some("First, select the track in the project and open the Devices tab.")
+                }
+                "ui:clip-editor" | "ui:pattern-editor" => {
+                    Some("First, select a MIDI clip and open it in the Clip editor.")
+                }
+                "ui:audio-editor" => {
+                    Some("First, select an audio clip and open it in the Clip editor.")
+                }
+                "cmd:file.new" => Some("Choose File › New project."),
+                "cmd:file.open" => Some("Choose File › Open project."),
+                "cmd:file.save" => Some("Choose File › Save."),
+                "cmd:file.export" => Some("Choose File › Export audio."),
+                "ui:assistant.clear" => Some("Use New chat at the top of the Assistant."),
+                anchor if anchor.starts_with("cmd:prefs.") => {
+                    Some("Open Settings and choose the page named in this step.")
+                }
+                anchor if anchor.starts_with("ui:device.") => Some(
+                    "Open the selected track’s Devices tab and locate the device named in this step.",
+                ),
+                _ => {
+                    Some("Follow the instructions above. This control cannot be highlighted here.")
+                }
+            }
+        };
+        self.assistant.set_manual_guidance(guidance);
+        ctx.request_repaint();
+    }
+
     pub(super) fn right_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let workspace = self.workspace.as_ref().filter(|_| !self.show_welcome);
         let scripts = self.scripts_visible && workspace.is_some();

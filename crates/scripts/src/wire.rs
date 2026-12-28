@@ -754,6 +754,10 @@ pub(crate) enum Edit {
         track_id: u32,
         param_id: String,
     },
+    ReenableAutomation {
+        track_id: u32,
+        lane_index: Option<i32>,
+    },
     RemoveAutomationLane {
         track_id: u32,
         lane_index: usize,
@@ -803,6 +807,11 @@ pub(crate) enum Edit {
         scene: usize,
         #[serde(deserialize_with = "note_arguments")]
         notes: Vec<SessionNote>,
+    },
+    AddSessionAudioFile {
+        track_id: u32,
+        scene: usize,
+        path: String,
     },
     AddSessionMidiClip {
         track_id: u32,
@@ -1464,6 +1473,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("add_instrument_param_automation", &["trackId", "paramId"]),
     ("set_automation_points", &["trackId", "laneIndex", "points"]),
+    ("reenable_automation", &["trackId", "laneIndex"]),
     ("set_sections", &["sections"]),
     ("move_section", &["index", "toBoundary"]),
     ("duplicate_section_with_content", &["index"]),
@@ -1745,6 +1755,7 @@ impl Edit {
                 | Self::GroupDevices { .. }
                 | Self::UngroupRack { .. }
                 | Self::AddSessionMidiClip { .. }
+                | Self::AddSessionAudioFile { .. }
                 | Self::SetChainMix { .. }
                 | Self::SetChainName { .. }
                 | Self::SetChainTriggerNote { .. }
@@ -1844,6 +1855,7 @@ impl Edit {
                 | Self::AddAutomationLane { .. }
                 | Self::AddInstrumentParamAutomation { .. }
                 | Self::SetAutomationPoints { .. }
+                | Self::ReenableAutomation { .. }
                 | Self::SetSections { .. }
                 | Self::MoveSection { .. }
                 | Self::DuplicateSectionWithContent { .. }
@@ -1998,7 +2010,8 @@ impl Edit {
             Self::AddSamplerTrack(_)
             | Self::AddGrainTrack(_)
             | Self::LoadSamplerSample(_)
-            | Self::LoadGrainSample(_) => unreachable!("handled sample assignment"),
+            | Self::LoadGrainSample(_)
+            | Self::AddSessionAudioFile { .. } => unreachable!("handled sample assignment"),
             Self::AddDrumKitTrack { .. } | Self::AddRhythmKitTrack { .. } => {
                 unreachable!("handled factory kit track edit")
             }
@@ -2013,6 +2026,13 @@ impl Edit {
             Self::SetDeviceSidechain { .. } | Self::SetInstrumentSidechain { .. } => {
                 unreachable!("handled sidechain edit")
             }
+            Self::ReenableAutomation {
+                track_id,
+                lane_index,
+            } => Command::ReenableBuiltinAutomation {
+                track: (track_id != 0).then(|| track(track_id)).transpose()?,
+                index: lane_index.and_then(|index| usize::try_from(index).ok()),
+            },
             Self::AddAutomationLane { .. }
             | Self::AddInstrumentParamAutomation { .. }
             | Self::RemoveAutomationLane { .. }

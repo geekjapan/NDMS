@@ -15,6 +15,7 @@ use crate::{
 
 #[cfg(feature = "worker")]
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
+    ("add_session_audio_file", &["trackId", "scene", "path"]),
     ("add_sampler_track", &["path", "rootNote", "detectRoot"]),
     ("add_grain_track", &["path", "rootNote", "detectRoot"]),
     (
@@ -100,6 +101,7 @@ pub(crate) struct Descriptor {
     channels: u16,
     frames: usize,
     sample_rate: u32,
+    slot_bpm: f64,
 }
 
 impl Grant {
@@ -145,6 +147,7 @@ impl Grant {
             channels: info.channels,
             frames: info.frames,
             sample_rate: info.sample_rate,
+            slot_bpm: project.transport.bpm,
         });
         Ok(audio)
     }
@@ -163,6 +166,37 @@ pub(crate) struct Args {
 }
 fn middle_c() -> u8 {
     60
+}
+
+pub(crate) fn stage_slot(
+    project: &ProjectView,
+    arrangement: &mut Arrangement,
+    track: u32,
+    scene: usize,
+    path: &str,
+    used: &mut usize,
+) -> Result<f64, &'static str> {
+    let source = approved_source(project, path, used)?;
+    let length = source.frames as f64 / f64::from(source.sample_rate) * source.slot_bpm / 60.0;
+    arrangement.stage_sample_slot(track, scene, length)?;
+    Ok(length)
+}
+
+fn approved_source<'a>(
+    project: &'a ProjectView,
+    path: &str,
+    used: &mut usize,
+) -> Result<&'a Descriptor, &'static str> {
+    let source = project
+        .sample_import
+        .as_ref()
+        .filter(|source| source.reference == path)
+        .ok_or("sample is not approved for this local run")?;
+    *used = used.saturating_add(source.frames);
+    if *used > 16_000_000 {
+        return Err("sample assignments exceed the frame limit");
+    }
+    Ok(source)
 }
 
 pub(crate) struct Assignment<'a> {
@@ -197,16 +231,7 @@ impl<'a> Assignment<'a> {
         track: u32,
         used: &mut usize,
     ) -> Result<(u8, String), &'static str> {
-        let source = project
-            .sample_import
-            .as_ref()
-            .filter(|s| s.reference == self.args.path)
-            .ok_or("sample is not approved for this local run")?;
-        // Each assignment prepares the instrument again, including repeated references.
-        *used = used.saturating_add(source.frames);
-        if *used > 16_000_000 {
-            return Err("sample assignments exceed the frame limit");
-        }
+        let source = approved_source(project, &self.args.path, used)?;
         let root = source
             .detected
             .filter(|_| self.args.detect_root)

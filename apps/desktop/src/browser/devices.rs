@@ -13,7 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    BrowserTarget, audition::DevicePreview, device_drop, factory_presets, library::normalize,
+    BrowserTarget,
+    audition::{
+        DevicePreview,
+        rows::{Item, Rows},
+    },
+    device_drop, factory_presets,
+    library::normalize,
     results, tags,
 };
 use crate::custom_devices::library::{Entry as SavedEntry, Library as SavedLibrary};
@@ -35,6 +41,7 @@ const INSTRUMENTS: &[(&str, &[&str])] = &[
     ("Drums", &["rhythm", "drum-rack"]),
     ("Samplers", &["sampler", "mosaic", "grain"]),
     ("Racks", &["instrument-rack"]),
+    ("External", &["external-midi"]),
     ("Custom", &["custom-instrument"]),
 ];
 const AUDIO: &[(&str, &[&str])] = &[
@@ -61,9 +68,6 @@ const MIDI: &[(&str, &[&str])] = &[
 ];
 
 fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
-    if plugin.id == PluginId::AppleLowPass {
-        return "EQ & filter";
-    }
     let reported = plugin.category.as_deref().unwrap_or_default();
     reported
         .split(['/', '|'])
@@ -81,12 +85,12 @@ fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
                 match token.as_str() {
                     "eq" | "filter" => "EQ & filter",
                     "dynamics" | "mastering" => "Dynamics",
-                    "reverb" | "delay" | "roomfx" => "Reverb & delay",
+                    "reverb" | "delay" => "Reverb & delay",
                     "modulation" => "Modulation",
                     "distortion" => "Distortion",
                     "pitch shift" => "Pitch & time",
                     "analyzer" | "tools" | "spatial" | "surround" | "restoration"
-                    | "up-downmix" | "analysis" | "spacializer" | "surroundfx" => "Utility",
+                    | "up-downmix" => "Utility",
                     _ => return None,
                 }
             };
@@ -359,6 +363,7 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
     };
     let mut rows: Vec<_> = available_devices(stage)
         .into_iter()
+        .chain((stage == DeviceKind::Instrument).then_some((19, "external-midi")))
         .map(|(kind, slug)| {
             let (name, alias) = match slug {
                 "eq" => ("EQ-8".into(), "Nota EQ"),
@@ -386,13 +391,10 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
         })
         .collect();
     rows.extend(plugins.iter().filter_map(|plugin| {
-        let detail = match (stage, plugin.instrument, plugin.id) {
-            (DeviceKind::Instrument, true, PluginId::Vst3(_))
-            | (DeviceKind::Audio, false, PluginId::Vst3(_)) => "VST3",
-            (DeviceKind::Audio, false, PluginId::Vst2(_)) => "VST2",
-            (DeviceKind::Audio, false, PluginId::AppleLowPass) => "AU",
-            _ => return None,
-        };
+        if crate::settings::plugin_visibility::plugin_stage(plugin)? != stage {
+            return None;
+        }
+        let detail = Format::of(plugin.id).label();
         Some(Row {
             source: Source::Plugin(plugin.id),
             key: format!("plugin:{}", plugin.id),
@@ -402,7 +404,7 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
             alias: "",
             vendor: match plugin.id {
                 PluginId::AppleLowPass => Some("Apple".into()),
-                PluginId::Vst2(_) | PluginId::Vst3(_) => plugin.vendor.clone(),
+                _ => plugin.vendor.clone(),
             },
         })
     }));
@@ -584,14 +586,9 @@ impl State {
         target: &BrowserTarget<'_>,
         options: &mut Preferences,
         saved: &SavedLibrary,
-    ) -> (
-        bool,
-        Vec<Command>,
-        Option<DevicePreview>,
-        Option<SavedAction>,
-    ) {
+        preview_rows: &mut Rows,
+    ) -> (bool, Vec<Command>, Option<SavedAction>) {
         let mut saved_action = None;
-        let mut preview = None;
         let release = ui.input(|input| {
             input.events.iter().rev().find_map(|event| match event {
                 egui::Event::PointerButton {
@@ -747,16 +744,17 @@ impl State {
         } else {
             Destination::new(target.session, target.selected_track, stage)
         };
-        if let Err(reason) = destination {
-            let status = if stage == DeviceKind::Instrument && !target.blocked {
-                "Activate an instrument to add it on a new track."
-            } else {
-                reason
-            };
-            ui.label(theme::secondary(status));
-        }
-        if let Some(notice) = &self.notice {
-            ui.label(theme::secondary(notice).color(theme::WARNING));
+        if stage != DeviceKind::Instrument || target.blocked {
+            if let Err(reason) = destination {
+                ui.label(theme::secondary(reason));
+            }
+        } else if matches!(
+            device_drop::Target::instrument_activation(target, false),
+            device_drop::Target::NewTrack { .. }
+        ) {
+            ui.label(theme::secondary(
+                "Activate an instrument to add it on a new track.",
+            ));
         }
         ui.separator();
         let empty = if rows.is_empty() && saved_rows.is_empty() {
@@ -769,11 +767,11 @@ impl State {
                 (true, _) => results::NO_MATCHES,
                 (false, DeviceKind::Instrument) => (
                     "No instruments yet",
-                    "Choose and approve a VST3 instrument in the track's VST plug-ins section to add it here.",
+                    "Choose and approve an instrument in the track's Native plug-ins section to add it here.",
                 ),
                 (false, DeviceKind::Audio) => (
                     "No audio effects yet",
-                    "Choose and approve a VST effect in the track's VST plug-ins section to add it here.",
+                    "Choose and approve an effect in the track's Native plug-ins section to add it here.",
                 ),
                 (false, DeviceKind::Midi) => (
                     "No MIDI effects yet",
@@ -814,21 +812,29 @@ impl State {
                                 }
                                 _ => None,
                             };
-                            let response = if let Some(kind) = demo {
+                            let mut play = false;
+                            let response = if demo.is_some() {
                                 ui.horizontal(|ui| {
                                     let width = ui.available_width()
                                         - DevicePreview::BUTTON_WIDTH
                                         - ui.spacing().item_spacing.x;
                                     let response = device_row(ui, stage, row, options, width);
-                                    if DevicePreview::button(ui, &row.name, !target.blocked, None) {
-                                        preview = DevicePreview::builtin(&row.name, stage, kind);
-                                    }
+                                    play =
+                                        DevicePreview::button(ui, &row.name, !target.blocked, None);
                                     response
                                 })
                                 .inner
                             } else {
                                 device_row(ui, stage, row, options, ui.available_width())
                             };
+                            let item = if let Some(kind) = demo {
+                                Item::Builtin(row.name.clone(), stage, kind)
+                            } else if row.plugin() {
+                                Item::Unavailable("Plug-in presets are unavailable for preview.")
+                            } else {
+                                Item::Unavailable("This device has no self-contained preview.")
+                            };
+                            preview_rows.record(&response, item, play);
                             if !target.blocked
                                 && row.enabled(target.plugin_visibility)
                                 && response.drag_started_by(egui::PointerButton::Primary)
@@ -875,21 +881,12 @@ impl State {
                             {
                                 self.notice = None;
                                 self.last_row_click = None;
-                                if stage == DeviceKind::Instrument
-                                    && !target.blocked
-                                    && (destination.is_err() || alt)
-                                {
-                                    commands.push(match row.source {
-                                        Source::Builtin(kind) => {
-                                            Command::CreateInstrumentTrack { kind: kind as u32 }
-                                        }
-                                        Source::Plugin(plugin_id) => {
-                                            Command::CreateHostedInstrumentTrack {
-                                                name: row.name.clone(),
-                                                plugin_id,
-                                            }
-                                        }
-                                    });
+                                if stage == DeviceKind::Instrument && !target.blocked {
+                                    row.drag_source(stage).queue(
+                                        ui.ctx(),
+                                        target.session.stamp(),
+                                        device_drop::Target::instrument_activation(target, alt),
+                                    );
                                 } else if !target.blocked
                                     && target.master_selected
                                     && stage == DeviceKind::Audio
@@ -921,7 +918,7 @@ impl State {
                                             && target.master_selected
                                             && stage == DeviceKind::Audio,
                                     (!target.blocked).then_some(target.session.stamp()),
-                                    &mut preview,
+                                    preview_rows,
                                     |ui, preset| {
                                         if !target.blocked
                                             && target.master_selected
@@ -953,10 +950,9 @@ impl State {
                                     preset_rows += presets.show_kits(
                                         ui,
                                         device_terms,
-                                        !target.blocked,
-                                        target.session,
-                                        target.selected_track.filter(|_| !target.master_selected),
+                                        target,
                                         kind == 12,
+                                        preview_rows,
                                     );
                                 }
                             }
@@ -1043,16 +1039,19 @@ impl State {
                                 {
                                     row.dnd_set_drag_payload(drag);
                                 }
-                                let double_clicked = row.clicked_by(egui::PointerButton::Primary)
-                                    && release.is_some_and(|(now, _)| {
+                                let double_click = (row.clicked_by(egui::PointerButton::Primary))
+                                    .then_some(release)
+                                    .flatten()
+                                    .and_then(|(now, alt)| {
                                         repeated_click(
                                             &row,
                                             now,
                                             previous_click,
                                             &mut self.last_row_click,
                                         )
+                                        .then_some(alt)
                                     });
-                                let mut add = double_clicked || keyboard || accesskit;
+                                let mut add = double_click.is_some() || keyboard || accesskit;
                                 row.context_menu(|ui| {
                                     changed |= row_menu(ui, &key, options, &mut self.tag_editor);
                                     ui.separator();
@@ -1075,7 +1074,23 @@ impl State {
                                         ui.close();
                                     }
                                 });
-                                if add && !target.blocked {
+                                if !add || target.blocked {
+                                    return;
+                                }
+                                if stage == DeviceKind::Instrument {
+                                    if let Some(payload) = saved.drag(entry, target.session.stamp())
+                                    {
+                                        device_drop::Source::SavedInstrument(payload).queue(
+                                            ui.ctx(),
+                                            target.session.stamp(),
+                                            device_drop::Target::instrument_activation(
+                                                target,
+                                                double_click == Some(true),
+                                            ),
+                                        );
+                                        self.notice = None;
+                                    }
+                                } else {
                                     match saved.activate(
                                         target.session,
                                         target.selected_track.filter(|_| !target.master_selected),
@@ -1116,7 +1131,7 @@ impl State {
             }
             changed = true;
         }
-        (changed, commands, preview, saved_action)
+        (changed, commands, saved_action)
     }
 
     pub(super) fn clear_notice(&mut self) {

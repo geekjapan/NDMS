@@ -11,8 +11,10 @@ mod consolidate_audio;
 mod curves;
 pub use curves::builtin::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
-    builtin_instrument_parameter_index,
+    automation_tempo_at, builtin_instrument_parameter_index,
 };
+use curves::overrides::ManualTarget;
+pub use curves::{ParameterCheckpoint, RecordedParameters};
 mod device;
 pub use device::clipboard::{DeviceClipboardDestination, DeviceClipboardSource, DeviceSnapshot};
 pub use device::eq::read_eq_annotation_state;
@@ -27,6 +29,7 @@ pub use factory_kit::{
 mod hosted;
 mod identity;
 mod launch_mapping;
+pub mod live_freeze;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport};
@@ -202,7 +205,7 @@ pub struct ProjectSession {
     undo: VecDeque<History>,
     redo: Vec<History>,
     piano_folds: HashMap<TrackId, bool>,
-    manual_automation: std::collections::HashSet<curves::overrides::ManualTarget>,
+    manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
 }
 
@@ -248,6 +251,7 @@ pub struct EditPreview {
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
+    automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
 }
 
@@ -435,6 +439,13 @@ impl ProjectSession {
         Some(self.current.ids.0[track].clips(kind).get(index)?.id)
     }
 
+    pub fn session_clip_id(&self, track: TrackId, scene: usize) -> Option<ClipId> {
+        self.current
+            .ids
+            .session_clip(self.document().manifest(), track, scene)
+            .map(|(_, identity)| identity.id)
+    }
+
     /// Authored processor order, including identical devices with different runtime state.
     pub fn device_order(&self) -> impl Iterator<Item = DeviceId> + '_ {
         self.current.ids.0.iter().flat_map(|track| {
@@ -618,8 +629,16 @@ impl ProjectSession {
 
     /// Stable IDs in the current clip's note order. A removed clip has no view.
     pub fn note_ids(&self, clip: ClipId) -> Option<&[NoteId]> {
-        let position = self.current.ids.clip_position(clip)?;
-        Some(&self.current.ids.clip(position).notes)
+        if let Some(position) = self.current.ids.clip_position(clip) {
+            return Some(&self.current.ids.clip(position).notes);
+        }
+        self.current
+            .ids
+            .0
+            .iter()
+            .flat_map(|track| &track.slots)
+            .find(|slot| slot.id == clip)
+            .map(|slot| slot.notes.as_slice())
     }
 
     pub fn note_id(&self, clip: ClipId, index: usize) -> Option<NoteId> {
@@ -738,7 +757,13 @@ impl ProjectSession {
             }
         }
         let mut ids = (*before.ids).clone();
-        let projection = pass.project(&before.document, &document, &mut ids)?;
+        let parameter_base = pass
+            .parameters
+            .as_ref()
+            .map(|parameters| parameters.project(expected))
+            .transpose()?
+            .unwrap_or(&before.document);
+        let projection = pass.project(parameter_base, &document, &mut ids)?;
         let (baseline, ids) = recording::inspect(
             &projection,
             &document,
@@ -764,6 +789,11 @@ impl ProjectSession {
         };
         self.undo = undo;
         self.redo.clear();
+        if let Some(parameters) = &pass.parameters {
+            for target in &parameters.targets {
+                self.manual_automation.remove(target);
+            }
+        }
         self.prune_manual_automation();
         self.stamp.revision = revision;
         self.mark_saved();
@@ -785,7 +815,8 @@ impl ProjectSession {
         commands: &[Command],
     ) -> Result<EditPreview, SessionError> {
         self.check_stamp(expected)?;
-        self.current.preview_commands(expected, commands)
+        self.current
+            .preview_commands(expected, commands, &self.manual_automation)
     }
 
     /// Capture the committed revision for a worker that will construct an edit batch.
@@ -793,6 +824,7 @@ impl ProjectSession {
         CommandSnapshot {
             current: self.current.clone(),
             stamp: self.stamp,
+            manual_automation: self.manual_automation.clone(),
         }
     }
 
@@ -1022,6 +1054,14 @@ impl ProjectSession {
             asset.check_backing()?;
         }
         if Arc::ptr_eq(&preview.snapshot.document, &self.current.document) {
+            if !preview
+                .automation_resumes
+                .is_disjoint(&self.manual_automation)
+            {
+                self.stamp.revision = self.next_revision()?;
+                self.manual_automation
+                    .retain(|target| !preview.automation_resumes.contains(target));
+            }
             return Ok(self.stamp);
         }
         let revision = self.next_revision()?;
@@ -1038,6 +1078,8 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.piano_folds.extend(preview.piano_folds);
+        self.manual_automation
+            .retain(|target| !preview.automation_resumes.contains(target));
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1194,19 +1236,22 @@ impl Stamp {
 pub struct CommandSnapshot {
     current: Snapshot,
     stamp: Stamp,
+    manual_automation: std::collections::HashSet<ManualTarget>,
 }
 
 impl CommandSnapshot {
     pub fn preview(self, commands: &[Command]) -> Result<EditPreview, SessionError> {
-        self.current.preview_commands(self.stamp, commands)
+        self.current
+            .preview_commands(self.stamp, commands, &self.manual_automation)
     }
 }
 
 impl Snapshot {
-    fn preview_commands(
-        &self,
+    fn preview_commands<'a>(
+        &'a self,
         expected: Stamp,
         commands: &[Command],
+        automation_overrides: &'a std::collections::HashSet<ManualTarget>,
     ) -> Result<EditPreview, SessionError> {
         let mut reserved = std::collections::HashSet::new();
         for command in commands {
@@ -1231,7 +1276,10 @@ impl Snapshot {
         }
         let mut preview = self.build_preview(
             expected,
-            |candidate| candidate.apply_all(commands),
+            |candidate| {
+                candidate.automation_overrides = Some(automation_overrides);
+                candidate.apply_all(commands)
+            },
             commands.is_empty()
                 || edit::unchanged_note_moves(self.document.manifest(), &self.ids, commands),
         )?;
@@ -1272,13 +1320,14 @@ impl Snapshot {
         &candidate != self.document.manifest()
     }
 
-    fn build_preview(
-        &self,
+    fn build_preview<'a>(
+        &'a self,
         expected: Stamp,
-        change: impl FnOnce(&mut edit::Candidate<'_>) -> Result<(), SessionError>,
+        change: impl FnOnce(&mut edit::Candidate<'a>) -> Result<(), SessionError>,
         empty: bool,
     ) -> Result<EditPreview, SessionError> {
         let mut prepared_samples = Vec::new();
+        let mut automation_resumes = std::collections::HashSet::new();
         let snapshot = if empty {
             self.clone()
         } else {
@@ -1286,6 +1335,7 @@ impl Snapshot {
                 edit::Candidate::new(&self.document, &self.ids, expected.generation);
             change(&mut candidate)?;
             prepared_samples = std::mem::take(&mut candidate.prepared_samples);
+            automation_resumes = std::mem::take(&mut candidate.automation_resumes);
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
@@ -1305,6 +1355,7 @@ impl Snapshot {
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
+            automation_resumes,
             prepared_samples,
         })
     }

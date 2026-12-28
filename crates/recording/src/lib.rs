@@ -16,7 +16,7 @@ pub use capture::{
     open_with_manual_tempo, open_with_take_preview,
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
-pub use passes::ProjectLoop;
+pub use passes::{ProjectLoop, TakeFrame};
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, repetitions, unroll_midi};
 pub use preview::{PreviewNote, TakePreview};
 pub use project::select_saved_audio_take;

@@ -21,7 +21,7 @@ const MAX_DEPTH: usize = 24;
 const MAX_RELATIVE_BYTES: usize = 4_096;
 const MAX_SYMLINKS_PER_PATH: usize = 32;
 
-const INVALID_ARTIFACT: &str = "select a VST3 bundle or a VST2 binary file matching its format";
+const INVALID_ARTIFACT: &str = "select a plugin artifact matching its format";
 const UNSAFE_ENTRY: &str =
     "plugin artifact contains an unsafe symbolic link, special file, or external mount";
 const LIMIT: &str = "plugin artifact exceeds the snapshot size, file count, or nesting limit";
@@ -55,6 +55,10 @@ impl StagedBinary {
             return Err(invalid("plugin path cannot be sent to the worker as UTF-8"));
         }
         let kind = match (format, source.extension().and_then(OsStr::to_str)) {
+            #[cfg(target_os = "macos")]
+            (BinaryFormat::Au, Some("component")) | (BinaryFormat::Vst2, Some("vst")) => {
+                Kind::Directory
+            }
             (BinaryFormat::Vst3, Some("vst3")) => Kind::Directory,
             (BinaryFormat::Vst2, Some("dylib" | "so" | "dll")) => Kind::File,
             _ => return Err(invalid(INVALID_ARTIFACT)),

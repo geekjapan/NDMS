@@ -4,7 +4,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering::*},
+    atomic::{AtomicU32, AtomicU64, Ordering::*},
 };
 
 use ndms_engine::{ClickAccent, ClickDestination, ClickSounds, ClickVoice, Renderer};
@@ -48,6 +48,7 @@ impl ClickPreview {
 struct Shared {
     request: Mailbox<6>,
     step: AtomicU32,
+    output: AtomicU64,
 }
 
 pub(super) struct Control {
@@ -61,6 +62,7 @@ pub(super) struct Audio {
     sounds: Consumer<ClickSounds>,
     retired: Producer<ClickSounds>,
     pattern: Option<(u64, ClickPreview)>,
+    output: Option<(ClickDestination, f32)>,
     phase: f64,
     last: Option<u32>,
     voice: ClickVoice,
@@ -70,6 +72,7 @@ pub(super) fn connect() -> (Control, Audio) {
     let shared = Arc::new(Shared {
         request: Mailbox::new([0; 6]),
         step: AtomicU32::new(0),
+        output: AtomicU64::new(0),
     });
     let (send, sounds) = RingBuffer::new(2);
     let (retired, receive) = RingBuffer::new(2);
@@ -84,6 +87,7 @@ pub(super) fn connect() -> (Control, Audio) {
             sounds,
             retired,
             pattern: None,
+            output: None,
             phase: 0.0,
             last: None,
             voice: ClickVoice::default(),
@@ -92,6 +96,21 @@ pub(super) fn connect() -> (Control, Audio) {
 }
 
 impl Control {
+    pub(super) fn set_output(&self, destination: ClickDestination, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
+        let gain = gain.clamp(0.0, 2.0);
+        let destination = match destination {
+            ClickDestination::Main => 1,
+            ClickDestination::Cue => 2,
+            ClickDestination::Both => 3,
+        };
+        self.shared
+            .output
+            .store((u64::from(gain.to_bits()) << 2) | destination, Relaxed);
+    }
+
     pub(super) fn preview(&self, generation: u64, pattern: Option<ClickPreview>) {
         let words = pattern.map_or([0; 6], |pattern| {
             [
@@ -124,6 +143,23 @@ impl Control {
 }
 
 impl Audio {
+    pub(super) fn apply_output(&mut self, renderer: &mut Renderer) {
+        let output = self.shared.output.load(Relaxed);
+        let destination = match output & 3 {
+            1 => ClickDestination::Main,
+            2 => ClickDestination::Cue,
+            3 => ClickDestination::Both,
+            _ => return,
+        };
+        let gain = f32::from_bits((output >> 2) as u32);
+        self.output = Some((destination, gain));
+        renderer.set_click_output(destination, gain);
+    }
+
+    pub(super) fn output(&self, renderer: &Renderer) -> (ClickDestination, f32) {
+        self.output.unwrap_or_else(|| renderer.click_output())
+    }
+
     pub(super) fn active(&self) -> bool {
         self.pattern.is_some()
     }
@@ -179,7 +215,7 @@ impl Audio {
             return;
         };
         let rate = renderer.sample_rate();
-        let (destination, gain) = renderer.click_output();
+        let (destination, gain) = self.output(renderer);
         let sounds = renderer.click_sounds();
         let phase_step = pattern.bpm / (60.0 * rate * pattern.beats_per_bar);
         for (index, frame) in main.iter_mut().enumerate() {

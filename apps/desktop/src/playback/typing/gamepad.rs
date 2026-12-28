@@ -501,7 +501,7 @@ impl super::super::Playback {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 impl super::super::Playback {
     pub(crate) fn sample_gamepads(&mut self, samples: &[gamepad::Sample<'_>], host_time: u64) {
         self.typing.gamepads.input.sample(samples, host_time);

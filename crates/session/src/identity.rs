@@ -60,6 +60,7 @@ pub(crate) struct TrackIdentity {
     pub id: TrackId,
     pub midi: Vec<ClipIdentity>,
     pub audio: Vec<ClipIdentity>,
+    pub slots: Vec<ClipIdentity>,
     pub audio_devices: Vec<DeviceId>,
     pub midi_devices: Vec<DeviceId>,
     pub instrument: Option<DeviceId>,
@@ -76,6 +77,7 @@ pub(crate) struct ClipPosition {
     pub track: usize,
     pub kind: ClipKind,
     pub index: usize,
+    pub session: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,16 +120,65 @@ impl Identities {
         for (track, identity) in self.0.iter().enumerate() {
             for kind in [ClipKind::Midi, ClipKind::Audio] {
                 if let Some(index) = identity.clips(kind).iter().position(|clip| clip.id == id) {
-                    return Some(ClipPosition { track, kind, index });
+                    return Some(ClipPosition {
+                        track,
+                        kind,
+                        index,
+                        session: false,
+                    });
                 }
             }
         }
         None
     }
 
+    pub fn session_clip(
+        &self,
+        manifest: &Value,
+        track: TrackId,
+        scene: usize,
+    ) -> Option<(ClipPosition, &ClipIdentity)> {
+        let track = self.track_index(track)?;
+        let slots = items(&manifest["tracks"][track]["sessionSlots"]);
+        let mut matches = slots.iter().enumerate().filter(|(_, row)| {
+            row.is_object()
+                && row["scene"]
+                    .as_u64()
+                    .or_else(|| row["scene"].is_null().then_some(0))
+                    == Some(scene as u64)
+        });
+        let (index, slot) = matches.next()?;
+        let kind = match (manifest["tracks"][track]["type"].as_u64(), &slot["audio"]) {
+            (None | Some(0), Value::Object(_)) => ClipKind::Audio,
+            (Some(1), Value::Null) => ClipKind::Midi,
+            _ => return None,
+        };
+        if matches.next().is_some() {
+            return None;
+        }
+        Some((
+            ClipPosition {
+                track,
+                kind,
+                index,
+                session: true,
+            },
+            self.0[track].slots.get(index)?,
+        ))
+    }
+
     pub fn note_position(&self, id: NoteId) -> Option<(ClipPosition, usize)> {
+        self.note_position_in(id, false)
+    }
+
+    pub fn note_position_in(&self, id: NoteId, session: bool) -> Option<(ClipPosition, usize)> {
         for (track, identity) in self.0.iter().enumerate() {
-            for (index, clip) in identity.midi.iter().enumerate() {
+            let clips = if session {
+                &identity.slots
+            } else {
+                &identity.midi
+            };
+            for (index, clip) in clips.iter().enumerate() {
                 // The note list and the IDs share this ascending identity order.
                 if let Ok(note) = clip.notes.binary_search(&id) {
                     return Some((
@@ -135,6 +186,7 @@ impl Identities {
                             track,
                             kind: ClipKind::Midi,
                             index,
+                            session,
                         },
                         note,
                     ));
@@ -145,11 +197,21 @@ impl Identities {
     }
 
     pub fn clip(&self, position: ClipPosition) -> &ClipIdentity {
-        &self.0[position.track].clips(position.kind)[position.index]
+        let track = &self.0[position.track];
+        if position.session {
+            &track.slots[position.index]
+        } else {
+            &track.clips(position.kind)[position.index]
+        }
     }
 
     pub fn clip_mut(&mut self, position: ClipPosition) -> &mut ClipIdentity {
-        &mut self.0[position.track].clips_mut(position.kind)[position.index]
+        let track = &mut self.0[position.track];
+        if position.session {
+            &mut track.slots[position.index]
+        } else {
+            &mut track.clips_mut(position.kind)[position.index]
+        }
     }
 }
 
@@ -194,6 +256,10 @@ impl TrackIdentity {
                 .map(ClipIdentity::from_clip)
                 .collect(),
             audio: items(&track["audioClips"])
+                .iter()
+                .map(ClipIdentity::from_clip)
+                .collect(),
+            slots: items(&track["sessionSlots"])
                 .iter()
                 .map(ClipIdentity::from_clip)
                 .collect(),

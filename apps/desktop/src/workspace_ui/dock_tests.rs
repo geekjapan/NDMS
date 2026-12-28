@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{Event, FullOutput, Modifiers, Pos2, RawInput, Vec2, accesskit, pos2, vec2};
 
-use super::super::{Context, Desktop, Rect, Workspace, install_offscreen};
+use super::super::{Action, Context, Desktop, Rect, View, Workspace, install_offscreen};
 use super::{BrowserSide, DetailPlacement, PointerButton};
 use crate::settings::{Language, Preferences};
 
@@ -46,6 +46,10 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.frame_with_actions(events, &mut Vec::new())
+    }
+
+    fn frame_with_actions(&mut self, events: Vec<Event>, actions: &mut Vec<Action>) -> FullOutput {
         self.time += 0.05;
         self.context.run(
             RawInput {
@@ -54,7 +58,7 @@ impl Harness {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 ..Default::default()
             },
-            |ctx| self.app.draw(ctx, &mut Vec::new()),
+            |ctx| self.app.draw(ctx, actions),
         )
     }
 
@@ -71,6 +75,10 @@ impl Harness {
     }
 
     fn activate(&mut self, label: &str) {
+        self.activate_with_actions(label, &mut Vec::new());
+    }
+
+    fn activate_with_actions(&mut self, label: &str, actions: &mut Vec<Action>) {
         let output = self.frame(Vec::new());
         let target = output
             .platform_output
@@ -84,13 +92,14 @@ impl Harness {
                 .then_some(id)
             })
             .unwrap_or_else(|| panic!("missing {label}"));
-        self.frame(vec![Event::AccessKitActionRequest(
-            accesskit::ActionRequest {
+        self.frame_with_actions(
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
                 action: accesskit::Action::Click,
                 target,
                 data: None,
-            },
-        )]);
+            })],
+            actions,
+        );
     }
 
     fn reset(&mut self, edge: &str, inset: Vec2) {
@@ -526,4 +535,319 @@ fn f0170_view_menu_changes_the_same_preference_as_layout_settings() {
         .find(|(_, node)| node.label() == Some(toggle))
         .unwrap();
     assert_eq!(checkbox.toggled(), Some(accesskit::Toggled::False));
+}
+
+#[test]
+fn f1992_session_double_click_opens_clip_detail_and_slot_edits_are_undoable() {
+    let mut app = Harness::new(Preferences::default());
+    app.app.show_mixer = false;
+    app.size.y = 1040.0;
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "sceneCount": 2,
+            "tracks": [{"type": 1, "name": "Keys",
+                "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": []}],
+                "sessionSlots": [
+                    {"scene": 0, "name": "Lead", "lengthBeats": 4, "notes": [], "loop": true},
+                    {"scene": 1, "name": "Pad", "lengthBeats": 8, "notes": [], "loop": true}
+                ]}]
+        }))
+        .unwrap();
+    app.app.workspace = Some(Workspace::new(document, &app.context, false));
+    app.app.view = View::Session;
+    let mut actions = Vec::new();
+    let frame = app.frame(Vec::new());
+    let lead = rect(&frame, "Lead · Keys · Scene 1").unwrap().center();
+    app.frame_with_actions(
+        vec![Event::PointerMoved(lead), pointer(lead, true)],
+        &mut actions,
+    );
+    app.frame_with_actions(vec![pointer(lead, false)], &mut actions);
+    assert!(rect(&app.frame(Vec::new()), "Close dock").is_none());
+    app.frame_with_actions(vec![pointer(lead, true)], &mut actions);
+    app.frame_with_actions(vec![pointer(lead, false)], &mut actions);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Studio(_)))
+    );
+    let frame = app.frame(Vec::new());
+    assert!(rect(&frame, "Clip").is_some());
+    assert!(paints_tab_text(&frame, "Keys / Lead", Rect::EVERYTHING));
+    assert!(rect(&frame, "Piano roll").is_some());
+
+    actions.clear();
+    app.activate_with_actions("Add note", &mut actions);
+    let edit = actions
+        .drain(..)
+        .find(|action| matches!(action, Action::PanelCommands(..)))
+        .unwrap();
+    app.app.dispatch(edit, &app.context);
+    let workspace = app.app.workspace.as_ref().unwrap();
+    let track = &workspace.session.document().manifest()["tracks"][0];
+    assert_eq!(
+        track["sessionSlots"][0]["notes"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(track["sessionSlots"][1]["notes"], serde_json::json!([]));
+    assert_eq!(track["midiClips"][0]["notes"], serde_json::json!([]));
+    let frame = app.frame(Vec::new());
+    assert!(paints_tab_text(&frame, "Keys / Lead", Rect::EVERYTHING));
+    app.app.dispatch(Action::Undo, &app.context);
+    assert!(rect(&app.frame(Vec::new()), "Piano roll").is_some());
+    let frame = app.frame(Vec::new());
+    app.time += 1.0;
+    let pad = rect(&frame, "Pad · Keys · Scene 2").unwrap().center();
+    app.frame(vec![Event::PointerMoved(pad)]);
+    app.frame(vec![pointer(pad, true)]);
+    app.frame(vec![pointer(pad, false)]);
+    let frame = app.frame(Vec::new());
+    assert!(paints_tab_text(&frame, "Keys / Pad", Rect::EVERYTHING));
+    assert!(!paints_tab_text(&frame, "Keys / Lead", Rect::EVERYTHING));
+
+    app.activate("Slot settings");
+    let frame = app.frame(Vec::new());
+    assert!(paints_tab_text(&frame, "Keys · Scene 2", Rect::EVERYTHING));
+    assert!(rect(&frame, "Save slot").is_some());
+    actions.clear();
+    app.activate("Loop clip");
+    app.activate_with_actions("Save slot", &mut actions);
+    let action = actions
+        .into_iter()
+        .find(|action| matches!(action, Action::PanelCommands(..)))
+        .unwrap();
+    app.app.dispatch(action, &app.context);
+    let slots = |app: &Harness| {
+        app.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["sessionSlots"]
+            .clone()
+    };
+    assert_eq!(slots(&app)[0]["loop"], true);
+    assert_eq!(slots(&app)[1]["loop"], false);
+    app.app.dispatch(Action::Undo, &app.context);
+    assert_eq!(slots(&app)[1]["loop"], true);
+}
+
+#[test]
+fn f1992_session_clip_detail_has_keyboard_access() {
+    let mut app = Harness::new(Preferences::default());
+    let workspace = app.app.workspace.as_mut().unwrap();
+    let track = workspace.session.track_id(0).unwrap();
+    workspace
+        .session
+        .apply(
+            workspace.session.stamp(),
+            &[ndms_session::Command::CreateSessionMidiClip {
+                track,
+                scene: 0,
+                length_beats: 4.0,
+            }],
+        )
+        .unwrap();
+    app.app.view = View::Session;
+
+    app.activate("MIDI clip · Keys · Scene 1");
+    let frame = app.frame(Vec::new());
+    assert!(rect(&frame, "Piano roll").is_some());
+}
+
+#[test]
+fn f1992_session_audio_clip_opens_waveform_and_edits_the_slot() {
+    let mut app = Harness::new(Preferences::default());
+    app.app.show_mixer = false;
+    app.app.view = View::Session;
+    let reference = "samples/synthetic.wav";
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 0, "name": "Audio",
+                "sessionSlots": [{"scene": 0, "name": "Pulse", "lengthBeats": 4,
+                    "audio": {"sample": reference, "lengthFrames": 1024, "gain": 1.0}}],
+                "audioClips": [{"startBeat": 0, "sample": reference, "lengthFrames": 1024}]}]
+        }))
+        .unwrap();
+    let mut workspace = Workspace::new(document, &app.context, false);
+    workspace.assets.waveforms.insert(
+        reference.into(),
+        Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25, -0.25]; 1024],
+            },
+        ))),
+    );
+    app.app.workspace = Some(workspace);
+    app.activate("Pulse · Audio · Scene 1");
+    let frame = app.frame(Vec::new());
+    assert!(rect(&frame, "Audio waveform").is_some());
+    assert!(paints_tab_text(&frame, "Audio / Pulse", Rect::EVERYTHING));
+    assert!(rect(&frame, "Pattern").is_none());
+    let mut actions = Vec::new();
+    if rect(&frame, "Reverse").is_none() {
+        app.activate("Playback");
+    }
+    app.activate_with_actions("Reverse", &mut actions);
+    let edit = actions
+        .into_iter()
+        .find(|action| matches!(action, Action::PanelCommands(..)))
+        .unwrap();
+    app.app.dispatch(edit, &app.context);
+    let workspace = app.app.workspace.as_ref().unwrap();
+    let track = &workspace.session.document().manifest()["tracks"][0];
+    assert_eq!(track["sessionSlots"][0]["audio"]["reversed"], true);
+    assert!(track["audioClips"][0]["reversed"].is_null());
+}
+
+fn session_track_selection_fixture() -> Harness {
+    let mut app = Harness::new(Preferences::default());
+    app.app.view = View::Session;
+    app.app.show_mixer = false;
+    app.size.y = 1040.0;
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "sceneCount": 2,
+            "tracks": [
+                {"type": 1, "name": "Lead", "sessionSlots": [
+                    {"scene": 0, "name": "Verse", "lengthBeats": 4, "notes": []}
+                ]},
+                {"type": 1, "name": "Bass", "sessionSlots": [
+                    {"scene": 0, "name": "Chorus", "lengthBeats": 4, "notes": []}
+                ]}
+            ]
+        }))
+        .unwrap();
+    app.app.workspace = Some(Workspace::new(document, &app.context, false));
+    app
+}
+
+#[test]
+fn f1992_selecting_another_session_track_clears_the_previous_slot_editor() {
+    let mut app = session_track_selection_fixture();
+    for control in ["Bass", "Mixer · Bass"] {
+        app.app.show_mixer = control.starts_with("Mixer");
+        app.activate("Verse · Lead · Scene 1");
+        let frame = app.frame(Vec::new());
+        assert!(paints_tab_text(&frame, "Lead / Verse", Rect::EVERYTHING));
+        let mut actions = Vec::new();
+        app.activate_with_actions(control, &mut actions);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::SelectTrack(_)))
+        );
+        for action in actions {
+            app.app.dispatch(action, &app.context);
+        }
+        let frame = app.frame(Vec::new());
+        assert!(rect(&frame, "Close dock").is_some());
+        assert!(rect(&frame, "Add note").is_none());
+        assert!(!paints_tab_text(&frame, "Lead / Verse", Rect::EVERYTHING));
+    }
+}
+
+#[test]
+fn f1992_opening_a_session_clip_survives_arming_its_track_before_the_dock_draws() {
+    let mut app = session_track_selection_fixture();
+    app.app.settings.current.arm_on_select = true;
+    app.app.follow_arm_selection(&app.context);
+    let mut actions = Vec::new();
+    app.activate_with_actions("Chorus · Bass · Scene 1", &mut actions);
+    for action in actions {
+        app.app.dispatch(action, &app.context);
+    }
+    app.app.follow_arm_selection(&app.context);
+    let workspace = app.app.workspace.as_ref().unwrap();
+    let tracks = &workspace.session.document().manifest()["tracks"];
+    assert_ne!(tracks[0]["armed"], true);
+    assert_eq!(tracks[1]["armed"], true);
+    let frame = app.frame(Vec::new());
+    assert!(paints_tab_text(&frame, "Bass / Chorus", Rect::EVERYTHING));
+    assert!(rect(&frame, "Piano roll").is_some());
+}
+
+#[test]
+fn f1992_undo_keeps_the_session_clip_selected_with_slot_settings_reopened() {
+    let mut app = session_track_selection_fixture();
+    app.activate("Verse · Lead · Scene 1");
+    app.activate("Slot settings");
+    assert!(rect(&app.frame(Vec::new()), "Save slot").is_some());
+    app.activate("Close dock");
+    assert!(rect(&app.frame(Vec::new()), "Close dock").is_none());
+    app.activate("Verse · Lead · Scene 1");
+    assert!(rect(&app.frame(Vec::new()), "Save slot").is_some());
+
+    app.activate("Loop clip");
+    let mut actions = Vec::new();
+    app.activate_with_actions("Save slot", &mut actions);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::PanelCommands(..)))
+    );
+    for action in actions {
+        app.app.dispatch(action, &app.context);
+    }
+    let workspace = app.app.workspace.as_ref().unwrap();
+    let slot = &workspace.session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["loop"], false);
+
+    app.app.dispatch(Action::Undo, &app.context);
+    let frame = app.frame(Vec::new());
+    assert!(paints_tab_text(&frame, "Lead · Scene 1", Rect::EVERYTHING));
+    assert!(rect(&frame, "Save slot").is_some());
+    let workspace = app.app.workspace.as_ref().unwrap();
+    let slot = &workspace.session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert_ne!(slot["loop"], false);
+}
+
+#[test]
+fn f1992_slot_properties_stay_editable_after_their_track_is_auto_armed() {
+    let mut app = session_track_selection_fixture();
+    app.app.settings.current.arm_on_select = true;
+    app.app.follow_arm_selection(&app.context);
+    let mut actions = Vec::new();
+    app.activate_with_actions("Edit slot on Bass in scene 1", &mut actions);
+    for action in actions {
+        app.app.dispatch(action, &app.context);
+    }
+    app.app.follow_arm_selection(&app.context);
+    let workspace = app.app.workspace.as_ref().unwrap();
+    assert_eq!(
+        workspace.session.document().manifest()["tracks"][1]["armed"],
+        true
+    );
+    let track = workspace.session.track_id(1).unwrap();
+    let stamp = workspace.session.stamp();
+    let save_is_enabled = |app: &mut Harness| {
+        !app.frame(Vec::new())
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Save slot"))
+            .unwrap()
+            .1
+            .is_disabled()
+    };
+    assert!(save_is_enabled(&mut app));
+    app.app.dispatch(
+        Action::PanelCommands(
+            stamp,
+            vec![ndms_session::Command::SetSessionSlotLength {
+                track,
+                scene: 0,
+                length_beats: 8.0,
+            }],
+        ),
+        &app.context,
+    );
+    assert!(!save_is_enabled(&mut app));
 }

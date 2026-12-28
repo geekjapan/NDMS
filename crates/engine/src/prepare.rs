@@ -4,8 +4,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::File,
-    io::Read,
     ops::Range,
     sync::Arc,
 };
@@ -103,7 +101,7 @@ pub(crate) fn renderer(
     let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
     for (index, track) in tracks.iter().enumerate() {
         if !track["frozenState"].is_null() && !frozen.contains_key(&index) {
-            let state = read_frozen(doc, track, index, sample_rate)?;
+            let state = Frozen::read_track(doc, index, sample_rate)?;
             let audio = state.for_playback(&tempo, sample_rate)?;
             frozen.insert(index, (audio.into(), state.routing_latency(sample_rate)));
         }
@@ -619,48 +617,6 @@ pub(super) fn loop_window(
         start_phase: start_sample - start as f64,
         end_sample,
     }))
-}
-
-fn read_frozen(
-    doc: &ProjectDocument,
-    track: &Value,
-    index: usize,
-    rate: f64,
-) -> Result<Frozen, RenderError> {
-    let invalid = |detail: &str| {
-        RenderError::InvalidSetting(format!("Track {}.frozenState: {detail}", index + 1))
-    };
-    let reference = track["frozenState"]
-        .as_str()
-        .filter(|path| path.replace('\\', "/").starts_with("plugin-states/"))
-        .ok_or_else(|| invalid("expected a plugin-states/ bundle reference"))?;
-    let decode = |bytes: &[u8]| {
-        Frozen::decode_project(bytes, rate)
-            .ok_or_else(|| invalid("unsupported or corrupt frozen audio"))
-    };
-    if let Some(bytes) = doc.staged_plugin_bytes(reference) {
-        return decode(bytes);
-    }
-    let path = doc
-        .resolve_bundle_file(reference)
-        .map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
-    let mut bytes = Vec::new();
-    let file = File::open(path).map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
-    let max = i32::MAX as u64;
-    let len = file
-        .metadata()
-        .map_err(|error| invalid(&format!("{reference:?}: {error}")))?
-        .len();
-    if len > max {
-        return Err(invalid("frozen audio exceeds the wire size limit"));
-    }
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| invalid(&format!("{reference:?}: {error}")))?;
-    if bytes.len() as u64 > max {
-        return Err(invalid("frozen audio exceeds the wire size limit"));
-    }
-    decode(&bytes)
 }
 
 fn without_frozen_inserts(

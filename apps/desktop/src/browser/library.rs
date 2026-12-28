@@ -24,6 +24,7 @@ pub(super) struct Preferences {
     pub(super) favorites_only: bool,
     pub(super) show_waveform: Option<bool>,
     pub(super) sample_player: super::sample_player::Preferences,
+    pub(super) preset_preview: super::audition::Preferences,
     pub(super) warp_loops: Option<bool>,
     pub(super) match_key: bool,
     pub(super) presets: Vec<Preset>,

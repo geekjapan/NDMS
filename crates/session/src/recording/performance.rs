@@ -17,6 +17,7 @@ use crate::{ClipKind, SessionError};
 #[derive(Default)]
 pub struct RecordedPass {
     pub opening_bpm: Option<f64>,
+    pub(crate) parameters: Option<crate::RecordedParameters>,
     tracks: BTreeMap<usize, TrackPass>,
 }
 
@@ -65,6 +66,13 @@ impl RecordedPass {
     pub fn new(opening_bpm: Option<f64>) -> Self {
         Self {
             opening_bpm,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_parameters(parameters: crate::RecordedParameters) -> Self {
+        Self {
+            parameters: Some(parameters),
             ..Self::default()
         }
     }

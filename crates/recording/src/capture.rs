@@ -12,7 +12,7 @@ use ndms_midi::MidiEvent;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::preview::TakePreview;
-use crate::spool::{AudioFrame, Event, Spool, Stop, recover_stopped};
+use crate::spool::{AudioFrame, Event, Spool, Stop, recover_stopped, write_parameter_checkpoint};
 use crate::{CaptureStats, ProjectLoop, Recording, RecordingConfig, RecordingError};
 
 const STOPPED: u64 = 1 << 63;
@@ -452,6 +452,14 @@ impl Recorder {
                 .audio_end
                 .iter()
                 .all(|end| end.load(Ordering::Acquire) >= stop)
+    }
+
+    /// Record the parameter lanes before sealing the associated media take.
+    pub fn checkpoint_parameters(
+        &self,
+        parameters: &ndms_session::ParameterCheckpoint,
+    ) -> Result<(), RecordingError> {
+        write_parameter_checkpoint(&self.directory, parameters)
     }
 
     /// Stops admitting input and drains accepted data up to the exclusive corrected frame.

@@ -207,7 +207,7 @@ impl Preset {
     pub(super) fn audition_patch(&self) -> Option<PresetPatch> {
         let kind = self.family.kind();
         let builtin = i32::try_from(self.kind).ok()?;
-        if kind == DeviceKind::Instrument && builtin == 1 {
+        if !super::audition::DevicePreview::supports(kind, builtin) {
             return None;
         }
         self.load_patch()
@@ -354,7 +354,6 @@ pub(super) struct PresetState {
     query: String,
     apply: Option<(Stamp, Vec<Command>)>,
     capture: Option<Capture>,
-    pub(super) audition: Option<(u64, PresetPatch)>,
 }
 
 impl PresetState {
@@ -362,7 +361,6 @@ impl PresetState {
         self.target = None;
         self.apply = None;
         self.capture = None;
-        self.audition = None;
     }
 
     pub(super) fn show(
@@ -371,6 +369,7 @@ impl PresetState {
         session: &ProjectSession,
         track: Option<TrackId>,
         presets: &mut Vec<Preset>,
+        preview_rows: &mut super::audition::rows::Rows,
     ) -> bool {
         let (count_rect, search) = results::search(
             ui,
@@ -488,12 +487,15 @@ impl PresetState {
                     super::device_drop::Source::User(patch, preset.name.clone())
                         .start(&row, session.stamp());
                 }
+                let row = crate::workspace_ui::project_focus(ui, row);
                 if row.clicked() {
                     self.active = Some(index);
                 }
                 if self.active != Some(index) {
+                    preview_rows.record(&row, super::audition::rows::Item::Saved(index), false);
                     continue;
                 }
+                let mut play = false;
                 let commands = target.and_then(|device| device.commands(preset));
                 let remove_clicked = ui
                     .horizontal_wrapped(|ui| {
@@ -532,19 +534,20 @@ impl PresetState {
                                 self.apply = Some((session.stamp(), vec![command]));
                             }
                         }
-                        if let Some(patch) = preset.audition_patch()
-                            && ui
-                                .add(theme::quiet_button("Audition preset"))
-                                .on_hover_text(
-                                    "Play a single note through the system default output",
+                        if let Some(patch) = preset.audition_patch() {
+                            play = ui
+                                .add_enabled(
+                                    super::audition::DevicePreview::unavailable_reason(&patch)
+                                        .is_none(),
+                                    theme::quiet_button("Audition preset"),
                                 )
-                                .clicked()
-                        {
-                            self.audition = Some((session.stamp().generation, patch));
+                                .on_hover_text("Play this preset in the browser")
+                                .clicked();
                         }
                         ui.add(theme::quiet_button("Remove preset")).clicked()
                     })
                     .inner;
+                preview_rows.record(&row, super::audition::rows::Item::Saved(index), play);
                 if remove_clicked {
                     remove = Some(index);
                 }
@@ -553,6 +556,7 @@ impl PresetState {
         if let Some(index) = remove {
             presets.remove(index);
             self.active = None;
+            preview_rows.items.clear();
         }
         remove.is_some()
     }

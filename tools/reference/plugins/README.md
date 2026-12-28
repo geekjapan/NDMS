@@ -38,3 +38,23 @@ NDMS. For VST2, Nota reads the native UID into its state header and NDMS
 reports it in the worker's open reply. The comparison covers offline plug-in
 processing for those two fixtures. Engine routing, live audio, editor
 windows, and other plug-ins are outside its scope.
+
+## Check the instrument workers on macOS
+
+Build the synthetic instruments in a fresh directory. These tests run without
+editor windows, installed Audio Units or an audio interface.
+
+```sh
+cd "$ndms"
+builder=apps/plugin-host/tests/fixtures/build-macos.sh
+vst2=$(sh "$builder" "$scratch" --vst2-instrument) &&
+au=$(sh "$builder" "$scratch" --au-instrument) &&
+NDMS_TEST_VST2_INSTRUMENT_FIXTURE="$vst2" \
+NDMS_TEST_AU_INSTRUMENT_FIXTURE="$au" \
+cargo test --locked -p ndms-plugin-host --test vst2_instrument --test au_instrument -- --ignored
+```
+
+The tests check MIDI timing and state restoration. The AU scanner must also
+exclude three declared classes that lack a factory, MIDI input or rendering.
+These are NDMS worker tests. They do not compare a third-party instrument
+against Nota.

@@ -626,3 +626,290 @@ fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
 }
+
+#[test]
+fn f1880_palette_navigates_return_master_and_tracks_and_remembers_recent() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::CreateTrack {
+            kind: ndms_session::TrackKind::Return,
+            name: "Hall return".into(),
+        }]),
+        &ctx,
+    );
+    let hall = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+    app.show_mixer = false;
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("@hall".into())]);
+    assert!(!node(&nodes, "Hall return   ·   Return").is_disabled());
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(actions.len(), 1);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert_eq!(app.workspace.as_ref().unwrap().selected_track(), Some(hall));
+    assert!(app.show_mixer);
+
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "Recent");
+    assert!(!node(&nodes, "Hall return   ·   Return").is_disabled());
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("@master".into())]);
+    node(&nodes, "Master   ·   Track");
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(actions.len(), 1);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    let workspace = app.workspace.as_ref().unwrap();
+    assert!(workspace.arrangement.master_selected);
+    assert!(workspace.selected_track().is_none());
+
+    app.devices_detail_visible = false;
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("@synthetic".into())]);
+    node(&nodes, "Synthetic keys   ·   MIDI");
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::COMMAND)]);
+    assert_eq!(actions.len(), 1);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert!(app.devices_detail_visible);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        app.workspace.as_ref().unwrap().session.track_id(0)
+    );
+}
+
+#[test]
+fn f1880_palette_layout_correction_and_tab_filters_use_the_live_search() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    frame(&mut app, &ctx, vec![key(Key::Tab, Modifiers::NONE)]);
+    frame(&mut app, &ctx, vec![key(Key::Tab, Modifiers::NONE)]);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("ынтеруешс".into())]);
+    node(&nodes, "Keyboard layout · synthetic");
+    node(&nodes, "Synthetic keys   ·   MIDI");
+
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("+кумуки".into())]);
+    node(&nodes, "Keyboard layout · reverb");
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.label().is_some_and(|text| {
+                text.to_lowercase().contains("reverb") && text.ends_with("Audio effect")
+            }))
+    );
+}
+
+#[test]
+fn f1880_palette_modular_nodes_keep_target_and_are_individually_undoable() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("~macro".into())]);
+    node(&nodes, "No matching results");
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+
+    app.view = crate::View::Modular;
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("~macro".into())]);
+    assert!(!node(&nodes, "Macro   ·   Modular").is_disabled());
+    node(&nodes, "→ Synthetic keys · canvas, unconnected");
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::SHIFT)]);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::AddPaletteModulator(..)]
+    ));
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert!(app.palette.is_some());
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::AddPaletteModulator(..)]
+    ));
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert!(app.palette.is_none());
+    let track = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]
+            .clone()
+    };
+    assert_eq!(
+        track(&app)["modulators"],
+        json!([{"id":0,"kind":4}, {"id":1,"kind":4}])
+    );
+    assert!(track(&app)["cvLinks"].is_null());
+    frame(&mut app, &ctx, vec![]);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Macro 1"))
+    );
+
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(track(&app)["modulators"], json!([{"id":0,"kind":4}]));
+    app.dispatch(Action::Undo, &ctx);
+    assert!(track(&app)["modulators"].is_null());
+}
+
+#[test]
+fn f1880_palette_uses_known_plugin_metadata_and_revalidates_catalog_before_insert() {
+    use ndms_plugins::{PluginDescriptor, PluginId};
+
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let plugin = PluginDescriptor {
+        id: PluginId::Vst2(12),
+        name: "Synthetic echo".into(),
+        vendor: Some("Synthetic Audio".into()),
+        category: Some("Delay".into()),
+        instrument: false,
+        version: 1,
+    };
+    app.device_editor.palette_catalog_fixture = vec![plugin.clone()];
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("+echo vst2".into())]);
+    assert!(!node(&nodes, "Synthetic echo   ·   Synthetic Audio · VST2").is_disabled());
+
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(matches!(actions.as_slice(), [Action::InsertPaletteItem(_)]));
+    app.device_editor.palette_catalog_fixture.clear();
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert!(audio_kinds(&app).is_empty());
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(
+        &nodes,
+        "The plug-in is no longer available in the approved catalog.",
+    );
+
+    app.device_editor.palette_catalog_fixture = vec![plugin.clone()];
+    frame(&mut app, &ctx, vec![]);
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    let workspace = app.workspace.as_ref().unwrap();
+    let saved = &workspace.session.document().manifest()["tracks"][0]["devices"][0];
+    assert_eq!(saved["pluginName"], "Synthetic echo");
+    assert_eq!(saved["pluginId"], plugin.id.to_string());
+    assert_eq!(saved["bypassed"], true);
+    assert!(saved["state"].is_null());
+    app.dispatch(Action::Undo, &ctx);
+    assert!(audio_kinds(&app).is_empty());
+}
+
+#[test]
+fn f1880_palette_places_an_unconnected_node_at_the_modular_pointer() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.view = crate::View::Modular;
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    let (graph, _) = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Track diagram"))
+        .expect("Track diagram button");
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Click,
+            target: *graph,
+            data: None,
+        })],
+    );
+    let point = egui::pos2(620.0, 410.0);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(point)]);
+    open(&mut app, &ctx);
+    frame(&mut app, &ctx, vec![egui::Event::Text("~lfo".into())]);
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::AddPaletteModulator(..)]
+    ));
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    frame(&mut app, &ctx, vec![]);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    let bounds = node(&nodes, "LFO 0")
+        .bounds()
+        .expect("Placed node header bounds");
+    assert!(
+        ((bounds.x0 + bounds.x1) * 0.5 - f64::from(point.x)).abs() < 2.0,
+        "{bounds:?}"
+    );
+    assert!(
+        (bounds.y0 + 60.0 - f64::from(point.y)).abs() < 2.0,
+        "{bounds:?}"
+    );
+}
+
+#[test]
+fn f1666_palette_inserts_approved_binary_instruments_bypassed() {
+    use ndms_plugins::{PluginDescriptor, PluginId};
+
+    for (id, format) in [
+        (PluginId::Vst2(23), "VST2"),
+        (PluginId::Vst3([5; 16]), "VST3"),
+        ("au:aumu:NDN1:Ndms".parse().unwrap(), "AU"),
+    ] {
+        let plugin = PluginDescriptor {
+            id,
+            name: "Synthetic note".into(),
+            vendor: Some("Fixture".into()),
+            category: Some("Synth".into()),
+            instrument: true,
+            version: 1,
+        };
+        if format == "AU" && !cfg!(target_os = "macos") {
+            assert!(devices::plugin_entry(&plugin).is_none());
+            continue;
+        }
+        let ctx = Context::default();
+        let mut app = desktop(&ctx);
+        app.device_editor.palette_catalog_fixture = vec![plugin];
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text(format!("+synthetic note {format}"))],
+        );
+        assert!(!node(&nodes, &format!("Synthetic note   ·   Fixture · {format}")).is_disabled());
+        activate_device(&mut app, &ctx, Modifiers::COMMAND);
+        let workspace = app.workspace.as_ref().unwrap();
+        let added = workspace
+            .session
+            .track_index(workspace.selected_track().unwrap())
+            .unwrap();
+        let saved = &workspace.session.document().manifest()["tracks"][added]["instrument"];
+        assert_eq!(saved["pluginId"], id.to_string());
+        assert_eq!(saved["bypassed"], true);
+        assert!(saved["state"].is_null());
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

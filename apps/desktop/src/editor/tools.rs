@@ -588,7 +588,13 @@ impl Editor {
                     }
                 }
                 for (id, (clip, notes)) in batches {
-                    if let Some(index) = clip
+                    let command = if clip.target.session_slot.is_some() {
+                        Command::TransformMidiNotes {
+                            clip: id,
+                            changes: Vec::new(),
+                            additions: notes.iter().copied().map(|note| (None, note)).collect(),
+                        }
+                    } else if let Some(index) = clip
                         .target
                         .track
                         .clips
@@ -596,18 +602,21 @@ impl Editor {
                         .filter(|clip| matches!(clip.content, ClipContent::Midi(_)))
                         .position(|candidate| std::ptr::eq(candidate, clip.target.clip))
                     {
-                        if released {
-                            let pending = appended
-                                .entry(id)
-                                .or_insert_with(|| AppendedNotes::new(clip));
-                            pending.count += notes.len();
-                        }
-                        edits.push(Command::AppendMidiNotes {
+                        Command::AppendMidiNotes {
                             track: clip.target.track.id,
                             index,
-                            notes,
-                        });
+                            notes: notes.clone(),
+                        }
+                    } else {
+                        continue;
+                    };
+                    if released {
+                        let pending = appended
+                            .entry(id)
+                            .or_insert_with(|| AppendedNotes::new(clip));
+                        pending.count += notes.len();
                     }
+                    edits.push(command);
                 }
             }
         }

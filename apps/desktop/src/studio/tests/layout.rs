@@ -216,6 +216,35 @@ fn grid_arrow_keys_move_selection_without_launching() {
 }
 
 #[test]
+fn f1992_grid_arrows_from_clip_body_keep_enter_on_the_clip_editor() {
+    let mut view = SessionView::new(940.0, session());
+    let audio = view.session.track_id(1).unwrap();
+    for (layout, scene_key, track_key) in [
+        (Down, egui::Key::ArrowDown, egui::Key::ArrowRight),
+        (Across, egui::Key::ArrowRight, egui::Key::ArrowDown),
+    ] {
+        view.preferences.session_grid = layout;
+        view.focus("Held note · Bass · Scene 1");
+        for key in [scene_key, track_key] {
+            let input = view.key(key);
+            assert_eq!(input.playback, None);
+            assert!(input.clip_detail.is_none());
+            view.frame(vec![]);
+        }
+        assert_eq!(
+            view.studio.session_selection(&view.session),
+            Some(SessionSelection::Slot {
+                track: audio,
+                scene: 1
+            })
+        );
+        let enter = view.key(egui::Key::Enter);
+        assert_eq!(enter.playback, None);
+        assert!(matches!(enter.clip_detail, Some(SessionClipDetail::Open)));
+    }
+}
+
+#[test]
 fn narrow_toolbar_keeps_recording_and_inspector_reachable_and_reopens_across() {
     let mut view = SessionView::new(350.0, session());
     assert!(view.click("Record Session…").open_session_recording);
@@ -1008,5 +1037,112 @@ fn f0120_session_launch_quantization_presets_edit_project_and_undo() {
             view.session.document().manifest()["session"]["launchQuant"],
             json!(4)
         );
+    }
+}
+
+#[test]
+fn f1992_selection_at_the_old_slot_cannot_retarget_a_replacement_after_move() {
+    let mut view = SessionView::new(940.0, session());
+    let track = view.session.track_id(0).unwrap();
+    view.click("Held note · Bass · Scene 1");
+    view.session
+        .apply(
+            view.session.stamp(),
+            &[Command::SetSessionSlotLength {
+                track,
+                scene: 0,
+                length_beats: 2.0,
+            }],
+        )
+        .unwrap();
+    view.studio.follow_clip_revision(&view.session);
+    assert_eq!(
+        view.studio.selected_clip_slot(&view.session),
+        Some((track, 0))
+    );
+
+    view.session
+        .apply(
+            view.session.stamp(),
+            &[
+                Command::CopySessionSlot {
+                    source_track: track,
+                    source_scene: 0,
+                    track,
+                    scene: 3,
+                    move_slot: true,
+                },
+                Command::CopySessionSlot {
+                    source_track: track,
+                    source_scene: 3,
+                    track,
+                    scene: 0,
+                    move_slot: false,
+                },
+            ],
+        )
+        .unwrap();
+    view.studio.follow_clip_revision(&view.session);
+    assert_eq!(view.studio.selected_clip_slot(&view.session), None);
+
+    view.click("Held note · Bass · Scene 4");
+    view.session
+        .apply(
+            view.session.stamp(),
+            &[Command::ClearSessionSlot { track, scene: 3 }],
+        )
+        .unwrap();
+    view.studio.follow_clip_revision(&view.session);
+    assert_eq!(view.studio.session_selection(&view.session), None);
+}
+
+#[test]
+fn f1992_launch_context_keeps_selection_and_slot_edit_selects_the_clips_track() {
+    for context in [true, false] {
+        let mut view = SessionView::new(940.0, session());
+        let audio = view.session.track_id(1).unwrap();
+        view.click("Held note · Bass · Scene 1");
+        let input = if context {
+            let (_, tree) = view.frame(vec![]);
+            let bounds = control(&tree, "Launch Take on Audio in scene 2")
+                .1
+                .bounds()
+                .unwrap();
+            let point = egui::pos2(
+                (bounds.x0 + bounds.x1) as f32 * 0.5,
+                (bounds.y0 + bounds.y1) as f32 * 0.5,
+            );
+            view.frame(vec![egui::Event::PointerMoved(point)]);
+            let click = |pressed| egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            view.frame(vec![click(true)]);
+            view.frame(vec![click(false)]).0
+        } else {
+            view.click("Edit slot on Audio in scene 2")
+        };
+        assert_eq!(input.playback, None);
+        let (selected_track, target) = if context {
+            (
+                None,
+                SessionSelection::Slot {
+                    track: view.session.track_id(0).unwrap(),
+                    scene: 0,
+                },
+            )
+        } else {
+            (
+                Some(audio),
+                SessionSelection::Slot {
+                    track: audio,
+                    scene: 1,
+                },
+            )
+        };
+        assert_eq!(input.select_track, selected_track);
+        assert_eq!(view.studio.session_selection(&view.session), Some(target));
     }
 }

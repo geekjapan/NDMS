@@ -129,6 +129,7 @@ impl PluginTransport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BinaryFormat {
+    Au,
     Vst2,
     Vst3,
 }
@@ -138,9 +139,10 @@ impl FromStr for BinaryFormat {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "au" => Ok(Self::Au),
             "vst2" => Ok(Self::Vst2),
             "vst3" => Ok(Self::Vst3),
-            _ => Err(PluginError::InvalidRequest("expected vst2 or vst3")),
+            _ => Err(PluginError::InvalidRequest("expected au, vst2 or vst3")),
         }
     }
 }
@@ -150,6 +152,10 @@ impl FromStr for BinaryFormat {
 #[serde(try_from = "String", into = "String")]
 pub enum PluginId {
     AppleLowPass,
+    AuInstrument {
+        subtype: [u8; 4],
+        manufacturer: [u8; 4],
+    },
     Vst2(u32),
     Vst3([u8; 16]),
 }
@@ -175,6 +181,7 @@ impl PluginId {
     pub fn binary_format(self) -> Option<BinaryFormat> {
         match self {
             Self::AppleLowPass => None,
+            Self::AuInstrument { .. } => Some(BinaryFormat::Au),
             Self::Vst2(_) => Some(BinaryFormat::Vst2),
             Self::Vst3(_) => Some(BinaryFormat::Vst3),
         }
@@ -185,6 +192,15 @@ impl fmt::Display for PluginId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AppleLowPass => formatter.write_str("au:aufx:lpas:appl"),
+            Self::AuInstrument {
+                subtype,
+                manufacturer,
+            } => write!(
+                formatter,
+                "au:aumu:{}:{}",
+                String::from_utf8_lossy(subtype),
+                String::from_utf8_lossy(manufacturer)
+            ),
             Self::Vst2(id) => write!(formatter, "vst2:{id:08x}"),
             Self::Vst3(id) => {
                 formatter.write_str("vst3:")?;
@@ -205,6 +221,23 @@ impl FromStr for PluginId {
             return Ok(Self::AppleLowPass);
         }
         let unsupported = || PluginError::UnsupportedId(value.to_owned());
+        if let Some(id) = value.strip_prefix("au:aumu:") {
+            let (subtype, manufacturer) = id.split_once(':').ok_or_else(unsupported)?;
+            let fourcc = |value: &str| {
+                let value: [u8; 4] = value.as_bytes().try_into().map_err(|_| unsupported())?;
+                if !value
+                    .iter()
+                    .all(|byte| matches!(byte, b' '..=b'~') && *byte != b':')
+                {
+                    return Err(unsupported());
+                }
+                Ok(value)
+            };
+            return Ok(Self::AuInstrument {
+                subtype: fourcc(subtype)?,
+                manufacturer: fourcc(manufacturer)?,
+            });
+        }
         let (format, hex) = value.split_once(':').ok_or_else(unsupported)?;
         if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(unsupported());

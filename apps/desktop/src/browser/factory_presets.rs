@@ -8,9 +8,15 @@ use std::sync::OnceLock;
 use eframe::egui::{self, Ui, collapsing_header::CollapsingState};
 use ndms_instruments::factory_kits::{Kit, factory_kits};
 use ndms_session::preset::{FactoryPreset, factory_catalog};
-use ndms_session::{DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{DeviceKind, Stamp};
 
-use super::{audition::DevicePreview, library::normalize};
+use super::{
+    audition::{
+        DevicePreview,
+        rows::{Item, Rows},
+    },
+    library::normalize,
+};
 use crate::{devices_editor::factory_kits::BrowserKit, theme, workspace_ui::project_focus};
 
 #[derive(Default)]
@@ -120,36 +126,51 @@ impl DevicePresets {
         &self,
         ui: &mut Ui,
         terms: &[&str],
-        enabled: bool,
-        session: &ProjectSession,
-        track: Option<TrackId>,
+        target: &super::BrowserTarget<'_>,
         rhythm: bool,
+        preview_rows: &mut Rows,
     ) -> usize {
         if self.kits.is_empty() {
             return 0;
         }
+        let enabled = !target.blocked;
+        let session = target.session;
+        let track = target.selected_track.filter(|_| !target.master_selected);
+        let instrument = if rhythm { "Rhythm" } else { "Drum Rack" };
         ui.indent("factory kits", |ui| {
             let mut rows = 0;
             for kit in self.kits.iter().filter(|kit| matches(&kit.name, terms)) {
-                let response = ui
-                    .add_enabled_ui(enabled, |ui| {
-                        ui.add_sized(
-                            [ui.available_width().max(0.0), 28.0],
-                            theme::quiet_button(&kit.name)
-                                .sense(egui::Sense::click_and_drag())
-                                .truncate(),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(&kit.blurb);
-                let payload = BrowserKit::new(session.stamp(), kit, rhythm);
-                if enabled && response.drag_started_by(egui::PointerButton::Primary) {
-                    response.dnd_set_drag_payload(payload);
-                }
-                if project_focus(ui, response).clicked() {
-                    let track = track.filter(|_| !ui.input(|input| input.modifiers.alt));
-                    payload.enqueue(ui.ctx(), session, track);
-                }
+                ui.horizontal(|ui| {
+                    let width = ui.available_width()
+                        - DevicePreview::BUTTON_WIDTH
+                        - ui.spacing().item_spacing.x;
+                    let response = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            ui.add_sized(
+                                [width.max(0.0), 28.0],
+                                theme::quiet_button(&kit.name)
+                                    .sense(egui::Sense::click_and_drag())
+                                    .truncate(),
+                            )
+                        })
+                        .inner
+                        .on_hover_text(&kit.blurb);
+                    let payload = BrowserKit::new(session.stamp(), kit, rhythm);
+                    if enabled && response.drag_started_by(egui::PointerButton::Primary) {
+                        response.dnd_set_drag_payload(payload);
+                    }
+                    let response = project_focus(ui, response);
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_description(instrument);
+                    });
+                    if response.clicked() {
+                        let track = track.filter(|_| !ui.input(|input| input.modifiers.alt));
+                        payload.enqueue(ui.ctx(), session, track);
+                    }
+                    let name = format!("{} · {instrument}", kit.name);
+                    let play = DevicePreview::button(ui, &name, enabled, None);
+                    preview_rows.record(&response, Item::Kit(kit, rhythm), play);
+                });
                 rows += 1;
             }
             rows
@@ -163,7 +184,7 @@ impl DevicePresets {
         terms: &[&str],
         enabled: bool,
         stamp: Option<Stamp>,
-        preview: &mut Option<DevicePreview>,
+        preview_rows: &mut Rows,
         mut select: impl FnMut(&Ui, &'static FactoryPreset),
     ) -> usize {
         let mut show_leaf = |ui: &mut Ui, preset: &'static FactoryPreset| {
@@ -194,10 +215,12 @@ impl DevicePresets {
                 {
                     super::device_drop::Source::Factory(preset).start(&response, stamp);
                 }
-                if project_focus(ui, response).clicked() && enabled {
+                let response = project_focus(ui, response);
+                if response.clicked() && enabled {
                     select(ui, preset);
                 }
-                if can_preview {
+                let mut play = false;
+                let item = if can_preview {
                     let checked_patch =
                         DevicePreview::checks_preset(preset.kind, preset.builtin_kind)
                             .then(|| preset.patch(false))
@@ -205,15 +228,12 @@ impl DevicePresets {
                     let reason = checked_patch
                         .as_ref()
                         .and_then(DevicePreview::unavailable_reason);
-                    if DevicePreview::button(ui, preset.name(), stamp.is_some(), reason)
-                        && let Some(patch) = checked_patch.or_else(|| preset.patch(false))
-                    {
-                        *preview = Some(DevicePreview {
-                            name: preset.name().into(),
-                            patch,
-                        });
-                    }
-                }
+                    play = DevicePreview::button(ui, preset.name(), stamp.is_some(), reason);
+                    Item::Factory(preset)
+                } else {
+                    Item::Unavailable("This factory preset has no self-contained preview.")
+                };
+                preview_rows.record(&response, item, play);
             });
         };
         ui.indent("factory presets", |ui| {

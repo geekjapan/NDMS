@@ -195,6 +195,7 @@ enum Modal {
         request: browser::device_drop::Request,
         question: &'static str,
     },
+    FlattenTrack(ndms_session::Stamp, TrackId),
     Help(workspace_ui::help::Dialog),
     Changes(Transition),
     Export(workspace_ui::ExportForm),
@@ -229,6 +230,7 @@ enum Action {
     Export,
     CancelExport,
     TrackFreeze(ndms_session::Stamp, freeze::Edit, Vec<TrackId>),
+    ConfirmFlatten(ndms_session::Stamp, TrackId),
     CancelFreeze,
     ForgetCustomApprovals,
     OpenMcp,
@@ -276,6 +278,10 @@ enum Action {
     ImportCustomDevice,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
+    NavigatePaletteTrack(u64, Option<TrackId>, bool),
+    AddPaletteModulator(ndms_session::Stamp, TrackId, u8, bool),
+    AddBrowserModulator(browser::ModularInsert),
+    BrowserHistory(workspace_ui::history::Choice),
     UndoPaletteItem(ndms_session::Stamp),
     ToggleClipTrackMode,
     RunPaletteTool(scripting::ScriptAction),
@@ -319,6 +325,8 @@ enum Action {
     Recovery,
     History,
     Connect(playback::OutputRoute),
+    SetOutputPairs(String, playback::OutputPairs),
+    SetClickOutput(String, playback::ClickOutput),
     #[cfg(all(windows, target_pointer_width = "64"))]
     ConnectAsio(playback::AsioSelection),
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -468,6 +476,7 @@ struct Desktop {
     script_scene_capture: Option<scripting::SceneCapture>,
     scripts_visible: bool,
     palette: Option<palette::Palette>,
+    palette_usage: palette::Usage,
     palette_return_focus: Option<egui::Id>,
     palette_undo: Option<palette::UndoNotice>,
     detached: bool,
@@ -548,6 +557,7 @@ impl Desktop {
         theme::install(ctx);
         let mut app = Self::empty(state_root.as_deref(), recent);
         app.playback.load_custom_approvals(storage);
+        app.playback.load_output_pairs(storage);
         app.articulation.load(storage);
         if let Some(listener) = &preferences.mcp_listener {
             app.mcp.port = listener.port;
@@ -650,6 +660,7 @@ impl Desktop {
             script_scene_capture: None,
             scripts_visible: false,
             palette: None,
+            palette_usage: Default::default(),
             palette_return_focus: None,
             palette_undo: None,
             detached: false,
@@ -714,6 +725,7 @@ impl Desktop {
             self.modal,
             Some(
                 Modal::Changes(_)
+                    | Modal::FlattenTrack(..)
                     | Modal::Export(_)
                     | Modal::ExportFailed { .. }
                     | Modal::ExportBeforeTransition(_)
@@ -1338,6 +1350,9 @@ impl Desktop {
         }
         if !self.edit_device_commands(ctx, Some(plan.stamp), &plan.commands, true) {
             return;
+        }
+        if let Some(key) = palette::browser_usage(&plan.commands) {
+            self.palette_usage.record(key, false);
         }
         let Some(workspace) = &mut self.workspace else {
             return;
@@ -2033,6 +2048,12 @@ impl Desktop {
             mixer::group_link::GroupLinks::read(&workspace.session).follow_selection(track);
         if !commands.is_empty() {
             self.edit(ctx, |session| session.apply(stamp, &commands));
+            if let Some(workspace) = &self.workspace
+                && self.view == View::Session
+            {
+                self.studio
+                    .keep_selection_after_auto_arm(stamp, workspace.session.stamp(), track);
+            }
         }
     }
 
@@ -2231,6 +2252,7 @@ impl Desktop {
         }
         if !rolling_stop
             && self.recording.capturing()
+            && !self.arrangement_parameter_action(&action)
             && matches!(
                 action,
                 Action::Commands(_)
@@ -2335,6 +2357,7 @@ impl Desktop {
             Action::TrackFreeze(stamp, edit, tracks) => {
                 self.edit_track_freeze(ctx, stamp, edit, tracks);
             }
+            Action::ConfirmFlatten(stamp, track) => self.confirm_flatten(ctx, stamp, track),
             Action::CancelFreeze => self.cancel_freeze(),
             Action::CancelExport => {
                 if self.after_export.is_none() {
@@ -2351,6 +2374,9 @@ impl Desktop {
                 if running && !self.remote.running() {
                     self.tick_remote(ctx, true);
                 }
+            }
+            Action::Assistant(connections::AssistantAction::Guide(anchor)) => {
+                self.reveal_manual_anchor(ctx, anchor);
             }
             Action::Assistant(action) => {
                 let session = self
@@ -2541,6 +2567,43 @@ impl Desktop {
             Action::ImportCustomDevice => self.browser.request_device_import(),
             Action::TogglePalette => self.toggle_palette(ctx),
             Action::InsertPaletteItem(insert) => self.insert_palette_item(insert, ctx),
+            Action::NavigatePaletteTrack(generation, track, devices) => {
+                self.navigate_palette_track(generation, track, devices, ctx);
+            }
+            Action::AddBrowserModulator(insert) => {
+                if self.view != View::Modular
+                    || self.show_welcome
+                    || self.device_editing_blocked()
+                    || self.recording.busy()
+                    || self.pending_project_save.is_some()
+                    || !self.workspace.as_ref().is_some_and(|workspace| {
+                        !workspace.arrangement.master_selected
+                            && workspace.selected_track() == Some(insert.track)
+                            && workspace.session.stamp() == insert.stamp
+                    })
+                {
+                    return;
+                }
+                let track = insert.track;
+                let position = self
+                    .studio
+                    .palette_canvas_position(ctx, insert.stamp, Some(track));
+                let mut id = None;
+                self.edit(ctx, |session| {
+                    id = Some(session.add_modulator(insert.stamp, track, insert.kind)?);
+                    Ok(session.stamp())
+                });
+                if let Some(id) = id {
+                    self.studio.reveal_palette_modulator(track, id, position);
+                    self.palette_usage
+                        .record(palette::UsageKey::Modular(insert.kind), false);
+                    ctx.request_repaint();
+                }
+            }
+            Action::BrowserHistory(choice) => self.apply_docked_history(ctx, choice),
+            Action::AddPaletteModulator(stamp, track, kind, keep_open) => {
+                self.add_palette_modulator(stamp, track, kind, keep_open, ctx);
+            }
             Action::UndoPaletteItem(stamp) => self.undo_palette_item(stamp, ctx),
             Action::ToggleClipTrackMode => {
                 self.settings.current.clip_panel.track_mode =
@@ -2981,6 +3044,10 @@ impl Desktop {
                     && workspace.session.track_index(track).is_some()
                 {
                     workspace.arrangement.select(track);
+                    if self.view == View::Session && self.studio.follow_track(Some(track)) {
+                        workspace.editor.cancel_gestures();
+                        ctx.request_repaint();
+                    }
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                 }
             }
@@ -3022,6 +3089,10 @@ impl Desktop {
                     )
                 {
                     workspace.arrangement.select(track);
+                    if self.view == View::Session && self.studio.follow_track(Some(track)) {
+                        workspace.editor.cancel_gestures();
+                        ctx.request_repaint();
+                    }
                     self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
                 }
             }
@@ -3030,6 +3101,10 @@ impl Desktop {
                     && workspace.session.stamp().generation == generation
                 {
                     workspace.arrangement.select_master();
+                    if self.view == View::Session && self.studio.follow_track(None) {
+                        workspace.editor.cancel_gestures();
+                        ctx.request_repaint();
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -3107,6 +3182,20 @@ impl Desktop {
                     self.status("Finish recording before opening the ASIO control panel.");
                 } else if let Err(error) = self.playback.open_asio_panel() {
                     self.error("Could not open the ASIO control panel", error);
+                }
+            }
+            Action::SetOutputPairs(device, pairs) => {
+                if self.recording.capturing() {
+                    self.status("Finish recording before changing the audio output.");
+                } else if !self.playback.set_output_pairs(device, pairs) {
+                    self.status("Output pairs saved. Apply output to use the new routing.");
+                }
+            }
+            Action::SetClickOutput(device, click) => {
+                if self.recording.capturing() {
+                    self.status("Finish recording before changing the audio output.");
+                } else {
+                    self.playback.set_click_output(device, click);
                 }
             }
             Action::Connect(route) => {
@@ -3438,8 +3527,8 @@ impl Desktop {
         }
         // Record queued controller moves before a remote Stop or Seek closes the pass.
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if self.tempo_recording.armed
-            && self.playback.playing
+        if (self.tempo_recording.armed && self.playback.playing
+            || self.recording.arrangement_captures_parameters())
             && (self.mcp.server.is_some() || self.remote.running())
         {
             self.poll_midi_controller(ctx);
@@ -3479,15 +3568,15 @@ impl Desktop {
         }
         let selected = workspace.and_then(Workspace::selected_track);
         let recording_slots = self.controller_recording_slots();
-        let controller_mode = (
-            self.controller_launch_available() && !self.recording.busy(),
-            recording_slots.as_slice(),
-        );
+        let allowed = self.controller_launch_available();
+        let editing = allowed && !self.recording.busy();
+        let writing_parameters =
+            allowed && self.recording.arrangement_parameter_position().is_some();
         let (controls, launches, tools) = self.midi_monitor.poll_hosted(
             ctx,
             workspace.map(|ws| &ws.session),
             selected,
-            controller_mode,
+            (editing, writing_parameters, recording_slots.as_slice()),
             &mut self.device_editor,
             |note, channel, number, value| {
                 self.scripts
@@ -3497,10 +3586,10 @@ impl Desktop {
         for launch in launches {
             self.controller_launch(ctx, launch);
         }
-        if !controls.is_empty() && !self.recording.busy() && !self.strata_busy() {
+        if !controls.is_empty() && (editing || writing_parameters) && !self.strata_busy() {
             self.dispatch(Action::ControllerCommands(controls), ctx);
         }
-        if let Some(workspace) = &self.workspace {
+        if !writing_parameters && let Some(workspace) = &self.workspace {
             self.scripts
                 .queue_midi_tools(&workspace.session, ctx, tools);
         }
@@ -3722,14 +3811,15 @@ impl Desktop {
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let can_toggle_clip = self.can_toggle_clip_maximized(ctx);
-        let project_control_focused = workspace_ui::project_control_focused(ctx);
+        let browser_visible = self.browser_visible && !self.clip_maximized;
+        let project_control_focused = workspace_ui::project_control_focused(ctx)
+            || (browser_visible && self.browser.tool_has_focus(ctx));
         let activation_focused = ctx
             .memory(|memory| memory.focused())
             .and_then(|id| ctx.read_response(id))
             .is_some_and(|response| response.enabled() && response.sense.senses_click());
         let popup_open = egui::Popup::is_any_open(ctx);
         let can_dismiss_welcome = self.show_welcome && !popup_open;
-        let browser_visible = self.browser_visible && !self.clip_maximized;
         if !self.show_welcome && browser_visible && self.workspace.is_some() && !popup_open {
             self.browser.handle_shortcuts(ctx, shortcuts);
         }
@@ -4127,6 +4217,7 @@ impl eframe::App for Desktop {
         self.midi_monitor.save(storage);
         self.articulation.save(storage);
         self.playback.save_custom_approvals(storage);
+        self.playback.save_output_pairs(storage);
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {

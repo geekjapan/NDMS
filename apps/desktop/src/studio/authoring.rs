@@ -34,6 +34,7 @@ pub(super) struct Editor {
 }
 
 struct Draft {
+    target: Target,
     stamp: Stamp,
     title: String,
     fields: Fields,
@@ -145,12 +146,7 @@ impl Editor {
                 cancel = ui.button(tr("Close editor")).clicked();
             });
         if let Some(change) = change.filter(|_| !cancel && open && current && !recording) {
-            match change.and_then(|commands| {
-                session
-                    .preview(draft.stamp, &commands)
-                    .map_err(|error| error.to_string())?;
-                Ok(commands)
-            }) {
+            match draft.checked_change(session, change) {
                 Ok(commands) => {
                     output.extend(commands);
                     open = false;
@@ -161,6 +157,80 @@ impl Editor {
         if !open || cancel {
             self.draft = None;
         }
+    }
+
+    pub(super) fn keep_draft_after_auto_arm(
+        &mut self,
+        before: Stamp,
+        after: Stamp,
+        target: Target,
+    ) {
+        if let Some(draft) = &mut self.draft
+            && draft.stamp == before
+            && draft.target == target
+        {
+            draft.stamp = after;
+        }
+    }
+
+    pub(super) fn targets(&self, stamp: Stamp, target: Target) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| draft.stamp == stamp && draft.target == target)
+    }
+
+    pub(super) fn show_dock(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        target: Option<Target>,
+        blocked: bool,
+        language: Language,
+    ) -> Vec<Command> {
+        let Some(target) = target else {
+            self.draft = None;
+            ui.label(language.text("Select a scene or slot to inspect."));
+            return Vec::new();
+        };
+        if !self.targets(session.stamp(), target) {
+            self.open(session, target);
+        }
+        let Some(draft) = &mut self.draft else {
+            return Vec::new();
+        };
+        let mut commands = Vec::new();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.strong(&draft.title);
+            let change = ui
+                .add_enabled_ui(!blocked, |ui| {
+                    ui.push_id(
+                        (
+                            draft.stamp.generation,
+                            draft.stamp.revision,
+                            match target {
+                                Target::Slot { track, scene } => Some((track, scene)),
+                                _ => None,
+                            },
+                        ),
+                        |ui| draft.fields.show(ui, false, scene_count(session)),
+                    )
+                    .inner
+                })
+                .inner;
+            if let Some(change) = change.filter(|_| !blocked) {
+                match draft.checked_change(session, change) {
+                    Ok(checked) => {
+                        commands = checked;
+                        draft.error = None;
+                    }
+                    Err(error) => draft.error = Some(error),
+                }
+            }
+            if let Some(error) = &draft.error {
+                ui.label(theme::secondary(error).color(WARNING));
+            }
+        });
+        commands
     }
 
     pub(super) fn discard_on_project_change(&mut self, stamp: Stamp) {
@@ -175,6 +245,18 @@ impl Editor {
 }
 
 impl Draft {
+    fn checked_change(
+        &self,
+        session: &ProjectSession,
+        change: Result<Vec<Command>, String>,
+    ) -> Result<Vec<Command>, String> {
+        let commands = change?;
+        session
+            .preview(self.stamp, &commands)
+            .map_err(|error| error.to_string())?;
+        Ok(commands)
+    }
+
     fn read(session: &ProjectSession, target: Target) -> Option<Self> {
         let config = &session.document().manifest()["session"];
         let (title, fields) = match target {
@@ -224,7 +306,7 @@ impl Draft {
                 }
                 let slots = array(&row["sessionSlots"]);
                 let occupied = |slot: &&Value| index(&slot["scene"]).unwrap_or_default() == scene;
-                let content = if let Some(slot) = slots.iter().find(occupied) {
+                let content = if let Some(slot) = slots.iter().rev().find(occupied) {
                     let occupied = slots
                         .iter()
                         .map(|slot| index(&slot["scene"]).unwrap_or_default())
@@ -253,6 +335,7 @@ impl Draft {
             }
         };
         Some(Self {
+            target,
             stamp: session.stamp(),
             title,
             fields,

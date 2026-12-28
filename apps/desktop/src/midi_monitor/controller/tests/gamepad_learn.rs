@@ -52,6 +52,7 @@ impl Input {
                 selected: session.track_id(0),
                 surface: None,
                 editing,
+                writing_parameters: false,
                 receiving,
             },
             &[],
@@ -397,7 +398,7 @@ fn f1022_gamepad_axis_return_to_rest_records_until_stop() {
             &input.source.poll(),
             app.workspace.as_ref().map(|workspace| &workspace.session),
             Some(track),
-            (true, true, &[]),
+            (true, false, true, &[]),
             &mut app.device_editor,
         );
         if beat == 1.0 {

@@ -36,6 +36,19 @@ pub struct ManualHit {
     pub excerpt: &'static str,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ManualStep {
+    pub anchor: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct ManualTopic {
+    pub hit: ManualHit,
+    pub markdown: &'static str,
+    pub steps: &'static [ManualStep],
+}
+
 #[derive(Deserialize)]
 struct Manual {
     format: u32,
@@ -53,6 +66,8 @@ struct Section {
     slug: String,
     markdown: String,
     twin: Option<String>,
+    #[serde(default)]
+    steps: Vec<ManualStep>,
 }
 
 struct SearchIndex {
@@ -65,6 +80,51 @@ type VectorInputs<'a> = (&'a [f32; 384], &'a [[f32; 384]]);
 static SECTIONS: OnceLock<Vec<Section>> = OnceLock::new();
 static INDEX: OnceLock<SearchIndex> = OnceLock::new();
 static LOCAL_EXCERPTS: OnceLock<Vec<LocalExcerpt>> = OnceLock::new();
+
+/// Resolve a search source or an internal manual link to bundled content.
+pub fn manual_topic(reference: &str) -> Option<ManualTopic> {
+    let sections = SECTIONS.get_or_init(load_sections);
+    let index = INDEX.get_or_init(|| build_index(sections));
+    let ordinal = if let Some(id) = reference.strip_prefix("nota-manual:") {
+        let id = match id.split_once('/') {
+            Some((lang, _)) if language_code(lang).is_some() => id.to_owned(),
+            _ => format!("en/{id}"),
+        };
+        let (page, fragment) = id.split_once('#').unwrap_or((&id, ""));
+        let (lang, page) = page.split_once('/')?;
+        sections
+            .iter()
+            .position(|s| s.lang == lang && s.page == page && s.slug == fragment)
+            .or_else(|| {
+                sections
+                    .iter()
+                    .position(|s| s.lang == lang && s.page == page)
+            })
+            .or_else(|| {
+                sections
+                    .iter()
+                    .position(|s| s.lang == "en" && s.page == page && s.slug == fragment)
+                    .or_else(|| {
+                        sections
+                            .iter()
+                            .position(|s| s.lang == "en" && s.page == page)
+                    })
+            })?
+    } else {
+        index.hits.iter().position(|(_, url)| url == reference)?
+    };
+    let section = &sections[ordinal];
+    let (title, source) = &index.hits[ordinal];
+    Some(ManualTopic {
+        hit: ManualHit {
+            title,
+            source,
+            excerpt: excerpt(&section.markdown),
+        },
+        markdown: &section.markdown,
+        steps: &section.steps,
+    })
+}
 
 /// Search bundled Nota manuals without a model or an explicit interface language.
 pub fn search_manual(

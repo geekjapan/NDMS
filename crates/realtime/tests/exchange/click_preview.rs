@@ -40,6 +40,32 @@ fn stopped_click_loops_at_project_tempo_mutes_the_second_step_and_never_moves_pl
 }
 
 #[test]
+fn f2062_stopped_click_uses_live_output_with_metronome_off() {
+    let (mut control, mut callback) = connect(silent(), FIRST);
+    control.set_click_output(ClickDestination::Cue, 0.5);
+    assert!(control.preview_click(FIRST.generation, Some(pattern())));
+    let mut device = [f32::NAN; 4 * 128];
+    assert_eq!(
+        memory_operations(|| {
+            callback.process_interleaved_with_cue(
+                &mut device,
+                4,
+                [0, 1, 2, 3],
+                |sample| sample,
+                |_, _, _, _| {},
+            );
+        }),
+        (0, 0)
+    );
+    let expected = (std::f64::consts::TAU * 1500.0 / f64::from(RATE)).sin() as f32
+        * (1439.0 / 1440.0)
+        * 0.5
+        * 0.5;
+    assert_eq!(&device[4..8], &[0.0, 0.0, expected, expected]);
+    assert_eq!(control.snapshot().position, 0);
+}
+
+#[test]
 fn stopped_click_obeys_cue_route_and_count_in_and_project_changes_cancel_it() {
     let original = ProjectDocument::new();
     let mut manifest = original.manifest().clone();

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>NDMSNote</string>
+  <key>CFBundleIdentifier</key><string>org.ndms.fixture.au.note</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>AudioComponents</key>
+  <array>
+    <dict>
+      <key>type</key><string>aumu</string>
+      <key>subtype</key><string>NDN1</string>
+      <key>manufacturer</key><string>Ndms</string>
+      <key>factoryFunction</key><string>NDMSNoteFactory</string>
+      <key>version</key><integer>1</integer>
+      <key>name</key><string>NDMS: Note</string>
+    </dict>
+    <dict>
+      <key>type</key><string>aumu</string>
+      <key>subtype</key><string>NOMI</string>
+      <key>manufacturer</key><string>Ndms</string>
+      <key>factoryFunction</key><string>NDMSNoteWithoutMidiFactory</string>
+      <key>version</key><integer>1</integer>
+      <key>name</key><string>NDMS: No MIDI input</string>
+    </dict>
+    <dict>
+      <key>type</key><string>aumu</string>
+      <key>subtype</key><string>NOFA</string>
+      <key>manufacturer</key><string>Ndms</string>
+      <key>factoryFunction</key><string>NDMSNonexistentFactory</string>
+      <key>version</key><integer>1</integer>
+      <key>name</key><string>NDMS: No factory symbol</string>
+    </dict>
+    <dict>
+      <key>type</key><string>aumu</string>
+      <key>subtype</key><string>NORE</string>
+      <key>manufacturer</key><string>Ndms</string>
+      <key>factoryFunction</key><string>NDMSNoteWithoutRenderFactory</string>
+      <key>version</key><integer>1</integer>
+      <key>name</key><string>NDMS: No render method</string>
+    </dict>
+  </array>
+</dict>
+</plist>

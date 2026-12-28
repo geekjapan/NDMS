@@ -34,6 +34,14 @@ impl Offscreen {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> Vec<(NodeId, Node)> {
+        self.frame_output(events)
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+    }
+
+    fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += 0.05;
         let mut actions = Vec::new();
         let output = self.ctx.run(
@@ -48,7 +56,7 @@ impl Offscreen {
         for action in actions {
             self.app.dispatch(action, &self.ctx);
         }
-        output.platform_output.accesskit_update.unwrap().nodes
+        output
     }
 
     fn activate(&mut self, label: &str) {
@@ -274,4 +282,78 @@ fn f2310_wide_controls_scroll_under_a_fixed_dock_header() {
         "Import control should scroll fully into the visible dock: {before:?} → {after:?}",
     );
     assert_eq!(bounds(&nodes, "Close Scripts"), close);
+}
+
+#[test]
+fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
+    let mut view = Offscreen::new(vec2(1280.0, 900.0));
+    view.app.view = crate::View::Session;
+    view.app.dispatch(Action::OpenAssistant, &view.ctx);
+    let before = view.app.workspace.as_ref().unwrap().session.stamp();
+    let playhead = view.app.playback.beat;
+    let nodes = view.frame(vec![]);
+    let search = nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.role() == Role::TextInput && node.placeholder() == Some("Search manual"))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("manual search field");
+    let at = pos2(
+        ((search.x0 + search.x1) * 0.5) as f32,
+        ((search.y0 + search.y1) * 0.5) as f32,
+    );
+    view.frame(vec![Event::PointerMoved(at), pointer(at, true)]);
+    view.frame(vec![pointer(at, false)]);
+    view.frame(vec![Event::Text("write a few notes".into())]);
+    view.frame(vec![key(Key::Enter)]);
+
+    let nodes = view.frame(vec![]);
+    assert!(nodes.iter().any(|(_, node)| {
+        node.value()
+            .is_some_and(|label| label.contains("Write a few notes"))
+    }));
+    view.activate("Show me");
+    assert_eq!(view.app.view, crate::View::Arrangement);
+    let frame = view.frame_output(vec![]);
+    let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Step 1 of 3"))
+    );
+    let arrangement = bounds(&nodes, "Arrangement");
+    assert!(frame.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Rect(rect) if rect.stroke.color == crate::theme::AMBER
+            && rect.stroke.width == 2.0 && rect.rect.contains(arrangement.center())
+    )));
+    view.activate("Next");
+    let nodes = view.frame(vec![]);
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Step 2 of 3"))
+    );
+    assert!(nodes.iter().any(|(_, node)| node.value()
+        == Some("First, select a MIDI clip and open it in the Clip editor.")));
+    view.activate("Back");
+    assert!(
+        view.frame(vec![])
+            .iter()
+            .any(|(_, node)| node.value() == Some("Step 1 of 3"))
+    );
+    view.frame(vec![key(Key::Escape)]);
+    assert!(
+        !view
+            .frame(vec![])
+            .iter()
+            .any(|(_, node)| node.value() == Some("Step 1 of 3"))
+    );
+
+    let session = &view.app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), before);
+    assert!(!session.can_undo());
+    assert_eq!(view.app.playback.beat, playhead);
 }

@@ -2,9 +2,13 @@
 // Automation recording follows Nota's EngineAutomationWrite.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    AutomationBreakpoint, AutomationPoint, AutomationTarget, Command, DeviceKind, ProjectSession,
-    SessionError, Stamp, device,
+    AutomationBreakpoint, AutomationPoint, AutomationTarget, Command, CommandSnapshot, DeviceKind,
+    EditPreview, ProjectSession, SessionError, Snapshot, Stamp, device,
     edit::Candidate,
     section_edit::{check_automation_overdub_start, overdub_automation},
 };
@@ -65,46 +69,205 @@ impl AutomationBreakpoint {
     }
 }
 
+/// A validated parameter overdub and the revision it belongs to.
+#[derive(Clone)]
+pub struct RecordedParameters {
+    stamp: Stamp,
+    document: ndms_project::ProjectDocument,
+    pub(crate) targets: Vec<ManualTarget>,
+}
+
+impl RecordedParameters {
+    pub fn document(&self) -> &ndms_project::ProjectDocument {
+        &self.document
+    }
+
+    pub(crate) fn project(
+        &self,
+        stamp: Stamp,
+    ) -> Result<&ndms_project::ProjectDocument, SessionError> {
+        stamp.check(self.stamp)?;
+        Ok(&self.document)
+    }
+}
+
+/// Arrangement writes that can be rebound to fresh session identities after recovery.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParameterCheckpoint {
+    source: [u8; 32],
+    takes: BTreeMap<usize, Vec<CheckpointWrite>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointWrite {
+    target: CheckpointTarget,
+    samples: Vec<AutomationBreakpoint>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
+enum CheckpointTarget {
+    Volume {
+        track: usize,
+    },
+    Pan {
+        track: usize,
+    },
+    MasterVolume,
+    MasterPan,
+    Device {
+        track: usize,
+        kind: DeviceKind,
+        index: usize,
+        parameter: usize,
+    },
+    RhythmBank {
+        track: usize,
+        bank: u8,
+    },
+    RhythmParameter {
+        track: usize,
+        parameter: usize,
+    },
+}
+
+impl ParameterCheckpoint {
+    pub fn is_empty(&self) -> bool {
+        self.takes.is_empty()
+    }
+
+    pub fn discard(&mut self, index: usize) {
+        self.takes.remove(&index);
+    }
+
+    pub fn prepare(
+        &self,
+        session: &ProjectSession,
+        expected: Stamp,
+        index: usize,
+    ) -> Result<Option<RecordedParameters>, SessionError> {
+        session.check_stamp(expected)?;
+        if self.source != manifest_digest(session.document())? {
+            return Err(SessionError::SavedDocumentMismatch);
+        }
+        let Some(writes) = self.takes.get(&index) else {
+            return Ok(None);
+        };
+        let writes = writes
+            .iter()
+            .map(|write| {
+                let value = write
+                    .samples
+                    .last()
+                    .filter(|_| write.samples.len() <= crate::MAX_BUILTIN_AUTOMATION_POINTS + 1)
+                    .ok_or(SessionError::InvalidEdit(
+                        "invalid recovered automation samples",
+                    ))?
+                    .value;
+                let command =
+                    write
+                        .target
+                        .command(session, value)
+                        .ok_or(SessionError::InvalidEdit(
+                            "invalid recovered automation target",
+                        ))?;
+                Ok((command, write.samples.clone()))
+            })
+            .collect::<Result<Vec<_>, SessionError>>()?;
+        let (parameters, _) = session
+            .command_snapshot()
+            .prepare_recorded_parameters(&writes)?;
+        Ok(Some(parameters))
+    }
+}
+
+fn manifest_digest(document: &ndms_project::ProjectDocument) -> Result<[u8; 32], SessionError> {
+    document
+        .manifest_digest()
+        .map_err(|_| SessionError::InvalidEdit("invalid recording source manifest"))
+}
+
+impl CheckpointTarget {
+    fn write(snapshot: &Snapshot, command: &Command) -> Option<Self> {
+        let (target, _) = snapshot.recordable_parameter(command)?;
+        let row = |track| snapshot.ids.track_index(track);
+        Some(match command {
+            Command::EditRhythm {
+                track,
+                edit: crate::RhythmEdit::SelectBank { bank },
+            } => Self::RhythmBank {
+                track: row(*track)?,
+                bank: *bank,
+            },
+            Command::EditRhythm { track, .. } => {
+                let AutomationTarget::Device { param, .. } = target else {
+                    return None;
+                };
+                Self::RhythmParameter {
+                    track: row(*track)?,
+                    parameter: param,
+                }
+            }
+            _ => match target {
+                AutomationTarget::Volume { track } => Self::Volume { track: row(track)? },
+                AutomationTarget::Pan { track } => Self::Pan { track: row(track)? },
+                AutomationTarget::MasterVolume => Self::MasterVolume,
+                AutomationTarget::MasterPan => Self::MasterPan,
+                AutomationTarget::Device { device, param } => {
+                    let position = snapshot.ids.device_position(device)?;
+                    Self::Device {
+                        track: position.track,
+                        kind: position.kind,
+                        index: position.index,
+                        parameter: param,
+                    }
+                }
+                _ => return None,
+            },
+        })
+    }
+
+    fn command(&self, session: &ProjectSession, value: f64) -> Option<Command> {
+        Some(match *self {
+            Self::Volume { track } => Command::SetVolume {
+                track: session.track_id(track)?,
+                value,
+            },
+            Self::Pan { track } => Command::SetPan {
+                track: session.track_id(track)?,
+                value,
+            },
+            Self::MasterVolume => Command::SetMasterVolume { volume: value },
+            Self::MasterPan => Command::SetMasterPan { pan: value },
+            Self::Device {
+                track,
+                kind,
+                index,
+                parameter,
+            } => Command::SetDeviceParameter {
+                device: session.device_id_at_track_index(track, kind, index)?,
+                index: parameter,
+                value,
+            },
+            Self::RhythmBank { track, bank } => Command::EditRhythm {
+                track: session.track_id(track)?,
+                edit: crate::RhythmEdit::SelectBank { bank },
+            },
+            Self::RhythmParameter { track, parameter } => Command::EditRhythm {
+                track: session.track_id(track)?,
+                edit: crate::RhythmEdit::SetParameters {
+                    values: vec![(parameter, value as f32)],
+                },
+            },
+        })
+    }
+}
+
 impl ProjectSession {
     pub fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
-        let (target, value) = match command {
-            Command::EditRhythm { track, edit } => {
-                let (param, value) = device::rhythm::automation_value(edit)?;
-                let device = self.device_id(*track, DeviceKind::Instrument, 0)?;
-                (AutomationTarget::Device { device, param }, value)
-            }
-            _ => change(command)?,
-        };
-        if let AutomationTarget::Device { device, param } = target {
-            let position = self.current.ids.device_position(device)?;
-            let node = device::node(self.document().manifest(), position);
-            let code = device::code(node, position.kind).ok()?;
-            match position.kind {
-                DeviceKind::Audio => {
-                    let parameter =
-                        ndms_effects::builtin_parameters(u32::try_from(code).ok()?)?.get(param)?;
-                    if parameter.flags & ndms_effects::ParameterInfo::CONFIG != 0
-                        || parameter.minimum >= parameter.maximum
-                    {
-                        return None;
-                    }
-                }
-                DeviceKind::Instrument => {
-                    ndms_instruments::named_automation_parameter(code, param)?;
-                }
-                DeviceKind::Midi => {
-                    let kind =
-                        *ndms_midi_effects::MidiEffectKind::ALL.get(usize::try_from(code).ok()?)?;
-                    if !kind.automation_parameter_supported(param)
-                        || (kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
-                            && matches!(param, 0 | 3))
-                    {
-                        return None;
-                    }
-                }
-            }
-        }
-        Some((target, value))
+        self.current.recordable_parameter(command)
     }
 
     pub fn check_parameter_recording_start(
@@ -138,6 +301,126 @@ impl ProjectSession {
         writes: &[(Command, Vec<AutomationBreakpoint>)],
     ) -> Result<(Stamp, bool), SessionError> {
         self.check_stamp(stamp)?;
+        let (preview, simplified) = self.current.preview_recorded_parameters(stamp, writes)?;
+        let after = self.commit_preview(preview)?;
+        let targets: Vec<_> = self.current.recorded_parameter_targets(writes).collect();
+        for target in targets {
+            self.manual_automation.remove(&target);
+        }
+        Ok((after, simplified))
+    }
+}
+
+impl CommandSnapshot {
+    pub fn checkpoint_parameters(
+        &self,
+        takes: &BTreeMap<usize, Vec<(Command, Vec<AutomationBreakpoint>)>>,
+    ) -> Result<ParameterCheckpoint, SessionError> {
+        let takes = takes
+            .iter()
+            .map(|(&index, writes)| {
+                let writes = writes
+                    .iter()
+                    .map(|(command, samples)| {
+                        let target = CheckpointTarget::write(&self.current, command).ok_or(
+                            SessionError::InvalidEdit("unsupported recorded automation target"),
+                        )?;
+                        Ok(CheckpointWrite {
+                            target,
+                            samples: samples.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, SessionError>>()?;
+                Ok((index, writes))
+            })
+            .collect::<Result<_, SessionError>>()?;
+        Ok(ParameterCheckpoint {
+            source: manifest_digest(&self.current.document)?,
+            takes,
+        })
+    }
+
+    /// Prepare Arrangement parameter changes without committing a separate edit.
+    pub fn prepare_recorded_parameters(
+        &self,
+        writes: &[(Command, Vec<AutomationBreakpoint>)],
+    ) -> Result<(RecordedParameters, bool), SessionError> {
+        let (preview, simplified) = self
+            .current
+            .preview_recorded_parameters(self.stamp, writes)?;
+        Ok((
+            RecordedParameters {
+                stamp: self.stamp,
+                document: preview.document().clone(),
+                targets: self.current.recorded_parameter_targets(writes).collect(),
+            },
+            simplified,
+        ))
+    }
+}
+
+impl Snapshot {
+    fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
+        let (target, value) = match command {
+            Command::EditRhythm { track, edit } => {
+                let (param, value) = device::rhythm::automation_value(edit)?;
+                let track = self.ids.track_index(*track)?;
+                let device = *self.ids.0[track].devices(DeviceKind::Instrument).first()?;
+                (AutomationTarget::Device { device, param }, value)
+            }
+            _ => change(command)?,
+        };
+        if let AutomationTarget::Device { device, param } = target {
+            let position = self.ids.device_position(device)?;
+            let node = device::node(self.document.manifest(), position);
+            let code = device::code(node, position.kind).ok()?;
+            match position.kind {
+                DeviceKind::Audio => {
+                    let parameter =
+                        ndms_effects::builtin_parameters(u32::try_from(code).ok()?)?.get(param)?;
+                    if parameter.flags & ndms_effects::ParameterInfo::CONFIG != 0
+                        || parameter.minimum >= parameter.maximum
+                    {
+                        return None;
+                    }
+                }
+                DeviceKind::Instrument => {
+                    ndms_instruments::named_automation_parameter(code, param)?;
+                }
+                DeviceKind::Midi => {
+                    let kind =
+                        *ndms_midi_effects::MidiEffectKind::ALL.get(usize::try_from(code).ok()?)?;
+                    if !kind.automation_parameter_supported(param)
+                        || (kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
+                            && matches!(param, 0 | 3))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some((target, value))
+    }
+
+    fn recorded_parameter_targets<'a>(
+        &'a self,
+        writes: &'a [(Command, Vec<AutomationBreakpoint>)],
+    ) -> impl Iterator<Item = ManualTarget> + 'a {
+        writes
+            .iter()
+            .filter_map(|(command, _)| match self.recordable_parameter(command) {
+                Some((AutomationTarget::Device { device, param }, _)) => {
+                    Some(ManualTarget::Parameter(device, param))
+                }
+                _ => ManualTarget::from_command(command),
+            })
+    }
+
+    fn preview_recorded_parameters(
+        &self,
+        stamp: Stamp,
+        writes: &[(Command, Vec<AutomationBreakpoint>)],
+    ) -> Result<(EditPreview, bool), SessionError> {
         let mut simplified = false;
         let preview = self.build_preview(
             stamp,
@@ -161,19 +444,7 @@ impl ProjectSession {
             },
             writes.is_empty(),
         )?;
-        let after = self.commit_preview(preview)?;
-        for (command, _) in writes {
-            let target = match self.recordable_parameter(command) {
-                Some((AutomationTarget::Device { device, param }, _)) => {
-                    Some(ManualTarget::Parameter(device, param))
-                }
-                _ => ManualTarget::from_command(command),
-            };
-            if let Some(target) = target {
-                self.manual_automation.remove(&target);
-            }
-        }
-        Ok((after, simplified))
+        Ok((preview, simplified))
     }
 }
 

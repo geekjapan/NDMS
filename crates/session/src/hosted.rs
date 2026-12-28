@@ -27,8 +27,10 @@ pub(crate) fn insert_instrument(
     plugin: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
-    if !matches!(plugin, PluginId::Vst3(_)) {
-        return Err(SessionError::InvalidEdit("hosted instruments require VST3"));
+    if plugin.binary_format().is_none() {
+        return Err(SessionError::InvalidEdit(
+            "hosted instruments require a binary plugin",
+        ));
     }
     let index = edit.track_index(track)?;
     let mut instrument = json!({"kind":-1,"pluginId":plugin,"bypassed":true});
@@ -40,9 +42,12 @@ pub(crate) fn insert_instrument(
 
 fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
     match kind {
-        DeviceKind::Audio => node["builtinKind"].as_i64() == Some(-1),
+        DeviceKind::Audio => {
+            node["builtinKind"].as_i64() == Some(-1)
+                && !matches!(plugin, PluginId::AuInstrument { .. })
+        }
         DeviceKind::Instrument => {
-            node["kind"].as_i64() == Some(-1) && matches!(plugin, PluginId::Vst3(_))
+            node["kind"].as_i64() == Some(-1) && plugin.binary_format().is_some()
         }
         DeviceKind::Midi => false,
     }
@@ -110,6 +115,11 @@ pub(crate) fn insert(
     plugin_id: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
+    if matches!(plugin_id, PluginId::AuInstrument { .. }) {
+        return Err(SessionError::InvalidEdit(
+            "AU instruments require an instrument slot",
+        ));
+    }
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();
     if index > count {
@@ -177,8 +187,10 @@ pub(crate) fn set_state(
         ));
     }
     if bytes.len() > 32 * 1024
-        || (plugin == PluginId::AppleLowPass
-            && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
+        || (matches!(
+            plugin,
+            PluginId::AppleLowPass | PluginId::AuInstrument { .. }
+        ) && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
     {
         return Err(PluginError::InvalidState.into());
     }

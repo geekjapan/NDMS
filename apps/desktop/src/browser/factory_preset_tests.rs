@@ -165,11 +165,26 @@ fn factory_kits_in_browser_create_the_listed_instrument_and_replace_an_existing_
             );
         }
         let stamp = session.stamp();
+        let target = expanded
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|update| {
+                update.nodes.iter().find(|(_, node)| {
+                    node.label() == Some(kit) && node.description() == Some(device)
+                })
+            })
+            .map(|(id, _)| *id)
+            .expect("kit under the requested instrument");
         frame(
             &mut browser,
             &session,
             selected,
-            vec![click(&expanded, kit)],
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target,
+                data: None,
+            })],
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !browser.pump(&ctx, &mut session, selected, 0.0).unwrap() {
@@ -222,7 +237,7 @@ fn factory_kits_in_browser_create_the_listed_instrument_and_replace_an_existing_
 fn factory_kits_drag_from_browser_to_existing_and_new_tracks() {
     use crate::{View, settings::SessionGridOrientation};
 
-    let center = |output: &egui::FullOutput, name: &str, max_x: f64| {
+    let center = |output: &egui::FullOutput, name: &str, description: Option<&str>, max_x: f64| {
         let bounds = output
             .platform_output
             .accesskit_update
@@ -231,7 +246,9 @@ fn factory_kits_drag_from_browser_to_existing_and_new_tracks() {
             .nodes
             .iter()
             .filter(|(_, node)| {
-                node.label() == Some(name) && node.supports_action(egui::accesskit::Action::Click)
+                node.label() == Some(name)
+                    && description.is_none_or(|description| node.description() == Some(description))
+                    && node.supports_action(egui::accesskit::Action::Click)
             })
             .filter_map(|(_, node)| node.bounds())
             .find(|bounds| bounds.x1 <= max_x)
@@ -277,12 +294,13 @@ fn factory_kits_drag_from_browser_to_existing_and_new_tracks() {
             } else {
                 "Edit slot on Kit target in scene 1"
             },
+            None,
             f64::INFINITY,
         );
         let start_drag = |app: &mut Desktop, to: Pos2| {
             app.devices_detail_visible = false;
             let output = desktop_draw(&ctx, app, Vec::new());
-            let source = center(&output, "Kompakt", 300.0);
+            let source = center(&output, "Kompakt", Some("Drum Rack"), 300.0);
             desktop_draw(&ctx, app, pointer(source, primary, true));
             desktop_draw(&ctx, app, vec![Event::PointerMoved(to)]);
             assert!(

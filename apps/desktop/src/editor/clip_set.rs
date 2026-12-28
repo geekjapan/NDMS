@@ -114,6 +114,17 @@ pub(super) struct ClipSet<'a> {
 
 impl<'a> ClipSet<'a> {
     pub(super) fn new(primary: SelectedClip<'a>, editor: &Editor) -> Option<Self> {
+        if primary.session_slot.is_some() {
+            let active = OpenClip::new(primary, false)?;
+            return Some(Self {
+                clips: vec![active],
+                active,
+                references: Vec::new(),
+                track_mode: false,
+                origin: primary.clip.start,
+                length: primary.clip.end - primary.clip.start,
+            });
+        }
         let state = &editor.multi_clip;
         let track_mode = editor.clip_panel.track_mode;
         let mut clips = vec![OpenClip::new(primary, state.locked.contains(&primary.id))?];

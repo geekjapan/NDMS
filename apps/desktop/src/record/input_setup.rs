@@ -73,9 +73,18 @@ impl<'a> InputLayout<'a> {
         }
     }
 
+    pub(crate) fn is_standard_choice(self, first: u16, width: u8) -> bool {
+        (width == 1 || first.is_multiple_of(2)) && self.allows(first, width)
+    }
+
     pub(crate) fn choices(self) -> impl Iterator<Item = (u16, u8)> {
         (0..self.channels)
-            .flat_map(|first| [(first, 1), (first, 2)])
+            .map(|first| (first, 1))
+            .chain(
+                (0..self.channels.saturating_sub(1))
+                    .step_by(2)
+                    .map(|first| (first, 2)),
+            )
             .filter(move |&(first, width)| self.allows(first, width))
     }
 }
@@ -248,6 +257,9 @@ impl RecordingState {
                 ui.separator();
                 ui.strong(tr("Stereo pairs"));
                 for first in 0..device.layout.channels - 1 {
+                    if first % 2 != 0 && setup.name(first, 2).is_none() {
+                        continue;
+                    }
                     ui.horizontal_wrapped(|ui| {
                         let label = physical_label(first, 2);
                         ui.label(label);
@@ -501,6 +513,27 @@ mod tests {
                 Some("Vocal mic".into()),
                 Some(String::new())
             ]
+        );
+    }
+
+    #[test]
+    fn f0874_device_lists_mono_and_odd_start_stereo_but_keeps_legacy_input_usable() {
+        let mut setup = InputSetup::default();
+        setup.set_name(1, 2, "Previously configured");
+        let layout = InputLayout {
+            channels: 5,
+            active: None,
+            names: &[],
+            setup: Some(&setup),
+        };
+        assert_eq!(
+            layout.choices().collect::<Vec<_>>(),
+            [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (0, 2), (2, 2)]
+        );
+        assert!(layout.allows(1, 2));
+        assert_eq!(
+            layout.track_caption(1, 2, Language::English),
+            "Previously configured (Stereo 2 + 3)"
         );
     }
 

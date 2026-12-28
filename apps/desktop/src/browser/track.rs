@@ -152,22 +152,19 @@ impl State {
                             );
                         });
                     }
-                    if let Some(edit) = freeze::Edit::of(node) {
-                        let blocked = controls.freeze.blocked(edit);
-                        let mut response = ui.add_enabled(
-                            blocked.is_none(),
-                            Button::new(edit.label(1, controls.language)),
-                        );
-                        if let Some(reason) = blocked {
-                            response =
-                                response.on_disabled_hover_text(controls.language.text(reason));
+                    ui.horizontal_wrapped(|ui| {
+                        for &edit in freeze::Edit::entries(session, track) {
+                            let blocked = controls.freeze.blocked_for(edit, session, track);
+                            let response = edit.control(ui, 1, controls.language, blocked);
+                            if crate::workspace_ui::project_focus(ui, response).clicked() {
+                                controls.actions.push(Action::TrackFreeze(
+                                    stamp,
+                                    edit,
+                                    vec![track],
+                                ));
+                            }
                         }
-                        if crate::workspace_ui::project_focus(ui, response).clicked() {
-                            controls
-                                .actions
-                                .push(Action::TrackFreeze(stamp, edit, vec![track]));
-                        }
-                    }
+                    });
                     if kind == 1 {
                         ui.add_enabled_ui(controls.can_edit, |ui| {
                             controls
@@ -229,6 +226,18 @@ fn audio_input(
                 egui::ScrollArea::vertical()
                     .max_height(200.0)
                     .show(ui, |ui| {
+                        if source == Some(0)
+                            && let Some((first, width)) = hardware
+                            && !layout.is_standard_choice(first, width)
+                        {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::selectable(
+                                    true,
+                                    layout.track_caption(first, width, language),
+                                ),
+                            );
+                        }
                         for (first, width) in layout.choices() {
                             if ui
                                 .selectable_label(

@@ -47,7 +47,7 @@ impl ApprovedPlugin {
 
     fn row(&self, index: i32) -> Value {
         let format = match self.id {
-            PluginId::AppleLowPass => "AU",
+            PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AU",
             PluginId::Vst2(_) => "VST2",
             PluginId::Vst3(_) => "VST3",
         };

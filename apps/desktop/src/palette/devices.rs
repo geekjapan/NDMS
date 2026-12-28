@@ -5,6 +5,7 @@
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Context, Id, Modifiers};
+use ndms_plugins::{PluginDescriptor, PluginId};
 use ndms_session::preset::{self, PresetPatch, PresetTarget};
 use ndms_session::{Command, DeviceId, DeviceKind, SessionError, Stamp, TrackId, TrackKind};
 
@@ -16,6 +17,7 @@ const STAGES: [DeviceKind; 3] = [DeviceKind::Instrument, DeviceKind::Audio, Devi
 #[derive(Clone, PartialEq)]
 enum Source {
     Builtin,
+    Plugin(PluginId, String),
     Factory(&'static str),
     User(PresetPatch),
 }
@@ -44,8 +46,9 @@ impl Entry {
         }
     }
 
-    pub(super) fn category(&self) -> &'static str {
-        match self.source {
+    pub(super) fn category(&self) -> &str {
+        match &self.source {
+            Source::Plugin(_, detail) => detail,
             Source::Builtin => family(self.stage),
             Source::Factory(_) => "Factory preset",
             Source::User(_) => "User preset",
@@ -61,41 +64,50 @@ impl Entry {
         }
     }
 
-    fn score(&self, query: &str) -> Option<u8> {
-        if query == self.name_key {
-            return Some(0);
-        }
-        let mut score = 1;
-        for term in query.split_whitespace() {
-            if self.name_key.contains(term) {
-                continue;
-            }
-            if self.search.contains(term) {
-                score = score.max(2);
-                continue;
-            }
-            if term.chars().count() < 3 {
-                return None;
-            }
-            if self
-                .name_key
-                .split_whitespace()
-                .any(|word| one_edit(term, word))
-            {
-                score = score.max(3);
-                continue;
-            }
-            let mut text = self.name_key.chars();
-            if !term
-                .chars()
-                .all(|letter| text.any(|candidate| candidate == letter))
-            {
-                return None;
-            }
-            score = score.max(4);
-        }
-        Some(score)
+    pub(super) fn score(&self, query: &str) -> Option<u8> {
+        score(query, &self.name_key, &self.search)
     }
+
+    pub(super) fn usage_key(&self) -> Option<super::UsageKey> {
+        Some(match self.source {
+            Source::Builtin => super::UsageKey::Builtin(self.stage, self.builtin),
+            Source::Plugin(id, _) => super::UsageKey::Plugin(id),
+            Source::Factory(id) => super::UsageKey::Factory(id),
+            Source::User(_) => return None,
+        })
+    }
+}
+
+pub(super) fn score(query: &str, name: &str, search: &str) -> Option<u8> {
+    if query == name {
+        return Some(0);
+    }
+    let mut score = 1;
+    for term in query.split_whitespace() {
+        if name.contains(term) {
+            continue;
+        }
+        if search.contains(term) {
+            score = score.max(2);
+            continue;
+        }
+        if term.chars().count() < 3 {
+            return None;
+        }
+        if name.split_whitespace().any(|word| one_edit(term, word)) {
+            score = score.max(3);
+            continue;
+        }
+        let mut text = name.chars();
+        if !term
+            .chars()
+            .all(|letter| text.any(|candidate| candidate == letter))
+        {
+            return None;
+        }
+        score = score.max(4);
+    }
+    Some(score)
 }
 
 fn one_edit(left: &str, right: &str) -> bool {
@@ -176,25 +188,45 @@ pub(super) fn user_presets(browser: &BrowserState) -> Vec<Entry> {
         .collect()
 }
 
-pub(super) fn search<'a>(query: &str, prefix: Option<char>, user: &'a [Entry]) -> Vec<&'a Entry> {
-    if query.is_empty() && prefix.is_none() {
-        return Vec::new();
-    }
-    let devices = (prefix != Some('#')).then(builtins).into_iter().flatten();
+pub(super) fn plugin_entry(plugin: &PluginDescriptor) -> Option<Entry> {
+    use crate::settings::plugin_visibility::{Format, plugin_stage};
+    let stage = plugin_stage(plugin)?;
+    let format = Format::of(plugin.id).label();
+    let vendor = match plugin.id {
+        PluginId::AppleLowPass => Some("Apple"),
+        _ => plugin.vendor.as_deref(),
+    };
+    let detail = vendor.filter(|name| !name.trim().is_empty()).map_or_else(
+        || format.to_owned(),
+        |vendor| format!("{vendor} · {format}"),
+    );
+    let aliases = format!(
+        "{detail} {} plugin",
+        plugin.category.as_deref().unwrap_or_default()
+    );
+    Some(Entry::new(
+        plugin.name.clone(),
+        stage,
+        -1,
+        Source::Plugin(plugin.id, detail),
+        &aliases,
+    ))
+}
+
+pub(super) fn entries<'a>(
+    prefix: Option<char>,
+    plugins: &'a [Entry],
+    user: &'a [Entry],
+) -> impl Iterator<Item = &'a Entry> {
+    let devices = (prefix != Some('#'))
+        .then(|| builtins().iter().chain(plugins))
+        .into_iter()
+        .flatten();
     let presets = (prefix != Some('+'))
         .then(|| factory().iter().chain(user))
         .into_iter()
         .flatten();
-    let mut hits: Vec<_> = devices
-        .chain(presets)
-        .filter_map(|entry| Some((entry.score(query)?, entry)))
-        .collect();
-    hits.sort_by(|(a_score, a), (b_score, b)| {
-        a_score
-            .cmp(b_score)
-            .then_with(|| a.name_key.cmp(&b.name_key))
-    });
-    hits.into_iter().take(60).map(|(_, entry)| entry).collect()
+    devices.chain(presets)
 }
 
 #[derive(Clone, PartialEq)]
@@ -208,7 +240,7 @@ pub(super) struct ItemId {
 impl ItemId {
     fn patch(&self, browser: &BrowserState) -> Option<(PresetPatch, (String, String))> {
         match &self.source {
-            Source::Builtin => None,
+            Source::Builtin | Source::Plugin(..) => None,
             Source::Factory(id) => preset::factory_catalog()
                 .iter()
                 .find(|row| {
@@ -225,12 +257,12 @@ impl ItemId {
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct Target {
-    track: Option<TrackId>,
+    pub(super) track: Option<TrackId>,
     anchor: Option<DeviceId>,
 }
 
 impl Target {
-    pub(super) fn snapshot(app: &Desktop, ctx: &Context, workspace: &Workspace) -> Self {
+    pub(super) fn snapshot(app: &Desktop, ctx: &Context, workspace: &Workspace) -> (Self, bool) {
         let frame = ctx.cumulative_frame_nr();
         let dock =
             ctx.data(|data| data.get_temp::<(u64, egui::Rect)>(Id::new("palette-device-dock")));
@@ -255,7 +287,7 @@ impl Target {
         let anchor = track
             .filter(|_| from_chain)
             .and_then(|track| app.device_editor.palette_anchor(&workspace.session, track));
-        Self { track, anchor }
+        (Self { track, anchor }, from_chain)
     }
 
     pub(super) fn destination(
@@ -316,6 +348,15 @@ impl Target {
         if instrument {
             return match node["instrument"]["kind"].as_i64() {
                 None | Some(-2) => Ok(Destination::Insert { track, index: 0 }),
+                Some(_)
+                    if matches!(source, Source::Plugin(..))
+                        && crate::devices_editor::pristine_instrument(&node["instrument"]) =>
+                {
+                    Ok(Destination::Insert { track, index: 0 })
+                }
+                Some(_) if matches!(source, Source::Plugin(..)) => {
+                    Err("Use a new track to preserve the current instrument.")
+                }
                 Some(current)
                     if !matches!(source, Source::Builtin) && current == i64::from(builtin) =>
                 {
@@ -379,9 +420,9 @@ impl Target {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Mode {
-    new_track: bool,
+    pub(super) new_track: bool,
     replace: bool,
-    keep_open: bool,
+    pub(super) keep_open: bool,
 }
 
 impl From<Modifiers> for Mode {
@@ -508,7 +549,7 @@ impl Insert {
         let session = &workspace.session;
         let item = &self.item;
         let patch = item.patch(browser);
-        if !matches!(item.source, Source::Builtin) && patch.is_none() {
+        if matches!(item.source, Source::Factory(_) | Source::User(_)) && patch.is_none() {
             return Err(SessionError::InvalidEdit(
                 "the preset is no longer available",
             ));
@@ -517,37 +558,46 @@ impl Insert {
             .target
             .resolve(item.stage, item.builtin, &item.source, self.mode, workspace)
             .map_err(SessionError::InvalidEdit)?;
-        let setup = |track, index| Command::InsertDevice {
-            track,
-            kind: item.stage,
-            builtin_kind: item.builtin,
-            index,
+        let setup = |track, index| match item.source {
+            Source::Plugin(plugin_id, _) => Command::InsertNamedHostedPlugin {
+                track,
+                index: (item.stage == DeviceKind::Audio).then_some(index),
+                plugin_id,
+                name: item.name.clone(),
+            },
+            _ => Command::InsertDevice {
+                track,
+                kind: item.stage,
+                builtin_kind: item.builtin,
+                index,
+            },
         };
         let (track, index, mut commands) = match destination {
             New => {
                 let reservation = session.reserve_track();
                 let track = reservation.id();
-                let mut commands = if item.builtin == 20 {
-                    vec![
-                        Command::CreateReservedTrack {
-                            reservation,
-                            kind: TrackKind::Instrument,
-                            name: item.name.clone(),
-                        },
-                        setup(track, 0),
-                    ]
-                } else {
-                    vec![
-                        Command::CreateReservedInstrumentTrack {
-                            reservation,
-                            kind: item.builtin as u32,
-                        },
-                        Command::RenameTrack {
-                            track,
-                            name: item.name.clone(),
-                        },
-                    ]
-                };
+                let mut commands =
+                    if item.builtin == 20 || matches!(item.source, Source::Plugin(..)) {
+                        vec![
+                            Command::CreateReservedTrack {
+                                reservation,
+                                kind: TrackKind::Instrument,
+                                name: item.name.clone(),
+                            },
+                            setup(track, 0),
+                        ]
+                    } else {
+                        vec![
+                            Command::CreateReservedInstrumentTrack {
+                                reservation,
+                                kind: item.builtin as u32,
+                            },
+                            Command::RenameTrack {
+                                track,
+                                name: item.name.clone(),
+                            },
+                        ]
+                    };
                 commands.push(Command::CreateMidiClip {
                     track,
                     start_beat: 0.0,
@@ -615,9 +665,9 @@ impl Insert {
 }
 
 pub(crate) struct UndoNotice {
-    stamp: Stamp,
-    message: String,
-    expires: f64,
+    pub(super) stamp: Stamp,
+    pub(super) message: String,
+    pub(super) expires: f64,
 }
 
 impl Desktop {
@@ -637,6 +687,19 @@ impl Desktop {
         if workspace.session.stamp() != insert.stamp {
             self.palette.as_mut().unwrap().device_notice =
                 Some("The project changed before the palette item could be inserted.".into());
+            return;
+        }
+        if let Source::Plugin(id, _) = insert.item.source
+            && (!self.settings.current.plugin_visibility.enabled(id)
+                || !self
+                    .device_editor
+                    .browser_plugin_catalog(insert.stamp.generation)
+                    .iter()
+                    .filter_map(plugin_entry)
+                    .any(|entry| entry.id() == insert.item))
+        {
+            self.palette.as_mut().unwrap().device_notice =
+                Some("The plug-in is no longer available in the approved catalog.".into());
             return;
         }
         let (track, index, commands, new_track) = match insert.commands(workspace, &self.browser) {
@@ -673,6 +736,18 @@ impl Desktop {
             self.show_devices_detail();
         }
         let message = format!("Applied {}", insert.item.name);
+        let key = match insert.item.source {
+            Source::Builtin => Some(super::UsageKey::Builtin(
+                insert.item.stage,
+                insert.item.builtin,
+            )),
+            Source::Plugin(id, _) => Some(super::UsageKey::Plugin(id)),
+            Source::Factory(id) => Some(super::UsageKey::Factory(id)),
+            Source::User(_) => None,
+        };
+        if let Some(key) = key {
+            self.palette_usage.record(key, true);
+        }
         if stamp != insert.stamp {
             self.palette_undo = Some(UndoNotice {
                 stamp,

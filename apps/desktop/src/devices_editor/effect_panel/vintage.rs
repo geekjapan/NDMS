@@ -5,7 +5,7 @@
 use eframe::egui::{self, Align2, FontId, Shape, Stroke, Ui};
 
 use super::{
-    Panel, tabs,
+    Panel, oversampling, tabs,
     valve::{drag_delta, grid, harmonics, interpolate, preview_scope, scope_thd, signal_level},
 };
 use crate::theme::{AMBER, MUTED, SOLO};
@@ -15,6 +15,7 @@ const WOW: usize = 3;
 const FLUTTER: usize = 4;
 const MIX: usize = 8;
 const OUTPUT: usize = 9;
+const OVERSAMPLE: usize = 10;
 const WOW_RATE: usize = 16;
 const FLUTTER_RATE: usize = 17;
 const WOW_SYNC: usize = 18;
@@ -28,7 +29,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Curve", "Wear", "Output"]) {
         1 => wear(ui, panel),
         2 => output(ui, panel),
-        _ => curve(ui, panel),
+        _ => {
+            curve(ui, panel);
+            oversampling(ui, panel, OVERSAMPLE, "OS");
+        }
     }
 }
 

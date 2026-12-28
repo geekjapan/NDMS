@@ -424,7 +424,7 @@ impl Controller {
         }
     }
 
-    fn session_mapping_ui(&mut self, ui: &mut Ui, session: Option<&ProjectSession>) {
+    pub(super) fn session_mapping_ui(&mut self, ui: &mut Ui, session: Option<&ProjectSession>) {
         let Some(session) = session else { return };
         ui.add_enabled(
             self.learn_input_available(),
@@ -585,6 +585,7 @@ impl Controller {
             .unwrap_or_default();
     }
 
+    #[cfg(test)]
     pub fn poll(
         &mut self,
         ctx: &Context,
@@ -596,7 +597,7 @@ impl Controller {
         self.poll_with_hosted(
             ctx,
             (session, selected),
-            enabled,
+            (enabled, false),
             (None, None),
             incoming,
             None,
@@ -623,7 +624,7 @@ impl Controller {
         &mut self,
         ctx: &Context,
         (session, selected): (Option<&ProjectSession>, Option<TrackId>),
-        enabled: bool,
+        (enabled, writing_parameters): (bool, bool),
         (surface, intent): (Option<&hosted::Surface<'_>>, Option<hosted::Intent>),
         incoming: &mut impl FnMut(bool, u8, u8, u8),
         launch_input: Option<&[LaunchTarget]>,
@@ -697,6 +698,7 @@ impl Controller {
             }
         }
         let enabled = enabled && !self.listening_paused;
+        let mapping = enabled || (writing_parameters && !self.listening_paused);
         let launch_routing =
             session
                 .zip(launch_input)
@@ -711,7 +713,7 @@ impl Controller {
                     },
                 });
         let session = session
-            .filter(|_| enabled || launch_routing.is_some_and(|route| !route.recording.is_empty()));
+            .filter(|_| mapping || launch_routing.is_some_and(|route| !route.recording.is_empty()));
         let input_available = self.input.is_some() || self.test.is_some();
         let listening = session.is_some() && !self.listening_paused && input_available;
         if !listening || !self.was_enabled {
@@ -852,7 +854,7 @@ impl Controller {
                                 &mut edits.launches,
                             )
                         });
-                        if enabled && !captured {
+                        if mapping && !captured {
                             let explicit = self
                                 .preferences
                                 .binding(port, signal.control, session)
@@ -1294,6 +1296,174 @@ mod tests {
         assert!(!session.has_automation_overrides());
         app.dispatch(Action::Undo, &ctx);
         assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    }
+
+    #[test]
+    fn f1022_arrangement_record_reads_mapped_midi_knobs_but_blocks_mute() {
+        check_recorded_controls(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn f1022_arrangement_record_reads_mapped_gamepad_pan_with_midi_gain() {
+        check_recorded_controls(true);
+    }
+
+    fn check_recorded_controls(use_gamepad: bool) {
+        use crate::{
+            Action, Desktop, Workspace,
+            record::{RecordingAction, RecordingState},
+        };
+        use ndms_io::gamepad::{AXES, STICK_AXES, Sample};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let doc = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "transport":{"bpm":120}, "tracks":[
+                    {"type":0, "volume":1.0},
+                    {"type":0, "armed":true, "recordInput":-1}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        app.recording = RecordingState::with_recovery_root(Some(temp.path()));
+        app.show_welcome = false;
+        app.settings.current.gamepad_enabled = use_gamepad;
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let before = session.stamp();
+        let controller = &mut app.midi_monitor.controller;
+        controller.sync_project(Some(session));
+        controller.test = Some(TestPort::default());
+        controller.preferences.source = Some(source());
+        for (word, parameter) in [
+            (0x20B2_097F, Parameter::Gain),
+            (0x2092_0A7F, Parameter::Mute),
+        ] {
+            controller
+                .preferences
+                .bind(
+                    source(),
+                    decode(&[word]).control,
+                    LearnTarget::Fixed(track, parameter),
+                    session,
+                    None,
+                )
+                .unwrap();
+        }
+        if use_gamepad {
+            controller
+                .preferences
+                .bind_gamepad(
+                    gamepad::PadControl::Axis(STICK_AXES as u8),
+                    LearnTarget::Fixed(track, Parameter::Pan),
+                    session,
+                    None,
+                )
+                .unwrap();
+        } else {
+            controller
+                .preferences
+                .bind(
+                    source(),
+                    decode(&[0x20B2_0A7F]).control,
+                    LearnTarget::Fixed(track, Parameter::Pan),
+                    session,
+                    None,
+                )
+                .unwrap();
+        }
+        app.playback.connect_recording_test_clock(session);
+        app.poll_midi_controller(&ctx);
+        app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.recording.arrangement_parameter_position().is_none() {
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let journal = app.recording.active_take_journal().unwrap().to_owned();
+        app.midi_monitor
+            .controller
+            .test
+            .as_mut()
+            .unwrap()
+            .queued
+            .push_back([0x92, 10, 127]);
+        app.poll_midi_controller(&ctx);
+        assert!(!app.parameter_recording_pending());
+        app.midi_monitor
+            .controller
+            .test
+            .as_mut()
+            .unwrap()
+            .queued
+            .push_back([0xb2, 9, 127]);
+        app.poll_midi_controller(&ctx);
+        assert!(app.parameter_recording_pending());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+        if use_gamepad {
+            for (frame, value) in [(0, 0.0), (1, 1.0)] {
+                let mut axes = [0.0; AXES];
+                axes[STICK_AXES] = value;
+                app.playback.sample_gamepads(
+                    &[Sample {
+                        token: 1,
+                        name: c"Synthetic controller",
+                        buttons: [false; 12],
+                        axes,
+                    }],
+                    midi_host_time() + frame,
+                );
+                let _ = ctx.run(Default::default(), |ctx| app.typing_input(ctx));
+            }
+        } else {
+            app.midi_monitor
+                .controller
+                .test
+                .as_mut()
+                .unwrap()
+                .queued
+                .push_back([0xb2, 10, 127]);
+            app.poll_midi_controller(&ctx);
+        }
+        while app.recording.arrangement_parameter_position().unwrap().1 < 0.04 {
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        while app.recording.capturing() {
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let session = &app.workspace.as_ref().unwrap().session;
+        let recording = ndms_recording::recover(&journal).unwrap();
+        let (candidate, _) = recording.prepare_for_adoption(session, before).unwrap();
+        let row = &candidate.manifest()["tracks"][0];
+        assert_eq!(row["volume"], 1.5);
+        assert_eq!(
+            row["automation"][0]["points"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["value"],
+            1.5
+        );
+        assert_eq!(row["pan"], 1.0);
+        assert_eq!(row["automation"].as_array().unwrap().len(), 2);
+        assert!(row.get("mute").is_none());
+        assert_eq!(
+            candidate.manifest()["tracks"][1]["audioClips"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

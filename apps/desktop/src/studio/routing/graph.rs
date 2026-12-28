@@ -48,6 +48,8 @@ pub(in crate::studio) struct Editor {
     no_match: bool,
     signals: Signals,
     selected_paths: bool,
+    viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
+    palette_node: Option<(NodeId, Option<Pos2>)>,
 }
 
 impl Editor {
@@ -60,6 +62,38 @@ impl Editor {
         self.patch = None;
         self.cv = cv::Editor::default();
         self.reveal = None;
+    }
+
+    pub(in crate::studio) fn palette_position(
+        &self,
+        ctx: &egui::Context,
+        stamp: Stamp,
+        track: Option<TrackId>,
+    ) -> Option<Pos2> {
+        let (drawn, view, scope, bounds, origin) = self.viewport?;
+        if drawn != stamp || view != self.view || (view == View::Track && scope != track) {
+            return None;
+        }
+        let point = ctx
+            .pointer_hover_pos()
+            .filter(|point| bounds.contains(*point));
+        Some((point.unwrap_or_else(|| bounds.center()) - origin).to_pos2())
+    }
+
+    pub(in crate::studio) fn reveal_palette_modulator(
+        &mut self,
+        track: TrackId,
+        id: i32,
+        position: Option<Pos2>,
+    ) {
+        if self.view == View::Routes {
+            self.toggle(View::Track);
+        }
+        self.signals.cv = true;
+        self.selected_paths = false;
+        let node = NodeId::Modulator(Some(track), id);
+        self.palette_node = Some((node, position));
+        self.front = Some(node);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -207,6 +241,10 @@ impl Editor {
             Some(track) => self.track_layouts.entry(track).or_default(),
             None => self.layout.as_mut().expect("current routing layout"),
         };
+        let palette_node = self
+            .palette_node
+            .take()
+            .filter(|(id, _)| graph.nodes.iter().any(|node| node.id == *id));
         let mut nodes: Vec<_> = if let Some(track) = scope {
             layout.track_nodes(graph.nodes.iter().filter(|node| node.owner == Some(track)))
         } else {
@@ -697,7 +735,26 @@ impl Editor {
                         self.patch = None;
                     }
                 }
+                origin
             });
+        self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
+        if let Some((id, position)) = palette_node
+            && let Some((_, current)) = nodes.iter().find(|(node, _)| node.id == id)
+        {
+            let center = position
+                .unwrap_or_else(|| (viewport.inner_rect.center() - viewport.inner).to_pos2());
+            let top_left = center - current.size * 0.5;
+            layout.canvas_placements.insert(id);
+            layout.positions.insert(
+                id,
+                Placement {
+                    position: top_left,
+                    size: current.size,
+                },
+            );
+            layout.changed = true;
+            ui.ctx().request_repaint();
+        }
         if viewport.state.offset != layout.scroll {
             layout.scroll = viewport.state.offset;
             layout.changed = true;

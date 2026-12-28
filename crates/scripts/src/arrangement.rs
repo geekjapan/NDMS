@@ -661,6 +661,33 @@ impl Arrangement {
         }
     }
 
+    pub(crate) fn stage_sample_slot(
+        &mut self,
+        track_id: u32,
+        scene: usize,
+        length: f64,
+    ) -> Result<(), &'static str> {
+        self.require_current_slots()?;
+        self.validate_scene(scene)?;
+        if !(f64::MIN_POSITIVE..=MAX_BEAT).contains(&length) {
+            return Err("invalid Session audio file length");
+        }
+        let track = self.tracks.get_mut(&track_id).ok_or("unknown trackId")?;
+        if !track.launchable || track.instrument {
+            return Err("audio slots require an audio track");
+        }
+        if track.slots()?.contains_key(&scene) {
+            return Err("destination session slot is occupied; clear it before importing audio");
+        }
+        let metadata = json!({"lengthBeats": length});
+        let mut clip = Clip::capture(&metadata, false, &mut 0, &mut 0);
+        clip.length_beats = Some(length);
+        clip.active = true;
+        track.insert_launcher_slot(scene, metadata)?;
+        track.slots_mut()?.insert(scene, clip);
+        Ok(())
+    }
+
     fn stage_arrangement_copy(
         &mut self,
         track_id: u32,

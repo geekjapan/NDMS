@@ -61,10 +61,19 @@ fn vst_state_is_staged_as_opaque_plugin_bytes_and_undoable() {
 }
 
 #[test]
-fn vst3_instrument_uses_its_own_identity_and_cannot_overwrite_an_authored_instrument() {
+fn hosted_instruments_have_distinct_state_and_cannot_overwrite_authored_instruments() {
+    for plugin in [
+        PluginId::Vst3(*b"NDMSTESTNOTEV3T1"),
+        PluginId::Vst2(123),
+        "au:aumu:NDN1:Ndms".parse().unwrap(),
+    ] {
+        check_hosted_instrument(plugin);
+    }
+}
+
+fn check_hosted_instrument(plugin: PluginId) {
     use serde_json::json;
 
-    let plugin = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
     let document = ProjectDocument::new()
         .with_manifest(json!({"formatVersion":39,"tracks":[
             {"type":1,"instrument":{"kind":0}}, {"type":0},
@@ -81,7 +90,11 @@ fn vst3_instrument_uses_its_own_identity_and_cannot_overwrite_an_authored_instru
     for command in [
         insert(audio, plugin),
         insert(authored, plugin),
-        insert(track, PluginId::Vst2(123)),
+        Command::InsertHostedPlugin {
+            track: audio,
+            plugin_id: "au:aumu:NDN1:Ndms".parse().unwrap(),
+            index: 0,
+        },
         insert(track, PluginId::AppleLowPass),
     ] {
         assert!(session.apply(stamp, &[command]).is_err());
@@ -105,7 +118,12 @@ fn vst3_instrument_uses_its_own_identity_and_cannot_overwrite_an_authored_instru
             .apply(session.stamp(), &[insert(track, plugin)])
             .is_err()
     );
-    let bytes = b"opaque instrument state\0\xff";
+    let bytes: &[u8] = if matches!(plugin, PluginId::AuInstrument { .. }) {
+        // Binary plist containing an empty dictionary.
+        b"bplist00\xd0\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09"
+    } else {
+        b"opaque instrument state\0\xff"
+    };
     let state = || Command::SetHostedPluginState {
         device,
         expected_state: None,

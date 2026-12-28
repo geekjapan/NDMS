@@ -905,6 +905,7 @@ pub(crate) fn select_take(
             track,
             kind: ClipKind::Audio,
             index,
+            session: false,
         })?,
         "audio clip",
     )?;

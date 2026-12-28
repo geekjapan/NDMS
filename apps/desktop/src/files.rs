@@ -73,6 +73,7 @@ pub fn pick_plugin_binary(format: ndms_plugins::BinaryFormat) -> Option<PathBuf>
     use ndms_plugins::BinaryFormat;
 
     let title = match format {
+        BinaryFormat::Au => "Choose an Audio Unit plug-in",
         BinaryFormat::Vst2 => "Choose a VST2 plug-in",
         BinaryFormat::Vst3 => "Choose a VST3 plug-in",
     };
@@ -81,6 +82,7 @@ pub fn pick_plugin_binary(format: ndms_plugins::BinaryFormat) -> Option<PathBuf>
     return dialog.pick_file_or_folder();
     #[cfg(not(target_os = "macos"))]
     match format {
+        BinaryFormat::Au => None,
         BinaryFormat::Vst2 => dialog
             .add_filter("VST2", &[if cfg!(windows) { "dll" } else { "so" }])
             .pick_file(),

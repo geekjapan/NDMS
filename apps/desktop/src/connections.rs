@@ -3,5 +3,5 @@
 mod assistant;
 mod remote;
 
-pub(crate) use assistant::{AssistantAction, AssistantPanel};
+pub(crate) use assistant::{AssistantAction, AssistantPanel, manual as assistant_manual};
 pub(crate) use remote::{RemoteAction, RemotePanel, RemoteSessionPresentation};
