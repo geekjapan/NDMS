@@ -294,7 +294,7 @@ mod tests {
         let route = |handle, allow_output_edit| {
             Some(MidiRouteView {
                 generation,
-                selected_input: None,
+                selected_inputs: Vec::new(),
                 selected_output: Some(SelectedMidiOutput {
                     handle,
                     project_uid: "private-hardware-key".into(),

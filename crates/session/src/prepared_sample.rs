@@ -24,30 +24,10 @@ use crate::{
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
 const MAX_FRAMES: usize = 16_000_000;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstrumentSample {
     kind: SampleInstrumentKind,
-    asset: PreparedAudio,
-    root: u8,
-    name: String,
-}
-
-impl std::fmt::Debug for InstrumentSample {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InstrumentSample")
-            .field("kind", &self.kind)
-            .field("root", &self.root)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for InstrumentSample {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.asset.path() == other.asset.path()
-            && self.root == other.root
-            && self.name == other.name
-    }
+    sample: PreparedDeviceSample,
 }
 
 impl InstrumentSample {
@@ -59,9 +39,7 @@ impl InstrumentSample {
     ) -> Self {
         Self {
             kind,
-            asset,
-            root,
-            name,
+            sample: PreparedDeviceSample::new(asset, root, name),
         }
     }
 
@@ -74,16 +52,50 @@ impl InstrumentSample {
         candidate: &mut Candidate<'_>,
         track: TrackId,
     ) -> Result<(), SessionError> {
-        assign(
+        self.sample.install(
             candidate,
             PreparedSampleTarget::Instrument {
                 track,
                 kind: self.kind,
             },
-            self.asset.clone(),
-            self.root,
-            &self.name,
-        )?;
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct PreparedDeviceSample {
+    asset: PreparedAudio,
+    root: u8,
+    name: String,
+}
+
+impl std::fmt::Debug for PreparedDeviceSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedDeviceSample")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PreparedDeviceSample {
+    fn eq(&self, other: &Self) -> bool {
+        self.asset.path() == other.asset.path()
+            && self.root == other.root
+            && self.name == other.name
+    }
+}
+
+impl PreparedDeviceSample {
+    pub(crate) fn new(asset: PreparedAudio, root: u8, name: String) -> Self {
+        Self { asset, root, name }
+    }
+
+    pub(crate) fn install(
+        &self,
+        candidate: &mut Candidate<'_>,
+        target: PreparedSampleTarget,
+    ) -> Result<(), SessionError> {
+        assign(candidate, target, self.asset.clone(), self.root, &self.name)?;
         candidate.prepared_samples.push(self.asset.clone());
         Ok(())
     }

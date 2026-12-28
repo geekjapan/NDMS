@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug)]
 pub struct MidiRouteView {
     pub generation: u64,
-    pub selected_input: Option<SelectedMidiInput>,
+    pub selected_inputs: Vec<SelectedMidiInput>,
     pub selected_output: Option<SelectedMidiOutput>,
     pub allow_output_edit: bool,
     pub allow_input_edit: bool,
@@ -129,9 +129,9 @@ struct PortView {
 
 fn port_view(view: &MidiRouteView, uid: &str) -> PortView {
     if let Some(port) = view
-        .selected_input
-        .as_ref()
-        .filter(|port| port.project_uid == uid)
+        .selected_inputs
+        .iter()
+        .find(|port| port.project_uid == uid)
     {
         return PortView {
             handle: Some(port.handle()),
@@ -312,9 +312,9 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
             && !(all
                 && (source == "all"
                     || view
-                        .selected_input
-                        .as_ref()
-                        .is_some_and(|port| port.handle() == source)))
+                        .selected_inputs
+                        .iter()
+                        .any(|port| port.handle() == source)))
         {
             continue;
         }
@@ -380,9 +380,15 @@ pub(crate) fn query(
     match name {
         "get_track_midi_input" => {
             let mut result = input(view, &manifest["tracks"][track_index(session, args)?.1]);
-            result["selectedInput"] = view.selected_input.as_ref().map_or(Value::Null, |port| {
-                json!({"uid":port.handle(),"name":"Selected MIDI input","available":port.available})
-            });
+            let selected = view
+                .selected_inputs
+                .iter()
+                .map(|port| {
+                    json!({"uid":port.handle(),"name":"Selected MIDI input","available":port.available})
+                })
+                .collect::<Vec<_>>();
+            result["selectedInput"] = selected.first().cloned().unwrap_or(Value::Null);
+            result["selectedInputs"] = json!(selected);
             Ok(result)
         }
         "get_external_midi" => external_view(
@@ -411,9 +417,9 @@ struct RequestPort {
 fn requested_input(args: &Value, view: &MidiRouteView) -> Result<MidiInputRouting, String> {
     let resolve = |handle: &str, channels| {
         let selected = view
-            .selected_input
-            .as_ref()
-            .filter(|port| port.handle() == handle)
+            .selected_inputs
+            .iter()
+            .find(|port| port.handle() == handle)
             .ok_or("Unknown or unapproved MIDI input")?;
         Ok::<_, String>(MidiInputPort {
             uid: selected.project_uid.clone(),

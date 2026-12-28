@@ -63,6 +63,9 @@ pub struct AnticipativeStats {
 struct Shared {
     request: AtomicU64,
     stopped: AtomicBool,
+    device_grant: AtomicU64,
+    #[cfg(test)]
+    deferred_passes: AtomicU64,
     active_workers: AtomicU64,
     worker_pages: AtomicU64,
     synchronous_pages: AtomicU64,
@@ -72,6 +75,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn grant_device_time(&self, available: Duration) {
+        // One publication per callback boundary. The workers must read the grant
+        // and its generation together when deciding whether to start another page.
+        let generation = (self.device_grant.load(Ordering::Relaxed) >> 32) as u32;
+        let generation = generation.wrapping_add(1).max(1);
+        let nanos = available.as_nanos().min(u128::from(u32::MAX)) as u32;
+        self.device_grant.store(
+            (u64::from(generation) << 32) | u64::from(nanos),
+            Ordering::Release,
+        );
+    }
+
     fn stats(&self) -> AnticipativeStats {
         AnticipativeStats {
             active_workers: self.active_workers.load(Ordering::Acquire),
@@ -532,6 +547,28 @@ impl Drop for Publication<'_> {
     }
 }
 
+#[derive(Default)]
+struct LaneBudget {
+    grant: u64,
+    spent: Duration,
+}
+
+impl LaneBudget {
+    fn can_start_page(&mut self, grant: u64) -> bool {
+        if grant != self.grant {
+            self.grant = grant;
+            self.spent = Duration::ZERO;
+        }
+        // Before the first device callback (and in standalone playback), workers
+        // can prime the full cache. A started page cannot be interrupted safely.
+        grant == 0 || self.spent < Duration::from_nanos(u64::from(grant as u32))
+    }
+
+    fn page_clock(&self) -> Option<Instant> {
+        (self.grant != 0).then(Instant::now)
+    }
+}
+
 fn run_worker_with_instruments(
     shared: &Shared,
     tracks: &[Arc<PreparedTrack>],
@@ -540,10 +577,11 @@ fn run_worker_with_instruments(
     shared.active_workers.fetch_add(1, Ordering::Release);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = Vec::new();
+        let mut budget = LaneBudget::default();
         'running: while !shared.stopped.load(Ordering::Acquire) {
             let first = page_at(shared.request.load(Ordering::Acquire));
             let mut worked = false;
-            for relative in 0..LOOKAHEAD_PAGES {
+            'pages: for relative in 0..LOOKAHEAD_PAGES {
                 let page = first + relative as u64;
                 for (track, instrument) in tracks.iter().zip(instruments.iter_mut()) {
                     if shared.stopped.load(Ordering::Relaxed)
@@ -551,6 +589,15 @@ fn run_worker_with_instruments(
                     {
                         continue 'running;
                     }
+                    if track.slot(page).ready(page) {
+                        continue;
+                    }
+                    if !budget.can_start_page(shared.device_grant.load(Ordering::Acquire)) {
+                        #[cfg(test)]
+                        shared.deferred_passes.fetch_add(1, Ordering::Relaxed);
+                        break 'pages;
+                    }
+                    let began = budget.page_clock();
                     let rendered = if let Some(instrument) = instrument {
                         track.slot(page).try_publish(page, |pcm| {
                             instrument.render_hybrid_instrument(
@@ -571,6 +618,9 @@ fn run_worker_with_instruments(
                     } else {
                         track.render_page(page)
                     };
+                    if let Some(began) = began {
+                        budget.spent += began.elapsed();
+                    }
                     if rendered {
                         worked = true;
                         shared.worker_pages.fetch_add(1, Ordering::Relaxed);
@@ -595,7 +645,7 @@ mod tests {
     use serde_json::json;
     use std::{path::Path, sync::Barrier};
 
-    fn fixture() -> ProjectDocument {
+    pub(super) fn fixture() -> ProjectDocument {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
         let doc = ProjectDocument::open(&path).unwrap();
         let mut manifest = doc.manifest().clone();

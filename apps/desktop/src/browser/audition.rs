@@ -12,7 +12,10 @@ use ndms_io::SamplePreview;
 use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_session::preset::{PresetPatch, PresetTarget};
-use ndms_session::{ClipKind, Command, DeviceKind, ProjectSession, RhythmEdit, TrackKind};
+use ndms_session::{
+    ClipKind, Command, DeviceKind, PreparedFactoryMosaicPreset, PreparedSampleTarget,
+    ProjectSession, RhythmEdit, SampleInstrumentKind, TrackId, TrackKind, factory_mosaic_presets,
+};
 use serde_json::json;
 
 use crate::{playback::Playback, theme, workspace_ui::project_focus};
@@ -44,6 +47,11 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(preview: DevicePreview, demo: Demo, sample: Option<SampleInput>) -> Self {
+        let demo = if demo == Demo::Sample && sample.is_none() {
+            Demo::Auto
+        } else {
+            demo
+        };
         let demo = preview
             .effect_kind()
             .map_or(Demo::Auto, |kind| demo.resolve(kind));
@@ -71,15 +79,20 @@ impl DevicePreview {
     pub(super) const BUTTON_WIDTH: f32 = 40.0;
 
     pub(super) fn supports(kind: DeviceKind, builtin_kind: i32) -> bool {
-        // Empty racks, sample-dependent instruments, and custom code have no self-contained demo.
         match kind {
-            DeviceKind::Instrument => !matches!(builtin_kind, 1 | 3 | 4 | 10 | 12 | 17 | 20),
+            DeviceKind::Instrument => !matches!(builtin_kind, 3 | 20),
             DeviceKind::Audio => !matches!(builtin_kind, 5 | 28),
             DeviceKind::Midi => !matches!(builtin_kind, 6 | 7),
         }
     }
 
     pub(super) fn builtin(name: &str, kind: DeviceKind, builtin_kind: i32) -> Option<Self> {
+        if !Self::supports(kind, builtin_kind) {
+            return None;
+        }
+        if kind == DeviceKind::Instrument && matches!(builtin_kind, 4 | 12) {
+            return Some(Self::kit(name, "kompakt", builtin_kind == 12));
+        }
         let defaults = kind.builtin_parameter_defaults(builtin_kind)?;
         let patch = PresetPatch::from_values(kind, builtin_kind, &defaults)?;
         Some(Self::preset(name, patch))
@@ -476,7 +489,8 @@ fn render_excerpt(patch: PresetPatch, name: &str, cancelled: &AtomicBool) -> Res
     if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
         return Err(reason.into());
     }
-    render(preset_excerpt_named(patch, name)?, cancelled)
+    let notes = phrase(&patch, name);
+    render(preset_phrase(patch, notes, 120.0, cancelled)?, cancelled)
 }
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -586,18 +600,15 @@ fn render_pcm(
 
 #[cfg(test)]
 fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
-    preset_excerpt_named(patch, "")
-}
-
-fn preset_excerpt_named(patch: PresetPatch, name: &str) -> Result<Excerpt, String> {
-    let phrase = phrase(&patch, name);
-    preset_phrase(patch, phrase, 120.0)
+    let notes = phrase(&patch, "");
+    preset_phrase(patch, notes, 120.0, &AtomicBool::new(false))
 }
 
 fn preset_phrase(
     patch: PresetPatch,
     phrase: &[(u8, f64, f64)],
     bpm: f64,
+    cancelled: &AtomicBool,
 ) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
         let mut session = ProjectSession::new(ProjectDocument::new());
@@ -622,13 +633,17 @@ fn preset_phrase(
         };
         session.apply(
             session.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Instrument,
+                builtin_kind,
+                index: 0,
+            }],
+        )?;
+        prepare_instrument_source(&mut session, track, builtin_kind, cancelled)?;
+        session.apply(
+            session.stamp(),
             &[
-                Command::InsertDevice {
-                    track,
-                    kind: DeviceKind::Instrument,
-                    builtin_kind,
-                    index: 0,
-                },
                 Command::ApplyDevicePreset {
                     target,
                     patch,
@@ -664,6 +679,63 @@ fn preset_phrase(
     result().map_err(|error| error.to_string())
 }
 
+fn prepare_instrument_source(
+    session: &mut ProjectSession,
+    track: TrackId,
+    builtin_kind: i32,
+    cancelled: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if cancelled.load(Relaxed) {
+        return Err("Audition cancelled.".into());
+    }
+    match builtin_kind {
+        1 => {
+            let frames = (0..SAMPLE_RATE)
+                .map(|index| {
+                    let seconds = index as f32 / SAMPLE_RATE as f32;
+                    let phase = std::f32::consts::TAU * 261.625_6 * seconds;
+                    let envelope = (seconds * 300.0).min(1.0) * (1.0 - seconds).powi(3);
+                    let sample = 0.65 * envelope * (phase.sin() + 0.18 * (2.0 * phase).sin());
+                    [sample; 2]
+                })
+                .collect();
+            let audio = Audio {
+                sample_rate: SAMPLE_RATE,
+                frames,
+            };
+            let asset = PreparedAudio::stage(Arc::new(audio), 1)?;
+            session.assign_prepared_sample(
+                session.stamp(),
+                PreparedSampleTarget::Instrument {
+                    track,
+                    kind: SampleInstrumentKind::Sampler,
+                },
+                asset,
+                60,
+                "Sample 1",
+            )?;
+        }
+        17 => {
+            let felt_piano = factory_mosaic_presets()
+                .iter()
+                .find(|preset| preset.name == "Felt Piano")
+                .ok_or("The stock Mosaic preview source is unavailable.")?;
+            let preset =
+                PreparedFactoryMosaicPreset::prepare(felt_piano, || cancelled.load(Relaxed))?;
+            session.apply(
+                session.stamp(),
+                &[Command::LoadFactoryMosaicPreset {
+                    track,
+                    chain: None,
+                    preset,
+                }],
+            )?;
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
 fn phrase(patch: &PresetPatch, name: &str) -> &'static [(u8, f64, f64)] {
     if patch.kind == DeviceKind::Midi {
         return &[
@@ -674,7 +746,11 @@ fn phrase(patch: &PresetPatch, name: &str) -> &'static [(u8, f64, f64)] {
         ];
     }
     let name = name.to_ascii_lowercase();
-    if name.contains("bass") {
+    if matches!(patch.builtin_kind, 8 | 15) {
+        &[(50, 0.0, 3.25), (57, 0.0, 3.25), (62, 0.0, 3.25)]
+    } else if patch.builtin_kind == 10 {
+        &[(60, 0.0, 3.25)]
+    } else if name.contains("bass") {
         &[
             (43, 0.0, 0.5),
             (43, 0.75, 0.25),
@@ -875,6 +951,13 @@ mod tests {
     fn effect_demo_changes_the_input_and_rejects_a_stale_sample() {
         let ctx = AtomicBool::new(false);
         let preview = DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap();
+        let automatic = Plan::new(preview.clone(), Demo::Auto, None)
+            .render(&ctx)
+            .unwrap();
+        let missing = Plan::new(preview.clone(), Demo::Sample, None)
+            .render(&ctx)
+            .unwrap();
+        assert_eq!(automatic.frames, missing.frames);
         let keys = Plan::new(preview.clone(), Demo::Keys, None)
             .render(&ctx)
             .unwrap();
@@ -902,8 +985,8 @@ mod tests {
         }
         .write_wav(&path)
         .unwrap();
-        let selected = SampleInput::new(path.clone()).unwrap();
-        let plan = Plan::new(preview, Demo::Sample, Some(selected));
+        let selected = SampleInput::new(path.clone());
+        let plan = Plan::new(preview.clone(), Demo::Sample, Some(selected));
         let audio = plan.clone().render(&ctx).unwrap();
         let pcm = Pcm::new(audio);
         let spectrum = spectrum_bands(&pcm, 0.5);
@@ -913,8 +996,10 @@ mod tests {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .unwrap();
         assert!((8..=9).contains(&peak) && value > 0.6, "{peak} = {value}");
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
         assert!(matches!(plan.render(&ctx), Err(message) if message.contains("changed")));
+        let missing = Plan::new(preview, Demo::Sample, Some(SampleInput::new(path)));
+        assert!(matches!(missing.render(&ctx), Err(message) if message.contains("unavailable")));
     }
 
     #[test]
@@ -927,13 +1012,13 @@ mod tests {
                 }
                 let preview = DevicePreview::builtin(slug, stage, kind)
                     .unwrap_or_else(|| panic!("no preview for {slug}"));
-                let excerpt = preset_excerpt(patch(preview)).unwrap();
-                let mut renderer =
-                    ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
-                let rendered = renderer.render(48_000, 128).unwrap();
+                let rendered = Plan::new(preview, Demo::Auto, None)
+                    .render(&AtomicBool::new(false))
+                    .unwrap_or_else(|error| panic!("preview {slug}: {error}"));
                 if !rendered
                     .frames
                     .iter()
+                    .take(SAMPLE_RATE as usize)
                     .flatten()
                     .any(|sample| sample.abs() > 0.001)
                 {
@@ -942,6 +1027,37 @@ mod tests {
             }
         }
         assert!(silent.is_empty(), "silent built-in previews: {silent:?}");
+    }
+
+    #[test]
+    fn factory_grain_and_mosaic_rows_render_their_source() {
+        let render = |id| {
+            let preset = ndms_session::preset::factory_catalog()
+                .iter()
+                .find(|preset| preset.id == id)
+                .unwrap();
+            let preview = rows::Item::Factory(preset).preview(&[]).unwrap();
+            let audio = Plan::new(preview, Demo::Auto, None)
+                .render(&AtomicBool::new(false))
+                .unwrap_or_else(|error| panic!("preview {id}: {error}"));
+            assert!(
+                audio
+                    .frames
+                    .iter()
+                    .flatten()
+                    .any(|sample| sample.abs() > 0.001)
+            );
+            audio.frames
+        };
+        let cloud = render("grain/Half Frozen");
+        let dry = render("grain/Plain Sampler");
+        assert!(
+            cloud
+                .iter()
+                .zip(dry)
+                .any(|(cloud, dry)| (cloud[0] - dry[0]).abs() > 0.01)
+        );
+        render("mosaic/Init");
     }
 
     #[test]

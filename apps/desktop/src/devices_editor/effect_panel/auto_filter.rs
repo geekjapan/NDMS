@@ -5,6 +5,7 @@
 use eframe::egui::{self, Align2, Pos2, Rect, Shape, Stroke, Ui};
 use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::{Panel, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
@@ -17,6 +18,23 @@ const LFO_AMOUNT: usize = 9;
 const LFO_OFFSET: usize = 24;
 const TARGET: usize = 21;
 const TARGETS: [&str; 3] = ["Cutoff", "Resonance", "Both"];
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    response_graph(ui, panel);
+    ui.horizontal_wrapped(|ui| {
+        controls.number(
+            ui,
+            panel,
+            0,
+            ("Freq Hz", "hz"),
+            Scale::Log(hz(0.0), hz(1.0)),
+            0,
+        );
+        controls.number(ui, panel, 1, ("Res %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 13, ("Drive %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 14, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Filter", "Envelope", "LFO"]) {
@@ -82,6 +100,17 @@ impl Response {
 }
 
 fn response(ui: &mut Ui, panel: &mut Panel<'_>) {
+    response_graph(ui, panel);
+    ui.horizontal_wrapped(|ui| select(ui, panel, 2, &["LP", "BP", "HP", "Notch"]));
+    ui.horizontal_wrapped(|ui| {
+        select(ui, panel, 3, &["12 dB/oct", "24 dB/oct"]);
+        ui.separator();
+        select(ui, panel, 18, &["Clean", "Analog"]);
+    });
+    target(ui, panel, "Modulation");
+}
+
+fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>) {
     if let Some(plot) = panel.plot(
         ui,
         120.0,
@@ -224,13 +253,6 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>) {
             base.resonance * 100.0
         ));
     }
-    ui.horizontal_wrapped(|ui| select(ui, panel, 2, &["LP", "BP", "HP", "Notch"]));
-    ui.horizontal_wrapped(|ui| {
-        select(ui, panel, 3, &["12 dB/oct", "24 dB/oct"]);
-        ui.separator();
-        select(ui, panel, 18, &["Clean", "Analog"]);
-    });
-    target(ui, panel, "Modulation");
 }
 
 fn graph_grid(painter: &egui::Painter, rect: Rect, columns: usize) {

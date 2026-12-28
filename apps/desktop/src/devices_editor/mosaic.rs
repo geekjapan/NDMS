@@ -5,10 +5,11 @@
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
 use ndms_instruments::{MosaicActivity, MosaicZoneLayout};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, MosaicEdit, MosaicZoneEdit, ProjectSession, Stamp, TrackId,
+    Command, DeviceId, DeviceKind, MosaicEdit, MosaicZoneEdit, ProjectSession, RackEdit, Stamp,
+    TrackId,
 };
 
-use super::{Card, Chain, parameters::Parameter};
+use super::parameters::Parameter;
 use crate::{editor::note_name, mixer, theme};
 
 mod map;
@@ -17,7 +18,33 @@ mod tests;
 
 pub(super) const KIND: i32 = 17;
 
-type ZoneCache = ((Stamp, TrackId), Result<Vec<MosaicZoneLayout>, String>);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Target {
+    Track { track: TrackId, device: DeviceId },
+    Rack { rack: DeviceId, chain: usize },
+}
+
+impl Target {
+    fn zones(self, session: &ProjectSession) -> Result<Vec<MosaicZoneLayout>, String> {
+        match self {
+            Self::Track { track, .. } => session.mosaic_zone_layout(track),
+            Self::Rack { rack, chain } => session.rack_mosaic_zone_layout(rack, chain),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    fn command(self, edit: MosaicEdit) -> Command {
+        match self {
+            Self::Track { track, .. } => Command::EditMosaic { track, edit },
+            Self::Rack { rack, chain } => Command::EditRack {
+                rack,
+                edit: RackEdit::EditMosaic { chain, edit },
+            },
+        }
+    }
+}
+
+type ZoneCache = ((Stamp, Target), Result<Vec<MosaicZoneLayout>, String>);
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -34,22 +61,20 @@ impl Editor {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        card: Card<'_>,
-        chain: Chain<'_>,
+        session: &ProjectSession,
+        target: Target,
         params: &[Parameter],
         commands: &mut Vec<Command>,
         scope: &[f32],
     ) {
-        let stamp = chain.session.stamp();
-        let target = (stamp, chain.track);
-        if !self.cached.as_ref().is_some_and(|(key, _)| *key == target) {
-            self.cached = Some((
-                target,
-                chain
-                    .session
-                    .mosaic_zone_layout(chain.track)
-                    .map_err(|error| error.to_string()),
-            ));
+        let stamp = session.stamp();
+        let key = (stamp, target);
+        if !self
+            .cached
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == key)
+        {
+            self.cached = Some((key, target.zones(session)));
         }
         let Some((_, Ok(zones))) = &self.cached else {
             if let Some((_, Err(error))) = &self.cached {
@@ -67,7 +92,7 @@ impl Editor {
             })
             .is_some_and(|param| param.value() >= 0.5);
 
-        ui.push_id(("mosaic-zones", card.id, stamp.generation), |ui| {
+        ui.push_id(("mosaic-zones", target, stamp.generation), |ui| {
             let id = ui.id();
             let mut selection = ui
                 .data(|data| data.get_temp::<Selection>(id))
@@ -111,12 +136,7 @@ impl Editor {
             let map = map::Map::new(bounds, zones, mini);
             let mut gesture = None;
             if !mini {
-                let audition = AuditionTarget {
-                    track: chain.track,
-                    device: card.id,
-                    stamp,
-                };
-                gesture = map.interact(ui, zones, &response, &mut selection, audition, commands);
+                gesture = map.interact(ui, zones, &response, &mut selection, key, commands);
             }
             map.draw(ui, zones, &selection, gesture.as_ref(), activity);
             if !mini && let Some(index) = selection.zone {
@@ -181,13 +201,10 @@ impl Editor {
                             ..Default::default()
                         };
                         if changes != MosaicZoneEdit::default() {
-                            commands.push(Command::EditMosaic {
-                                track: chain.track,
-                                edit: MosaicEdit::Zone {
-                                    index: selected,
-                                    changes: Some(changes),
-                                },
-                            });
+                            commands.push(target.command(MosaicEdit::Zone {
+                                index: selected,
+                                changes: Some(changes),
+                            }));
                         }
                     });
                 });
@@ -198,16 +215,10 @@ impl Editor {
 }
 
 #[derive(Clone, Copy)]
-struct AuditionTarget {
-    track: TrackId,
-    device: DeviceId,
-    stamp: Stamp,
-}
-
-#[derive(Clone, Copy)]
 struct HeldKey {
     frame: u64,
-    target: AuditionTarget,
+    target: Target,
+    stamp: Stamp,
     pitch: u8,
 }
 
@@ -221,12 +232,14 @@ pub(crate) fn take_audition(ctx: &egui::Context, session: &ProjectSession) -> Op
         data.remove::<HeldKey>(audition_id());
         held
     })?;
-    let target = held.target;
+    let Target::Track { track, device } = held.target else {
+        return None;
+    };
     if held.frame != ctx.cumulative_frame_nr()
-        || target.stamp != session.stamp()
-        || session.device_id(target.track, DeviceKind::Instrument, 0) != Some(target.device)
+        || held.stamp != session.stamp()
+        || session.device_id(track, DeviceKind::Instrument, 0) != Some(device)
     {
         return None;
     }
-    Some((session.track_index(target.track)?, held.pitch))
+    Some((session.track_index(track)?, held.pitch))
 }

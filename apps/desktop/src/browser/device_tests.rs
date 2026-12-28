@@ -1474,6 +1474,196 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
             .source,
         source
     );
+
+    let stamp = session.stamp();
+    let filename = "cb188481-6179-457a-a53b-cd1c824961c0.notadevice";
+    let live = root.join("scripting/devices/library").join(filename);
+    let trashed = root.join("scripting/devices/library/.trash").join(filename);
+    let bytes = std::fs::read(&live).unwrap();
+    let mut frame = |events| {
+        let output = ctx.run(input(events, 900.0), |ctx| {
+            egui::SidePanel::left("f2402 saved browser")
+                .exact_width(270.0)
+                .show(ctx, |ui| {
+                    assert!(
+                        browser
+                            .show_with_target(
+                                ui,
+                                BrowserTarget {
+                                    session: &session,
+                                    selected_track: Some(track),
+                                    plugins: &[],
+                                    plugin_visibility: &Default::default(),
+                                    master_selected: false,
+                                    blocked: false,
+                                },
+                                0.0,
+                            )
+                            .is_empty()
+                    );
+                });
+        });
+        assert!(!browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap());
+        output
+    };
+    let open_confirmation = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput| {
+        let output = frame(vec![]);
+        let row = text_position(&output, "Saved Fixture").unwrap();
+        let secondary = egui::PointerButton::Secondary;
+        frame(pointer(row, secondary, true));
+        frame(pointer(row, secondary, false));
+        let menu = frame(vec![]);
+        frame(vec![click(&menu, "Move to Library Trash…")]);
+        frame(vec![])
+    };
+
+    let modal = open_confirmation(&mut frame);
+    assert_eq!(std::fs::read(&live).unwrap(), bytes);
+    assert!(!trashed.exists());
+    frame(vec![click(&modal, "Cancel")]);
+    assert_eq!(std::fs::read(&live).unwrap(), bytes);
+    assert!(!trashed.exists());
+
+    let modal = open_confirmation(&mut frame);
+    frame(vec![click(&modal, "Move to Library Trash")]);
+    assert!(!live.exists());
+    assert_eq!(std::fs::read(&trashed).unwrap(), bytes);
+    let output = frame(vec![]);
+    assert!(text_position(&output, "Saved Fixture").is_none());
+
+    for index in 0..512 {
+        let name = format!("ab188481-6179-457a-a53b-{index:012x}.notadevice");
+        std::fs::write(trashed.parent().unwrap().join(name), "invalid package").unwrap();
+    }
+    frame(vec![click(&output, "Device view options")]);
+    let menu = frame(vec![]);
+    frame(vec![click(&menu, "Open Library Trash…")]);
+    frame(vec![]);
+    let trash = frame(vec![]);
+    assert!(
+        text_position(&trash, "No restorable devices on this page.").is_some()
+            || trash
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|update| {
+                    update.nodes.iter().any(|(_, node)| {
+                        node.value() == Some("No restorable devices on this page.")
+                            || node.label() == Some("No restorable devices on this page.")
+                    })
+                })
+    );
+    frame(vec![click(&trash, "Next page")]);
+    let next = frame(vec![]);
+    assert!(control(&next, "First page", accesskit::Action::Click).is_some());
+    frame(vec![click(&next, "Restore Saved Fixture")]);
+    let output = frame(vec![]);
+    assert!(text_position(&output, "Saved Fixture").is_some());
+    assert_eq!(std::fs::read(&live).unwrap(), bytes);
+    assert!(!trashed.exists());
+    assert_eq!(session.stamp(), stamp);
+
+    let live_dir = live.parent().unwrap();
+    for index in 0..513 {
+        let name = format!("ab188481-6179-457a-a53b-{index:012x}.notadevice");
+        std::fs::write(live_dir.join(name), "invalid package").unwrap();
+    }
+    let verify_copy = |output: egui::FullOutput| {
+        assert!(matches!(
+            output.platform_output.commands.as_slice(),
+            [egui::OutputCommand::CopyText(path)] if path == live_dir.to_str().unwrap()
+        ));
+    };
+    let ctx = context();
+    let mut cold = BrowserState {
+        tab: Tab::AudioEffects,
+        ..BrowserState::default()
+    };
+    cold.configure(Some(root.clone()));
+    let mut draw = |browser: &mut BrowserState, events| {
+        let output = ctx.run(input(events, 900.0), |ctx| {
+            egui::SidePanel::left("f2402 cold saved browser")
+                .exact_width(270.0)
+                .show(ctx, |ui| {
+                    browser.show_with_target(
+                        ui,
+                        BrowserTarget {
+                            session: &session,
+                            selected_track: Some(track),
+                            plugins: &[],
+                            plugin_visibility: &Default::default(),
+                            master_selected: false,
+                            blocked: false,
+                        },
+                        0.0,
+                    );
+                });
+        });
+        assert!(!browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap());
+        output
+    };
+    let mut frame = |events| draw(&mut cold, events);
+    let output = frame(vec![]);
+    assert!(output.platform_output.commands.is_empty());
+    verify_copy(frame(vec![click(&output, "Copy library folder path")]));
+    let output = frame(vec![]);
+    let search = text_position(&output, "Search devices").unwrap();
+    frame(pointer(search, egui::PointerButton::Primary, true));
+    frame(pointer(search, egui::PointerButton::Primary, false));
+    let output = frame(vec![Event::Text("Saved".into())]);
+    assert!(text_position(&output, "Saved Fixture").is_none());
+    frame(vec![click(&output, "Next library page")]);
+    let output = frame(vec![]);
+    assert!(control(&output, "First library page", accesskit::Action::Click).is_some());
+    assert!(text_position(&output, "Saved Fixture").is_some());
+    let modal = open_confirmation(&mut frame);
+    frame(vec![click(&modal, "Move to Library Trash")]);
+    assert!(!live.exists());
+    assert_eq!(std::fs::read(&trashed).unwrap(), bytes);
+    let output = frame(vec![]);
+    assert!(text_position(&output, "Saved Fixture").is_none());
+    verify_copy(frame(vec![click(&output, "Copy library folder path")]));
+
+    let mut malformed_only = BrowserState {
+        tab: Tab::AudioEffects,
+        ..BrowserState::default()
+    };
+    malformed_only.configure(Some(root));
+    let first = draw(&mut malformed_only, vec![]);
+    assert!(first.platform_output.commands.is_empty());
+    verify_copy(draw(
+        &mut malformed_only,
+        vec![click(&first, "Copy library folder path")],
+    ));
+    assert!(malformed_only.saved_devices.entries().is_empty());
+    let trash = malformed_only.saved_devices.trash_page(None).unwrap();
+    let entry = malformed_only
+        .saved_devices
+        .trash_page(Some(trash.next.as_deref().unwrap()))
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap();
+    assert!(
+        malformed_only
+            .saved_devices
+            .restore_from_trash(&entry)
+            .unwrap_err()
+            .contains("512")
+    );
+    assert_eq!(std::fs::read(&trashed).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read_dir(live_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "notadevice"))
+            .count(),
+        513
+    );
+    assert_eq!(session.stamp(), stamp);
 }
 
 #[test]

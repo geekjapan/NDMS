@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::settings::Translation;
 use egui::containers::menu::{MenuButton, MenuConfig};
+use std::sync::Arc;
 
 const OVERFLOW_ID: &str = "transport-overflow-popup";
 
@@ -12,55 +14,484 @@ pub(crate) fn is_open(ctx: &Context) -> bool {
         .is_some_and(|id| egui::Popup::is_id_open(ctx, id))
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Fit {
-    pub compact: bool,
-    pub split_primary: bool,
-    pub mixer_fits: bool,
-    pub blocked: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Part {
+    Loop,
+    LoopRecord,
+    Tap,
+    TimeSignature,
+    Key,
+    Grid,
+    Follow,
+    Snap,
+    Automation,
+    Mixer,
+    MidiLearn,
+    Remote,
+    Dsp,
+    Master,
+    AutomationRecord,
+    Beat,
+    Inspector,
+    History,
 }
 
-impl Desktop {
-    pub(super) fn transport_overflow(
-        &mut self,
+use Part::*;
+
+const BAR_ORDER: [Part; 18] = [
+    Loop,
+    LoopRecord,
+    Tap,
+    History,
+    TimeSignature,
+    Key,
+    Grid,
+    Follow,
+    Snap,
+    Automation,
+    Mixer,
+    MidiLearn,
+    Remote,
+    Dsp,
+    Master,
+    AutomationRecord,
+    Beat,
+    Inspector,
+];
+
+const SHED_ORDER: [Part; BAR_ORDER.len()] = [
+    Inspector,
+    Beat,
+    AutomationRecord,
+    Tap,
+    Key,
+    Remote,
+    Follow,
+    Automation,
+    Mixer,
+    TimeSignature,
+    MidiLearn,
+    Grid,
+    Snap,
+    History,
+    LoopRecord,
+    Loop,
+    Master,
+    Dsp,
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Group {
+    Primary,
+    Secondary,
+    Optional(Part),
+}
+
+const QUICK_WIDTH: f32 = 32.0;
+const ROW_HEIGHT: f32 = 42.0;
+const ROW_GAP: f32 = 2.0;
+
+pub(super) struct Fit {
+    rows: [Vec<(Group, f32)>; 2],
+    hidden: Vec<Part>,
+    remote_label: bool,
+    gap: f32,
+    quick_width: f32,
+    short_reenable: bool,
+}
+
+impl Fit {
+    fn hidden(&self) -> impl Iterator<Item = Part> + '_ {
+        BAR_ORDER
+            .into_iter()
+            .filter(|part| self.hidden.contains(part))
+    }
+
+    pub(super) fn height(&self) -> f32 {
+        if self.rows[1].is_empty() {
+            68.0
+        } else {
+            ROW_HEIGHT * 2.0 + ROW_GAP
+        }
+    }
+}
+
+pub(super) struct Bar<'a> {
+    pub app: &'a mut Desktop,
+    pub clock: transport_readouts::Clock,
+    pub blocked: bool,
+    pub collapsed: bool,
+    pub overrides: usize,
+    pub now: f64,
+    pub mixer_fits: bool,
+    pub reveal_mixer: bool,
+}
+
+impl Bar<'_> {
+    pub(super) fn fit(&self, ctx: &Context, width: f32) -> Fit {
+        let style = ctx.style();
+        let short_reenable = width < 960.0;
+        let gap = if short_reenable {
+            4.0
+        } else {
+            style.spacing.item_spacing.x
+        };
+        let measure_id = egui::Id::new("transport-measurement");
+        let measure =
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<Context>(measure_id).clone());
+        measure.set_style(style);
+        sync_measure_fonts(ctx, &measure, measure_id.with("fonts"));
+        measure.set_pixels_per_point(ctx.pixels_per_point());
+        let mut part_widths = [0.0; BAR_ORDER.len()];
+        let mut essential = [0.0; 2];
+        let mut narrow_remote = 0.0;
+        let mut quick_width = QUICK_WIDTH;
+        let _ = measure.run(egui::RawInput::default(), |ctx| {
+            // A separate context keeps measurement widgets and focus out of the live tree.
+            let mut ui = Ui::new(
+                ctx.clone(),
+                measure_id,
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(4096.0, ROW_HEIGHT),
+                    ))
+                    .layout(Layout::left_to_right(Align::Center))
+                    .invisible(),
+            );
+            ui.spacing_mut().item_spacing.x = gap;
+            let mut width_of = |group, remote_label| {
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt((group, remote_label)));
+                self.measure_group(&mut child, group, remote_label);
+                child.min_rect().width().ceil()
+            };
+            essential[0] = width_of(Group::Primary, true);
+            essential[1] = width_of(Group::Secondary, true);
+            for (width, part) in part_widths.iter_mut().zip(BAR_ORDER) {
+                *width = width_of(Group::Optional(part), true);
+            }
+            narrow_remote = width_of(Group::Optional(Remote), false);
+            if self.overrides > 0 {
+                reenable_automation_button(
+                    &mut ui,
+                    self.app
+                        .settings
+                        .preview()
+                        .translation()
+                        .text("Re-enable automation"),
+                    self.overrides,
+                    short_reenable,
+                    false,
+                );
+                quick_width += ui.min_rect().width().ceil() + gap;
+            }
+        });
+
+        let limits = [(width - quick_width - gap).max(0.0), width];
+        let width_with = |widths: &[(Group, f32)]| {
+            widths.iter().map(|(_, width)| width).sum::<f32>()
+                + gap * widths.len().saturating_sub(1) as f32
+        };
+        let mut shed_order = SHED_ORDER;
+        if width < 800.0 {
+            let history = shed_order.iter().position(|part| *part == History).unwrap();
+            shed_order[..=history].rotate_right(1);
+        }
+        let mut remote_label = true;
+        let mut shed = 0;
+        let rows = loop {
+            let mut rows = [vec![(Group::Primary, essential[0])], Vec::new()];
+            let mut row = usize::from(essential[0] + gap + essential[1] > limits[0]);
+            rows[row].push((Group::Secondary, essential[1]));
+            let mut fits = true;
+            for (part, width) in BAR_ORDER.into_iter().zip(part_widths) {
+                if shed_order[..shed].contains(&part) {
+                    continue;
+                }
+                if width_with(&rows[row]) + gap + width > limits[row] {
+                    if row == 1 {
+                        fits = false;
+                        break;
+                    }
+                    row += 1;
+                }
+                rows[row].push((Group::Optional(part), width));
+            }
+            if fits || shed == shed_order.len() {
+                break rows;
+            }
+            if remote_label {
+                remote_label = false;
+                let remote = BAR_ORDER.iter().position(|part| *part == Remote).unwrap();
+                part_widths[remote] = narrow_remote;
+            } else {
+                shed += 1;
+            }
+        };
+        Fit {
+            rows,
+            hidden: shed_order[..shed].to_vec(),
+            remote_label,
+            gap,
+            quick_width,
+            short_reenable,
+        }
+    }
+
+    fn measure_group(&self, ui: &mut Ui, group: Group, remote_label: bool) {
+        let app = &*self.app;
+        let workspace = app.workspace.as_ref().unwrap();
+        let preferences = &app.settings.current;
+        let language = app.settings.preview().ui_language();
+        let translation = self.app.settings.preview().translation();
+        let tr = |label| translation.text(label);
+        let stamp = workspace.session.stamp();
+        match group {
+            Group::Primary => {
+                if self.collapsed {
+                    ui.add(quiet_button("").min_size(vec2(38.0, 34.0)));
+                }
+                let mut show_time = preferences.transport_show_time;
+                app.transport_primary(ui, &self.clock, &mut show_time, &mut Vec::new());
+            }
+            Group::Secondary => {
+                app.transport_secondary(ui, &self.clock, true, &mut Vec::new());
+                metronome::transport_buttons(ui, workspace, language, preferences, true);
+            }
+            Group::Optional(Loop) => {
+                workspace.arrangement.loop_control(
+                    ui,
+                    &workspace.session,
+                    &workspace.song,
+                    preferences,
+                    false,
+                );
+            }
+            Group::Optional(LoopRecord) => {
+                ui.menu_button(loop_record_mode(app, &translation), |_| {});
+            }
+            Group::Optional(Tap) => {
+                tap_tempo_button(ui, false, 0, &translation, false);
+            }
+            Group::Optional(TimeSignature) => {
+                self.meter_well(ui, language, stamp);
+            }
+            Group::Optional(Key) => {
+                project_key::show(ui, &workspace.session, &translation, true, &mut Vec::new());
+            }
+            Group::Optional(Grid) => {
+                ui.menu_button(tr("Grid"), |_| {});
+            }
+            Group::Optional(Follow) => {
+                ui.checkbox(&mut false, follow_label(workspace, &translation));
+            }
+            Group::Optional(Snap) => {
+                ui.checkbox(&mut false, tr("Snap"));
+            }
+            Group::Optional(Automation) => {
+                ui.checkbox(&mut false, tr("Automation"));
+            }
+            Group::Optional(Mixer) => {
+                ui.checkbox(&mut false, tr("Mixer"));
+            }
+            Group::Optional(MidiLearn) => {
+                let _ = ui.button(tr("MIDI Learn"));
+            }
+            Group::Optional(Remote) => {
+                let _ = ui.button(remote_caption(&translation, false, remote_label));
+            }
+            Group::Optional(Dsp) => {
+                ui.add(app.playback.dsp_meter_button());
+            }
+            Group::Optional(Master) => {
+                let mut volume = master_volume(workspace);
+                master_fader(ui, &mut volume, &translation, false);
+            }
+            Group::Optional(AutomationRecord) => {
+                ui.checkbox(&mut false, "AUTO REC");
+            }
+            Group::Optional(Beat) => {
+                self.beat_control(ui, &translation);
+            }
+            Group::Optional(Inspector) => {
+                ui.checkbox(&mut false, tr("Inspector"));
+            }
+            Group::Optional(History) => {
+                history_button(ui, "↶", tr("Undo"), "", false);
+                history_button(ui, "↷", tr("Redo"), "", false);
+            }
+        }
+    }
+
+    fn group(&mut self, ui: &mut Ui, group: Group, remote_label: bool, actions: &mut Vec<Action>) {
+        match group {
+            Group::Primary => {
+                if self.collapsed {
+                    self.app.menu_key(ui, actions);
+                }
+                let mut show_time = self.app.settings.current.transport_show_time;
+                self.app
+                    .transport_primary(ui, &self.clock, &mut show_time, actions);
+                self.app.settings.current.transport_show_time = show_time;
+            }
+            Group::Secondary => {
+                self.app
+                    .transport_secondary(ui, &self.clock, self.blocked, actions);
+                self.app.metronome.show(
+                    ui,
+                    self.app.workspace.as_ref().unwrap(),
+                    &mut self.app.playback,
+                    &mut self.app.settings,
+                    self.blocked,
+                    actions,
+                );
+            }
+            Group::Optional(part) => self.part(ui, part, false, remote_label, actions),
+        }
+    }
+
+    fn meter_well(
+        &self,
         ui: &mut Ui,
-        actions: &mut Vec<Action>,
-        fit: Fit,
-        reveal_mixer: &mut bool,
-    ) {
-        let language = self.settings.preview().language;
-        let tr = |label| language.text(label);
-        let label = tr("More transport controls");
-        let scale = self.settings.current.appearance.scale;
-        let (button, _) = ui
-            .add_enabled_ui(!self.settings.is_open() && self.modal.is_none(), |ui| {
-                MenuButton::new("⋯")
-                    .config(
-                        MenuConfig::new()
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| {
-                        if fit.compact {
-                            egui::ScrollArea::vertical()
-                                .max_height((ui.ctx().content_rect().height() - 90.0).max(40.0))
-                                .show(ui, |ui| self.shed_transport(ui, actions, fit, reveal_mixer));
-                            ui.separator();
-                        }
-                        let caption = format!("{} {scale}%", tr("Interface scale"));
-                        let entry = ui.menu_button(&caption, |ui| {
-                            for percent in SCALES {
-                                if ui.radio(percent == scale, format!("{percent}%")).clicked() {
-                                    self.settings.current.appearance.scale = percent;
-                                    ui.ctx().set_zoom_factor(f32::from(percent) / 100.0);
-                                    ui.close();
-                                }
-                            }
-                        });
-                        entry.response.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &caption)
-                        });
-                    })
+        language: Language,
+        stamp: ndms_session::Stamp,
+    ) -> Option<Command> {
+        let mut command = None;
+        well(ui, |ui| {
+            let field = ui.add_enabled_ui(!self.blocked, |ui| {
+                transport_readouts::meter(
+                    ui,
+                    self.clock.meter,
+                    stamp,
+                    self.clock.meter_locked,
+                    language,
+                )
+            });
+            crate::connections::assistant_manual::outline(
+                ui,
+                &field.response,
+                "ui:transport.time-signature",
+            );
+            command = field.inner;
+        });
+        command
+    }
+
+    fn beat_control(&self, ui: &mut Ui, translation: &Translation) -> Option<f64> {
+        ui.add_enabled_ui(!self.blocked, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(translation.text("Beat"));
+                mixer::number(
+                    ui,
+                    self.app.playback.beat + 1.0,
+                    1.0..=1.0e9,
+                    0.1,
+                    2,
+                    "Playhead beat",
+                )
             })
+            .inner
+        })
+        .inner
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, fit: Fit, actions: &mut Vec<Action>) {
+        let rect = ui.available_rect_before_wrap();
+        let row_height = if fit.rows[1].is_empty() {
+            fit.height()
+        } else {
+            ROW_HEIGHT
+        };
+        let quick = Rect::from_min_size(
+            pos2(rect.right() - fit.quick_width, rect.top()),
+            vec2(fit.quick_width, row_height),
+        );
+        ui.spacing_mut().item_spacing.x = fit.gap;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("transport-quick")
+                .max_rect(quick)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                self.overflow(ui, &fit, actions);
+                if self.overrides > 0
+                    && reenable_automation_button(
+                        ui,
+                        self.app
+                            .settings
+                            .preview()
+                            .translation()
+                            .text("Re-enable automation"),
+                        self.overrides,
+                        fit.short_reenable,
+                        !self.blocked,
+                    )
+                {
+                    actions.push(Action::ReenableAutomation);
+                }
+            },
+        );
+        for (row, groups) in fit.rows.iter().enumerate() {
+            let mut x = rect.left();
+            let y = rect.top() + row as f32 * (ROW_HEIGHT + ROW_GAP);
+            for &(group, width) in groups {
+                let slot = Rect::from_min_size(pos2(x, y), vec2(width, row_height));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id(("transport-group", group))
+                        .max_rect(slot)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                child.set_clip_rect(ui.clip_rect().intersect(slot.expand(1.0)));
+                self.group(&mut child, group, fit.remote_label, actions);
+                x += width + fit.gap;
+            }
+        }
+    }
+
+    fn overflow(&mut self, ui: &mut Ui, fit: &Fit, actions: &mut Vec<Action>) {
+        let translation = self.app.settings.preview().translation();
+        let tr = |label| translation.text(label);
+        let label = tr("More transport controls");
+        let scale = self.app.settings.current.appearance.scale;
+        let (button, _) = ui
+            .add_enabled_ui(
+                !self.app.settings.is_open() && self.app.modal.is_none(),
+                |ui| {
+                    MenuButton::new("⋯")
+                        .config(
+                            MenuConfig::new()
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(ui, |ui| {
+                            if !fit.hidden.is_empty() {
+                                egui::ScrollArea::vertical()
+                                    .max_height((ui.ctx().content_rect().height() - 90.0).max(40.0))
+                                    .show(ui, |ui| {
+                                        for part in fit.hidden() {
+                                            ui.push_id(part, |ui| {
+                                                self.part(ui, part, true, true, actions)
+                                            });
+                                        }
+                                    });
+                                ui.separator();
+                            }
+                            let caption = format!("{} {scale}%", tr("Interface scale"));
+                            let entry = ui.menu_button(&caption, |ui| {
+                                for percent in SCALES {
+                                    if ui.radio(percent == scale, format!("{percent}%")).clicked() {
+                                        self.app.settings.current.appearance.scale = percent;
+                                        ui.ctx().set_zoom_factor(f32::from(percent) / 100.0);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            entry.response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &caption)
+                            });
+                        })
+                },
+            )
             .inner;
         let popup_id = egui::Popup::menu(&button).get_id();
         ui.data_mut(|data| data.insert_temp(egui::Id::new(OVERFLOW_ID), popup_id));
@@ -71,288 +502,453 @@ impl Desktop {
         button.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
         });
-        if fit.compact {
+        if !fit.hidden.is_empty() || !fit.remote_label {
             ui.painter()
                 .circle_filled(button.rect.right_top() + vec2(-2.0, 2.0), 2.5, AMBER);
         }
     }
 
-    fn shed_transport(
+    fn part(
         &mut self,
         ui: &mut Ui,
+        part: Part,
+        menu_item: bool,
+        remote_label: bool,
         actions: &mut Vec<Action>,
-        fit: Fit,
-        reveal_mixer: &mut bool,
     ) {
         let ctx = ui.ctx().clone();
-        let workspace = self.workspace.as_ref().unwrap();
-        let language = self.settings.preview().language;
-        let tr = |label| language.text(label);
+        let workspace = self.app.workspace.as_ref().unwrap();
+        let language = self.app.settings.preview().ui_language();
+        let translation = self.app.settings.preview().translation();
+        let tr = |label| translation.text(label);
         let stamp = workspace.session.stamp();
 
-        if let Some(command) = workspace.arrangement.loop_control(
-            ui,
-            &workspace.session,
-            &workspace.song,
-            &self.settings.current,
-            !fit.blocked,
-        ) {
-            actions.push(Action::PanelCommands(stamp, vec![command]));
-            ui.close();
-        }
-        let replacing = self.recording.loop_record_replace();
-        let mode = tr(if replacing { "Replace" } else { "Overdub" });
-        ui.menu_button(
-            format!("{} · {mode}", tr("MIDI loop recording mode")),
-            |ui| {
-                for replace in [false, true] {
-                    if ui
-                        .radio(
-                            replace == replacing,
-                            tr(if replace { "Replace" } else { "Overdub" }),
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::Recording(
-                            crate::record::RecordingAction::SetLoopMode { replace },
-                        ));
-                        ui.close();
-                    }
-                }
-            },
-        );
-
-        let time = ctx.input(|input| input.time);
-        let taps = if self.tap_tempo_until > time {
-            self.tap_tempo.count()
-        } else {
-            0
-        };
-        if tap_tempo_button(ui, self.can_tap_tempo(), taps, language) {
-            actions.push(Action::TapTempo(time));
-        }
-
-        const SIGNATURES: [(u32, u32); 8] = [
-            (2, 4),
-            (3, 4),
-            (4, 4),
-            (5, 4),
-            (6, 8),
-            (7, 8),
-            (9, 8),
-            (12, 8),
-        ];
-        let clock = transport_readouts::Clock::read(workspace, &self.playback);
-        let current = (clock.meter.numerator, clock.meter.denominator);
-        let caption = format!("{} · {}/{}", tr("Time signature"), current.0, current.1);
-        ui.add_enabled_ui(!fit.blocked && !clock.meter_locked, |ui| {
-            let entry = ui.menu_button(&caption, |ui| {
-                for (numerator, denominator) in (!SIGNATURES.contains(&current)
-                    && u8::try_from(current.0).is_ok()
-                    && u8::try_from(current.1).is_ok())
-                .then_some(current)
-                .into_iter()
-                .chain(SIGNATURES)
-                {
-                    if ui
-                        .radio(
-                            (numerator, denominator) == current,
-                            format!("{numerator}/{denominator}"),
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::PanelCommands(
-                            stamp,
-                            vec![Command::SetTimeSignature {
-                                numerator: numerator as u8,
-                                denominator: denominator as u8,
-                            }],
-                        ));
-                        ui.close();
-                    }
-                }
-            });
-            entry.response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    entry.response.enabled(),
-                    &caption,
-                )
-            });
-        })
-        .response
-        .on_disabled_hover_text(tr("The time signature track controls this meter."));
-
-        let key = workspace.session.document().project_key();
-        let caption = format!(
-            "{} · {}",
-            tr("Project key"),
-            key.map_or("—", ndms_project::ProjectKey::short)
-        );
-        ui.add_enabled_ui(!fit.blocked, |ui| {
-            let entry = ui.menu_button(&caption, |ui| {
-                let id = ui.id().with(stamp.generation);
-                let mut minor = key.map_or_else(
-                    || {
-                        ui.data(|data| data.get_temp::<bool>(id))
-                            .unwrap_or_default()
-                    },
-                    ndms_project::ProjectKey::is_minor,
-                );
-                project_key::pick(ui, &workspace.session, language, &mut minor, actions);
-                ui.data_mut(|data| data.insert_temp(id, minor));
-            });
-            entry.response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    entry.response.enabled(),
-                    &caption,
-                )
-            });
-        });
-
-        ui.menu_button(tr("Grid"), |ui| {
-            self.settings.current.arrangement_grid.menu(ui, false)
-        });
-        let snap = &mut self.settings.current.arrangement_grid.snap;
-        if ui.checkbox(snap, tr("Snap to grid")).changed() {
-            ui.close();
-        }
-        let suspended = workspace.arrangement.follow_suspended();
-        let mut following = workspace.arrangement.follow && !suspended;
-        if ui
-            .checkbox(
-                &mut following,
-                tr(if suspended { "Follow paused" } else { "Follow" }),
-            )
-            .changed()
-        {
-            actions.push(Action::ToggleFollowPlayhead);
-            ui.close();
-        }
-        let mut automation = workspace.arrangement.automation_mode;
-        if ui.checkbox(&mut automation, tr("Automation")).changed() {
-            actions.push(Action::ToggleAutomationMode);
-            ui.close();
-        }
-        let mut armed = self.tempo_recording.armed;
-        if ui
-            .add_enabled(
-                !fit.blocked,
-                egui::Checkbox::new(&mut armed, tr("Automation Record")),
-            )
-            .changed()
-        {
-            actions.push(Action::ToggleTempoRecording);
-            ui.close();
-        }
-        if workspace.session.has_automation_overrides() {
-            menu(
-                ui,
-                tr("Re-enable automation"),
-                "",
-                true,
-                Action::ReenableAutomation,
-                actions,
-            );
-        }
-
-        let mut mixer_visible =
-            self.show_mixer && (self.detached || !self.clip_maximized && fit.mixer_fits);
-        if ui.checkbox(&mut mixer_visible, tr("Mixer")).changed() {
-            self.show_mixer = mixer_visible;
-            if !self.detached && mixer_visible {
-                self.clip_maximized = false;
-                *reveal_mixer = !fit.mixer_fits;
-            }
-            ctx.request_repaint();
-            ui.close();
-        }
-        let mut inspector_visible = self.show_inspector && !self.clip_maximized;
-        if ui
-            .checkbox(&mut inspector_visible, tr("Inspector"))
-            .changed()
-        {
-            self.show_inspector = inspector_visible;
-            self.clip_maximized = false;
-            ctx.request_repaint();
-            ui.close();
-        }
-
-        if ui.button(tr("MIDI Learn")).clicked() {
-            self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
-            self.browser_visible = true;
-            self.clip_maximized = false;
-            ctx.request_repaint();
-            ui.close();
-        }
-        menu(
-            ui,
-            tr("Remote Control…"),
-            "",
-            true,
-            Action::OpenRemote,
-            actions,
-        );
-        if fit.split_primary {
-            self.playback.dsp_meter(ui, language);
-        }
-        ui.add_enabled_ui(!fit.blocked, |ui| {
-            ui.push_id(("master-volume", stamp.generation, stamp.revision), |ui| {
-                let original = workspace.session.document().manifest()["transport"]["masterVolume"]
-                    .as_f64()
-                    .unwrap_or(1.0);
-                let key = ui.id().with("volume");
-                let mut volume = ui
-                    .data(|data| data.get_temp::<f64>(key))
-                    .unwrap_or(original);
-                let fader = ui.add(
-                    egui::Slider::new(&mut volume, 0.0..=ndms_engine::MAX_MASTER_VOLUME)
-                        .text(tr("Master"))
-                        .trailing_fill(true)
-                        .fixed_decimals(2),
-                );
-                if ctx.input(|input| input.key_pressed(Key::Escape)) {
-                    ui.data_mut(|data| data.remove::<f64>(key));
-                } else if let Some(volume) =
-                    mixer::finish_gesture(ui, key, original, volume, &fader)
-                {
-                    actions.push(Action::PanelCommands(
-                        stamp,
-                        vec![Command::SetMasterVolume { volume }],
-                    ));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr("Beat"));
-                if let Some(beat) = mixer::number(
+        match part {
+            Loop => {
+                if let Some(command) = workspace.arrangement.loop_control(
                     ui,
-                    self.playback.beat + 1.0,
-                    1.0..=1.0e9,
-                    0.1,
-                    2,
-                    "Playhead beat",
+                    &workspace.session,
+                    &workspace.song,
+                    &self.app.settings.current,
+                    !self.blocked,
                 ) {
+                    actions.push(Action::PanelCommands(stamp, vec![command]));
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            LoopRecord => {
+                let replacing = self.app.recording.loop_record_replace();
+                let mode = loop_record_mode(self.app, &translation);
+                let caption = format!("{} · {mode}", tr("MIDI loop recording mode"));
+                let entry = ui.menu_button(if menu_item { caption.as_str() } else { mode }, |ui| {
+                    for replace in [false, true] {
+                        if ui
+                            .radio(
+                                replace == replacing,
+                                tr(if replace { "Replace" } else { "Overdub" }),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::Recording(
+                                crate::record::RecordingAction::SetLoopMode { replace },
+                            ));
+                            ui.close();
+                        }
+                    }
+                });
+                entry.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        entry.response.enabled(),
+                        &caption,
+                    )
+                });
+            }
+            Tap => {
+                let time = self.now;
+                let taps = if self.app.tap_tempo_until > time {
+                    self.app.tap_tempo.count()
+                } else {
+                    0
+                };
+                if tap_tempo_button(
+                    ui,
+                    self.app.can_tap_tempo() && (menu_item || !egui::Popup::is_any_open(&ctx)),
+                    taps,
+                    &translation,
+                    menu_item,
+                ) {
+                    actions.push(Action::TapTempo(time));
+                }
+            }
+            TimeSignature => {
+                if !menu_item {
+                    if let Some(command) = self.meter_well(ui, language, stamp) {
+                        actions.push(Action::PanelCommands(stamp, vec![command]));
+                    }
+                    return;
+                }
+                const SIGNATURES: [(u32, u32); 8] = [
+                    (2, 4),
+                    (3, 4),
+                    (4, 4),
+                    (5, 4),
+                    (6, 8),
+                    (7, 8),
+                    (9, 8),
+                    (12, 8),
+                ];
+                let clock = &self.clock;
+                let current = (clock.meter.numerator, clock.meter.denominator);
+                let caption = format!("{} · {}/{}", tr("Time signature"), current.0, current.1);
+                ui.add_enabled_ui(!self.blocked && !clock.meter_locked, |ui| {
+                    let entry = ui.menu_button(&caption, |ui| {
+                        for (numerator, denominator) in (!SIGNATURES.contains(&current)
+                            && u8::try_from(current.0).is_ok()
+                            && u8::try_from(current.1).is_ok())
+                        .then_some(current)
+                        .into_iter()
+                        .chain(SIGNATURES)
+                        {
+                            if ui
+                                .radio(
+                                    (numerator, denominator) == current,
+                                    format!("{numerator}/{denominator}"),
+                                )
+                                .clicked()
+                            {
+                                actions.push(Action::PanelCommands(
+                                    stamp,
+                                    vec![Command::SetTimeSignature {
+                                        numerator: numerator as u8,
+                                        denominator: denominator as u8,
+                                    }],
+                                ));
+                                ui.close();
+                            }
+                        }
+                    });
+                    entry.response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            entry.response.enabled(),
+                            &caption,
+                        )
+                    });
+                })
+                .response
+                .on_disabled_hover_text(tr("The time signature track controls this meter."));
+            }
+            Key => {
+                if !menu_item {
+                    project_key::show(ui, &workspace.session, &translation, self.blocked, actions);
+                    return;
+                }
+                let key = workspace.session.document().project_key();
+                let caption = format!(
+                    "{} · {}",
+                    tr("Project key"),
+                    key.map_or("—", ndms_project::ProjectKey::short)
+                );
+                ui.add_enabled_ui(!self.blocked, |ui| {
+                    let entry = ui.menu_button(&caption, |ui| {
+                        let id = ui.id().with(stamp.generation);
+                        let mut minor = key.map_or_else(
+                            || {
+                                ui.data(|data| data.get_temp::<bool>(id))
+                                    .unwrap_or_default()
+                            },
+                            ndms_project::ProjectKey::is_minor,
+                        );
+                        project_key::pick(
+                            ui,
+                            &workspace.session,
+                            &translation,
+                            &mut minor,
+                            actions,
+                        );
+                        ui.data_mut(|data| data.insert_temp(id, minor));
+                    });
+                    entry.response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            entry.response.enabled(),
+                            &caption,
+                        )
+                    });
+                });
+            }
+            Grid => {
+                ui.menu_button(tr("Grid"), |ui| {
+                    self.app.settings.current.arrangement_grid.menu(ui, false)
+                });
+            }
+            Snap => {
+                let snap = &mut self.app.settings.current.arrangement_grid.snap;
+                let label = tr("Snap to grid");
+                let toggle = ui.checkbox(snap, if menu_item { label } else { tr("Snap") });
+                toggle.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Checkbox,
+                        toggle.enabled(),
+                        *snap,
+                        label,
+                    )
+                });
+                if toggle.changed() && menu_item {
+                    ui.close();
+                }
+            }
+            Follow => {
+                let suspended = workspace.arrangement.follow_suspended();
+                let mut following = workspace.arrangement.follow && !suspended;
+                if ui
+                    .checkbox(&mut following, follow_label(workspace, &translation))
+                    .changed()
+                {
+                    actions.push(Action::ToggleFollowPlayhead);
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            Automation => {
+                let mut automation = workspace.arrangement.automation_mode;
+                let toggle = ui.checkbox(&mut automation, tr("Automation"));
+                crate::connections::assistant_manual::outline(
+                    ui,
+                    &toggle,
+                    "ui:transport.automation",
+                );
+                if toggle.changed() {
+                    actions.push(Action::ToggleAutomationMode);
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            AutomationRecord => {
+                let mut armed = self.app.tempo_recording.armed;
+                let label = tr("Automation Record");
+                let toggle = ui.add_enabled(
+                    !self.blocked,
+                    egui::Checkbox::new(&mut armed, if menu_item { label } else { "AUTO REC" }),
+                );
+                toggle.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Checkbox,
+                        toggle.enabled(),
+                        armed,
+                        label,
+                    )
+                });
+                if toggle.changed() {
+                    actions.push(Action::ToggleTempoRecording);
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            Mixer => {
+                let mut mixer_visible = self.app.show_mixer
+                    && (self.app.detached || !self.app.clip_maximized && self.mixer_fits);
+                let toggle = ui.checkbox(&mut mixer_visible, tr("Mixer"));
+                crate::connections::assistant_manual::outline(ui, &toggle, "ui:mixer");
+                if toggle.changed() {
+                    self.app.show_mixer = mixer_visible;
+                    if !self.app.detached && mixer_visible {
+                        self.app.clip_maximized = false;
+                        self.reveal_mixer = !self.mixer_fits;
+                    }
+                    ctx.request_repaint();
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            Inspector => {
+                let mut inspector_visible = self.app.show_inspector && !self.app.clip_maximized;
+                if ui
+                    .checkbox(&mut inspector_visible, tr("Inspector"))
+                    .changed()
+                {
+                    self.app.show_inspector = inspector_visible;
+                    self.app.clip_maximized = false;
+                    ctx.request_repaint();
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            MidiLearn => {
+                if ui.button(tr("MIDI Learn")).clicked() {
+                    self.app
+                        .browser
+                        .reveal_manual_tab("ui:browser.tab.midi-map");
+                    self.app.browser_visible = true;
+                    self.app.clip_maximized = false;
+                    ctx.request_repaint();
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            Remote => {
+                let label = tr("Remote Control…");
+                let remote = ui
+                    .button(remote_caption(&translation, menu_item, remote_label))
+                    .on_hover_text(label);
+                remote.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, remote.enabled(), label)
+                });
+                if remote.clicked() {
+                    actions.push(Action::OpenRemote);
+                    if menu_item {
+                        ui.close();
+                    }
+                }
+            }
+            Dsp => {
+                self.app.playback.dsp_meter(ui, language);
+            }
+            Master => {
+                ui.add_enabled_ui(!self.blocked, |ui| {
+                    ui.push_id(("master-volume", stamp.generation, stamp.revision), |ui| {
+                        let original = master_volume(workspace);
+                        let key = ui.id().with("volume");
+                        let mut volume = ui
+                            .data(|data| data.get_temp::<f64>(key))
+                            .unwrap_or(original);
+                        let fader = master_fader(ui, &mut volume, &translation, menu_item);
+                        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                            ui.data_mut(|data| data.remove::<f64>(key));
+                        } else if let Some(volume) =
+                            mixer::finish_gesture(ui, key, original, volume, &fader)
+                        {
+                            actions.push(Action::PanelCommands(
+                                stamp,
+                                vec![Command::SetMasterVolume { volume }],
+                            ));
+                        }
+                    });
+                });
+            }
+            Beat => {
+                if let Some(beat) = self.beat_control(ui, &translation) {
                     actions.push(Action::Seek(beat - 1.0));
                 }
-            });
-        });
-        let writing = self.parameter_recording_pending();
-        menu(
-            ui,
-            tr("Undo"),
-            &self.settings.current.label(&ctx, Shortcut::Undo),
-            writing || workspace.session.can_undo(),
-            Action::Undo,
-            actions,
-        );
-        menu(
-            ui,
-            tr("Redo"),
-            &self.settings.current.label(&ctx, Shortcut::Redo),
-            !writing && workspace.session.can_redo(),
-            Action::Redo,
-            actions,
-        );
+            }
+            History => {
+                let writing = self.app.parameter_recording_pending();
+                for (glyph, label, shortcut, enabled, action) in [
+                    (
+                        "↶",
+                        "Undo",
+                        Shortcut::Undo,
+                        writing || workspace.session.can_undo(),
+                        Action::Undo,
+                    ),
+                    (
+                        "↷",
+                        "Redo",
+                        Shortcut::Redo,
+                        !writing && workspace.session.can_redo(),
+                        Action::Redo,
+                    ),
+                ] {
+                    let shortcut = self.app.settings.current.label(&ctx, shortcut);
+                    if menu_item {
+                        menu(ui, tr(label), &shortcut, enabled, action, actions);
+                    } else if history_button(ui, glyph, tr(label), &shortcut, enabled) {
+                        actions.push(action);
+                    }
+                }
+            }
+        }
     }
+}
+
+fn sync_measure_fonts(ctx: &Context, measure: &Context, id: egui::Id) {
+    let previous = ctx.data(|data| data.get_temp::<Arc<egui::FontDefinitions>>(id));
+    let changed = ctx.fonts(|fonts| {
+        let fonts = fonts.definitions();
+        let unchanged = previous.is_some_and(|old| {
+            old.families == fonts.families
+                && old.font_data.len() == fonts.font_data.len()
+                && old.font_data.iter().all(|(name, old)| {
+                    fonts
+                        .font_data
+                        .get(name)
+                        .is_some_and(|new| Arc::ptr_eq(old, new))
+                })
+        });
+        (!unchanged).then(|| fonts.clone())
+    });
+    if let Some(fonts) = changed {
+        measure.set_fonts(fonts.clone());
+        ctx.data_mut(|data| data.insert_temp(id, Arc::new(fonts)));
+    }
+}
+
+fn history_button(ui: &mut Ui, glyph: &str, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let button = ui
+        .add_enabled(enabled, quiet_button(glyph).min_size(vec2(27.0, 28.0)))
+        .on_hover_text(format!("{label} · {shortcut}"));
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
+    });
+    button.clicked()
+}
+
+fn loop_record_mode<'a>(app: &Desktop, translation: &'a Translation) -> &'a str {
+    translation.text(if app.recording.loop_record_replace() {
+        "Replace"
+    } else {
+        "Overdub"
+    })
+}
+
+fn follow_label<'a>(workspace: &Workspace, translation: &'a Translation) -> &'a str {
+    translation.text(if workspace.arrangement.follow_suspended() {
+        "Follow paused"
+    } else {
+        "Follow"
+    })
+}
+
+fn remote_caption(translation: &Translation, menu_item: bool, remote_label: bool) -> &str {
+    if menu_item {
+        translation.text("Remote Control…")
+    } else if remote_label {
+        translation.text("Remote")
+    } else {
+        "↗"
+    }
+}
+
+fn master_volume(workspace: &Workspace) -> f64 {
+    workspace.session.document().manifest()["transport"]["masterVolume"]
+        .as_f64()
+        .unwrap_or(1.0)
+}
+
+fn master_fader(
+    ui: &mut Ui,
+    volume: &mut f64,
+    translation: &Translation,
+    menu_item: bool,
+) -> egui::Response {
+    if !menu_item {
+        ui.spacing_mut().slider_width = 56.0;
+    }
+    let caption = if menu_item { "Master" } else { "Master volume" };
+    ui.add(
+        egui::Slider::new(volume, 0.0..=ndms_engine::MAX_MASTER_VOLUME)
+            .text(translation.text(caption))
+            .show_value(menu_item)
+            .trailing_fill(true)
+            .fixed_decimals(2),
+    )
 }

@@ -12,17 +12,23 @@ use super::{
 };
 
 #[derive(Clone, Default)]
-pub(crate) struct TraceSink(Arc<Mutex<Vec<Vec<MidiEvent>>>>);
+pub(crate) struct TraceSink {
+    midi: Arc<Mutex<Vec<Vec<MidiEvent>>>>,
+    #[cfg(test)]
+    pub(super) plugin_info: Option<ndms_plugins::PluginInfo>,
+    #[cfg(test)]
+    pub(super) parameters: Arc<Mutex<Vec<Vec<ndms_plugins::ParameterEvent>>>>,
+}
 
 impl TraceSink {
     pub(super) fn submit(&self, messages: &[MidiEvent]) {
-        if let Ok(mut blocks) = self.0.lock() {
+        if let Ok(mut blocks) = self.midi.lock() {
             blocks.push(messages.to_vec());
         }
     }
 
     pub(crate) fn blocks(&self) -> Option<Vec<Vec<MidiEvent>>> {
-        Some(self.0.lock().ok()?.clone())
+        Some(self.midi.lock().ok()?.clone())
     }
 }
 
@@ -139,6 +145,417 @@ mod tests {
     }
 
     #[test]
+    fn hosted_rack_first_attach_preserves_ringing_dsp() {
+        assert_hosted_rack_attach_preserves_tail(false, true);
+    }
+
+    #[test]
+    fn hosted_rack_attach_preserves_tail_and_compatible_compensation_with_existing_worker() {
+        assert_hosted_rack_attach_preserves_tail(true, true);
+    }
+
+    #[test]
+    fn hosted_rack_attach_preserves_queued_delay_when_enabling_observation() {
+        assert_hosted_rack_attach_preserves_tail(true, false);
+    }
+
+    fn assert_hosted_rack_attach_preserves_tail(already_hosted: bool, observed_before: bool) {
+        use crate::{RackAddress, Renderer, StreamingPolicy};
+        use ndms_media::Audio;
+        use ndms_plugins::{ParameterTiming, PluginDescriptor, PluginId, PluginInfo};
+        use ndms_project::ProjectDocument;
+        use ndms_racks::{Chain, Child, HostedEffectAddress, RackKind, RackState};
+        use serde_json::json;
+
+        use crate::hosted::{
+            Binding,
+            rack::{Target, bind_realtime},
+        };
+
+        const RATE: u32 = 48_000;
+        let id = PluginId::Vst2(42);
+        let temp = tempfile::tempdir().unwrap();
+        let mut input = vec![[0.0; 2]; 1024];
+        input[128] = [0.25, -0.125];
+        input[240] = [-0.25, 0.5];
+        Audio {
+            sample_rate: RATE,
+            frames: input,
+        }
+        .write_wav(&temp.path().join("impulse.wav"))
+        .unwrap();
+        std::fs::write(temp.path().join("project.json"), r#"{"formatVersion":39}"#).unwrap();
+        let project = ProjectDocument::open(temp.path()).unwrap();
+        let info = Arc::new(PluginInfo {
+            descriptor: PluginDescriptor {
+                id,
+                name: "Synthetic effect".into(),
+                vendor: None,
+                category: None,
+                instrument: false,
+                version: 1,
+            },
+            sample_rate: f64::from(RATE),
+            latency_frames: 0,
+            parameter_timing: ParameterTiming::SampleOffset,
+            supports_offline_info: false,
+            instrument: false,
+            parameters: vec![],
+        });
+        let owner = EffectId {
+            node: NodeId::Track(0),
+            slot: Some(0),
+        };
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.dry_wet = 0.75;
+        rack.pdc = already_hosted;
+        rack.chains = vec![
+            Chain {
+                effects: vec![Child {
+                    kind: 3,
+                    params: vec![0.0, 0.002, 0.002],
+                    ..Child::default()
+                }],
+                ..Chain::default()
+            },
+            Chain {
+                effects: vec![Child {
+                    kind: 2,
+                    ..Child::default()
+                }],
+                ..Chain::default()
+            },
+        ];
+        rack.chains.extend((0..3).map(|_| Chain {
+            gain: 0.0,
+            effects: vec![Child {
+                plugin_id: id.to_string(),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        }));
+        let (doc, state) = project.with_plugin_state(&rack.encode().unwrap()).unwrap();
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{
+                    "type":0,
+                    "audioClips":[{"sample":"impulse.wav","startBeat":0}],
+                    "devices":[{"builtinKind":5,"state":state}]
+                }]
+            }))
+            .unwrap();
+        let clock = Arc::new(HostedClock::prepare(&doc, f64::from(RATE)).unwrap());
+        let identities: [Arc<()>; 3] = std::array::from_fn(|_| Arc::new(()));
+        let workers: [TraceSink; 3] = std::array::from_fn(|_| TraceSink {
+            plugin_info: Some((*info).clone()),
+            ..TraceSink::default()
+        });
+        let bind = |inserts: &mut HostedInserts, index, host| {
+            bind_realtime(
+                inserts,
+                &doc,
+                &clock,
+                Binding {
+                    insert: owner,
+                    plugin: id,
+                    rate: f64::from(RATE),
+                    latency: BLOCK_FRAMES,
+                },
+                Target::Effect(HostedEffectAddress {
+                    drum: None,
+                    chain: index + 2,
+                    slot: 0,
+                }),
+                host,
+                Some(Arc::clone(&identities[index])),
+            )
+            .unwrap();
+        };
+        let prepare = |hosts| {
+            Renderer::prepare_hosted(
+                &doc,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let mut old_hosts = HostedInserts::default();
+        let mut reference_hosts = HostedInserts::default();
+        let mut new_hosts = HostedInserts::default();
+        if already_hosted {
+            bind(&mut old_hosts, 0, Host::Trace(workers[0].clone()));
+            bind(
+                &mut reference_hosts,
+                0,
+                Host::Trace(TraceSink {
+                    plugin_info: Some((*info).clone()),
+                    ..TraceSink::default()
+                }),
+            );
+            bind(&mut new_hosts, 0, Host::Pending(Arc::clone(&info)));
+        } else {
+            bind(&mut new_hosts, 0, Host::Trace(workers[0].clone()));
+        }
+        for (index, worker) in workers.iter().enumerate().skip(1) {
+            bind(&mut new_hosts, index, Host::Trace(worker.clone()));
+        }
+        let mut previous = prepare(old_hosts);
+        let mut reference = prepare(reference_hosts);
+        let mut next = prepare(new_hosts);
+        let readback = if observed_before {
+            previous.observe_racks().pop().unwrap().readback
+        } else {
+            assert!(
+                previous
+                    .rack_readback(owner.node, RackAddress::Audio(0))
+                    .is_none()
+            );
+            next.observe_racks().pop().unwrap().readback
+        };
+        if already_hosted && observed_before {
+            next.enable_rack_observation();
+        }
+
+        previous.process(&mut [[0.0; 2]; 256]);
+        if observed_before {
+            assert!(readback.chain_level(0).unwrap() > 0.0);
+        } else {
+            assert_eq!(readback.chain_level(0), Some(0.0));
+            assert_eq!(
+                readback.effect(1, 0).unwrap().read_scope(&mut [0.0; 32]),
+                11
+            );
+        }
+        reference.process(&mut [[0.0; 2]; 256]);
+        if !already_hosted {
+            let mut ringing = [[0.0; 2]; 16];
+            previous.process_live_preview(&mut ringing, None);
+            reference.process_live_preview(&mut ringing, None);
+        }
+        let level = readback.chain_level(0);
+        let worker_blocks = workers[0].blocks().unwrap().len();
+        assert!(next.continue_hosted_attach_from(&mut previous, false));
+        assert_eq!(next.position(), 256);
+        let active_readback = next
+            .rack_readback(owner.node, RackAddress::Audio(0))
+            .unwrap()
+            .clone();
+        let continued_level = active_readback.chain_level(0);
+
+        let mut expected = [[0.0; 2]; 2048];
+        reference.process_live_preview(&mut expected, None);
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 1e-4));
+        let mut actual = [[0.0; 2]; 2048];
+        next.process_live_preview(&mut actual, None);
+        let difference = actual
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            difference < 1e-6,
+            "tail waveform error {difference}, existing host {already_hosted}"
+        );
+        assert_eq!(continued_level, level);
+        assert_eq!(active_readback.chain_level(0), readback.chain_level(0));
+        if !observed_before {
+            let mut scope = [0.0; 11];
+            let effect = readback.effect(0, 0).unwrap();
+            assert_eq!(effect.read_scope(&mut scope), scope.len());
+            assert!(scope[0] > 0.0, "the prepared observer saw the queued echo");
+            assert_eq!(
+                readback.effect(1, 0).unwrap().read_scope(&mut [0.0; 32]),
+                0,
+                "the unsupported Reverb meter must report unavailable"
+            );
+        }
+        assert!(workers[0].blocks().unwrap().len() > worker_blocks);
+        assert!(
+            workers[1..]
+                .iter()
+                .all(|worker| !worker.blocks().unwrap().is_empty())
+        );
+    }
+
+    #[test]
+    fn hosted_rack_attach_keeps_new_observer_and_resets_changed_dry_delay() {
+        use crate::{RackAddress, Renderer, StreamingPolicy};
+        use ndms_media::Audio;
+        use ndms_plugins::{ParameterTiming, PluginDescriptor, PluginId, PluginInfo};
+        use ndms_project::ProjectDocument;
+        use ndms_racks::{Chain, Child, HostedEffectAddress, RackKind, RackState};
+        use serde_json::json;
+
+        use crate::hosted::{
+            Binding,
+            rack::{Target, bind_realtime},
+        };
+
+        const RATE: u32 = 48_000;
+        let id = PluginId::Vst2(42);
+        let temp = tempfile::tempdir().unwrap();
+        let mut input = vec![[0.0; 2]; 256];
+        input[63] = [0.25, -0.125];
+        input[64] = [-0.125, 0.25];
+        Audio {
+            sample_rate: RATE,
+            frames: input,
+        }
+        .write_wav(&temp.path().join("impulse.wav"))
+        .unwrap();
+        std::fs::write(temp.path().join("project.json"), r#"{"formatVersion":39}"#).unwrap();
+        let project = ProjectDocument::open(temp.path()).unwrap();
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.selector = 0.625;
+        rack.dry_wet = 0.0;
+        rack.pdc = true;
+        rack.chains = (0..2)
+            .map(|_| Chain {
+                effects: vec![Child {
+                    plugin_id: id.to_string(),
+                    ..Child::default()
+                }],
+                ..Chain::default()
+            })
+            .collect();
+        rack.chains[0].effects.push(Child {
+            kind: 4,
+            ..Child::default()
+        });
+        let (project, state) = project.with_plugin_state(&rack.encode().unwrap()).unwrap();
+        let document = project
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{
+                    "type":0,
+                    "audioClips":[{"sample":"impulse.wav","startBeat":0}],
+                    "devices":[{"builtinKind":5,"state":state}]
+                }]
+            }))
+            .unwrap();
+        let clock = Arc::new(HostedClock::prepare(&document, f64::from(RATE)).unwrap());
+        let owner = EffectId {
+            node: NodeId::Track(0),
+            slot: Some(0),
+        };
+        let info = Arc::new(PluginInfo {
+            descriptor: PluginDescriptor {
+                id,
+                name: "Synthetic effect".into(),
+                vendor: None,
+                category: None,
+                instrument: false,
+                version: 1,
+            },
+            sample_rate: f64::from(RATE),
+            latency_frames: 0,
+            parameter_timing: ParameterTiming::SampleOffset,
+            supports_offline_info: false,
+            instrument: false,
+            parameters: vec![],
+        });
+        let trace = || {
+            Host::Trace(TraceSink {
+                plugin_info: Some((*info).clone()),
+                ..TraceSink::default()
+            })
+        };
+        let continued = Arc::new(());
+        let prepare = |live, attach| {
+            let mut hosts = HostedInserts::default();
+            let mut bind = |chain, latency, host, identity| {
+                bind_realtime(
+                    &mut hosts,
+                    &document,
+                    &clock,
+                    Binding {
+                        insert: owner,
+                        plugin: id,
+                        rate: f64::from(RATE),
+                        latency,
+                    },
+                    Target::Effect(HostedEffectAddress {
+                        drum: None,
+                        chain,
+                        slot: 0,
+                    }),
+                    host,
+                    Some(identity),
+                )
+                .unwrap();
+            };
+            bind(
+                0,
+                64,
+                if live {
+                    trace()
+                } else {
+                    Host::Pending(info.clone())
+                },
+                continued.clone(),
+            );
+            if attach {
+                bind(1, 128, trace(), Arc::new(()));
+            }
+            Renderer::prepare_hosted(
+                &document,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+
+        let mut previous = prepare(true, false);
+        let address = RackAddress::Audio(0);
+        assert!(previous.rack_readback(owner.node, address).is_none());
+        assert_eq!(previous.strip_latency(owner.node), Some(64));
+        let mut before = [[0.0; 2]; 64];
+        previous.process(&mut before);
+        assert_eq!(before, [[0.0; 2]; 64]);
+
+        let mut next = prepare(false, true);
+        let observed = next.observe_racks().pop().unwrap();
+        assert_eq!((observed.node, observed.address), (owner.node, address));
+        assert!(next.continue_hosted_attach_from(&mut previous, true));
+        assert_eq!(next.strip_latency(owner.node), Some(128));
+        assert_eq!(next.position(), 64);
+        let mut after = [[0.0; 2]; 130];
+        next.process(&mut after);
+
+        let mut replacement = prepare(true, true);
+        let installed = replacement.observe_racks().pop().unwrap();
+        replacement.seek_for_graph_install(64);
+        let mut expected = [[0.0; 2]; 130];
+        replacement.process(&mut expected);
+
+        // Nota invalidates the old delay when its length changes.
+        assert!(expected[..128].iter().all(|frame| *frame == [0.0; 2]));
+        assert!(expected[128][0] < 0.0 && expected[128][1] > 0.0);
+        assert_eq!(expected[129], [0.0; 2]);
+        assert!(
+            after
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| *actual == expected)
+        );
+        assert_eq!(installed.readback.selector(), 0.625);
+        assert_eq!(observed.readback.selector(), 0.625);
+        assert!(observed.readback.chain_level(0).unwrap() > 0.0);
+        let mut scope = [0.0; 33];
+        let effect = observed.readback.effect(0, 1).unwrap();
+        assert_eq!(effect.read_scope(&mut scope), scope.len());
+        assert!(scope[0] > 0.0 && scope[1] > 0.0);
+    }
+
+    #[test]
     fn hosted_attach_releases_rolled_back_midi_preview_on_the_continued_worker() {
         use crate::{MidiPreview, Renderer, StreamingPolicy};
         use ndms_plugins::{ParameterTiming, PluginDescriptor, PluginId, PluginInfo};
@@ -189,6 +606,7 @@ mod tests {
         assert!(started[0].iter().any(|event| event.data == [0xb0, 64, 127]));
 
         let continuation = super::super::HostedContinuation {
+            rack: None,
             binding: super::super::Binding {
                 insert: owner,
                 plugin: id,
@@ -312,6 +730,7 @@ mod tests {
             );
 
             let continuation = super::super::HostedContinuation {
+                rack: None,
                 binding: super::super::Binding {
                     insert: owner,
                     plugin: id,
@@ -341,6 +760,7 @@ mod tests {
             effect_info.descriptor.instrument = false;
             effect_info.descriptor.id = effect_id;
             let existing_effect = super::super::HostedContinuation {
+                rack: None,
                 binding: super::super::Binding {
                     insert: effect,
                     plugin: effect_id,

@@ -1169,7 +1169,7 @@ fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
                 handle: 29,
                 project_uid: "synthetic-id".into(),
             }),
-            selected_input: None,
+            selected_inputs: Vec::new(),
             allow_output_edit: false,
             allow_input_edit: false,
             allow_role_edit: false,
@@ -1450,7 +1450,7 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
         server.set_midi_route_view_and_scripts(
             Some(ndms_mcp::MidiRouteView {
                 generation: stamp.generation,
-                selected_input: None,
+                selected_inputs: Vec::new(),
                 selected_output: Some(ndms_mcp::SelectedMidiOutput {
                     handle: 37,
                     project_uid: "synthetic-output".into(),

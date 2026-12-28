@@ -265,6 +265,18 @@ pub(crate) enum Edit {
     AddGrainTrack(crate::sample_info::import::Args),
     LoadSamplerSample(crate::sample_info::import::Args),
     LoadGrainSample(crate::sample_info::import::Args),
+    LoadChainSample {
+        track_id: u32,
+        chain: usize,
+        path: String,
+        #[serde(default = "crate::sample_info::import::middle_c")]
+        root_note: u8,
+    },
+    LoadRhythmVoiceSample {
+        track_id: u32,
+        voice: i64,
+        path: String,
+    },
     AddDrumKitTrack {
         kit_id: String,
     },
@@ -1766,6 +1778,8 @@ impl Edit {
                 | Self::AddGrainTrack(_)
                 | Self::LoadSamplerSample(_)
                 | Self::LoadGrainSample(_)
+                | Self::LoadChainSample { .. }
+                | Self::LoadRhythmVoiceSample { .. }
                 | Self::AddDrumKitTrack { .. }
                 | Self::AddRhythmKitTrack { .. }
                 | Self::CreateMidiOutputRole { .. }
@@ -2036,6 +2050,8 @@ impl Edit {
             | Self::AddGrainTrack(_)
             | Self::LoadSamplerSample(_)
             | Self::LoadGrainSample(_)
+            | Self::LoadChainSample { .. }
+            | Self::LoadRhythmVoiceSample { .. }
             | Self::AddSessionAudioFile { .. } => unreachable!("handled sample assignment"),
             Self::AddDrumKitTrack { .. } | Self::AddRhythmKitTrack { .. } => {
                 unreachable!("handled factory kit track edit")

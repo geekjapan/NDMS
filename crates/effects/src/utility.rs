@@ -189,6 +189,19 @@ impl Processor for Utility {
         Some(2)
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(previous) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return false;
+        };
+        std::mem::swap(&mut self.scope, &mut previous.scope);
+        if let Some(scope) = &previous.scope {
+            for (index, value) in previous.params.into_iter().enumerate() {
+                scope.set_parameter(index, value);
+            }
+        }
+        true
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.scope
             .get_or_insert_with(|| Box::new(Scope::new(self.rate, self.params)));

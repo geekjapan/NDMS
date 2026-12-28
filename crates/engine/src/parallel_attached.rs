@@ -4,7 +4,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ndms_project::ProjectDocument;
 
@@ -325,6 +325,24 @@ impl Renderer {
         self.hybrid.is_some()
     }
 
+    /// Bracket a complete audio-device callback, which can contain several mix spans.
+    #[doc(hidden)]
+    pub fn begin_device_hybrid_callback(&self) -> Option<Instant> {
+        let hybrid = self.hybrid.as_ref()?;
+        hybrid.control.shared.grant_device_time(Duration::ZERO);
+        Some(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn finish_device_hybrid_callback(&self, frames: usize, began: Instant) {
+        if let Some(hybrid) = &self.hybrid {
+            let period = Duration::from_secs_f64(frames as f64 / self.sample_rate);
+            let shared = &hybrid.control.shared;
+            shared.request.store(self.position, Ordering::Release);
+            shared.grant_device_time(lookahead_time(period, began.elapsed()));
+        }
+    }
+
     /// Render a simulated device span through the prepared realtime graph.
     pub fn process_device_observed(
         &mut self,
@@ -401,6 +419,12 @@ impl Renderer {
     }
 }
 
+// Nota's RenderGraphWaves targets half of the remaining period per lane.
+// NDMS's asynchronous workers can defer a page and keep a saturated callback clear.
+fn lookahead_time(period: Duration, foreground: Duration) -> Duration {
+    period.saturating_sub(foreground) / 2
+}
+
 fn instrument_eligible(source: &TrackSource, track: &serde_json::Value) -> bool {
     let empty = |key: &str| track[key].as_array().is_none_or(Vec::is_empty);
     matches!(source, TrackSource::Instrument(_))
@@ -414,4 +438,81 @@ fn instrument_eligible(source: &TrackSource, track: &serde_json::Value) -> bool 
         && empty("midiFromTracks")
         && empty("automation")
         && empty("sessionSlots")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CACHE_PAGES, IDLE, LaneBudget, page_at, tests::fixture};
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn device_grants_leave_half_of_the_remaining_callback_time_to_playback() {
+        let shared = Shared::default();
+        let mut lane = LaneBudget::default();
+        let time = Duration::from_micros;
+        assert!(lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
+
+        let period = time(1000);
+        shared.grant_device_time(lookahead_time(period, time(400)));
+        let grant = shared.device_grant.load(Ordering::Relaxed);
+        assert!(lane.can_start_page(grant));
+        lane.spent += time(299);
+        assert!(lane.can_start_page(grant));
+        lane.spent += time(1);
+        assert!(!lane.can_start_page(grant));
+
+        shared.grant_device_time(lookahead_time(period, time(1200)));
+        assert!(!lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
+        shared.grant_device_time(lookahead_time(period, time(400)));
+        assert!(lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn a_saturated_device_defers_a_cold_seek_until_the_next_worker_grant() {
+        let doc = fixture();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        renderer
+            .enable_device_hybrid(&doc, 0, Default::default())
+            .unwrap()
+            .unwrap();
+        let hybrid = renderer.hybrid.as_ref().unwrap();
+        let control = &hybrid.control;
+        let shared = &control.shared;
+        let frame = (2 * CACHE_PAGES * MIX_FRAMES) as u64;
+        let start_page = page_at(frame);
+        assert!(renderer.begin_device_hybrid_callback().is_some());
+        hybrid.seek(frame);
+
+        let start = Instant::now();
+        while shared.deferred_passes.load(Ordering::Relaxed) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(IDLE);
+        }
+        assert!(
+            control
+                .tracks
+                .iter()
+                .all(|track| !track.slot(start_page).ready(start_page))
+        );
+        shared.grant_device_time(Duration::from_secs(1));
+        control
+            .wait_until_ready(frame, MIX_FRAMES, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            control
+                .tracks
+                .iter()
+                .all(|track| track.slot(start_page).ready(start_page))
+        );
+
+        let mut output = [[0.0; 2]; 512];
+        assert!(matches!(
+            renderer.process_offline(&mut output),
+            Err(RenderError::Unsupported { .. })
+        ));
+        renderer.disable_device_hybrid();
+        renderer.process_offline(&mut output).unwrap();
+        assert!(output.iter().any(|frame| *frame != [0.0; 2]));
+    }
 }

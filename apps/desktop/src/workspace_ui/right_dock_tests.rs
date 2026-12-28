@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::Preferences;
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId, Role};
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, RawInput, Vec2};
+use std::collections::BTreeMap;
 
 struct Offscreen {
     ctx: Context,
@@ -13,11 +15,15 @@ struct Offscreen {
 
 impl Offscreen {
     fn new(size: Vec2) -> Self {
+        Self::with_preferences(size, Preferences::default())
+    }
+
+    fn with_preferences(size: Vec2, preferences: Preferences) -> Self {
         let ctx = Context::default();
+        let mut app = Desktop::initialize_preferences(&ctx, None, preferences, None);
         install_offscreen(&ctx, false);
         ctx.enable_accesskit();
         ctx.style_mut(|style| style.animation_time = 0.0);
-        let mut app = Desktop::empty(None, Vec::new());
         app.workspace = Some(Workspace::new(
             ndms_project::ProjectDocument::new(),
             &ctx,
@@ -51,7 +57,10 @@ impl Offscreen {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 ..Default::default()
             },
-            |ctx| self.app.draw(ctx, &mut actions),
+            |ctx| {
+                self.app.shortcuts(ctx, &mut actions);
+                self.app.draw(ctx, &mut actions);
+            },
         );
         for action in actions {
             self.app.dispatch(action, &self.ctx);
@@ -117,6 +126,232 @@ fn key(key: Key) -> Event {
 }
 
 const SPLIT: &str = "Reset Scripts and Assistant split";
+const WIDTH: &str = "Reset Scripts and Assistant width";
+
+#[derive(Default)]
+struct Storage(BTreeMap<String, String>);
+
+impl eframe::Storage for Storage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn flush(&mut self) {}
+}
+
+fn assistant_key(pressed: bool, repeat: bool) -> Event {
+    Event::Key {
+        key: Key::H,
+        physical_key: Some(Key::H),
+        pressed,
+        repeat,
+        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+    }
+}
+
+fn dock_width(view: &mut Offscreen) -> f32 {
+    view.size.x - bounds(&view.frame(Vec::new()), WIDTH).center().x
+}
+
+#[test]
+fn f2024_toolbar_toggles_the_assistant_and_keeps_the_scripts_key_reachable() {
+    for width in [940.0, 1440.0] {
+        let mut view = Offscreen::new(vec2(width, 780.0));
+        let nodes = view.frame(Vec::new());
+        let assistant = bounds(&nodes, "Assistant");
+        let scripts = bounds(&nodes, "Scripts");
+        assert!(assistant.right() <= width && scripts.right() <= assistant.left());
+        for open in [true, false] {
+            let pos = assistant.center();
+            view.frame(vec![Event::PointerMoved(pos), pointer(pos, true)]);
+            view.frame(vec![pointer(pos, false)]);
+            let nodes = view.frame(Vec::new());
+            assert_eq!(view.app.assistant_visible(), open);
+            assert_eq!(
+                nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("Close Assistant")),
+                open
+            );
+        }
+    }
+}
+
+#[test]
+fn f2024_visibility_and_user_width_survive_relaunch_and_explicit_close() {
+    let size = vec2(1440.0, 940.0);
+    let mut view = Offscreen::new(size);
+    assert!(
+        !view
+            .frame(Vec::new())
+            .iter()
+            .any(|(_, node)| node.label() == Some("Close Assistant"))
+    );
+    view.activate("View");
+    view.activate_role("Assistant", Some(Role::CheckBox));
+    assert_eq!(dock_width(&mut view), 360.0);
+
+    let left_edge = bounds(&view.frame(Vec::new()), WIDTH).center() + vec2(1.0, 0.0);
+    let dragged = left_edge - vec2(140.0, 0.0);
+    view.frame(vec![
+        Event::PointerMoved(left_edge),
+        pointer(left_edge, true),
+    ]);
+    view.frame(vec![Event::PointerMoved(dragged)]);
+    view.frame(vec![pointer(dragged, false)]);
+    let preferred = dock_width(&mut view);
+    assert!((495.0..=505.0).contains(&preferred));
+
+    view.size.x = 700.0;
+    assert!((335.0..=337.0).contains(&dock_width(&mut view)));
+    let mut storage = Storage::default();
+    eframe::App::save(&mut view.app, &mut storage);
+    let mut reopened = Offscreen::with_preferences(size, Preferences::load(Some(&storage)));
+    assert_eq!(dock_width(&mut reopened), preferred);
+    let nodes = reopened.frame(Vec::new());
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.placeholder() == Some("Search manual"))
+    );
+    reopened.activate("Local model");
+    let nodes = reopened.frame(Vec::new());
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Enable local model"))
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Disconnect"))
+    );
+
+    reopened.activate("Close Assistant");
+    eframe::App::save(&mut reopened.app, &mut storage);
+    let mut closed = Offscreen::with_preferences(size, Preferences::load(Some(&storage)));
+    assert!(
+        !closed
+            .frame(Vec::new())
+            .iter()
+            .any(|(_, node)| node.label() == Some("Close Assistant"))
+    );
+    closed.frame(vec![assistant_key(true, false)]);
+    assert_eq!(dock_width(&mut closed), preferred);
+
+    let edge = bounds(&closed.frame(Vec::new()), WIDTH).center() + vec2(1.0, 0.0);
+    closed.time += 1.0;
+    closed.frame(vec![Event::PointerMoved(edge)]);
+    for _ in 0..2 {
+        closed.frame(vec![pointer(edge, true)]);
+        closed.frame(vec![pointer(edge, false)]);
+    }
+    assert_eq!(dock_width(&mut closed), 360.0);
+}
+
+#[test]
+fn f2024_layout_clamps_saved_widths_and_shares_the_scripts_minimum() {
+    let size = vec2(1440.0, 940.0);
+    for (saved, expected) in [
+        (None, 360.0),
+        (Some(f32::NAN), 360.0),
+        (Some(-20.0), 280.0),
+        (Some(900.0), 560.0),
+    ] {
+        let mut prefs = Preferences::default();
+        prefs.dock_sizes.assistant_shown = true;
+        prefs.dock_sizes.right_dock = saved;
+        let mut storage = Storage::default();
+        eframe::set_value(&mut storage, "preferences", &prefs);
+        let mut view = Offscreen::with_preferences(size, Preferences::load(Some(&storage)));
+        assert_eq!(dock_width(&mut view), expected);
+
+        if expected == 280.0 {
+            view.activate("Scripts");
+            let nodes = view.frame(Vec::new());
+            assert_eq!(
+                bounds(&nodes, "Close Scripts").right(),
+                bounds(&nodes, "Close Assistant").right()
+            );
+            assert_eq!(dock_width(&mut view), 320.0);
+            view.activate("Close Scripts");
+            assert_eq!(dock_width(&mut view), expected);
+        }
+    }
+}
+
+#[test]
+fn f2024_assistant_toggles_from_keyboard_and_menu_without_discarding_script_draft() {
+    let mut view = Offscreen::new(vec2(1440.0, 940.0));
+    view.activate("Scripts");
+    view.activate("New script or tool");
+    let nodes = view.frame(Vec::new());
+    let draft = nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.role() == Role::TextInput)
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("script draft input");
+    let point = pos2(draft.x0 as f32 + 12.0, (draft.y0 + draft.y1) as f32 / 2.0);
+    view.frame(vec![Event::PointerMoved(point), pointer(point, true)]);
+    view.frame(vec![pointer(point, false)]);
+    view.frame(vec![key(Key::End), Event::Text(" Synthetic draft".into())]);
+    assert!(crate::focused_text(&view.ctx).is_some());
+
+    view.frame(vec![assistant_key(true, false)]);
+    let nodes = view.frame(Vec::new());
+    let search = nodes
+        .iter()
+        .find_map(|(id, node)| (node.placeholder() == Some("Search manual")).then_some(*id))
+        .expect("assistant search input");
+    view.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: AccessAction::Focus,
+        target: search,
+        data: None,
+    })]);
+    let assistant_focus = crate::focused_text(&view.ctx).expect("assistant search focus");
+    view.frame(vec![assistant_key(true, true)]);
+    assert!(view.app.assistant_visible());
+    view.frame(vec![
+        assistant_key(false, false),
+        assistant_key(true, false),
+    ]);
+    assert!(!view.app.assistant_visible());
+    assert_ne!(crate::focused_text(&view.ctx), Some(assistant_focus));
+    let nodes = view.frame(Vec::new());
+    assert!(nodes.iter().any(|(_, node)| {
+        node.value()
+            .is_some_and(|value| value.ends_with(" Synthetic draft"))
+    }));
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Close Scripts"))
+    );
+
+    for shown in [true, false] {
+        view.activate("View");
+        view.activate_role("Assistant", Some(Role::CheckBox));
+        let nodes = view.frame(Vec::new());
+        assert_eq!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Close Assistant")),
+            shown
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Close Scripts"))
+        );
+    }
+}
 
 #[test]
 fn f2310_dock_split_drags_resets_and_closes_independently() {
@@ -151,14 +386,14 @@ fn f2310_dock_split_drags_resets_and_closes_independently() {
 
     view.activate("Close Scripts");
     let nodes = view.frame(Vec::new());
-    assert!(!view.app.scripts_visible && view.app.assistant_visible);
+    assert!(!view.app.scripts_visible && view.app.assistant_visible());
     assert!(!nodes.iter().any(|(_, node)| node.label() == Some(SPLIT)));
     assert!(bounds(&nodes, "Close Assistant").top() < default.top());
 
     view.activate("Scripts");
     view.activate("Close Assistant");
     let nodes = view.frame(Vec::new());
-    assert!(view.app.scripts_visible && !view.app.assistant_visible);
+    assert!(view.app.scripts_visible && !view.app.assistant_visible());
     assert_eq!(bounds(&nodes, "Close Scripts"), scripts);
 
     view.activate("View");

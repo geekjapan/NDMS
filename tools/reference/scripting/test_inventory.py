@@ -47,7 +47,8 @@ class InventoryTest(unittest.TestCase):
             "kind": "change", "source": "crates/scripts/src/mosaic.rs",
             "requires": "local run with factory Mosaic presets",
         })
-        for name in ("add_sampler_track", "add_grain_track", "load_sampler_sample", "load_grain_sample"):
+        for name in ("add_sampler_track", "add_grain_track", "load_sampler_sample", "load_grain_sample",
+                     "add_session_audio_file", "load_chain_sample", "load_rhythm_voice_sample"):
             self.assertEqual(inventory[name]["requires"], "sample approved for one local run")
 
     def test_keeps_advertised_only_and_throwing_operations_out_of_matches(self):

@@ -30,6 +30,20 @@ const MAX_PARAMETERS: i32 = 1024;
 const MAX_EVENTS: usize = 1024;
 const MAX_CHUNK: usize = 32 * 1024;
 const STATE_TAG: &[u8; 4] = b"NDP2";
+const NOTA_STATE_TAG: &[u8; 4] = b"NV2S";
+const NOTA_STATE_HEADER: usize = NOTA_STATE_TAG.len() + 5 * size_of::<u32>();
+
+enum NativeChunk {
+    Empty,
+    Bytes(Vec<u8>),
+    Oversized,
+}
+
+impl NativeChunk {
+    fn matches(&self, expected: &[u8]) -> bool {
+        matches!(self, Self::Bytes(bytes) if bytes == expected)
+    }
+}
 
 type Entry = unsafe extern "C" fn(HostCallbackProc) -> *mut AEffect;
 
@@ -523,16 +537,189 @@ impl Vst2Unit {
         );
     }
 
-    fn native_chunk(&self) -> Result<Vec<u8>, PluginError> {
+    fn native_chunk(&self, index: i32) -> Result<NativeChunk, PluginError> {
         let mut data = ptr::null::<u8>();
-        let length =
-            self.plugin
-                .dispatch(OpCode::GetData, 0, 0, ptr::addr_of_mut!(data).cast(), 0.0);
-        if !(1..=(MAX_CHUNK - STATE_TAG.len() - 1) as isize).contains(&length) || data.is_null() {
+        let length = self.plugin.dispatch(
+            OpCode::GetData,
+            index,
+            0,
+            ptr::addr_of_mut!(data).cast(),
+            0.0,
+        );
+        if length == 0 {
+            return Ok(NativeChunk::Empty);
+        }
+        if length < 0 || data.is_null() {
             return Err(PluginError::InvalidState);
         }
-        Ok(unsafe { slice::from_raw_parts(data, length as usize) }.to_vec())
+        if length as usize > MAX_CHUNK - STATE_TAG.len() - 1 {
+            return Ok(NativeChunk::Oversized);
+        }
+        Ok(NativeChunk::Bytes(
+            unsafe { slice::from_raw_parts(data, length as usize) }.to_vec(),
+        ))
     }
+
+    fn set_native_chunk(&self, index: i32, bytes: &[u8]) -> isize {
+        let mut chunk = bytes.to_vec();
+        self.plugin.dispatch(
+            OpCode::SetData,
+            index,
+            chunk.len() as isize,
+            chunk.as_mut_ptr().cast(),
+            0.0,
+        )
+    }
+
+    fn program_count(&self) -> isize {
+        let raw = self.plugin.effect.as_ptr();
+        (unsafe { addr_of!((*raw).numPrograms).read() }) as isize
+    }
+
+    fn active_program(&self, program_count: isize) -> Result<Option<isize>, PluginError> {
+        if program_count <= 0 {
+            return Ok(None);
+        }
+        let program = self.current_program();
+        if !(0..program_count).contains(&program) {
+            return Err(PluginError::InvalidState);
+        }
+        Ok(Some(program))
+    }
+
+    fn current_program(&self) -> isize {
+        self.plugin
+            .dispatch(OpCode::GetCurrentPresetNum, 0, 0, ptr::null_mut(), 0.0)
+    }
+
+    fn select_program(&self, program: Option<isize>) -> bool {
+        let Some(program) = program else { return true };
+        if self.current_program() != program {
+            self.plugin
+                .dispatch(OpCode::BeginSetPreset, 0, 0, ptr::null_mut(), 0.0);
+            self.plugin
+                .dispatch(OpCode::ChangePreset, 0, program, ptr::null_mut(), 0.0);
+            self.plugin
+                .dispatch(OpCode::EndSetPreset, 0, 0, ptr::null_mut(), 0.0);
+        }
+        self.current_program() == program
+    }
+
+    fn reject_nota_restore(
+        &self,
+        previous_program: Option<isize>,
+        chunk_restored: bool,
+    ) -> PluginError {
+        if self.select_program(previous_program) && chunk_restored {
+            nota_state_rejected()
+        } else {
+            PluginError::Worker("VST2 plug-in could not recover its previous state".into())
+        }
+    }
+
+    fn restore_nota_state(&mut self, bytes: &[u8]) -> Result<(), PluginError> {
+        let (header, payload) = bytes
+            .split_at_checked(NOTA_STATE_HEADER - NOTA_STATE_TAG.len())
+            .ok_or_else(nota_state_rejected)?;
+        let [version, flags, uid, program, length] = header.as_chunks::<4>().0 else {
+            return Err(nota_state_rejected());
+        };
+        let [version, flags, uid, length] =
+            [version, flags, uid, length].map(|field| u32::from_le_bytes(*field));
+        let PluginId::Vst2(native_id) = self.info.descriptor.id else {
+            return Err(nota_state_rejected());
+        };
+        if version != 1 || !matches!(flags, 0 | 1 | 3) || (uid != 0 && uid != native_id) {
+            return Err(nota_state_rejected());
+        }
+
+        let (params, remainder) = payload.as_chunks::<4>();
+        let values = params.iter().copied().map(f32::from_le_bytes);
+        if flags == 0 {
+            if !remainder.is_empty()
+                || params.len() != length as usize
+                || values.clone().any(|value| !(0.0..=1.0).contains(&value))
+            {
+                return Err(nota_state_rejected());
+            }
+        } else if !self.chunks || payload.is_empty() || payload.len() != length as usize {
+            return Err(nota_state_rejected());
+        }
+
+        let program_count = self.program_count();
+        let saved_program = i32::from_le_bytes(*program) as isize;
+        let program = if saved_program < 0 || (program_count == 0 && saved_program == 0) {
+            None
+        } else if saved_program < program_count {
+            Some(saved_program)
+        } else {
+            return Err(nota_state_rejected());
+        };
+        let previous_program = self
+            .active_program(program_count)
+            .map_err(|_| nota_state_rejected())?;
+
+        if flags == 0 {
+            if !self.select_program(program) {
+                return Err(self.reject_nota_restore(previous_program, true));
+            }
+            for (id, value) in values.take(self.info.parameters.len()).enumerate() {
+                self.set_parameter(id as u32, value)?;
+            }
+            return Ok(());
+        }
+
+        // Program chunks affect the selected slot. Bank chunks may change the selection.
+        let index = i32::from(flags == 1);
+        let target = if index == 1 {
+            program.or(previous_program)
+        } else {
+            None
+        };
+        if !self.select_program(target) {
+            return Err(self.reject_nota_restore(previous_program, true));
+        }
+        let previous = match self.native_chunk(index) {
+            Ok(NativeChunk::Bytes(previous)) => Some(previous),
+            Ok(NativeChunk::Empty) => None,
+            Ok(NativeChunk::Oversized) | Err(_) => {
+                return Err(self.reject_nota_restore(previous_program, true));
+            }
+        };
+        let status = self.set_native_chunk(index, payload);
+        let target_unchanged = target.is_none_or(|slot| self.current_program() == slot);
+        // A changed readback alone cannot distinguish canonicalization from a failed write.
+        let adopted = status > 0
+            || status == 0
+                && target_unchanged
+                && self
+                    .native_chunk(index)
+                    .is_ok_and(|current| current.matches(payload));
+        if adopted && target_unchanged && (index == 1 || self.select_program(program)) {
+            return Ok(());
+        }
+        let chunk_restored = target_unchanged
+            && previous.is_some_and(|previous| {
+                if !self.select_program(target) {
+                    return false;
+                }
+                self.set_native_chunk(index, &previous);
+                let restored_program = if index == 1 {
+                    target.is_none_or(|slot| self.current_program() == slot)
+                } else {
+                    self.select_program(previous_program)
+                };
+                restored_program
+                    && self
+                        .native_chunk(index)
+                        .is_ok_and(|current| current.matches(&previous))
+            });
+        Err(self.reject_nota_restore(previous_program, chunk_restored))
+    }
+}
+
+fn nota_state_rejected() -> PluginError {
+    PluginError::Rejected("invalid or incompatible Nota VST2 state".into())
 }
 
 impl PluginBackend for Vst2Unit {
@@ -677,20 +864,60 @@ impl PluginBackend for Vst2Unit {
     }
 
     fn state(&mut self) -> Result<PluginState, PluginError> {
-        let mut bytes = STATE_TAG.to_vec();
-        bytes.push(u8::from(self.chunks));
-        if self.chunks {
-            bytes.extend(self.native_chunk()?);
-        } else {
-            for id in 0..self.info.parameters.len() as u32 {
-                bytes.extend(self.parameter(id)?.to_le_bytes());
+        let PluginId::Vst2(uid) = self.info.descriptor.id else {
+            return Err(PluginError::InvalidState);
+        };
+        let program_count = self.program_count();
+        let program = self.active_program(program_count)?.unwrap_or(-1) as i32;
+        let chunk = if self.chunks {
+            const MAX_NOTA_CHUNK: usize = MAX_CHUNK - NOTA_STATE_HEADER;
+            match self.native_chunk(0)? {
+                NativeChunk::Bytes(bank) if bank.len() <= MAX_NOTA_CHUNK => Some((3, bank)),
+                bank => match (bank, self.native_chunk(1)?) {
+                    (_, NativeChunk::Bytes(preset)) if preset.len() <= MAX_NOTA_CHUNK => {
+                        Some((1, preset))
+                    }
+                    (NativeChunk::Empty, NativeChunk::Empty) => None,
+                    (NativeChunk::Bytes(bank), _) if program_count <= 1 => {
+                        let mut bytes = STATE_TAG.to_vec();
+                        bytes.push(1);
+                        bytes.extend(bank);
+                        return PluginState::from_bytes(self.info.descriptor.id, bytes);
+                    }
+                    _ => {
+                        return Err(PluginError::Rejected(
+                            "VST2 state exceeds the 32 KiB limit".into(),
+                        ));
+                    }
+                },
             }
+        } else {
+            None
+        };
+        let (flags, length, payload) = match chunk {
+            Some((flags, chunk)) => (flags, chunk.len(), chunk),
+            None => {
+                let count = self.info.parameters.len();
+                let mut params = Vec::with_capacity(count * size_of::<f32>());
+                for id in 0..count as u32 {
+                    params.extend(self.parameter(id)?.to_le_bytes());
+                }
+                (0, count, params)
+            }
+        };
+        let mut bytes = NOTA_STATE_TAG.to_vec();
+        for field in [1, flags, uid, program as u32, length as u32] {
+            bytes.extend(field.to_le_bytes());
         }
+        bytes.extend(payload);
         PluginState::from_bytes(self.info.descriptor.id, bytes)
     }
 
     fn restore(&mut self, state: &PluginState) -> Result<(), PluginError> {
         state.validate_for(self.info.descriptor.id)?;
+        if let Some(bytes) = state.as_bytes().strip_prefix(NOTA_STATE_TAG) {
+            return self.restore_nota_state(bytes);
+        }
         let bytes = state
             .as_bytes()
             .strip_prefix(STATE_TAG)
@@ -700,15 +927,8 @@ impl PluginBackend for Vst2Unit {
             if bytes.is_empty() {
                 return Err(PluginError::InvalidState);
             }
-            let mut chunk = bytes.to_vec();
-            let accepted = self.plugin.dispatch(
-                OpCode::SetData,
-                0,
-                chunk.len() as isize,
-                chunk.as_mut_ptr().cast(),
-                0.0,
-            );
-            if accepted < 0 || (accepted == 0 && self.native_chunk()? != bytes) {
+            let status = self.set_native_chunk(0, bytes);
+            if status < 0 || status == 0 && !self.native_chunk(0)?.matches(bytes) {
                 return Err(PluginError::InvalidState);
             }
         } else {

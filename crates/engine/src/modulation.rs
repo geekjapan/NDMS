@@ -103,7 +103,7 @@ impl Modulation {
     pub(crate) fn prepare(
         doc: &ProjectDocument,
         effects: &mut Effects,
-        prepared: &[TrackSource],
+        prepared: &mut [TrackSource],
     ) -> Result<Option<Self>, RenderError> {
         let root = doc.manifest();
         let tracks = rows(root, "tracks")?;
@@ -232,6 +232,21 @@ impl Modulation {
                     depth: row.depth,
                     mode,
                 });
+            }
+        }
+
+        for link in &links {
+            let Address {
+                endpoint: Endpoint::InstrumentParameter { track, outer: None },
+                parameter,
+            } = ports[link.target].address
+            else {
+                continue;
+            };
+            if let TrackSource::Instrument(source) = &mut prepared[track]
+                && matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
+            {
+                source.automation.driven_by_cv(parameter as usize);
             }
         }
 
@@ -778,6 +793,40 @@ impl PortResolver<'_> {
                     Vec::new(),
                 )
             }
+            Endpoint::InstrumentParameter { track, outer: None }
+                if matches!(
+                    self.prepared.get(track),
+                    Some(TrackSource::Instrument(source))
+                        if matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
+                ) =>
+            {
+                let row = &self.node(NodeId::Track(track))?["instrument"];
+                let kind = row["kind"]
+                    .as_i64()
+                    .and_then(|kind| i32::try_from(kind).ok());
+                let index = parameter as usize;
+                if kind
+                    .and_then(|kind| ndms_instruments::cv_parameter_id(kind, index))
+                    .is_none()
+                {
+                    return Err(unsupported("non-modulatable built-in instrument parameter"));
+                }
+                let values =
+                    ndms_instruments::read_parameter_values(self.doc, row).map_err(|source| {
+                        RenderError::Instrument {
+                            location: "CV instrument".into(),
+                            source,
+                        }
+                    })?;
+                let initial = *values
+                    .get(index)
+                    .ok_or_else(|| invalid("invalid built-in instrument CV parameter index"))?;
+                (
+                    (Parameter { min: 0.0, max: 1.0 }, initial.clamp(0.0, 1.0)),
+                    None,
+                    Vec::new(),
+                )
+            }
             Endpoint::InstrumentParameter { track, outer } => {
                 let supported = self
                     .instrument_rack(track, outer)
@@ -898,19 +947,8 @@ fn midi_range(kind: usize, index: usize) -> Result<Parameter, RenderError> {
         .get(kind)
         .ok_or_else(|| unsupported("MIDI effect parameter target"))?;
     let info = kind
-        .param(index)
-        .ok_or_else(|| invalid("invalid CV MIDI parameter index"))?;
-    let bounded = match kind {
-        MidiEffectKind::Scale | MidiEffectKind::Velocity => true,
-        MidiEffectKind::Chord => index != 6,
-        MidiEffectKind::Random => index != 0 && index != 3,
-        MidiEffectKind::Arpeggiator | MidiEffectKind::NoteLength => false,
-    };
-    if !bounded || info.name == "View" {
-        return Err(unsupported(
-            "MIDI parameter changes render timing or is display-only",
-        ));
-    }
+        .cv_parameter(index)
+        .ok_or_else(|| unsupported("MIDI parameter changes render timing or is display-only"))?;
     Ok(Parameter {
         min: info.min,
         max: info.max,

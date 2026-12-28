@@ -2,28 +2,42 @@
 // Saved device conventions follow Nota DeviceLibrary.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use std::ffi::OsStr;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ndms_custom::{Kind, ProgramDigest};
-use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity};
+use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 use ndms_session::{Command, DeviceKind, EditPreview, ProjectSession, Stamp, TrackId};
 
 use super::{Device, Review, package};
 use package::{DraftFile, Package};
 
+mod trash;
+pub(crate) use trash::TrashPage;
+
 #[derive(Default)]
 pub(crate) struct Library {
     path: Option<PathBuf>,
     entries: Vec<Entry>,
+    recovery: Option<RecoveryPage>,
+}
+
+pub(crate) struct RecoveryPage {
+    pub(crate) next: Option<String>,
+    pub(crate) first: bool,
+    later: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Entry {
     file: String,
     directory: LibraryDirectoryIdentity,
+    file_identity: LibraryFileIdentity,
     digest: ProgramDigest,
+    bytes: usize,
     pub(crate) name: String,
     pub(crate) kind: Kind,
     pub(crate) description: String,
@@ -41,7 +55,7 @@ pub(crate) enum Card {
 pub(crate) struct CardLibrary {
     pub(crate) name: String,
     pub(crate) available: bool,
-    pub(crate) matching: Option<Entry>,
+    pub(crate) matching: Option<Arc<Entry>>,
     pub(crate) differs: bool,
     pub(crate) can_save: bool,
 }
@@ -103,14 +117,23 @@ impl Entry {
 
 impl Library {
     pub(crate) fn configure(&mut self, root: Option<&Path>) -> Result<(), String> {
-        self.path = root
+        let path = root
             .filter(|root| root.is_absolute())
             .map(|root| root.join("scripting/devices/library"));
+        if self.path != path {
+            self.entries.clear();
+            self.recovery = None;
+            self.path = path;
+        }
         self.refresh()
     }
 
     pub(crate) fn available(&self) -> bool {
         self.path.is_some()
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub(crate) fn entries(&self) -> &[Entry] {
@@ -137,11 +160,42 @@ impl Library {
     }
 
     pub(crate) fn refresh(&mut self) -> Result<(), String> {
-        self.entries.clear();
-        if let Some(directory) = self.directory(false)? {
-            self.entries = listing(&directory)?;
+        self.read_recovery_page(None, true)?.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn recovery(&self) -> Option<&RecoveryPage> {
+        self.recovery.as_ref()
+    }
+
+    pub(crate) fn show_recovery_page(&mut self, from: Option<&str>) -> Result<(), String> {
+        self.read_recovery_page(from, false).map(|_| ())
+    }
+
+    fn read_recovery_page(
+        &mut self,
+        from: Option<&str>,
+        keep_cache: bool,
+    ) -> Result<Option<String>, String> {
+        let batch = match self.directory(false)? {
+            Some(directory) => scan_page(&directory, from)?,
+            None => Listing::default(),
+        };
+        let (next, warning) = match batch.next {
+            Some((next, warning)) => (Some(next), Some(warning)),
+            None => (None, None),
+        };
+        let later = from.is_some();
+        let was_later = self.recovery.as_ref().is_some_and(|page| page.later);
+        let keep = warning.is_some() && keep_cache && !self.entries.is_empty() && !was_later;
+        if !keep {
+            self.entries = batch.entries;
         }
-        Ok(())
+        self.recovery = (next.is_some() || later).then_some(RecoveryPage {
+            next,
+            first: later || keep,
+            later,
+        });
+        Ok(warning)
     }
 
     pub(crate) fn card(&self, review: &Review) -> Result<CardLibrary, String> {
@@ -151,7 +205,7 @@ impl Library {
         let name = package::name(&review.source)?;
         let found = named(&self.entries, description.kind, &name);
         let can_save = found.is_ok();
-        let matching = found.unwrap_or(None).cloned();
+        let matching = found.unwrap_or(None).cloned().map(Arc::new);
         let differs = matching
             .as_ref()
             .is_some_and(|entry| differs(entry, review));
@@ -215,7 +269,7 @@ impl Library {
         let (source, preview) = match &intent {
             Card::Save => (review.source.clone(), None),
             Card::SaveAs(name) => {
-                let name = free_name(&current, kind, name)?;
+                let name = free_name(&current.entries, kind, name)?;
                 let source = rename_source(&review.source, &name)?;
                 let preview = session
                     .preview(
@@ -232,7 +286,7 @@ impl Library {
         };
         let mut package = package::from_project(session.document(), review, &source)?;
         let replacing = if matches!(intent, Card::Save) {
-            let found = named(&current, kind, &package.name)?;
+            let found = named(&current.entries, kind, &package.name)?;
             if found != expected {
                 return Err(changed());
             }
@@ -249,6 +303,7 @@ impl Library {
         }
         let file = replacing.map_or_else(|| filename(&package.id), |entry| entry.file.clone());
         let text = package::serialize(&package)?;
+        current.check_write(replacing, text.len())?;
         let staged = directory.stage(&text).map_err(access)?;
         if let Some(entry) = replacing {
             recheck(&directory, entry)?;
@@ -282,11 +337,18 @@ impl Library {
         let _lock = directory.update_lock().map_err(access)?;
         package.id.make_ascii_lowercase();
         let mut file = filename(&package.id);
-        if directory.exists(&file).map_err(access)? {
+        let trash = self.trash_directory(false)?;
+        while directory.exists(&file).map_err(access)?
+            || trash
+                .as_ref()
+                .map_or(Ok(false), |trash| trash.exists(&file))
+                .map_err(access)?
+        {
             package.id = ndms_scripts::new_script_id();
             file = filename(&package.id);
         }
         let text = package::serialize(&package)?;
+        listing(&directory)?.check_write(None, text.len())?;
         directory
             .stage(&text)
             .map_err(access)?
@@ -344,21 +406,76 @@ impl Library {
         text: &str,
         package: &Package,
     ) -> Result<(), String> {
+        let file_identity = directory.file_identity(OsStr::new(&file)).map_err(access)?;
+        let entry = summary(directory, file, file_identity, text, package)?;
         self.entries
-            .retain(|entry| entry.directory == directory.identity() && entry.file != file);
-        self.entries.push(summary(directory, file, text, package)?);
+            .retain(|current| current.directory == entry.directory && current.file != entry.file);
+        self.entries.push(entry);
         sort(&mut self.entries);
         Ok(())
     }
 }
 
-fn listing(directory: &LibraryDirectory) -> Result<Vec<Entry>, String> {
-    const MAX_FILES: usize = 512;
-    const MAX_BYTES: usize = 128 * 1024 * 1024;
-    let mut entries = Vec::new();
-    let mut bytes = 0;
-    let mut files = 0;
-    for file in directory.names().map_err(access)? {
+const MAX_FILES: usize = 512;
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct Listing {
+    entries: Vec<Entry>,
+    files: usize,
+    bytes: usize,
+    next: Option<(String, String)>,
+}
+
+impl Listing {
+    fn check_write(&self, replacing: Option<&Entry>, bytes: usize) -> Result<(), String> {
+        let files = self.files + usize::from(replacing.is_none());
+        let bytes = self.bytes - replacing.map_or(0, |entry| entry.bytes) + bytes;
+        check_capacity(files, bytes)
+    }
+}
+
+fn check_capacity(files: usize, bytes: usize) -> Result<(), String> {
+    if files > MAX_FILES {
+        return Err("The device library is limited to 512 files.".into());
+    }
+    if bytes > MAX_BYTES {
+        return Err("The device library is limited to 128 MiB of package data.".into());
+    }
+    Ok(())
+}
+
+fn listing(directory: &LibraryDirectory) -> Result<Listing, String> {
+    scan(directory, directory.names().map_err(access)?, false)
+}
+
+fn scan_page(directory: &LibraryDirectory, from: Option<&str>) -> Result<Listing, String> {
+    let mut names = BTreeSet::new();
+    for name in directory.names().map_err(access)? {
+        let Ok(name) = name.map_err(access)?.into_string() else {
+            continue;
+        };
+        if from.is_none_or(|from| name.as_str() >= from) && id_from_filename(&name).is_some() {
+            names.insert(name);
+            if names.len() > MAX_FILES + 1 {
+                names.pop_last();
+            }
+        }
+    }
+    scan(
+        directory,
+        names.into_iter().map(|name| Ok(name.into())),
+        true,
+    )
+}
+
+fn scan(
+    directory: &LibraryDirectory,
+    names: impl Iterator<Item = io::Result<OsString>>,
+    allow_next: bool,
+) -> Result<Listing, String> {
+    let mut listing = Listing::default();
+    for file in names {
         let file = file.map_err(access)?;
         let Some(file) = file
             .to_str()
@@ -366,26 +483,34 @@ fn listing(directory: &LibraryDirectory) -> Result<Vec<Entry>, String> {
         else {
             continue;
         };
-        files += 1;
-        if files > MAX_FILES {
-            return Err("The device library has more than 512 files.".into());
-        }
-        let Ok(text) = directory.read(OsStr::new(file), package::PACKAGE_LIMIT) else {
-            continue;
+        let files = listing.files + 1;
+        let read = if files <= MAX_FILES {
+            directory
+                .read_with_identity(OsStr::new(file), package::PACKAGE_LIMIT)
+                .ok()
+        } else {
+            None
         };
-        bytes += text.len();
-        if bytes > MAX_BYTES {
-            return Err("The device library exceeds the 128 MiB scan limit.".into());
+        let bytes = listing.bytes + read.as_ref().map_or(0, |(text, _)| text.len());
+        if let Err(error) = check_capacity(files, bytes) {
+            if allow_next {
+                listing.next = Some((file.into(), error));
+                break;
+            }
+            return Err(error);
         }
-        if let Ok(package) = Package::parse(&text)
-            && let Ok(entry) = summary(directory, file.into(), &text, &package)
+        listing.files = files;
+        listing.bytes = bytes;
+        if let Some((text, file_identity)) = read
+            && let Ok(package) = Package::parse(&text)
+            && let Ok(entry) = summary(directory, file.into(), file_identity, &text, &package)
         {
-            entries.push(entry);
+            listing.entries.push(entry);
         }
     }
     directory.check_current().map_err(access)?;
-    sort(&mut entries);
-    Ok(entries)
+    sort(&mut listing.entries);
+    Ok(listing)
 }
 
 fn sort(entries: &mut [Entry]) {
@@ -395,6 +520,7 @@ fn sort(entries: &mut [Entry]) {
 fn summary(
     directory: &LibraryDirectory,
     file: String,
+    file_identity: LibraryFileIdentity,
     text: &str,
     package: &Package,
 ) -> Result<Entry, String> {
@@ -413,7 +539,9 @@ fn summary(
     Ok(Entry {
         file,
         directory: directory.identity(),
+        file_identity,
         digest: ProgramDigest::of(text.as_bytes()),
+        bytes: text.len(),
         source: ProgramDigest::of(package.source.as_bytes()),
         samples: package.samples.clone(),
         name: package.name.clone(),
@@ -426,11 +554,11 @@ fn recheck(directory: &LibraryDirectory, entry: &Entry) -> Result<Package, Strin
     if directory.identity() != entry.directory {
         return Err(changed());
     }
-    let text = directory
-        .read(OsStr::new(&entry.file), package::PACKAGE_LIMIT)
+    let (text, file_identity) = directory
+        .read_with_identity(OsStr::new(&entry.file), package::PACKAGE_LIMIT)
         .map_err(|_| changed())?;
     directory.check_current().map_err(access)?;
-    if ProgramDigest::of(text.as_bytes()) != entry.digest {
+    if file_identity != entry.file_identity || ProgramDigest::of(text.as_bytes()) != entry.digest {
         return Err(changed());
     }
     Package::parse(&text)

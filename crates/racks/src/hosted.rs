@@ -39,11 +39,24 @@ pub struct HostedEffectAddress {
 
 /// An explicitly prepared plugin backend for one chain insert.
 /// The caller chooses a worker appropriate for the render mode.
-pub trait HostedEffect: Send {
+pub trait HostedEffect: Send + std::any::Any {
     fn identifier(&self) -> &str;
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn latency_frames(&self) -> usize;
     fn reset(&mut self);
+    /// Validates and reserves a saved rack parameter index during graph preparation.
+    fn bind_macro_parameter(&mut self, _index: u32) -> bool {
+        false
+    }
+    /// Updates a bound macro target on the audio thread.
+    fn set_macro_parameter(&mut self, _index: u32, _value: f32) {}
+    fn can_continue_from(&self, _previous: &dyn HostedEffect) -> bool {
+        false
+    }
+    fn continue_from(&mut self, _previous: &mut dyn HostedEffect) {}
+    fn is_prepared_live(&self) -> bool {
+        true
+    }
     fn telemetry(&self) -> HostedTelemetry {
         HostedTelemetry::default()
     }

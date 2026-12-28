@@ -516,9 +516,9 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
     assert!(Renderer::prepare(&project, RATE).is_err());
     let open = || PluginHost::open_binary(&worker, id, &approval, RATE, TIMEOUT).unwrap();
     assert!(PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, open()).is_err());
-    let mut bad_project = project.manifest().clone();
-    bad_project["tracks"][0]["automation"][0]["pluginParamId"] = json!("999");
-    let bad_project = project.with_manifest(bad_project).unwrap();
+    let mut orphan = project.manifest().clone();
+    orphan["tracks"][0]["automation"][0]["pluginParamId"] = json!("999");
+    let orphan = project.with_manifest(orphan).unwrap();
     let offline = |project| {
         HostedOfflineRenderer::prepare(
             project,
@@ -526,6 +526,24 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
             vec![PreparedOfflineHostedInsert::new_instrument(0, open()).unwrap()],
         )
     };
+    // Nota retains lanes for missing stable IDs without applying them to another parameter.
+    let mut tap = [[0.0; 2]; 192];
+    let mut unbound = offline(&orphan).unwrap();
+    for chunk in tap.chunks_mut(64) {
+        unbound
+            .process_track_tap(&mut [[0.0; 2]; 64], 0, chunk)
+            .unwrap();
+    }
+    assert_eq!(tap[..77], [[0.0; 2]; 77]);
+    assert_eq!(tap[77..133], [[0.5; 2]; 56]);
+    assert_eq!(tap[133..], [[0.0; 2]; 59]);
+    assert_eq!(
+        orphan.manifest()["tracks"][0]["automation"][0]["pluginParamId"],
+        "999"
+    );
+    let mut malformed = orphan.manifest().clone();
+    malformed["tracks"][0]["automation"][0]["points"][0]["value"] = json!(1.5);
+    let bad_project = project.with_manifest(malformed).unwrap();
     assert!(matches!(offline(&bad_project), Err(RenderError::Hosted(_))));
     let mut dense = project.manifest().clone();
     dense["tracks"][0]["midiClips"][0]["notes"] = json!(
@@ -873,19 +891,19 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
             .map(|renderer| (renderer, gain_control))
     };
     assert!(prepare(manifest.clone(), HostedEffectAddress { slot: 1, ..address }).is_err());
-    for automated in [false, true] {
+    for parameter in [None, Some("999"), Some("0")] {
         let mut manifest = manifest.clone();
         let breakpoint = 21 + 64;
-        if automated {
+        if let Some(id) = parameter {
             manifest["tracks"][0]["automation"] = json!([{
                 "target": 3, "deviceIndex": 0, "chain": 0, "slot": 0,
-                "pluginParamId": "0", "points": [
+                "pluginParamId": id, "points": [
                     {"beat": 0.0, "value": 0.5},
                     {"beat": beat(breakpoint), "value": 0.25, "curve": 0.0}
                 ]
             }]);
             let mut wrong_id = manifest.clone();
-            wrong_id["tracks"][0]["automation"][0]["pluginParamId"] = json!("999");
+            wrong_id["tracks"][0]["automation"][0]["pluginParamId"] = json!("vst2-p0");
             assert!(matches!(
                 prepare(wrong_id, address),
                 Err(RenderError::Hosted(
@@ -906,7 +924,7 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
         }
         assert_eq!(tap[..205], [[0.0; 2]; 205]);
         assert_eq!(tap[261..], [[0.0; 2]; 59]);
-        if automated {
+        if parameter == Some("0") {
             let early_gain = 0.5 - 0.25 * 64.0 / breakpoint as f32;
             close_pcm(&tap[205..213], &[[0.5 * early_gain; 2]; 8]);
             close_pcm(&tap[213..261], &[[0.125; 2]; 48]);
@@ -1000,5 +1018,309 @@ fn hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps() {
         assert_eq!(live.hosted_telemetry().underruns, 0);
         check(&output[frames..]);
         assert_eq!(output[frames..], reference[BLOCK_FRAMES..]);
+    }
+}
+
+fn rack_gain_document(bypassed: bool) -> ProjectDocument {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: "vst2:4e444732".into(),
+            bypassed,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    doc.with_manifest(json!({
+        "formatVersion":39, "transport":{"bpm":120},
+        "tracks":[{
+            "type":1,"volume":1.0,"pan":0.0,"instrument":{"kind":18},
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"active":true,
+                "notes":[{"pitch":60,"start":0,"length":0.5,"velocity":1.0}]}],
+            "devices":[{"builtinKind":5,"state":reference}],
+            "automation":[{"target":3,"deviceIndex":0,"chain":0,"slot":0,
+                "pluginParamId":"vst2-p0","points":[
+                    {"beat":0,"value":0.25},
+                    {"beat":BLOCK_FRAMES as f64 / 24_000.0,"value":0.75}
+                ]},{"target":0,"points":[{"beat":0,"value":0.8}]}]
+        }]
+    }))
+    .unwrap()
+}
+
+fn dry_offline_pcm(doc: &ProjectDocument) -> [[f32; 2]; 3 * BLOCK_FRAMES] {
+    let mut pcm = [[0.0; 2]; 3 * BLOCK_FRAMES];
+    Renderer::prepare(doc, RATE)
+        .unwrap()
+        .process_offline(&mut pcm)
+        .unwrap();
+    pcm
+}
+
+#[test]
+fn nested_hosted_automation_keeps_dry_waveform_when_unavailable_or_bypassed() {
+    for bypassed in [false, true] {
+        let doc = rack_gain_document(bypassed);
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["automation"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let dry = dry_offline_pcm(&doc.with_manifest(manifest).unwrap());
+        assert!(dry.iter().any(|frame| frame[0].abs() > 1e-4));
+        close_pcm(&dry_offline_pcm(&doc), &dry);
+
+        let mut wrong = doc.manifest().clone();
+        wrong["tracks"][0]["automation"][0]["slot"] = json!(1);
+        assert!(Renderer::prepare(&doc.with_manifest(wrong).unwrap(), RATE).is_err());
+
+        let mut malformed = doc.manifest().clone();
+        malformed["tracks"][0]["automation"][0]["points"] = json!("bad");
+        assert!(Renderer::prepare(&doc.with_manifest(malformed).unwrap(), RATE).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires the explicitly approved self-built VST2 gain fixture and worker"]
+fn nested_hosted_automation_applies_to_approved_offline_rack_gain() {
+    use ndms_engine::{HostedEffectAddress, PreparedOfflineRackEffect, StreamingPolicy};
+    use ndms_plugins::{BinaryFormat, StagedBinary};
+
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap());
+    let approval = StagedBinary::stage(BinaryFormat::Vst2, &path)
+        .unwrap()
+        .approve();
+    let id = "vst2:4e444732".parse().unwrap();
+    let address = HostedEffectAddress {
+        drum: None,
+        chain: 0,
+        slot: 0,
+    };
+    let prepare = |doc: &ProjectDocument, address| {
+        let host = PluginHost::open_binary(&worker(), id, &approval, RATE, TIMEOUT).unwrap();
+        let effect =
+            PreparedOfflineRackEffect::new(HostedNode::Track(0), Some(0), address, host).unwrap();
+        HostedOfflineRenderer::prepare_with_rack_plugins(
+            doc,
+            RATE,
+            vec![],
+            vec![effect],
+            vec![],
+            &CustomPrograms::default(),
+            StreamingPolicy::Memory,
+        )
+    };
+
+    let doc = rack_gain_document(false);
+    let mut renderer = prepare(&doc, address).unwrap();
+    let mut wet = [[0.0; 2]; 3 * BLOCK_FRAMES];
+    let mut tap = [[0.0; 2]; 3 * BLOCK_FRAMES];
+    renderer.process_track_tap(&mut wet, 0, &mut tap).unwrap();
+    let mut freeze_renderer = prepare(&doc, address).unwrap();
+    assert_eq!(
+        freeze_renderer.prepare_track_capture(0).unwrap(),
+        BLOCK_FRAMES
+    );
+    let mut main = [[0.0; 2]; 3 * BLOCK_FRAMES];
+    let mut freeze = [[0.0; 2]; 3 * BLOCK_FRAMES];
+    freeze_renderer
+        .process_freeze_tap(&mut main, 0, &mut freeze)
+        .unwrap();
+    close_pcm(&freeze, &tap);
+
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["automation"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let dry = dry_offline_pcm(&doc.with_manifest(manifest).unwrap());
+    assert!(
+        dry[..BLOCK_FRAMES]
+            .iter()
+            .any(|frame| frame[0].abs() > 1e-4)
+    );
+    assert!(
+        dry[BLOCK_FRAMES..2 * BLOCK_FRAMES]
+            .iter()
+            .any(|frame| frame[0].abs() > 1e-4)
+    );
+    assert_eq!(wet[..BLOCK_FRAMES], [[0.0; 2]; BLOCK_FRAMES]);
+    for (tile, gain) in [0.25, 0.75].into_iter().enumerate() {
+        let expected = dry[tile * BLOCK_FRAMES..(tile + 1) * BLOCK_FRAMES]
+            .iter()
+            .map(|frame| frame.map(|sample| sample * gain))
+            .collect::<Vec<_>>();
+        close_pcm(
+            &wet[(tile + 1) * BLOCK_FRAMES..(tile + 2) * BLOCK_FRAMES],
+            &expected,
+        );
+    }
+
+    let mut manifest = doc.manifest().clone();
+    let mut orphan = manifest["tracks"][0]["automation"][0].clone();
+    orphan["pluginParamId"] = json!("vst2-p123");
+    manifest["tracks"][0]["automation"]
+        .as_array_mut()
+        .unwrap()
+        .push(orphan.clone());
+    let revised = doc.with_manifest(manifest.clone()).unwrap();
+    let mut renderer = prepare(&revised, address).unwrap();
+    let mut revised_wet = [[0.0; 2]; 3 * BLOCK_FRAMES];
+    let mut revised_tap = [[0.0; 2]; 3 * BLOCK_FRAMES];
+    renderer
+        .process_track_tap(&mut revised_wet, 0, &mut revised_tap)
+        .unwrap();
+    close_pcm(&revised_tap, &tap);
+    let mut renderer = prepare(&revised, address).unwrap();
+    renderer.prepare_track_capture(0).unwrap();
+    renderer
+        .process_freeze_tap(&mut main, 0, &mut revised_tap)
+        .unwrap();
+    close_pcm(&revised_tap, &freeze);
+    assert_eq!(revised.manifest()["tracks"][0]["automation"][2], orphan);
+
+    for (field, value) in [
+        ("pluginParamId", json!("vst2-p-1")),
+        ("points", json!([{"beat":0,"value":1.25}])),
+        ("slot", json!(1)),
+    ] {
+        let mut invalid = manifest.clone();
+        invalid["tracks"][0]["automation"][2][field] = value;
+        assert!(prepare(&doc.with_manifest(invalid).unwrap(), address).is_err());
+    }
+    assert!(prepare(&doc, HostedEffectAddress { slot: 1, ..address }).is_err());
+    assert!(prepare(&rack_gain_document(true), address).is_err());
+}
+
+#[test]
+#[ignore = "requires the explicitly approved self-built VST2 gain fixture and worker"]
+fn direct_hosted_orphan_automation_keeps_the_plugin_at_its_saved_value() {
+    use ndms_plugins::{BinaryFormat, StagedBinary};
+
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap());
+    let approval = StagedBinary::stage(BinaryFormat::Vst2, &path)
+        .unwrap()
+        .approve();
+    let id: PluginId = "vst2:4e444732".parse().unwrap();
+    let doc = rack_gain_document(false);
+    let mut manifest = doc.manifest().clone();
+    let row = &mut manifest["tracks"][0];
+    row["devices"] = json!([{"builtinKind":-1,"pluginId":id.to_string()}]);
+    let orphan = json!({
+        "target":3,"deviceIndex":0,"pluginParamId":"vst2-p123",
+        "points":[{"beat":0,"value":0.0}]
+    });
+    row["automation"][0] = orphan.clone();
+    let revised = doc.with_manifest(manifest.clone()).unwrap();
+    let render = |doc: &ProjectDocument| {
+        let host = PluginHost::open_binary(&worker(), id, &approval, RATE, TIMEOUT).unwrap();
+        let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host).unwrap();
+        let mut renderer = HostedOfflineRenderer::prepare(doc, RATE, vec![insert]).unwrap();
+        let mut frames = [[0.0; 2]; 3 * BLOCK_FRAMES];
+        renderer.process(&mut frames).unwrap();
+        frames
+    };
+
+    manifest["tracks"][0]["automation"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let expected = render(&doc.with_manifest(manifest).unwrap());
+    assert!(expected.iter().any(|frame| frame[0].abs() > 1e-4));
+    close_pcm(&render(&revised), &expected);
+    assert_eq!(revised.manifest()["tracks"][0]["automation"][0], orphan);
+}
+
+#[test]
+#[ignore = "requires the explicitly approved self-built VST2 note fixture and worker"]
+fn nested_hosted_automation_applies_to_approved_offline_rack_instrument() {
+    use ndms_engine::{HostedInstrumentAddress, PreparedOfflineRackInstrument, StreamingPolicy};
+    use ndms_plugins::{BinaryFormat, StagedBinary};
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST2_INSTRUMENT_FIXTURE").unwrap());
+    let approval = StagedBinary::stage(BinaryFormat::Vst2, &path)
+        .unwrap()
+        .approve();
+    let id: PluginId = "vst2:4e444e32".parse().unwrap();
+    for (kind, instrument_kind) in [(RackKind::Instrument, 3), (RackKind::Drum, 4)] {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            instrument: Child {
+                plugin_id: id.to_string(),
+                ..Child::default()
+            },
+            trigger: 60,
+            ..Chain::default()
+        });
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":120},
+                "tracks":[{
+                    "type":1,"volume":1.0,"pan":0.0,
+                    "instrument":{"kind":instrument_kind,"state":state},
+                    "midiClips":[{"startBeat":0,"lengthBeats":1,"active":true,
+                        "notes":[{"pitch":60,"start":0,"length":0.5,"velocity":1.0}]}],
+                    "automation":[{"target":3,"deviceIndex":-1,"chain":0,"slot":-1,
+                        "pluginParamId":"vst2-p0","points":[
+                            {"beat":0,"value":0.125},
+                            {"beat":BLOCK_FRAMES as f64 / 24_000.0,"value":0.375}
+                        ]}]
+                }]
+            }))
+            .unwrap();
+        assert!(Renderer::prepare(&doc, RATE).is_err());
+        let address = HostedInstrumentAddress {
+            drum: None,
+            chain: 0,
+        };
+        let render = |doc: &ProjectDocument| {
+            let host = PluginHost::open_binary(&worker(), id, &approval, RATE, TIMEOUT).unwrap();
+            let mut renderer = HostedOfflineRenderer::prepare_with_rack_plugins(
+                doc,
+                RATE,
+                vec![],
+                vec![],
+                vec![PreparedOfflineRackInstrument::new(0, address, host).unwrap()],
+                &CustomPrograms::default(),
+                StreamingPolicy::Memory,
+            )
+            .unwrap();
+            let mut pcm = [[0.0; 2]; 3 * BLOCK_FRAMES];
+            renderer.process(&mut pcm).unwrap();
+            pcm
+        };
+
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["automation"] = json!([]);
+        let unautomated = render(&doc.with_manifest(manifest).unwrap());
+        let automated = render(&doc);
+        assert_eq!(automated[..BLOCK_FRAMES], [[0.0; 2]; BLOCK_FRAMES]);
+        for (tile, ratio) in [0.25, 0.75].into_iter().enumerate() {
+            let range = (tile + 1) * BLOCK_FRAMES..(tile + 2) * BLOCK_FRAMES;
+            assert!(
+                unautomated[range.clone()]
+                    .iter()
+                    .all(|frame| frame[0].abs() > 1e-4)
+            );
+            let expected = unautomated[range.clone()]
+                .iter()
+                .map(|frame| frame.map(|sample| sample * ratio))
+                .collect::<Vec<_>>();
+            close_pcm(&automated[range], &expected);
+        }
+
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["instrument"]["bypassed"] = json!(true);
+        let pcm = dry_offline_pcm(&doc.with_manifest(manifest).unwrap());
+        assert_eq!(pcm, [[0.0; 2]; 3 * BLOCK_FRAMES]);
     }
 }

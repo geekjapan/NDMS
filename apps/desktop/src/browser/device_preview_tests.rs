@@ -167,6 +167,50 @@ fn built_in_and_factory_play_buttons_preview_without_editing_and_can_be_stopped(
 }
 
 #[test]
+fn browser_auditions_sampler_and_its_factory_patch_without_touching_history() {
+    let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Synthetic".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::SetVolume { track, value: 0.5 }])
+        .unwrap();
+    session.undo(session.stamp()).unwrap();
+    let stamp = session.stamp();
+    let manifest = session.document().manifest().clone();
+
+    key_click(&ctx, &mut desktop, "Instruments");
+    search_devices(&ctx, &mut desktop, "Octave Up");
+    key_click(&ctx, &mut desktop, "Preview Sampler");
+    let defaults = prepared_audio(&ctx, &mut desktop);
+    key_click(&ctx, &mut desktop, "Preview Octave Up");
+    let octave_up = prepared_audio(&ctx, &mut desktop);
+    assert!(
+        defaults
+            .iter()
+            .zip(octave_up)
+            .any(|(original, shifted)| (original[0] - shifted[0]).abs() > 0.01)
+    );
+
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(session.can_undo() && session.can_redo());
+}
+
+#[test]
 fn entering_a_modal_or_switching_projects_retires_pending_device_audio() {
     let ctx = context();
     let mut desktop = Desktop::empty(None, Vec::new());

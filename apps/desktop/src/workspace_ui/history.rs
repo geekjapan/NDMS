@@ -11,7 +11,7 @@ use eframe::egui::{
 use ndms_history::{HistoryIndex, VersionAnnotation};
 use ndms_session::{ProjectSession, Stamp};
 
-use crate::settings::Language;
+use crate::settings::Translation;
 use crate::theme::{AMBER, DANGER, SUBTLE, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Modal, Transition, files};
 
@@ -47,9 +47,9 @@ pub(crate) enum Choice {
     Close,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct DockControls {
-    language: Language,
+    language: Translation,
     can_switch: bool,
 }
 
@@ -70,7 +70,7 @@ impl Docked {
     pub(crate) fn show(&mut self, ui: &mut Ui, session: &ProjectSession, controls: DockControls) {
         let root = session.document().root();
         let stamp = session.stamp();
-        let language = controls.language;
+        let language = &controls.language;
         let refresh = !root.as_os_str().is_empty() && {
             let button = ui.add(quiet_button(language.text("Refresh")));
             super::project_focus(ui, button).clicked()
@@ -136,7 +136,7 @@ impl HistoryBrowser {
         self
     }
 
-    fn title(&self, version: usize, language: Language) -> String {
+    fn title(&self, version: usize, language: &Translation) -> String {
         let saved = &self.index.versions[version];
         saved
             .label
@@ -151,7 +151,7 @@ impl HistoryBrowser {
     fn show(
         &mut self,
         ui: &mut Ui,
-        language: Language,
+        language: &Translation,
         can_switch: bool,
         can_remove: bool,
     ) -> Option<Choice> {
@@ -162,7 +162,7 @@ impl HistoryBrowser {
     fn show_contents(
         &mut self,
         ui: &mut Ui,
-        language: Language,
+        language: &Translation,
         can_switch: bool,
         can_remove: bool,
         modal: bool,
@@ -271,7 +271,7 @@ impl HistoryBrowser {
         (modal && ui.add(quiet_button(tr("Close"))).clicked()).then_some(Choice::Close)
     }
 
-    fn rows(&mut self, ui: &mut Ui, language: Language, can_remove: bool) {
+    fn rows(&mut self, ui: &mut Ui, language: &Translation, can_remove: bool) {
         const HEIGHT: f32 = 24.0;
         let tr = |s: &'static str| language.text(s);
         let shown: Vec<_> = if self.starred_only {
@@ -421,7 +421,7 @@ impl HistoryBrowser {
         }
     }
 
-    fn details(&mut self, ui: &mut Ui, language: Language, can_switch: bool) -> Option<Choice> {
+    fn details(&mut self, ui: &mut Ui, language: &Translation, can_switch: bool) -> Option<Choice> {
         if self.selected.len() > 1 {
             ui.label(format!(
                 "{} {}",
@@ -606,7 +606,7 @@ impl Desktop {
             "{} {}",
             self.settings
                 .current
-                .language
+                .ui_language()
                 .text("Previous copy saved at"),
             backup.display()
         ));
@@ -630,7 +630,7 @@ impl Desktop {
 
     pub(super) fn history_dock_controls(&self) -> DockControls {
         DockControls {
-            language: self.settings.preview().language,
+            language: self.settings.preview().translation(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             can_switch: self.history_switch_target().is_some(),
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -661,8 +661,9 @@ impl Desktop {
             return;
         }
         let can_remove = can_switch && browser.source.is_some();
-        let result = egui::Modal::new("version-history".into())
-            .show(ctx, |ui| browser.show(ui, language, can_switch, can_remove));
+        let result = egui::Modal::new("version-history".into()).show(ctx, |ui| {
+            browser.show(ui, &language, can_switch, can_remove)
+        });
         let keep = match result.inner {
             Some(choice) => self.apply_history_choice(ctx, actions, &mut browser, choice),
             None => !result.should_close(),
@@ -702,7 +703,7 @@ impl Desktop {
         browser: &mut HistoryBrowser,
         choice: Choice,
     ) -> bool {
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         match choice {
             Choice::Copy(id) => {
                 if let Some(destination) = files::choose_destination(

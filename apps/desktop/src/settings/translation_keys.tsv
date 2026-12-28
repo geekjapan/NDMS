@@ -129,10 +129,22 @@ main.show_playhead	Show playhead
 main.tap_the_beat_to_set	Tap the beat to set the tempo
 main.toggle_full_screen	Toggle full screen
 main.track_headers_on_the_right	Track headers on the right
+main.more	More transport controls
+common.master	Master
+main.master_volume	Master volume
 main.transport_overflow.automation	Automation
 main.transport_overflow.reenable_automation	Re-enable automation
 main.transport_overflow.tap_tempo	Tap tempo
 main.transport_overflow.time_signature	Time signature
+main.transport_overflow.key	Project key
+main.transport_overflow.midi_learn	MIDI Learn
+main.tap	TAP
+main.key	KEY
+main.no_key	No key
+key_picker.pick_a_note_for_the_key	Pick a tonic
+clip_tools.chord_major	Major
+clip_tools.chord_minor	Minor
+assistant.title	Assistant
 main.updates.later	Later
 main.view	View
 midi_map.play	Play
@@ -163,29 +175,43 @@ pattern.rename	Rename
 preferences.add_note_with	Add a note with
 preferences.ai_control_mcp	AI control (MCP)
 preferences.appearance	Appearance
+preferences.appearance_subtitle	Theme, scale, text and waveforms
 preferences.arrangement	Arrangement
 preferences.assistant.tools_yes	Tools
+preferences.audio_engine_subtitle	Audio playback from disk or memory
 preferences.command_palette	Command palette
 preferences.detail_panel	Detail panel
 preferences.devices_settings	Devices
 preferences.double_click	Double click
 preferences.editing	Editing
+preferences.editing_subtitle	Piano roll, arrangement, Session and the detail panel
 preferences.fade_audio_clips_when_splitting	Fade audio clips when splitting
 preferences.gamepads	Gamepads
 preferences.general	General
+preferences.graphics	Graphics
+preferences.graphics_subtitle	How NDMS draws its windows
 preferences.inputs	Inputs
+preferences.inputs_subtitle	Choose and name recording inputs
 preferences.interface_scale	Interface scale
+preferences.keyboard_shortcuts_subtitle	Customize keyboard shortcuts
 preferences.label_every_note_in_the	Label every note in the piano roll
 preferences.language	Language
 preferences.language.load_file	Load file…
 preferences.language.remove	Remove translation
 preferences.language.restart	Apply and restart
+preferences.language_subtitle	The language of menus and panels
 preferences.layout	Layout
 preferences.layout.detail_panel	Detail panel
+preferences.layout_subtitle	Where panels sit in the main window
 preferences.library	Library
 preferences.look_new	New
+preferences.mcp_subtitle	Let an AI assistant work in NDMS
+preferences.midi_input_subtitle	MIDI input ports and per-note expression
 preferences.open_the_detail_panel_when	Open the detail panel when you select a track or clip
+preferences.phones_and_tablets_on_this	Phones and tablets on this network
+preferences.play_notes_or_drive_mapped	Play notes or drive mapped controls
 preferences.plug_ins	Plug-ins
+preferences.plugin_management_subtitle	Plug-in folders, scanning and visibility
 preferences.remote	Remote
 preferences.remote_control	Remote control
 preferences.restore_defaults	Restore defaults
@@ -195,8 +221,10 @@ preferences.scenes_down	Scenes down
 preferences.session	Session
 preferences.session_grid	Session grid
 preferences.shortcuts	Shortcuts
+preferences.show_devices_in_detached_editor	Show devices in the detached clip editor
 preferences.single_click	Single click
 preferences.skills.devices	Devices
+preferences.version_history_subtitle	Project version history
 record_mode.replace	Replace
 save_changes.save	Save
 scripts.library	Library

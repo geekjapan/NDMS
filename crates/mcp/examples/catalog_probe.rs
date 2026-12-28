@@ -182,7 +182,7 @@ fn publish(
     if server.has_toolset("mixer") || server.has_toolset("arrangement") {
         server.set_midi_route_view(Some(ndms_mcp::MidiRouteView {
             generation: stamp.generation,
-            selected_input: None,
+            selected_inputs: Vec::new(),
             selected_output: Some(ndms_mcp::SelectedMidiOutput {
                 project_uid: "24".into(),
                 handle: 25,

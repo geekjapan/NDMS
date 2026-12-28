@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Live MIDI routing follows Nota ea4778c2. Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
@@ -14,7 +14,7 @@ use ndms_session::{MidiInputRouting, ProjectSession};
 
 use crate::Desktop;
 use crate::midi_inputs::Subscription;
-use crate::settings::{MAX_PERFORMANCE_MIDI_INPUTS, MpeInputPreferences};
+use crate::settings::{MpeInputPreferences, Preferences};
 
 use super::{array, stamp};
 
@@ -54,18 +54,16 @@ impl Inputs {
         ctx: &Context,
         control: Option<&mut Control>,
         ready: Option<&ProjectSession>,
-        enabled: &BTreeSet<i32>,
-        preferences: MpeInputPreferences,
+        settings: &Preferences,
+        mut open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
     ) -> Option<String> {
         let Some(control) = control else {
             self.ports.clear();
             return None;
         };
-        let mut desired = ready
-            .filter(|_| !enabled.is_empty())
-            .map_or_else(BTreeMap::new, |session| {
-                bindings(session, enabled, preferences)
-            });
+        let mut desired = ready.map_or_else(BTreeMap::new, |session| {
+            bindings(session, settings.approved_midi_ports(), settings.midi_mpe)
+        });
         let mut error = None;
         self.ports.retain(|id, (_, port)| {
             if desired.get(id) == Some(&port.binding) {
@@ -86,7 +84,7 @@ impl Inputs {
             if self.retry_at.is_none_or(|next| now >= next) {
                 self.retry_at = Some(now + Duration::from_secs(1));
                 for (id, binding) in desired {
-                    if let Ok(subscription) = Subscription::open(id) {
+                    if let Ok(subscription) = open(id) {
                         self.ports
                             .insert(id, (subscription, Port::new(id, binding)));
                     }
@@ -124,7 +122,7 @@ impl Inputs {
 
 fn bindings(
     session: &ProjectSession,
-    enabled: &BTreeSet<i32>,
+    enabled: impl Iterator<Item = i32>,
     preferences: MpeInputPreferences,
 ) -> BTreeMap<i32, Binding> {
     let tracks: Vec<_> = array(&session.document().manifest()["tracks"])
@@ -134,9 +132,7 @@ fn bindings(
         .map(|(index, track)| (index, MidiInputRouting::from_track(track)))
         .collect();
     enabled
-        .iter()
-        .take(MAX_PERFORMANCE_MIDI_INPUTS)
-        .filter_map(|&id| {
+        .filter_map(|id| {
             let uid = crate::record::midi_source_uid(id);
             let tracks: Vec<_> = tracks
                 .iter()
@@ -375,6 +371,14 @@ fn performance_kind(
 
 impl Desktop {
     pub(crate) fn performance_midi_input(&mut self, ctx: &Context) {
+        self.poll_performance_midi(ctx, Subscription::open);
+    }
+
+    fn poll_performance_midi(
+        &mut self,
+        ctx: &Context,
+        open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
+    ) {
         let settings = &self.settings.current;
         let ready = self
             .workspace
@@ -393,13 +397,11 @@ impl Desktop {
                         .is_some_and(|output| output.is_available())
             });
         let control = self.playback.output.as_mut().map(|output| output.control());
-        if let Some(error) = self.playback.midi_input.poll(
-            ctx,
-            control,
-            ready,
-            &settings.performance_midi_inputs,
-            settings.midi_mpe,
-        ) {
+        if let Some(error) = self
+            .playback
+            .midi_input
+            .poll(ctx, control, ready, settings, open)
+        {
             self.playback.error = Some(error);
         }
     }
@@ -407,6 +409,8 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use ndms_engine::Renderer;
     use ndms_project::ProjectDocument;
@@ -441,7 +445,11 @@ mod tests {
         let (session, mut control, mut audio) = setup();
         let graph = stamp(&session);
         let enabled = BTreeSet::from([-35, 71]);
-        let mut config = bindings(&session, &enabled, MpeInputPreferences::default());
+        let mut config = bindings(
+            &session,
+            enabled.iter().copied(),
+            MpeInputPreferences::default(),
+        );
         let mut first = Port::new(-35, config.remove(&-35).unwrap());
         let mut other = Port::new(71, config.remove(&71).unwrap());
         assert!(config.is_empty());
@@ -472,6 +480,120 @@ mod tests {
     }
 
     #[test]
+    fn f2269_performance_poll_opens_only_the_shared_bounded_selection() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39, "tracks":[
+                {"type":1,"armed":true,"instrument":{"kind":0}}
+            ]}))
+            .unwrap();
+        app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        app.show_welcome = false;
+        app.settings.current.performance_midi_inputs = (1..=17).collect();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let negotiation = ndms_io::Output::negotiate_silent();
+        let renderer =
+            Renderer::prepare(session.document(), negotiation.config().sample_rate).unwrap();
+        let output = negotiation.open_prepared(renderer, stamp(session)).unwrap();
+        app.playback.snapshot = Some(output.snapshot());
+        app.playback.output = Some(output);
+
+        let mut opened = Vec::new();
+        app.poll_performance_midi(&ctx, |id| {
+            opened.push(id);
+            Ok(Subscription::disconnected_for_test())
+        });
+        assert_eq!(opened, (1..=16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn f2269_multiple_physical_routes_reach_one_live_track_after_reload_and_undo() {
+        use crate::record::midi_source_uid;
+        use ndms_session::{Command, MidiInputPort};
+
+        let mut settings = crate::settings::Settings::default();
+        settings.current.performance_midi_inputs = BTreeSet::from([-35, 71]);
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"armed":true,"instrument":{"kind":0},"midiInputs":[]}
+            ]}))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let route = MidiInputRouting::Ports(vec![
+            MidiInputPort {
+                uid: midi_source_uid(71),
+                channels: 0x4008,
+            },
+            MidiInputPort {
+                uid: midi_source_uid(-35),
+                channels: 0x8010,
+            },
+        ]);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetTrackMidiInput {
+                    track,
+                    input: route.clone(),
+                }],
+            )
+            .unwrap();
+        let assert_notes = |session: &ProjectSession| {
+            let graph = stamp(session);
+            let (mut control, mut audio) = connect(
+                Renderer::prepare(session.document(), 48_000).unwrap(),
+                graph,
+            );
+            let mut config = bindings(
+                session,
+                settings.current.approved_midi_ports(),
+                MpeInputPreferences::default(),
+            );
+            let mut first = Port::new(-35, config.remove(&-35).unwrap());
+            let mut second = Port::new(71, config.remove(&71).unwrap());
+            assert!(config.is_empty());
+            first.packet(&mut control, packet(0x94, 60, 96)).unwrap();
+            first.packet(&mut control, packet(0x9f, 61, 96)).unwrap();
+            first.packet(&mut control, packet(0x93, 62, 96)).unwrap();
+            second.packet(&mut control, packet(0x93, 63, 96)).unwrap();
+            second.packet(&mut control, packet(0x9e, 64, 96)).unwrap();
+            second.packet(&mut control, packet(0x94, 65, 96)).unwrap();
+            audio.process(&mut [[0.; 2]; 256]);
+            assert_eq!(
+                control.pressed_pitches(graph, 0),
+                (1 << 60) | (1 << 61) | (1 << 63) | (1 << 64)
+            );
+            first.release(&mut control).unwrap();
+            audio.process(&mut [[0.; 2]; 128]);
+            assert_eq!(control.pressed_pitches(graph, 0), (1 << 63) | (1 << 64));
+        };
+        assert_notes(&session);
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("routed.nota");
+        crate::files::save_copy(session.document(), &path, false).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(
+            MidiInputRouting::from_track(&reopened.document().manifest()["tracks"][0]),
+            route
+        );
+        assert_notes(&reopened);
+
+        session.undo(session.stamp()).unwrap();
+        assert!(
+            bindings(
+                &session,
+                settings.current.approved_midi_ports(),
+                MpeInputPreferences::default()
+            )
+            .is_empty()
+        );
+        session.redo(session.stamp()).unwrap();
+        assert_notes(&session);
+    }
+
+    #[test]
     fn performance_midi_releases_on_disconnect_and_when_disabled() {
         let (session, mut control, mut audio) = setup();
         let graph = stamp(&session);
@@ -482,7 +604,7 @@ mod tests {
         for (enabled, disconnected) in [(&configured, true), (&disabled, false)] {
             let mut port = Port::new(
                 -35,
-                bindings(&session, &configured, preferences)
+                bindings(&session, configured.iter().copied(), preferences)
                     .remove(&-35)
                     .unwrap(),
             );
@@ -493,13 +615,12 @@ mod tests {
                 ports: BTreeMap::from([(-35, (Subscription::disconnected_for_test(), port))]),
                 ..Inputs::default()
             };
-            let error = input.poll(
-                &ctx,
-                Some(&mut control),
-                Some(&session),
-                enabled,
-                preferences,
-            );
+            let mut settings = Preferences::default();
+            settings.performance_midi_inputs = enabled.clone();
+            settings.midi_mpe = preferences;
+            let error = input.poll(&ctx, Some(&mut control), Some(&session), &settings, |_| {
+                panic!("test should not open MIDI input")
+            });
             assert_eq!(error.is_some(), disconnected);
             audio.process(&mut [[0.; 2]; 128]);
             assert_eq!(control.pressed_pitches(graph, 1), 0);
@@ -515,7 +636,9 @@ mod tests {
             let config = MpeInputPreferences::default();
             Port::new(
                 -35,
-                bindings(session, &enabled, config).remove(&-35).unwrap(),
+                bindings(session, enabled.iter().copied(), config)
+                    .remove(&-35)
+                    .unwrap(),
             )
         };
         let mut bent = make_port(&session);

@@ -24,10 +24,12 @@ mod sample_index;
 mod sample_player;
 mod tags;
 mod track;
+mod user_dirs;
 
 pub(crate) use modular::Insert as ModularInsert;
 pub(crate) use track::Controls as TrackInspectorControls;
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -288,6 +290,8 @@ pub(crate) struct BrowserState {
     state_root: Option<PathBuf>,
     ephemeral: Option<tempfile::TempDir>,
     preferences: Preferences,
+    library_locations: OnceCell<user_dirs::Locations>,
+    last_import_folder: Option<PathBuf>,
     folders: folders::Folders,
     pack_roots: Vec<PathBuf>,
     settings_error: Option<String>,
@@ -322,6 +326,28 @@ pub(crate) fn palette_builtins(
 }
 
 impl BrowserState {
+    fn library_locations(&self) -> &user_dirs::Locations {
+        self.library_locations
+            .get_or_init(user_dirs::Locations::system)
+    }
+
+    pub(crate) fn project_picker_directory(&self) -> Option<&Path> {
+        self.projects_location()
+            .and_then(user_dirs::picker_directory)
+    }
+
+    fn sample_picker_directory(&self) -> Option<&Path> {
+        self.samples_location()
+            .and_then(user_dirs::picker_directory)
+    }
+
+    fn audio_import_directory(&self) -> Option<&Path> {
+        self.last_import_folder
+            .as_deref()
+            .filter(|path| path.is_dir())
+            .or_else(|| self.sample_picker_directory())
+    }
+
     pub(crate) fn synthetic_preview() -> Self {
         Self {
             library: [
@@ -341,6 +367,9 @@ impl BrowserState {
         if let Err(error) = self.saved_devices.configure(state_root.as_deref()) {
             self.notice = Some(Err(error));
         }
+        self.presets.reset();
+        self.presets.clear_storage_selection();
+        self.settings_error = None;
         self.state_root = state_root.map(|root| root.join("browser"));
         if let Some(path) = self.settings_path() {
             match Preferences::load(&path) {
@@ -400,7 +429,15 @@ impl BrowserState {
         let Some(preset) = presets::Preset::mcp_capture(session, save) else {
             return Ok(false);
         };
-        if self.mcp_user_presets().len() == ndms_mcp::USER_PRESET_LIMIT {
+        let used = self
+            .preferences
+            .presets
+            .iter()
+            .chain(&self.preferences.preset_trash)
+            .filter_map(presets::Preset::mcp_publication)
+            .take(ndms_mcp::USER_PRESET_LIMIT)
+            .count();
+        if used == ndms_mcp::USER_PRESET_LIMIT {
             return Err(HostRequestError::PresetLibraryFull);
         }
         self.preferences.presets.push(preset);
@@ -871,11 +908,14 @@ impl BrowserState {
                             self.show_files(ui, session, selected_track, start_beat)
                         }
                         Tab::Presets => {
-                            self.dirty |= self.presets.show(
+                            let storage_available =
+                                self.mcp_preset_store_available() && !target.blocked;
+                            self.presets.show(
                                 ui,
                                 session,
                                 selected_track,
-                                &mut self.preferences.presets,
+                                &self.preferences,
+                                storage_available,
                                 &mut preview_rows,
                             );
                         }
@@ -990,18 +1030,18 @@ impl BrowserState {
                     .id_salt("browser rail")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (tab, short, name) in [
-                            (Tab::Instruments, "Inst", "Instruments"),
-                            (Tab::AudioEffects, "FX", "Audio Effects"),
-                            (Tab::MidiEffects, "MIDI", "MIDI Effects"),
-                            (Tab::Modular, "Nodes", "Modular"),
-                            (Tab::Files, "Files", "Files"),
-                            (Tab::Presets, "Presets", "Presets"),
-                            (Tab::Projects, "Projects", "Projects"),
-                            (Tab::Map, "Map", "Map"),
-                            (Tab::History, "History", "History"),
-                            (Tab::Settings, "Settings", "Settings"),
-                            (Tab::TrackInspector, "Track", "Track inspector"),
+                        for (tab, name) in [
+                            (Tab::Instruments, "Instruments"),
+                            (Tab::AudioEffects, "Audio Effects"),
+                            (Tab::MidiEffects, "MIDI Effects"),
+                            (Tab::Modular, "Modular"),
+                            (Tab::Files, "Files"),
+                            (Tab::Presets, "Presets"),
+                            (Tab::Projects, "Projects"),
+                            (Tab::Map, "Map"),
+                            (Tab::History, "History"),
+                            (Tab::Settings, "Settings"),
+                            (Tab::TrackInspector, "Track inspector"),
                         ] {
                             if tab == Tab::Modular && !self.in_modular {
                                 continue;
@@ -1011,14 +1051,20 @@ impl BrowserState {
                             }
                             let active = self.tab == tab;
                             let response = ui
-                                .add_sized(
-                                    [40.0, 24.0],
-                                    egui::Button::new(egui::RichText::new(short).size(10.0))
-                                        .selected(active)
-                                        .truncate(),
-                                )
-                                .on_hover_text(name);
+                                .push_id(name, |ui| {
+                                    ui.add_sized(
+                                        [40.0, 24.0],
+                                        egui::Button::new("").selected(active),
+                                    )
+                                })
+                                .inner;
                             let response = crate::workspace_ui::project_focus(ui, response);
+                            if response.has_focus() {
+                                egui::Tooltip::for_widget(&response).show(|ui| ui.label(name));
+                            } else {
+                                response.clone().on_hover_text(name);
+                            }
+                            paint_rail_icon(ui, &response, tab, active);
                             response.widget_info(|| {
                                 egui::WidgetInfo::selected(
                                     egui::WidgetType::SelectableLabel,
@@ -2045,8 +2091,7 @@ impl BrowserState {
                     .chain(&self.pack_roots)
                     .any(|root| path.starts_with(root))
             })
-            .and_then(|path| audition::SampleInput::new(path.clone()))
-            .map(|sample| sample.name());
+            .map(|path| audition::SampleInput::new(path.clone()).name());
         ui.horizontal_wrapped(|ui| {
             let button = ui.add_enabled(
                 !blocked && (playing || current.is_some()),
@@ -2085,14 +2130,14 @@ impl BrowserState {
                 preferences.spectrum = !preferences.spectrum;
                 self.dirty = true;
             }
-            if let Some(kind) = current.and_then(|plan| plan.preview.effect_kind()) {
+            if let Some(plan) = current.filter(|plan| plan.preview.effect_kind().is_some()) {
                 let demo = preferences.demo;
                 let choices = audition::Demo::CHOICES
                     .into_iter()
                     .filter(|choice| *choice != audition::Demo::Sample || sample_name.is_some())
                     .collect::<Vec<_>>();
                 let menu = egui::ComboBox::from_id_salt("preset-preview-demo")
-                    .selected_text(format!("Demo input · {}", demo.resolve(kind).label()))
+                    .selected_text(format!("Demo input · {}", plan.demo.label()))
                     .width(120.0)
                     .show_ui(ui, |ui| {
                         for choice in &choices {
@@ -2168,7 +2213,7 @@ impl BrowserState {
                         .sample
                         .as_ref()
                         .filter(|path| self.in_approved_folder(path))
-                        .and_then(|path| audition::SampleInput::new(path.clone()))
+                        .map(|path| audition::SampleInput::new(path.clone()))
                 } else {
                     None
                 };
@@ -2262,6 +2307,31 @@ impl BrowserState {
         Ok(changed)
     }
 
+    fn pump_preset_storage(&mut self, action: presets::StorageAction) -> Result<(), String> {
+        let path = self
+            .settings_path()
+            .filter(|_| self.mcp_preset_store_available())
+            .ok_or("Saved preset storage is unavailable.")?;
+        if let Some((path, folder)) = action.reveal_target(&self.preferences, &path)? {
+            return if folder {
+                crate::file_reveal::reveal_folder(&path)
+            } else {
+                crate::file_reveal::reveal(&path)
+            };
+        }
+        let notice = action.move_preset(&mut self.preferences, &path)?;
+        self.dirty = false;
+        self.presets.clear_storage_selection();
+        self.preset_preview.reset_selection();
+        self.dismiss_device_audition();
+        self.notice = Some(Ok(notice));
+        Ok(())
+    }
+
+    pub(crate) fn take_preset_usage(&mut self) -> Option<crate::palette::UserPresetId> {
+        self.presets.take_usage()
+    }
+
     pub(crate) fn take_factory_kit_track(&mut self) -> Option<TrackId> {
         self.factory_kits.take_revealed_track()
     }
@@ -2278,6 +2348,14 @@ impl BrowserState {
         let (mut changed, preset_saved) =
             self.presets.pump(session, &mut self.preferences.presets)?;
         self.dirty |= preset_saved;
+        if let Some(action) = self.presets.take_storage_action()
+            && let Err(error) = self.pump_preset_storage(action)
+        {
+            self.notice = Some(Err(error.clone()));
+            if !changed {
+                return Err(error);
+            }
+        }
         changed |= self.factory_kits.pump(ctx, session)?;
         if changed {
             self.dismiss_device_audition();
@@ -2287,11 +2365,14 @@ impl BrowserState {
                 Request::ChooseFile => {
                     if let Some(destination) = self.destination(session, selected_track, start_beat)
                     {
-                        let picked = rfd::FileDialog::new()
+                        let mut dialog = rfd::FileDialog::new()
                             .set_title("Import audio")
-                            .add_filter("WAV, AIFF, FLAC and MP3", AUDIO_EXTENSIONS)
-                            .pick_file();
-                        picked.map_or(Ok(()), |source| {
+                            .add_filter("WAV, AIFF, FLAC and MP3", AUDIO_EXTENSIONS);
+                        if let Some(folder) = self.audio_import_directory() {
+                            dialog = dialog.set_directory(folder);
+                        }
+                        dialog.pick_file().map_or(Ok(()), |source| {
+                            self.last_import_folder = source.parent().map(Path::to_path_buf);
                             self.prepare(session, source, false, Intent::Insert(destination))
                         })
                     } else {
@@ -2306,14 +2387,17 @@ impl BrowserState {
                     picked.map_or(Ok(()), |path| self.start_relink(session, path))
                 }
                 Request::ChooseFolder => {
-                    let folder = rfd::FileDialog::new()
-                        .set_title("Add a sample folder")
-                        .pick_folder();
-                    folder.map_or(Ok(()), |folder| self.approve_folder(ctx, &folder))
+                    let mut dialog = rfd::FileDialog::new().set_title("Add a sample folder");
+                    if let Some(folder) = self.sample_picker_directory() {
+                        dialog = dialog.set_directory(folder);
+                    }
+                    dialog
+                        .pick_folder()
+                        .map_or(Ok(()), |folder| self.approve_folder(ctx, &folder))
                 }
                 Request::ChooseProjectsFolder => {
                     let mut dialog = rfd::FileDialog::new().set_title("Choose a projects folder");
-                    if let Some(folder) = &self.preferences.projects_folder {
+                    if let Some(folder) = self.project_picker_directory() {
                         dialog = dialog.set_directory(folder);
                     }
                     dialog
@@ -2359,6 +2443,36 @@ impl BrowserState {
                                 .export(&path, &entry)
                                 .map(|()| "Saved device exported.")
                         }),
+                        devices::SavedAction::ConfirmTrash(entry) => {
+                            self.devices.confirm_trash(entry);
+                            ctx.request_repaint();
+                            None
+                        }
+                        devices::SavedAction::Trash(entry) => Some(
+                            self.saved_devices
+                                .move_to_trash(&entry)
+                                .map(|()| "Saved device moved to Library Trash."),
+                        ),
+                        devices::SavedAction::OpenTrash(from) => {
+                            Some(self.saved_devices.trash_page(from.as_deref()).map(|page| {
+                                self.devices.open_trash(page);
+                                ctx.request_repaint();
+                                "Library Trash opened."
+                            }))
+                        }
+                        devices::SavedAction::Restore(entry) => Some(
+                            self.saved_devices
+                                .restore_from_trash(&entry)
+                                .map(|()| "Saved device restored."),
+                        ),
+                        devices::SavedAction::LibraryPage(from) => Some(
+                            self.saved_devices
+                                .show_recovery_page(from.as_deref())
+                                .map(|()| {
+                                    ctx.request_repaint();
+                                    "Device library page loaded."
+                                }),
+                        ),
                         devices::SavedAction::Refresh => Some(
                             self.saved_devices
                                 .refresh()
@@ -2677,6 +2791,136 @@ fn is_original_source(path: &Path, staging: Option<&Path>, state: Option<&Path>)
     !is_private && !is_bundle_sample
 }
 
+fn paint_rail_icon(ui: &Ui, response: &egui::Response, tab: Tab, active: bool) {
+    let origin = response.rect.center() - vec2(7.0, 7.0);
+    let stroke = Stroke::new(
+        1.2,
+        ui.style()
+            .interact_selectable(response, active)
+            .text_color(),
+    );
+    let path = |points: &[(f32, f32)]| {
+        ui.painter().add(egui::Shape::line(
+            points.iter().map(|&(x, y)| origin + vec2(x, y)).collect(),
+            stroke,
+        ));
+    };
+    let circle = |x, y, radius| {
+        ui.painter()
+            .circle_stroke(origin + vec2(x, y), radius, stroke);
+    };
+    match tab {
+        Tab::Instruments => {
+            path(&[(0., 2.), (14., 2.), (14., 12.), (0., 12.), (0., 2.)]);
+            for x in [3.5, 7., 10.5] {
+                path(&[(x, 2.), (x, 12.)]);
+            }
+            for x in [1.75, 5.25, 8.75, 12.25] {
+                path(&[(x, 2.), (x, 6.)]);
+            }
+        }
+        Tab::AudioEffects => {
+            for (x, y) in [(2., 4.), (7., 9.), (12., 6.)] {
+                path(&[(x, 0.), (x, 14.)]);
+                path(&[(x - 2., y), (x + 2., y)]);
+            }
+        }
+        Tab::MidiEffects => {
+            path(&[(0., 11.), (0., 6.), (3., 6.), (3., 2.), (6., 2.), (6., 11.)]);
+            path(&[
+                (8., 11.),
+                (8., 6.),
+                (11., 6.),
+                (11., 2.),
+                (14., 2.),
+                (14., 11.),
+            ]);
+        }
+        Tab::Modular => {
+            circle(2., 3., 2.);
+            circle(12., 3., 2.);
+            path(&[
+                (2., 5.),
+                (2., 8.),
+                (4., 11.),
+                (7., 12.),
+                (10., 11.),
+                (12., 8.),
+                (12., 5.),
+            ]);
+        }
+        Tab::Files => {
+            path(&[
+                (0., 12.),
+                (0., 2.),
+                (5., 2.),
+                (7., 4.),
+                (14., 4.),
+                (14., 12.),
+                (0., 12.),
+            ]);
+        }
+        Tab::Presets => {
+            path(&[
+                (3., 1.),
+                (11., 1.),
+                (11., 13.),
+                (7., 10.),
+                (3., 13.),
+                (3., 1.),
+            ]);
+        }
+        Tab::Projects => {
+            path(&[
+                (2., 14.),
+                (2., 0.),
+                (9., 0.),
+                (12., 3.),
+                (12., 14.),
+                (2., 14.),
+            ]);
+            path(&[(9., 0.), (9., 4.), (12., 4.)]);
+            for y in [7., 10.] {
+                path(&[(4., y), (10., y)]);
+            }
+        }
+        Tab::Map => {
+            circle(2.5, 11.5, 2.5);
+            circle(11.5, 2.5, 2.5);
+            path(&[(4.5, 9.5), (9.5, 4.5)]);
+        }
+        Tab::History => {
+            circle(7., 7., 6.5);
+            path(&[(7., 3.), (7., 7.), (10., 9.)]);
+        }
+        Tab::Settings => {
+            circle(7., 7., 2.);
+            path(&[
+                (5., 1.),
+                (9., 1.),
+                (10., 3.),
+                (13., 5.),
+                (13., 9.),
+                (10., 11.),
+                (9., 13.),
+                (5., 13.),
+                (4., 11.),
+                (1., 9.),
+                (1., 5.),
+                (4., 3.),
+                (5., 1.),
+            ]);
+        }
+        Tab::TrackInspector => {
+            path(&[(0., 1.), (14., 1.), (14., 13.), (0., 13.), (0., 1.)]);
+            path(&[(5., 1.), (5., 13.)]);
+            for y in [5., 9.] {
+                path(&[(7., y), (12., y)]);
+            }
+        }
+    }
+}
+
 fn files_focus() -> egui::Id {
     egui::Id::new("sample-browser-list-focus")
 }
@@ -2867,6 +3111,20 @@ mod tests {
         assert_eq!(
             browser.preferences.presets.len(),
             ndms_mcp::USER_PRESET_LIMIT + 1
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        let trashed = browser.preferences.presets.pop().unwrap();
+        browser.preferences.preset_trash.push(trashed);
+        browser.preferences.save(&path).unwrap();
+        assert_eq!(
+            browser.mcp_user_presets().len(),
+            ndms_mcp::USER_PRESET_LIMIT - 1
+        );
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(
+            browser.mcp_save_preset(&session, &request),
+            Err(ndms_mcp::HostRequestError::PresetLibraryFull)
         );
         assert_eq!(std::fs::read(path).unwrap(), saved);
     }
@@ -4055,12 +4313,32 @@ mod tests {
         ]))
         .unwrap();
 
-        click_label(&ctx, &mut desktop, "Presets");
-        for label in [
-            "Preview synth  ·  Instrument",
-            "Preview utility  ·  Audio effect",
-        ] {
+        assert!(desktop.browser.reveal_manual_tab("ui:browser.tab.presets"));
+        for label in ["Preview synth", "Preview utility"] {
+            let _ = desktop_frame(&ctx, &mut desktop, vec![]);
             click_label(&ctx, &mut desktop, label);
+            let frame = desktop_frame(&ctx, &mut desktop, vec![]);
+            if label_position(&frame, "Audition preset").is_none() {
+                let pos = label_position(&frame, label).expect("visible preset in its branch");
+                desktop_frame(
+                    &ctx,
+                    &mut desktop,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -56.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                for _ in 0..8 {
+                    let frame = desktop_frame(&ctx, &mut desktop, vec![]);
+                    if label_position(&frame, "Audition preset").is_some() {
+                        break;
+                    }
+                }
+            }
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;

@@ -297,9 +297,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 group: 0,
             });
         let view = choice(panel, layout.view);
+        let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
         controls::header(ui, panel, layout, view);
         let mut render = |ui: &mut Ui| {
-            let reference = (!layout.is_dynamic())
+            let reference = (has_track_device && !layout.is_dynamic())
                 .then(|| matching::reference(ui, panel.stamp.generation))
                 .flatten();
             graph::show(
@@ -312,11 +313,13 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             );
             controls::bands(ui, panel, layout, &bands, &mut selected);
             controls::band(ui, panel, layout, view, selected.band, bands[selected.band]);
-            let labels = labels::read(ui, panel);
-            labels::show(ui, panel, selected.band, &labels);
+            if has_track_device {
+                let labels = labels::read(ui, panel);
+                labels::show(ui, panel, selected.band, &labels);
+            }
             if view != VIEW_SMALL {
                 controls::engine(ui, panel, layout, view);
-                if !layout.is_dynamic() {
+                if has_track_device && !layout.is_dynamic() {
                     matching::show(ui, panel, view);
                 }
             }

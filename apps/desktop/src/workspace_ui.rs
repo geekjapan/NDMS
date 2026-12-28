@@ -9,7 +9,7 @@ use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::GridTarget;
 use crate::record::live_midi::MidiTake;
-use crate::settings::{ConnectionPage, Language, Preferences, Shortcut};
+use crate::settings::{ConnectionPage, Language, Preferences, Shortcut, Translation};
 use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{
@@ -88,12 +88,11 @@ impl Desktop {
     }
 
     fn detail_docked(&self) -> bool {
-        self.devices_detail_visible
-            || self.editor_visible
-                && self
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|workspace| !workspace.editor.is_floating())
+        (self.devices_detail_visible || self.editor_visible)
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| !workspace.editor.is_floating())
     }
 
     fn mixer_fits(detail_docked: bool, height: f32) -> bool {
@@ -170,7 +169,7 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         documentation::set_language(ctx, &self.settings.preview().translation());
         let anchor = self.assistant.manual_anchor();
-        if !self.assistant_visible
+        if !self.assistant_visible()
             || anchor.is_some()
                 && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
@@ -316,7 +315,7 @@ impl Desktop {
             && let Some(path) = self.analysis.show(
                 ctx,
                 &mut self.analysis_visible,
-                self.settings.preview().language,
+                self.settings.preview().ui_language(),
             )
         {
             actions.push(Action::Transition(Transition::Open(path)));
@@ -325,7 +324,7 @@ impl Desktop {
             self.downloads.show(
                 ctx,
                 &mut self.downloads_visible,
-                self.settings.preview().language,
+                self.settings.preview().ui_language(),
             );
             if let Some(roots) = self.downloads.take_sample_roots() {
                 self.browser.set_pack_roots(ctx, roots);
@@ -362,7 +361,7 @@ impl Desktop {
             && !self.operation_modal_active()
             && self
                 .playback
-                .show_dsp_monitor(ctx, self.settings.preview().language)
+                .show_dsp_monitor(ctx, self.settings.preview().ui_language())
         {
             actions.push(Action::DeviceWindow);
         }
@@ -547,33 +546,52 @@ impl Desktop {
                             ui,
                             Some(workspace),
                             &self.playback,
-                            &self.settings.current,
+                            &self.settings,
                             actions,
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.workspace.is_some() && !self.show_welcome {
-                            let label = tr("Scripts");
-                            let button = ui
-                                .add(Button::selectable(self.scripts_visible, "🔑"))
-                                .on_hover_text(label);
-                            button.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    button.enabled(),
-                                    self.scripts_visible,
-                                    label,
-                                )
-                            });
-                            if button.clicked() {
+                            let mut dock_key = |icon: &str, label: &str, selected| {
+                                let button = ui.add(Button::selectable(selected, icon));
+                                button.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        button.enabled(),
+                                        selected,
+                                        label,
+                                    )
+                                });
+                                button
+                            };
+                            let assistant = tr("Assistant");
+                            if dock_key("💬", assistant, self.assistant_visible())
+                                .on_hover_text(format!(
+                                    "{assistant}  ·  {}",
+                                    self.settings.current.label(ctx, Shortcut::ToggleAssistant)
+                                ))
+                                .clicked()
+                            {
+                                actions.push(Action::ToggleAssistant);
+                            }
+                            let scripts = tr("Scripts");
+                            if dock_key("🔑", scripts, self.scripts_visible)
+                                .on_hover_text(scripts)
+                                .clicked()
+                            {
                                 self.toggle_scripts_dock(ctx);
                             }
                         }
-                        if ui
-                            .add(quiet_button(tr("Devices")))
-                            .on_hover_text(tr("Audio output and MIDI ports"))
-                            .clicked()
-                        {
+                        let ports = tr("Audio output and MIDI ports");
+                        let devices = ui.add(quiet_button(tr("Devices"))).on_hover_text(ports);
+                        devices.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                devices.enabled(),
+                                ports,
+                            )
+                        });
+                        if devices.clicked() {
                             actions.push(Action::DeviceWindow);
                         }
                         if self.workspace.is_some() && !self.show_welcome {
@@ -613,436 +631,177 @@ impl Desktop {
     }
 
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let language = self.settings.preview().language;
-        let translation = self.settings.preview().translation();
-        let tr = |s: &'static str| translation.text(s);
-        let play_ready = self.play_ready();
-        let tap_ready = self.can_tap_tempo() && !egui::Popup::is_any_open(ctx);
-        let detail_docked = self.detail_docked();
-        let click_disabled = self.recording.busy()
-            || self.settings.is_open()
-            || self.modal.is_some()
-            || self.pending_project_save.is_some();
-        let time = ctx.input(|input| input.time);
         self.metronome
             .poll_sounds(ctx, &mut self.settings.current, &mut self.playback);
         let Some(workspace) = &self.workspace else {
             return;
         };
-        let remaining = self.tap_tempo_until - time;
-        let taps = if remaining > 0.0 {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
-            self.tap_tempo.count()
-        } else {
-            0
-        };
-        let playing = self.playback.playing;
         let clock = transport_readouts::Clock::read(workspace, &self.playback);
-        let beat = clock.beat;
-        let stamp = workspace.session.stamp();
-        let overrides = workspace.session.automation_override_count();
-        let writing = self.parameter_recording_pending();
         let collapsed = self.collapsed_app_menu(ctx);
-        let menu_width = if collapsed {
-            38.0 + ctx.style().spacing.item_spacing.x
-        } else {
-            0.0
+        let overrides = workspace.session.automation_override_count();
+        let blocked = self.recording.busy()
+            || self.settings.is_open()
+            || self.modal.is_some()
+            || self.pending_project_save.is_some();
+        let detail_docked = self.detail_docked();
+        let available = ctx.available_rect();
+        let frame = panel(worn_surface(BASE, self.settings.preview().classic), 15, 0);
+        let now = ctx.input(|input| input.time);
+        let remaining = self.tap_tempo_until - now;
+        if remaining > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        }
+        let mut transport = transport_overflow::Bar {
+            app: self,
+            clock,
+            blocked,
+            collapsed,
+            overrides,
+            now,
+            mixer_fits: false,
+            reveal_mixer: false,
         };
-        let spacing = ctx.style().spacing.item_spacing.x;
-        let controls_width = ctx.available_rect().width() - menu_width - 32.0 - spacing;
-        let compact = controls_width < 800.0;
-        let quick_width = if compact && overrides > 0 {
-            64.0 + spacing
-        } else {
-            32.0
-        };
-        let split_primary = controls_width - (quick_width - 32.0) < 570.0;
-        let stacked = controls_width < if overrides > 0 { 2040.0 } else { 1840.0 };
-        let height = if stacked { 86.0 } else { 68.0 };
-        let fits = Self::mixer_fits(detail_docked, ctx.available_rect().height() - height);
-        let mut reveal_mixer = false;
+        let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
+        transport.mixer_fits = Self::mixer_fits(detail_docked, available.height() - fit.height());
         egui::TopBottomPanel::top("transport")
-            .exact_height(height)
-            .frame(panel(
-                worn_surface(BASE, self.settings.preview().classic),
-                15,
-                0,
-            ))
-            .show(ctx, |ui| {
-                let mut controls_rect = ui.available_rect_before_wrap();
-                controls_rect.max.x -= quick_width + ui.spacing().item_spacing.x;
-                let quick_rect = Rect::from_min_max(
-                    pos2(
-                        controls_rect.right() + ui.spacing().item_spacing.x,
-                        controls_rect.top(),
-                    ),
-                    pos2(
-                        ui.max_rect().right(),
-                        controls_rect.top() + if stacked { 42.0 } else { height },
-                    ),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(quick_rect)
-                        .layout(Layout::right_to_left(Align::Center)),
-                    |ui| {
-                        self.transport_overflow(
-                            ui,
-                            actions,
-                            transport_overflow::Fit {
-                                compact,
-                                split_primary,
-                                mixer_fits: fits,
-                                blocked: click_disabled,
-                            },
-                            &mut reveal_mixer,
-                        );
-                        if compact
-                            && overrides > 0
-                            && reenable_automation_button(
-                                ui,
-                                tr("Re-enable automation"),
-                                overrides,
-                                true,
-                                !click_disabled,
-                            )
-                        {
-                            actions.push(Action::ReenableAutomation);
-                        }
-                    },
-                );
-                let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(controls_rect));
-                controls.set_clip_rect(ui.clip_rect().intersect(controls_rect));
-                let ui = &mut controls;
-                let layout = Layout::left_to_right(Align::Center).with_main_wrap(stacked);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if controls_width < 960.0 {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                }
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), if stacked { 42.0 } else { 68.0 }),
-                    layout,
-                    |ui| {
-                        if collapsed {
-                            self.menu_key(ui, actions);
-                        }
-                        let workspace = self.workspace.as_mut().unwrap();
-                        let rewind = ui
-                            .add_sized([38.0, 34.0], quiet_button("|<"))
-                            .on_hover_text(format!(
-                                "{}  ·  {}",
-                                tr("Return to the start"),
-                                self.settings.current.label(ctx, Shortcut::Home)
-                            ));
-                        rewind.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                true,
-                                tr("Return to start"),
-                            )
-                        });
-                        if rewind.clicked() {
-                            actions.push(Action::Seek(0.0));
-                        }
-                        let play = if playing { tr("Pause") } else { tr("Play") };
-                        let button = if playing {
-                            primary_button(play)
-                        } else {
-                            quiet_button(play)
-                        };
-                        let play_button = ui
-                            .add_enabled_ui(
-                                (play_ready && !self.playback.preparing) || playing,
-                                |ui| ui.add_sized([64.0, 34.0], button),
-                            )
-                            .inner
-                            .on_hover_text(format!(
-                                "{}  ·  {}",
-                                if playing {
-                                    tr("Play / Pause")
-                                } else {
-                                    tr("Playback")
-                                },
-                                self.settings.current.label(
-                                    ctx,
-                                    if playing {
-                                        Shortcut::PlayPause
-                                    } else {
-                                        Shortcut::Play
-                                    },
-                                )
-                            ))
-                            .on_disabled_hover_text(tr("Play needs a supported audio arrangement"));
-                        crate::connections::assistant_manual::outline(
-                            ui,
-                            &play_button,
-                            "ui:transport.play",
-                        );
-                        if play_button.clicked() {
-                            actions.push(if playing {
-                                Action::PlayPause
-                            } else {
-                                Action::PlayStop
-                            });
-                        }
-                        let stop_button = ui
-                            .add_sized([52.0, 34.0], quiet_button(tr("Stop")))
-                            .on_hover_text(format!(
-                                "{}  ·  {}",
-                                tr("Stop and rewind"),
-                                self.settings.current.label(ctx, Shortcut::Stop)
-                            ));
-                        crate::connections::assistant_manual::outline(
-                            ui,
-                            &stop_button,
-                            "ui:transport.stop",
-                        );
-                        if stop_button.clicked() {
-                            actions.push(Action::Stop);
-                        }
-                        ui.add_space(6.0);
-                        transport_readouts::position(
-                            ui,
-                            &workspace.song,
-                            &clock,
-                            &mut self.settings.current.transport_show_time,
-                            language,
-                        );
-                        if split_primary {
-                            ui.end_row();
-                        }
-                        if compact {
-                            let active = self.recording.capturing();
-                            let record = ui
-                                .add_sized([28.0, 34.0], quiet_button("●").selected(active))
-                                .on_hover_text(format!(
-                                    "{} · {}",
-                                    tr("Record"),
-                                    self.settings.current.label(ctx, Shortcut::Record)
-                                ));
-                            project_focus(ui, record.clone()).widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::Button,
-                                    record.enabled(),
-                                    active,
-                                    tr("Record"),
-                                )
-                            });
-                            if record.clicked() {
-                                actions.push(Action::Recording(
-                                    crate::record::RecordingAction::Toggle,
-                                ));
-                            }
-                        }
-                        well(ui, |ui| {
-                            ui.label(secondary(tr("Tempo")));
-                            let field = ui.add_enabled_ui(!click_disabled, |ui| {
-                                transport_readouts::tempo(ui, clock.bpm, stamp, language)
-                            });
-                            crate::connections::assistant_manual::outline(
-                                ui,
-                                &field.response,
-                                "ui:transport.tempo",
-                            );
-                            if field.inner.is_some() || self.tempo_recording.in_progress() {
-                                actions.push(Action::TempoGesture(stamp, field.inner));
-                            }
-                            ui.label(secondary("BPM"));
-                        });
-                        if !compact {
-                            let arm = tr("Automation Record");
-                            let armed = self.tempo_recording.armed;
-                            let record = ui
-                                .add_enabled(
-                                    !click_disabled,
-                                    Button::selectable(
-                                        armed,
-                                        if stacked { "AUTO REC" } else { arm },
-                                    ),
-                                )
-                                .on_hover_text(tr("Record automation during playback"));
-                            record.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::Checkbox,
-                                    record.enabled(),
-                                    armed,
-                                    arm,
-                                )
-                            });
-                            if record.clicked() {
-                                actions.push(Action::ToggleTempoRecording);
-                            }
-                            if tap_tempo_button(ui, tap_ready, taps, language) {
-                                actions.push(Action::TapTempo(time));
-                            }
-                        }
-                        self.metronome.show(
-                            ui,
-                            workspace,
-                            &mut self.playback,
-                            &mut self.settings,
-                            click_disabled,
-                            actions,
-                        );
-                        if !compact
-                            && let Some(command) = workspace.arrangement.loop_control(
-                                ui,
-                                &workspace.session,
-                                &workspace.song,
-                                &self.settings.current,
-                                !click_disabled,
-                            )
-                        {
-                            actions.push(Action::PanelCommands(
-                                workspace.session.stamp(),
-                                vec![command],
-                            ));
-                        }
-                        if compact {
-                            if !split_primary {
-                                ui.end_row();
-                                self.playback.dsp_meter(ui, language);
-                            }
-                            return;
-                        }
-                        if stacked {
-                            ui.end_row();
-                        }
-                        if overrides > 0
-                            && reenable_automation_button(
-                                ui,
-                                tr("Re-enable automation"),
-                                overrides,
-                                false,
-                                !click_disabled,
-                            )
-                        {
-                            actions.push(Action::ReenableAutomation);
-                        }
-                        well(ui, |ui| {
-                            ui.label(secondary(tr("Beat")));
-                            if let Some(beat) =
-                                mixer::number(ui, beat + 1.0, 1.0..=1.0e9, 0.1, 2, "Playhead beat")
-                            {
-                                actions.push(Action::Seek(beat - 1.0));
-                            }
-                        });
-                        well(ui, |ui| {
-                            ui.label(secondary(tr("Time signature")));
-                            let field = ui.add_enabled_ui(!click_disabled, |ui| {
-                                transport_readouts::meter(
-                                    ui,
-                                    clock.meter,
-                                    stamp,
-                                    clock.meter_locked,
-                                    language,
-                                )
-                            });
-                            crate::connections::assistant_manual::outline(
-                                ui,
-                                &field.response,
-                                "ui:transport.time-signature",
-                            );
-                            if let Some(command) = field.inner {
-                                actions.push(Action::PanelCommands(stamp, vec![command]));
-                            }
-                        });
-                        project_key::show(
-                            ui,
-                            &workspace.session,
-                            language,
-                            click_disabled,
-                            actions,
-                        );
-                        self.playback.dsp_meter(ui, language);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let mut inspector_visible = self.show_inspector && !self.clip_maximized;
-                            if ui
-                                .toggle_value(&mut inspector_visible, tr("Inspector"))
-                                .changed()
-                            {
-                                self.show_inspector = inspector_visible;
-                                self.clip_maximized = false;
-                                ctx.request_repaint();
-                            }
-                            let mut mixer_visible =
-                                self.show_mixer && (self.detached || !self.clip_maximized && fits);
-                            let mixer = ui.toggle_value(&mut mixer_visible, tr("Mixer"));
-                            crate::connections::assistant_manual::outline(ui, &mixer, "ui:mixer");
-                            if mixer.changed() {
-                                self.show_mixer = mixer_visible;
-                                if !self.detached && mixer_visible {
-                                    self.clip_maximized = false;
-                                    reveal_mixer = !fits;
-                                }
-                                ctx.request_repaint();
-                            }
-                            let automation = ui
-                                .selectable_label(
-                                    workspace.arrangement.automation_mode,
-                                    tr("Automation"),
-                                )
-                                .on_hover_text(format!(
-                                    "{}  ·  {}",
-                                    tr("Toggle automation mode"),
-                                    self.settings.current.label(ctx, Shortcut::AutomationMode)
-                                ));
-                            automation.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::Checkbox,
-                                    true,
-                                    workspace.arrangement.automation_mode,
-                                    tr("Automation"),
-                                )
-                            });
-                            crate::connections::assistant_manual::outline(
-                                ui,
-                                &automation,
-                                "ui:transport.automation",
-                            );
-                            if automation.clicked() {
-                                actions.push(Action::ToggleAutomationMode);
-                            }
-                            if ui
-                                .add_enabled(
-                                    !writing && workspace.session.can_redo(),
-                                    quiet_button(tr("Redo")),
-                                )
-                                .on_hover_text(format!(
-                                    "{}  ·  {}",
-                                    tr("Redo"),
-                                    self.settings.current.label(ctx, Shortcut::Redo)
-                                ))
-                                .clicked()
-                            {
-                                actions.push(Action::Redo);
-                            }
-                            if ui
-                                .add_enabled(
-                                    writing || workspace.session.can_undo(),
-                                    quiet_button(tr("Undo")),
-                                )
-                                .on_hover_text(format!(
-                                    "{}  ·  {}",
-                                    tr("Undo"),
-                                    self.settings.current.label(ctx, Shortcut::Undo)
-                                ))
-                                .clicked()
-                            {
-                                actions.push(Action::Undo);
-                            }
-                        });
-                    },
-                );
-            });
-        if reveal_mixer {
+            .exact_height(fit.height())
+            .frame(frame)
+            .show(ctx, |ui| transport.show(ui, fit, actions));
+        if transport.reveal_mixer {
             self.close_detail_dock(ctx);
         }
     }
 
+    fn transport_primary(
+        &self,
+        ui: &mut Ui,
+        clock: &transport_readouts::Clock,
+        show_time: &mut bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let ctx = &ui.ctx().clone();
+        let language = self.settings.preview().ui_language();
+        let translation = self.settings.preview().translation();
+        let tr = |s: &'static str| translation.text(s);
+        let playing = self.playback.playing;
+        let play_ready = ui.is_visible() && self.play_ready();
+        let workspace = self.workspace.as_ref().unwrap();
+        let rewind = ui
+            .add_sized([38.0, 34.0], quiet_button("|<"))
+            .on_hover_text(format!(
+                "{}  ·  {}",
+                tr("Return to the start"),
+                self.settings.current.label(ctx, Shortcut::Home)
+            ));
+        rewind.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr("Return to start"))
+        });
+        if rewind.clicked() {
+            actions.push(Action::Seek(0.0));
+        }
+        let play = if playing { tr("Pause") } else { tr("Play") };
+        let button = if playing {
+            primary_button(play)
+        } else {
+            quiet_button(play)
+        };
+        let play_button = ui
+            .add_enabled_ui((play_ready && !self.playback.preparing) || playing, |ui| {
+                ui.add_sized([64.0, 34.0], button)
+            })
+            .inner
+            .on_hover_text(format!(
+                "{}  ·  {}",
+                if playing {
+                    tr("Play / Pause")
+                } else {
+                    tr("Playback")
+                },
+                self.settings.current.label(
+                    ctx,
+                    if playing {
+                        Shortcut::PlayPause
+                    } else {
+                        Shortcut::Play
+                    },
+                )
+            ))
+            .on_disabled_hover_text(tr("Play needs a supported audio arrangement"));
+        crate::connections::assistant_manual::outline(ui, &play_button, "ui:transport.play");
+        if play_button.clicked() {
+            actions.push(if playing {
+                Action::PlayPause
+            } else {
+                Action::PlayStop
+            });
+        }
+        let stop_button = ui
+            .add_sized([52.0, 34.0], quiet_button(tr("Stop")))
+            .on_hover_text(format!(
+                "{}  ·  {}",
+                tr("Stop and rewind"),
+                self.settings.current.label(ctx, Shortcut::Stop)
+            ));
+        crate::connections::assistant_manual::outline(ui, &stop_button, "ui:transport.stop");
+        if stop_button.clicked() {
+            actions.push(Action::Stop);
+        }
+        ui.add_space(6.0);
+        transport_readouts::position(ui, &workspace.song, clock, show_time, language);
+    }
+
+    fn transport_secondary(
+        &self,
+        ui: &mut Ui,
+        clock: &transport_readouts::Clock,
+        click_disabled: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let ctx = &ui.ctx().clone();
+        let language = self.settings.preview().ui_language();
+        let translation = self.settings.preview().translation();
+        let tr = |s: &'static str| translation.text(s);
+        let workspace = self.workspace.as_ref().unwrap();
+        let stamp = workspace.session.stamp();
+        let active = self.recording.capturing();
+        let record = ui
+            .add_sized([28.0, 34.0], quiet_button("●").selected(active))
+            .on_hover_text(format!(
+                "{} · {}",
+                tr("Record"),
+                self.settings.current.label(ctx, Shortcut::Record)
+            ));
+        project_focus(ui, record.clone()).widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                record.enabled(),
+                active,
+                tr("Record"),
+            )
+        });
+        if record.clicked() {
+            actions.push(Action::Recording(crate::record::RecordingAction::Toggle));
+        }
+        well(ui, |ui| {
+            ui.label(secondary(tr("Tempo")));
+            let field = ui.add_enabled_ui(!click_disabled, |ui| {
+                transport_readouts::tempo(ui, clock.bpm, stamp, language)
+            });
+            crate::connections::assistant_manual::outline(
+                ui,
+                &field.response,
+                "ui:transport.tempo",
+            );
+            if field.inner.is_some() || self.tempo_recording.in_progress() {
+                actions.push(Action::TempoGesture(stamp, field.inner));
+            }
+            ui.label(secondary("BPM"));
+        });
+    }
+
     fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.browser.prepare_locate_menu(ctx);
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let session_can_start =
@@ -1334,6 +1093,7 @@ impl Desktop {
                     self.settings.preview().dock_placement.track_headers;
                 workspace.arrangement.show_time = self.settings.current.transport_show_time;
                 workspace.arrangement.freeze_availability = freeze_availability;
+                let session_recording = self.recording.session_clips(&workspace.session);
                 let input = workspace.arrangement.show(
                     ui,
                     &workspace.session,
@@ -1343,6 +1103,7 @@ impl Desktop {
                         beat: self.playback.beat,
                         playing: self.playback.playing,
                         recording: &self.live_midi_takes,
+                        session_recording: &session_recording,
                     },
                     track_menu,
                     &mixer::CueOutput::read(&self.playback),
@@ -1490,7 +1251,7 @@ impl Desktop {
                             articulation: &mut self.articulation,
                             actions,
                             freeze,
-                            language: self.settings.preview().language,
+                            language: self.settings.preview().ui_language(),
                             can_edit,
                             input_layout: self
                                 .recording
@@ -1509,7 +1270,10 @@ impl Desktop {
                     ui,
                     area,
                     width,
-                    self.settings.preview().language.text("Reset browser width"),
+                    self.settings
+                        .preview()
+                        .ui_language()
+                        .text("Reset browser width"),
                 );
                 commands
             })
@@ -1580,9 +1344,10 @@ impl Desktop {
         if !self.devices_detail_visible {
             self.read_clip_presses(ctx);
         }
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let text_tabs = self.settings.preview().detail_tab_text;
-        let tr = |s: &'static str| language.text(s);
+        let translation = self.settings.preview().translation();
+        let tr = |s: &'static str| translation.text(s);
         let can_toggle = self.can_toggle_clip_maximized(ctx);
         let show_toggle = self.can_maximize_clip();
         let maximized = self.clip_maximized;
@@ -1680,7 +1445,7 @@ impl Desktop {
                         .push_id("detail-tabs", |ui| {
                             tab.show(
                                 ui,
-                                language,
+                                &translation,
                                 text_tabs && width >= 250.0,
                                 midi && !live_midi,
                                 clip_available,
@@ -1893,7 +1658,13 @@ impl Desktop {
             return;
         }
         self.read_clip_presses(ctx);
-        let clip_panel_side = self.settings.preview().dock_placement.clip_panel;
+        let preview = self.settings.preview();
+        let clip_panel_side = preview.dock_placement.clip_panel;
+        let mut show_devices = preview.detached_clip_show_devices;
+        let language = preview.ui_language();
+        let translation = preview.translation();
+        let can_toggle_devices = !self.settings.is_open();
+        let device_blocked = self.device_editing_blocked() || self.pending_project_save.is_some();
         let shortcuts = self
             .detached_keys_available()
             .then_some(&self.settings.current);
@@ -1918,6 +1689,7 @@ impl Desktop {
                 .arrangement
                 .additional_midi_selections(&workspace.session, &workspace.song),
         );
+        let selected_track = workspace.selected_track();
         let commands = workspace.editor.detached(
             ctx,
             &workspace.session,
@@ -1937,6 +1709,22 @@ impl Desktop {
                 ),
                 arrangement: Some(&mut workspace.arrangement),
             },
+            crate::editor::DetachedDevices {
+                shown: &mut show_devices,
+                label: translation.text("Devices"),
+                can_toggle: can_toggle_devices,
+            },
+            |ui, clip_track, commands| {
+                ui.add_enabled_ui(!device_blocked, |ui| {
+                    self.device_editor.show_clip_chain(
+                        ui,
+                        &workspace.session,
+                        clip_track.or(selected_track),
+                        language,
+                        commands,
+                    );
+                });
+            },
             |ctx, editor, before_contents| {
                 if before_contents {
                     detached_keys::transport(ctx, shortcuts, true, &mut window_actions);
@@ -1948,8 +1736,8 @@ impl Desktop {
                 }
             },
         );
-        if !workspace.editor.is_floating() && self.editor_visible {
-            self.devices_detail_visible = false;
+        if can_toggle_devices {
+            self.settings.current.detached_clip_show_devices = show_devices;
         }
         self.settings.current.clip_grid = workspace.editor.grid_settings;
         self.settings.current.clip_panel = workspace.editor.clip_panel;
@@ -1961,7 +1749,9 @@ impl Desktop {
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
-        actions.extend(window_actions);
+        if workspace.editor.is_floating() {
+            actions.extend(window_actions);
+        }
     }
 
     fn mixer_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -2201,7 +1991,7 @@ impl Desktop {
         self.device_editor.show_window(
             ctx,
             &workspace.session,
-            self.settings.preview().language,
+            self.settings.preview().ui_language(),
             blocked,
             &mut commands,
             |ctx, before_contents| {
@@ -2220,7 +2010,7 @@ impl Desktop {
 
     fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let blocked = self.device_editing_blocked();
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let workspace = self
@@ -2254,7 +2044,7 @@ impl Desktop {
                 });
                 ui.separator();
                 if self.inspector == Inspector::Devices {
-                    if self.devices_detail_visible {
+                    if workspace.editor.is_floating() || self.devices_detail_visible {
                         ui.label(secondary(tr("Devices are open in the detail panel.")));
                         return;
                     }
@@ -2284,7 +2074,7 @@ impl Desktop {
                                     workspace,
                                     actions,
                                     &self.settings.current,
-                                    language,
+                                    &translation,
                                 );
                                 if let Some(track) = workspace.selected_track() {
                                     ui.add_enabled_ui(
@@ -2350,7 +2140,7 @@ impl Desktop {
     }
 
     fn footer(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         egui::TopBottomPanel::bottom("status")
@@ -2421,8 +2211,8 @@ impl Desktop {
                         && n.error
                     {
                         (n.message.clone(), DANGER)
-                    } else if let Some(error) = &self.playback.error {
-                        (error.clone(), DANGER)
+                    } else if let Some(error) = self.playback.status_error() {
+                        (error.to_owned(), DANGER)
                     } else if unsupported {
                         (tr("Playback unavailable for this project").into(), WARNING)
                     } else if self.playback.preparing {
@@ -2743,7 +2533,7 @@ impl Desktop {
                     self.recording
                         .show_input_setup(ui, self.playback.asio_input(), draft, actions)
                 }
-                ConnectionPage::Gamepads => self.playback.show_gamepads(ui, draft.language),
+                ConnectionPage::Gamepads => self.playback.show_gamepads(ui, draft.ui_language()),
                 ConnectionPage::Remote => {
                     if let Some(action) = self.remote.show(ui, session) {
                         actions.push(Action::Remote(action));
@@ -2751,12 +2541,12 @@ impl Desktop {
                 }
                 ConnectionPage::Mcp => {
                     self.mcp
-                        .show(ui, session.is_some(), draft.language, actions)
+                        .show(ui, session.is_some(), draft.ui_language(), actions)
                 }
             },
         );
-        if self.settings.take_translation_restart() {
-            actions.push(Action::Transition(Transition::RestartForLanguage));
+        if let Some(settings) = self.settings.take_settings_restart() {
+            actions.push(Action::Transition(Transition::RestartSettings(settings)));
         }
     }
 
@@ -2765,7 +2555,7 @@ impl Desktop {
         if !visible {
             return;
         }
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         egui::Window::new("Local MCP")
             .open(&mut visible)
             .default_width(445.0)
@@ -2798,7 +2588,7 @@ impl Desktop {
     }
 
     fn quit_dialog(&self, ctx: &Context, now: Instant, saving: bool) -> Option<QuitChoice> {
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let age = self.dirty_since.map_or(0, |since| {
@@ -2956,14 +2746,14 @@ impl Desktop {
         if self.pending_project_save.as_ref().is_some_and(|save| {
             matches!(
                 save.transition,
-                Some(Transition::Quit | Transition::RestartForLanguage)
+                Some(Transition::Quit | Transition::RestartSettings(_))
             ) && matches!(save.destination, crate::SaveDestination::WorkingCopy)
         }) {
             self.quit_dialog(ctx, now, true);
             return;
         }
         if let Some(save) = &mut self.pending_project_save {
-            let language = self.settings.preview().language;
+            let translation = self.settings.preview().translation();
             let result = egui::Modal::new("saving-project".into()).show(ctx, |ui| {
                 ui.spinner();
                 let label = if save.cancelled {
@@ -2971,8 +2761,8 @@ impl Desktop {
                 } else {
                     "Waiting for plug-in settings before saving…"
                 };
-                ui.label(language.text(label));
-                ui.add_enabled(!save.cancelled, quiet_button(language.text("Cancel")))
+                ui.label(translation.text(label));
+                ui.add_enabled(!save.cancelled, quiet_button(translation.text("Cancel")))
                     .clicked()
             });
             if result.inner || result.should_close() {
@@ -2985,7 +2775,7 @@ impl Desktop {
             self.show_freeze_progress(ctx, actions);
             return;
         };
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         match modal {
@@ -3043,8 +2833,8 @@ impl Desktop {
                 }
             }
             Modal::Export(mut form) => {
-                let result =
-                    egui::Modal::new("export-audio".into()).show(ctx, |ui| form.show(ui, language));
+                let result = egui::Modal::new("export-audio".into())
+                    .show(ctx, |ui| form.show(ui, &translation));
                 match result.inner {
                     Some(true) => match self.begin_export(&form.draft, ctx, None) {
                         Ok(true) => self.export_form = Some(form),
@@ -3114,7 +2904,7 @@ impl Desktop {
                     None => self.modal = Some(Modal::ExportBeforeTransition(transition)),
                 }
             }
-            Modal::Changes(transition @ (Transition::Quit | Transition::RestartForLanguage)) => {
+            Modal::Changes(transition @ (Transition::Quit | Transition::RestartSettings(_))) => {
                 match self.quit_dialog(ctx, now, false) {
                     Some(QuitChoice::Save) => {
                         self.save_project(ctx, Some(transition));
@@ -3424,9 +3214,9 @@ fn inspect_selection(
     workspace: &Workspace,
     actions: &mut Vec<Action>,
     prefs: &Preferences,
-    language: Language,
+    translation: &Translation,
 ) {
-    let tr = |s: &'static str| language.text(s);
+    let tr = |s: &'static str| translation.text(s);
     let Some(selection) = workspace.arrangement.selection else {
         ui.label(secondary(tr("Select a track or clip in the arrangement.")));
         return;
@@ -3572,10 +3362,17 @@ fn reenable_automation_button(
     response.clicked()
 }
 
-fn tap_tempo_button(ui: &mut Ui, enabled: bool, taps: usize, language: Language) -> bool {
+fn tap_tempo_button(
+    ui: &mut Ui,
+    enabled: bool,
+    taps: usize,
+    translation: &crate::settings::Translation,
+    menu_item: bool,
+) -> bool {
     let dots_id = ui.id().with("tap-dots");
     let dots = egui::Atom::custom(dots_id, vec2(22.0, 4.0));
-    let button = Button::new((dots, secondary("TAP"))).min_size(vec2(0.0, 28.0));
+    let caption = translation.text(if menu_item { "Tap tempo" } else { "TAP" });
+    let button = Button::new((dots, secondary(caption))).min_size(vec2(0.0, 28.0));
     let drawn = ui.add_enabled_ui(enabled, |ui| button.atom_ui(ui)).inner;
     if let Some(rect) = drawn.rect(dots_id) {
         let lit = taps.checked_sub(1).map_or(0, |count| count % 4 + 1);
@@ -3589,12 +3386,12 @@ fn tap_tempo_button(ui: &mut Ui, enabled: bool, taps: usize, language: Language)
         }
     }
     let response = project_focus(ui, drawn.response)
-        .on_hover_text(language.text("Tap the beat to set the tempo"));
+        .on_hover_text(translation.text("Tap the beat to set the tempo"));
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             enabled,
-            language.text("Tap tempo"),
+            translation.text("Tap tempo"),
         )
     });
 

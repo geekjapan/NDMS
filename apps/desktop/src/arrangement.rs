@@ -59,6 +59,7 @@ pub(crate) struct ArrangementTransport<'a> {
     pub(crate) beat: f64,
     pub(crate) playing: bool,
     pub(crate) recording: &'a [MidiTake],
+    pub(crate) session_recording: &'a [crate::record::SessionClipPreview],
 }
 
 impl From<(f64, bool)> for ArrangementTransport<'_> {
@@ -67,6 +68,7 @@ impl From<(f64, bool)> for ArrangementTransport<'_> {
             beat,
             playing,
             recording: &[],
+            session_recording: &[],
         }
     }
 }
@@ -964,6 +966,7 @@ impl Arrangement {
             beat: position,
             playing,
             recording,
+            session_recording,
         } = transport.into();
         let links = GroupLinks::read(session);
         let show_cue = cue_output
@@ -1542,6 +1545,28 @@ impl Arrangement {
                         let color = track_color(track.color);
                         painter.rect_filled(rect, 2.0, color.gamma_multiply(0.24));
                         take.paint_miniature(&painter, rect, color, |beat| scale.x(beat));
+                    }
+                    if let Some(index) = session.track_index(track.id) {
+                        let slots = crate::song::array(
+                            &session.document().manifest()["tracks"][index]["sessionSlots"],
+                        );
+                        for clip in session_recording
+                            .iter()
+                            .filter(|clip| clip.track == track.id)
+                        {
+                            if let Some(slot) = slots.iter().find(|slot| {
+                                slot["scene"].as_u64().unwrap_or_default() == clip.scene as u64
+                            }) {
+                                paint_session_recording(
+                                    &painter,
+                                    lane,
+                                    scale,
+                                    track.color,
+                                    slot,
+                                    clip.span,
+                                );
+                            }
+                        }
                     }
                 }
             },
@@ -3234,6 +3259,69 @@ fn move_targets(
             }
         })
         .collect()
+}
+
+fn paint_session_recording(
+    painter: &egui::Painter,
+    lane: Rect,
+    scale: Scale<'_>,
+    color: usize,
+    slot: &serde_json::Value,
+    mut span: ndms_recording::SessionSpan,
+) {
+    let length = slot["lengthBeats"].as_f64().unwrap_or(4.0);
+    let looping = slot["loop"].as_bool().unwrap_or(true);
+    if !looping {
+        span.end_beat = span.end_beat.min(span.start_beat + length - span.phase);
+    }
+    let start = span.start_beat.max(scale.beat(lane.left()));
+    let end = span.end_beat.min(scale.beat(lane.right()));
+    if end <= start {
+        return;
+    }
+    span.phase += start - span.start_beat;
+    span.start_beat = start;
+    span.end_beat = end;
+    let clip = crate::song::Clip::session_slot(slot);
+    let ink = track_color(color);
+    let paint_piece = |start, end| {
+        let rect = clip_rect(scale.x(start), scale.x(end), lane.top(), lane.height());
+        let painter = painter.with_clip_rect(rect.intersect(lane));
+        painter.rect_filled(rect, 2.0, mix(themed(CANVAS), ink, 0.65));
+        painter.text(
+            rect.left_top() + vec2(4.0, 2.0),
+            Align2::LEFT_TOP,
+            &clip.title,
+            readable(10.0),
+            themed(INK),
+        );
+        rect
+    };
+    if slot["audio"].is_object() {
+        if let Ok(starts) = ndms_recording::repetitions(span, length, looping) {
+            for at in starts {
+                paint_piece(at.max(start), (at + length).min(end));
+            }
+        }
+    } else {
+        let rect = paint_piece(start, end);
+        let area = waveform_rect(rect).intersect(lane);
+        if area.is_positive()
+            && let Ok(midi) = ndms_recording::unroll_midi(slot, span, length, looping)
+        {
+            let painter = painter.with_clip_rect(area);
+            for note in crate::song::array(&midi["notes"]) {
+                let at = start + note["start"].as_f64().unwrap_or_default();
+                let length = note["length"].as_f64().unwrap_or_default();
+                let pitch = note["pitch"].as_f64().unwrap_or(60.0) as f32;
+                let y = area.bottom() - pitch.clamp(0.0, 127.0) / 127.0 * area.height();
+                painter.line_segment(
+                    [pos2(scale.x(at), y), pos2(scale.x(at + length), y)],
+                    Stroke::new(1.5, themed(INK)),
+                );
+            }
+        }
+    }
 }
 
 fn clip_rect(left: f32, right: f32, top: f32, height: f32) -> Rect {

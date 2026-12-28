@@ -55,7 +55,11 @@ impl Playback {
                         && consent.id == binding.id
                         && same_binary(consent.binary.as_ref(), binding.binary.as_ref())
                 })?;
-                let (_, _, device) = resolve_consent(session, consent)?;
+                let super::HostedTarget::Insert { effect: device, .. } =
+                    resolve_consent(session, consent)?
+                else {
+                    return None;
+                };
                 if device["bypassed"] == true
                     || device["state"].as_str() != binding.state.as_deref()
                 {
@@ -90,6 +94,7 @@ pub(super) fn approved_parameters(
     let effect = match binding.owner {
         HostedOwner::Track { device, .. } => HostedEffect::Track(device),
         HostedOwner::Master(_) => HostedEffect::Master(slot),
+        HostedOwner::Rack { .. } => return None,
     };
     ApprovedHostedAutomation::new(
         effect,
@@ -217,38 +222,7 @@ impl Playback {
         }
         let owner = HostedOwner::Master(slot);
         if !enabled {
-            let Some(index) = self
-                .hosted_permissions
-                .iter()
-                .position(|consent| consent.owner == owner)
-            else {
-                return Ok(false);
-            };
-            self.hosted_permissions.remove(index);
-            self.hosted_loads.revoke(owner);
-            if self.output.is_none() && self.pending.is_none() {
-                return Ok(false);
-            }
-
-            // An unchanged project stamp cannot supersede a live graph or an already queued attach.
-            let route = match (&self.output, &self.pending) {
-                (
-                    None,
-                    Some(super::GraphRequest {
-                        destination: super::GraphDestination::Open { route, .. },
-                        ..
-                    }),
-                ) => route.clone(),
-                _ => self.route.clone(),
-            };
-            if let Ok(tempo) = session.playback_tempo() {
-                self.pause(&tempo);
-            }
-            let mapped_output = self.mapped_output.take();
-            self.release_output();
-            self.mapped_output = mapped_output;
-            self.route = route;
-            return Ok(true);
+            return Ok(self.revoke_hosted_owner(session, owner));
         }
         let binary = binary.ok_or("This master effect needs approval for its exact binary.")?;
         if plugin.binary_format() != binary.as_ref().map(ndms_plugins::ApprovedBinary::format) {
@@ -266,6 +240,49 @@ impl Playback {
             },
         )
         .map(|()| false)
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(super) fn revoke_hosted_owner(
+        &mut self,
+        session: &ProjectSession,
+        owner: HostedOwner,
+    ) -> bool {
+        let Some(index) = self
+            .hosted_permissions
+            .iter()
+            .position(|consent| consent.owner == owner)
+        else {
+            return false;
+        };
+        self.hosted_permissions.remove(index);
+        self.hosted_loads.revoke(owner);
+        if self.output.is_none() && self.pending.is_none() {
+            return false;
+        }
+
+        // An unchanged project stamp cannot supersede a live graph or an already queued attach.
+        let route = match (&self.output, &self.pending) {
+            (
+                None,
+                Some(super::GraphRequest {
+                    destination: super::GraphDestination::Open { route, .. },
+                    ..
+                }),
+            ) => route.clone(),
+            _ => self.route.clone(),
+        };
+        if let Ok(tempo) = session.playback_tempo() {
+            self.pause(&tempo);
+        }
+        let mapped_output = self.mapped_output.take();
+        self.release_output();
+        self.mapped_output = mapped_output;
+        self.route = route;
+        true
     }
 }
 

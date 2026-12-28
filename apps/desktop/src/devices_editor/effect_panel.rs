@@ -14,6 +14,7 @@ mod auto_shift;
 mod beat_repeat;
 mod chamber;
 mod color;
+mod compact;
 mod compressor;
 mod crush;
 mod delay;
@@ -37,6 +38,16 @@ mod valve;
 mod vintage;
 mod vocoder;
 
+pub(super) use compact::view as compact_view;
+
+pub(super) fn supports_compact(kind: i32) -> bool {
+    u32::try_from(kind).ok().and_then(compact::layout).is_some()
+}
+
+pub(super) fn is_compact(card: Card<'_>, modular_small: Option<bool>) -> bool {
+    compact_view(card).is_some_and(|(_, small)| modular_small.unwrap_or(small))
+}
+
 pub(crate) type PrepareWave = Box<dyn FnOnce() -> Option<ndms_media::Audio> + Send>;
 
 pub(crate) enum Request {
@@ -48,17 +59,12 @@ pub(crate) enum Request {
     LoadGrain(std::path::PathBuf),
 }
 
-pub(super) fn show(
-    ui: &mut Ui,
-    card: Card<'_>,
-    session: &ndms_session::ProjectSession,
-    params: &[Parameter],
-    commands: &mut Vec<Command>,
-    live: Option<(f64, &EffectObserver)>,
-    modular_small: Option<bool>,
-) -> Option<Request> {
-    let kind = kind(card).and_then(|code| u32::try_from(code).ok())?;
-    let draw: fn(&mut Ui, &mut Panel<'_>) = match kind {
+pub(super) fn has_panel(kind: i32) -> bool {
+    u32::try_from(kind).ok().and_then(renderer).is_some()
+}
+
+fn renderer(kind: u32) -> Option<fn(&mut Ui, &mut Panel<'_>)> {
+    Some(match kind {
         0 | 13 => equalizer::show,
         1 => compressor::show,
         2 => reverb::show,
@@ -86,7 +92,20 @@ pub(super) fn show(
         29 => fusion::show,
         30 => shifter::show,
         _ => return None,
-    };
+    })
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    card: Card<'_>,
+    session: &ndms_session::ProjectSession,
+    params: &[Parameter],
+    commands: &mut Vec<Command>,
+    live: Option<(f64, &EffectObserver)>,
+    modular_small: Option<bool>,
+) -> Option<Request> {
+    let kind = kind(card).and_then(|code| u32::try_from(code).ok())?;
+    let draw = renderer(kind)?;
     let info = ndms_effects::builtin_parameters(kind)?;
     let mut samples = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
     let (rate, count) = live.map_or((48_000.0, 0), |(rate, observer)| {
@@ -107,15 +126,22 @@ pub(super) fn show(
         observer: live.map(|(_, observer)| observer),
         lfo: live.and_then(|(_, observer)| observer.lfo_readback()),
     };
+    let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
         let response = ui
             .scope(|ui| {
                 if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
+                } else if let Some(draw) = compact::layout(kind).filter(|_| compact) {
+                    ui.push_id("compact", |ui| {
+                        ui.set_max_width(ui.available_width().min(260.0));
+                        let controls = compact::Controls::new(&panel);
+                        draw(ui, &mut panel, &controls);
+                    });
                 } else {
                     draw(ui, &mut panel);
                 }
-                live_actions(ui, kind, &mut panel);
+                live_actions(ui, kind, &mut panel, compact);
             })
             .response;
         if live.is_some() && ui.is_rect_visible(response.rect) {
@@ -126,7 +152,7 @@ pub(super) fn show(
     panel.request
 }
 
-fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>) {
+fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
     let descriptions = ndms_effects::builtin_actions(kind);
     if panel.observer.is_none()
         || panel.card.value["bypassed"] == true
@@ -137,7 +163,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>) {
     }
     ui.horizontal_wrapped(|ui| {
         for (id, description) in descriptions.iter().enumerate() {
-            if description.is_empty() {
+            if description.is_empty() || (compact && (kind, id) == (11, 1)) {
                 continue;
             }
             if (kind, id) == (10, 1) {

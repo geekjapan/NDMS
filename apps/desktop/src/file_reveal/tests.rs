@@ -407,3 +407,22 @@ fn clip_menu_does_not_offer_missing_escaping_or_staged_files_in_an_unsaved_proje
         assert!(action.is_none());
     }
 }
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn f1839_folder_command_passes_one_existing_canonical_literal_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Presets - $(literal) ' data");
+    fs::create_dir(&folder).unwrap();
+    let open = command_for(&folder, true).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(open.get_program(), "/usr/bin/open");
+    #[cfg(target_os = "linux")]
+    assert_eq!(open.get_program(), "xdg-open");
+    assert_eq!(open.get_args().collect::<Vec<_>>(), [folder.as_os_str()]);
+    let link = root.join("alias");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    assert!(command_for(&link, true).is_err());
+    assert!(command_for(&root.join("missing"), true).is_err());
+}

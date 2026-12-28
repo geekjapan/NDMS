@@ -2,13 +2,14 @@
 
 use ndms_effects::ProcessContext;
 use ndms_racks::{
-    HostedEffect, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, RackHosts,
+    HostedEffect, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, RackKind,
+    RackState,
 };
 use serde_json::Value;
 
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     Effect(HostedEffectAddress),
     Instrument(HostedInstrumentAddress),
@@ -19,40 +20,65 @@ impl Target {
         matches!(self, Self::Instrument(_))
     }
 
-    fn owns_lane(self, owner: EffectId, lane: &Value) -> bool {
-        let (drum, chain, slot) = match self {
-            Self::Effect(address) => (address.drum, address.chain, Some(address.slot)),
-            Self::Instrument(address) => (address.drum, address.chain, None),
-        };
+    fn from_lane(lane: &Value) -> Option<(Option<usize>, Self)> {
+        if lane["target"].as_i64() != Some(3) {
+            return None;
+        }
         // Authored lanes have a single chain index.
-        drum.is_none()
-            && lane["target"].as_i64() == Some(3)
-            && lane_index(&lane["deviceIndex"]) == Some(owner.slot.map_or(-1, |slot| slot as i64))
-            && lane["chain"].as_u64() == Some(chain as u64)
-            && lane_index(&lane["slot"]) == Some(slot.map_or(-1, |slot| slot as i64))
+        let chain = usize::try_from(lane["chain"].as_u64()?).ok()?;
+        let target = match lane_index(&lane["slot"])? {
+            Some(slot) => Self::Effect(HostedEffectAddress {
+                drum: None,
+                chain,
+                slot,
+            }),
+            None => Self::Instrument(HostedInstrumentAddress { drum: None, chain }),
+        };
+        Some((lane_index(&lane["deviceIndex"])?, target))
+    }
+
+    fn is_hosted_leaf(self, rack: &RackState) -> bool {
+        match self {
+            Self::Effect(address) => rack
+                .chains
+                .get(address.chain)
+                .and_then(|chain| chain.effects.get(address.slot))
+                .is_some_and(ndms_racks::Child::is_hosted_effect),
+            Self::Instrument(address) if rack.kind != RackKind::Audio => {
+                rack.chains.get(address.chain).is_some_and(|chain| {
+                    chain.instrument.kind == -1 && !chain.instrument.plugin_id.is_empty()
+                })
+            }
+            Self::Instrument(_) => false,
+        }
     }
 }
 
-fn lane_index(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| value.is_null().then_some(-1))
+fn lane_index(value: &Value) -> Option<Option<usize>> {
+    match value.as_i64() {
+        Some(-1) => Some(None),
+        Some(index) => usize::try_from(index).ok().map(Some),
+        None if value.is_null() => Some(None),
+        None => None,
+    }
 }
 
 pub(super) fn bind_realtime(
     inserts: &mut HostedInserts,
     document: &ProjectDocument,
-    rate: f64,
     clock: &Arc<HostedClock>,
     binding: Binding,
     target: Target,
     host: Host,
+    identity: Option<Arc<()>>,
 ) -> Result<(), HostedInsertError> {
     let owner = binding.insert;
     let row = owner_row(document.manifest(), owner.node);
-    if binding.rate != rate {
+    if binding.rate != clock.rate {
         return Err(HostedInsertError::SampleRate {
             insert: owner,
             actual: binding.rate,
-            expected: rate,
+            expected: clock.rate,
         });
     }
     let is_rack = match owner.slot {
@@ -72,32 +98,13 @@ pub(super) fn bind_realtime(
     }
 
     let info = host.info().ok_or(HostedInsertError::NotReady)?;
-    let lanes = row["automation"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|lane| {
-            target.owns_lane(owner, lane) && lane["suppressRead"].as_bool() != Some(true)
-        })
-        .map(|lane| {
-            let mut lane = lane.clone();
-            for key in ["deviceIndex", "chain", "slot"] {
-                lane[key] = Value::Null;
-            }
-            lane
-        })
-        .collect::<Vec<_>>();
-    let automation = automation::AutomationLanes::bind(
-        &serde_json::json!({"automation": lanes}),
-        None,
-        info,
-        &clock.tempo,
-    )
-    .ok_or(HostedInsertError::UnsupportedRouting(owner))?;
+    let automation = bind_automation(row, owner, target, info, &clock.tempo)?;
     let identifier = binding.plugin.to_string();
     let rack = inserts.racks.entry(owner).or_default();
+    let mut processor = HostedProcessor::new(host, binding.latency, clock.clone(), automation)?;
+    processor.identity = identity;
     let plugin = Box::new(RackPlugin {
-        processor: HostedProcessor::new(host, binding.latency, clock.clone(), automation)?,
+        processor: Box::new(processor),
         identifier,
         error: None,
     });
@@ -120,33 +127,124 @@ pub(super) fn bind_realtime(
     Ok(())
 }
 
+fn bind_automation(
+    row: &Value,
+    owner: EffectId,
+    target: Target,
+    info: &PluginInfo,
+    tempo: &TempoMap,
+) -> Result<automation::AutomationLanes, HostedInsertError> {
+    let lanes = row["automation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|lane| {
+            Target::from_lane(lane) == Some((owner.slot, target))
+                && lane["suppressRead"].as_bool() != Some(true)
+        })
+        .map(|lane| {
+            let mut lane = lane.clone();
+            for key in ["deviceIndex", "chain", "slot"] {
+                lane[key] = Value::Null;
+            }
+            lane
+        })
+        .collect::<Vec<_>>();
+    automation::AutomationLanes::bind(
+        &serde_json::json!({ "automation": lanes }),
+        None,
+        info,
+        tempo,
+    )
+    .ok_or(HostedInsertError::UnsupportedRouting(owner))
+}
+
 pub(super) fn strip_automation(
-    racks: &HashMap<EffectId, RackHosts>,
-    manifest: &Value,
+    document: &ProjectDocument,
     projection: &mut Option<Value>,
-) {
-    for (&owner, rack) in racks {
-        let owns_lane = |lane: &Value| {
-            rack.effects.iter().any(|(&address, host)| {
-                host.telemetry().inserts != 0 && Target::Effect(address).owns_lane(owner, lane)
-            }) || rack.instruments.iter().any(|(&address, host)| {
-                host.telemetry().inserts != 0 && Target::Instrument(address).owns_lane(owner, lane)
-            })
+) -> Result<(), RenderError> {
+    let manifest = document.manifest();
+    let tracks = manifest["tracks"].as_array().map_or(0, Vec::len);
+    for node in (0..tracks).map(NodeId::Track).chain([NodeId::Master]) {
+        let row = owner_row(projection.as_ref().unwrap_or(manifest), node);
+        let Some(lanes) = row["automation"].as_array() else {
+            continue;
         };
-        if owner_row(manifest, owner.node)["automation"]
-            .as_array()
-            .is_some_and(|lanes| lanes.iter().any(&owns_lane))
-        {
+        let mut racks = HashMap::new();
+        let mut owned = Vec::new();
+        for (index, lane) in lanes.iter().enumerate() {
+            let Some((slot, target)) = Target::from_lane(lane) else {
+                continue;
+            };
+            let rack = match racks.entry(slot) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(rack_state(document, row, node, slot)?),
+            };
+            if !rack
+                .as_ref()
+                .is_some_and(|rack| target.is_hosted_leaf(rack))
+            {
+                continue;
+            }
+            // Keep rejecting malformed saved points when no processor is present to bind them.
+            let points = if lane["points"].is_null() {
+                Vec::new()
+            } else {
+                serde_json::from_value(lane["points"].clone())
+                    .map_err(|_| HostedInsertError::UnsupportedRouting(EffectId { node, slot }))?
+            };
+            let curve = ndms_mixer::Automation::new(points)
+                .map_err(|_| HostedInsertError::UnsupportedRouting(EffectId { node, slot }))?;
+            if !curve.points().is_empty()
+                && !matches!(lane["pluginParamId"].as_str(), Some(id) if !id.is_empty())
+            {
+                return Err(HostedInsertError::UnsupportedRouting(EffectId { node, slot }).into());
+            }
+            owned.push(index);
+        }
+        if !owned.is_empty() {
             let projection = projection.get_or_insert_with(|| manifest.clone());
-            let row = match owner.node {
+            let row = match node {
                 NodeId::Track(track) => &mut projection["tracks"][track],
                 NodeId::Master => &mut projection["master"],
             };
-            if let Some(lanes) = row["automation"].as_array_mut() {
-                lanes.retain(|lane| !owns_lane(lane));
-            }
+            let mut owned = owned.into_iter().peekable();
+            let mut index = 0;
+            row["automation"].as_array_mut().unwrap().retain(|_| {
+                let keep = owned.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
         }
     }
+    Ok(())
+}
+
+fn rack_state(
+    document: &ProjectDocument,
+    row: &Value,
+    node: NodeId,
+    slot: Option<usize>,
+) -> Result<Option<RackState>, RenderError> {
+    let (device, kind) = if let Some(slot) = slot {
+        let device = &row["devices"][slot];
+        if device["builtinKind"].as_i64() != Some(5) {
+            return Ok(None);
+        }
+        (device, RackKind::Audio)
+    } else {
+        if !matches!(node, NodeId::Track(_)) || row["type"].as_i64() != Some(1) {
+            return Ok(None);
+        }
+        let instrument = &row["instrument"];
+        let kind = match instrument["kind"].as_i64() {
+            Some(3) => RackKind::Instrument,
+            Some(4) => RackKind::Drum,
+            _ => return Ok(None),
+        };
+        (instrument, kind)
+    };
+    crate::rack::load(document, device, kind, &format!("{node:?} hosted rack")).map(Some)
 }
 
 fn owner_row(manifest: &Value, node: NodeId) -> &Value {
@@ -241,7 +339,8 @@ pub(super) fn bind(
         };
         binding.insert(Box::new(make_processor(
             owner,
-            rate,
+            Target::Effect(address),
+            owner_row(document.manifest(), owner.node),
             host,
             &clock,
             &error,
@@ -264,7 +363,8 @@ pub(super) fn bind(
         };
         binding.insert(Box::new(make_processor(
             owner,
-            rate,
+            Target::Instrument(address),
+            owner_row(document.manifest(), owner.node),
             host,
             &clock,
             &error,
@@ -276,24 +376,23 @@ pub(super) fn bind(
 
 fn make_processor(
     owner: EffectId,
-    rate: f64,
+    target: Target,
+    row: &Value,
     mut host: PluginHost,
     clock: &Arc<HostedClock>,
     error: &RackFault,
     offline_mode: bool,
 ) -> Result<RackPlugin, HostedInsertError> {
     let info = host.info();
-    if rate != info.sample_rate {
+    if clock.rate != info.sample_rate {
         return Err(HostedInsertError::SampleRate {
             insert: owner,
             actual: info.sample_rate,
-            expected: rate,
+            expected: clock.rate,
         });
     }
     let identifier = info.descriptor.id.to_string();
-    let automation =
-        automation::AutomationLanes::bind(&serde_json::Value::Null, None, info, &clock.tempo)
-            .ok_or(HostedInsertError::InvalidBinding(owner))?;
+    let automation = bind_automation(row, owner, target, info, &clock.tempo)?;
     let latency = synchronous_latency(&mut host, offline_mode)?;
     let processor = HostedProcessor::new(
         Host::Offline(Box::new(OfflineHost {
@@ -307,14 +406,14 @@ fn make_processor(
         automation,
     )?;
     Ok(RackPlugin {
-        processor,
+        processor: Box::new(processor),
         identifier,
         error: Some(error.clone()),
     })
 }
 
 struct RackPlugin {
-    processor: HostedProcessor,
+    processor: Box<HostedProcessor>,
     identifier: String,
     error: Option<RackFault>,
 }
@@ -332,8 +431,77 @@ impl RackPlugin {
 }
 
 impl HostedEffect for RackPlugin {
+    fn can_continue_from(&self, previous: &dyn HostedEffect) -> bool {
+        (previous as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|old| self.processor.can_continue_live_from(&old.processor))
+    }
+
+    fn continue_from(&mut self, previous: &mut dyn HostedEffect) {
+        let old = (previous as &mut dyn std::any::Any)
+            .downcast_mut::<Self>()
+            .expect("validated rack host continuation");
+        HostedProcessor::move_live_from(&mut self.processor, &mut old.processor);
+    }
+
+    fn is_prepared_live(&self) -> bool {
+        self.processor.is_prepared_live()
+    }
+
     fn identifier(&self) -> &str {
         &self.identifier
+    }
+
+    fn bind_macro_parameter(&mut self, index: u32) -> bool {
+        let Some(info) = self.processor.host.info() else {
+            return false;
+        };
+        // Nota saves an ordinal. Only VST2 exposes that same ordinal as the wire ID.
+        if !matches!(info.descriptor.id, PluginId::Vst2(_)) {
+            return false;
+        }
+        let Some(parameter) = info.parameters.get(index as usize).filter(|parameter| {
+            parameter.id == index
+                && parameter.min.is_finite()
+                && parameter.max.is_finite()
+                && parameter.min <= parameter.max
+        }) else {
+            return false;
+        };
+        if self.processor.automation.controls(index) {
+            return true;
+        }
+        let mapped = &mut self.processor.mapped_parameters;
+        if mapped.iter().any(|parameter| parameter.id == index) {
+            return true;
+        }
+        if mapped.len() >= self.processor.automation.spare_block_start_events() {
+            return false;
+        }
+        mapped.push(MappedParameter {
+            id: index,
+            min: parameter.min,
+            max: parameter.max,
+            value: None,
+            dirty: false,
+        });
+        true
+    }
+
+    fn set_macro_parameter(&mut self, index: u32, value: f32) {
+        if value.is_finite()
+            && let Some(parameter) = self
+                .processor
+                .mapped_parameters
+                .iter_mut()
+                .find(|parameter| parameter.id == index)
+        {
+            let value = value.clamp(parameter.min, parameter.max);
+            if parameter.value != Some(value) {
+                parameter.value = Some(value);
+                parameter.dirty = true;
+            }
+        }
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
@@ -376,5 +544,297 @@ impl HostedInstrument for RackPlugin {
 
     fn telemetry(&self) -> HostedTelemetry {
         self.processor.telemetry()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ndms_effects::{PrepareSpec, Processor};
+    use ndms_plugins::{ParameterInfo, ParameterTiming, PluginDescriptor};
+    use ndms_racks::{AudioRack, Chain, Child, MacroMapping, RackKind, RackState};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn hosted_rack_macro_submits_saved_and_live_values_at_tile_boundaries() {
+        const RATE: f64 = 48_000.0;
+        let id = PluginId::Vst2(42);
+        let mut state = RackState::empty(RackKind::Audio);
+        state.chains.push(Chain {
+            effects: vec![Child {
+                plugin_id: id.to_string(),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        state.mappings.push(MacroMapping {
+            macro_index: 0,
+            chain: 0,
+            device: 0,
+            parameter: 0,
+            min: 1.0,
+            max: -0.5,
+            curve: 1,
+        });
+        state.macro_values[0] = 0.5;
+        let encoded = state.encode().unwrap();
+        let state = RackState::decode(RackKind::Audio, &encoded).unwrap();
+        let (doc, reference) = ProjectDocument::new().with_plugin_state(&encoded).unwrap();
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion":39,
+                "master":{
+                    "devices":[{"builtinKind":5,"state":reference}],
+                    "automation":[{"target":3,"deviceIndex":0,"chain":0,"slot":0,
+                        "pluginParamId":"vst2-p123","points":[{"beat":0,"value":0.0}]}]
+                }
+            }))
+            .unwrap();
+        let owner = EffectId {
+            node: NodeId::Master,
+            slot: Some(0),
+        };
+        let address = HostedEffectAddress {
+            drum: None,
+            chain: 0,
+            slot: 0,
+        };
+        let spec = PrepareSpec {
+            sample_rate: RATE,
+            max_block: BLOCK_FRAMES,
+        };
+        let clock = Arc::new(HostedClock::prepare(&doc, RATE).unwrap());
+        let mut sink = diagnostics::TraceSink::default();
+        sink.plugin_info = Some(PluginInfo {
+            descriptor: PluginDescriptor {
+                id,
+                name: "Synthetic effect".into(),
+                vendor: None,
+                category: None,
+                instrument: false,
+                version: 1,
+            },
+            sample_rate: RATE,
+            latency_frames: 0,
+            parameter_timing: ParameterTiming::BlockStart,
+            supports_offline_info: false,
+            instrument: false,
+            parameters: vec![ParameterInfo {
+                id: 0,
+                name: "Synthetic gain".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.0,
+            }],
+        });
+        let identity = Arc::new(());
+        let bind = |host| {
+            let mut inserts = HostedInserts::default();
+            bind_realtime(
+                &mut inserts,
+                &doc,
+                &clock,
+                Binding {
+                    insert: owner,
+                    plugin: id,
+                    rate: RATE,
+                    latency: BLOCK_FRAMES,
+                },
+                Target::Effect(address),
+                host,
+                Some(identity.clone()),
+            )
+            .unwrap();
+            inserts.racks.remove(&owner).unwrap().effects
+        };
+        let context = ProcessContext {
+            start_frame: 0,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        };
+        let mut rack =
+            AudioRack::prepare_with_hosted(&state, spec, bind(Host::Trace(sink.clone()))).unwrap();
+        rack.process(&mut [[1.0; 2]; BLOCK_FRAMES / 2], context);
+        rack.set_parameter(0, 0.75);
+        rack.set_parameter(0, 1.0);
+        rack.set_parameter(0, f32::NAN);
+        rack.process(&mut [[1.0; 2]; BLOCK_FRAMES / 2], context);
+        rack.process(&mut [[1.0; 2]; BLOCK_FRAMES], context);
+        rack.process(&mut [[1.0; 2]; BLOCK_FRAMES], context);
+        rack.reset();
+        rack.process(&mut [[1.0; 2]; BLOCK_FRAMES], context);
+        rack.process(&mut [[1.0; 2]; BLOCK_FRAMES / 2], context);
+        let mut edited = state.clone();
+        edited.macro_values[0] = 0.25;
+        let mut next = AudioRack::prepare_with_hosted(
+            &edited,
+            spec,
+            bind(Host::Pending(Arc::new(sink.plugin_info.clone().unwrap()))),
+        )
+        .unwrap();
+        assert!(next.can_attach_hosted_from(&rack));
+        next.continue_hosted_from(&mut rack);
+        next.process(&mut [[1.0; 2]; BLOCK_FRAMES / 2], context);
+        next.process(&mut [[1.0; 2]; BLOCK_FRAMES], context);
+        let blocks = sink.parameters.lock().unwrap();
+        assert_eq!(blocks.len(), 6);
+        let events = |block: usize| {
+            blocks[block]
+                .iter()
+                .map(|event| (event.id, event.frame_offset, event.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(events(0), [(0, 0, 0.625)]);
+        assert_eq!(events(1), [(0, 0, 0.0)]);
+        assert!(events(2).is_empty());
+        assert_eq!(events(3), [(0, 0, 0.0)]);
+        assert!(events(4).is_empty());
+        assert_eq!(events(5), [(0, 0, 0.90625)]);
+        drop(blocks);
+
+        let mut invalid = state;
+        invalid.mappings[0].parameter = 1;
+        assert!(
+            AudioRack::prepare_with_hosted(&invalid, spec, bind(Host::Trace(sink.clone())))
+                .is_err()
+        );
+        assert!(AudioRack::prepare(&invalid, spec).is_ok());
+    }
+
+    #[test]
+    fn nested_effect_attach_keeps_existing_worker_and_rejects_foreign_continuation() {
+        const RATE: u32 = 48_000;
+        let id = PluginId::Vst2(42);
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains.push(Chain {
+            effects: (0..2)
+                .map(|_| Child {
+                    plugin_id: id.to_string(),
+                    ..Child::default()
+                })
+                .collect(),
+            ..Chain::default()
+        });
+        let (doc, reference) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{
+                    "type":1,"instrument":{"kind":18},
+                    "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,
+                        "notes":[{"pitch":60,"start":0,"length":1,"velocity":1.0}]}],
+                    "devices":[{"builtinKind":5,"state":reference}]
+                }]
+            }))
+            .unwrap();
+        let owner = EffectId {
+            node: NodeId::Track(0),
+            slot: Some(0),
+        };
+        let first = HostedEffectAddress {
+            drum: None,
+            chain: 0,
+            slot: 0,
+        };
+        let second = HostedEffectAddress { slot: 1, ..first };
+        let identity = Arc::new(());
+        let clock = Arc::new(HostedClock::prepare(&doc, f64::from(RATE)).unwrap());
+        let old_worker = diagnostics::TraceSink::default();
+        let new_worker = diagnostics::TraceSink::default();
+        let trace = |worker, identity| {
+            let mut processor = HostedProcessor::new(
+                Host::Trace(worker),
+                BLOCK_FRAMES,
+                clock.clone(),
+                automation::AutomationLanes::empty(f64::from(RATE)),
+            )
+            .unwrap();
+            processor.identity = Some(identity);
+            processor.midi = None;
+            Box::new(RackPlugin {
+                processor: Box::new(processor),
+                identifier: id.to_string(),
+                error: None,
+            })
+        };
+        let prepare = |hosted| {
+            Renderer::prepare_hosted(
+                &doc,
+                RATE,
+                hosted,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let mut previous_hosts = HostedInserts::default();
+        previous_hosts
+            .racks
+            .entry(owner)
+            .or_default()
+            .effects
+            .insert(first, trace(old_worker.clone(), identity.clone()));
+        let mut previous = prepare(previous_hosts);
+        let mut frames = [[0.0; 2]; BLOCK_FRAMES];
+        previous.process(&mut frames);
+        assert_eq!(old_worker.blocks().unwrap().len(), 1);
+
+        let continuation = HostedContinuation {
+            binding: Binding {
+                insert: owner,
+                plugin: id,
+                rate: f64::from(RATE),
+                latency: BLOCK_FRAMES,
+            },
+            rack: Some(Target::Effect(first)),
+            info: Arc::new(PluginInfo {
+                descriptor: PluginDescriptor {
+                    id,
+                    name: "Synthetic effect".into(),
+                    vendor: None,
+                    category: None,
+                    instrument: false,
+                    version: 1,
+                },
+                sample_rate: f64::from(RATE),
+                latency_frames: 0,
+                parameter_timing: ParameterTiming::SampleOffset,
+                supports_offline_info: false,
+                instrument: false,
+                parameters: vec![],
+            }),
+            identity,
+        };
+        let attached = |continuation: HostedContinuation| {
+            let mut hosts =
+                HostedInserts::bind(&doc, f64::from(RATE), vec![continuation.prepare()]).unwrap();
+            hosts
+                .racks
+                .entry(owner)
+                .or_default()
+                .effects
+                .insert(second, trace(new_worker.clone(), Arc::new(())));
+            prepare(hosts)
+        };
+        let mut foreign = attached(HostedContinuation {
+            identity: Arc::new(()),
+            ..continuation.clone()
+        });
+        assert!(!foreign.continue_hosted_attach_from(&mut previous, true));
+        assert!(new_worker.blocks().unwrap().is_empty());
+
+        let mut next = attached(continuation);
+        assert!(next.continue_hosted_attach_from(&mut previous, true));
+        assert_eq!(next.position(), BLOCK_FRAMES as u64);
+        next.process(&mut frames);
+        assert_eq!(old_worker.blocks().unwrap().len(), 2);
+        assert_eq!(new_worker.blocks().unwrap().len(), 1);
     }
 }

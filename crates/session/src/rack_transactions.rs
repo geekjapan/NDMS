@@ -104,6 +104,12 @@ pub enum RackEdit {
         chain: usize,
         plugin_id: crate::PluginId,
     },
+    #[serde(skip)]
+    ActivateHostedEffect {
+        chain: usize,
+        slot: usize,
+        plugin_id: crate::PluginId,
+    },
     RemoveChild {
         chain: usize,
         kind: DeviceKind,
@@ -153,6 +159,10 @@ pub enum RackEdit {
         kind: DeviceKind,
         slot: usize,
         values: Vec<(usize, f32)>,
+    },
+    EditMosaic {
+        chain: usize,
+        edit: crate::MosaicEdit,
     },
     SetMacroCurve {
         index: usize,
@@ -204,7 +214,35 @@ pub(crate) fn apply(
         (&mut root, rack_edit::host(position)?)
     };
     let owner = LinkOwner::Track(position.track);
+    let previous_reference = (outer_chain.is_none() && rack.kind == RackKind::Audio).then(|| {
+        device::get(batch, position)["state"]
+            .as_str()
+            .map(str::to_owned)
+    });
     let changed = match edit {
+        RackEdit::ActivateHostedEffect {
+            chain,
+            slot,
+            plugin_id,
+        } => {
+            if previous_reference.is_none() {
+                return Err(SessionError::InvalidEdit(
+                    "expected a direct audio effect rack",
+                ));
+            }
+            let child = rack
+                .chains
+                .get_mut(*chain)
+                .and_then(|chain| chain.effects.get_mut(*slot))
+                .filter(|child| {
+                    child.kind == -1
+                        && child.plugin_id == plugin_id.to_string()
+                        && child.payload.bytes().is_some()
+                })
+                .ok_or(SessionError::InvalidEdit("the rack effect changed"))?;
+            child.bypassed = false;
+            true
+        }
         RackEdit::SetMacro { index, value, name } => {
             set_macro(rack, *index, *value, name.as_deref())?
         }
@@ -353,6 +391,15 @@ pub(crate) fn apply(
         | RackEdit::SetDeviceParameters { .. } => {
             rack_edit::apply_operation(rack, &mut batch.manifest, owner, host, edit)?
         }
+        RackEdit::EditMosaic { chain, edit } => {
+            let node = device::get(batch, position);
+            if !node["pluginId"].is_null() && node["pluginId"] != "" {
+                return Err(SessionError::InvalidEdit(
+                    "expected a native instrument rack",
+                ));
+            }
+            crate::mosaic_authoring::apply_rack(rack, *chain, edit)?
+        }
         RackEdit::SetMacroCurve { .. }
         | RackEdit::AddMapping { .. }
         | RackEdit::RemoveMapping { .. }
@@ -360,6 +407,9 @@ pub(crate) fn apply(
     };
     if changed {
         rack_edit::stage(batch, position, &root)?;
+        if let Some(previous) = previous_reference {
+            rack_edit::hosted::update(batch, id, position, previous.as_deref(), &root, edit);
+        }
     }
     Ok(())
 }

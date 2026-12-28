@@ -175,12 +175,21 @@ impl ClipPages {
         window
     }
 
-    pub fn request(&self, mut window: PageWindow, synchronous: bool) {
+    pub fn request(&self, window: PageWindow, synchronous: bool) {
+        self.enqueue(window, synchronous, !synchronous);
+    }
+
+    /// Warm a discontinuous span without evicting the other side of a loop.
+    pub fn request_exact_async(&self, window: PageWindow) {
+        self.enqueue(window, false, false);
+    }
+
+    fn enqueue(&self, mut window: PageWindow, synchronous: bool, read_ahead: bool) {
         let pages = self.frames.div_ceil(PAGE_FRAMES);
         if pages == 0 || window.first > window.last || window.last >= pages {
             return;
         }
-        if !synchronous {
+        if read_ahead {
             let count = window.last - window.first + 1;
             let space = self.slots.len().saturating_sub(count);
             if window.reverse {

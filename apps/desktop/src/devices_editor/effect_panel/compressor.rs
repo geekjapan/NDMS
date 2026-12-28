@@ -2,15 +2,42 @@
 // Compressor views follow Nota CompViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{self, Shape, Stroke, Ui};
+use eframe::egui::{self, Sense, Shape, Stroke, StrokeKind, Ui};
 
+use super::compact::{Controls, Scale};
 use super::{Panel, fraction, frequency, tabs};
 use crate::devices_editor::filter_graph::spectrum_bands;
-use crate::theme::{AMBER, GRID, INK, LINE, SOLO};
+use crate::theme::{AMBER, GRID, INK, LINE, SOLO, WELL};
 
 const HEADER: usize = 14;
 const HISTORY: usize = 2048;
 const KEY: usize = HEADER + 2 * HISTORY;
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let history = panel.scope.get(HEADER + HISTORY..KEY).unwrap_or_default();
+    if ui.available_width() >= 220.0 {
+        ui.columns(2, |columns| {
+            curve(&mut columns[0], panel);
+            gain_history(&mut columns[1], history, 116.0);
+        });
+    } else {
+        curve(ui, panel);
+        gain_history(ui, history, 48.0);
+    }
+    controls.segments(
+        ui,
+        panel,
+        12,
+        "Character",
+        &["Clean", "Glue", "Punch", "Opto", "FET"],
+    );
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 0, ("Thresh dB", "db"), Scale::Native, 1);
+        controls.number(ui, panel, 1, ("Ratio ∶1", "ratio"), Scale::Native, 1);
+        controls.number(ui, panel, 3, ("Release ms", "ms"), Scale::Native, 0);
+        controls.number(ui, panel, 6, ("Dry/wet %", "%"), Scale::Native, 0);
+    });
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Curve", "Motion", "Sidechain"]) {
@@ -88,6 +115,33 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
     ui.label(format!(
         "{threshold:.1} dB · {ratio:.1}∶1 · knee {knee:.1} dB"
     ));
+}
+
+fn gain_history(ui: &mut Ui, history: &[f32], height: f32) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+    response.on_hover_text("Gain reduction history");
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let area = rect.shrink(4.0);
+    let scale = history.iter().copied().fold(6.0, f32::max);
+    let points = history
+        .iter()
+        .enumerate()
+        .map(|(i, db)| {
+            egui::pos2(
+                egui::lerp(area.x_range(), i as f32 / (HISTORY - 1) as f32),
+                egui::lerp(area.y_range(), (db / scale).clamp(0.0, 1.0)),
+            )
+        })
+        .collect();
+    if !history.is_empty() {
+        p.add(Shape::line(points, Stroke::new(1.5, AMBER)));
+    }
+    ui.label("Gain reduction");
 }
 
 fn motion(ui: &mut Ui, panel: &Panel<'_>) {

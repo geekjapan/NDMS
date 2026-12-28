@@ -260,6 +260,37 @@ fn paints_tab_text(frame: &FullOutput, label: &str, bounds: Rect) -> bool {
 }
 
 #[test]
+fn f2138_detail_dock_renders_external_tab_label_and_english_fallback() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("test.json");
+    std::fs::write(
+        &source,
+        r#"{
+            "formatVersion": 2,
+            "code": "fr",
+            "name": "Français de test",
+            "plural": "one_is_0_1",
+            "strings": {"common.clip": "Clip de test"}
+        }"#,
+    )
+    .unwrap();
+    let mut preferences = Preferences::default();
+    preferences.detail_tab_text = true;
+    preferences.import_test_translation(&source);
+    let mut app = Harness::new(preferences);
+    app.app.settings.current.language = Language::Japanese;
+    app.app.editor_visible = true;
+
+    let frame = app.frame(Vec::new());
+    let clip = rect(&frame, "Clip de test").expect("accessible name of translated clip tab");
+    assert!(paints_tab_text(&frame, "Clip de test", clip));
+    let pattern = rect(&frame, "Pattern").expect("accessible name of untranslated pattern tab");
+    assert!(paints_tab_text(&frame, "Pattern", pattern));
+    app.activate("Pattern");
+    app.activate("Clip de test");
+}
+
+#[test]
 fn f1992_detail_tabs_switch_views_and_share_the_saved_editor_height() {
     let mut app = Harness::new(Preferences::default());
     app.size.y = 960.0;
@@ -512,7 +543,9 @@ fn f0170_view_menu_changes_the_same_preference_as_layout_settings() {
     let (label, _) = tree
         .nodes
         .iter()
-        .find(|(_, node)| node.value() == Some("Track headers"))
+        .find(|(_, node)| {
+            node.role() == accesskit::Role::Label && node.value() == Some("Track headers")
+        })
         .unwrap();
     assert!(tree.nodes.iter().any(|(_, node)| {
         node.label() == Some("Right")

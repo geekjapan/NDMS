@@ -50,6 +50,7 @@ struct PreparedChain {
 
 pub(crate) enum AudioChild {
     Bypassed,
+    UnavailableHosted,
     Effect(Effect),
     Hosted(Box<dyn HostedEffect>),
 }
@@ -64,6 +65,11 @@ enum Target {
     Gain(usize),
     Pan(usize),
     Parameter {
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    },
+    HostedParameter {
         chain: usize,
         slot: usize,
         parameter: u32,
@@ -104,6 +110,13 @@ impl Compensation {
         }
     }
 
+    fn continue_from(&mut self, previous: &mut Self) {
+        // Nota invalidates queued frames when the compensation delay changes.
+        if self.ring.len() == previous.ring.len() {
+            std::mem::swap(self, previous);
+        }
+    }
+
     fn invalidate(&mut self) {
         self.filled = 0;
     }
@@ -117,6 +130,65 @@ pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
 }
 
 impl AudioRack {
+    pub fn can_attach_hosted_from(&self, previous: &Self) -> bool {
+        self.sample_rate == previous.sample_rate
+            && self.mode == previous.mode
+            && self.chains.len() == previous.chains.len()
+            && self.chains.iter().zip(&previous.chains).all(|(next, old)| {
+                next.devices.len() == old.devices.len()
+                    && next
+                        .devices
+                        .iter()
+                        .zip(&old.devices)
+                        .all(|(next, old)| match (next, old) {
+                            (AudioChild::Hosted(next), AudioChild::Hosted(old)) => {
+                                next.can_continue_from(old.as_ref())
+                            }
+                            (AudioChild::Hosted(next), AudioChild::UnavailableHosted) => {
+                                next.is_prepared_live()
+                            }
+                            (AudioChild::Effect(next), AudioChild::Effect(old)) => {
+                                next.id() == old.id()
+                            }
+                            (AudioChild::Bypassed, AudioChild::Bypassed)
+                            | (AudioChild::UnavailableHosted, AudioChild::UnavailableHosted) => {
+                                true
+                            }
+                            _ => false,
+                        })
+            })
+    }
+
+    /// Carry live DSP and its readback into a validated hosted attachment.
+    pub fn continue_hosted_from(&mut self, previous: &mut Self) {
+        self.dry_delay.continue_from(&mut previous.dry_delay);
+        let keep_prepared_readback = self.readback.is_some() && previous.readback.is_none();
+        if !keep_prepared_readback {
+            std::mem::swap(&mut self.readback, &mut previous.readback);
+        }
+        for (next, old) in self.chains.iter_mut().zip(&mut previous.chains) {
+            next.delay.continue_from(&mut old.delay);
+            for (next, old) in next.devices.iter_mut().zip(&mut old.devices) {
+                match (next, old) {
+                    (AudioChild::Hosted(next), AudioChild::Hosted(old)) => {
+                        next.continue_from(old.as_mut());
+                    }
+                    (AudioChild::Effect(next), AudioChild::Effect(old))
+                        if keep_prepared_readback
+                            && (next.observer().is_some() || next.action_sender().is_some()) =>
+                    {
+                        next.continue_with_prepared_observation_from(old);
+                    }
+                    (AudioChild::Effect(next), AudioChild::Effect(old)) => {
+                        // Live parameters can change reported latency after preparation.
+                        std::mem::swap(next, old);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn hosted_telemetry(&self) -> HostedTelemetry {
         let mut total = HostedTelemetry::default();
         for child in self.chains.iter().flat_map(|chain| &chain.devices) {
@@ -256,16 +328,15 @@ impl AudioRack {
                 .iter()
                 .enumerate()
                 .map(|(slot, child)| {
-                    AudioChild::prepare_hosted(
-                        child,
-                        spec,
-                        hosts,
-                        HostedEffectAddress {
-                            drum: None,
-                            chain: index,
-                            slot,
-                        },
-                    )
+                    let address = HostedEffectAddress {
+                        drum: None,
+                        chain: index,
+                        slot,
+                    };
+                    if unavailable_hosted(child, hosts, address) {
+                        return Ok(AudioChild::UnavailableHosted);
+                    }
+                    AudioChild::prepare_hosted(child, spec, hosts, address)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let active = !chain.mute && (!any_solo || chain.solo);
@@ -306,7 +377,23 @@ impl AudioRack {
                 }
             }
         }
-        let bindings = make_bindings(&chains, &state.mappings)?;
+        let bindings = make_bindings(&mut chains, &state.mappings)?;
+        for (index, bindings) in bindings.iter().enumerate() {
+            for binding in bindings {
+                if let Target::HostedParameter {
+                    chain,
+                    slot,
+                    parameter,
+                } = binding.target
+                    && let AudioChild::Hosted(host) = &mut chains[chain].devices[slot]
+                {
+                    host.set_macro_parameter(
+                        parameter,
+                        binding.mapping.value(state.macro_values[index]),
+                    );
+                }
+            }
+        }
         Ok(Self {
             chains,
             mode,
@@ -326,6 +413,15 @@ impl AudioRack {
 
     /// The resolver receives the chain and effect slot of the requested leaf.
     /// Returned key audio uses the same frame range as the input to this method.
+    pub fn is_hosted_chain_effect(&self, chain: usize, slot: usize) -> bool {
+        matches!(
+            self.chains
+                .get(chain)
+                .and_then(|chain| chain.devices.get(slot)),
+            Some(AudioChild::Hosted(_) | AudioChild::UnavailableHosted)
+        )
+    }
+
     pub fn supports_chain_parameter(&self, chain: usize, slot: usize, parameter: u32) -> bool {
         self.chains
             .get(chain)
@@ -472,7 +568,7 @@ impl PreparedChain {
         sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
     ) {
         for (slot, device) in self.devices.iter_mut().enumerate() {
-            if matches!(device, AudioChild::Bypassed) {
+            if matches!(device, AudioChild::Bypassed | AudioChild::UnavailableHosted) {
                 continue;
             }
             let sidechain = sidechain(&[(chain, slot)]).and_then(|key| {
@@ -493,7 +589,7 @@ impl AudioChild {
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
             Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
-            Self::Bypassed | Self::Hosted(_) => (None, None),
+            Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) => (None, None),
         }
     }
 
@@ -532,7 +628,7 @@ impl AudioChild {
 
     pub(crate) fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         match self {
-            Self::Bypassed => {}
+            Self::Bypassed | Self::UnavailableHosted => {}
             Self::Effect(effect) => effect.process(frames, ctx),
             Self::Hosted(host) => host.process(frames, ctx),
         }
@@ -547,7 +643,7 @@ impl AudioChild {
 
     pub(crate) fn latency(&self) -> usize {
         match self {
-            Self::Bypassed => 0,
+            Self::Bypassed | Self::UnavailableHosted => 0,
             Self::Effect(effect) => effect.latency_frames(),
             Self::Hosted(host) => host.latency_frames(),
         }
@@ -555,14 +651,14 @@ impl AudioChild {
 
     pub(crate) fn tail(&self) -> u64 {
         match self {
-            Self::Bypassed | Self::Hosted(_) => 0,
+            Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) => 0,
             Self::Effect(effect) => effect.tail_frames(),
         }
     }
 
     pub(crate) fn supports_parameter(&self, parameter: u32) -> bool {
         match self {
-            Self::Bypassed => true,
+            Self::Bypassed | Self::UnavailableHosted => true,
             Self::Hosted(_) => false,
             Self::Effect(effect) => effect.supports_parameter(parameter),
         }
@@ -570,22 +666,26 @@ impl AudioChild {
 
     pub(crate) fn set_parameter(&mut self, parameter: u32, value: f32) {
         match self {
-            Self::Bypassed | Self::Hosted(_) => {}
+            Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) => {}
             Self::Effect(effect) => effect.set_parameter(parameter, value),
         }
     }
 
     pub(crate) fn reset(&mut self) {
         match self {
-            Self::Bypassed => {}
+            Self::Bypassed | Self::UnavailableHosted => {}
             Self::Effect(effect) => effect.reset(),
             Self::Hosted(host) => host.reset(),
         }
     }
 }
 
+fn unavailable_hosted(child: &Child, hosts: &HostedEffects, address: HostedEffectAddress) -> bool {
+    child.is_hosted_effect() && !hosts.contains_key(&address)
+}
+
 fn make_bindings(
-    chains: &[PreparedChain],
+    chains: &mut [PreparedChain],
     mappings: &[MacroMapping],
 ) -> Result<[Vec<Binding>; 8], RackError> {
     let mut bindings: [Vec<Binding>; 8] = std::array::from_fn(|_| Vec::new());
@@ -604,16 +704,28 @@ fn make_bindings(
             (d, p) if d >= 0 && p >= 0 => {
                 let (slot, parameter) = (d as usize, p as u32);
                 let device = chains
-                    .get(chain)
-                    .and_then(|c| c.devices.get(slot))
+                    .get_mut(chain)
+                    .and_then(|c| c.devices.get_mut(slot))
                     .ok_or(RackError::Invalid("audio rack macro child reference"))?;
-                if !device.supports_parameter(parameter) {
-                    return Err(RackError::Unsupported("audio rack macro child parameter"));
-                }
-                Target::Parameter {
-                    chain,
-                    slot,
-                    parameter,
+                match device {
+                    AudioChild::Hosted(host) => {
+                        if !host.bind_macro_parameter(parameter) {
+                            return Err(RackError::Unsupported(
+                                "hosted audio rack macro parameter",
+                            ));
+                        }
+                        Target::HostedParameter {
+                            chain,
+                            slot,
+                            parameter,
+                        }
+                    }
+                    device if device.supports_parameter(parameter) => Target::Parameter {
+                        chain,
+                        slot,
+                        parameter,
+                    },
+                    _ => return Err(RackError::Unsupported("audio rack macro child parameter")),
                 }
             }
             _ => return Err(RackError::Unsupported("audio rack macro target")),
@@ -683,6 +795,15 @@ impl Processor for AudioRack {
                     parameter,
                 } => {
                     self.chains[chain].devices[slot].set_parameter(parameter, value);
+                }
+                Target::HostedParameter {
+                    chain,
+                    slot,
+                    parameter,
+                } => {
+                    if let AudioChild::Hosted(host) = &mut self.chains[chain].devices[slot] {
+                        host.set_macro_parameter(parameter, value);
+                    }
                 }
             }
         }

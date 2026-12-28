@@ -508,3 +508,167 @@ fn folding_before_rolling_capture_acknowledges_exactly_once() {
     assert_eq!(acknowledgements.load(Relaxed), 1);
     assert_eq!(capture.available_frames(), 64);
 }
+
+#[test]
+fn stopped_take_canceling_a_scene_during_pre_roll_preserves_arrangement_tempo() {
+    use ndms_realtime::SessionEventKind;
+    let (mut control, mut audio) = connect(super::session_renderer(), FIRST);
+    let pass = control
+        .arm_arrangement_take(FIRST, 128, 64, Box::new(|_, _| {}), true)
+        .unwrap()
+        .unwrap();
+    control.queue_scene(FIRST, 1).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.; 2]; 32])),
+        (0, 0)
+    );
+    control.cancel_scene_if_pending(FIRST, 1).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.; 2]; 64])),
+        (0, 0)
+    );
+    let snapshot = control.snapshot();
+    assert_eq!(snapshot.pending_scene, None);
+    assert_eq!(snapshot.position, 160);
+    assert_eq!(snapshot.session_bpm, 120.);
+    assert!(matches!(control.poll_session_event().unwrap().kind,
+        SessionEventKind::PassStarted{request,clock} if request == pass.id() && clock.bpm() == 120. && clock.frame == 128));
+    assert_eq!(control.poll_session_event(), None);
+}
+
+#[test]
+fn stopped_take_and_rolling_take_keep_the_armed_stamp_through_folds() {
+    use ndms_realtime::SessionEventKind;
+    for rolling in [false, true] {
+        let (mut control, mut audio) = connect(synth(), FIRST);
+        control.publish_device_fold(revision(1)).unwrap();
+        let pass = if rolling {
+            control.play();
+            audio.process(&mut [[0.; 2]; 16]);
+            control
+                .arm_rolling_take(
+                    revision(1),
+                    None,
+                    None,
+                    Box::new(|frame| frame.is_some()),
+                    true,
+                )
+                .unwrap()
+                .session
+                .unwrap()
+        } else {
+            control
+                .arm_arrangement_take(revision(1), 16, 0, Box::new(|_, _| {}), true)
+                .unwrap()
+                .unwrap()
+        };
+        control.publish_device_fold(revision(2)).unwrap();
+        assert_eq!(
+            memory_operations(|| audio.process(&mut [[0.; 2]; 32])),
+            (0, 0)
+        );
+        assert_eq!(control.snapshot().stamp, revision(2));
+        let event = control.poll_session_event().unwrap();
+        assert_eq!(event.stamp, revision(1));
+        assert!(matches!(event.kind,
+            SessionEventKind::PassStarted{request,clock} if request == pass.id() && clock.frame == 16));
+        assert_eq!(
+            control.snapshot().session_recording_position,
+            Some((pass.id(), 48))
+        );
+    }
+}
+
+#[test]
+fn stopped_take_opens_session_only_when_arrangement_samples_begin() {
+    use ndms_realtime::SessionEventKind;
+    for frames in [0, 24, 48] {
+        let (mut control, mut audio) = connect(synth(), FIRST);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mix = Box::new(move |_: &mut [[f32; 2]], _: Option<&mut [[f32; 2]]>| {
+            count.fetch_add(1, Relaxed);
+        });
+        let pass = control
+            .arm_arrangement_take(FIRST, 128, frames, mix, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+        assert_eq!(calls.load(Relaxed), 0);
+        assert_eq!(control.poll_session_event(), None);
+        if frames > 0 {
+            assert_eq!(
+                memory_operations(|| audio.process(&mut [[0.; 2]; 24])),
+                (0, 0)
+            );
+            assert_eq!(control.poll_session_event(), None);
+        }
+        assert_eq!(
+            memory_operations(|| audio.process(&mut [[0.; 2]; 64])),
+            (0, 0)
+        );
+        assert!(matches!(control.poll_session_event().unwrap().kind,
+            SessionEventKind::PassStarted{request,clock} if request == pass.id() && clock.frame == 128));
+        assert_eq!(
+            control.snapshot().session_recording_position,
+            Some((pass.id(), if frames == 48 { 168 } else { 192 }))
+        );
+        assert_eq!(calls.load(Relaxed), if frames == 48 { 2 } else { 1 });
+        assert_eq!(control.poll_session_event(), None);
+    }
+}
+
+#[test]
+fn rolling_take_opens_input_and_session_at_the_same_rendered_loop_sample() {
+    use ndms_realtime::SessionEventKind;
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "transport":{"bpm":120,"loopOn":true,"loopStart":1,"loopEnd":2},
+            "tracks":[{"type":1}]
+        }))
+        .unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&project, RATE).unwrap(), FIRST);
+    control.seek(47_952);
+    control.play();
+    audio.process(&mut [[0.; 2]; 16]);
+    let boundary = Arc::new(AtomicUsize::new(usize::MAX));
+    let received = boundary.clone();
+    let take = control
+        .arm_rolling_take(
+            FIRST,
+            None,
+            None,
+            Box::new(move |frame| {
+                received.store(frame.unwrap() as usize, Relaxed);
+                true
+            }),
+            true,
+        )
+        .unwrap();
+    let pass = take.session.unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert_eq!(boundary.load(Relaxed), usize::MAX);
+    assert_eq!(control.snapshot().session_recording_position, None);
+    assert_eq!(control.poll_session_event(), None);
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.; 2]; 64])),
+        (0, 0)
+    );
+    assert_eq!(boundary.load(Relaxed), 47_968);
+    assert_eq!(control.snapshot().position, 24_032);
+    assert_eq!(
+        control.snapshot().session_recording_position,
+        Some((pass.id(), 48_032))
+    );
+    assert!(matches!(control.poll_session_event().unwrap().kind,
+        SessionEventKind::PassStarted{request,clock} if request == pass.id() && clock.frame == 47_968));
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Wrapped {
+            end: 48_000,
+            landing: 24_000
+        }
+    ));
+    assert_eq!(control.poll_session_event(), None);
+}

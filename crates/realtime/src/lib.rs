@@ -19,7 +19,7 @@ pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
 use std::any::Any;
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 
 pub use ndms_engine::SessionMeter;
@@ -33,7 +33,7 @@ pub use session::{
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
-const STRATA_PAGE_WAIT_BLOCKS: u8 = 32;
+const GRAPH_PAGE_WAIT_BLOCKS: u8 = 32;
 const SCRATCH_FRAMES: usize = 128;
 
 /// Project generation and revision, ordered by generation first.
@@ -68,6 +68,8 @@ pub struct Snapshot {
     pub session_bpm: f64,
     pub session_meter: Option<SessionMeter>,
     pub session_event_loss: u64,
+    /// Pass request and rendered frame with transport wraps accumulated.
+    pub session_recording_position: Option<(SessionRequestId, u64)>,
     pub hosted_insert_count: u64,
     pub hosted_unavailable: u64,
     pub hosted_underruns: u64,
@@ -102,7 +104,11 @@ pub enum HostedAttachOutcome {
     Applied = 1,
     Rejected,
     Closed,
+    Withdrawn,
 }
+
+const ATTACH_PENDING: u8 = 0;
+const ATTACH_CLAIMED: u8 = u8::MAX;
 
 /// Callback acknowledgement for one same-stamp hosted attach.
 #[derive(Clone)]
@@ -112,11 +118,30 @@ pub struct HostedAttachReceipt {
 }
 
 impl HostedAttachReceipt {
+    /// Withdraw a candidate while it is still queued and the callback has not begun installing it.
+    pub fn withdraw(&self) -> bool {
+        self.outcome
+            .compare_exchange(
+                ATTACH_PENDING,
+                HostedAttachOutcome::Withdrawn as u8,
+                AcqRel,
+                Acquire,
+            )
+            .is_ok()
+    }
+
     pub fn outcome(&self) -> Option<HostedAttachOutcome> {
         let accepting = self.shared.accepting_graphs.load(Acquire);
         match self.outcome.load(Acquire) {
-            1 => Some(HostedAttachOutcome::Applied),
-            2 => Some(HostedAttachOutcome::Rejected),
+            value if value == HostedAttachOutcome::Applied as u8 => {
+                Some(HostedAttachOutcome::Applied)
+            }
+            value if value == HostedAttachOutcome::Rejected as u8 => {
+                Some(HostedAttachOutcome::Rejected)
+            }
+            value if value == HostedAttachOutcome::Withdrawn as u8 => {
+                Some(HostedAttachOutcome::Withdrawn)
+            }
             _ if !accepting => Some(HostedAttachOutcome::Closed),
             _ => None,
         }
@@ -224,6 +249,7 @@ impl Graph {
                 None
             },
             session_event_loss: 0,
+            session_recording_position: None,
             hosted_insert_count,
             hosted_unavailable,
             hosted_underruns,
@@ -266,7 +292,10 @@ impl Snapshot {
             .then_some(self.sample_rate as u32)
     }
 
-    fn words(self) -> [u64; 17] {
+    fn words(self) -> [u64; 19] {
+        let (request, recorded_frame) = self
+            .session_recording_position
+            .map_or((0, 0), |(request, frame)| (request.0, frame));
         let packed_meter = self.session_meter.map_or(0, |meter| {
             (u64::from(meter.numerator) << 16) | (u64::from(meter.denominator) << 24)
         });
@@ -302,10 +331,12 @@ impl Snapshot {
             self.hosted_pipeline_frames,
             u64::from(self.master_controls[0].to_bits())
                 | (u64::from(self.master_controls[1].to_bits()) << 32),
+            request,
+            recorded_frame,
         ]
     }
 
-    fn update_from_words(&mut self, words: [u64; 17]) {
+    fn update_from_words(&mut self, words: [u64; 19]) {
         let [
             generation,
             revision,
@@ -324,12 +355,16 @@ impl Snapshot {
             hosted_late_blocks,
             hosted_pipeline_frames,
             master_controls,
+            request,
+            recorded_frame,
         ] = words;
         self.stamp = GraphStamp {
             generation,
             revision,
         };
         self.position = position;
+        self.session_recording_position =
+            (request != 0).then_some((SessionRequestId(request), recorded_frame));
         self.peak = [f32::from_bits(left as u32), f32::from_bits(right as u32)];
         self.master_controls = [
             f32::from_bits(master_controls as u32),
@@ -495,7 +530,7 @@ impl Intent {
 
 struct Shared {
     intent: Mailbox<9>,
-    snapshot: Mailbox<17>,
+    snapshot: Mailbox<19>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
     session_closed: AtomicBool,
@@ -578,7 +613,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             live: live_audio,
             midi_preview: preview_audio,
             active: Some(Box::new(graph)),
-            strata_page_wait: 0,
+            graph_page_wait: 0,
             shared,
             seek_version: 0,
             stop_version: 0,
@@ -586,6 +621,12 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             faulted: false,
         },
     )
+}
+
+/// The input clock, optional internal bus and Session pass share one callback boundary.
+pub struct RollingCapture {
+    pub bus: Option<BusCapture>,
+    pub session: Option<SessionPass>,
 }
 
 /// The single producer. Prepare renderers, publish edits and reclaim graphs on this thread.
@@ -644,6 +685,19 @@ impl Control {
         retake_frame: Option<u64>,
         acknowledge: Box<dyn Fn(Option<u64>) -> bool + Send>,
     ) -> Result<Option<BusCapture>, BusCaptureStartError> {
+        self.arm_rolling_take(stamp, source, retake_frame, acknowledge, false)
+            .map(|take| take.bus)
+    }
+
+    /// Begin the Session pass only if the input clock accepts this same rendered sample.
+    pub fn arm_rolling_take(
+        &mut self,
+        stamp: GraphStamp,
+        source: Option<(NodeId, usize)>,
+        retake_frame: Option<u64>,
+        acknowledge: Box<dyn Fn(Option<u64>) -> bool + Send>,
+        follow_session: bool,
+    ) -> Result<RollingCapture, BusCaptureStartError> {
         if !self.shared.accepting_graphs.load(Acquire) {
             return Err(BusCaptureStartError::Closed);
         }
@@ -654,11 +708,16 @@ impl Control {
             .intent
             .seek_version
             .wrapping_add(u64::from(retake_frame.is_some()));
+        let session = follow_session
+            .then(SessionRequestId::allocate)
+            .transpose()
+            .map_err(|_| BusCaptureStartError::IdExhausted)?;
         let capture = self.bus.start(
             &self.shared,
             self.intent.render_stamp(),
             source,
             Some(bus_capture::RollingStart {
+                session: session.map(|id| (stamp, id)),
                 seek_version,
                 acknowledge,
                 state: bus_capture::RollingState::Pending,
@@ -667,7 +726,10 @@ impl Control {
         if let Some(frame) = retake_frame {
             self.seek(frame);
         }
-        Ok(capture)
+        Ok(RollingCapture {
+            bus: capture,
+            session: session.map(|id| self.session.pass(id)),
+        })
     }
 
     /// Replace the active touches for this exact graph. Missing faders return to their
@@ -890,7 +952,7 @@ impl Control {
         self.hosted_attach = None;
         self.check_hosted_attach(request.stamp)?;
         let receipt = HostedAttachReceipt {
-            outcome: Arc::new(AtomicU8::new(0)),
+            outcome: Arc::new(AtomicU8::new(ATTACH_PENDING)),
             shared: Arc::clone(&self.shared),
         };
         self.queue_graph(
@@ -1151,18 +1213,36 @@ impl Control {
         frames: u64,
         mixer: Box<CountInMixer>,
     ) -> Result<(), CountInError> {
+        self.arm_arrangement_take(stamp, frame, frames, mixer, false)
+            .map(|_| ())
+    }
+
+    /// Open a Session pass at the first Arrangement sample, after the count-in.
+    pub fn arm_arrangement_take(
+        &mut self,
+        stamp: GraphStamp,
+        frame: u64,
+        frames: u64,
+        mixer: Box<CountInMixer>,
+        follow_session: bool,
+    ) -> Result<Option<SessionPass>, CountInError> {
         if stamp != self.intent.stamp {
             return Err(CountInError::Stale);
         }
+        let session = follow_session
+            .then(SessionRequestId::allocate)
+            .transpose()
+            .map_err(|_| CountInError::IdExhausted)?;
         self.schedule_count_in(
             frames,
             mixer,
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
                 frame,
-                slot: None,
+                start: count_in::Start::Arrangement(session.map(|id| (stamp, id))),
             }),
-        )
+        )?;
+        Ok(session.map(|id| self.session.pass(id)))
     }
 
     /// Queue an empty Session recording on the first playback sample after the count-in.
@@ -1185,7 +1265,7 @@ impl Control {
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
                 frame,
-                slot: Some(slot),
+                start: count_in::Start::Slot(slot.0, slot.1),
             }),
         )
     }
@@ -1201,7 +1281,9 @@ impl Control {
         }
         let version = self.intent.count_in_version.wrapping_add(1);
         self.count_in.request(version, mixer, boundary)?;
-        if let Some(boundary) = boundary.filter(|boundary| boundary.slot.is_none()) {
+        if let Some(boundary) =
+            boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement(_)))
+        {
             self.intent.position = SeekPosition::Frame(boundary.frame);
             self.intent.seek_version = self.intent.seek_version.wrapping_add(1);
         }
@@ -1610,6 +1692,7 @@ impl Control {
             snapshot.session_beat = 0.0;
             snapshot.session_bpm = 0.0;
             snapshot.session_meter = None;
+            snapshot.session_recording_position = None;
             snapshot.hosted_unavailable = snapshot.hosted_insert_count;
             snapshot.hosted_callback_exceeds_pipeline = false;
         }
@@ -1656,7 +1739,7 @@ pub struct AudioEndpoint {
     live: live_midi::LiveAudio,
     midi_preview: midi_preview::Audio,
     active: Option<Box<Graph>>,
-    strata_page_wait: u8,
+    graph_page_wait: u8,
     shared: Arc<Shared>,
     seek_version: u64,
     stop_version: u64,
@@ -1684,14 +1767,15 @@ impl AudioEndpoint {
     }
 
     pub fn process(&mut self, output: &mut [[f32; 2]]) {
-        self.begin_block();
+        self.begin_block(output.len());
+        let hybrid_began = self.begin_hybrid_callback(output.len());
         let mut peak = [0.0; 2];
         self.render_frames(output, None, &mut peak, &mut None);
         if self.faulted {
             output.fill([0.0; 2]);
             peak = [0.0; 2];
         }
-        self.end_block(peak, output.len());
+        self.end_block(peak, output.len(), hybrid_began);
     }
 
     pub fn process_interleaved(&mut self, output: &mut [f32], channels: usize) {
@@ -1749,7 +1833,9 @@ impl AudioEndpoint {
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
     ) {
-        self.begin_block();
+        let callback_frames = output.len().checked_div(channels).unwrap_or(0);
+        self.begin_block(callback_frames);
+        let hybrid_began = self.begin_hybrid_callback(callback_frames);
         let silence = convert(0.0);
         let mut peak = [0.0; 2];
 
@@ -1765,13 +1851,12 @@ impl AudioEndpoint {
                     .as_ref()
                     .is_some_and(|graph| graph.renderer.has_live_preview()))
         {
-            let frames = output.len() / channels;
-            let pre_roll = self.count_in.prefix_len(frames);
+            let pre_roll = self.count_in.prefix_len(callback_frames);
             self.active
                 .as_mut()
                 .expect("active graph")
                 .renderer
-                .begin_master_pan_callback(frames - pre_roll);
+                .begin_master_pan_callback(callback_frames - pre_roll);
             let mut scratch = [[0.0; 2]; SCRATCH_FRAMES];
             let mut cue = [[0.0; 2]; SCRATCH_FRAMES];
             for chunk in output.chunks_mut(channels.saturating_mul(SCRATCH_FRAMES)) {
@@ -1810,10 +1895,10 @@ impl AudioEndpoint {
         } else {
             output.fill(silence);
         }
-        self.end_block(peak, output.len().checked_div(channels).unwrap_or(0));
+        self.end_block(peak, callback_frames, hybrid_began);
     }
 
-    fn begin_block(&mut self) {
+    fn begin_block(&mut self, frames: usize) {
         if self.faulted || !self.shared.control_alive.load(Acquire) {
             self.playing = false;
             return;
@@ -1821,24 +1906,55 @@ impl AudioEndpoint {
         // Acquire the request tail before reading the transport intent that precedes those requests.
         let requests = self.session.count();
         let live_count = self.live.count();
+        let mut attach_intent = None;
         for _ in 0..GRAPH_QUEUE_CAPACITY {
             if self.retired.slots() <= 2 {
                 break;
             }
-            // A cold incoming Session slot can be paged in while the current graph plays.
-            if self.strata_page_wait < STRATA_PAGE_WAIT_BLOCKS
-                && self.pending.slots() == 1
-                && self.pending.peek().is_ok_and(|graph| {
-                    let current = self.active.as_ref().expect("active graph");
-                    matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
-                        if source_renderer == current.render_stamp
-                            && current.renderer.has_strata(effect))
-                        && !graph
-                            .renderer
-                            .strata_tempo_session_pages_ready(&current.renderer)
-                })
-            {
-                self.strata_page_wait += 1;
+            let Ok(graph) = self.pending.peek() else {
+                break;
+            };
+            let alone = self.pending.slots() == 1;
+            let can_defer = alone && (frames == 0 || self.graph_page_wait < GRAPH_PAGE_WAIT_BLOCKS);
+            let current = self.active.as_ref().expect("active graph");
+            let same_stamp_attach = graph
+                .hosted_attach
+                .as_ref()
+                .is_some_and(|outcome| outcome.load(Acquire) == ATTACH_PENDING)
+                && graph.render_stamp == current.render_stamp;
+            let streamed_attach = same_stamp_attach && graph.renderer.has_streamed_audio();
+            // Use the same transport intent for page checks and this callback's render.
+            let checked_intent = same_stamp_attach
+                .then(|| self.shared.intent.read().map(Intent::from_words))
+                .flatten();
+            let intent_blocks_attach = same_stamp_attach
+                && checked_intent.is_none_or(|intent| {
+                    streamed_attach && intent.seek_version != self.seek_version
+                });
+            let recording_blocks_attach = same_stamp_attach
+                && (self.bus.blocks_graph_attach()
+                    || self.session.recording_stamp().is_some()
+                    || self.count_in.is_active());
+            if alone && (recording_blocks_attach || intent_blocks_attach) {
+                break;
+            }
+            let attach_ready = if streamed_attach {
+                graph
+                    .renderer
+                    .hosted_attach_stream_pages_ready(&current.renderer, frames)
+            } else {
+                Ok(true)
+            };
+            let cold_strata = can_defer
+                && matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+                    if source_renderer == current.render_stamp
+                        && current.renderer.has_strata(effect))
+                && !graph
+                    .renderer
+                    .strata_tempo_session_pages_ready(&current.renderer);
+            if can_defer && (matches!(attach_ready, Ok(false)) || cold_strata) {
+                // Polling commands does not consume a device buffer.
+                self.graph_page_wait += u8::from(frames != 0);
                 break;
             }
             let Ok(slot) = self.retired.write_chunk_uninit(1) else {
@@ -1847,10 +1963,20 @@ impl AudioEndpoint {
             let Ok(mut graph) = self.pending.pop() else {
                 break;
             };
-            self.strata_page_wait = 0;
+            self.graph_page_wait = 0;
             let current = self.active.as_mut().expect("active graph");
             if let Some(outcome) = &graph.hosted_attach {
-                if graph.render_stamp != current.render_stamp
+                if outcome
+                    .compare_exchange(ATTACH_PENDING, ATTACH_CLAIMED, AcqRel, Acquire)
+                    .is_err()
+                {
+                    slot.fill_from_iter([Retired::Graph(graph)]);
+                    continue;
+                }
+                if recording_blocks_attach
+                    || intent_blocks_attach
+                    || !matches!(attach_ready, Ok(true))
+                    || graph.render_stamp != current.render_stamp
                     || !graph
                         .renderer
                         .effect_parameter_previews()
@@ -1883,9 +2009,13 @@ impl AudioEndpoint {
                 }));
                 match adopted {
                     Ok(true) => {
+                        // A fold may have advanced the presentation while this attach was held.
+                        graph.stamp = checked_intent
+                            .filter(|intent| intent.renders(current.stamp))
+                            .map_or(current.stamp, |intent| intent.stamp);
                         graph.external_routes_from = current.external_routes_from;
                         self.session.event(
-                            current.stamp,
+                            graph.stamp,
                             SessionEventKind::GraphReplaced {
                                 next: graph.stamp,
                                 frame: current.renderer.position(),
@@ -1902,12 +2032,17 @@ impl AudioEndpoint {
                             .as_ref()
                             .expect("hosted attach outcome")
                             .store(HostedAttachOutcome::Applied as u8, Release);
+                        if (alone || streamed_attach) && checked_intent.is_some() {
+                            attach_intent = checked_intent;
+                            break;
+                        }
                     }
                     Ok(false) => {
                         outcome.store(HostedAttachOutcome::Rejected as u8, Release);
                         slot.fill_from_iter([Retired::Graph(graph)]);
                     }
                     Err(payload) => {
+                        outcome.store(HostedAttachOutcome::Rejected as u8, Release);
                         slot.fill_from_iter([Retired::Graph(graph)]);
                         self.renderer_panicked(payload);
                         return;
@@ -2059,7 +2194,7 @@ impl AudioEndpoint {
             self.click.apply_sounds(&mut graph.renderer);
             self.click.apply_output(&mut graph.renderer);
         }
-        let intent = self.shared.intent.read().map(Intent::from_words);
+        let intent = attach_intent.or_else(|| self.shared.intent.read().map(Intent::from_words));
         let Some(intent) = intent else { return };
         let graph = self.active.as_mut().expect("active graph");
         if intent.renders(graph.stamp) {
@@ -2119,6 +2254,12 @@ impl AudioEndpoint {
             );
         }
 
+        // Quantize launches against the armed timeline even while the prefix holds it still.
+        let arrangement_running = arrangement_running
+            || matches!(
+                self.count_in.boundary().map(|b| b.start),
+                Some(count_in::Start::Arrangement(_))
+            );
         for _ in 0..requests {
             let Some(request) = self.session.next(|request| {
                 // A presentation change may follow a renderer still waiting for retirement space.
@@ -2222,7 +2363,7 @@ impl AudioEndpoint {
             } else {
                 None
             };
-            if let Err(payload) = self.count_in.render(prefix, mix_cue) {
+            if let Err(payload) = self.count_in.render(prefix, mix_cue, !tail.is_empty()) {
                 self.renderer_panicked(payload);
                 prefix.fill([0.0; 2]);
                 tail.fill([0.0; 2]);
@@ -2263,17 +2404,27 @@ impl AudioEndpoint {
             }
             self.playing = !self.count_in.is_active();
             if self.playing
-                && let Some((track, scene)) = boundary.and_then(|boundary| boundary.slot)
+                && let Some(boundary) = boundary
             {
-                let mut launched = false;
-                self.run_renderer(|renderer, _, _, _| {
-                    launched = renderer
-                        .queue_empty_recording(track, scene, true, true)
-                        .is_ok();
-                });
-                if !launched {
-                    self.count_in.reject();
-                    self.playing = false;
+                match boundary.start {
+                    count_in::Start::Arrangement(Some((stamp, id))) => {
+                        self.run_renderer(|renderer, session, _, _| {
+                            session.capture_slots(renderer, stamp, Some(id));
+                        });
+                    }
+                    count_in::Start::Arrangement(None) => {}
+                    count_in::Start::Slot(track, scene) => {
+                        let mut launched = false;
+                        self.run_renderer(|renderer, _, _, _| {
+                            launched = renderer
+                                .queue_empty_recording(track, scene, true, true)
+                                .is_ok();
+                        });
+                        if !launched {
+                            self.count_in.reject();
+                            self.playing = false;
+                        }
+                    }
                 }
             }
             if tail.is_empty() {
@@ -2335,10 +2486,15 @@ impl AudioEndpoint {
                 let position = renderer.position();
                 let faulted = renderer.faulted();
                 if playing {
+                    let writer = if frames.is_empty() {
+                        None
+                    } else {
+                        bus.writer(render_stamp, position, faulted, |(stamp, id)| {
+                            session.capture_slots(renderer, stamp, Some(id));
+                        })
+                    };
                     let emit = session.performance(stamp);
-                    if !frames.is_empty()
-                        && let Some(writer) = bus.writer(render_stamp, position, faulted)
-                    {
+                    if let Some(writer) = writer {
                         if !writer.render(renderer, frames, cue.as_deref_mut(), emit) {
                             frames.fill([0.0; 2]);
                             if let Some(cue) = cue.as_deref_mut() {
@@ -2419,16 +2575,36 @@ impl AudioEndpoint {
             .fill_from_iter([Retired::Panic(payload)]);
     }
 
-    fn end_block(&mut self, peak: [f32; 2], callback_frames: usize) {
+    fn begin_hybrid_callback(&self, frames: usize) -> Option<std::time::Instant> {
+        if frames != 0 && (self.playing || self.count_in.is_active()) {
+            self.active
+                .as_ref()?
+                .renderer
+                .begin_device_hybrid_callback()
+        } else {
+            None
+        }
+    }
+
+    fn end_block(
+        &mut self,
+        peak: [f32; 2],
+        callback_frames: usize,
+        hybrid_began: Option<std::time::Instant>,
+    ) {
         let graph = self.active.as_ref().expect("active graph");
-        self.shared.snapshot.write(
-            graph
-                .snapshot(peak, self.playing, self.faulted, callback_frames)
-                .words(),
-        );
+        let mut snapshot = graph.snapshot(peak, self.playing, self.faulted, callback_frames);
+        snapshot.session_recording_position = self.session.recording_position(snapshot.position);
+        self.shared.snapshot.write(snapshot.words());
         self.count_in.report();
         if self.faulted {
             self.close_session();
+        } else if self.playing
+            && let Some(began) = hybrid_began
+        {
+            graph
+                .renderer
+                .finish_device_hybrid_callback(callback_frames, began);
         }
     }
 
@@ -2560,6 +2736,32 @@ mod tests {
             control.publish_hosted_attach(old, renderer()),
             Err(PublishError::Stale)
         ));
+    }
+
+    #[test]
+    fn attach_defers_when_the_transport_is_publishing_a_fold() {
+        let document = ndms_project::ProjectDocument::new();
+        let renderer = || Renderer::prepare(&document, 48_000).unwrap();
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (mut control, mut audio) = connect(renderer(), stamp);
+        let attach = control.request_hosted_attach(stamp).unwrap();
+        let receipt = control.publish_hosted_attach(attach, renderer()).unwrap();
+        let sequence = control.shared.intent.sequence.fetch_add(1, SeqCst);
+        audio.process(&mut [[0.0; 2]; 64]);
+        assert_eq!(receipt.outcome(), None);
+        assert!(control.poll_session_event().is_none());
+        control.shared.intent.sequence.store(sequence + 2, SeqCst);
+        let folded = GraphStamp {
+            revision: 1,
+            ..stamp
+        };
+        control.publish_device_fold(folded).unwrap();
+        audio.process(&mut [[0.0; 2]; 64]);
+        assert_eq!(receipt.outcome(), Some(HostedAttachOutcome::Applied));
+        assert_eq!(control.poll_session_event().unwrap().stamp, folded);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use egui::{
 use super::*;
 
 mod clip_scope;
+mod device_chain;
 
 const ROOT: ViewportId = ViewportId::ROOT;
 
@@ -59,10 +60,9 @@ impl DesktopWindows {
                         raw(id, false, vec![])
                     }
                 };
-                input.screen_rect = Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    viewport.builder.inner_size.unwrap(),
-                ));
+                input.screen_rect.get_or_insert_with(|| {
+                    Rect::from_min_size(egui::Pos2::ZERO, viewport.builder.inner_size.unwrap())
+                });
                 input.viewports.entry(id).or_default().parent = Some(viewport.ids.parent);
                 let output = ctx.run(input, viewport.viewport_ui_cb);
                 children.borrow_mut().output.insert(id, output);
@@ -182,7 +182,8 @@ fn raw(id: ViewportId, focused: bool, events: Vec<Event>) -> RawInput {
         viewport_id: id,
         focused,
         events,
-        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 1000.0))),
+        screen_rect: (id == ROOT)
+            .then(|| Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 1000.0))),
         ..Default::default()
     };
     input.viewports.insert(
@@ -338,6 +339,10 @@ fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
 fn detached_device_editor_uses_the_root_history() {
     let mut ui = DesktopWindows::new();
     ui.idle(ROOT);
+    assert_ne!(
+        control(&ui.root, "Audio output and MIDI ports").0,
+        control(&ui.root, "Devices").0
+    );
     ui.click(ROOT, "Devices");
     ui.click(ROOT, "Synth: Open this device in a separate window");
     let device = *ui.children.borrow().output.keys().next().unwrap();
@@ -750,16 +755,18 @@ fn f0157_automation_shortcut_toggles_once_in_the_focused_viewport() {
 
     ui.click(ROOT, "Automation");
     assert_eq!(mode(&ui), Some(Toggled::False));
-    ui.click(ROOT, "Devices");
-    ui.click(ROOT, "Synth: Open this device in a separate window");
+    ui.click(clip_id(), "Synth: Open this device in a separate window");
     let device = ui
-        .children
-        .borrow()
-        .output
-        .keys()
-        .copied()
-        .find(|id| *id != mixer_id() && *id != clip_id())
-        .unwrap();
+        .root
+        .viewport_output
+        .iter()
+        .find_map(|(id, output)| {
+            (output.builder.title.as_deref() == Some("Synth · Keys")).then_some(*id)
+        })
+        .expect("detached Synth viewport");
+    ui.inspect(device, |out| {
+        assert!(!control(out, "Dock device editor").1.is_disabled());
+    });
     ui.shortcut(device, Key::A, chord);
     assert_eq!(mode(&ui), Some(Toggled::True));
     assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
@@ -807,20 +814,27 @@ fn f0157_automation_rebinds_yield_to_editing_and_unfocused_windows() {
     ui.idle(ROOT);
     assert_eq!(mode(&ui), Some(Toggled::False));
 
-    for (viewport, control_name) in [
-        (ROOT, "Playhead beat"),
-        (mixer_id(), "Keys gain, linear multiplier value"),
+    for (viewport, control_name, text) in [
+        (ROOT, "Playhead beat", "1.25"),
+        (mixer_id(), "Keys gain, linear multiplier value", "1.25 ×"),
     ] {
         ui.click(viewport, control_name);
+        ui.inspect(viewport, |out| {
+            assert_eq!(
+                out.platform_output.accesskit_update.as_ref().unwrap().focus,
+                control(out, control_name).0
+            );
+        });
         ui.frame(raw(
             viewport,
             true,
             vec![
-                Event::Text("1.25".into()),
+                Event::Text(text.into()),
                 release(Key::F4),
                 key(Key::F4, Modifiers::NONE),
             ],
         ));
+        assert_eq!(mode(&ui), Some(Toggled::False));
         ui.shortcut(viewport, Key::Enter, Modifiers::NONE);
         assert_eq!(mode(&ui), Some(Toggled::False));
         ui.inspect(viewport, |out| {

@@ -21,7 +21,7 @@ use shortcuts::Slot;
 
 use crate::{scripting::PaletteTool, theme};
 
-pub(crate) const MAX_PERFORMANCE_MIDI_INPUTS: usize = 16;
+const MAX_PERFORMANCE_MIDI_INPUTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Shortcut {
@@ -39,6 +39,8 @@ pub enum Shortcut {
     AutomationMode,
     #[serde(rename = "view.maximizeDetail")]
     MaximizeClip,
+    #[serde(rename = "view.assistant")]
+    ToggleAssistant,
     Undo,
     Redo,
     Consolidate,
@@ -176,6 +178,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         MaximizeClip,
         "Clip editor fills the window",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F),
+    ),
+    (
+        ToggleAssistant,
+        "Assistant",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::H),
     ),
     (
         Undo,
@@ -361,14 +368,30 @@ impl Language {
             "Settings: Graphics" => "設定：グラフィックス",
             "In use" => "使用中",
             "Renderer details unavailable" => "描画器の詳細を取得できません",
-            "This build uses OpenGL. CPU and GPU selection is unavailable." => {
-                "このビルドは OpenGL を使用します。CPU や GPU の選択には対応していません。"
+            "Rendering" => "描画方式",
+            "Automatic OpenGL" => "OpenGL（自動）",
+            "Require hardware-accelerated OpenGL" => "ハードウェアアクセラレーションを必須にする",
+            "This build uses OpenGL with system-selected drivers." => {
+                "このビルドは、システムが選択したドライバーで OpenGL を使います。"
             }
-            "Safe graphics startup requested the default presentation." => {
-                "セーフ起動で既定のフレーム表示方式を要求しました。"
+            "Safe graphics startup uses default settings for this launch." => {
+                "セーフ起動では今回のみ既定のグラフィックス設定を使います。"
             }
-            "Graphics preferences could not be read. This run uses the default presentation." => {
-                "グラフィックス設定を読み込めなかったため、既定のフレーム表示方式を使用します。"
+            "Saved graphics settings failed to initialize. This run uses default graphics settings." => {
+                "保存済みのグラフィックス設定で初期化できなかったため、今回は既定の設定を使います。"
+            }
+            "A previous startup with these graphics settings ended before its first frame was confirmed. This run uses default graphics settings." => {
+                "このグラフィックス設定での前回の起動は最初の描画完了を確認できずに終了したため、今回は既定の設定を使います。"
+            }
+            "Graphics startup recovery is unavailable. This run uses default graphics settings." => {
+                "グラフィックス起動時の復旧を利用できないため、今回は既定の設定を使います。"
+            }
+            "Choose new graphics settings and apply them before restarting." => {
+                "グラフィックス設定を変更して適用し、再起動してください。"
+            }
+            "Use default graphics settings" => "既定のグラフィックス設定を使う",
+            "Some graphics preferences could not be read. Defaults apply to those options." => {
+                "読み込めなかったグラフィックス設定には既定値を使います。"
             }
             "Frame presentation" => "フレーム表示",
             "This run requests vertical sync." => "この起動では垂直同期を要求しています。",
@@ -380,6 +403,9 @@ impl Language {
             }
             "Show desktop frame rate" => "デスクトップのフレームレートを表示",
             "Could not save graphics settings" => "グラフィックス設定を保存できませんでした",
+            "Show devices in the detached clip editor" => {
+                "分離したクリップエディターにデバイスを表示"
+            }
             "Editing" => "編集",
             "Session grid" => "セッショングリッド",
             "Scenes down" => "シーンを縦に並べる",
@@ -599,6 +625,12 @@ impl Language {
             "Gamepads" => "ゲームパッド",
             "Performance MIDI inputs" => "演奏用 MIDI 入力",
             "Refresh MIDI inputs" => "MIDI 入力を更新",
+            "Choose MIDI inputs in Settings…" => "設定で MIDI 入力を選択…",
+            "Gamepad input enabled" => "ゲームパッド入力が有効です",
+            "No physical MIDI inputs enabled." => "有効な物理 MIDI 入力はありません。",
+            "Only {limit} MIDI inputs are active. Change the selection in Settings." => {
+                "有効な MIDI 入力は {limit} 台までです。設定で選択を変更できます。"
+            }
             "Unavailable MIDI input" => "利用できない MIDI 入力",
             "Selected MIDI input" => "選択済みの MIDI 入力",
             "No MIDI inputs found." => "MIDI 入力が見つかりません。",
@@ -650,6 +682,7 @@ impl Language {
             "Assistant" => "アシスタント",
             "Close Scripts" => "スクリプトを閉じる",
             "Close Assistant" => "アシスタントを閉じる",
+            "Reset Scripts and Assistant width" => "スクリプトとアシスタントの幅をリセット",
             "Reset Scripts and Assistant split" => "スクリプトとアシスタントの分割位置をリセット",
             "Devices" => "デバイス",
             "Mixer" => "ミキサー",
@@ -1021,6 +1054,24 @@ impl Language {
             "Import SF2 or SFZ instrument…" => "SF2 または SFZ 音源を読み込む…",
             "Local MCP · Running" => "ローカル MCP · 実行中",
             "Local MCP…" => "ローカル MCP…",
+            "Theme, scale, text and waveforms" => "テーマ、拡大率、文字、波形",
+            "Where panels sit in the main window" => "メインウィンドウのパネル配置",
+            "The language of menus and panels" => "メニューとパネルの言語",
+            "How NDMS draws its windows" => "ウィンドウの描画方式",
+            "Piano roll, arrangement, Session and the detail panel" => {
+                "ピアノロール、アレンジ、セッション、詳細パネル"
+            }
+            "Project version history" => "プロジェクトの版履歴",
+            "Customize keyboard shortcuts" => "キーボードショートカットの設定",
+            "Audio playback from disk or memory" => "ディスクまたはメモリからのオーディオ再生",
+            "Choose and name recording inputs" => "録音入力の選択と名前の設定",
+            "MIDI input ports and per-note expression" => "MIDI 入力ポートとノートごとの表現",
+            "Play notes or drive mapped controls" => "ノートの演奏や割り当てた操作",
+            "Plug-in folders, scanning and visibility" => "プラグインのフォルダー、スキャン、表示",
+            "Phones and tablets on this network" => {
+                "このネットワーク上のスマートフォンやタブレット"
+            }
+            "Let an AI assistant work in NDMS" => "AI アシスタントによる NDMS の操作",
             "Remote control" => "リモート操作",
             "Remote" => "リモート",
             "AI control (MCP)" => "AI 操作 (MCP)",
@@ -1261,6 +1312,8 @@ pub struct Preferences {
     pub language: Language,
     #[serde(skip_serializing_if = "translations::Packs::is_empty")]
     translations: translations::Packs,
+    #[serde(skip)]
+    startup_language_override: Option<Translation>,
     pub(crate) last_seen_version: Option<String>,
     pub classic: bool,
     pub(crate) appearance: theme::Appearance,
@@ -1273,14 +1326,15 @@ pub struct Preferences {
     pub lookahead: bool,
     pub piano_roll_single_click_adds_note: bool,
     pub piano_roll_label_all_notes: bool,
+    pub(crate) detached_clip_show_devices: bool,
     pub fade_audio_on_split: bool,
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
     pub(crate) show_graphics_fps: bool,
-    // The presentation preference is loaded separately before eframe initializes.
+    // The graphics preferences are loaded separately before eframe initializes.
     #[serde(skip)]
-    graphics_presentation: graphics::Presentation,
+    graphics_options: graphics::Options,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1321,6 +1375,7 @@ impl Default for Preferences {
         Self {
             language: Language::default(),
             translations: translations::Packs::default(),
+            startup_language_override: None,
             last_seen_version: None,
             classic: false,
             appearance: Default::default(),
@@ -1331,12 +1386,13 @@ impl Default for Preferences {
             lookahead: false,
             piano_roll_single_click_adds_note: false,
             piano_roll_label_all_notes: false,
+            detached_clip_show_devices: true,
             fade_audio_on_split: true,
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
             show_graphics_fps: false,
-            graphics_presentation: Default::default(),
+            graphics_options: Default::default(),
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
@@ -1378,7 +1434,34 @@ impl Preferences {
     }
 
     pub(crate) fn translation(&self) -> Translation {
+        self.startup_language_override
+            .clone()
+            .unwrap_or_else(|| self.saved_translation())
+    }
+
+    pub(crate) fn ui_language(&self) -> Language {
+        self.startup_language_override
+            .as_ref()
+            .map_or(self.language, Translation::builtin_language)
+    }
+
+    fn saved_translation(&self) -> Translation {
         self.translations.translation(self.language)
+    }
+
+    pub(crate) fn approved_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
+        self.performance_midi_inputs
+            .iter()
+            .copied()
+            .take(MAX_PERFORMANCE_MIDI_INPUTS)
+    }
+
+    pub(crate) fn midi_input_limit_warning(&self) -> Option<String> {
+        (self.performance_midi_inputs.len() > MAX_PERFORMANCE_MIDI_INPUTS).then(|| {
+            self.ui_language()
+                .text("Only {limit} MIDI inputs are active. Change the selection in Settings.")
+                .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
+        })
     }
 
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
@@ -1535,6 +1618,7 @@ impl Preferences {
                         | OpenMenu
                         | AutomationMode
                         | MaximizeClip
+                        | ToggleAssistant
                         | Consolidate
                         | GroupTracks
                         | UngroupTracks
@@ -1680,25 +1764,70 @@ enum Page {
     Connection(ConnectionPage),
 }
 
+const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
+    (
+        "Devices",
+        &[
+            Page::AudioEngine,
+            Page::Connection(ConnectionPage::Inputs),
+            Page::Midi,
+            Page::Connection(ConnectionPage::Gamepads),
+        ],
+    ),
+    (
+        "Remote control",
+        &[
+            Page::Connection(ConnectionPage::Remote),
+            Page::Connection(ConnectionPage::Mcp),
+        ],
+    ),
+    ("Plug-ins", &[Page::Plugins]),
+    (
+        "General",
+        &[
+            Page::Appearance,
+            Page::Layout,
+            Page::Graphics,
+            Page::Language,
+            Page::Editing,
+            Page::Library,
+            Page::Shortcuts,
+        ],
+    ),
+];
+
 impl Page {
-    fn label(self) -> &'static str {
+    fn navigation(self) -> (&'static str, &'static str, char) {
         match self {
-            Self::Appearance => "Appearance",
-            Self::Layout => "Layout",
-            Self::Language => "Language",
-            Self::Graphics => "Graphics",
-            Self::Editing => "Editing",
-            Self::Library => "Library",
-            Self::Shortcuts => "Shortcuts",
-            Self::AudioEngine => "Audio engine",
-            Self::Connection(ConnectionPage::Inputs) => "Inputs",
-            Self::Midi => "MIDI",
-            Self::Connection(ConnectionPage::Gamepads) => "Gamepads",
-            Self::Plugins => "Plug-ins",
-            Self::Connection(ConnectionPage::Remote) => "Remote",
-            Self::Connection(ConnectionPage::Mcp) => "AI control (MCP)",
+            Self::Appearance => ("Appearance", "Theme, scale, text and waveforms", '☆'),
+            Self::Layout => ("Layout", "Where panels sit in the main window", '⊞'),
+            Self::Language => ("Language", "The language of menus and panels", '🌐'),
+            Self::Graphics => ("Graphics", "How NDMS draws its windows", '▣'),
+            Self::Editing => (
+                "Editing",
+                "Piano roll, arrangement, Session and the detail panel",
+                '✏',
+            ),
+            Self::Library => ("Library", "Project version history", '☰'),
+            Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
+            Self::AudioEngine => ("Audio engine", "Audio playback from disk or memory", '♪'),
+            Self::Connection(ConnectionPage::Inputs) => {
+                ("Inputs", "Choose and name recording inputs", '◎')
+            }
+            Self::Midi => ("MIDI", "MIDI input ports and per-note expression", '♫'),
+            Self::Connection(ConnectionPage::Gamepads) => {
+                ("Gamepads", "Play notes or drive mapped controls", '🎮')
+            }
+            Self::Plugins => ("Plug-ins", "Plug-in folders, scanning and visibility", '🔌'),
+            Self::Connection(ConnectionPage::Remote) => {
+                ("Remote", "Phones and tablets on this network", '📱')
+            }
+            Self::Connection(ConnectionPage::Mcp) => {
+                ("AI control (MCP)", "Let an AI assistant work in NDMS", '⚡')
+            }
         }
     }
+
     fn show(
         self,
         ui: &mut egui::Ui,
@@ -1708,7 +1837,6 @@ impl Page {
         can_change_storage: bool,
         connection_panel: impl FnOnce(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
-        let lang = draft.language;
         let translation = draft.translation();
         let tr = |s: &'static str| translation.text(s);
         match self {
@@ -1744,7 +1872,7 @@ impl Page {
                 connection_panel(page, ui, draft);
             }
             Page::Connection(page) => connection_panel(page, ui, draft),
-            Page::Layout => draft.dock_placement.show(ui, lang),
+            Page::Layout => draft.dock_placement.show(ui, &translation),
             Page::Language => unreachable!("Language uses the translation library"),
             Page::AudioEngine => {
                 ui.add_enabled(
@@ -1802,6 +1930,10 @@ impl Page {
                     tr("Label every note in the piano roll"),
                 );
                 ui.checkbox(
+                    &mut draft.detached_clip_show_devices,
+                    tr("Show devices in the detached clip editor"),
+                );
+                ui.checkbox(
                     &mut draft.fade_audio_on_split,
                     tr("Fade audio clips when splitting"),
                 );
@@ -1824,14 +1956,66 @@ impl Page {
     }
 }
 
+fn settings_page_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    description: &str,
+    icon: char,
+) -> egui::Response {
+    use egui::AtomExt as _;
+
+    let icon_size = 16.0;
+    let icon_id = egui::Id::new("settings-page-icon");
+    let button = egui::Button::selectable(
+        selected,
+        (
+            egui::Atom::custom(icon_id, [icon_size, icon_size]),
+            label.atom_shrink(true),
+        ),
+    )
+    .wrap()
+    .min_size(egui::vec2(ui.available_width(), 24.0))
+    .atom_ui(ui);
+    let response = &button.response;
+    if let Some((_, rect)) = button.custom_rects().next() {
+        let visuals = ui.style().interact_selectable(response, selected);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::proportional(14.0),
+            visuals.text_color(),
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_description(description));
+    button.response.on_hover_text(description)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Restart {
+    Language,
+    Graphics,
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub current: Preferences,
     draft: Option<Preferences>,
     startup_translation: Translation,
     translation_error: Option<String>,
-    restart_for_translation: bool,
+    restart_for_settings: Option<Restart>,
     page: Page,
+    reveal_settings_page: bool,
     graphics: graphics::Graphics,
     appearance_editor: appearance::Editor,
     shortcut_editor: shortcuts::Editor,
@@ -1846,12 +2030,18 @@ pub struct Settings {
     themes: theme::user::UserThemes,
 }
 
+fn unique_midi_input(ports: &[ndms_io::MidiPortInfo], id: i32) -> Option<&str> {
+    let mut matching = ports.iter().filter(|port| port.id == id);
+    let port = matching.next()?;
+    matching.next().is_none().then_some(port.name.as_str())
+}
+
 fn midi_input_choices(
     ui: &mut egui::Ui,
     draft: &mut Preferences,
     inventory: &mut Option<Result<ndms_io::MidiInventory, String>>,
 ) {
-    let language = draft.language;
+    let language = draft.ui_language();
     let tr = |s| language.text(s);
     ui.separator();
     ui.strong(tr("Performance MIDI inputs"));
@@ -1883,16 +2073,15 @@ fn midi_input_choices(
         .performance_midi_inputs
         .iter()
         .copied()
-        .filter(|id| ports.iter().filter(|port| port.id == *id).count() != 1)
+        .filter(|id| unique_midi_input(ports, *id).is_none())
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
         let mut selected = draft.performance_midi_inputs.contains(&id);
-        let over_limit = available
-            && if selected {
-                draft.performance_midi_inputs.range(..id).count() >= MAX_PERFORMANCE_MIDI_INPUTS
-            } else {
-                draft.performance_midi_inputs.len() >= MAX_PERFORMANCE_MIDI_INPUTS
-            };
+        let over_limit = if selected {
+            !draft.approved_midi_ports().any(|approved| approved == id)
+        } else {
+            draft.performance_midi_inputs.len() >= MAX_PERFORMANCE_MIDI_INPUTS
+        };
         let label = if over_limit {
             let reason = tr("Not connected ({limit} MIDI input limit)")
                 .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string());
@@ -1920,19 +2109,76 @@ fn midi_input_choices(
         ui.push_id(id, |ui| choose(ui, id, &label, false));
     }
     for port in ports {
-        if ports.iter().filter(|other| other.id == port.id).count() == 1 {
+        if unique_midi_input(ports, port.id).is_some() {
             ui.push_id(port.id, |ui| choose(ui, port.id, &port.name, true));
         }
     }
 }
 
 impl Settings {
-    pub(crate) fn remember_startup_translation(&mut self) {
-        self.startup_translation = self.current.translation();
+    pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
+        self.midi_inventory = Some(inventory);
     }
 
-    pub(crate) fn take_translation_restart(&mut self) -> bool {
-        std::mem::take(&mut self.restart_for_translation)
+    pub(crate) fn midi_inventory_error(&self) -> Option<&str> {
+        match self.midi_inventory.as_ref()? {
+            Ok(inventory) => inventory.error.as_deref(),
+            Err(error) => Some(error),
+        }
+    }
+
+    fn midi_input_name(&self, id: i32) -> Option<&str> {
+        let inventory = self.midi_inventory.as_ref()?.as_ref().ok()?;
+        unique_midi_input(&inventory.inputs, id)
+    }
+
+    pub(crate) fn midi_input_label(&self, id: i32) -> String {
+        let language = self.current.ui_language();
+        self.midi_input_name(id).map_or_else(
+            || {
+                let status = if matches!(self.midi_inventory, Some(Ok(_))) {
+                    "Unavailable MIDI input"
+                } else {
+                    "Selected MIDI input"
+                };
+                format!("{} ({id})", language.text(status))
+            },
+            str::to_owned,
+        )
+    }
+
+    pub(crate) fn selected_midi_sources(&self) -> Vec<(i32, bool)> {
+        self.current
+            .approved_midi_ports()
+            .map(|id| (id, self.midi_input_name(id).is_some()))
+            .collect()
+    }
+
+    pub(crate) fn remember_startup_translation(&mut self) {
+        self.startup_translation = self.current.saved_translation();
+    }
+
+    pub(crate) fn apply_startup_language_override(&mut self, requested: Option<&std::ffi::OsStr>) {
+        let (language_override, diagnostic) = self
+            .current
+            .translations
+            .startup_override(requested, Path::new("."));
+        if let Some(message) = diagnostic {
+            eprintln!("NOTA_UI_LANGUAGE: {message}");
+        }
+        if let Some(translation) = &language_override {
+            let unused = translation.unused_label_count();
+            if unused != 0 {
+                eprintln!(
+                    "NOTA_UI_LANGUAGE: {unused} unused translation entries. Missing labels appear in English."
+                );
+            }
+        }
+        self.current.startup_language_override = language_override;
+    }
+
+    pub(crate) fn take_settings_restart(&mut self) -> Option<Restart> {
+        self.restart_for_settings.take()
     }
 
     pub(crate) fn with_state_root(root: Option<&Path>) -> Self {
@@ -2014,7 +2260,21 @@ impl Settings {
         startup: graphics::Startup,
         creation: &eframe::CreationContext<'_>,
     ) {
-        self.current.graphics_presentation = self.graphics.initialize(startup, creation);
+        self.current.graphics_options = self.graphics.initialize(startup, creation);
+    }
+
+    pub(crate) fn graphics_recovery_notice(&self) -> Option<&'static str> {
+        self.graphics
+            .recovery_notice()
+            .map(|message| self.current.ui_language().text(message))
+    }
+
+    pub(crate) fn observe_graphics_startup_frame(
+        &mut self,
+        ctx: &Context,
+        previous_frame: Option<f32>,
+    ) {
+        self.graphics.observe_startup_frame(ctx, previous_frame);
     }
 
     pub(crate) fn sample_graphics_frame_rate(&mut self, ctx: &Context) {
@@ -2034,7 +2294,16 @@ impl Settings {
         self.page = Page::Graphics;
     }
 
+    pub(crate) fn open_midi(&mut self) {
+        if !self.is_open() {
+            self.open();
+        }
+        self.page = Page::Midi;
+        self.reveal_settings_page = true;
+    }
+
     pub fn open(&mut self) {
+        self.reveal_settings_page = true;
         self.revert_mcp_theme();
         self.graphics.save_error = None;
         self.draft = Some(self.current.clone());
@@ -2182,66 +2451,63 @@ impl Settings {
             draft.user_light_theme.clone(),
         );
         let mut apply = false;
-        let mut restart = false;
+        let mut restart = None;
         let mut cancel = false;
         let modal = egui::Modal::new("ndms.settings".into()).show(ctx, |ui| {
-            let lang = draft.language;
+            let lang = draft.ui_language();
             let translation = draft.translation();
             let tr = |s: &'static str| translation.text(s);
-            let width = (ctx.content_rect().width() - 48.0).clamp(330., 590.);
+            let width = (ctx.content_rect().width() - 32.0).clamp(200.0, 760.0);
+            let height = (ctx.content_rect().height() - 150.0).clamp(48.0, 510.0);
+            let sidebar_width = (width * 0.30).clamp(74.0, 170.0);
             ui.set_width(width);
             ui.heading(tr("Settings"));
+            let reveal = std::mem::take(&mut self.reveal_settings_page);
             let row = ui.horizontal_top(|ui| {
+                ui.set_height(height);
                 ui.vertical(|ui| {
-                    ui.set_width(108.);
-                    for (group, pages) in [
-                        (
-                            "Devices",
-                            &[
-                                Page::AudioEngine,
-                                Page::Connection(ConnectionPage::Inputs),
-                                Page::Midi,
-                                Page::Plugins,
-                                Page::Connection(ConnectionPage::Gamepads),
-                            ][..],
-                        ),
-                        (
-                            "General",
-                            &[
-                                Page::Appearance,
-                                Page::Layout,
-                                Page::Language,
-                                Page::Graphics,
-                                Page::Editing,
-                                Page::Library,
-                                Page::Shortcuts,
-                            ][..],
-                        ),
-                        (
-                            "Remote control",
-                            &[
-                                Page::Connection(ConnectionPage::Remote),
-                                Page::Connection(ConnectionPage::Mcp),
-                            ][..],
-                        ),
-                    ] {
-                        ui.strong(tr(group));
-                        for &page in pages {
-                            ui.add_enabled_ui(!self.shortcut_editor.editing(), |ui| {
-                                ui.selectable_value(&mut self.page, page, tr(page.label()));
-                            });
-                        }
-                        ui.add_space(4.0);
-                    }
+                    ui.set_width(sidebar_width);
+                    ui.spacing_mut().scroll.floating = false;
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings-sidebar")
+                        .animated(false)
+                        .max_height(height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for &(group, pages) in SETTINGS_NAVIGATION {
+                                ui.strong(tr(group));
+                                for &page in pages {
+                                    let (label, description, icon) = page.navigation();
+                                    let selected = self.page == page;
+                                    let label = tr(label);
+                                    let description = tr(description);
+                                    let response = ui.add_enabled_ui(
+                                        !self.shortcut_editor.editing(),
+                                        |ui| settings_page_button(ui, selected, label, description, icon),
+                                    ).inner;
+                                    if response.clicked() {
+                                        self.page = page;
+                                    }
+                                    if response.gained_focus() || (selected && reveal) {
+                                        response.scroll_to_me(None);
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
                 });
                 let (_, divider) = ui.allocate_space(egui::vec2(6.0, 0.0));
+                let (label, description, _) = self.page.navigation();
                 ui.vertical(|ui| {
-                    ui.set_width(width - 132.);
-                    ui.heading(tr(self.page.label()));
-                    egui::ScrollArea::vertical()
-                        .id_salt(self.page.label())
-                        .max_height((ctx.content_rect().height() - 168.).clamp(100., 425.))
+                    ui.set_width(width - sidebar_width - 6.0 - 2.0 * ui.spacing().item_spacing.x);
+                    egui::ScrollArea::both()
+                        .id_salt(label)
+                        .max_height(height)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.heading(tr(label));
+                            ui.small(tr(description));
+                            ui.separator();
                             if self.page == Page::Plugins {
                                 self.plugin_visibility_editor.show(
                                     ui,
@@ -2283,13 +2549,14 @@ impl Settings {
                                     ui,
                                     &mut draft.language,
                                     (&self.current.translations, self.current.language),
+                                    &translation,
                                     &mut self.translation_error,
                 );
                             } else if self.page == Page::Graphics {
                                 self.graphics.show(
                                     ui,
                                     lang,
-                                    &mut draft.graphics_presentation,
+                                    &mut draft.graphics_options,
                                     &mut draft.show_graphics_fps,
                                 );
                             } else {
@@ -2322,8 +2589,10 @@ impl Settings {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("Restore defaults")).clicked() {
                     let translations = std::mem::take(&mut draft.translations);
+                    let startup_language_override = draft.startup_language_override.take();
                     *draft = Preferences::default();
                     draft.translations = translations;
+                    draft.startup_language_override = startup_language_override;
                     draft.translations.use_builtin();
                     self.translation_error = None;
                     self.appearance_editor.reset_accent();
@@ -2338,12 +2607,20 @@ impl Settings {
                         theme::primary_button(tr("Apply")),
                     )
                     .clicked();
-                if self.page == Page::Language
-                    && self.startup_translation != draft.translation()
+                let restart_kind = match self.page {
+                    Page::Language if self.startup_translation != draft.saved_translation() => {
+                        Some(Restart::Language)
+                    }
+                    Page::Graphics if self.graphics.can_restart(draft.graphics_options) => {
+                        Some(Restart::Graphics)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = restart_kind
                     && ui.button(tr("Apply and restart")).clicked()
                 {
                     apply = true;
-                    restart = true;
+                    restart = Some(kind);
                 }
             });
         });
@@ -2357,9 +2634,9 @@ impl Settings {
             draft.lookahead = self.current.lookahead;
         }
         if apply
-            && (draft.graphics_presentation != self.current.graphics_presentation
+            && (draft.graphics_options != self.current.graphics_options
                 || self.page == Page::Graphics && self.graphics.needs_repair())
-            && let Err(error) = self.graphics.save(draft.graphics_presentation)
+            && let Err(error) = self.graphics.save(draft.graphics_options)
         {
             self.graphics.save_error = Some(error.to_string());
             ctx.request_repaint();
@@ -2384,7 +2661,7 @@ impl Settings {
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()
             };
-            self.restart_for_translation = restart;
+            self.restart_for_settings = restart;
             if let Some(catalog) = self.appearance_editor.take_catalog() {
                 self.themes = catalog;
             }
@@ -2416,6 +2693,190 @@ mod tests {
             self.0 = value;
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn f1984_settings_sidebar_groups_pages_in_order_and_exposes_descriptions() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut settings = Settings::default();
+        settings.open();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(920.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                settings.show(ctx, true, &[], &[], None, |_, _, _| {});
+                ctx.fonts_mut(|fonts| {
+                    for &(_, pages) in SETTINGS_NAVIGATION {
+                        for &page in pages {
+                            let (label, _, icon) = page.navigation();
+                            assert!(
+                                fonts.has_glyph(&egui::FontId::proportional(14.0), icon),
+                                "{label} icon {icon} is unavailable"
+                            );
+                        }
+                    }
+                });
+            },
+        );
+        let update = output.platform_output.accesskit_update.unwrap();
+        let mut sidebar = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                let pos = node.bounds()?;
+                if let Some(description) = node.description() {
+                    assert!(!description.is_empty());
+                    Some((pos.y0, node.label()?))
+                } else {
+                    let value = node.value()?;
+                    matches!(value, "Devices" | "Remote control" | "Plug-ins" | "General")
+                        .then_some((pos.y0, value))
+                }
+            })
+            .collect::<Vec<_>>();
+        sidebar.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(
+            sidebar
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect::<Vec<_>>(),
+            [
+                "Devices",
+                "Audio engine",
+                "Inputs",
+                "MIDI",
+                "Gamepads",
+                "Remote control",
+                "Remote",
+                "AI control (MCP)",
+                "Plug-ins",
+                "Plug-ins",
+                "General",
+                "Appearance",
+                "Layout",
+                "Graphics",
+                "Language",
+                "Editing",
+                "Library",
+                "Shortcuts",
+            ],
+        );
+    }
+
+    #[test]
+    fn f1984_compact_japanese_settings_scroll_to_keyboard_focus_and_deep_link() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 300.0));
+        let mut settings = Settings::default();
+        settings.current.language = Language::Japanese;
+        settings.open();
+        let time = std::cell::Cell::new(0.0);
+        let frame = |settings: &mut Settings, key: Option<Key>| {
+            time.set(time.get() + 0.5);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time.get()),
+                    events: key
+                        .map(|key| Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                |ctx| settings.show(ctx, true, &[], &[], None, |_, _, _| {}),
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let first = frame(&mut settings, None);
+        let shortcut = first
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("ショートカット")
+                    && node.description() == Some("キーボードショートカットの設定")
+            })
+            .unwrap()
+            .0;
+
+        let mut update = frame(&mut settings, None);
+        for _ in 0..16 {
+            if update.focus == shortcut {
+                break;
+            }
+            update = frame(&mut settings, Some(Key::Tab));
+        }
+        assert_eq!(update.focus, shortcut);
+        let focused = frame(&mut settings, None);
+        let bounds = |id| {
+            focused
+                .nodes
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .unwrap()
+                .1
+                .bounds()
+                .unwrap()
+        };
+        let footer = focused
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("適用"))
+            .unwrap()
+            .0;
+        assert!(bounds(shortcut).y1 < bounds(footer).y0);
+        frame(&mut settings, Some(Key::Enter));
+        assert!(settings.showing_shortcuts());
+        frame(&mut settings, Some(Key::Escape));
+        assert!(!settings.is_open());
+        settings.open();
+        assert!(settings.showing_shortcuts());
+
+        settings.open_graphics();
+        frame(&mut settings, None);
+        let graphics = frame(&mut settings, None);
+        assert!(graphics.nodes.iter().any(|(_, node)| {
+            node.label() == Some("グラフィックス")
+                && node.description() == Some("ウィンドウの描画方式")
+                && node.toggled() == Some(egui::accesskit::Toggled::True)
+        }));
+        let (footer_top, footer_right) = graphics
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("適用")).then(|| {
+                    let bounds = node.bounds().unwrap();
+                    assert!(bounds.y1 <= f64::from(screen.bottom()));
+                    (bounds.y0, bounds.x1)
+                })
+            })
+            .unwrap();
+        assert!(footer_right <= f64::from(screen.right()));
+        let selected = graphics
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("グラフィックス")).then(|| node.bounds().unwrap())
+            })
+            .unwrap();
+        assert!(selected.y0 >= f64::from(screen.top()));
+        assert!(selected.y1 < footer_top);
     }
 
     #[test]

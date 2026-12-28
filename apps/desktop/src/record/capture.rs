@@ -7,39 +7,37 @@ pub(crate) fn midi_source_uid(id: i32) -> String {
     format!("ndms-midi-port:{id}")
 }
 
-fn slot_midi_ports(track: &serde_json::Value, settings: &Settings) -> Vec<(i32, u16)> {
-    use ndms_session::MidiInputRouting;
-    match MidiInputRouting::from_track(track) {
-        MidiInputRouting::All(_) => settings
-            .midi_device
-            .into_iter()
-            .filter_map(|id| {
-                let channels =
-                    capture_midi_channels(track, Some(&midi_source_uid(id)), settings.midi_channel);
-                (channels != 0).then_some((id, channels))
-            })
-            .collect(),
-        MidiInputRouting::Ports(ports) => ports
-            .into_iter()
-            .filter_map(|port| {
-                #[cfg(target_os = "macos")]
-                let uid = port.uid.as_str();
-                #[cfg(not(target_os = "macos"))]
-                let uid = port.uid.strip_prefix("ndms-midi-port:")?;
-                let id = uid.parse().ok()?;
-                (port.channels != 0).then_some((id, port.channels))
-            })
-            .collect(),
-    }
+fn physical_midi_routes(
+    track: &ndms_session::MidiInputRouting,
+    settings: &Settings,
+    slot: bool,
+) -> Vec<(i32, u16)> {
+    let channel = if slot && matches!(track, ndms_session::MidiInputRouting::Ports(_)) {
+        0
+    } else {
+        settings.midi_channel
+    };
+    settings
+        .midi_ports
+        .iter()
+        .filter_map(|&id| {
+            let channels = capture_midi_channels(track, Some(&midi_source_uid(id)), channel);
+            (channels != 0).then_some((id, channels))
+        })
+        .collect()
 }
 
-fn capture_midi_channels(track: &serde_json::Value, uid: Option<&str>, channel: u8) -> u16 {
+fn capture_midi_channels(
+    route: &ndms_session::MidiInputRouting,
+    uid: Option<&str>,
+    channel: u8,
+) -> u16 {
     let selected_channel = match channel {
         0 => u16::MAX,
         1..=16 => 1 << (channel - 1),
         _ => 0,
     };
-    ndms_session::MidiInputRouting::from_track(track).channels_for(uid) & selected_channel
+    route.channels_for(uid) & selected_channel
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -56,9 +54,10 @@ use ndms_io::{
     OutputMonitor,
 };
 use ndms_realtime::{BusCapture, GraphStamp, SessionEvent, SessionEventKind};
+use ndms_recording::SessionWrap;
 use ndms_recording::{
     AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
-    RecordingError, RecordingSpan as Range, Source,
+    RecordingError, RecordingSpan as Range, SessionTempoAnchor, Source,
 };
 use ndms_session::{ProjectSession, SessionTakePlan, Stamp};
 use ndms_transport::TempoMap;
@@ -72,7 +71,7 @@ use crate::settings::input_setup::channels_enabled;
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
     pub(super) disabled_inputs: std::collections::BTreeSet<u16>,
-    pub(super) midi_device: Option<i32>,
+    pub(super) midi_ports: Vec<i32>,
     pub(super) midi_mpe: crate::settings::MpeInputPreferences,
     pub(super) gamepad: bool,
     pub(super) midi_channel: u8,
@@ -86,6 +85,7 @@ pub(super) struct Settings {
     pub(super) punch_out: f64,
     pub(super) session_slots: bool,
     pub(super) count_in_bars: u8,
+    pub(super) multi_audio_routes: bool,
 }
 
 impl Default for Settings {
@@ -93,7 +93,7 @@ impl Default for Settings {
         Self {
             audio_device: None,
             disabled_inputs: Default::default(),
-            midi_device: None,
+            midi_ports: Vec::new(),
             midi_mpe: Default::default(),
             gamepad: false,
             midi_channel: 0,
@@ -107,23 +107,60 @@ impl Default for Settings {
             punch_out: 4.0,
             session_slots: false,
             count_in_bars: 0,
+            multi_audio_routes: false,
+        }
+    }
+}
+
+fn armed_audio(track: &Value) -> bool {
+    track["armed"] == true && track["type"].as_i64().unwrap_or_default() == 0
+}
+
+fn physical_input(track: &Value) -> bool {
+    track["recordInput"].is_null() || track["recordInput"].as_i64() == Some(0)
+}
+
+pub(super) enum AudioSelection {
+    All,
+    Physical,
+    PrimaryBus(usize),
+}
+
+impl AudioSelection {
+    pub(super) fn arrangement(tracks: &[Value], settings: &Settings) -> Self {
+        if settings.multi_audio_routes {
+            return Self::All;
+        }
+        match tracks
+            .iter()
+            .enumerate()
+            .find(|(_, track)| armed_audio(track))
+        {
+            Some((index, track)) if !physical_input(track) => Self::PrimaryBus(index),
+            _ => Self::Physical,
+        }
+    }
+
+    pub(super) fn includes(&self, index: usize, track: &Value) -> bool {
+        match self {
+            Self::All => true,
+            Self::Physical => physical_input(track),
+            Self::PrimaryBus(primary) => index == *primary,
         }
     }
 }
 
 pub(super) fn has_armed_hardware(session: &ProjectSession, settings: &Settings) -> bool {
-    session.document().manifest()["tracks"]
-        .as_array()
-        .is_some_and(|tracks| {
-            tracks.iter().any(|track| {
-                track["armed"].as_bool() == Some(true)
-                    && track["type"].as_i64().unwrap_or_default() == 0
-                    && track["recordInput"].as_i64().unwrap_or_default() == 0
-                    && hardware_channels(track).is_ok_and(|(first, width)| {
-                        channels_enabled(&settings.disabled_inputs, first, width)
-                    })
+    let tracks = crate::song::array(&session.document().manifest()["tracks"]);
+    let selection = AudioSelection::arrangement(tracks, settings);
+    tracks.iter().enumerate().any(|(index, track)| {
+        armed_audio(track)
+            && selection.includes(index, track)
+            && physical_input(track)
+            && hardware_channels(track).is_ok_and(|(first, width)| {
+                channels_enabled(&settings.disabled_inputs, first, width)
             })
-        })
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,7 +195,7 @@ pub(super) fn audio_source(
     track_count: usize,
 ) -> Result<AudioSource, &'static str> {
     let input = &track["recordInput"];
-    if input.is_null() || input.as_i64() == Some(0) {
+    if physical_input(track) {
         return hardware_channels(track).map(|(first, width)| AudioSource::Physical(first, width));
     }
     match input.as_i64() {
@@ -187,10 +224,11 @@ pub(super) fn arrangement_bus(
     let tracks = manifest["tracks"]
         .as_array()
         .ok_or("The project does not contain a track list.")?;
+    let selection = AudioSelection::arrangement(tracks, settings);
     let mut bus = None;
     for (index, track) in tracks.iter().enumerate() {
-        if track["armed"].as_bool() == Some(true)
-            && track["type"].as_i64().unwrap_or_default() == 0
+        if armed_audio(track)
+            && selection.includes(index, track)
             && let AudioSource::Bus(source) = audio_source(track, index, tracks.len())?
         {
             if bus.is_some_and(|armed| armed != source) {
@@ -355,6 +393,7 @@ pub(super) struct CaptureReport {
     pub(super) parameter_recovery_note: Option<String>,
     pub(super) monitor_note: Option<String>,
     pub(super) disabled_tracks: usize,
+    pub(super) skipped_audio_tracks: usize,
     pub(super) monitor_dropped: u64,
     pub(super) count_in_cancelled: bool,
     pub(super) rolling_cancelled: bool,
@@ -487,7 +526,84 @@ struct Session {
     initial_loss: u64,
     last_sequence: Option<u64>,
     waiting_for_snapshot: bool,
+    incomplete: bool,
     pass: Option<ndms_realtime::SessionPass>,
+    frame: u64,
+    armed_audio: Vec<usize>,
+    active: BTreeMap<usize, (usize, u64, Option<ndms_midi::SlotCapture>)>,
+    played: Vec<PlayedSlot>,
+    clock: Vec<SessionTempoAnchor>,
+    wraps: Vec<SessionWrap>,
+}
+
+#[derive(Clone, Copy)]
+struct PlayedSlot {
+    track: usize,
+    scene: usize,
+    frames: (u64, u64),
+    capture: Option<ndms_midi::SlotCapture>,
+}
+
+impl Session {
+    fn new(sink: ndms_recording::SessionInput, origin: Stamp, frame: u64) -> Self {
+        Self {
+            sink,
+            stamp: GraphStamp {
+                generation: origin.generation,
+                revision: origin.revision,
+            },
+            initial_loss: 0,
+            last_sequence: None,
+            waiting_for_snapshot: false,
+            incomplete: false,
+            pass: None,
+            frame,
+            armed_audio: Vec::new(),
+            active: BTreeMap::new(),
+            played: Vec::new(),
+            clock: Vec::new(),
+            wraps: Vec::new(),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.incomplete = true;
+        self.sink.invalidate();
+    }
+
+    fn transition(&mut self, change: ndms_engine::SessionTransition) {
+        if self.armed_audio.contains(&change.track) {
+            return;
+        }
+        if let Some((scene, start, capture)) = self.active.remove(&change.track)
+            && change.frame > start
+        {
+            self.played.push(PlayedSlot {
+                track: change.track,
+                scene,
+                frames: (start, change.frame),
+                capture,
+            });
+        }
+        if change.started {
+            self.active
+                .insert(change.track, (change.scene, change.frame, change.capture));
+        }
+    }
+}
+
+fn use_output_clock(input: u32, output: u32, frames: i64, bus: bool) -> Result<bool, String> {
+    if input == output {
+        Ok(true)
+    } else if frames == 0 && !bus {
+        // Without pre-roll or a bus the physical input can record on its own clock.
+        Ok(false)
+    } else {
+        Err(
+            "Arrangement count-in requires the input and output to use the same sample rate."
+                .into(),
+        )
+    }
 }
 
 impl Capture {
@@ -504,10 +620,7 @@ impl Capture {
                 beat,
                 bus,
                 count_in,
-            } => {
-                let clock = count_in.as_ref().map(|plan| plan.clock.clone());
-                (beat, None, bus, count_in, clock, None, false)
-            }
+            } => (beat, None, bus, count_in, None, None, false),
             Target::Rolling { plan, bus } => {
                 let clock = Some(plan.clock.clone());
                 (0.0, None, None, None, clock, Some(plan), bus)
@@ -519,14 +632,19 @@ impl Capture {
         let tracks = session.document().manifest()["tracks"]
             .as_array()
             .ok_or("The project does not contain a track list.")?;
+        let selection = if slot.is_some() {
+            AudioSelection::All
+        } else {
+            AudioSelection::arrangement(tracks, settings)
+        };
         let mut selected_audio = Vec::new();
         let mut disabled_tracks = 0;
+        let mut skipped_audio_tracks = 0;
         let mut bus_tracks = Vec::new();
         let mut midi_routes = Vec::new();
         let mut midi_masks = std::collections::BTreeMap::<i32, Vec<(usize, u16)>>::new();
         let mut pad_masks = Vec::new();
         let mut armed_midi = false;
-        let midi_uid = settings.midi_device.map(midi_source_uid);
         for (index, track) in tracks.iter().enumerate() {
             if track["armed"].as_bool() != Some(true)
                 || slot.is_some_and(|plan| plan.track_index != index)
@@ -538,8 +656,11 @@ impl Capture {
                     let source = if slot.is_some() {
                         let (first, width) = hardware_channels(track)?;
                         AudioSource::Physical(first, width)
-                    } else {
+                    } else if selection.includes(index, track) {
                         audio_source(track, index, tracks.len())?
+                    } else {
+                        skipped_audio_tracks += 1;
+                        continue;
                     };
                     match source {
                         AudioSource::Physical(first, width) => {
@@ -554,30 +675,14 @@ impl Capture {
                 }
                 1 => {
                     armed_midi = true;
-                    let mut physical = false;
-                    if slot.is_some() {
-                        for (id, mask) in slot_midi_ports(track, settings) {
-                            let routes = midi_masks.entry(id).or_default();
-                            if let Some((_, channels)) = routes.first_mut() {
-                                *channels |= mask;
-                            } else {
-                                routes.push((index, mask));
-                            }
-                            physical = true;
-                        }
-                    } else if let Some(id) = settings.midi_device {
-                        let mask = capture_midi_channels(
-                            track,
-                            midi_uid.as_deref(),
-                            settings.midi_channel,
-                        );
-                        if mask != 0 {
-                            midi_masks.entry(id).or_default().push((index, mask));
-                            physical = true;
-                        }
+                    let input = ndms_session::MidiInputRouting::from_track(track);
+                    let ports = physical_midi_routes(&input, settings, slot.is_some());
+                    let physical = !ports.is_empty();
+                    for (id, mask) in ports {
+                        midi_masks.entry(id).or_default().push((index, mask));
                     }
                     let gamepad_mask = if settings.gamepad {
-                        capture_midi_channels(track, None, 1)
+                        capture_midi_channels(&input, None, 1)
                     } else {
                         0
                     };
@@ -639,12 +744,13 @@ impl Capture {
             },
             |device| device.config().sample_rate,
         );
-        if count_in.as_ref().is_some_and(|plan| rate != plan.rate) {
-            return Err(
-                "Arrangement count-in requires the input and output to use the same sample rate."
-                    .into(),
-            );
-        }
+        let count_in = match count_in {
+            Some(plan) if use_output_clock(rate, plan.rate, plan.frames, bus.is_some())? => {
+                Some(plan)
+            }
+            _ => None,
+        };
+        let clock = count_in.as_ref().map(|plan| plan.clock.clone()).or(clock);
         if rolling.as_ref().is_some_and(|plan| rate != plan.rate) {
             return Err("Arrangement playback and the input must use the same sample rate.".into());
         }
@@ -765,8 +871,9 @@ impl Capture {
             event_queue_capacity: 8_192,
             audio,
             midi: midi_routes,
-            session_slots: false,
+            session_slots: slot.is_none(),
         };
+        let armed_audio = config.audio.iter().map(|route| route.track).collect();
         let parameter_tempo = slot.is_none().then(|| tempo.clone());
         let (mut stream, recorder, mut rolling) = if let Some(plan) = rolling {
             let timing = Arc::new(RollingTiming {
@@ -880,6 +987,11 @@ impl Capture {
                     recorder.directory().display()
                 )
             })?;
+        let session = slot.is_none().then(|| {
+            let mut take = Session::new(stream.session, origin.stamp, span.start);
+            take.armed_audio = armed_audio;
+            take
+        });
         Ok((
             Self {
                 origin,
@@ -903,9 +1015,10 @@ impl Capture {
                 report: CaptureReport {
                     monitor_note,
                     disabled_tracks,
+                    skipped_audio_tracks,
                     ..CaptureReport::default()
                 },
-                session: None,
+                session,
                 monitoring: false,
             },
             output_monitor,
@@ -948,6 +1061,8 @@ impl Capture {
             },
             origin.manual_bpm,
         )?;
+        let mut session = Session::new(stream.session, origin.stamp, frame);
+        session.initial_loss = initial_loss;
         Ok(Self {
             origin,
             recorder,
@@ -968,14 +1083,7 @@ impl Capture {
             now: frame,
             stop: None,
             report: CaptureReport::default(),
-            session: Some(Session {
-                sink: stream.session,
-                stamp,
-                initial_loss,
-                last_sequence: None,
-                waiting_for_snapshot: false,
-                pass: None,
-            }),
+            session: Some(session),
             monitoring: false,
         })
     }
@@ -1008,7 +1116,7 @@ impl Capture {
                     mode: MidiMode::Overdub,
                 })
                 .collect(),
-            session_slots: false,
+            session_slots: arrangement,
         };
         let (stream, recorder) = if arrangement {
             ndms_recording::open_arrangement_with_midi_previews(
@@ -1021,6 +1129,8 @@ impl Capture {
             ndms_recording::open_with_take_preview(root, config, origin.manual_bpm)
         }
         .unwrap();
+        let session_capture =
+            arrangement.then(|| Session::new(stream.session, origin.stamp, span.start));
         (
             Self {
                 origin,
@@ -1042,7 +1152,7 @@ impl Capture {
                 delay: 0,
                 stop: None,
                 report: CaptureReport::default(),
-                session: None,
+                session: session_capture,
                 monitoring: false,
             },
             stream.midi,
@@ -1170,20 +1280,134 @@ impl Capture {
         }
     }
 
+    pub(super) fn follow_session(
+        &mut self,
+        playback: &mut Playback,
+        frame: u64,
+    ) -> Result<(), String> {
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+        session.frame = frame;
+        let result = playback
+            .recording_session_loss()
+            .ok_or_else(|| "The playback recording clock is unavailable.".to_owned())
+            .and_then(|loss| {
+                session.initial_loss = loss;
+                playback.capture_active_session_slots()
+            });
+        match result {
+            Ok(pass) => self.expect_session_snapshot(pass),
+            Err(error) if self.performance_only() => return Err(error),
+            Err(_) => self
+                .session
+                .as_mut()
+                .expect("arrangement Session input")
+                .invalidate(),
+        }
+        Ok(())
+    }
+
     pub(super) fn is_session(&self) -> bool {
-        self.session.is_some()
+        self.session_request().is_some()
+    }
+
+    pub(super) fn session_request(&self) -> Option<ndms_realtime::SessionRequestId> {
+        Some(self.session.as_ref()?.pass.as_ref()?.id())
+    }
+
+    pub(super) fn performance_only(&self) -> bool {
+        !self.takes_parameters()
+    }
+
+    pub(super) fn session_clips(&self, project: &ProjectSession) -> Vec<super::SessionClipPreview> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        if self.origin.stamp != project.stamp()
+            || session.waiting_for_snapshot
+            || session.incomplete
+            || self.report.problem.is_some()
+            || self.rolling_waiting()
+            || self.count_in_waiting
+        {
+            return Vec::new();
+        }
+        let Ok(tempo) = project.playback_tempo() else {
+            return Vec::new();
+        };
+        let beat = |frame| {
+            if !session.wraps.is_empty() || tempo.has_tempo_lane() {
+                tempo.frame_to_beat(frame, self.rate)
+            } else {
+                SessionTempoAnchor::beat_at_frame(&session.clock, frame, self.rate, &tempo)
+            }
+        };
+        let end = self
+            .stop
+            .map_or(session.frame, |(frame, _)| frame.min(session.frame));
+        let end = self.span.punch_out.map_or(end, |punch| punch.min(end));
+        let begin = self.span.punch_in.unwrap_or(self.span.start);
+        session
+            .played
+            .iter()
+            .copied()
+            .chain(
+                session
+                    .active
+                    .iter()
+                    .map(|(&track, &(scene, start, capture))| PlayedSlot {
+                        track,
+                        scene,
+                        frames: (start, end),
+                        capture,
+                    }),
+            )
+            .filter_map(|slot| Some((project.track_id(slot.track)?, slot)))
+            .flat_map(|(track, slot)| {
+                SessionWrap::spans(
+                    &session.wraps,
+                    slot.frames.0..slot.frames.1,
+                    begin..end,
+                    slot.capture,
+                    beat,
+                )
+                .map(move |span| super::SessionClipPreview {
+                    track,
+                    scene: slot.scene,
+                    span,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn session_position(&mut self, clock: Option<(u32, u64)>, loss: Option<u64>) {
-        let Some(session) = &self.session else { return };
+        let exclusive = self.performance_only();
+        let stopping = self.stopping();
+        let Some(session) = &mut self.session else {
+            return;
+        };
         if loss.is_some_and(|loss| loss != session.initial_loss) {
-            session.sink.invalidate();
-            self.report.problem = Some(
-                "Session transitions were lost. The captured arrangement is incomplete.".into(),
-            );
+            session.invalidate();
+            if exclusive {
+                self.report.problem = Some(
+                    "Session transitions were lost. The captured arrangement is incomplete.".into(),
+                );
+            }
         }
         match clock {
-            Some((rate, frame)) if rate == self.rate && frame >= self.now => self.now = frame,
+            Some((rate, frame))
+                if rate == self.rate
+                    && (frame >= session.frame || session.waiting_for_snapshot) =>
+            {
+                session.frame = frame;
+                if exclusive {
+                    self.now = frame;
+                }
+            }
+            // A toolbar Stop rewinds the graph after sealing the recorded interval.
+            _ if stopping => {}
+            _ if !exclusive => session.invalidate(),
             _ => {
                 self.report.problem.get_or_insert_with(|| {
                     "Session playback stopped or its recording clock changed.".into()
@@ -1193,10 +1417,11 @@ impl Capture {
     }
 
     pub(super) fn session_event(&mut self, event: SessionEvent) {
+        let exclusive = self.performance_only();
         let Some(session) = &mut self.session else {
             return;
         };
-        if event.stamp != session.stamp {
+        if event.stamp != session.stamp || session.incomplete {
             return;
         }
         // Events queued while opening the journal precede the acknowledged capture boundary.
@@ -1222,65 +1447,128 @@ impl Capture {
             .replace(event.sequence)
             .is_some_and(|last| last.checked_add(1) != Some(event.sequence))
         {
-            session.sink.invalidate();
-            self.report.problem = Some(
-                "Session transitions were lost. The captured arrangement is incomplete.".into(),
-            );
+            session.invalidate();
+            if exclusive {
+                self.report.problem = Some(
+                    "Session transitions were lost. The captured arrangement is incomplete.".into(),
+                );
+            }
+            return;
         }
+        let offset = session
+            .wraps
+            .last()
+            .map_or(0, |wrap| wrap.frame - wrap.landing);
         match event.kind {
-            SessionEventKind::Transition(change) => {
-                if change.frame >= self.span.start
+            SessionEventKind::Wrapped { end, landing } => {
+                let frame = end + offset;
+                let wrap = SessionWrap { frame, landing };
+                session.wraps.push(wrap);
+                if self.stop.is_none_or(|(stop, _)| frame < stop)
+                    && self.span.punch_out.is_none_or(|stop| frame < stop)
+                    && !session.sink.wrapped(session.stamp.generation, wrap)
+                {
+                    session.invalidate();
+                    if exclusive {
+                        self.report.problem =
+                            Some("Session loop boundary could not be recorded.".into());
+                    }
+                }
+            }
+            SessionEventKind::Transition(mut change) => {
+                change.frame += offset;
+                if (!exclusive || change.frame >= self.span.start)
                     && self.stop.is_none_or(|(frame, _)| change.frame < frame)
-                    && !session.sink.change_with_capture(
+                    && self.span.punch_out.is_none_or(|end| change.frame < end)
+                {
+                    if session.sink.change_with_capture(
                         session.stamp.generation,
                         change.frame,
                         change.track,
                         change.started.then_some(change.scene),
                         change.capture,
-                    )
-                {
-                    self.report.problem = Some("Session transition queue overflowed.".into());
+                    ) {
+                        session.transition(change);
+                    } else {
+                        session.invalidate();
+                        if exclusive {
+                            self.report.problem =
+                                Some("Session transition queue overflowed.".into());
+                        }
+                    }
                 }
             }
             SessionEventKind::Tempo(tempo) => {
-                if tempo.frame >= self.span.start
+                if (!exclusive || tempo.frame >= self.span.start)
                     && self.stop.is_none_or(|(frame, _)| tempo.frame < frame)
-                    && !session.sink.tempo(
+                    && self.span.punch_out.is_none_or(|end| tempo.frame < end)
+                {
+                    if session.sink.tempo(
                         session.stamp.generation,
                         tempo.frame,
                         tempo.beat(),
                         tempo.bpm(),
                         false,
-                    )
-                {
-                    self.report.problem = Some("Session tempo could not be recorded.".into());
+                    ) {
+                        session.clock.push(SessionTempoAnchor {
+                            frame: tempo.frame,
+                            beat: tempo.beat(),
+                            bpm: tempo.bpm(),
+                        });
+                    } else {
+                        session.invalidate();
+                        if exclusive {
+                            self.report.problem =
+                                Some("Session tempo could not be recorded.".into());
+                        }
+                    }
                 }
             }
             SessionEventKind::SceneClip { .. } | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
                 let frame = clock.frame;
-                if !session.waiting_for_snapshot || frame < self.span.start {
+                if !session.waiting_for_snapshot || (exclusive && frame < self.span.start) {
                     self.report.problem = Some("Unexpected Session recording boundary.".into());
                     return;
                 }
-                self.span.start = frame;
+                if exclusive {
+                    self.span.start = frame;
+                }
                 session.waiting_for_snapshot = false;
-                if !session.sink.tempo(
+                session.frame = frame;
+                if session.sink.tempo(
                     session.stamp.generation,
                     frame,
                     clock.beat(),
                     clock.bpm(),
                     true,
                 ) {
-                    self.report.problem =
-                        Some("Session opening tempo could not be recorded.".into());
+                    session.clock.push(SessionTempoAnchor {
+                        frame,
+                        beat: clock.beat(),
+                        bpm: clock.bpm(),
+                    });
+                    if let Some(tempo) = &mut self.parameter_tempo
+                        && !tempo.has_tempo_lane()
+                        && tempo.bpm_at(0.0) != clock.bpm()
+                    {
+                        *tempo = TempoMap::constant(clock.bpm()).expect("validated Session BPM");
+                    }
+                } else {
+                    session.invalidate();
+                    if exclusive {
+                        self.report.problem =
+                            Some("Session opening tempo could not be recorded.".into());
+                    }
                 }
             }
             SessionEventKind::GraphReplaced { frame, .. } | SessionEventKind::Closed { frame } => {
+                let frame = frame + offset;
                 self.now = self.now.max(frame);
                 self.stop_at(frame.max(self.span.start));
             }
             SessionEventKind::RenderFault { frame } => {
+                let frame = frame + offset;
                 self.report.problem = Some("Session playback stopped after a render fault.".into());
                 self.now = self.now.max(frame);
                 self.stop_at(frame.max(self.span.start));
@@ -1464,7 +1752,18 @@ impl Capture {
         let take = self
             .span
             .take_frame(frame, self.input.is_some() || self.bus.is_some())?;
-        let beat = |frame| tempo.frame_to_beat(frame, self.rate);
+        let anchors = if let Some(session) = &self.session
+            && session.pass.is_some()
+            && !tempo.has_tempo_lane()
+        {
+            if session.waiting_for_snapshot || session.incomplete {
+                return None;
+            }
+            &session.clock[..]
+        } else {
+            &[]
+        };
+        let beat = |frame| SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo);
         Some(ParameterPosition {
             stamp: self.origin.stamp,
             index: take.index,
@@ -1478,6 +1777,7 @@ impl Capture {
     pub(super) fn parameter_end(&self) -> Option<ParameterPosition> {
         let end = self.stop.map_or(self.now, |(end, _)| end.min(self.now));
         self.mapped_parameter_position(end.checked_sub(1)?, true)
+            .or(self.parameter_lap)
     }
 
     pub(super) fn write_parameters(&mut self, index: usize, writes: Vec<Write>) {
@@ -1588,19 +1888,52 @@ impl Capture {
         self.rolling() && self.arrangement_beat.is_none()
     }
 
+    fn prepare_session_pass(
+        &mut self,
+        playback: &mut Playback,
+        follow: bool,
+    ) -> Result<(), String> {
+        if let Some(session) = self.session.as_mut().filter(|_| follow) {
+            session.initial_loss = playback
+                .recording_session_loss()
+                .ok_or("The playback recording clock is unavailable.")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn arm_stopped(
+        &mut self,
+        playback: &mut Playback,
+        follow: bool,
+    ) -> Result<(), String> {
+        self.prepare_session_pass(playback, follow)?;
+        let plan = self
+            .count_in
+            .clone()
+            .expect("preparing an Arrangement start");
+        if let Some(pass) = playback.start_arrangement_count_in(plan, follow)? {
+            self.expect_session_snapshot(pass);
+        }
+        Ok(())
+    }
+
     pub(super) fn arm_rolling(
         &mut self,
         playback: &mut Playback,
         bus: Option<NodeId>,
+        follow_session: bool,
     ) -> Result<(), String> {
+        self.prepare_session_pass(playback, follow_session)?;
         let rolling = self.rolling.as_mut().expect("preparing a rolling take");
-        self.bus = playback
-            .arm_arrangement_rolling(&rolling.timing.plan, bus)?
-            .map(|capture| BusInput {
-                capture,
-                routes: std::mem::take(&mut rolling.bus_routes),
-                next_frame: 0,
-            });
+        let take = playback.arm_arrangement_rolling(&rolling.timing.plan, bus, follow_session)?;
+        self.bus = take.bus.map(|capture| BusInput {
+            capture,
+            routes: std::mem::take(&mut rolling.bus_routes),
+            next_frame: 0,
+        });
+        if let Some(pass) = take.session {
+            self.expect_session_snapshot(pass);
+        }
         Ok(())
     }
 
@@ -1829,16 +2162,30 @@ impl Capture {
         }
         let end = self.stop.map_or(self.now, |(end, _)| end.min(self.now));
         if end > self.span.start
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.waiting_for_snapshot)
+            && let Some(session) = &mut self.session
+            && session.waiting_for_snapshot
         {
+            session.invalidate();
             self.report
                 .problem
                 .get_or_insert_with(|| "The initial Session slot snapshot did not arrive.".into());
         }
+        if let Some(session) = &mut self.session
+            && !session.incomplete
+            && session.frame < end
+        {
+            for &track in session.active.keys() {
+                if !session
+                    .sink
+                    .change(session.stamp.generation, session.frame, track, None)
+                {
+                    session.sink.invalidate();
+                    break;
+                }
+            }
+        }
         if let Some(session) = &self.session
+            && (session.waiting_for_snapshot || self.performance_only())
             && self.report.problem.is_some()
         {
             session.sink.invalidate();
@@ -2064,6 +2411,137 @@ mod tests {
         let session = &app.workspace.as_ref().unwrap().session;
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn f0876_arrangement_parameter_writes_follow_the_live_scene_tempo() {
+        use crate::record::{Phase, Review, Saved};
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_midi::{MidiEvent, MidiEventKind};
+        use ndms_project::ProjectDocument;
+        use ndms_session::Command;
+
+        let ctx = Context::default();
+        let scratch = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120}, "sceneCount": 1,
+                "session": {"launchQuant": 2.0, "scenes": [{"index": 0, "tempo": 60}]},
+                "tracks": [
+                    {"type": 1, "armed": true, "volume": 1.0},
+                    {"type": 1, "sessionSlots": [{"scene": 0, "lengthBeats": 8,
+                        "notes": [{"pitch": 60, "start": 0, "length": 0.5}]}]}
+                ]
+            }))
+            .unwrap();
+        for lost in [false, true] {
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            let project = &app.workspace.as_ref().unwrap().session;
+            let stamp = project.stamp();
+            let track = project.track_id(0).unwrap();
+            let graph_stamp = GraphStamp {
+                generation: stamp.generation,
+                revision: stamp.revision,
+            };
+            let (mut control, mut audio) = ndms_realtime::connect(
+                ndms_engine::Renderer::prepare(project.document(), 48_000).unwrap(),
+                graph_stamp,
+            );
+            control.play();
+            let (mut capture, mut input) = Capture::synthetic_midi_preview(
+                scratch.path(),
+                project,
+                Range {
+                    start: 0,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: None,
+                    project_loop: None,
+                },
+                &[0],
+                true,
+            );
+            capture.expect_session_snapshot(control.start_session_pass(graph_stamp).unwrap());
+            assert!(capture.parameter_position().is_none());
+            audio.process(&mut vec![[0.; 2]; 24_000]);
+            control.queue_scene(graph_stamp, 0).unwrap();
+            audio.process(&mut vec![[0.; 2]; 72_000]);
+            assert_eq!(control.snapshot().position, 96_000);
+            assert!((control.snapshot().session_beat - 3.).abs() < 1e-8);
+            while let Some(event) = control.poll_session_event() {
+                capture.session_event(event);
+            }
+            assert_eq!(
+                input.push(
+                    stamp.generation,
+                    96_000,
+                    &[MidiEvent {
+                        frame_offset: 0,
+                        role: 0,
+                        channel: 0,
+                        track: 0,
+                        kind: MidiEventKind::NoteOn {
+                            note_id: 1,
+                            pitch: 72,
+                            velocity: 0.75
+                        },
+                    }]
+                ),
+                1
+            );
+            capture.preview_test_clock(96_000);
+            app.recording.phase = Phase::Capturing(Box::new(capture));
+            app.dispatch(
+                Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.25 }]),
+                &ctx,
+            );
+            let Phase::Capturing(mut capture) = std::mem::take(&mut app.recording.phase) else {
+                panic!("expected capturing");
+            };
+            capture.preview_test_clock(120_000);
+            if lost {
+                capture.session_position(Some((48_000, 120_000)), Some(1));
+                assert!(capture.parameter_position().is_none());
+            }
+            capture.request_stop();
+            assert!(capture.tick());
+            app.finish_take_parameters(&mut capture, &ctx);
+            let finished = capture.stop_streams().finish();
+            let review = Box::new(Review {
+                origin: finished.origin,
+                recording: finished.recording.unwrap(),
+                report: finished.report,
+            });
+            let path = scratch
+                .path()
+                .join(format!("scene-and-automation-{lost}.nota"));
+            let document = review.save_to(&path, false);
+            assert!(document.is_ok(), "{:?}", document.err());
+            app.finish_recording_save(&ctx, Saved { review, document });
+            let session = &app.workspace.as_ref().unwrap().session;
+            let reopened = ProjectDocument::open(&path).unwrap();
+            assert_eq!(session.document().manifest(), reopened.manifest());
+            let clock = TempoMap::from_manifest(reopened.manifest()).unwrap();
+            let points = reopened.manifest()["tracks"][0]["automation"][0]["points"]
+                .as_array()
+                .unwrap();
+            let start = points.iter().find(|point| point["value"] == 0.25).unwrap();
+            assert_eq!(start["beat"], 3.);
+            let clip = &reopened.manifest()["tracks"][0]["midiClips"][0];
+            let note = &clip["notes"][0];
+            assert_eq!(note["pitch"], 72);
+            let midi_beat = clip["startBeat"].as_f64().unwrap() + note["start"].as_f64().unwrap();
+            assert_eq!(midi_beat, start["beat"].as_f64().unwrap());
+            assert!(clock.has_tempo_lane());
+            assert_eq!(clock.beat_to_frame(midi_beat, 48_000), 96_000);
+            assert_eq!(
+                reopened.manifest()["tracks"][1]["midiClips"].is_null(),
+                lost
+            );
+            assert_eq!(points.last().unwrap()["beat"], if lost { 3. } else { 3.5 });
+        }
     }
 
     #[test]
@@ -2606,17 +3084,12 @@ mod tests {
                 generation: origin.stamp.generation,
                 revision: origin.stamp.revision,
             };
-            assert!(!has_armed_hardware(&session, &Settings::default()));
-            let node = arrangement_bus(&session, &Settings::default(), 0.1)
-                .unwrap()
-                .unwrap();
             let document = crate::playback::Playback::live_recording_document(&session).unwrap();
             assert_eq!(document.manifest()["tracks"][1]["monitor"], false);
             assert_eq!(document.manifest()["tracks"][4]["monitor"], true);
             assert_eq!(session.document().manifest()["tracks"][1]["monitor"], true);
             let (mut control, mut output) =
                 ndms_realtime::connect(Renderer::prepare(&document, rate).unwrap(), stamp);
-            let tap = control.start_bus_capture(stamp, node, 256).unwrap();
             let settings = Settings {
                 audio_device: Some("synthetic:unavailable".into()),
                 delay_in: 40,
@@ -2624,8 +3097,12 @@ mod tests {
                 punch_enabled: true,
                 punch_in: 8.0 / 16_000.0,
                 punch_out: 24.0 / 16_000.0,
+                multi_audio_routes: true,
                 ..Settings::default()
             };
+            assert!(!has_armed_hardware(&session, &settings));
+            let node = arrangement_bus(&session, &settings, 0.1).unwrap().unwrap();
+            let tap = control.start_bus_capture(stamp, node, 256).unwrap();
             let (mut capture, monitor) = Capture::start(
                 scratch.path(),
                 origin,
@@ -2690,6 +3167,195 @@ mod tests {
                 let (audio, _) = Audio::read_wav_file(&std::fs::File::open(path).unwrap()).unwrap();
                 assert_eq!(audio.frames, pcm);
             }
+        }
+    }
+
+    #[test]
+    fn f0901_arrangement_records_primary_group_return_or_master_and_undoes_the_take() {
+        use crate::Action;
+        use crate::arrangement::add_track::{AddTrack, NewTrack};
+        use crate::record::{Phase, RecordingAction, Saved};
+        use eframe::egui::Context;
+        use ndms_media::Audio;
+        use ndms_project::ProjectDocument;
+        use ndms_session::{Command, RecordInput};
+
+        let ctx = Context::default();
+        let scratch = tempfile::tempdir().unwrap();
+        let rate = 48_000;
+        let pulse_frame = 269;
+        let pulse = [0.5, -0.25];
+        let center = std::f32::consts::FRAC_1_SQRT_2;
+        let group_gain = center * 0.5;
+        let return_gain = center * 0.5 * (center * 0.25);
+        let mut source = Audio {
+            sample_rate: rate,
+            frames: vec![[0.0; 2]; 2_048],
+        };
+        source.frames[pulse_frame] = pulse;
+        source.write_wav(&scratch.path().join("pulse.wav")).unwrap();
+
+        for (name, node, gain, existing_track) in [
+            (
+                "group",
+                NodeId::Track(1),
+                group_gain,
+                Some(json!({"type": 0, "groupId": 1, "monitor": true})),
+            ),
+            (
+                "return",
+                NodeId::Track(2),
+                return_gain,
+                Some(json!({"type": 0, "sends": [1.0], "monitor": true})),
+            ),
+            (
+                "master",
+                NodeId::Master,
+                (group_gain + return_gain) * 0.5,
+                None,
+            ),
+        ] {
+            let mut tracks = vec![
+                json!({"type": 0, "groupId": 1, "sends": [0.5],
+                    "audioClips": [{"sample": "pulse.wav", "lengthFrames": 2048}]}),
+                json!({"type": 3, "volume": 0.5}),
+                json!({"type": 2, "returnIndex": 0, "volume": 0.25}),
+            ];
+            let add_track = existing_track.is_none();
+            tracks.extend(existing_track);
+            tracks.extend([
+                json!({"type": 0, "armed": true}),
+                json!({"type": 0, "armed": true, "recordInput": -1}),
+            ]);
+            let document = ProjectDocument::new()
+                .with_asset_roots(&[scratch.path().to_owned()])
+                .unwrap()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "uid": "f627a7ea-d7f3-4aa4-a779-f805fdb02b22",
+                    "transport": {"bpm": 120, "masterVolume": 0.5},
+                    "tracks": tracks,
+                }))
+                .unwrap();
+            let mut app = crate::Desktop::empty(None, Vec::new());
+            app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+            app.recording.recovery_root = Some(scratch.path().join(name));
+            let workspace = app.workspace.as_mut().unwrap();
+            if add_track {
+                let action = Action::AddTrack(
+                    workspace.session.stamp(),
+                    AddTrack {
+                        kind: NewTrack::Audio,
+                        after: workspace.session.track_id(1),
+                    },
+                );
+                app.dispatch(action, &ctx);
+            } else {
+                workspace
+                    .arrangement
+                    .select_added_track(workspace.session.track_id(3).unwrap());
+            }
+            let workspace = app.workspace.as_ref().unwrap();
+            let track = workspace.selected_track().unwrap();
+            let index = workspace.session.track_index(track).unwrap();
+            assert_eq!(index, if add_track { 2 } else { 3 });
+            let input = match node {
+                NodeId::Track(index) => RecordInput::Track {
+                    track: workspace.session.track_id(index).unwrap(),
+                },
+                NodeId::Master => RecordInput::Master,
+            };
+            app.dispatch(
+                Action::Commands(vec![
+                    Command::SetTrackRecordInput { track, input },
+                    Command::SetArmed { track, value: true },
+                ]),
+                &ctx,
+            );
+            let session = &app.workspace.as_ref().unwrap().session;
+            let before = session.document().manifest().clone();
+            app.playback.connect_recording_test_clock(session);
+            app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.recording_tick(&ctx);
+                let Phase::Capturing(capture) = &app.recording.phase else {
+                    panic!("{name}: {:?}", app.recording.message);
+                };
+                assert_eq!(capture.report().skipped_audio_tracks, 2);
+                if capture.now >= 1_536 {
+                    break;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            while !matches!(app.recording.phase, Phase::Review(_)) {
+                app.recording_tick(&ctx);
+                assert!(
+                    Instant::now() < until,
+                    "{name}: {:?}",
+                    app.recording.message
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+                unreachable!();
+            };
+            assert!(review.report.problem.is_none());
+            let [take] = review.recording.takes() else {
+                panic!("expected one {name} take");
+            };
+            let [route] = take.audio.as_slice() else {
+                panic!("expected one {name} audio file");
+            };
+            assert_eq!(
+                (take.start_frame, route.track, route.missing_frames),
+                (0, index, 0)
+            );
+            let mut expected = vec![[0.0; 2]; take.frame_count as usize];
+            expected[pulse_frame] = pulse.map(|sample| sample * gain);
+            let (pcm, channels) =
+                Audio::read_wav_file(&std::fs::File::open(&route.path).unwrap()).unwrap();
+            assert_eq!((pcm.sample_rate, channels), (rate, 2));
+            assert_eq!(pcm.frames.len(), expected.len(), "{name}");
+            if let Some(frame) = pcm.frames.iter().zip(&expected).position(|(a, b)| a != b) {
+                panic!(
+                    "{name} frame {frame}: {:?} != {:?}",
+                    pcm.frames[frame], expected[frame]
+                );
+            }
+
+            let path = scratch.path().join(format!("{name}.nota"));
+            let document = review.save_to(&path, false);
+            app.finish_recording_save(&ctx, Saved { review, document });
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(session.document().root(), path.canonicalize().unwrap());
+            let rows = &session.document().manifest()["tracks"];
+            for (other, row) in rows.as_array().unwrap().iter().enumerate() {
+                if other != index && before["tracks"][other]["armed"] == true {
+                    assert!(row["audioClips"].is_null());
+                    assert!(row["takes"].is_null());
+                }
+            }
+            let [clip] = rows[index]["audioClips"].as_array().unwrap().as_slice() else {
+                panic!("expected one landed {name} clip");
+            };
+            let audio_path = session
+                .document()
+                .resolve_sample(clip["sample"].as_str().unwrap())
+                .unwrap();
+            assert!(
+                Audio::read(&audio_path).unwrap().frames == expected,
+                "landed {name} PCM"
+            );
+            app.dispatch(Action::Undo, &ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let mut after = session.document().manifest().clone();
+            after["tracks"][0]["audioClips"][0]["sample"] =
+                before["tracks"][0]["audioClips"][0]["sample"].clone();
+            assert_eq!(after, before, "{name} undo");
+            assert!(session.can_redo());
         }
     }
 
@@ -2879,6 +3545,49 @@ mod tests {
     }
 
     #[test]
+    fn f0901_primary_physical_input_leaves_later_bus_unrecorded() {
+        use ndms_project::ProjectDocument;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "tracks": [
+                        {"type": 0, "armed": true, "inputFirst": 1, "inputWidth": 1},
+                        {"type": 0, "armed": true, "recordInput": -1}
+                    ],
+                }))
+                .unwrap(),
+        );
+        let settings = Settings::default();
+        assert!(has_armed_hardware(&session, &settings));
+        assert_eq!(arrangement_bus(&session, &settings, 0.0), Ok(None));
+
+        let settings = Settings {
+            disabled_inputs: [0].into(),
+            ..settings
+        };
+        let result = Capture::start(
+            scratch.path(),
+            Origin::from_session(&session),
+            &session,
+            &settings,
+            None,
+            Target::Arrangement {
+                beat: 0.0,
+                bus: None,
+                count_in: None,
+            },
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("All armed audio inputs are switched off.")
+        );
+        assert!(scratch.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
     fn arrangement_internal_bus_rejects_distinct_or_unavailable_sources() {
         use ndms_project::ProjectDocument;
 
@@ -2894,9 +3603,19 @@ mod tests {
                 }))
                 .unwrap(),
         );
-        assert!(has_armed_hardware(&session, &Settings::default()));
+        let primary = Settings::default();
+        assert!(!has_armed_hardware(&session, &primary));
         assert_eq!(
-            arrangement_bus(&session, &Settings::default(), 0.0),
+            arrangement_bus(&session, &primary, 0.0),
+            Ok(Some(NodeId::Master))
+        );
+        let multi = Settings {
+            multi_audio_routes: true,
+            ..primary
+        };
+        assert!(has_armed_hardware(&session, &multi));
+        assert_eq!(
+            arrangement_bus(&session, &multi, 0.0),
             Err("A take can record only one distinct internal bus.")
         );
         assert!(audio_source(&json!({"recordInput":2}), 0, 3).is_err());
@@ -3654,6 +4373,426 @@ mod tests {
         assert_eq!(tempo.beat_to_frame(start + length, 48_000), 1_200);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn f0876_only_an_optional_session_clock_can_fall_back_to_input_rate() {
+        assert!(!super::use_output_clock(44_100, 48_000, 0, false).unwrap());
+        assert!(super::use_output_clock(48_000, 48_000, 0, false).unwrap());
+        assert!(super::use_output_clock(44_100, 48_000, 1, false).is_err());
+        assert!(super::use_output_clock(44_100, 48_000, 0, true).is_err());
+    }
+
+    #[test]
+    fn f0876_normal_recording_captures_late_launch_and_project_loop_laps() {
+        use crate::record::{Phase, RecordingAction};
+        use crate::studio::StudioPlayback;
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_project::ProjectDocument;
+        use ndms_recording::Recording;
+
+        for (start_stopped, delay_launch, loop_on, wrap) in [
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+            (false, false, true, true),
+        ] {
+            let ctx = Context::default();
+            let scratch = tempfile::tempdir().unwrap();
+            let project = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39, "sceneCount": 1,
+                    "transport": {"bpm": 120, "loopOn": loop_on, "loopStart": 1.0, "loopEnd": 2.0},
+                    "session": {"launchQuant": 0},
+                    "tracks": [{
+                        "type": 1, "armed": true, "instrument": {"kind": 0},
+                        "sessionSlots": [{
+                            "scene": 0, "lengthBeats": 4.0, "notes": [
+                                {"pitch": 60, "start": 0.12, "length": 0.1, "velocity": 0.8},
+                                {"pitch": 67, "start": 1.75, "length": 0.1, "velocity": 0.8},
+                                {"pitch": 72, "start": 2.12, "length": 0.1, "velocity": 0.8}
+                            ]
+                        }]
+                    }]
+                }))
+                .unwrap();
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(project, &ctx, false));
+            app.recording.recovery_root = Some(scratch.path().to_owned());
+            app.recording.settings.gamepad = true;
+            let session = &app.workspace.as_ref().unwrap().session;
+            let track = session.track_id(0).unwrap();
+            app.playback.connect_recording_test_clock(session);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let wait = || {
+                assert!(Instant::now() < deadline, "silent callback stalled");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            while app.playback.slot_start_clock(session).is_none() {
+                wait();
+            }
+            if !start_stopped {
+                app.playback.play_recording_test_clock();
+                while app.playback.slot_recording_clock(session).is_none() {
+                    wait();
+                }
+            }
+            app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+            assert!(
+                app.recording.session_capture(),
+                "{:?}",
+                app.recording.message
+            );
+            if delay_launch {
+                assert!(app.playback.playing);
+                loop {
+                    app.recording_tick(&ctx);
+                    assert!(app.recording.session_capture());
+                    let session = &app.workspace.as_ref().unwrap().session;
+                    if app
+                        .playback
+                        .slot_recording_clock(session)
+                        .is_some_and(|s| s.position >= 6_000)
+                    {
+                        break;
+                    }
+                    wait();
+                }
+            }
+            app.dispatch(
+                Action::Studio(StudioPlayback::LaunchSlot { track, scene: 0 }),
+                &ctx,
+            );
+            let earlier_start = loop {
+                app.recording_tick(&ctx);
+                let clips = app
+                    .recording
+                    .session_clips(&app.workspace.as_ref().unwrap().session);
+                if wrap {
+                    if let Some(later) = clips.iter().find(|clip| {
+                        (clip.span.start_beat - 1.0).abs() < 1e-6 && clip.span.end_beat >= 1.3
+                    }) {
+                        let earlier = clips.iter().find(|clip| clip.span.end_beat == 2.0).unwrap();
+                        assert!((later.span.phase - (2.0 - earlier.span.start_beat)).abs() < 1e-6);
+                        break Some(earlier.span.start_beat);
+                    }
+                } else if let Some(clip) = clips
+                    .iter()
+                    .find(|clip| clip.span.end_beat - clip.span.start_beat > 0.25)
+                {
+                    if delay_launch {
+                        assert!(clip.span.start_beat >= 0.25);
+                    }
+                    break None;
+                }
+                wait();
+            };
+            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            while app.recording.capturing() {
+                app.recording
+                    .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
+                app.recording_tick(&ctx);
+                wait();
+            }
+            let Phase::Review(review) = &app.recording.phase else {
+                panic!("expected take review: {:?}", app.recording.message);
+            };
+            assert!(
+                review.report.problem.is_none(),
+                "{:?}",
+                review.report.problem
+            );
+            let mut recovered = ndms_recording::recover(review.recording.directory()).unwrap();
+            assert_eq!(recovered.takes().len(), if wrap { 2 } else { 1 });
+            let session = &app.workspace.as_ref().unwrap().session;
+            let check_clip = |recording: &Recording, pitch, earlier_start: Option<f64>| {
+                let (placed, _) = recording
+                    .prepare_for_adoption(session, session.stamp())
+                    .unwrap();
+                let clips = crate::song::array(&placed.manifest()["tracks"][0]["midiClips"]);
+                let latest = usize::from(earlier_start.is_some_and(|start| start < 1.0 - 1e-6));
+                assert_eq!(
+                    clips.len(),
+                    latest + 1 + usize::from(earlier_start.is_some())
+                );
+                let clip = &clips[latest];
+                assert!(
+                    crate::song::array(&clip["notes"])
+                        .iter()
+                        .any(|note| note["pitch"] == pitch)
+                );
+                if let Some(earlier_start) = earlier_start {
+                    if latest > 0 {
+                        let prefix = &clips[0];
+                        let start = prefix["startBeat"].as_f64().unwrap();
+                        assert!((start - earlier_start).abs() < 1e-6);
+                        assert_eq!(start + prefix["lengthBeats"].as_f64().unwrap(), 1.0);
+                    }
+                    let tail = &clips[latest + 1];
+                    let start = tail["startBeat"].as_f64().unwrap();
+                    assert_eq!(clip["startBeat"], 1.0);
+                    assert_eq!(start, 1.0 + clip["lengthBeats"].as_f64().unwrap());
+                    assert_eq!(start + tail["lengthBeats"].as_f64().unwrap(), 2.0);
+                    assert!(
+                        crate::song::array(&tail["notes"])
+                            .iter()
+                            .any(|note| note["pitch"] == 67)
+                    );
+                }
+            };
+            if wrap {
+                check_clip(&recovered, 72, Some(earlier_start.unwrap()));
+                recovered.select_take(0).unwrap();
+            }
+            check_clip(&recovered, 60, None);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn f0876_regular_recording_lands_session_audio_midi_and_automation_in_one_undo() {
+        use crate::record::{Phase, RecordingAction, Saved};
+        use crate::studio::StudioPlayback;
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_media::Audio;
+        use ndms_midi::MidiEventKind;
+        use ndms_project::ProjectDocument;
+        use ndms_session::Command;
+
+        for armed in [false, true] {
+            let ctx = Context::default();
+            crate::theme::install_offscreen(&ctx, false);
+            let scratch = tempfile::tempdir().unwrap();
+            Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.125, -0.0625]; 48_000],
+            }
+            .write_wav(&scratch.path().join("tone.wav"))
+            .unwrap();
+            let project = ProjectDocument::new()
+                .with_asset_roots(&[scratch.path().to_owned()])
+                .unwrap()
+                .with_manifest(json!({
+                    "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
+                    "session":{"launchQuant":0},
+                    "tracks":[
+                        {"type":0,"sessionSlots":[{"scene":0,"name":"Signal",
+                            "lengthBeats":2,"audio":{"sample":"tone.wav","lengthFrames":48000}}]},
+                        {"type":1,"armed":armed,"instrument":{"kind":0},"sessionSlots":[
+                            {"scene":1,"name":"Pattern","lengthBeats":2,"notes":[
+                                {"pitch":70,"start":0.0,"length":0.5,"velocity":0.8}
+                            ]}]},
+                        {"type":0,"armed":armed,"recordInput":-1}
+                    ]
+                }))
+                .unwrap();
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(project, &ctx, false));
+            app.recording.recovery_root = Some(scratch.path().to_owned());
+            app.recording.settings.gamepad = armed;
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let audio = session.track_id(0).unwrap();
+            let midi = session.track_id(1).unwrap();
+            let bus = session.track_id(2).unwrap();
+            app.playback.connect_recording_test_clock(session);
+            app.playback.play_recording_test_clock();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let wait = || {
+                assert!(
+                    Instant::now() < deadline,
+                    "silent callback did not reach the boundary"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            while app.playback.slot_recording_clock(session).is_none() {
+                wait();
+            }
+            app.playback
+                .studio_action(
+                    session,
+                    StudioPlayback::LaunchSlot {
+                        track: audio,
+                        scene: 0,
+                    },
+                )
+                .unwrap();
+            while app
+                .playback
+                .slot_recording_clock(session)
+                .is_none_or(|clock| !clock.session_slots_active)
+            {
+                wait();
+            }
+            app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+            assert!(!app.recording.settings.session_slots);
+            assert!(
+                app.recording.session_capture(),
+                "{:?}",
+                app.recording.message
+            );
+            app.dispatch(
+                Action::Studio(StudioPlayback::LaunchSlot {
+                    track: midi,
+                    scene: 1,
+                }),
+                &ctx,
+            );
+            let first_end = loop {
+                app.recording_tick(&ctx);
+                let session = &app.workspace.as_ref().unwrap().session;
+                let clips = app.recording.session_clips(session);
+                if clips.iter().any(|clip| clip.track == midi)
+                    && let Some(clip) = clips.iter().find(|clip| clip.track == audio)
+                {
+                    break clip.span.end_beat;
+                }
+                wait();
+            };
+            if armed {
+                let now = ndms_io::midi_host_time();
+                app.recording.record_gamepad_notes(
+                    now,
+                    vec![(
+                        now,
+                        MidiEventKind::NoteOn {
+                            pitch: 64,
+                            velocity: 0.75,
+                            note_id: 17,
+                        },
+                    )],
+                    false,
+                );
+                app.dispatch(
+                    Action::ControllerCommands(vec![Command::SetVolume {
+                        track: bus,
+                        value: 0.5,
+                    }]),
+                    &ctx,
+                );
+            }
+            loop {
+                app.recording_tick(&ctx);
+                let session = &app.workspace.as_ref().unwrap().session;
+                assert_eq!(session.stamp(), stamp);
+                if app
+                    .recording
+                    .session_clips(session)
+                    .iter()
+                    .any(|clip| clip.track == audio && clip.span.end_beat > first_end + 0.04)
+                {
+                    break;
+                }
+                wait();
+            }
+            if armed {
+                let now = ndms_io::midi_host_time();
+                app.recording.record_gamepad_notes(
+                    now,
+                    vec![(
+                        now,
+                        MidiEventKind::NoteOff {
+                            pitch: 64,
+                            velocity: 0,
+                            note_id: 17,
+                        },
+                    )],
+                    false,
+                );
+            }
+            let painted = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(900.0, 480.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        let workspace = app.workspace.as_mut().unwrap();
+                        let previews = app.recording.session_clips(&workspace.session);
+                        workspace.arrangement.show(
+                            ui,
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            crate::arrangement::ArrangementTransport {
+                                beat: 0.0,
+                                playing: true,
+                                recording: &[],
+                                session_recording: &previews,
+                            },
+                            crate::record::live_midi::tests::TRACK_MENU,
+                            &crate::mixer::CueOutput::Disabled,
+                        );
+                    });
+                },
+            );
+            for title in ["Signal", "Pattern"] {
+                assert!(painted.shapes.iter().any(|shape| matches!(&shape.shape,
+                    eframe::egui::Shape::Text(text) if text.galley.text() == title
+                )));
+            }
+            app.dispatch(Action::Studio(StudioPlayback::StopSlot(audio)), &ctx);
+            if armed {
+                app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            } else {
+                app.dispatch(Action::Stop, &ctx);
+                while app.playback.arrangement_callback_playing() {
+                    wait();
+                }
+            }
+            while app.recording.capturing() {
+                app.recording
+                    .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
+                app.recording_tick(&ctx);
+                wait();
+            }
+            let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+                panic!("expected a take for review: {:?}", app.recording.message);
+            };
+            assert!(
+                review.report.problem.is_none(),
+                "{:?}",
+                review.report.problem
+            );
+            let recovered = ndms_recording::recover(review.recording.directory()).unwrap();
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (project, _) = recovered
+                .prepare_for_adoption(session, session.stamp())
+                .unwrap();
+            let tracks = &project.manifest()["tracks"];
+            assert_eq!(tracks[0]["audioClips"].as_array().unwrap().len(), 1);
+            let has_note = |pitch| {
+                crate::song::array(&tracks[1]["midiClips"])
+                    .iter()
+                    .flat_map(|clip| crate::song::array(&clip["notes"]))
+                    .any(|note| note["pitch"] == pitch)
+            };
+            assert!(has_note(70));
+            assert_eq!(has_note(64), armed);
+            assert_eq!(!tracks[2]["audioClips"].is_null(), armed);
+            assert_eq!(!tracks[2]["automation"].is_null(), armed);
+            let path = scratch.path().join("performance.nota");
+            let document = review.save_to(&path, false);
+            app.finish_recording_save(&ctx, Saved { review, document });
+            let reopened = ProjectDocument::open(&path).unwrap();
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            assert_eq!(session.document().manifest(), reopened.manifest());
+            let undo = session.undo(session.stamp()).unwrap();
+            let tracks = &session.document().manifest()["tracks"];
+            assert!(tracks[0]["audioClips"].is_null());
+            assert!(tracks[1]["midiClips"].is_null());
+            assert!(tracks[2]["audioClips"].is_null());
+            assert!(tracks[2]["automation"].is_null());
+            assert!(!session.can_undo());
+            session.redo(undo).unwrap();
+            assert_eq!(session.document().manifest(), reopened.manifest());
+        }
+    }
+
     #[test]
     fn queued_scene_recording_saves_playable_and_selectable_arrangement_clips() {
         record_queued_scene(None);
@@ -4228,13 +5367,18 @@ mod tests {
 #[cfg(test)]
 mod midi_routing_tests {
     use super::*;
+    use ndms_session::MidiInputRouting;
 
     #[cfg(target_os = "macos")]
     #[test]
     fn saved_core_midi_routes_keep_signed_endpoint_ids_and_channels() {
         let selected = midi_source_uid(-47);
-        let legacy = serde_json::json!({"midiInputUid":"-47","midiInputChannel":5});
-        let routed = serde_json::json!({"midiInputs":[{"uid":"-47","channels":0x8010}]});
+        let legacy = MidiInputRouting::from_track(
+            &serde_json::json!({"midiInputUid":"-47","midiInputChannel":5}),
+        );
+        let routed = MidiInputRouting::from_track(
+            &serde_json::json!({"midiInputs":[{"uid":"-47","channels":0x8010}]}),
+        );
         assert_eq!(capture_midi_channels(&legacy, Some(&selected), 0), 0x10);
         assert_eq!(capture_midi_channels(&routed, Some(&selected), 16), 0x8000);
         assert_eq!(capture_midi_channels(&legacy, Some("47"), 5), 0);
@@ -4244,17 +5388,44 @@ mod midi_routing_tests {
     fn selected_input_masks_preserve_channel_restrictions() {
         let selected = midi_source_uid(47);
         let other = midi_source_uid(48);
-        let track = serde_json::json!({"midiInputs":[{"uid":selected,"channels":0x8010}]});
+        let track = MidiInputRouting::from_track(
+            &serde_json::json!({"midiInputs":[{"uid":selected,"channels":0x8010}]}),
+        );
         assert_eq!(capture_midi_channels(&track, Some(&selected), 0), 0x8010);
         assert_eq!(capture_midi_channels(&track, Some(&selected), 5), 0x0010);
         assert_eq!(capture_midi_channels(&track, Some(&selected), 7), 0);
         assert_eq!(capture_midi_channels(&track, Some(&other), 0), 0);
         assert_eq!(
-            capture_midi_channels(&Value::Null, Some(&selected), 5),
+            capture_midi_channels(&MidiInputRouting::All(u16::MAX), Some(&selected), 5),
             0x0010
         );
-        let legacy = serde_json::json!({"midiInputUid":selected,"midiInputChannel":16});
+        let legacy = MidiInputRouting::from_track(
+            &serde_json::json!({"midiInputUid":selected,"midiInputChannel":16}),
+        );
         assert_eq!(capture_midi_channels(&legacy, Some(&selected), 0), 0x8000);
+    }
+
+    #[test]
+    fn f2269_recording_plans_only_owner_selected_ports_with_their_channel_masks() {
+        let settings = Settings {
+            midi_ports: vec![-35, 71, 99],
+            ..Default::default()
+        };
+        let track = MidiInputRouting::from_track(&serde_json::json!({"midiInputs":[
+            {"uid":midi_source_uid(71),"channels":0x4008},
+            {"uid":midi_source_uid(-35),"channels":0x8010},
+            {"uid":midi_source_uid(111),"channels":0xffff}
+        ]}));
+        for slot in [false, true] {
+            assert_eq!(
+                physical_midi_routes(&track, &settings, slot),
+                [(-35, 0x8010), (71, 0x4008)]
+            );
+            assert_eq!(
+                physical_midi_routes(&MidiInputRouting::All(1), &settings, slot),
+                [(-35, 1), (71, 1), (99, 1)]
+            );
+        }
     }
 }
 

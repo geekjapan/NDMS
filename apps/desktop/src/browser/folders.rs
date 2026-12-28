@@ -103,12 +103,22 @@ impl BrowserState {
         });
     }
 
-    pub(super) fn default_folder(&self) -> Option<&PathBuf> {
+    fn configured_samples_folder(&self) -> Option<&PathBuf> {
         self.preferences
             .default_folder
             .as_ref()
             .filter(|path| self.preferences.roots.contains(path))
             .or_else(|| self.preferences.roots.first())
+    }
+
+    pub(super) fn samples_location(&self) -> Option<&Path> {
+        self.configured_samples_folder()
+            .or_else(|| self.library_locations().samples.as_ref())
+            .map(PathBuf::as_path)
+    }
+
+    pub(super) fn default_folder(&self) -> Option<&PathBuf> {
+        self.configured_samples_folder()
             .or_else(|| self.pack_roots.first())
     }
 
@@ -178,6 +188,13 @@ impl BrowserState {
                 self.requests.push(Request::Refresh);
             }
         });
+        if self.preferences.roots.is_empty()
+            && let Some(path) = self.samples_location()
+        {
+            let text = format!("Default · {}", path.display());
+            ui.add(egui::Label::new(theme::secondary(&text)).truncate())
+                .on_hover_text(text);
+        }
         if self.folders.legacy_overlap {
             ui.label(theme::secondary("Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk."));
         }

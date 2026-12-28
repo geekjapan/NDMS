@@ -1284,13 +1284,12 @@ fn remap_cv(
             2 => DeviceKind::Midi,
             _ => return Ok(false),
         };
-        if link["targetChain"].is_null()
-            && target_kind == DeviceKind::Instrument
-            && kind == DeviceKind::Instrument
-        {
+        let top_level = link["targetChain"].is_null()
+            || (target_kind != DeviceKind::Audio && link["targetChain"].as_i64() == Some(-1));
+        if top_level && target_kind == DeviceKind::Instrument && kind == DeviceKind::Instrument {
             return Ok(mapping.first() == Some(&None));
         }
-        let address = if link["targetChain"].is_null() {
+        let address = if top_level {
             Address::Plain(target_kind)
         } else {
             Address::Host

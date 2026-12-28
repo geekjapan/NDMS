@@ -56,7 +56,7 @@ impl Desktop {
 
     pub(super) fn show_export_progress(&self, ctx: &Context, actions: &mut Vec<Action>) {
         let Some(export) = &self.export else { return };
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let tr = |label: &'static str| language.text(label);
         let (label, progress) = match export.progress() {
             ExportProgress::Preparing => (tr("Preparing export…").into(), None),
@@ -101,7 +101,11 @@ impl Desktop {
         if !self.browser.importing_audio() {
             return false;
         }
-        let label = self.settings.preview().language.text("Importing audio…");
+        let label = self
+            .settings
+            .preview()
+            .ui_language()
+            .text("Importing audio…");
         ui.allocate_ui_with_layout(
             egui::vec2(width, 20.0),
             egui::Layout::left_to_right(egui::Align::Center),

@@ -138,6 +138,11 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
     }
 }
 
+/// Normalized CV targets with a voice-safe setter and a fixed render tail.
+pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
+    named_automation_parameter(kind, index).filter(|id| (kind, *id) != (16, "pedal"))
+}
+
 pub(crate) trait VoiceEngine: Send {
     fn sampler_mut(&mut self) -> Option<&mut sampler::Sampler> {
         None

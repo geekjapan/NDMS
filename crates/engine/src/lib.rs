@@ -843,7 +843,9 @@ impl Renderer {
                 {
                     midi.routed_capture.wraps += 1;
                 }
+                let end_frame = self.position;
                 self.wrap_to_loop_start();
+                emit.wrapped(end_frame, self.position);
             }
             cursor = end;
         }
@@ -1925,6 +1927,16 @@ impl Renderer {
                 }
             }
             for clip in self.arrangement_audio_clips() {
+                // Read-ahead near the loop end can evict the first block before the wrap.
+                if let Some(region) = &self.loop_window
+                    && let Some((pages, window)) = clip.stream_window_at(
+                        region.frames.start as f64 + region.start_phase,
+                        MIX_FRAMES,
+                    )
+                {
+                    pages.keep_head(window);
+                    streams.wait(pages, window)?;
+                }
                 let frame = clip.start_frame();
                 if let Some((pages, window)) = clip.pinned_loop_window() {
                     pages.keep_head(window);
@@ -1948,12 +1960,8 @@ impl Renderer {
 
     /// Request the active Session pages on the replacement's clock without waiting for disk.
     pub fn strata_tempo_session_pages_ready(&self, previous: &Self) -> bool {
-        let (Some(streams), Some(tracks), Some(next), Some(old)) = (
-            &self.streams,
-            &self.session_audio,
-            &self.midi,
-            &previous.midi,
-        ) else {
+        let (Some(streams), Some(next), Some(old)) = (&self.streams, &self.midi, &previous.midi)
+        else {
             return true;
         };
         if streams.check_status().is_err() || !old.uses_player() {
@@ -1961,19 +1969,83 @@ impl Renderer {
         }
 
         let position = self.strata_tempo_position(previous);
-        let mut ready = true;
-        for (track, slots) in tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, slots)| !slots.is_empty())
+        self.session_stream_pages_ready(MIX_FRAMES, |track| {
+            old.player
+                .active_audio_slot_at_tempo(&old.timeline, &next.player, position, track)
+        })
+    }
+
+    /// Request the candidate's pages at the live playhead without performing disk I/O.
+    pub fn hosted_attach_stream_pages_ready(
+        &self,
+        previous: &Self,
+        frames: usize,
+    ) -> Result<bool, RenderError> {
+        let Some(streams) = &self.streams else {
+            return Ok(true);
+        };
+        streams.check_status()?;
+        // An empty command poll cannot tell us how many frames a resume needs.
+        if frames == 0 {
+            return Ok(false);
+        }
+        let phase = previous.tempo.sample_phase();
+        let origin = previous.position as f64 + phase;
+        let mut head = frames;
+        let mut wrapped = None;
+        if previous.loop_armed
+            && let Some(window) = &previous.loop_window
         {
-            if let Some((scene, local_frame)) =
-                old.player
-                    .active_audio_slot_at_tempo(&old.timeline, &next.player, position, track)
+            let until_wrap = window.end_frame(phase).saturating_sub(previous.position);
+            head = (head as u64).min(until_wrap) as usize;
+            if head < frames {
+                let start = window.frames.start;
+                let loop_frames = window.end_frame(window.start_phase).saturating_sub(start);
+                wrapped = Some((
+                    start as f64 + window.start_phase,
+                    ((frames - head) as u64).min(loop_frames) as usize,
+                ));
+            }
+        }
+        let mut ready = true;
+        for clip in self.arrangement_audio_clips() {
+            for (origin, span) in std::iter::once((origin, head)).chain(wrapped) {
+                if let Some((pages, window)) = clip.stream_window_at(origin, span)
+                    && !(window.first..=window.last).all(|page| pages.resident(page))
+                {
+                    if wrapped.is_some() {
+                        pages.request_exact_async(window);
+                    } else {
+                        pages.request(window, false);
+                    }
+                    ready = false;
+                    break;
+                }
+            }
+        }
+        if let Some(old) = &previous.midi
+            && old.uses_player()
+        {
+            ready &= self.session_stream_pages_ready(frames, |track| {
+                old.player.active_audio_slot_frame(&old.timeline, track)
+            });
+        }
+        Ok(ready)
+    }
+
+    fn session_stream_pages_ready(
+        &self,
+        frames: usize,
+        active_slot: impl Fn(usize) -> Option<(usize, u64)>,
+    ) -> bool {
+        let mut ready = true;
+        for (track, slots) in self.session_audio.iter().flatten().enumerate() {
+            if !slots.is_empty()
+                && let Some((scene, local_frame)) = active_slot(track)
                 && let Ok(index) = slots.binary_search_by_key(&scene, |slot| slot.scene)
                 && let Some((pages, window)) = slots[index]
                     .clip
-                    .stream_window(local_frame..local_frame.saturating_add(MIX_FRAMES as u64))
+                    .stream_window(local_frame..local_frame.saturating_add(frames as u64))
             {
                 pages.request(window, false);
                 ready &= (window.first..=window.last).all(|page| pages.resident(page));

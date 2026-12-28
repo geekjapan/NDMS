@@ -3,7 +3,7 @@
 use ndms_project::{PreparedAudio, ProjectKey};
 use serde::{Deserialize, Serialize};
 
-use crate::prepared_sample::InstrumentSample;
+use crate::prepared_sample::{InstrumentSample, PreparedDeviceSample};
 use crate::{SessionScenePatch, SessionSlotPatch};
 
 use crate::{
@@ -384,6 +384,18 @@ pub enum Command {
     LoadInstrumentSample {
         track: TrackId,
         sample: InstrumentSample,
+    },
+    #[serde(skip)]
+    LoadChainSample {
+        track: TrackId,
+        chain: usize,
+        sample: PreparedDeviceSample,
+    },
+    #[serde(skip)]
+    LoadRhythmVoiceSample {
+        track: TrackId,
+        voice: u8,
+        sample: PreparedDeviceSample,
     },
     #[serde(skip)]
     EditAuroraWavetable {
@@ -1305,6 +1317,35 @@ impl Command {
         Self::LoadInstrumentSample {
             track,
             sample: InstrumentSample::new(kind, asset, root, name),
+        }
+    }
+
+    /// Load owner-approved audio into the native Sampler on a rack chain.
+    pub fn load_chain_sample(
+        track: TrackId,
+        chain: usize,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self::LoadChainSample {
+            track,
+            chain,
+            sample: PreparedDeviceSample::new(asset, root, name),
+        }
+    }
+
+    /// Load owner-approved audio into a native Rhythm voice.
+    pub fn load_rhythm_voice_sample(
+        track: TrackId,
+        voice: u8,
+        asset: PreparedAudio,
+        name: String,
+    ) -> Self {
+        Self::LoadRhythmVoiceSample {
+            track,
+            voice,
+            sample: PreparedDeviceSample::new(asset, 60, name),
         }
     }
 

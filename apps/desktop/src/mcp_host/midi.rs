@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui;
@@ -16,7 +17,8 @@ pub(super) struct Grants {
     editing: bool,
     editing_roles: bool,
     deleting_roles: bool,
-    selection: Option<(u64, i32, u64)>,
+    input_generation: Option<u64>,
+    input_handles: BTreeMap<i32, u64>,
     output: OutputGrant,
 }
 
@@ -135,12 +137,12 @@ impl Grants {
         if server.has_toolset("mixer") || server.has_toolset("arrangement") {
             ui.checkbox(
                 &mut self.sharing,
-                "Share saved MIDI routes and the selected input",
+                "Share saved MIDI routes and selected MIDI inputs",
             );
         }
         if self.sharing && server.has_toolset("mixer") {
             ui.checkbox(&mut self.editing, "Allow MIDI input edits while stopped");
-            ui.small("Choose the MIDI input in Recording. MCP cannot open or select a device.");
+            ui.small("Choose MIDI inputs in Settings or Recording. MCP can edit track routes.");
         }
         if self.sharing && server.has_toolset("arrangement") {
             ui.checkbox(
@@ -205,35 +207,32 @@ impl Grants {
     pub fn view(
         &mut self,
         generation: u64,
-        selected: Option<(i32, bool)>,
+        selected: &[(i32, bool)],
         idle: bool,
     ) -> Option<MidiRouteView> {
+        if !self.sharing || self.input_generation != Some(generation) {
+            self.input_handles.clear();
+        }
         if !self.sharing {
-            self.selection = None;
             return None;
         }
-        let selected_input = selected.map(|(id, available)| {
-            let handle = match self.selection {
-                Some((saved_generation, saved_id, token))
-                    if (saved_generation, saved_id) == (generation, id) =>
-                {
-                    token
-                }
-                _ => NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
-            };
-            self.selection = Some((generation, id, handle));
-            SelectedMidiInput {
+        self.input_generation = Some(generation);
+        self.input_handles
+            .retain(|id, _| selected.iter().any(|(selected_id, _)| id == selected_id));
+        let selected_inputs = selected
+            .iter()
+            .map(|&(id, available)| SelectedMidiInput {
                 project_uid: midi_source_uid(id),
-                handle,
+                handle: *self
+                    .input_handles
+                    .entry(id)
+                    .or_insert_with(|| NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)),
                 available,
-            }
-        });
-        if selected_input.is_none() {
-            self.selection = None;
-        }
+            })
+            .collect();
         Some(MidiRouteView {
             generation,
-            selected_input,
+            selected_inputs,
             selected_output: self.output.selected.map(|(id, handle)| SelectedMidiOutput {
                 project_uid: id.to_string(),
                 handle,
@@ -313,7 +312,7 @@ mod tests {
         );
         grants.output.select(Some(20));
         let original = grants
-            .view(1, None, true)
+            .view(1, &[], true)
             .unwrap()
             .selected_output
             .unwrap()
@@ -332,16 +331,10 @@ mod tests {
         assert_eq!(grants.script_access(false), ScriptMidiAccess::Suspended);
         assert_eq!(grants.output_permission(2, true, false, false), None);
         assert_eq!(grants.script_access(true), ScriptMidiAccess::None);
-        assert!(
-            grants
-                .view(2, None, true)
-                .unwrap()
-                .selected_output
-                .is_none()
-        );
+        assert!(grants.view(2, &[], true).unwrap().selected_output.is_none());
         grants.output.select(Some(20));
         let replacement = grants
-            .view(2, None, true)
+            .view(2, &[], true)
             .unwrap()
             .selected_output
             .unwrap()
@@ -349,13 +342,7 @@ mod tests {
         assert_ne!(original, replacement);
         grants.output.send = true;
         assert_eq!(grants.output_permission(2, true, true, true), None);
-        assert!(
-            grants
-                .view(2, None, true)
-                .unwrap()
-                .selected_output
-                .is_none()
-        );
+        assert!(grants.view(2, &[], true).unwrap().selected_output.is_none());
     }
 
     #[test]
@@ -365,34 +352,27 @@ mod tests {
             editing: true,
             ..Default::default()
         };
-        let first = grants
-            .view(1, Some((11, true)), true)
-            .unwrap()
-            .selected_input
-            .unwrap();
-        let suspended = grants.view(1, Some((11, false)), false).unwrap();
-        assert!(!suspended.allow_input_edit);
-        assert_eq!(suspended.selected_input.unwrap().handle, first.handle);
-        let changed = grants
-            .view(1, Some((12, true)), true)
-            .unwrap()
-            .selected_input
-            .unwrap();
-        assert_ne!(changed.handle, first.handle);
-        let replacement = grants
-            .view(2, Some((12, true)), true)
-            .unwrap()
-            .selected_input
-            .unwrap();
-        assert_ne!(replacement.handle, changed.handle);
+        let original = grants.view(1, &[(11, true), (12, true)], true).unwrap();
+        let left = original.selected_inputs[0].handle;
+        let right = original.selected_inputs[1].handle;
+        assert_ne!(left, right);
+        let suspended = grants.view(1, &[(11, false), (12, true)], false).unwrap();
+        assert!(!suspended.allow_input_edit && !suspended.selected_inputs[0].available);
+        assert_eq!(suspended.selected_inputs[0].handle, left);
+
+        let changed = grants.view(1, &[(12, true)], true).unwrap();
+        assert_eq!(changed.selected_inputs[0].handle, right);
+        let restored = grants.view(1, &[(11, true), (12, true)], true).unwrap();
+        assert_ne!(restored.selected_inputs[0].handle, left);
+        assert_eq!(restored.selected_inputs[1].handle, right);
+
+        let replacement = grants.view(2, &[(12, true)], true).unwrap();
+        let switched = replacement.selected_inputs[0].handle;
+        assert_ne!(switched, right);
         grants.sharing = false;
-        assert!(grants.view(2, Some((12, true)), true).is_none());
+        assert!(grants.view(2, &[(12, true)], true).is_none());
         grants.sharing = true;
-        let restored = grants
-            .view(2, Some((12, true)), true)
-            .unwrap()
-            .selected_input
-            .unwrap();
-        assert_ne!(restored.handle, replacement.handle);
+        let restored = grants.view(2, &[(12, true)], true).unwrap();
+        assert_ne!(restored.selected_inputs[0].handle, switched);
     }
 }

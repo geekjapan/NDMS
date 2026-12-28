@@ -54,6 +54,43 @@ fn f1926_startup_paints_progress_only_while_preparation_is_pending() {
 }
 
 #[test]
+fn f2138_startup_progress_uses_the_requested_builtin_language() {
+    for (saved, requested, expected, previous) in [
+        (
+            Language::Japanese,
+            "en",
+            "Preparing workspace…",
+            "作業画面を準備中…",
+        ),
+        (
+            Language::English,
+            "ja",
+            "作業画面を準備中…",
+            "Preparing workspace…",
+        ),
+    ] {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut preferences = Preferences::default();
+        preferences.language = saved;
+        let mut app = Desktop::initialize_preferences(&ctx, None, preferences, None);
+        app.settings
+            .apply_startup_language_override(Some(std::ffi::OsStr::new(requested)));
+        let (_send, prepared) = mpsc::channel();
+        app.startup = Some(Launch {
+            prepared,
+            state_root: None,
+            art: art::Art::new(VERSION, Some((12, 28))),
+        });
+
+        let output = frame(&ctx, &mut app, RawInput::default());
+        assert!(has_label(&output, expected));
+        assert!(!has_label(&output, previous));
+        assert_eq!(app.settings.current.language, saved);
+    }
+}
+
+#[test]
 fn startup_accepts_the_quit_shortcut_before_the_workspace_is_ready() {
     let ctx = Context::default();
     let mut app = Desktop::initialize_preferences(&ctx, None, Preferences::default(), None);
@@ -154,19 +191,40 @@ fn startup_keeps_window_controls_and_honors_quit_while_preparing() {
 }
 
 #[test]
-fn language_restart_keeps_safe_graphics_and_only_reopens_a_named_project() {
-    for (safe, project, expected) in [
-        (false, None, vec![]),
-        (true, None, vec!["--safe-graphics"]),
-        (false, Some("Session.nota"), vec!["--", "Session.nota"]),
+fn settings_restart_only_reopens_named_projects_and_leaves_safe_mode_on_graphics_apply() {
+    use crate::settings::Restart;
+
+    for (settings, safe, project, expected) in [
+        (Restart::Language, false, None, vec![]),
+        (Restart::Language, true, None, vec!["--safe-graphics"]),
         (
+            Restart::Language,
+            false,
+            Some("Session.nota"),
+            vec!["--", "Session.nota"],
+        ),
+        (
+            Restart::Language,
             true,
             Some("--Draft Session.nota"),
             vec!["--safe-graphics", "--", "--Draft Session.nota"],
         ),
+        (Restart::Graphics, true, None, vec![]),
+        (
+            Restart::Graphics,
+            true,
+            Some("--Draft Session.nota"),
+            vec!["--", "--Draft Session.nota"],
+        ),
     ] {
-        let command = restart_command("ndms-desktop".into(), project.map(PathBuf::from), safe);
+        let command = restart_command(
+            "ndms-desktop".into(),
+            project.map(PathBuf::from),
+            safe,
+            settings,
+        );
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        assert_eq!(command.get_envs().len(), 0);
     }
 }
 

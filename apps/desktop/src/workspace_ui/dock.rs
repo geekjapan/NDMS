@@ -47,11 +47,14 @@ pub(crate) struct Sizes {
     pub(super) mixer: Option<f32>,
     pub(super) clip: Option<f32>,
     pub(super) scripts_split: Option<f32>,
+    pub(super) assistant_shown: bool,
+    pub(super) right_dock: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Edge {
     Browser(BrowserSide),
+    RightDock { scripts: bool },
     Mixer,
     Clip(super::detail::Tab),
 }
@@ -61,6 +64,9 @@ impl Edge {
         let rect = ctx.available_rect();
         let (default, min, max) = match self {
             Self::Browser(_) => (270.0, 190.0, cap.min(480.0)),
+            Self::RightDock { scripts } => {
+                (360.0, if scripts { 320.0 } else { 280.0 }, cap.min(560.0))
+            }
             Self::Mixer => (220.0, MIXER_MIN_HEIGHT, cap),
             Self::Clip(tab) => (tab.default_height(), super::detail::Tab::MIN_HEIGHT, cap),
         };
@@ -76,7 +82,9 @@ impl Edge {
             {
                 *preferred = Some(fit(match self {
                     Self::Browser(BrowserSide::Left) => pointer.x - rect.left(),
-                    Self::Browser(BrowserSide::Right) => rect.right() - pointer.x,
+                    Self::Browser(BrowserSide::Right) | Self::RightDock { .. } => {
+                        rect.right() - pointer.x
+                    }
                     Self::Mixer | Self::Clip(_) => rect.bottom() - pointer.y,
                 }));
             }
@@ -90,6 +98,7 @@ impl Edge {
         Id::new(match self {
             Self::Browser(BrowserSide::Left) => "resize-browser-left",
             Self::Browser(BrowserSide::Right) => "resize-browser-right",
+            Self::RightDock { .. } => "resize-scripts-assistant-dock",
             Self::Mixer => "resize-mixer-dock",
             Self::Clip(_) => "resize-clip-dock",
         })
@@ -103,7 +112,7 @@ impl Edge {
                 rect.max.x = rect.min.x + radius * 2.0;
                 (CursorIcon::ResizeHorizontal, false)
             }
-            Self::Browser(BrowserSide::Right) => {
+            Self::Browser(BrowserSide::Right) | Self::RightDock { .. } => {
                 rect.max.x -= size - radius;
                 rect.min.x = rect.max.x - radius * 2.0;
                 (CursorIcon::ResizeHorizontal, false)
@@ -145,8 +154,8 @@ enum PreviewBlock {
 }
 
 impl Placement {
-    pub(crate) fn show(&mut self, ui: &mut Ui, language: crate::settings::Language) {
-        let tr = |label| language.text(label);
+    pub(crate) fn show(&mut self, ui: &mut Ui, translation: &crate::settings::Translation) {
+        let tr = |label| translation.text(label);
         let (_, preview) = ui.allocate_space(vec2(ui.available_width(), 120.0));
         let response = ui.interact(preview, ui.id().with("layout-preview"), Sense::hover());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, tr("Layout preview")));

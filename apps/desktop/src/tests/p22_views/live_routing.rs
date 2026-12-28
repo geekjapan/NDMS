@@ -181,13 +181,8 @@ impl Harness {
     fn assert_mixer_sends(&mut self, frame: &egui::FullOutput, room: f64, echo: f64) {
         self.frame(Some(widget_action(frame, "Sends for Lead", None)));
         let (mixer, _) = self.frame(None);
-        assert_number(&mixer, MIXER_SEND, room, &format!("{room:.2}"));
-        assert_number(
-            &mixer,
-            "Lead to Echo send gain",
-            echo,
-            &format!("{echo:.2}"),
-        );
+        assert_mixer_send(&mixer, MIXER_SEND, room);
+        assert_mixer_send(&mixer, "Lead to Echo send gain", echo);
         self.frame(Some(widget_action(&mixer, "Sends for Lead", None)));
     }
 }

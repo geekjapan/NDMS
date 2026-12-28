@@ -44,7 +44,12 @@ impl Graph {
             if session.cv_parameters(device).next().is_some() {
                 self.cv_devices.insert(node.id, device);
                 node.inputs.push(Jack::Cv);
-                node.outputs.push(Jack::Cv);
+                if match node.id {
+                    NodeId::Device(id) => self.devices[&id].stage == DeviceKind::Audio,
+                    _ => true,
+                } {
+                    node.outputs.push(Jack::Cv);
+                }
             }
         }
 
@@ -190,12 +195,10 @@ fn cv_route(
         };
         (NodeId::Modulator(track, id), None)
     };
-    let track = match entry["targetTrack"].as_i64().unwrap_or(-1) {
-        -1 => track,
-        -2 => None,
-        index => Some(session.track_id(usize::try_from(index).ok()?)?),
+    let to = match identity.target().device {
+        CvDevice::Track { id } => NodeId::Device(id),
+        CvDevice::Master { index, .. } => NodeId::MasterDevice(index),
     };
-    let to = device(track, index(&entry["device"])?)?;
     Some((
         from,
         to,

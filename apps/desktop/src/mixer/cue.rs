@@ -86,6 +86,7 @@ pub(super) fn strip(
     mixer: &Value,
     output: &Output,
     sources: &[&str],
+    stamp: Stamp,
     input: &mut MixerInput,
 ) {
     ui.push_id("cue-strip", |ui| {
@@ -123,31 +124,45 @@ pub(super) fn strip(
 
             let label = ui.label(secondary("Cue gain"));
             let volume = mixer["cueVolume"].as_f64().unwrap_or(1.0);
-            if let Some(value) = slider(ui, layout, volume, 0.0..=2.0, " ×", label.id, "Cue gain")
-            {
+            if let Some(value) = slider(ui, layout, volume, label.id, stamp) {
                 input.commands.push(Command::SetCueVolume { value });
             }
-            gain_db(ui, volume);
         });
     });
 }
 
-fn slider(
-    ui: &mut Ui,
-    layout: StripLayout,
-    original: f64,
-    range: RangeInclusive<f64>,
-    suffix: &str,
-    label: Id,
-    name: &str,
-) -> Option<f64> {
+fn slider(ui: &mut Ui, layout: StripLayout, original: f64, label: Id, stamp: Stamp) -> Option<f64> {
     let key = label.with("gesture-value");
-    let mut value = ui
-        .data(|data| data.get_temp::<f64>(key))
-        .unwrap_or(original);
-    let (rail, field) = slider_widget(ui, layout, &mut value, range, suffix, name, true);
-    crate::midi_monitor::cue_learn::menu(&rail, None);
-    crate::midi_monitor::cue_learn::menu(&field, None);
+    let preview = track_faders::take_preview(ui, key, stamp);
+    let mut value = preview.map_or(original, |drag| drag.value);
+    let start = preview.map_or(original, |drag| drag.start);
+    let (rail, field) = slider_widget(
+        ui,
+        layout,
+        &mut value,
+        0.0..=2.0,
+        numeric::Scale::Gain,
+        "Cue gain",
+        stamp,
+    );
+    let opening = numeric::open_on_alt(ui, &rail, &field);
+    let reset = crate::midi_monitor::cue_learn::level_menu(&rail, field.id)
+        | crate::midi_monitor::cue_learn::level_menu(&field, field.id)
+        | (!opening && numeric::double_click_reset(ui, &rail, stamp));
+    if opening {
+        return None;
+    }
+    let rail_pointer_edit = rail.interact_pointer_pos().is_some();
     let response = rail.union(field);
-    finish_gesture(ui, key, original, value, &response)
+    track_faders::edited(
+        ui,
+        key,
+        stamp,
+        start,
+        preview,
+        &response,
+        if reset { 1.0 } else { value },
+        reset,
+        rail_pointer_edit,
+    )
 }

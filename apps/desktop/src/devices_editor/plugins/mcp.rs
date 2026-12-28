@@ -12,14 +12,7 @@ impl crate::devices_editor::DeviceEditor {
         &self,
         plugin: PluginId,
     ) -> Option<Option<ApprovedBinary>> {
-        if cfg!(target_os = "macos") && plugin == APPROVED {
-            return Some(None);
-        }
-        self.plugins
-            .binaries
-            .approved(plugin)
-            .filter(|_| self.plugins.binaries.instrument(plugin) == Some(false))
-            .map(|binary| Some(binary.clone()))
+        self.plugins.effect_approval(plugin)
     }
 
     pub(crate) fn approved_instrument_name(&self, generation: u64, id: PluginId) -> Option<String> {

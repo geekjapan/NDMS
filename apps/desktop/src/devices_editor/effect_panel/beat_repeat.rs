@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::{Panel, tabs};
 use crate::theme::{GRID, INK, LINE, MUTED, SOLO, WELL};
 
@@ -19,7 +20,60 @@ const SCOPE_LEN: usize = WAVE + 128;
 const FILTER_LOW: f64 = 50.0;
 const FILTER_HIGH: f64 = 18_000.0;
 
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let (bar, interval, grid) = timing(panel);
+    timeline(ui, panel, bar, interval, grid);
+    ui.horizontal_wrapped(|ui| {
+        controls.choice(
+            ui,
+            panel,
+            0,
+            "Interval",
+            &["1/8", "1/4", "1/2", "1 Bar", "2 Bars", "4 Bars"],
+        );
+        if panel.value(16) >= 0.5 {
+            let repeating = panel.value(15) >= 0.5;
+            let response = ui.selectable_label(repeating, "Repeat");
+            controls.automation(ui, panel, 15, &response, None);
+            if response.clicked() {
+                panel.set(15, f64::from(!repeating));
+            }
+        } else if ui
+            .add_enabled(
+                panel.observer.is_some() && panel.card.value["bypassed"] != true,
+                egui::Button::new("Trigger"),
+            )
+            .on_hover_text("Trigger one repeat burst")
+            .clicked()
+        {
+            panel.device_action(1, 0, 0.0);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 4, ("Chance %", "%"), PERCENT, 0);
+        controls.number(
+            ui,
+            panel,
+            GATE,
+            ("Gate /16", "/16"),
+            Scale::Linear(16.0, 0.0),
+            0,
+        );
+        controls.number(ui, panel, 9, ("Decay %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 14, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let (bar, interval, grid) = timing(panel);
+    match tabs(ui, &["Timeline", "Slices", "Filter"]) {
+        1 => slices(ui, panel, interval, grid),
+        2 => filter(ui, panel, interval, grid),
+        _ => timeline(ui, panel, bar, interval, grid),
+    }
+}
+
+fn timing(panel: &Panel<'_>) -> (f32, f32, f32) {
     let bar = observed(panel.scope, 26)
         .filter(|b| *b > 0.0)
         .unwrap_or(4.0);
@@ -31,11 +85,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         } else {
             1.0
         };
-    match tabs(ui, &["Timeline", "Slices", "Filter"]) {
-        1 => slices(ui, panel, interval, grid),
-        2 => filter(ui, panel, interval, grid),
-        _ => timeline(ui, panel, bar, interval, grid),
-    }
+    (bar, interval, grid)
 }
 
 fn observed(scope: &[f32], index: usize) -> Option<f32> {

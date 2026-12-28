@@ -276,7 +276,7 @@ impl Arrangement {
     ) -> Option<Command> {
         let saved = LoopRegion::read(session);
         let range = saved.with_default_span(&song.meter).range_text(&song.meter);
-        let label = preferences.language.text("Loop");
+        let label = preferences.ui_language().text("Loop");
         let response = ui
             .add_enabled(
                 enabled,

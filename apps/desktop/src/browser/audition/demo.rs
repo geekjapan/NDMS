@@ -34,15 +34,15 @@ pub(in crate::browser) enum Demo {
 #[derive(Clone, PartialEq)]
 pub(in crate::browser) struct SampleInput {
     path: PathBuf,
-    signature: Signature,
+    signature: Option<Signature>,
 }
 
 impl SampleInput {
-    pub(in crate::browser) fn new(path: PathBuf) -> Option<Self> {
-        Some(Self {
-            signature: signature(&path)?,
+    pub(in crate::browser) fn new(path: PathBuf) -> Self {
+        Self {
+            signature: signature(&path),
             path,
-        })
+        }
     }
 
     pub(in crate::browser) fn name(&self) -> String {
@@ -54,14 +54,17 @@ impl SampleInput {
     }
 
     fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
-        if signature(&self.path) != Some(self.signature) {
+        let expected = self
+            .signature
+            .ok_or("The selected Files sample is unavailable.")?;
+        if signature(&self.path) != Some(expected) {
             return Err("The selected Files sample changed.".into());
         }
         const MAX_SAMPLE_FRAMES: usize = 8 * 192_000;
         let use_input =
             ndms_import::decode_preview(&self.path, MAX_SAMPLE_FRAMES, || cancelled.load(Relaxed))
                 .map_err(|error| error.to_string())?;
-        if signature(&self.path) != Some(self.signature) {
+        if signature(&self.path) != Some(expected) {
             return Err("The selected Files sample changed while decoding.".into());
         }
         let audio = use_input.audio;
@@ -198,7 +201,7 @@ impl Demo {
                 .find(|preset| preset.id == id)
                 .and_then(|preset| preset.patch(false))
                 .ok_or("The stock demo patch is unavailable.")?;
-            let part = render(preset_phrase(patch, notes, bpm)?, cancelled)?;
+            let part = render(preset_phrase(patch, notes, bpm, cancelled)?, cancelled)?;
             for (out, frame) in frames.iter_mut().zip(part.frames) {
                 out[0] += frame[0] * gain;
                 out[1] += frame[1] * gain;

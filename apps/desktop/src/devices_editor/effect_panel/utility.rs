@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 
 use eframe::egui::{self, Align2, Painter, Pos2, Rect, Shape, Stroke, Ui};
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::{Gesture, Panel, fraction, frequency, tabs};
 use crate::theme::{AMBER, DANGER, GREEN, GRID, INK, LINE, MUTED, SOLO, SUBTLE, numeric};
 
@@ -14,6 +15,18 @@ const HISTORY: usize = 80;
 const BANDS: usize = 32;
 const BAND_START: usize = HEADER + 6 * HISTORY;
 const SLOPES: [usize; 3] = [6, 12, 24];
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    field(ui, panel);
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 0, ("Gain dB", "db"), Scale::Native, 1);
+        controls.number(ui, panel, 2, ("Width %", "%"), Scale::Native, 0);
+        controls.number(ui, panel, 1, ("Balance %", "balance"), PERCENT, 0);
+        controls
+            .number(ui, panel, 4, ("Mono Hz", "hz"), Scale::Native, 0)
+            .on_hover_text("Cutoff for Mono Below");
+    });
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Field", "Mono", "Levels"]) {

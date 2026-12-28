@@ -6,12 +6,54 @@ use eframe::egui::{self, Align2, ProgressBar, Shape, Stroke, Ui};
 use ndms_effects::orbit_lfo_preview;
 
 use super::Panel;
+use super::compact::{Controls, PERCENT, Scale};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
 
 const AMOUNT: usize = 1;
 const PHASE: usize = 4;
 
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    motion(ui, panel, true);
+    controls.segments(
+        ui,
+        panel,
+        2,
+        "Waveform",
+        &["Sine", "Tri", "Saw", "Sqr", "S&H"],
+    );
+    ui.horizontal_wrapped(|ui| {
+        if panel.value(6) >= 0.5 {
+            controls.choice(
+                ui,
+                panel,
+                7,
+                "Rate",
+                &[
+                    "4/1", "2/1", "1/1", "1/2D", "1/2", "1/2T", "1/4D", "1/4", "1/4T", "1/8D",
+                    "1/8", "1/8T", "1/16D", "1/16", "1/16T", "1/32",
+                ],
+            );
+        } else {
+            controls.number(ui, panel, 0, ("Rate Hz", "hz"), Scale::Log(0.01, 40.0), 2);
+        }
+        controls.number(ui, panel, AMOUNT, ("Amount %", "%"), PERCENT, 0);
+        controls.number(
+            ui,
+            panel,
+            PHASE,
+            ("Phase °", "°"),
+            Scale::Linear(360.0, 0.0),
+            0,
+        );
+        controls.number(ui, panel, 5, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    motion(ui, panel, false);
+}
+
+fn motion(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
     let mut phase = panel.value(PHASE);
     let mut amount = panel.value(AMOUNT);
     if let Some(plot) = panel.plot(
@@ -99,17 +141,19 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         };
         ui.label(format!("Depth {:.0}% · Floor {floor} dB", amount * 100.0));
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("Phase {:.0}°", phase * 360.0));
-        for (label, value) in [("0°", 0.0), ("90°", 0.25), ("180°", 0.5)] {
-            if ui
-                .selectable_label((phase - value).abs() < 0.002, label)
-                .clicked()
-            {
-                panel.set(PHASE, value);
+    if !small {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Phase {:.0}°", phase * 360.0));
+            for (label, value) in [("0°", 0.0), ("90°", 0.25), ("180°", 0.5)] {
+                if ui
+                    .selectable_label((phase - value).abs() < 0.002, label)
+                    .clicked()
+                {
+                    panel.set(PHASE, value);
+                }
             }
-        }
-    });
+        });
+    }
 
     if let Some(s) = panel.scope.get(..32).filter(|s| s[7] > 0.0) {
         let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 10.0));
@@ -128,6 +172,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             line(-1.0, 1.0, Stroke::new(1.0, LINE));
             line(s[16], s[17], Stroke::new(3.0, MUTED));
             p.circle_filled(egui::pos2(pan_x(s[5]), rect.center().y), 3.0, SOLO);
+        }
+        if small {
+            return;
         }
         if s[7] > 0.0 {
             ui.label(format!(

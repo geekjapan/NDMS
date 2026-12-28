@@ -26,19 +26,42 @@ pub(super) fn prepare(ctx: &Context, stamp: Option<Stamp>) {
 }
 
 pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
-    let stamp = response.ctx.data(|data| data.get_temp(Id::new(AVAILABLE)));
-    if let Some(stamp) = stamp {
-        response.context_menu(|ui| {
-            let label = if track.is_some() {
-                "MIDI Learn Cue"
-            } else {
-                "MIDI Learn Cue level"
-            };
-            if ui.button(label).clicked() {
-                ui.data_mut(|data| data.insert_temp(Id::new(PICK), Pick { stamp, track }));
-                ui.close();
-            }
-        });
+    if let Some(stamp) = available(response) {
+        response.context_menu(|ui| learn_item(ui, track, stamp));
+    }
+}
+
+pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
+    let mut reset = false;
+    response.context_menu(|ui| {
+        if ui.button("Type value…").clicked() {
+            ui.memory_mut(|memory| memory.request_focus(field));
+            ui.close();
+        }
+        if ui.button("Reset to default").clicked() {
+            reset = true;
+            ui.close();
+        }
+        if let Some(stamp) = available(response) {
+            learn_item(ui, None, stamp);
+        }
+    });
+    reset
+}
+
+fn available(response: &Response) -> Option<Stamp> {
+    response.ctx.data(|data| data.get_temp(Id::new(AVAILABLE)))
+}
+
+fn learn_item(ui: &mut eframe::egui::Ui, track: Option<TrackId>, stamp: Stamp) {
+    let label = if track.is_some() {
+        "MIDI Learn Cue"
+    } else {
+        "MIDI Learn Cue level"
+    };
+    if ui.button(label).clicked() {
+        ui.data_mut(|data| data.insert_temp(Id::new(PICK), Pick { stamp, track }));
+        ui.close();
     }
 }
 

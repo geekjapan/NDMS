@@ -36,6 +36,14 @@ pub(super) struct RackSurface<'a> {
     pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
     pub(super) drum_audition: bool,
     pub(super) plugins: &'a [ndms_plugins::PluginDescriptor],
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(super) hosted: Option<&'a mut super::plugins::PluginInspector>,
     pub(super) plugin_visibility: &'a crate::settings::plugin_visibility::Visibility,
 }
 
@@ -100,7 +108,7 @@ impl RackInspector {
         chain: Chain<'_>,
         card: Card<'_>,
         commands: &mut Vec<Command>,
-        surface: RackSurface<'_>,
+        mut surface: RackSurface<'_>,
     ) -> Option<WindowChild> {
         let mut open = None;
         let key = CacheKey {
@@ -109,6 +117,14 @@ impl RackInspector {
         };
         match self.loaded.as_ref().filter(|(cached, _)| *cached == key) {
             Some((_, Ok(details))) => {
+                #[cfg(any(
+                    target_os = "macos",
+                    all(
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                ))]
+                let hosted = surface.hosted.take();
                 let mut edit = RackEditor::new(
                     card,
                     chain.session,
@@ -117,6 +133,16 @@ impl RackInspector {
                     &mut self.confirmation,
                     &surface,
                 );
+                #[cfg(any(
+                    target_os = "macos",
+                    all(
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                ))]
+                {
+                    edit.hosted = hosted;
+                }
                 details.show(ui, &mut edit, None, surface.dock, &mut open);
             }
             Some((_, Err(error))) => {
@@ -244,6 +270,7 @@ struct ChildDetails {
     parameters: Result<Vec<Parameter>, String>,
     bypassed: bool,
     may_activate: bool,
+    plugin: Option<ndms_plugins::PluginId>,
     sidechain_kind: Option<i32>,
     can_detach: bool,
     can_copy: bool,
@@ -392,6 +419,15 @@ impl RackDetails {
                     }
                     if let Some(kind) = child.sidechain_kind {
                         edit.sidechain(ui, index, address.slot, kind);
+                    }
+                    if let Some(plugin) = child.plugin {
+                        if self.controls.kind == RackKind::Audio {
+                            edit.show_hosted(ui, index, address.slot, plugin, child.bypassed);
+                        } else {
+                            ui.label(theme::secondary(
+                                "Plug-in processing is unavailable in this rack.",
+                            ));
+                        }
                     }
                     match &child.parameters {
                         Ok(params) => {
@@ -547,13 +583,17 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     if child.bypassed {
         name.push_str(" · Bypassed");
     }
-    let parameters = if stage == DeviceKind::Audio && !child.plugin_id.is_empty() {
-        Err("Plug-in processing and editing are unavailable in this rack.".into())
-    } else if child.plugin_id.is_empty() && rack.is_none() {
-        child_parameters(child, stage)
-    } else {
-        Ok(Vec::new())
-    };
+    let plugin = (stage == DeviceKind::Audio && child.kind == -1)
+        .then(|| child.plugin_id.parse().ok())
+        .flatten();
+    let parameters =
+        if stage == DeviceKind::Audio && !child.plugin_id.is_empty() && plugin.is_none() {
+            Err("Unsupported plug-in. Saved state is retained.".into())
+        } else if child.plugin_id.is_empty() && rack.is_none() {
+            child_parameters(child, stage)
+        } else {
+            Ok(Vec::new())
+        };
     let can_detach = child.plugin_id.is_empty()
         && match stage {
             DeviceKind::Instrument => {
@@ -586,6 +626,7 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
             }))
         .then_some(child.kind),
         may_activate,
+        plugin,
         can_detach,
         can_copy: child.plugin_id.is_empty()
             && !matches!(
@@ -599,29 +640,31 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     }
 }
 
+pub(super) fn child_midi_values(child: &Child) -> Result<Vec<f32>, String> {
+    let Some(kind) = super::midi_kind(child.kind) else {
+        return Ok(Vec::new());
+    };
+    if child.payload.bytes().is_none_or(|bytes| !bytes.is_empty()) {
+        return Err("Editing MIDI child binary state is unavailable.".into());
+    }
+    if child.params.len() > kind.param_count() {
+        return Err("Unexpected MIDI child parameter count.".into());
+    }
+    // Rack children keep constructor defaults for omitted slots.
+    Ok((0..kind.param_count())
+        .filter_map(|index| {
+            child
+                .params
+                .get(index)
+                .copied()
+                .or_else(|| kind.param(index).map(|info| info.default))
+        })
+        .collect())
+}
+
 pub(super) fn child_parameters(child: &Child, stage: DeviceKind) -> Result<Vec<Parameter>, String> {
     let values = match stage {
-        DeviceKind::Midi => {
-            let Some(kind) = super::midi_kind(child.kind) else {
-                return Ok(Vec::new());
-            };
-            if child.payload.bytes().is_none_or(|bytes| !bytes.is_empty()) {
-                return Err("Editing MIDI child binary state is unavailable.".into());
-            }
-            if child.params.len() > kind.param_count() {
-                return Err("Unexpected MIDI child parameter count.".into());
-            }
-            // Rack children keep constructor defaults for omitted slots.
-            (0..kind.param_count())
-                .filter_map(|index| {
-                    child
-                        .params
-                        .get(index)
-                        .copied()
-                        .or_else(|| kind.param(index).map(|info| info.default))
-                })
-                .collect()
-        }
+        DeviceKind::Midi => child_midi_values(child)?,
         DeviceKind::Audio
             if u32::try_from(child.kind).is_ok_and(ndms_effects::builtin_is_supported) =>
         {

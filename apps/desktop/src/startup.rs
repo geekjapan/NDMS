@@ -95,9 +95,10 @@ pub(crate) fn restart_command(
     exe: PathBuf,
     project: Option<PathBuf>,
     cli_safe_graphics: bool,
+    settings: crate::settings::Restart,
 ) -> Command {
     let mut command = Command::new(exe);
-    if cli_safe_graphics {
+    if cli_safe_graphics && settings == crate::settings::Restart::Language {
         command.arg("--safe-graphics");
     }
     if let Some(project) = project {

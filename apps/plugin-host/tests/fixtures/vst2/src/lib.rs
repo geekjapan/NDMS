@@ -31,6 +31,8 @@ const INSTRUMENT: bool = cfg!(feature = "instrument");
 const ID: i32 = i32::from_be_bytes(if INSTRUMENT { *b"NDN2" } else { *b"NDG2" });
 const FRAMES: i32 = 64;
 const BLOCK_SIZE: isize = 64;
+const NO_CHUNK_GAIN: f32 = 0.3125;
+const PROGRAM_CHUNK_GAIN: f32 = 0.4375;
 
 struct Gain {
     host: HostCallbackProc,
@@ -38,7 +40,9 @@ struct Gain {
     notes: [Option<f32>; 64],
     #[cfg(feature = "instrument")]
     note_level: f32,
-    bytes: [u8; 4],
+    program: usize,
+    presets: [[u8; 4]; 2],
+    padded_bank: Vec<u8>,
     ready: bool,
     rate: f32,
     block: isize,
@@ -68,7 +72,9 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
         notes: [None; 64],
         #[cfg(feature = "instrument")]
         note_level: 0.0,
-        bytes: 0.5_f32.to_le_bytes(),
+        program: 0,
+        presets: [0.5_f32.to_le_bytes(), 0.375_f32.to_le_bytes()],
+        padded_bank: Vec::new(),
         ready: false,
         rate: 0.0,
         block: 0,
@@ -84,7 +90,7 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
         _process: process,
         setParameter: set_parameter,
         getParameter: parameter,
-        numPrograms: 1,
+        numPrograms: 2,
         numParams: if PROBE { 2 } else { 1 },
         numInputs: if INSTRUMENT { 0 } else { 2 },
         numOutputs: 2,
@@ -160,7 +166,7 @@ extern "C" fn dispatch(
         Ok(OpCode::GetVendorName) => text(data, b"NDMS\0"),
         Ok(OpCode::GetParameterName) if index == 0 => text(data, b"Gain\0"),
         Ok(OpCode::GetParameterDisplay) if index == 0 => {
-            let value = f32::from_le_bytes(gain.bytes);
+            let value = f32::from_le_bytes(gain.presets[gain.program]);
             text(data, format!("{:.0}\0", 100.0 * value).as_bytes())
         }
         Ok(OpCode::GetParameterLabel) if index == 0 => text(data, b"%\0"),
@@ -177,7 +183,7 @@ extern "C" fn dispatch(
             | OpCode::EditorIdle),
         ) => gain
             .editor
-            .dispatch(gain.host, effect, op, data, &mut gain.bytes),
+            .dispatch(gain.host, effect, op, data, &mut gain.presets[gain.program]),
         Ok(OpCode::SetSampleRate) => {
             gain.rate = number;
             1
@@ -195,19 +201,74 @@ extern "C" fn dispatch(
             }
             1
         }
-        Ok(OpCode::GetData) if !data.is_null() => {
-            unsafe { data.cast::<*const u8>().write(gain.bytes.as_ptr()) };
-            gain.bytes.len() as isize
+        Ok(OpCode::GetCurrentPresetNum) => gain.program as isize,
+        Ok(OpCode::ChangePreset) if matches!(value, 0 | 1) => {
+            gain.program = value as usize;
+            1
         }
-        Ok(OpCode::SetData) if value == 4 && !data.is_null() => {
-            let bytes = unsafe { data.cast::<[u8; 4]>().read() };
-            let parameter = f32::from_le_bytes(bytes);
-            if (0.0..=1.0).contains(&parameter) {
-                gain.bytes = bytes;
-                1
-            } else {
-                0
+        Ok(OpCode::GetData) if !data.is_null() => {
+            let current = f32::from_le_bytes(gain.presets[gain.program]);
+            let bytes = match index {
+                0 if !gain.padded_bank.is_empty() => {
+                    gain.padded_bank[..8].copy_from_slice(gain.presets.as_flattened());
+                    &gain.padded_bank
+                }
+                _ if current == NO_CHUNK_GAIN => return 0,
+                0 if current == PROGRAM_CHUNK_GAIN => return 0,
+                0 => gain.presets.as_flattened(),
+                1 => gain.presets[gain.program].as_slice(),
+                _ => return 0,
+            };
+            unsafe { data.cast::<*const u8>().write(bytes.as_ptr()) };
+            bytes.len() as isize
+        }
+        Ok(OpCode::SetData) if index == 1 && value == 5 && !data.is_null() => {
+            if unsafe { data.cast::<[u8; 5]>().read() } == *b"canon" {
+                gain.presets[gain.program] = PROGRAM_CHUNK_GAIN.to_le_bytes();
+                return 1;
             }
+            0
+        }
+        Ok(OpCode::SetData) if value == 6 && !data.is_null() => {
+            let command = unsafe { data.cast::<[u8; 6]>().read() };
+            if index == 1 && command == *b"switch" {
+                gain.program = 0;
+                gain.presets[0] = 0.0_f32.to_le_bytes();
+                return 1;
+            }
+            gain.presets[gain.program] = 0.0_f32.to_le_bytes();
+            -isize::from(command != *b"mutate")
+        }
+        Ok(OpCode::SetData)
+            if index == 0
+                && (value == 11 || (32744..=32764).contains(&value))
+                && !data.is_null() =>
+        {
+            let header = unsafe { data.cast::<[u8; 11]>().read() };
+            let length = u16::from_le_bytes([header[8], header[9]]) as usize;
+            if !(32744..=32764).contains(&length) {
+                return -1;
+            }
+            gain.presets = unsafe { data.cast::<[[u8; 4]; 2]>().read() };
+            gain.program = 0;
+            gain.padded_bank.resize(length, 0);
+            gain.padded_bank[..11].copy_from_slice(&header);
+            unsafe { (*effect).numPrograms = i32::from(header[10]) };
+            1
+        }
+        Ok(OpCode::SetData) if index == 0 && value == 8 && !data.is_null() => {
+            gain.padded_bank.clear();
+            gain.presets = unsafe { data.cast::<[[u8; 4]; 2]>().read() };
+            gain.program = 0;
+            1
+        }
+        Ok(OpCode::SetData) if matches!(index, 0 | 1) && value == 4 && !data.is_null() => {
+            let bytes = unsafe { data.cast::<[u8; 4]>().read() };
+            if (0.0..=1.0).contains(&f32::from_le_bytes(bytes)) {
+                gain.presets[if index == 0 { 0 } else { gain.program }] = bytes;
+                return isize::from(index == 0);
+            }
+            0
         }
         _ => 0,
     }
@@ -230,14 +291,14 @@ extern "C" fn set_parameter(effect: *mut AEffect, index: i32, parameter: f32) {
     }
     if index == 0 && (0.0..=1.0).contains(&parameter) {
         let gain = unsafe { &mut *(*effect).object.cast::<Gain>() };
-        gain.bytes = parameter.to_le_bytes();
+        gain.presets[gain.program] = parameter.to_le_bytes();
     }
 }
 
 extern "C" fn parameter(effect: *mut AEffect, index: i32) -> f32 {
     let gain = unsafe { &*(*effect).object.cast::<Gain>() };
     if index == 0 {
-        f32::from_le_bytes(gain.bytes)
+        f32::from_le_bytes(gain.presets[gain.program])
     } else if PROBE && index == 1 {
         #[cfg(all(feature = "editor", target_os = "macos"))]
         return gain.editor.status;
@@ -278,7 +339,7 @@ extern "C" fn process(
         && frames == FRAMES
         && matches!(process_level, 2 | 4);
     let volume = if configured {
-        f32::from_le_bytes(gain.bytes)
+        f32::from_le_bytes(gain.presets[gain.program])
     } else {
         f32::NAN
     };

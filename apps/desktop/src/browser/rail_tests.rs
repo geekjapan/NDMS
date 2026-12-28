@@ -10,6 +10,7 @@ struct Rail {
     app: Desktop,
     ctx: Context,
     nodes: Vec<(accesskit::NodeId, accesskit::Node)>,
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 fn key(key: Key) -> Event {
@@ -36,6 +37,7 @@ impl Rail {
         let ctx = Context::default();
         ctx.enable_accesskit();
         theme::install_offscreen(&ctx, false);
+        ctx.style_mut(|style| style.animation_time = 0.0);
         let mut app = Desktop::empty(None, Vec::new());
         app.workspace = Some(Workspace::new(document, &ctx, false));
         app.show_welcome = false;
@@ -44,6 +46,7 @@ impl Rail {
             app,
             ctx,
             nodes: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -64,6 +67,7 @@ impl Rail {
             },
         );
         self.nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        self.shapes = output.shapes;
         actions
     }
 
@@ -89,6 +93,10 @@ impl Rail {
                 .then_some(*id)
             })
             .unwrap_or_else(|| panic!("missing {label:?} {action:?}"));
+        self.activate_id(target, action)
+    }
+
+    fn activate_id(&mut self, target: accesskit::NodeId, action: accesskit::Action) -> Vec<Action> {
         self.draw(vec![Event::AccessKitActionRequest(
             accesskit::ActionRequest {
                 target,
@@ -112,6 +120,123 @@ impl Rail {
             .document()
             .manifest()["tracks"][0]["modulators"]
     }
+}
+
+#[test]
+fn f1734_rail_icons_show_keyboard_tooltips_and_activate_tabs() {
+    let mut rail = Rail::new(project());
+    rail.draw(vec![]);
+    let (_, node) = rail.node("Presets").expect("accessible icon label");
+    let bounds = node.bounds().unwrap();
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+        egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+    );
+    assert!(rail.shapes.iter().any(|paint| {
+        matches!(&paint.shape, egui::Shape::Path(path)
+            if path.points.iter().all(|&point| rect.contains(point)))
+    }));
+    let tooltip = |rail: &Rail| {
+        rail.shapes.iter().any(|paint| {
+            matches!(&paint.shape, egui::Shape::Text(text) if text.galley.text() == "Presets")
+        })
+    };
+    assert!(!tooltip(&rail));
+    rail.activate("Presets", accesskit::Action::Focus);
+    rail.draw(vec![]);
+    assert!(tooltip(&rail));
+    assert!(rail.draw(vec![key(Key::Enter)]).is_empty());
+    assert!(rail.node("Search presets").is_some());
+    rail.draw(vec![]);
+    assert_eq!(
+        rail.node("Presets").unwrap().1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    rail.draw(vec![key(Key::Tab)]);
+    rail.draw(vec![key(Key::Space)]);
+    rail.draw(vec![]);
+    assert!(rail.nodes.iter().any(|(_, node)| {
+        node.label() == Some("Projects") && node.toggled() == Some(accesskit::Toggled::True)
+    }));
+}
+
+#[test]
+fn f1734_saved_tree_filters_branches_and_removes_the_selected_device_preset() {
+    let mut rail = Rail::new(project());
+    let state = tempfile::tempdir().unwrap();
+    rail.app
+        .browser
+        .configure(Some(state.path().canonicalize().unwrap()));
+    rail.app.browser.preferences.presets = serde_json::from_value(json!([
+        {"name":"Shared instrument","family":"Instrument","kind":0,"params":[]},
+        {"name":"Shared","family":"Audio","kind":4,"params":[]},
+        {"name":"Second","family":"Audio","kind":4,"params":[]},
+    ]))
+    .unwrap();
+    rail.draw(vec![]);
+    rail.click("Presets");
+    let utility = rail.node("Utility").expect("Utility device branch").0;
+    let category = rail
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Audio Effects") && node.toggled().is_none())
+        .expect("Audio Effects category branch")
+        .0;
+    let bounds = |rail: &Rail, label: &str| rail.node(label).unwrap().1.bounds().unwrap();
+    let first = bounds(&rail, "Shared");
+    let second = bounds(&rail, "Second");
+    assert!(
+        first.y0 < second.y0,
+        "preserve save order within the device"
+    );
+    let device = bounds(&rail, "Utility");
+    let category_bounds = rail
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == category)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    assert!(device.x0 - category_bounds.x0 > 8.0);
+    assert!(first.x0 - device.x0 > 8.0);
+    rail.activate_id(utility, accesskit::Action::Click);
+    assert!(rail.node("Shared").is_none());
+    assert!(rail.node("Shared instrument").is_some());
+
+    let search = rail.node("Search presets").unwrap().0;
+    rail.activate_id(search, accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("ＵＴＩＬＩＴＹ".into())]);
+    assert!(rail.node("Shared").is_some());
+    assert!(rail.node("Second").is_some());
+    assert!(rail.node("Shared instrument").is_none());
+    rail.click("Shared");
+    rail.click("Remove preset");
+    rail.draw(vec![]);
+    assert!(rail.node("Shared").is_some());
+    rail.click("Move to Preset Trash");
+    let workspace = rail.app.workspace.as_mut().unwrap();
+    assert!(
+        !rail
+            .app
+            .browser
+            .pump(&rail.ctx, &mut workspace.session, None, 0.)
+            .unwrap()
+    );
+    rail.draw(vec![]);
+    assert!(rail.node("Shared").is_none());
+    assert!(rail.node("Second").is_some());
+
+    rail.activate_id(search, accesskit::Action::Focus);
+    let mut select_all = key(Key::A);
+    if let Event::Key { modifiers, .. } = &mut select_all {
+        *modifiers = Modifiers::COMMAND;
+    }
+    rail.draw(vec![select_all, key(Key::Backspace)]);
+    assert!(rail.node("Second").is_none());
+    assert!(rail.node("Shared instrument").is_some());
+    rail.activate_id(utility, accesskit::Action::Click);
+    assert!(rail.node("Second").is_some());
 }
 
 #[test]

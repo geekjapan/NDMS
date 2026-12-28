@@ -9,6 +9,7 @@ struct TransportUi {
     app: Desktop,
     ctx: Context,
     width: f32,
+    height: f32,
 }
 
 impl TransportUi {
@@ -22,13 +23,17 @@ impl TransportUi {
             app,
             ctx,
             width: 940.0,
+            height: 620.0,
         }
     }
 
     fn frame(&mut self, time: f64, events: Vec<Event>) -> FullOutput {
         let mut input = RawInput {
             time: Some(time),
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(self.width, 620.0))),
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(self.width, self.height),
+            )),
             events,
             ..Default::default()
         };
@@ -399,6 +404,225 @@ fn f1952_transport_overflow_fits_and_executes_shed_controls() {
     let output = ui.frame(2203.4, vec![]);
     assert!(bounds(&output, "Time signature · 4/4").is_none());
     assert!(bounds(&output, "Interface scale 100%").is_some());
+}
+
+#[test]
+fn f1952_transport_menu_matches_the_hidden_controls_in_bar_order() {
+    const PARTS: &[(&str, &str)] = &[
+        ("Loop ", "Loop "),
+        ("MIDI loop recording mode", "MIDI loop recording mode"),
+        ("Tap tempo", "Tap tempo"),
+        ("Undo", "Undo"),
+        ("Redo", "Redo"),
+        ("Time signature numerator", "Time signature ·"),
+        ("Project key", "Project key"),
+        ("Grid", "Grid"),
+        ("Follow", "Follow"),
+        ("Snap to grid", "Snap to grid"),
+        ("Automation", "Automation"),
+        ("Mixer", "Mixer"),
+        ("MIDI Learn", "MIDI Learn"),
+        ("Remote Control…", "Remote Control…"),
+        ("DSP monitor", "DSP monitor"),
+        ("Master volume", "Master"),
+        ("Automation Record", "Automation Record"),
+        ("Playhead beat", "Playhead beat"),
+        ("Inspector", "Inspector"),
+    ];
+    fn control(output: &FullOutput, name: &str) -> Option<(NodeId, Rect)> {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()?
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                let label = node.label()?;
+                let matches = if name == "Automation" {
+                    label == name
+                } else {
+                    label.starts_with(name)
+                };
+                if !matches {
+                    return None;
+                }
+                let rect = node.bounds()?;
+                Some((
+                    *id,
+                    Rect::from_min_max(
+                        pos2(rect.x0 as f32, rect.y0 as f32),
+                        pos2(rect.x1 as f32, rect.y1 as f32),
+                    ),
+                ))
+            })
+    }
+
+    let mut previous = Vec::new();
+    for (width, height, scale) in [
+        (2200.0, 620.0, 100),
+        (780.0, 620.0, 100),
+        (470.0, 310.0, 200),
+    ] {
+        let mut ui = TransportUi::new(ProjectDocument::new());
+        ui.ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("app-menu-test-platform"), true);
+        });
+        ui.ctx.set_zoom_factor(f32::from(scale) / 100.0);
+        ui.app.settings.current.appearance.scale = scale;
+        ui.width = width;
+        ui.height = height;
+        ui.frame(0.0, vec![]);
+        let bar = ui.frame(0.1, vec![]);
+        let hidden: Vec<_> = PARTS
+            .iter()
+            .filter_map(|&(name, menu)| control(&bar, name).is_none().then_some(menu))
+            .collect();
+        if width == 2200.0 {
+            assert!(hidden.is_empty(), "missing on the wide bar: {hidden:?}");
+        } else {
+            assert!(hidden.len() > previous.len(), "{width}: {hidden:?}");
+            assert!(
+                previous.iter().all(|part| hidden.contains(part)),
+                "{width}: {hidden:?}"
+            );
+            assert!(
+                hidden.len() < PARTS.len(),
+                "the least shed DSP still fits at {width}"
+            );
+        }
+        previous = hidden.clone();
+
+        for name in [
+            "Menu",
+            "Stop",
+            "Record",
+            "Switch between bars and time",
+            "Tempo in BPM",
+            "Click",
+        ]
+        .into_iter()
+        .chain(
+            PARTS
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| control(&bar, name).is_some()),
+        ) {
+            let (_, rect) =
+                control(&bar, name).unwrap_or_else(|| panic!("{width}: missing {name}"));
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= width && rect.bottom() <= 86.0,
+                "{width}: clipped {name} {rect:?}"
+            );
+        }
+        let (more, _) = control(&bar, "More transport controls").unwrap();
+        ui.frame(
+            0.2,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                action: AccessAction::Click,
+                target: more,
+                data: None,
+            })],
+        );
+        let shown = ui.frame(0.3, vec![]);
+        let mut menu: Vec<_> = PARTS
+            .iter()
+            .filter_map(|&(_, name)| {
+                let (_, rect) = control(&shown, name)?;
+                // Exclude buttons that remained on either transport row.
+                (control(&bar, name).map(|(_, old)| old) != Some(rect))
+                    .then_some((name, rect.top()))
+            })
+            .collect();
+        menu.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(
+            menu.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            hidden,
+            "{width}"
+        );
+        let (_, scale_menu) = control(&shown, &format!("Interface scale {scale}%")).unwrap();
+        assert!(
+            scale_menu.bottom() <= height && scale_menu.right() <= width,
+            "{width}: scale menu clipped: {scale_menu:?}"
+        );
+    }
+}
+
+#[test]
+fn f1952_transport_uses_active_translation_pack_in_bar_and_menu() {
+    let mut ui = TransportUi::new(ProjectDocument::new());
+    let folder = tempfile::tempdir().unwrap();
+    let pack = folder.path().join("transport.json");
+    std::fs::write(
+        &pack,
+        r#"{
+            "formatVersion": 2,
+            "code": "fr-ca",
+            "name": "Synthetic transport",
+            "plural": "one_is_0_1",
+            "strings": {
+                "main.more": "Commandes de test",
+                "preferences.interface_scale": "Échelle de test",
+                "main.master_volume": "Volume principal de test",
+                "common.master": "Sortie de test",
+                "main.transport_overflow.key": "Tonalité",
+                "main.no_key": "Aucune tonalité",
+                "main.tap": "Taper",
+                "main.transport_overflow.tap_tempo": "Tempo de test"
+            }
+        }"#,
+    )
+    .unwrap();
+    ui.app.settings.current.import_test_translation(&pack);
+    let painted = |output: &FullOutput, label: &str| {
+        output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label),
+        )
+    };
+    let find = |output: &FullOutput, label| {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
+    };
+    ui.width = 2200.0;
+    let wide = ui.frame(0.0, vec![]);
+    assert!(find(&wide, "Volume principal de test").is_some());
+    assert!(find(&wide, "Tempo de test").is_some());
+    assert!(painted(&wide, "Taper"));
+    let project_key = find(&wide, "Tonalité · —").unwrap();
+    ui.frame(
+        0.02,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Click,
+            target: project_key,
+            data: None,
+        })],
+    );
+    let chooser = ui.frame(0.04, vec![]);
+    assert!(find(&chooser, "Aucune tonalité").is_some());
+    egui::Popup::close_all(&ui.ctx);
+    ui.width = 470.0;
+    let narrow = ui.frame(0.1, vec![]);
+    assert!(find(&narrow, "Tempo de test").is_none());
+    let target = find(&narrow, "Commandes de test").unwrap();
+    ui.frame(
+        0.2,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Click,
+            target,
+            data: None,
+        })],
+    );
+    let menu = ui.frame(0.3, vec![]);
+    assert!(find(&menu, "Échelle de test 100%").is_some());
+    assert!(find(&menu, "Tempo de test").is_some());
+    assert!(painted(&menu, "Tempo de test"));
+    assert!(find(&menu, "Sortie de test").is_some());
+    assert!(find(&menu, "Tonalité · —").is_some());
 }
 
 #[test]

@@ -5,7 +5,10 @@ use std::sync::Arc;
 use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
-use ndms_session::{DeviceKind, PreparedSampleTarget, ProjectSession, SampleInstrumentKind};
+use ndms_session::{
+    Command, DeviceKind, PreparedSampleTarget, ProjectSession, RackEdit, RhythmEdit,
+    SampleInstrumentKind,
+};
 use serde_json::json;
 
 fn audio() -> PreparedAudio {
@@ -422,4 +425,157 @@ fn rebasing_after_replacement_retains_the_older_approved_asset() {
         .unwrap();
     assert_eq!((second.name.as_str(), second.root), ("Sample 8", 74));
     assert_ne!(first.sample_id, second.sample_id);
+}
+
+#[test]
+fn chain_sample_command_resolves_ordered_edits_and_is_atomic() {
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        name: "Original".into(),
+        instrument: Child {
+            kind: 1,
+            bypassed: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    rack.chains.push(Chain {
+        name: "Neighbor".into(),
+        ..Default::default()
+    });
+    let base = ProjectDocument::new();
+    let (base, state) = base.with_plugin_state(&rack.encode().unwrap()).unwrap();
+    let mut manifest = base.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":state}}, {"type":1,"instrument":{"kind":12}}]);
+    let mut session = ProjectSession::new(base.with_manifest(manifest.clone()).unwrap());
+    let start = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let original = session.rack_state(device).unwrap();
+    let source = audio();
+    let command = Command::load_chain_sample(track, 1, source.clone(), 43, "Sample 1".into());
+    assert!(serde_json::to_value(&command).is_err());
+    let mut batch = vec![
+        Command::MoveTrack { track, index: 1 },
+        Command::EditTrackRack {
+            track,
+            edit: RackEdit::MoveChain { chain: 0, index: 1 },
+        },
+        command,
+    ];
+    let wrong_track = session.track_id(1).unwrap();
+    batch.push(Command::load_chain_sample(
+        wrong_track,
+        0,
+        source.clone(),
+        43,
+        "Sample 1".into(),
+    ));
+    assert!(session.apply(start, &batch).is_err());
+    assert_eq!(session.stamp(), start);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(!session.can_undo());
+
+    batch.pop();
+    let preview = session.command_snapshot().preview(&batch).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), original);
+    let updated = preview.rack_state(device).unwrap();
+    assert_eq!(updated.chains[0], original.chains[1]);
+    assert_eq!(updated.chains[1].instrument, original.chains[0].instrument);
+    let sample = updated.chains[1].sampler.as_ref().unwrap();
+    assert_eq!((sample.root, sample.channels, sample.frames), (43, 1, 2400));
+    assert!(
+        sample
+            .samples
+            .iter()
+            .copied()
+            .eq(source.audio().frames.iter().map(|f| f[0]))
+    );
+
+    session.commit_preview(preview).unwrap();
+    assert_eq!(session.track_id(1), Some(track));
+    assert_eq!(session.rack_state(device).unwrap(), updated);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.track_id(0), Some(track));
+    assert_eq!(session.rack_state(device).unwrap(), original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.track_id(1), Some(track));
+    assert_eq!(session.rack_state(device).unwrap(), updated);
+}
+
+#[test]
+fn rhythm_voice_sample_command_matches_authorized_projection_and_redo() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let reservation = session.reserve_track();
+    let track = reservation.id();
+    let voice = 7;
+    let parameters = [(49, 0.1), (52, 0.2), (81, 0.3), (82, 0.4), (80, 0.6)];
+    let set_parameters = RhythmEdit::SetParameters {
+        values: parameters.to_vec(),
+    };
+    let mut controls = ndms_session::ScriptRhythmControls::for_new_instrument();
+    controls.stage(&set_parameters).unwrap();
+    assert!(controls.stage_voice_sample(8).is_err());
+    assert!(
+        controls
+            .stage(&RhythmEdit::SetVoiceSource {
+                voice,
+                sample: true
+            })
+            .is_err()
+    );
+    assert!(!controls.is_sample(voice));
+    controls.stage_voice_sample(voice).unwrap();
+    let source = audio();
+    let load = Command::load_rhythm_voice_sample(track, voice, source.clone(), "Sample 2".into());
+    assert!(serde_json::to_value(&load).is_err());
+    let commands = [
+        Command::CreateReservedInstrumentTrack {
+            reservation,
+            kind: 12,
+        },
+        Command::EditRhythm {
+            track,
+            edit: set_parameters,
+        },
+        load,
+    ];
+    let preview = session.command_snapshot().preview(&commands).unwrap();
+    let after = preview.rhythm_state(track).unwrap();
+    assert!(session.track_id(0).is_none());
+    assert!(controls.is_sample(voice));
+    assert_eq!(
+        after.sample_sources,
+        [false, false, false, false, false, false, false, true]
+    );
+    assert_eq!(controls.parameters(), &after.parameters);
+    for (index, value) in [(49, 0.5), (52, 1.), (81, 0.), (82, 1.), (80, 0.6)] {
+        assert_eq!(after.parameters[index], value);
+    }
+
+    session.commit_preview(preview).unwrap();
+    assert_eq!(session.rhythm_state(track).unwrap(), after);
+    assert!(session.document().prepared_audio(source.path()).is_some());
+    let replaced = audio();
+    let stamp = session.stamp();
+    let replacement = session
+        .preview(
+            stamp,
+            &[Command::load_rhythm_voice_sample(
+                track,
+                voice,
+                replaced.clone(),
+                "Sample 3".into(),
+            )],
+        )
+        .unwrap();
+    std::fs::remove_file(replaced.path()).unwrap();
+    assert!(session.commit_preview(replacement).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().sample_files().count(), 1);
+    session.undo(stamp).unwrap();
+    assert!(session.track_id(0).is_none());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rhythm_state(track).unwrap(), after);
+    assert!(session.document().prepared_audio(source.path()).is_some());
 }

@@ -13,8 +13,8 @@ use crate::command::note_moves;
 use crate::curves::overrides::ManualTarget;
 use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
 use crate::{
-    ClipId, ClipKind, Command, DeviceKind, ExpressionDimension, NoteId, SessionError, TrackId,
-    TrackKind, routing,
+    ClipId, ClipKind, Command, DeviceKind, ExpressionDimension, NoteId, PreparedSampleTarget,
+    SessionError, TrackId, TrackKind, routing,
 };
 
 mod consolidate;
@@ -106,6 +106,7 @@ impl<'a> Candidate<'a> {
         if self.document.has_pattern_rows_sidecar() || !self.document.midi_map_rows().is_empty() {
             self.sync_track_sidecars()?;
         }
+        crate::rack_edit::hosted::prune(&mut self);
         if !self.state_prune_candidates.is_empty() {
             self.document
                 .to_mut()
@@ -358,6 +359,36 @@ impl<'a> Candidate<'a> {
                 sample.install(self, track)?;
             }
             LoadInstrumentSample { track, sample } => sample.install(self, *track)?,
+            LoadChainSample {
+                track,
+                chain,
+                sample,
+            } => {
+                let index = self.track_index(*track)?;
+                let rack = self.ids.0[index]
+                    .instrument
+                    .ok_or(SessionError::InvalidEdit(
+                        "prepared chain sample requires an instrument or drum rack",
+                    ))?;
+                sample.install(
+                    self,
+                    PreparedSampleTarget::RackChain {
+                        rack,
+                        chain: *chain,
+                    },
+                )?;
+            }
+            LoadRhythmVoiceSample {
+                track,
+                voice,
+                sample,
+            } => sample.install(
+                self,
+                PreparedSampleTarget::RhythmVoice {
+                    track: *track,
+                    voice: *voice,
+                },
+            )?,
             AddPreparedSessionAudio {
                 track,
                 scene,

@@ -16,7 +16,7 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
-use crate::{MidiMode, RecordingError, SessionSpan};
+use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap};
 
 impl Recording {
     fn take_tempo(&self, document: &ProjectDocument) -> Result<TempoMap, RecordingError> {
@@ -41,7 +41,7 @@ impl Recording {
         plan: &SessionTakePlan,
         previous_landing: Option<Stamp>,
     ) -> Result<(Stamp, Option<SessionTakeFollow>), RecordingError> {
-        let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
+        let selected = &self.takes[self.selected_take().ok_or(RecordingError::Empty)?];
         if self.config.generation != plan.stamp.generation
             || self.config.sample_rate != plan.rate
             || selected.start_frame != plan.start_frame.saturating_add(plan.count_in_frames)
@@ -182,7 +182,8 @@ impl Recording {
     ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
         let snapshot = session.preview(expected, &[])?;
         if let Some(checkpoint) = &self.parameters
-            && let Some(parameters) = checkpoint.prepare(session, expected, self.selected)?
+            && let Some(parameters) =
+                checkpoint.prepare(session, expected, self.selected_take().unwrap_or_default())?
         {
             return self.prepare_with_parameters(&parameters);
         }
@@ -194,11 +195,6 @@ impl Recording {
         &self,
         parameters: &RecordedParameters,
     ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
-        if self.config.session_slots {
-            return Err(RecordingError::Data(
-                "parameters require an Arrangement take",
-            ));
-        }
         self.prepare_project(parameters.document(), Some(parameters))
     }
 
@@ -207,25 +203,31 @@ impl Recording {
         document: &ProjectDocument,
         parameters: Option<&RecordedParameters>,
     ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
-        let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
+        let selected = &self.takes[self.selected_take().ok_or(RecordingError::Empty)?];
         let mut timeline = Timeline::new(self.take_tempo(document)?, self.config.sample_rate);
         let mut manifest = document.manifest().clone();
         let mut opening_bpm = None;
         if self.config.session_slots && !timeline.map.has_tempo_lane() {
             let events = self.event_range(0, selected.capture_start + selected.frame_count);
+            let incomplete = self.stats().dropped_session_events > 0;
             if let Some(bpm) = self.manual_bpm {
                 // A held lane stays intact. The live clock still determines the recorded spans.
                 let mut clock = json!({"transport":{"bpm": bpm}});
-                timeline.capture_tempo(events, selected.capture_start, &mut clock)?;
+                timeline.capture_tempo(events, selected.capture_start, &mut clock, incomplete)?;
             } else {
-                opening_bpm =
-                    timeline.capture_tempo(events, selected.capture_start, &mut manifest)?;
+                opening_bpm = timeline.capture_tempo(
+                    events,
+                    selected.capture_start,
+                    &mut manifest,
+                    incomplete,
+                )?;
             }
         }
         let mut pass = match parameters {
             Some(parameters) => RecordedPass::with_parameters(parameters.clone()),
-            None => RecordedPass::new(opening_bpm),
+            None => RecordedPass::default(),
         };
+        pass.opening_bpm = opening_bpm;
         let input = self.place_midi(
             array(&mut manifest["tracks"])?,
             selected,
@@ -287,7 +289,7 @@ impl Recording {
                         "id": id, "number": index + 1, "group": group, "sample": sample_ref(&audio.path)?,
                         "originBeat": start, "sourceOffsetFrames": 0, "lengthFrames": take.frame_count
                     }));
-                    if index == self.selected {
+                    if Some(index) == self.selected_take() {
                         clip["takeId"] = json!(id);
                     }
                 }
@@ -324,10 +326,9 @@ impl Recording {
             }
         }
         let last = self.takes.len() - 1;
-        let indices = if self.selected == last {
-            0..=last
-        } else {
-            self.selected..=self.selected
+        let indices = match self.explicit_take {
+            Some(index) => index..=index,
+            None => 0..=last,
         };
         let clips = array(&mut track["audioClips"])?;
         let first_clip = clips.len();
@@ -649,7 +650,12 @@ impl Recording {
         let end = take.capture_start + take.frame_count;
         let mut active = BTreeMap::new();
         let mut intervals = Vec::new();
+        let mut wraps = Vec::new();
         for event in self.event_range(0, end) {
+            if let Event::SessionWrap(wrap) = *event {
+                wraps.push(wrap);
+                continue;
+            }
             let Event::Slot {
                 frame,
                 track,
@@ -660,7 +666,7 @@ impl Recording {
                 continue;
             };
             if let Some((start, previous_scene, previous_capture)) = active.remove(&track)
-                && frame > take.capture_start.max(start)
+                && frame > start
             {
                 intervals.push((track, previous_scene, start, frame, previous_capture));
             }
@@ -674,6 +680,13 @@ impl Recording {
                 .map(|(track, (start, scene, capture))| (track, scene, start, end, capture)),
         );
         intervals.sort_by_key(|&(track, _, start, _, _)| (track, start));
+        // The default comp writes wraps in capture order, so a later span replaces only what it played.
+        let project_loop = self.config.project_loop.is_some();
+        let capture_start = if project_loop && self.explicit_take.is_none() {
+            self.config.begin()
+        } else {
+            take.capture_start
+        };
         let mut media = ndms_session::SessionMedia::new(
             document,
             TempoMap::from_manifest(document.manifest())?,
@@ -682,7 +695,7 @@ impl Recording {
             media.set_playback_clock(timeline.session_tempo.as_ref().unwrap_or(&timeline.map));
         }
         for (track_index, scene, launch, stop, capture) in intervals {
-            let start = launch.max(take.capture_start);
+            let start = launch.max(capture_start);
             if start >= stop {
                 continue;
             }
@@ -704,69 +717,89 @@ impl Recording {
                 })
                 .ok_or(RecordingError::Data("Session slot"))?;
             let placed_beat = |frame| {
-                if timeline.anchors.is_empty() {
+                if !project_loop && timeline.anchors.is_empty() {
                     timeline.beat(take.start_frame + (frame - take.capture_start))
                 } else {
                     timeline.beat(frame)
                 }
             };
-            let span = SessionSpan {
-                start_beat: placed_beat(start),
-                end_beat: placed_beat(stop),
-                phase: capture.map_or(0.0, |capture| capture.phase()) + timeline.beat(start)
-                    - timeline.beat(launch),
-                gain: capture.map_or(1.0, |capture| capture.gain()),
-            };
+            let linear_span = wraps.is_empty().then(|| {
+                (
+                    SessionSpan {
+                        start_beat: placed_beat(start),
+                        end_beat: placed_beat(stop),
+                        phase: capture.map_or(0.0, |capture| capture.phase())
+                            + timeline.beat(start)
+                            - timeline.beat(launch),
+                        gain: capture.map_or(1.0, |capture| capture.gain()),
+                    },
+                    start..stop,
+                )
+            });
+            let wrap_spans =
+                SessionWrap::captured_spans(&wraps, launch..stop, start..stop, capture, |frame| {
+                    timeline.map.frame_to_beat(frame, timeline.rate)
+                });
             let length = slot["lengthBeats"].as_f64().unwrap_or(4.0);
             let looping = slot["loop"].as_bool().unwrap_or(true);
-            let mut span = span;
-            if !looping {
-                span.end_beat = span.end_beat.min(span.start_beat + length - span.phase);
-            }
-            if span.end_beat <= span.start_beat {
-                continue;
-            }
-            let replacements = if slot["audio"].is_null() {
-                let mut clip = crate::unroll_midi(slot, span, length, looping)?;
-                if let Some(messages) = input.get(&track_index) {
-                    for message in messages {
-                        let offset = timeline.beat(message.start_frame) - span.start_beat;
-                        message.add_to_clip(
-                            &mut clip,
-                            offset,
-                            timeline,
-                            Some(span.end_beat - span.start_beat),
-                        )?;
-                    }
-                    array(&mut clip["notes"])?.sort_by(|a, b| {
-                        let start = |note: &Value| note["start"].as_f64().unwrap_or_default();
-                        start(a).total_cmp(&start(b))
-                    });
+            for (mut span, frames) in linear_span
+                .into_iter()
+                .chain(wrap_spans.filter(|_| !wraps.is_empty()))
+            {
+                if !looping {
+                    span.end_beat = span.end_beat.min(span.start_beat + length - span.phase);
                 }
-                vec![clip]
-            } else {
-                let mut clip = slot["audio"].clone();
-                clip["active"] = json!(true);
-                clip["gain"] = json!(clip["gain"].as_f64().unwrap_or(1.0) * f64::from(span.gain));
-                clip["name"] = slot["name"].clone();
-                let placements = crate::repetitions(span, length, looping)?
-                    .into_iter()
-                    .map(|at| {
-                        (
-                            at,
-                            at.max(span.start_beat),
-                            (at + length).min(span.end_beat),
-                        )
-                    });
-                media.slice_session_audio(&clip, placements)?
-            };
-            pass.overwrite(
-                &mut media,
-                track_index,
-                scene,
-                span.start_beat..span.end_beat,
-                replacements,
-            )?;
+                if span.end_beat <= span.start_beat {
+                    continue;
+                }
+                let replacements = if slot["audio"].is_null() {
+                    let mut clip = crate::unroll_midi(slot, span, length, looping)?;
+                    if let Some(messages) = input.get(&track_index) {
+                        // Arrangement beats can coincide across distinct capture laps.
+                        for message in messages.iter().filter(|message| {
+                            message.capture_start < frames.end
+                                && frames.start < message.capture_start + message.frame_count
+                        }) {
+                            let offset = timeline.beat(message.start_frame) - span.start_beat;
+                            message.add_to_clip(
+                                &mut clip,
+                                offset,
+                                timeline,
+                                Some(span.end_beat - span.start_beat),
+                            )?;
+                        }
+                        array(&mut clip["notes"])?.sort_by(|a, b| {
+                            let start = |note: &Value| note["start"].as_f64().unwrap_or_default();
+                            start(a).total_cmp(&start(b))
+                        });
+                    }
+                    vec![clip]
+                } else {
+                    let mut clip = slot["audio"].clone();
+                    clip["active"] = json!(true);
+                    clip["gain"] =
+                        json!(clip["gain"].as_f64().unwrap_or(1.0) * f64::from(span.gain));
+                    clip["name"] = slot["name"].clone();
+                    let placements =
+                        crate::repetitions(span, length, looping)?
+                            .into_iter()
+                            .map(|at| {
+                                (
+                                    at,
+                                    at.max(span.start_beat),
+                                    (at + length).min(span.end_beat),
+                                )
+                            });
+                    media.slice_session_audio(&clip, placements)?
+                };
+                pass.overwrite(
+                    &mut media,
+                    track_index,
+                    scene,
+                    span.start_beat..span.end_beat,
+                    replacements,
+                )?;
+            }
         }
         Ok(())
     }
@@ -790,14 +823,24 @@ pub fn select_saved_audio_take(
     Ok(preview.document().clone())
 }
 
+/// A recorded Session clock position and the tempo effective from that frame.
 #[derive(Clone, Copy)]
-struct TempoAnchor {
-    frame: u64,
-    beat: f64,
-    bpm: f64,
+pub struct SessionTempoAnchor {
+    pub frame: u64,
+    pub beat: f64,
+    pub bpm: f64,
 }
 
-impl TempoAnchor {
+impl SessionTempoAnchor {
+    /// Map a frame using the most recent anchor in ascending frame order.
+    pub fn beat_at_frame(anchors: &[Self], frame: u64, rate: u32, fallback: &TempoMap) -> f64 {
+        let index = anchors.partition_point(|anchor| anchor.frame <= frame);
+        match anchors[..index].last() {
+            Some(anchor) => anchor.beat_at(frame, rate),
+            None => fallback.frame_to_beat(frame, rate),
+        }
+    }
+
     fn beat_at(self, frame: u64, rate: u32) -> f64 {
         self.beat + (frame - self.frame) as f64 * (self.bpm / (60.0 * f64::from(rate)))
     }
@@ -806,7 +849,7 @@ impl TempoAnchor {
 struct Timeline {
     map: TempoMap,
     rate: u32,
-    anchors: Vec<TempoAnchor>,
+    anchors: Vec<SessionTempoAnchor>,
     session_tempo: Option<TempoMap>,
 }
 
@@ -821,11 +864,7 @@ impl Timeline {
     }
 
     fn beat(&self, frame: u64) -> f64 {
-        let index = self.anchors.partition_point(|anchor| anchor.frame <= frame);
-        match self.anchors[..index].last() {
-            Some(anchor) => anchor.beat_at(frame, self.rate),
-            None => self.map.frame_to_beat(frame, self.rate),
-        }
+        SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map)
     }
 
     fn midi_beat(&self, start: u64, offset: i128) -> f64 {
@@ -842,6 +881,7 @@ impl Timeline {
         events: &[Event],
         start: u64,
         manifest: &mut Value,
+        incomplete: bool,
     ) -> Result<Option<f64>, RecordingError> {
         let mut opening = None;
         for event in events {
@@ -854,17 +894,28 @@ impl Timeline {
             else {
                 continue;
             };
-            let anchor = TempoAnchor { frame, beat, bpm };
-            if initial && !self.anchors.is_empty() {
-                return Err(RecordingError::Data("unexpected Session clock snapshot"));
-            }
-            if !initial
-                && self.anchors.is_empty()
-                && self.map.beat_to_frame(beat, self.rate).abs_diff(frame) > 1
-            {
-                return Err(RecordingError::Data(
-                    "inconsistent first Session tempo anchor",
-                ));
+            let anchor = SessionTempoAnchor { frame, beat, bpm };
+            let inconsistency = match self.anchors.last() {
+                Some(_) if initial => Some("unexpected Session clock snapshot"),
+                Some(previous)
+                    if (frame, beat) != (previous.frame, previous.beat)
+                        && (frame <= previous.frame
+                            || beat <= previous.beat
+                            || (previous.beat_at(frame, self.rate) - beat).abs()
+                                > previous.bpm / (60.0 * f64::from(self.rate)) + 1e-9) =>
+                {
+                    Some("inconsistent Session tempo anchors")
+                }
+                None if !initial && self.map.beat_to_frame(beat, self.rate).abs_diff(frame) > 1 => {
+                    Some("inconsistent first Session tempo anchor")
+                }
+                _ => None,
+            };
+            if let Some(reason) = inconsistency {
+                if incomplete {
+                    break;
+                }
+                return Err(RecordingError::Data(reason));
             }
             if initial || frame < start {
                 opening = Some(bpm);
@@ -873,13 +924,6 @@ impl Timeline {
                 if frame == previous.frame && beat == previous.beat {
                     *previous = anchor;
                     continue;
-                }
-                if frame <= previous.frame
-                    || beat <= previous.beat
-                    || (previous.beat_at(frame, self.rate) - beat).abs()
-                        > previous.bpm / (60.0 * f64::from(self.rate)) + 1e-9
-                {
-                    return Err(RecordingError::Data("inconsistent Session tempo anchors"));
                 }
                 if bpm == previous.bpm {
                     continue;
@@ -960,6 +1004,7 @@ struct MidiPlacement {
     controllers: BTreeMap<(u8, u8), BTreeMap<i128, f64>>,
     events: Vec<Value>,
     start_frame: u64,
+    capture_start: u64,
     frame_count: u64,
 }
 
@@ -1122,6 +1167,7 @@ fn fold_midi(
     let start_beat = beat(0);
     let mut placement = MidiPlacement {
         start_frame: take.start_frame,
+        capture_start: take.capture_start,
         frame_count: take.frame_count,
         ..MidiPlacement::default()
     };

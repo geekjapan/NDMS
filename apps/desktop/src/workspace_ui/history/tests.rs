@@ -128,7 +128,9 @@ fn branch_graph_marks_current_and_browses_each_parent_and_copy_target() {
         let mut choice = None;
         let output = frame(&ctx, events, |ctx| {
             choice = egui::Modal::new("version-history".into())
-                .show(ctx, |ui| browser.show(ui, Language::English, false, false))
+                .show(ctx, |ui| {
+                    browser.show(ui, &Translation::default(), false, false)
+                })
                 .inner;
         });
         (output, choice)

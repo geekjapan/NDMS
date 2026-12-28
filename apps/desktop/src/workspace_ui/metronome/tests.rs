@@ -47,10 +47,19 @@ fn activate(output: &FullOutput, label: &str) -> Event {
 }
 
 fn transport_frame(ctx: &Context, app: &mut Desktop, events: Vec<Event>) -> FullOutput {
+    transport_at_width(ctx, app, 940.0, events)
+}
+
+fn transport_at_width(
+    ctx: &Context,
+    app: &mut Desktop,
+    width: f32,
+    events: Vec<Event>,
+) -> FullOutput {
     ctx.run(
         RawInput {
             events,
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(940.0, 700.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))),
             ..Default::default()
         },
         |ctx| {
@@ -61,6 +70,69 @@ fn transport_frame(ctx: &Context, app: &mut Desktop, events: Vec<Event>) -> Full
             }
         },
     )
+}
+
+#[test]
+fn transport_fit_preserves_click_sounds_tab_and_meter_target_when_resizing() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(ProjectDocument::new(), &ctx);
+    let bar = transport_frame(&ctx, &mut app, vec![]);
+    let open = transport_frame(&ctx, &mut app, vec![activate(&bar, "Metronome settings")]);
+    transport_frame(&ctx, &mut app, vec![activate(&open, "Sounds")]);
+    app.dispatch(Action::Seek(8.5), &ctx);
+
+    for width in [940.0, 470.0, 1400.0, 940.0] {
+        let output = transport_at_width(&ctx, &mut app, width, vec![]);
+        button(&output, "Choose…");
+        assert_eq!(app.metronome.panel.target.unwrap().1.bar, 0);
+    }
+}
+
+#[test]
+fn transport_fit_leaves_a_live_click_preview_request_alone() {
+    use super::super::{transport_overflow::Bar, transport_readouts::Clock};
+
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(ProjectDocument::new(), &ctx);
+    let workspace = app.workspace.as_ref().unwrap();
+    app.playback
+        .connect_recording_test_clock(&workspace.session);
+    let generation = workspace.session.stamp().generation;
+    let request = Some((
+        generation,
+        ClickPreview {
+            beats_per_bar: 4.0,
+            pulses: 4,
+            accents: None,
+            bpm: 120.0,
+        },
+    ));
+    Editor::set_preview(&mut app.metronome.panel, &mut app.playback, request);
+    assert!(app.playback.click_preview_requested());
+
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        for width in [940.0, 470.0, 1400.0] {
+            let clock = Clock::read(app.workspace.as_ref().unwrap(), &app.playback);
+            Bar {
+                app: &mut app,
+                clock,
+                blocked: false,
+                collapsed: false,
+                overrides: 0,
+                now: 0.0,
+                mixer_fits: true,
+                reveal_mixer: false,
+            }
+            .fit(ctx, width);
+            assert_eq!(app.metronome.panel.preview, request);
+            assert!(app.playback.click_preview_requested());
+        }
+    });
 }
 
 #[test]

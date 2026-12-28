@@ -183,6 +183,76 @@ fn initial_clock_precedes_new_steps_but_cannot_create_a_take_by_itself() {
 }
 
 #[test]
+fn parameters_adopt_with_the_opening_clock_and_undo_in_one_step() {
+    use ndms_session::{AutomationBreakpoint, Command, SessionError};
+
+    let scratch = tempfile::tempdir().unwrap();
+    for changed in [false, true] {
+        let mut source = project(json!([]));
+        let stamp = source.stamp();
+        let track = source.track_id(0).unwrap();
+        let (mut stream, recorder) = open(scratch.path(), config(16_000)).unwrap();
+        assert!(stream.session.tempo(GENERATION, 16_000, 0.5, 90., true));
+        if changed {
+            assert!(stream.session.change(GENERATION, 16_000, 0, Some(1)));
+            assert!(stream.session.tempo(GENERATION, 64_000, 2., 60., false));
+        }
+        let writes = vec![(
+            Command::SetVolume { track, value: 0.25 },
+            vec![AutomationBreakpoint {
+                beat: 3.,
+                value: 0.25,
+                curve: 0.,
+            }],
+        )];
+        let snapshot = source.command_snapshot();
+        let checkpoint = snapshot
+            .checkpoint_parameters(&[(0, writes)].into())
+            .unwrap();
+        recorder.checkpoint_parameters(&checkpoint).unwrap();
+        let recording = recorder.finish(128_000).unwrap();
+        let recording = recover(recording.directory()).unwrap();
+        let path = scratch.path().join(format!("automation-{changed}.nota"));
+        let (saved, pass) = recording.save_for_adoption(&source, stamp, &path).unwrap();
+        let manifest = saved.manifest();
+        assert_eq!(manifest["transport"]["bpm"], 90.);
+        let tempo = TempoMap::from_manifest(manifest).unwrap();
+        assert_eq!(tempo.bpm_at(3.), if changed { 60. } else { 90. });
+        let points = manifest["tracks"][0]["automation"][0]["points"]
+            .as_array()
+            .unwrap();
+        assert!(
+            points
+                .iter()
+                .any(|point| point["beat"] == 3. && point["value"] == 0.25)
+        );
+
+        let mut altered = manifest.clone();
+        altered["tracks"][0]["pan"] = json!(0.25);
+        assert!(matches!(
+            source.adopt_recorded_pass(stamp, saved.with_manifest(altered).unwrap(), &pass),
+            Err(SessionError::SavedDocumentMismatch)
+        ));
+        assert_eq!(source.stamp(), stamp);
+        assert!(!source.can_undo());
+
+        let adopted = source
+            .adopt_recorded_pass(stamp, saved.clone(), &pass)
+            .unwrap();
+        assert_eq!(source.document().manifest(), manifest);
+        let undone = source.undo(adopted).unwrap();
+        let restored = source.document().manifest();
+        assert_eq!(restored["transport"]["bpm"], 90.);
+        assert_eq!(restored["master"]["automation"], json!([]));
+        assert!(restored["tracks"][0]["automation"].is_null());
+        assert!(restored["tracks"][0]["midiClips"].is_null());
+        assert!(!source.can_undo());
+        source.redo(undone).unwrap();
+        assert_eq!(source.document().manifest(), manifest);
+    }
+}
+
+#[test]
 fn absent_or_ignored_scene_tempos_preserve_the_existing_clock() {
     let scratch = tempfile::tempdir().unwrap();
     let authored = json!([{"target": 6, "points": [
@@ -294,6 +364,97 @@ fn interrupted_writer_persists_detected_session_loss_without_a_stop_marker() {
     assert!(
         matches!(result, Err(RecordingError::EventLoss(stats)) if stats.dropped_session_events == 1)
     );
+}
+
+#[test]
+fn mixed_session_loss_does_not_create_a_take_from_tempo_alone() {
+    use ndms_recording::{MidiMode, MidiRoute};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config(0);
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    assert!(stream.session.tempo(GENERATION, 24_000, 1., 90., false));
+    stream.session.invalidate();
+    let recording = recorder.finish(48_000).unwrap();
+    assert!(recording.takes().is_empty());
+    assert!(recover(recording.directory()).unwrap().takes().is_empty());
+}
+
+#[test]
+fn interrupted_mixed_recording_journals_midi_overflow_after_session_loss() {
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    use ndms_recording::{MidiMode, MidiRoute};
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config(0);
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    plan.event_queue_capacity = 1;
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let directory = recorder.directory().to_owned();
+    let journal = directory.join("events.jsonl");
+    let loss_written = |category: &str| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let contents = fs::read_to_string(&journal).unwrap();
+            if contents.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                    event["EventLoss"][category]
+                        .as_u64()
+                        .is_some_and(|loss| loss > 0)
+                })
+            }) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    stream.session.invalidate();
+    assert!(loss_written("dropped_session_events"));
+    let note = MidiEvent {
+        frame_offset: 0,
+        role: 0,
+        channel: 0,
+        track: 0,
+        kind: MidiEventKind::NoteOn {
+            note_id: 1,
+            pitch: 60,
+            velocity: 0.75,
+        },
+    };
+    stream.midi.push(GENERATION, 24_000, &[note; 1024]);
+    assert!(recorder.stats().dropped_midi_events > 0);
+    let midi_loss_written_while_recording = loss_written("dropped_midi_events");
+    drop(recorder);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let result = loop {
+        match recover(&directory) {
+            Err(RecordingError::Io { path, .. })
+                if path == directory.join("lock") && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            result => break result,
+        }
+    };
+    assert!(!directory.join("stop.json").exists());
+    assert!(matches!(result, Err(RecordingError::EventLoss(stats))
+            if stats.dropped_session_events == 1 && stats.dropped_midi_events > 0));
+    assert!(midi_loss_written_while_recording);
 }
 
 #[test]

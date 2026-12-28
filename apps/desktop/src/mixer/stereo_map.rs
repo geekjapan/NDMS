@@ -10,7 +10,7 @@ use ndms_engine::{NodeId, StereoMeasure, StereoReadback};
 use ndms_remote::Fader;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
-use super::{MixerInput, MixerSelection, Song, Track, track_faders::Values};
+use super::{MixerInput, MixerSelection, Song, Track, numeric, track_faders::Values};
 use crate::{theme::*, workspace_ui::project_focus};
 
 const MAX_GAIN: f64 = 1.5;
@@ -517,12 +517,12 @@ fn typed_position(
             let pan = if draft[0] == initial[0] {
                 Some(position.pan)
             } else {
-                parse_pan(&draft[0])
+                numeric::parse_pan(&draft[0], 1.0)
             };
             let volume = if draft[1] == initial[1] {
                 Some(position.volume)
             } else {
-                parse_gain(&draft[1])
+                numeric::parse_gain(&draft[1], MAX_GAIN, f64::NEG_INFINITY)
             };
             let edit = pan
                 .zip(volume)
@@ -543,30 +543,6 @@ fn typed_position(
         }
     });
     result
-}
-
-fn parse_pan(text: &str) -> Option<f64> {
-    let text = text.trim().replace('−', "-").to_ascii_lowercase();
-    let value = if let Some(amount) = text.strip_prefix('l') {
-        -amount.trim().parse::<f64>().ok()? / 100.0
-    } else if let Some(amount) = text.strip_prefix('r') {
-        amount.trim().parse::<f64>().ok()? / 100.0
-    } else if text == "c" {
-        0.0
-    } else {
-        text.parse().ok()?
-    };
-    value.is_finite().then(|| value.clamp(-1.0, 1.0))
-}
-
-fn parse_gain(text: &str) -> Option<f64> {
-    let text = text.trim().replace('−', "-").to_ascii_lowercase();
-    let text = text.strip_suffix("db").unwrap_or(&text).trim();
-    if matches!(text, "-inf" | "-∞") {
-        return Some(0.0);
-    }
-    let db: f64 = text.parse().ok()?;
-    db.is_finite().then(|| 10f64.powf(db / 20.0).min(MAX_GAIN))
 }
 
 fn draw_grid(painter: &Painter, plot: Rect) {

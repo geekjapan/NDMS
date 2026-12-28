@@ -294,7 +294,7 @@ fn preset_state(
     let old = old.filter(|state| !state.is_empty());
     let text = match program {
         Some(text) => text,
-        None => ndms_instruments::mosaic_program_text(old)?,
+        None => authoring_program(old)?,
     };
     program_state(old, text, overrides)
 }

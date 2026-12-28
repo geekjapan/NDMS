@@ -388,7 +388,7 @@ fn child_project() -> ProjectDocument {
     let mut manifest = doc.manifest().clone();
     manifest["tracks"][0]["devices"] = json!([{"builtinKind": 5, "state": audio_reference}]);
     manifest["tracks"].as_array_mut().unwrap().extend([
-        json!({"type": 1, "name": "Keys", "instrument": {"kind": 3, "state": instrument_reference}}),
+        json!({"type": 1, "name": "Keys", "instrument": {"kind": 3, "state": instrument_reference}, "devices": [{"builtinKind": 4}]}),
         json!({"type": 1, "name": "Beats", "instrument": {"kind": 12}}),
     ]);
     doc.with_manifest(manifest).unwrap()
@@ -713,12 +713,77 @@ fn detached_nested_drum_rack_can_open_a_pad_effect_and_edit_its_bypass() {
     test.open_control("Utility");
     test.open_control("Utility: Open this device in a separate window");
     test.until_visible("Dock device editor");
+    let top_level = test.session().document().manifest()["tracks"][2]["devices"].clone();
+    let stamp = test.session().stamp();
+    let (tree, params) = test.until_visible("Device parameters");
+    assert!(control(&tree, "Balance C").is_some());
+    assert!(test.press(params).is_empty());
+    let (tree, gui) = test.until_visible("Dedicated device editor");
+    assert!(control(&tree, "Balance C").is_none());
+    assert!(control(&tree, "Gain · dB").is_some());
+    assert_eq!(test.session().stamp(), stamp);
+    assert!(test.press(gui).is_empty());
+    test.until_visible("Balance C");
+    let (_, large) = test.until_visible("Large device view");
+    let edits = test.press(large);
+    test.dispatch(edits);
+    let before = test.session().rack_state(rack).unwrap();
+    test.until_visible("Mono");
+    assert!(test.click_text("Mono").is_empty());
+    test.until_visible("60 Hz");
+    let (_, params) = test.until_visible("Device parameters");
+    assert!(test.press(params).is_empty());
+    let (_, gui) = test.until_visible("Dedicated device editor");
+    assert!(test.press(gui).is_empty());
+    test.until_visible("60 Hz");
+    let edits = test.click_text("60 Hz");
+    assert_eq!(edits.len(), 1);
+    test.dispatch(edits);
+    test.until_visible("Mono below 60 Hz");
+    let root = test.session().rack_state(rack).unwrap();
+    let nested = root.chains[1].instrument.payload.rack().unwrap();
+    assert_eq!(nested.chains[0].effects[0].params[4], 60.0);
+    assert_eq!(nested.chains[0].effects[0].params[5], 1.0);
+    assert_eq!(
+        test.session().document().manifest()["tracks"][2]["devices"],
+        top_level
+    );
+    test.dispatch(vec![Action::Undo]);
+    test.until_visible("60 Hz");
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
     let edits = test.click_text("Bypass");
     assert_eq!(edits.len(), 1);
     test.dispatch(edits);
     let root = test.session().rack_state(rack).unwrap();
     let nested = root.chains[1].instrument.payload.rack().unwrap();
     assert!(nested.chains[0].effects[0].bypassed);
+}
+
+#[test]
+fn detached_track_device_keeps_its_own_panel() {
+    let mut test = DesktopTest::new();
+    test.app.settings.current.language = Language::English;
+    test.open_control("Utility");
+    test.open_control("Utility: Open this device in a separate window");
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(control(&tree, "Dedicated device editor").is_none());
+    assert!(control(&tree, "Device parameters").is_none());
+    test.until_visible("Mono");
+    assert!(test.click_text("Mono").is_empty());
+    test.until_visible("60 Hz");
+    let edits = test.click_text("60 Hz");
+    assert_eq!(edits.len(), 1);
+    test.dispatch(edits);
+    let manifest = test.session().document().manifest();
+    assert_eq!(manifest["tracks"][0]["devices"][1]["params"][4], 60.0);
+    assert_eq!(manifest["tracks"][0]["devices"][1]["params"][5], 1.0);
+    assert!(
+        test.session()
+            .rack_state(test.rack)
+            .unwrap()
+            .chains
+            .is_empty()
+    );
 }
 
 #[test]
@@ -759,4 +824,197 @@ fn compact_header_and_footer_fit_with_a_long_chain_name() {
     assert!(
         crate::devices_editor::tests::find_text_position(&output.shapes, "SUBTRACTIVE").is_some()
     );
+}
+
+#[test]
+fn child_window_edits_only_the_selected_rack_mosaic_and_rejects_a_removed_chain() {
+    use std::sync::Arc;
+
+    use eframe::egui::accesskit::ActionData;
+    use ndms_media::Audio;
+    use ndms_project::PreparedAudio;
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut state = RackState::empty(RackKind::Instrument);
+    for name in ["First layer", "Second layer"] {
+        state.chains.push(Chain {
+            name: name.into(),
+            instrument: Child {
+                kind: 17,
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+    }
+    let (document, reference) = project()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 1,
+        "name": "Layered keys",
+        "instrument": {"kind": 3, "state": reference}
+    }));
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(2).unwrap();
+    for (chain, root) in [60, 65].into_iter().enumerate() {
+        let sample = PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: (0..128)
+                    .map(|frame| [(frame % 8) as f32 * 0.04; 2])
+                    .collect(),
+            }),
+            1,
+        )
+        .unwrap();
+        let program =
+            format!("mosaic 1\nfile bundleSample:0\ngroup\nzone f=0 root={root} klo=56 khi=70\n");
+        let (preview, _) = session
+            .prepare_mosaic_preset(session.stamp(), Some(track), Some(chain), "Synthetic")
+            .unwrap()
+            .unwrap()
+            .prepare(Some(&program), vec![sample], &[])
+            .unwrap();
+        session.commit_preview(preview).unwrap();
+    }
+
+    let mut test = DesktopTest::with_project(session.document().clone());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Second layer");
+    test.open_control("Mosaic");
+    test.open_control("Mosaic: Open this device in a separate window");
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(
+        control(
+            &tree,
+            "Layered keys · Instrument Rack · Chain 2 · Second layer"
+        )
+        .is_some()
+    );
+
+    let edit = |test: &mut DesktopTest, bound| {
+        let (tree, _) = test.until_visible("Key low");
+        let (key_low, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("Key low") && node.supports_action(AccessAction::SetValue)
+            })
+            .expect("Key low is accessible as a numeric control");
+        test.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::SetValue,
+            target: *key_low,
+            data: Some(ActionData::NumericValue(bound)),
+        })])
+        .1
+    };
+    let before = test.session().rack_state(rack).unwrap();
+    let stamp = test.session().stamp();
+    let actions = edit(&mut test, 52.0);
+    assert_eq!(actions.len(), 1);
+    test.dispatch(actions);
+
+    let after = test.session().rack_state(rack).unwrap();
+    assert_eq!(test.session().stamp().revision, stamp.revision + 1);
+    assert_eq!(after.chains[0], before.chains[0]);
+    let zones = test.session().rack_mosaic_zone_layout(rack, 1).unwrap();
+    assert_eq!(zones[0].root, 65);
+    assert_eq!(zones[0].keys, [52, 70]);
+
+    let session = &test.app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    test.app.device_editor.device_meters = crate::playback::DeviceMeters::observe(
+        &mut renderer,
+        ndms_realtime::GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        },
+    )
+    .unwrap();
+    renderer
+        .queue_live_midi(&[ndms_engine::LiveMidiEvent::new(
+            ndms_engine::MidiWireEvent {
+                frame_offset: 0,
+                track: 2,
+                role: 0,
+                channel: 0,
+                kind: ndms_engine::LiveMidiKind::NoteOn {
+                    note_id: 1,
+                    pitch: 53,
+                    velocity: ndms_midi::normalized_velocity(100),
+                },
+            },
+        )])
+        .unwrap();
+    let mut audio = [[0.0; 2]; 32];
+    renderer.process_live_preview(&mut audio, None);
+    assert!(audio.iter().flatten().any(|sample| sample.abs() > 0.001));
+    let output = test.ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 850.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            test.app.device_editor.show_window(
+                ctx,
+                session,
+                Language::English,
+                false,
+                &mut Vec::new(),
+                |_, _| {},
+            )
+        },
+    );
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Rect(rect) if rect.fill == crate::theme::color(crate::theme::AMBER).gamma_multiply(0.9)
+    )));
+
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Edited Mosaic rack.nota");
+    ndms_storage::save_as(test.session().document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let reopened_rack = reopened
+        .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(reopened_rack).unwrap(), after);
+    assert_eq!(
+        reopened.rack_mosaic_zone_layout(reopened_rack, 1).unwrap(),
+        zones
+    );
+
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), after);
+    let late = edit(&mut test, 50.0);
+    assert_eq!(late.len(), 1);
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![Command::EditRack {
+            rack,
+            edit: RackEdit::RemoveChain { chain: 1 },
+        }],
+    )]);
+    let remaining = test.session().rack_state(rack).unwrap();
+    assert_eq!(remaining.chains, vec![before.chains[0].clone()]);
+    assert!(test.session().rack_mosaic_zone_layout(rack, 1).is_err());
+    let (tree, actions) = test.frame(vec![]);
+    assert!(actions.is_empty());
+    assert!(control(&tree, "Dock device editor").is_none());
+    test.dispatch(late);
+    assert!(test.app.notice.take().unwrap().error);
+    assert_eq!(test.session().rack_state(rack).unwrap(), remaining);
 }

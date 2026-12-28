@@ -127,6 +127,13 @@ impl BrowserState {
             && manifest_file(path).is_ok()
     }
 
+    pub(super) fn projects_location(&self) -> Option<&Path> {
+        self.preferences
+            .projects_folder
+            .as_deref()
+            .or_else(|| self.library_locations().projects.as_deref())
+    }
+
     pub(super) fn set_projects_folder(&mut self, path: &Path) -> Result<(), String> {
         let folder = path
             .canonicalize()
@@ -162,9 +169,14 @@ impl BrowserState {
                     }
                 });
             });
-            if let Some(path) = &self.preferences.projects_folder {
-                ui.add(egui::Label::new(theme::secondary(path.to_string_lossy())).truncate())
-                    .on_hover_text(path.to_string_lossy());
+            if let Some(path) = self.projects_location() {
+                let text = if self.preferences.projects_folder.is_some() {
+                    path.display().to_string()
+                } else {
+                    format!("Default · {}", path.display())
+                };
+                ui.add(egui::Label::new(theme::secondary(&text)).truncate())
+                    .on_hover_text(text);
             }
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Date, "Date");

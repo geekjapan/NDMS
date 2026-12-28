@@ -905,6 +905,186 @@ mod tests {
     }
 
     #[test]
+    fn f2269_mcp_routes_multiple_approved_inputs_atomically() {
+        use ndms_session::MidiInputRouting;
+
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"midiInputs":[]},
+                {"type":1,"midiInputs":[{"uid":"private-third","channels":1}]},
+                {"type":1},
+            ]}))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let all = session.track_id(2).unwrap();
+        let before = session.stamp();
+        let mut view = crate::MidiRouteView {
+            generation: before.generation,
+            selected_inputs: vec![
+                crate::SelectedMidiInput {
+                    project_uid: "private-source-a".into(),
+                    handle: 7,
+                    available: true,
+                },
+                crate::SelectedMidiInput {
+                    project_uid: "private-source-b".into(),
+                    handle: 9,
+                    available: true,
+                },
+            ],
+            selected_output: None,
+            allow_output_edit: false,
+            allow_input_edit: true,
+            allow_role_edit: false,
+            allow_role_delete: false,
+        };
+        let mut catalogs = LocalCatalogs::default();
+        let toolsets = Toolsets::parse("mixer,arrangement").unwrap();
+        let call = |session: &mut ProjectSession,
+                    catalogs: &LocalCatalogs,
+                    name,
+                    arguments,
+                    playing| {
+            let request = json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments,"_meta":{(EXPECTED_KEY):session.stamp()}}
+            });
+            match dispatch(
+                request.to_string().as_bytes(),
+                &toolsets,
+                &Publications::default(),
+                true,
+                catalogs,
+            ) {
+                Dispatch::Project(call) => call.run(
+                    session,
+                    &mut TransportView {
+                        playing,
+                        ..Default::default()
+                    },
+                    None,
+                    catalogs,
+                    48_000,
+                    |_, _, _| panic!("MIDI routing must not change transport"),
+                ),
+                Dispatch::Reply(reply) => reply,
+                _ => panic!("expected a tool reply"),
+            }
+        };
+        let result = |reply: Value| -> Value {
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let denied = |reply: Value| {
+            assert!(
+                reply["error"].is_object() || reply["result"]["isError"] == true,
+                "{reply}"
+            );
+        };
+        let get = "get_track_midi_input";
+        let set = "set_track_midi_input";
+        let arguments = json!({"trackId":track});
+        let edit = json!({"trackId":track,"inputs":[
+            {"uid":"midi-input-9","channels":[4,15]},
+            {"uid":"midi-input-7","channels":[5,16]}
+        ]});
+        denied(call(&mut session, &catalogs, set, edit.clone(), false));
+
+        catalogs.midi_routes = Some(std::sync::Arc::new(view.clone()));
+        let no_input = result(call(&mut session, &catalogs, get, arguments.clone(), false));
+        assert_eq!(no_input["connected"], false);
+        assert_eq!(no_input["selectedInput"]["uid"], "midi-input-7");
+        assert_eq!(no_input["selectedInputs"][1]["uid"], "midi-input-9");
+        denied(call(&mut session, &catalogs, set, edit.clone(), true));
+        for invalid in [
+            json!({"trackId":track,"uid":"midi-input-7","inputs":edit["inputs"]}),
+            json!({"trackId":track,"channel":4,"inputs":edit["inputs"]}),
+            json!({"trackId":track,"inputs":[{"uid":"midi-input-7","channels":[5]},
+                {"uid":"midi-input-7","channels":[6]}]}),
+            json!({"trackId":track,"inputs":[{"uid":"midi-input-7","channels":[5]},
+                {"uid":"private-third","channels":[1]}]}),
+            json!({"trackId":track,"inputs":[{"uid":"midi-input-7","channels":[5]},
+                {"uid":"midi-input-9","channels":[17]}]}),
+        ] {
+            denied(call(&mut session, &catalogs, set, invalid, false));
+        }
+        assert_eq!(session.stamp(), before);
+        assert!(!session.can_undo());
+
+        result(call(&mut session, &catalogs, set, edit.clone(), false));
+        let routes = result(call(
+            &mut session,
+            &catalogs,
+            "get_midi_routes",
+            json!({"source":"midi-input-9"}),
+            false,
+        ));
+        assert_eq!(routes.as_array().unwrap().len(), 2);
+        assert_eq!(routes[0]["trackId"], json!(track));
+        assert_eq!(routes[1]["trackId"], json!(all));
+        let input = result(call(&mut session, &catalogs, get, arguments.clone(), false));
+        assert_eq!(input["uid"], "midi-input-9");
+        assert_eq!(input["inputs"][0]["channels"], json!([4, 15]));
+        assert_eq!(input["inputs"][1]["uid"], "midi-input-7");
+        assert_eq!(input["inputs"][1]["channels"], json!([5, 16]));
+        assert!(!input.to_string().contains("private-"));
+        let configured = MidiInputRouting::from_track(&session.document().manifest()["tracks"][0]);
+        assert_eq!(configured.channels_for(Some("private-source-a")), 0x8010);
+        assert_eq!(configured.channels_for(Some("private-source-b")), 0x4008);
+        assert_eq!(configured.channels_for(Some("private-third")), 0);
+        assert_eq!(configured.channels_for(None), 0);
+
+        view.selected_inputs.remove(1);
+        catalogs.midi_routes = Some(std::sync::Arc::new(view));
+        let revoked = result(call(&mut session, &catalogs, get, arguments.clone(), false));
+        assert!(revoked["inputs"][0]["uid"].is_null());
+        assert_eq!(revoked["inputs"][0]["availability"], "missing");
+        let after = session.stamp();
+        denied(call(&mut session, &catalogs, set, edit, false));
+        assert_eq!(session.stamp(), after);
+
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            result(call(&mut session, &catalogs, get, arguments, false))["inputs"],
+            json!([])
+        );
+        assert!(!session.can_undo());
+        result(call(
+            &mut session,
+            &catalogs,
+            set,
+            json!({"trackId":track,"uid":"midi-input-7","channel":8}),
+            false,
+        ));
+        let legacy = result(call(
+            &mut session,
+            &catalogs,
+            get,
+            json!({"trackId":track}),
+            false,
+        ));
+        assert_eq!(legacy["channel"], 8);
+        assert_eq!(legacy["inputs"][0]["uid"], "midi-input-7");
+        result(call(
+            &mut session,
+            &catalogs,
+            set,
+            json!({"trackId":track,"inputs":[]}),
+            false,
+        ));
+        let all = result(call(
+            &mut session,
+            &catalogs,
+            get,
+            json!({"trackId":track}),
+            false,
+        ));
+        assert_eq!(all["inputs"], json!([]));
+        assert_eq!(all["connected"], true);
+    }
+
+    #[test]
     fn midi_routes_distinguish_disabled_inputs_from_all_channels() {
         let document = ProjectDocument::new().with_manifest(json!({
             "formatVersion":39,
@@ -923,11 +1103,11 @@ mod tests {
         let catalogs = LocalCatalogs {
             midi_routes: Some(std::sync::Arc::new(crate::MidiRouteView {
                 generation: stamp.generation,
-                selected_input: Some(crate::SelectedMidiInput {
+                selected_inputs: vec![crate::SelectedMidiInput {
                     project_uid: "synthetic-port".into(),
                     handle: 7,
                     available: true,
-                }),
+                }],
                 selected_output: None,
                 allow_output_edit: false,
                 allow_input_edit: false,

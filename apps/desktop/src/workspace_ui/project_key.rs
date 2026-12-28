@@ -8,7 +8,7 @@ use ndms_project::ProjectKey;
 use ndms_session::{Command, ProjectSession};
 
 use super::project_focus;
-use crate::{Action, settings::Language, theme::*};
+use crate::{Action, settings::Translation, theme::*};
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +16,7 @@ mod tests;
 pub(super) fn show(
     ui: &mut Ui,
     session: &ProjectSession,
-    language: Language,
+    language: &Translation,
     blocked: bool,
     actions: &mut Vec<Action>,
 ) {
@@ -27,7 +27,7 @@ pub(super) fn show(
     let cell = ui
         .add_enabled(
             !blocked,
-            Button::new(digits(format!("KEY  {value}"), 12.0)).min_size(vec2(68.0, 28.0)),
+            Button::new(digits(format!("{}  {value}", tr("KEY")), 12.0)).min_size(vec2(68.0, 28.0)),
         )
         .on_hover_text(tr("Project key"));
     cell.widget_info(|| {
@@ -66,7 +66,7 @@ pub(super) fn show(
 pub(super) fn pick(
     ui: &mut Ui,
     session: &ProjectSession,
-    language: Language,
+    language: &Translation,
     minor: &mut bool,
     actions: &mut Vec<Action>,
 ) {
@@ -117,7 +117,7 @@ fn keyboard(
     ui: &mut Ui,
     minor: bool,
     current: Option<ProjectKey>,
-    language: Language,
+    language: &Translation,
 ) -> Option<ProjectKey> {
     let (_, rect) = ui.allocate_space(vec2(278.0, 64.0));
     let mut picked = None;
@@ -173,7 +173,7 @@ fn tonic_name(key: ProjectKey) -> &'static str {
     key.short().trim_end_matches('m')
 }
 
-fn long_name(key: ProjectKey, language: Language) -> String {
+fn long_name(key: ProjectKey, language: &Translation) -> String {
     format!(
         "{} {}",
         tonic_name(key),

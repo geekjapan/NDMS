@@ -25,6 +25,7 @@ pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
+mod numeric;
 mod stereo_map;
 mod track_faders;
 
@@ -171,6 +172,7 @@ pub(crate) fn show_with_stereo(
             .and_then(|id| song.track(id))
     });
     let stamp = session.stamp();
+    numeric::begin(ui, stamp);
     let folds = folds::Folds::read(ui, stamp.generation);
     let selected_strip = match selected {
         Some(MixerSelection::Track(track)) => Some(
@@ -314,6 +316,7 @@ pub(crate) fn show_with_stereo(
                 &manifest["mixer"],
                 &cue_output,
                 &cue_sources,
+                stamp,
                 input,
             );
         }
@@ -540,7 +543,7 @@ fn strip(
                     input.selection = Some(MixerSelection::Track(track.id));
                 }
                 if !compact {
-                    sends(ui, track, routing, returns, input, [63.0, 22.0]);
+                    sends(ui, track, routing, returns, stamp, input, [63.0, 22.0]);
                 }
             });
             if compact {
@@ -551,7 +554,7 @@ fn strip(
                     } else {
                         layout.content_width()
                     };
-                    sends(ui, track, routing, returns, input, [width, 18.0]);
+                    sends(ui, track, routing, returns, stamp, input, [width, 18.0]);
                     if has_track_control {
                         track_control(ui, 18.0, input);
                     }
@@ -560,7 +563,7 @@ fn strip(
             if track.kind == "MIDI" {
                 midi_source_picker(ui, track, routing, session, song, &mut input.commands);
             } else if !compact && !show_devices {
-                ui.label(secondary("Gain · linear"));
+                ui.label(secondary("Gain · dB"));
             }
             if !compact && !show_devices {
                 track_faders::slider(
@@ -666,7 +669,7 @@ fn strip(
             } else {
                 if show_devices {
                     if track.kind != "MIDI" {
-                        ui.label(secondary("Gain · linear"));
+                        ui.label(secondary("Gain · dB"));
                     }
                     track_faders::slider(
                         ui,
@@ -761,6 +764,7 @@ fn sends(
     track: &Track,
     routing: &Value,
     returns: &[Option<&Track>; 4],
+    stamp: Stamp,
     input: &mut MixerInput,
     size: [f32; 2],
 ) {
@@ -793,42 +797,81 @@ fn sends(
         )
     });
     let response = project_focus(ui, response);
-    egui::Popup::menu(&response)
+    let actions_key = response.id.with("send-actions");
+    let active = ui
+        .data_mut(|data| data.remove_temp::<Option<(u64, Id)>>(actions_key))
+        .flatten()
+        .filter(|(generation, _)| *generation == stamp.generation && !response.clicked())
+        .map(|(_, field)| field);
+    // Keep the actions in the Sends popup because egui has one memory-backed popup.
+    let popup = egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
+            let mut next_active = None;
             for (bus, target) in returns.iter().enumerate() {
                 let Some(target) = target.filter(|target| target.id != track.id) else {
                     continue;
                 };
                 ui.push_id(target.id, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(secondary(&target.title));
-                        if let Some(value) = number(
-                            ui,
-                            gain(bus),
-                            0.0..=2.0,
-                            0.01,
-                            2,
-                            &format!("{} to {} send gain", track.title, target.title),
-                        ) {
-                            input.commands.push(Command::SetSend {
-                                track: track.id,
-                                bus: bus as u8,
-                                value,
-                            });
+                    let (changed, field) = ui
+                        .horizontal(|ui| {
+                            ui.label(secondary(&target.title));
+                            let original = gain(bus);
+                            let (changed, field, _) = mixer_number(
+                                ui,
+                                original,
+                                0.0..=2.0,
+                                numeric::Scale::Send,
+                                &format!("{} to {} send gain", track.title, target.title),
+                                stamp,
+                            );
+                            let mut tap = routing["sendPre"][bus].as_bool().unwrap_or(false);
+                            if ui.checkbox(&mut tap, "Pre-fader").changed() {
+                                input.commands.push(Command::SetSendPre {
+                                    track: track.id,
+                                    bus: bus as u8,
+                                    value: tap,
+                                });
+                            }
+                            (changed, field)
+                        })
+                        .inner;
+                    let mut changed = changed;
+                    let open_actions = field.secondary_clicked();
+                    if open_actions || active == Some(field.id) {
+                        let actions = ui.horizontal(|ui| {
+                            if ui.button("Type value…").clicked() {
+                                field.request_focus();
+                                return true;
+                            }
+                            if ui.button("Reset to default").clicked() {
+                                changed = (gain(bus) != 0.0).then_some(0.0);
+                                return true;
+                            }
+                            false
+                        });
+                        if !actions.inner && (open_actions || !actions.response.clicked_elsewhere())
+                        {
+                            next_active = Some(field.id);
                         }
-                        let mut tap = routing["sendPre"][bus].as_bool().unwrap_or(false);
-                        if ui.checkbox(&mut tap, "Pre-fader").changed() {
-                            input.commands.push(Command::SetSendPre {
-                                track: track.id,
-                                bus: bus as u8,
-                                value: tap,
-                            });
-                        }
-                    });
+                    }
+                    if let Some(value) = changed {
+                        input.commands.push(Command::SetSend {
+                            track: track.id,
+                            bus: bus as u8,
+                            value,
+                        });
+                    }
                 });
             }
+            next_active
         });
+    if let Some(popup) = popup
+        && !popup.response.should_close()
+        && let Some(field) = popup.inner
+    {
+        ui.data_mut(|data| data.insert_temp(actions_key, Some((stamp.generation, field))));
+    }
 }
 
 fn slider_widget(
@@ -836,20 +879,26 @@ fn slider_widget(
     layout: StripLayout,
     value: &mut f64,
     range: RangeInclusive<f64>,
-    suffix: &str,
+    scale: numeric::Scale,
     name: &str,
-    rail_clicks: bool,
+    stamp: Stamp,
 ) -> (egui::Response, egui::Response) {
     ui.horizontal(|ui| {
         if layout == StripLayout::Compact {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().slider_width = 24.0;
+            ui.spacing_mut().slider_width = if matches!(scale, numeric::Scale::Gain) {
+                16.0
+            } else {
+                24.0
+            };
             ui.spacing_mut().interact_size.x = 36.0;
+            ui.spacing_mut().button_padding.x = 2.0;
             ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
         } else {
             ui.spacing_mut().slider_width = (ui.available_width() - 50.0).clamp(24.0, 86.0);
         }
         ui.spacing_mut().slider_rail_height = 3.0;
+        let before = *value;
         let slider = egui::Slider::new(value, range.clone())
             .clamping(egui::SliderClamping::Edits)
             .trailing_fill(true)
@@ -860,31 +909,15 @@ fn slider_widget(
         } else {
             slider
         });
-        let slider = if rail_clicks {
-            ui.interact(slider.rect, slider.id, Sense::click_and_drag())
-                .union(slider)
-        } else {
-            slider
-        };
-        let field = ui.add(
-            egui::DragValue::new(value)
-                .range(range)
-                .clamp_existing_to_range(false)
-                .update_while_editing(false)
-                .fixed_decimals(2)
-                .speed(0.01)
-                .suffix(suffix),
-        );
-        slider.widget_info(|| {
-            let mut info = egui::WidgetInfo::slider(true, *value, name);
-            info.current_text_value = Some(format!("{value:.2}{suffix}"));
-            info
-        });
-        field.widget_info(|| {
-            let mut info = egui::WidgetInfo::drag_value(true, *value);
-            info.label = Some(format!("{name} value"));
-            info
-        });
+        // Wait for movement before previewing, so the first click of a reset stays silent.
+        let slider = ui
+            .interact(slider.rect, slider.id, Sense::click_and_drag())
+            .union(slider);
+        if ui.input(|input| input.modifiers.alt) && slider.interact_pointer_pos().is_some() {
+            *value = before;
+        }
+        let field = numeric::field(ui, value, range, scale, &format!("{name} value"), stamp);
+        slider.widget_info(|| egui::WidgetInfo::slider(true, *value, name));
         (slider, field)
     })
     .inner
@@ -922,21 +955,59 @@ pub(crate) fn number_response_with_touch(
     decimals: usize,
     name: &str,
 ) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    number_response_with_unit(ui, original, range, speed, decimals, name, None)
+}
+
+pub(crate) fn number_response_with_unit(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    speed: f64,
+    decimals: usize,
+    name: &str,
+    unit: Option<&str>,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
     ui.push_id(name, |ui| {
         let key = ui.id().with("number-value");
         let mut value = ui
             .data(|data| data.get_temp::<f64>(key))
             .unwrap_or(original);
-        let response = ui
-            .add(
-                egui::DragValue::new(&mut value)
-                    .range(range)
-                    .clamp_existing_to_range(false)
-                    .speed(speed)
-                    .fixed_decimals(decimals)
-                    .update_while_editing(false),
+        let entry = unit.map(|unit| {
+            (
+                unit,
+                ui.style()
+                    .number_formatter
+                    .format(value, decimals..=decimals),
             )
-            .on_hover_text(format!("Edit {name}"));
+        });
+        let mut field = egui::DragValue::new(&mut value)
+            .range(range)
+            .clamp_existing_to_range(false)
+            .speed(speed)
+            .fixed_decimals(decimals)
+            .update_while_editing(false);
+        if let Some((unit, initial)) = entry.as_ref() {
+            let typed = numeric::typed_text(ui, ui.next_auto_id());
+            field = field.custom_parser(move |text| {
+                if !typed && text == initial {
+                    return None;
+                }
+                numeric::parse_parameter_quantity(text, unit)
+            });
+        }
+        let response = ui.add(field).on_hover_text(format!("Edit {name}"));
+        if let Some((_, initial)) = entry {
+            let id = response.id;
+            let selected = id.with("unit-entry-selected");
+            let starting = ui.data(|data| data.get_temp::<bool>(selected)).is_none();
+            if response.has_focus() {
+                if starting && numeric::select_all(ui, id, &initial) {
+                    ui.data_mut(|data| data.insert_temp(selected, true));
+                }
+            } else {
+                ui.data_mut(|data| data.remove::<bool>(selected));
+            }
+        }
         response.widget_info(|| {
             let mut info = egui::WidgetInfo::drag_value(true, value);
             info.label = Some(name.into());
@@ -948,6 +1019,29 @@ pub(crate) fn number_response_with_touch(
             response,
             touch,
         )
+    })
+    .inner
+}
+
+fn mixer_number(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    scale: numeric::Scale,
+    name: &str,
+    stamp: Stamp,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    ui.push_id(name, |ui| {
+        let key = ui.id().with("mixer-number-gesture");
+        let preview = track_faders::take_preview(ui, key, stamp);
+        let mut value = preview.map_or(original, |drag| drag.value);
+        let start = preview.map_or(original, |drag| drag.start);
+        let response = numeric::field(ui, &mut value, range, scale, name, stamp);
+        let touch = pointer_touch(ui, &response, value, start);
+        let commit = track_faders::edited(
+            ui, key, stamp, start, preview, &response, value, false, false,
+        );
+        (commit, response, touch)
     })
     .inner
 }
@@ -1033,9 +1127,9 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
         layout,
         &mut value,
         -1.0..=1.0,
-        "",
+        numeric::Scale::Pan,
         "Master pan, left to right",
-        false,
+        stamp,
     );
     for response in [&rail, &field] {
         Control {
@@ -1045,8 +1139,12 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
             target: AutomationTarget::MasterPan,
             reset: Command::SetMasterPan { pan: 0.0 },
         }
-        .show(ui, response);
+        .show_with_entry(ui, response, field.id);
     }
+    let opening = numeric::open_on_alt(ui, &rail, &field);
+    let reset = !opening && numeric::double_click_reset(ui, &rail, stamp);
+    let rail_click = numeric::rail_clicked(ui, &rail);
+    let pending_press = rail.is_pointer_button_down_on() && !rail.dragged();
     let response = project_focus(ui, rail.union(field));
     if ui.input(|input| {
         !input.focused
@@ -1054,6 +1152,12 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
             || input.pointer.button_down(egui::PointerButton::Secondary)
             || input.pointer.secondary_clicked()
     }) {
+        return None;
+    }
+    if reset {
+        return (pan != 0.0).then_some(0.0);
+    }
+    if opening || rail_click || pending_press {
         return None;
     }
     if let Some((pan, released)) = pointer_touch(ui, &response, value, pan) {
@@ -1079,7 +1183,7 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
             .filter(|_| ui.input(|input| input.pointer.primary_released()))
             .map(|_| value);
     }
-    (response.changed() && value != pan).then_some(value)
+    (response.changed() && value != pan && value.is_finite()).then_some(value)
 }
 
 fn master(
@@ -1107,13 +1211,13 @@ fn master(
         }
         ui.horizontal(|ui| {
             ui.label(secondary("Gain"));
-            let (changed, response, touch) = number_response_with_touch(
+            let (changed, response, touch) = mixer_number(
                 ui,
                 volume,
                 0.0..=ndms_engine::MAX_MASTER_VOLUME,
-                0.01,
-                2,
+                numeric::Scale::Gain,
                 "Master gain",
+                stamp,
             );
             if let Some((volume, released)) = touch {
                 crate::record::parameters::touch(
@@ -1130,7 +1234,7 @@ fn master(
                 target: AutomationTarget::MasterVolume,
                 reset: Command::SetMasterVolume { volume: 1.0 },
             }
-            .show(ui, &response);
+            .show_with_entry(ui, &response, response.id);
             if let Some(volume) = changed {
                 input.commands.push(Command::SetMasterVolume { volume });
             }
@@ -1210,6 +1314,7 @@ mod tests {
 
     mod fold_device_tests;
     mod group_link_tests;
+    mod numeric_tests;
     mod parity_tests;
     mod routing_tests;
 

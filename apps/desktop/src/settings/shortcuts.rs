@@ -217,7 +217,7 @@ impl Preferences {
                 .into_iter()
                 .any(|slot| self.slot_binding(id, slot) == Some(binding));
         }
-        let mut text = self.language.text(name).to_owned();
+        let mut text = self.translation().text(name).to_owned();
         text.push(' ');
         text.push_str(name);
         for slot in Slot::ALL {
@@ -461,8 +461,8 @@ impl Editor {
         prefs: &mut Preferences,
         tools: &[PaletteTool],
     ) {
-        let language = prefs.language;
-        let tr = |s| language.text(s);
+        let translation = prefs.translation();
+        let tr = |s| translation.text(s);
         ui.strong(tr("Keyboard shortcuts"));
         ui.horizontal(|ui| {
             let filter = tr("Filter names or keys");
@@ -595,8 +595,8 @@ impl Editor {
         id: Shortcut,
         tools: &[PaletteTool],
     ) {
-        let language = prefs.language;
-        let tr = |s| language.text(s);
+        let translation = prefs.translation();
+        let tr = |s| translation.text(s);
         let (conflicts, button, allowed, clear) = match self.edit {
             Some(Edit::Capture(current, slot, binding)) if current == id => {
                 let valid = binding.is_some_and(|binding| valid_capture(id, slot, binding));

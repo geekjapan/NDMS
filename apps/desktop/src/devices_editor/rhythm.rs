@@ -140,8 +140,9 @@ pub(super) fn show(
                     ("glue", "Glue"),
                 ] {
                     if let Some((index, value)) = parameter(id) {
-                        let (changed, touch) =
+                        let (changed, response, touch) =
                             normalized_number_with_touch(ui, stamp, label, value);
+                        super::parameters::cv_control(ui, &response, index);
                         super::parameters::record_touch(
                             ui,
                             card,
@@ -237,16 +238,16 @@ fn normalized_number_with_touch(
     stamp: Stamp,
     label: &str,
     value: f64,
-) -> (Option<f64>, Option<(f64, bool)>) {
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
     ui.horizontal_wrapped(|ui| {
-        let (changed, _, touch) = ui
+        let control = ui
             .push_id(stamp.revision, |ui| {
                 mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label)
             })
             .inner;
         ui.add(egui::Label::new(theme::secondary(label)).truncate())
             .on_hover_text(label);
-        (changed, touch)
+        control
     })
     .inner
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Rect, Stroke, StrokeKind, pos2, vec2};
 
-use super::{Language, Preferences};
+use super::{Preferences, Translation};
 use crate::theme::{self, Accent, Appearance, ClipStyle, ColorMode, Palette, WaveformStyle};
 
 #[derive(Default)]
@@ -45,8 +45,8 @@ impl Editor {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
-        let lang = draft.language;
-        let tr = |s: &'static str| lang.text(s);
+        let translation = draft.translation();
+        let tr = |s: &'static str| translation.text(s);
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Look"));
             for (classic, label) in [(false, tr("Current")), (true, tr("Classic"))] {
@@ -109,7 +109,7 @@ impl Editor {
                 ui.selectable_value(&mut appearance.color_mode, mode, tr(label));
             }
         });
-        self.theme_cards(ui, draft);
+        self.theme_cards(ui, draft, &translation);
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Accent"));
@@ -118,7 +118,7 @@ impl Editor {
             }
         });
         if appearance.accent == Accent::Custom {
-            self.custom_color(ui, appearance, lang);
+            self.custom_color(ui, appearance, &translation);
         }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr("Phrase lines"));
@@ -146,9 +146,13 @@ impl Editor {
         });
     }
 
-    fn theme_cards(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
-        let lang = draft.language;
-        let tr = |s| lang.text(s);
+    fn theme_cards(
+        &mut self,
+        ui: &mut egui::Ui,
+        draft: &mut Preferences,
+        translation: &Translation,
+    ) {
+        let tr = |s| translation.text(s);
         let mut copy = None;
         let appearance = draft.appearance;
         let can_duplicate = self.themes.is_some();
@@ -192,7 +196,7 @@ impl Editor {
                             draft.appearance.color_mode = mode;
                         }
                     }
-                    if can_duplicate && duplicate_menu(&card, lang) {
+                    if can_duplicate && duplicate_menu(&card, translation) {
                         copy = Some((mode, data));
                     }
                 }
@@ -242,7 +246,7 @@ impl Editor {
                             draft.appearance.color_mode = mode;
                         }
                     }
-                    if duplicate_menu(&card, lang) {
+                    if duplicate_menu(&card, translation) {
                         copy = Some((mode, data));
                     }
                 }
@@ -254,7 +258,7 @@ impl Editor {
         };
         if let Some((mode, data)) = copy {
             let source_name = data["name"].as_str().expect("validated theme name");
-            let name = if lang == Language::English {
+            let name = if !translation.uses_japanese() {
                 format!("{source_name} copy")
             } else {
                 format!("{source_name} のコピー")
@@ -334,9 +338,14 @@ impl Editor {
         }
     }
 
-    fn custom_color(&mut self, ui: &mut egui::Ui, appearance: &mut Appearance, lang: Language) {
+    fn custom_color(
+        &mut self,
+        ui: &mut egui::Ui,
+        appearance: &mut Appearance,
+        translation: &Translation,
+    ) {
         ui.horizontal(|ui| {
-            let label = ui.label(lang.text("Hex colour"));
+            let label = ui.label(translation.text("Hex colour"));
             let mut color = appearance.custom_accent;
             if ui
                 .color_edit_button_srgb(&mut color)
@@ -361,7 +370,7 @@ impl Editor {
             }
         });
         if let Some(error) = self.error {
-            ui.label(lang.text(error));
+            ui.label(translation.text(error));
         }
     }
 
@@ -391,7 +400,7 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn duplicate_menu(card: &egui::Response, lang: Language) -> bool {
+fn duplicate_menu(card: &egui::Response, translation: &Translation) -> bool {
     use egui::SetOpenCommand;
 
     card.ctx.accesskit_node_builder(card.id, |node| {
@@ -410,7 +419,7 @@ fn duplicate_menu(card: &egui::Response, lang: Language) -> bool {
     };
     let mut copy = false;
     egui::Popup::menu(card).open_memory(command).show(|ui| {
-        let button = ui.button(lang.text("Duplicate"));
+        let button = ui.button(translation.text("Duplicate"));
         if keyboard {
             button.request_focus();
         }
@@ -512,7 +521,7 @@ mod tests {
         let legacy: Appearance = serde_json::from_str(r#"{"clip_style":"Tinted"}"#).unwrap();
         assert_eq!(legacy.waveform_style, WaveformStyle::Smooth);
         let mut draft = Preferences {
-            language: Language::English,
+            language: crate::settings::Language::English,
             appearance: legacy,
             ..Preferences::default()
         };

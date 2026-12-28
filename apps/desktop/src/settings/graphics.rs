@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    fs,
+    cell::RefCell,
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -20,50 +22,276 @@ pub(super) enum Presentation {
     Immediate,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Rendering {
+    #[default]
+    Automatic,
+    HardwareAccelerated,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(super) struct Options {
+    rendering: Rendering,
+    pub(super) presentation: Presentation,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredOptions {
+    Current(Options),
+    Legacy(Presentation),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Mode {
+    #[default]
+    Saved,
+    Safe,
+    Recovered,
+    Interrupted,
+    Deferred,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct Startup {
     file: Option<PathBuf>,
-    saved: Presentation,
-    safe: bool,
+    saved: Options,
+    mode: Mode,
     invalid: bool,
+    pending: Option<Rc<Pending>>,
 }
+
+const RECOVERY_NOTICE: &str =
+    "Saved graphics settings failed to initialize. This run uses default graphics settings.";
+const INTERRUPTION_NOTICE: &str = "A previous startup with these graphics settings ended before its first frame was confirmed. This run uses default graphics settings.";
+const DEFERRED_NOTICE: &str =
+    "Graphics startup recovery is unavailable. This run uses default graphics settings.";
 
 impl Startup {
     pub(crate) fn load(root: Option<&Path>, safe: bool) -> Self {
-        let file = root.map(|root| root.join("graphics.json"));
         let mut startup = Self {
-            file,
-            safe,
+            file: root.map(|root| root.join("graphics.json")),
+            mode: if safe { Mode::Safe } else { Mode::Saved },
             ..Self::default()
         };
         if let Some(path) = &startup.file {
             match fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(saved) => startup.saved = saved,
+                    Ok(StoredOptions::Current(saved)) => startup.saved = saved,
+                    Ok(StoredOptions::Legacy(presentation)) => {
+                        startup.saved.presentation = presentation;
+                    }
                     Err(_) => startup.invalid = true,
                 },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => startup.invalid = true,
             }
+            // CGL reports an unavailable accelerated pixel format as an error. The
+            // pinned EGL/WGL paths can supply an empty iterator to eframe's config picker.
+            if !cfg!(target_os = "macos") && startup.saved.rendering != Rendering::Automatic {
+                startup.saved.rendering = Rendering::Automatic;
+                startup.invalid = true;
+            }
+            if !safe
+                && startup.saved != Options::default()
+                && startup.rejected() == Some(startup.saved)
+            {
+                startup.mode = Mode::Recovered;
+            }
         }
         startup
     }
 
-    pub(crate) fn vsync(&self) -> bool {
-        self.safe || self.saved == Presentation::Synchronized
+    fn effective(&self) -> Options {
+        match self.mode {
+            Mode::Saved => self.saved,
+            Mode::Safe | Mode::Recovered | Mode::Interrupted | Mode::Deferred => Options::default(),
+        }
     }
 
-    fn save(&self, presentation: Presentation) -> io::Result<()> {
+    pub(crate) fn configure(&self, options: &mut eframe::NativeOptions) {
+        let effective = self.effective();
+        options.renderer = eframe::Renderer::Glow;
+        options.vsync = effective.presentation == Presentation::Synchronized;
+        options.hardware_acceleration = match effective.rendering {
+            Rendering::Automatic => eframe::HardwareAcceleration::Preferred,
+            Rendering::HardwareAccelerated => eframe::HardwareAcceleration::Required,
+        };
+    }
+
+    pub(crate) fn launch(
+        mut self,
+        mut attempt: impl FnMut(Self, &mut bool) -> eframe::Result,
+    ) -> eframe::Result {
+        self.prepare_pending();
+        let mut app_started = false;
+        let result = attempt(self.clone(), &mut app_started);
+        let Some(pending) = self.pending.take() else {
+            return result;
+        };
+        if !pending.is_active() {
+            return result;
+        }
+        let Err(
+            error @ (eframe::Error::NoGlutinConfigs(..)
+            | eframe::Error::Glutin(_)
+            | eframe::Error::OpenGL(_)),
+        ) = result
+        else {
+            pending.complete();
+            return result;
+        };
+
+        eprintln!("Could not initialize the saved graphics settings: {error}");
+        if let Some(file) = self.failure_file() {
+            match write_options(&file, self.saved) {
+                Ok(()) => pending.complete(),
+                Err(error) => eprintln!("Could not save the graphics startup failure: {error}"),
+            }
+        }
+        drop(pending);
+        if app_started {
+            return Err(error);
+        }
+        self.mode = Mode::Recovered;
+        attempt(self, &mut app_started)
+    }
+
+    fn prepare_pending(&mut self) {
+        if self.effective() == Options::default() {
+            return;
+        }
+        let Some(root) = self.file.as_deref().and_then(Path::parent) else {
+            self.mode = Mode::Deferred;
+            return;
+        };
+        let result = Pending::lock(root).and_then(|lock| {
+            if self.rejected() == Some(self.saved) {
+                return Ok((Mode::Recovered, None));
+            }
+            let pending = Pending::begin(root, lock, self.saved)?;
+            let mode = if pending.is_some() {
+                Mode::Saved
+            } else {
+                Mode::Interrupted
+            };
+            Ok((mode, pending))
+        });
+        match result {
+            Ok((mode, pending)) => {
+                self.mode = mode;
+                self.pending = pending.map(Rc::new);
+            }
+            Err(error) => {
+                eprintln!("Could not track graphics startup: {error}");
+                self.mode = Mode::Deferred;
+            }
+        }
+    }
+
+    fn failure_file(&self) -> Option<PathBuf> {
+        self.file
+            .as_ref()
+            .map(|file| file.with_file_name("graphics-failed.json"))
+    }
+
+    fn rejected(&self) -> Option<Options> {
+        let bytes = fs::read(self.failure_file()?).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn save(&self, options: Options) -> io::Result<()> {
         let file = self.file.as_deref().ok_or(io::ErrorKind::NotFound)?;
-        let directory = file.parent().ok_or(io::ErrorKind::NotFound)?;
-        fs::create_dir_all(directory)?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut temp, &presentation)?;
-        temp.flush()?;
-        temp.as_file().sync_all()?;
-        temp.persist(file)?;
+        write_options(file, options)?;
+        let root = file.parent().ok_or(io::ErrorKind::NotFound)?;
+        let records = [
+            root.join(Pending::FILE_NAME),
+            file.with_file_name("graphics-failed.json"),
+        ];
+        if records.iter().any(|record| record.exists())
+            && let Ok(_lock) = Pending::lock(root)
+        {
+            for record in records {
+                if Pending::read(&record).ok().flatten() == Some(options)
+                    && let Err(error) = fs::remove_file(record)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(error);
+                }
+            }
+        }
         Ok(())
     }
+}
+
+struct Pending {
+    lock: RefCell<Option<File>>,
+    path: PathBuf,
+}
+
+impl Pending {
+    const FILE_NAME: &str = "graphics-start.pending";
+
+    fn lock(root: &Path) -> io::Result<File> {
+        fs::create_dir_all(root)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("graphics-start.lock"))?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+
+    fn begin(root: &Path, lock: File, options: Options) -> io::Result<Option<Self>> {
+        let path = root.join(Self::FILE_NAME);
+        if Self::read(&path)? == Some(options) {
+            return Ok(None);
+        }
+        write_options(&path, options)?;
+        Ok(Some(Self {
+            lock: RefCell::new(Some(lock)),
+            path,
+        }))
+    }
+
+    fn read(path: &Path) -> io::Result<Option<Options>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.lock.borrow().is_some()
+    }
+
+    fn complete(&self) {
+        let mut lock = self.lock.borrow_mut();
+        if lock.is_some() {
+            if let Err(error) = fs::remove_file(&self.path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("Could not clear the graphics startup marker: {error}");
+            }
+            lock.take();
+        }
+    }
+}
+
+fn write_options(file: &Path, options: Options) -> io::Result<()> {
+    let directory = file.parent().ok_or(io::ErrorKind::NotFound)?;
+    fs::create_dir_all(directory)?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut temp, &options)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(file)?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -85,7 +313,7 @@ impl Graphics {
         &mut self,
         startup: Startup,
         creation: &eframe::CreationContext<'_>,
-    ) -> Presentation {
+    ) -> Options {
         use glow::HasContext as _;
 
         self.driver = creation.gl.as_ref().map(|gl| {
@@ -107,8 +335,43 @@ impl Graphics {
         self.startup.invalid
     }
 
-    pub(super) fn save(&mut self, presentation: Presentation) -> io::Result<()> {
-        self.startup.save(presentation)?;
+    pub(super) fn recovery_notice(&self) -> Option<&'static str> {
+        match self.startup.mode {
+            Mode::Recovered => Some(RECOVERY_NOTICE),
+            Mode::Interrupted => Some(INTERRUPTION_NOTICE),
+            Mode::Deferred => Some(DEFERRED_NOTICE),
+            Mode::Saved | Mode::Safe => None,
+        }
+    }
+
+    pub(super) fn observe_startup_frame(
+        &mut self,
+        ctx: &egui::Context,
+        previous_frame: Option<f32>,
+    ) {
+        if let Some(pending) = &self.startup.pending {
+            if previous_frame.is_some() {
+                pending.complete();
+                self.startup.pending = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub(super) fn can_restart(&self, options: Options) -> bool {
+        if self.startup.mode == Mode::Safe {
+            return self.startup.file.is_some();
+        }
+        self.startup.file.is_some()
+            && self.startup.mode != Mode::Deferred
+            && options != self.startup.effective()
+            && !(matches!(self.startup.mode, Mode::Recovered | Mode::Interrupted)
+                && options == self.startup.saved)
+    }
+
+    pub(super) fn save(&mut self, options: Options) -> io::Result<()> {
+        self.startup.save(options)?;
         self.startup.invalid = false;
         Ok(())
     }
@@ -117,43 +380,73 @@ impl Graphics {
         &self,
         ui: &mut egui::Ui,
         language: Language,
-        presentation: &mut Presentation,
+        options: &mut Options,
         show_fps: &mut bool,
     ) {
         let tr = |text: &'static str| language.text(text);
         ui.strong(tr("In use"));
         if let Some(driver) = &self.driver {
             ui.label(format!("{} · {}", driver.renderer, driver.vendor));
-            ui.label(format!("OpenGL · {}", driver.version));
+            ui.label(&driver.version);
         } else {
             ui.label(tr("Renderer details unavailable"));
         }
-        ui.small(tr(
-            "This build uses OpenGL. CPU and GPU selection is unavailable.",
-        ));
-        if self.startup.safe {
+        if self.startup.mode == Mode::Safe {
             ui.small(tr(
-                "Safe graphics startup requested the default presentation.",
+                "Safe graphics startup uses default settings for this launch.",
             ));
+        } else if let Some(notice) = self.recovery_notice() {
+            ui.label(tr(notice));
+            ui.small(tr(
+                "Choose new graphics settings and apply them before restarting.",
+            ));
+            if ui.button(tr("Use default graphics settings")).clicked() {
+                *options = Options::default();
+            }
         } else if self.startup.invalid {
             ui.small(tr(
-                "Graphics preferences could not be read. This run uses the default presentation.",
+                "Some graphics preferences could not be read. Defaults apply to those options.",
             ));
         }
         ui.separator();
-        ui.strong(tr("Frame presentation"));
-        ui.label(tr(if self.startup.vsync() {
-            "This run requests vertical sync."
+        ui.strong(tr("Rendering"));
+        if cfg!(target_os = "macos") {
+            ui.add_enabled_ui(self.startup.file.is_some(), |ui| {
+                ui.radio_value(
+                    &mut options.rendering,
+                    Rendering::Automatic,
+                    tr("Automatic OpenGL"),
+                );
+                ui.radio_value(
+                    &mut options.rendering,
+                    Rendering::HardwareAccelerated,
+                    tr("Require hardware-accelerated OpenGL"),
+                );
+            });
         } else {
-            "This run requests immediate presentation."
-        }));
+            ui.label(tr("Automatic OpenGL"));
+        }
+        ui.small(tr("This build uses OpenGL with system-selected drivers."));
+        ui.separator();
+        ui.strong(tr("Frame presentation"));
+        ui.label(tr(
+            if self.startup.effective().presentation == Presentation::Synchronized {
+                "This run requests vertical sync."
+            } else {
+                "This run requests immediate presentation."
+            },
+        ));
         ui.add_enabled_ui(self.startup.file.is_some(), |ui| {
             ui.radio_value(
-                presentation,
+                &mut options.presentation,
                 Presentation::Synchronized,
                 tr("Vertical sync (default)"),
             );
-            ui.radio_value(presentation, Presentation::Immediate, tr("Immediate"));
+            ui.radio_value(
+                &mut options.presentation,
+                Presentation::Immediate,
+                tr("Immediate"),
+            );
         });
         ui.small(tr(
             "Applies after restarting. The display driver controls swap timing.",
@@ -201,23 +494,291 @@ mod tests {
     use super::*;
     use crate::settings::{Preferences, Settings, tests::Store};
 
+    fn native(startup: &Startup) -> eframe::NativeOptions {
+        let mut options = eframe::NativeOptions::default();
+        startup.configure(&mut options);
+        options
+    }
+
+    fn rejected_open_gl() -> eframe::Error {
+        eframe::Error::OpenGL("synthetic renderer failure".to_owned().into())
+    }
+
     #[test]
     fn f2119_standard_and_safe_startup_use_vsync() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
-        let normal = Startup::load(Some(path), false);
-        assert!(normal.vsync());
-        assert!(Startup::load(None, false).vsync());
+        let file = path.join("graphics.json");
+        assert!(native(&Startup::load(Some(path), false)).vsync);
+        assert!(native(&Startup::load(None, false)).vsync);
 
-        normal.save(Presentation::Immediate).unwrap();
-        assert!(!Startup::load(Some(path), false).vsync());
-        assert!(Startup::load(Some(path), true).vsync());
-        assert!(!Startup::load(Some(path), false).vsync());
+        fs::write(&file, br#""immediate""#).unwrap();
+        let normal = native(&Startup::load(Some(path), false));
+        assert!(!normal.vsync);
+        assert_eq!(normal.renderer, eframe::Renderer::Glow);
+        assert_eq!(
+            normal.hardware_acceleration,
+            eframe::HardwareAcceleration::Preferred
+        );
+        assert!(native(&Startup::load(Some(path), true)).vsync);
+        assert!(!native(&Startup::load(Some(path), false)).vsync);
+        assert_eq!(fs::read(&file).unwrap(), br#""immediate""#);
 
-        fs::write(path.join("graphics.json"), b"\"unavailable_mode\"").unwrap();
+        fs::write(&file, br#""unavailable_mode""#).unwrap();
         let invalid = Startup::load(Some(path), false);
-        assert!(invalid.vsync());
+        assert!(native(&invalid).vsync);
         assert!(invalid.invalid);
+    }
+
+    #[test]
+    fn f2119_explicit_hardware_request_preserves_presentation() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("graphics.json");
+        fs::write(
+            &file,
+            br#"{"rendering":"hardware_accelerated","presentation":"immediate"}"#,
+        )
+        .unwrap();
+        let startup = Startup::load(Some(root.path()), false);
+        let expected = if cfg!(target_os = "macos") {
+            eframe::HardwareAcceleration::Required
+        } else {
+            eframe::HardwareAcceleration::Preferred
+        };
+        assert_eq!(native(&startup).hardware_acceleration, expected);
+        assert!(!native(&startup).vsync);
+        let safe = native(&Startup::load(Some(root.path()), true));
+        assert_eq!(
+            safe.hardware_acceleration,
+            eframe::HardwareAcceleration::Preferred
+        );
+        assert!(safe.vsync);
+    }
+
+    #[test]
+    fn f2119_renderer_failure_retries_defaults_without_changing_saved_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("graphics.json");
+        fs::write(&file, br#""immediate""#).unwrap();
+        let mut presentations = Vec::new();
+        Startup::load(Some(root.path()), false)
+            .launch(|attempt, app_started| {
+                presentations.push(native(&attempt).vsync);
+                if native(&attempt).vsync {
+                    *app_started = true;
+                    Ok(())
+                } else {
+                    Err(rejected_open_gl())
+                }
+            })
+            .unwrap();
+        assert_eq!(presentations, [false, true]);
+        assert_eq!(fs::read(&file).unwrap(), br#""immediate""#);
+        assert!(native(&Startup::load(Some(root.path()), false)).vsync);
+
+        assert!(!root.path().join("graphics-start.pending").exists());
+        let receipt = root.path().join("graphics-failed.json");
+        let recorded_failure = fs::read(&receipt).unwrap();
+        let mut attempts = 0;
+        assert!(
+            Startup::load(Some(root.path()), true)
+                .launch(|attempt, _| {
+                    attempts += 1;
+                    assert!(native(&attempt).vsync);
+                    Err(rejected_open_gl())
+                })
+                .is_err()
+        );
+        assert_eq!(attempts, 1);
+        assert_eq!(fs::read(&receipt).unwrap(), recorded_failure);
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        let mut settings = Settings::default();
+        settings.graphics.startup = Startup::load(Some(root.path()), false);
+        settings.current.graphics_options = settings.graphics.startup.saved;
+        settings.open_graphics();
+        let view = settings_frame(&ctx, &mut settings, vec![]);
+        assert!(
+            settings_nodes(&view).any(|(_, node)| {
+                node.value().or_else(|| node.label()) == Some(RECOVERY_NOTICE)
+            })
+        );
+        let draft = settings_click(&ctx, &mut settings, &view, "Use default graphics settings");
+        assert_eq!(fs::read(&file).unwrap(), br#""immediate""#);
+        settings_click(&ctx, &mut settings, &draft, "Apply");
+        let next = Startup::load(Some(root.path()), false);
+        assert!(native(&next).vsync);
+        assert_eq!(next.saved, Options::default());
+        assert_eq!(next.mode, Mode::Saved);
+    }
+
+    #[test]
+    fn f2119_app_errors_and_completed_runs_do_not_reject_graphics_settings() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("graphics.json"), br#""immediate""#).unwrap();
+        for (started, drew, result) in [
+            (false, false, Ok(())),
+            (
+                true,
+                false,
+                Err(eframe::Error::AppCreation(
+                    io::Error::other("synthetic app error").into(),
+                )),
+            ),
+            (true, true, Err(rejected_open_gl())),
+        ] {
+            let mut result = Some(result);
+            let mut calls = 0;
+            let _ = Startup::load(Some(root.path()), false).launch(|attempt, app_started| {
+                calls += 1;
+                assert!(!native(&attempt).vsync);
+                *app_started = started;
+                if drew {
+                    let mut graphics = Graphics {
+                        startup: attempt,
+                        ..Graphics::default()
+                    };
+                    graphics.observe_startup_frame(&Context::default(), Some(0.01));
+                }
+                result.take().unwrap()
+            });
+            assert_eq!(calls, 1);
+            assert!(!root.path().join("graphics-failed.json").exists());
+            assert!(!root.path().join(Pending::FILE_NAME).exists());
+            assert!(!native(&Startup::load(Some(root.path()), false)).vsync);
+        }
+    }
+
+    #[test]
+    fn f2119_pending_startup_clears_only_after_swap_timing() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let marker = path.join("graphics-start.pending");
+        fs::write(path.join("graphics.json"), br#""immediate""#).unwrap();
+
+        Startup::load(Some(path), false)
+            .launch(|attempt, started| {
+                *started = true;
+                assert!(!native(&attempt).vsync);
+                let active_marker = fs::read(&marker).unwrap();
+                let mut graphics = Graphics {
+                    startup: attempt,
+                    ..Graphics::default()
+                };
+                let ctx = Context::default();
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    graphics.observe_startup_frame(ctx, None)
+                });
+                assert_eq!(fs::read(&marker).unwrap(), active_marker);
+
+                Startup::load(Some(path), false).launch(|parallel, _| {
+                    assert_eq!(parallel.mode, Mode::Deferred);
+                    assert!(native(&parallel).vsync);
+                    Ok(())
+                })?;
+                assert_eq!(fs::read(&marker).unwrap(), active_marker);
+                let parallel_settings = Startup::load(Some(path), true);
+                parallel_settings.save(Options::default()).unwrap();
+                let saved_choice = Options {
+                    presentation: Presentation::Immediate,
+                    ..Options::default()
+                };
+                parallel_settings.save(saved_choice).unwrap();
+                assert_eq!(fs::read(&marker).unwrap(), active_marker);
+
+                graphics.observe_startup_frame(&ctx, Some(0.01));
+                assert!(!marker.exists());
+                Ok(())
+            })
+            .unwrap();
+
+        Startup::load(Some(path), false)
+            .launch(|attempt, _| {
+                assert!(!native(&attempt).vsync);
+                assert!(marker.exists());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn f2119_interrupted_trial_recovers_exact_options_without_claiming_a_graphics_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let config = path.join("graphics.json");
+        let marker = path.join("graphics-start.pending");
+        let saved = Options {
+            presentation: Presentation::Immediate,
+            ..Options::default()
+        };
+        fs::write(&config, br#""immediate""#).unwrap();
+        let lock = Pending::lock(path).unwrap();
+        drop(Pending::begin(path, lock, saved).unwrap().unwrap());
+        let interrupted = fs::read(&marker).unwrap();
+
+        for safe in [true, false] {
+            Startup::load(Some(path), safe)
+                .launch(|attempt, _| {
+                    assert!(native(&attempt).vsync);
+                    let graphics = Graphics {
+                        startup: attempt,
+                        ..Graphics::default()
+                    };
+                    assert_eq!(
+                        graphics.recovery_notice(),
+                        (!safe).then_some(INTERRUPTION_NOTICE)
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), interrupted);
+            assert_eq!(fs::read(&config).unwrap(), br#""immediate""#);
+            assert!(!path.join("graphics-failed.json").exists());
+        }
+
+        let startup = Startup::load(Some(path), false);
+        startup.save(Options::default()).unwrap();
+        Startup::load(Some(path), false)
+            .launch(|attempt, _| {
+                assert_eq!(attempt.mode, Mode::Saved);
+                assert!(native(&attempt).vsync);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), interrupted);
+
+        startup.save(saved).unwrap();
+        assert!(!marker.exists());
+        Startup::load(Some(path), false)
+            .launch(|attempt, _| {
+                assert!(!native(&attempt).vsync);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn f2119_graphics_error_after_app_creation_before_swap_is_not_retried_in_process() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        fs::write(path.join("graphics.json"), br#""immediate""#).unwrap();
+        let mut attempts = 0;
+
+        assert!(
+            Startup::load(Some(path), false)
+                .launch(|_, app_started| {
+                    attempts += 1;
+                    *app_started = true;
+                    Err(rejected_open_gl())
+                })
+                .is_err()
+        );
+        assert_eq!(attempts, 1);
+        assert_eq!(Startup::load(Some(path), false).mode, Mode::Recovered);
+        assert!(!path.join("graphics-start.pending").exists());
     }
 
     fn settings_frame(ctx: &Context, settings: &mut Settings, events: Vec<Event>) -> FullOutput {
@@ -283,7 +844,7 @@ mod tests {
             assert_eq!(settings.graphics.needs_repair(), action == "Cancel");
             let saved = Startup::load(Some(root.path()), false);
             assert_eq!(saved.invalid, action == "Cancel");
-            assert!(saved.vsync());
+            assert!(native(&saved).vsync);
         }
     }
 
@@ -319,24 +880,69 @@ mod tests {
         let draft = settings_click(&ctx, &mut settings, &opt_in, "Show desktop frame rate");
         assert!(settings.preview().show_graphics_fps);
         assert_eq!(
-            settings.preview().graphics_presentation,
+            settings.preview().graphics_options.presentation,
             Presentation::Immediate
         );
         settings_click(&ctx, &mut settings, &draft, "Cancel");
-        assert!(Startup::load(Some(root.path()), false).vsync());
+        assert!(native(&Startup::load(Some(root.path()), false)).vsync);
         assert_eq!(settings.graphics_fps_label(), None);
 
         settings.open_graphics();
         let graphics = settings_frame(&ctx, &mut settings, vec![]);
+        let graphics =
+            if cfg!(target_os = "macos") {
+                settings_click(
+                    &ctx,
+                    &mut settings,
+                    &graphics,
+                    "Require hardware-accelerated OpenGL",
+                )
+            } else {
+                assert!(!settings_nodes(&graphics).any(|(_, node)| {
+                    node.label() == Some("Require hardware-accelerated OpenGL")
+                }));
+                graphics
+            };
         let opt_in = settings_click(&ctx, &mut settings, &graphics, "Immediate");
         let draft = settings_click(&ctx, &mut settings, &opt_in, "Show desktop frame rate");
-        settings_click(&ctx, &mut settings, &draft, "Apply");
+        settings_click(&ctx, &mut settings, &draft, "Apply and restart");
         assert!(!settings.is_open());
+        assert_eq!(
+            settings.take_settings_restart(),
+            Some(crate::settings::Restart::Graphics)
+        );
         assert!(settings.graphics_fps_label().is_some());
-        assert!(settings.graphics.startup.vsync());
-        assert!(!Startup::load(Some(root.path()), false).vsync());
+        assert!(native(&settings.graphics.startup).vsync);
+        let next = native(&Startup::load(Some(root.path()), false));
+        assert!(!next.vsync);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            next.hardware_acceleration,
+            eframe::HardwareAcceleration::Required
+        );
         eframe::set_value(&mut storage, "preferences", &settings.current);
         assert!(Preferences::load(Some(&storage)).show_graphics_fps);
+    }
+
+    #[test]
+    fn f2119_safe_graphics_can_apply_and_request_a_normal_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        let mut settings = Settings::default();
+        settings.graphics.startup = Startup::load(Some(root.path()), true);
+        settings.open_graphics();
+
+        let view = settings_frame(&ctx, &mut settings, vec![]);
+        let draft = settings_click(&ctx, &mut settings, &view, "Immediate");
+        settings_click(&ctx, &mut settings, &draft, "Apply and restart");
+        assert_eq!(
+            settings.take_settings_restart(),
+            Some(crate::settings::Restart::Graphics)
+        );
+        assert!(native(&settings.graphics.startup).vsync);
+        assert!(!native(&Startup::load(Some(root.path()), false)).vsync);
     }
 
     #[test]

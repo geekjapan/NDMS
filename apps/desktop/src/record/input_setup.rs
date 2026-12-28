@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, Ui};
-use ndms_io::DeviceInventory;
+use ndms_io::AudioDeviceInfo;
 
 use super::{RecordingAction, RecordingState};
 use crate::Action;
@@ -117,12 +117,12 @@ impl Device<'_> {
 }
 
 pub(super) fn devices<'a>(
-    inventory: Option<&'a DeviceInventory>,
+    inventory: Option<&'a [AudioDeviceInfo]>,
     asio: Option<AsioInput<'a>>,
 ) -> impl Iterator<Item = Device<'a>> + Clone {
     inventory
         .into_iter()
-        .flat_map(|inventory| &inventory.audio)
+        .flatten()
         .filter_map(|device| {
             let channels = device.input_channels.filter(|&channels| channels != 0)?;
             Some(Device {
@@ -182,7 +182,7 @@ impl RecordingState {
     ) -> Option<InputLayout<'a>> {
         let selected = self.settings.audio_device.as_deref()?;
         let mut matches =
-            devices(self.devices.as_ref(), asio).filter(|device| device.id == selected);
+            devices(self.devices.as_deref(), asio).filter(|device| device.id == selected);
         let device = matches.next()?;
         if matches.next().is_some() {
             return None;
@@ -202,7 +202,7 @@ impl RecordingState {
         draft: &mut Preferences,
         actions: &mut Vec<Action>,
     ) {
-        let lang = draft.language;
+        let lang = draft.ui_language();
         let tr = |message| lang.text(message);
         if self.busy() {
             ui.label(tr("Finish recording before changing input setup."));
@@ -211,7 +211,7 @@ impl RecordingState {
         ui.horizontal_wrapped(|ui| {
             device_picker(
                 ui,
-                devices(self.devices.as_ref(), asio),
+                devices(self.devices.as_deref(), asio),
                 &mut self.settings.audio_device,
                 lang,
             );
@@ -219,7 +219,7 @@ impl RecordingState {
                 actions.push(Action::Recording(RecordingAction::Refresh));
             }
         });
-        let Some(device) = devices(self.devices.as_ref(), asio)
+        let Some(device) = devices(self.devices.as_deref(), asio)
             .find(|device| Some(device.id) == self.settings.audio_device.as_deref())
         else {
             ui.label(tr(

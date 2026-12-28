@@ -45,6 +45,7 @@ pub(super) fn cv_control_region(
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Parameter {
     pub(super) index: usize,
     name: Cow<'static, str>,
@@ -56,6 +57,7 @@ pub(super) struct Parameter {
     snapshot: bool,
 }
 
+#[derive(Clone)]
 enum Control {
     Number { integral: bool },
     Toggle,
@@ -228,6 +230,10 @@ pub(super) fn instrument_control(
     chain: Chain<'_>,
     index: usize,
 ) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
+        return;
+    }
+    cv_control(ui, response, index);
     let Some(kind) = builtin_kind(DeviceKind::Instrument, card.value) else {
         return;
     };
@@ -267,6 +273,9 @@ pub(super) fn show_control_automation(
     index: usize,
     default: f64,
 ) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
+        return;
+    }
     let kind = match card.stage {
         DeviceKind::Audio => 2,
         DeviceKind::Midi => 4,

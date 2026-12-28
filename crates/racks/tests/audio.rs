@@ -414,3 +414,39 @@ const ARCHIVED_CHECKPOINTS: [[f32; 2]; 8] = [
     [0.08909595, 0.08552086],
     [0.1157923, 0.09938244],
 ];
+
+#[test]
+fn hosted_macro_survives_preset_and_remains_dry_without_a_host() {
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: "vst2:0000002A".into(),
+            payload: Payload::Bytes(vec![123]),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    state.mappings.push(MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: 0,
+        parameter: 1,
+        min: 1.0,
+        max: 0.0,
+        curve: 1,
+    });
+
+    assert!(state.apply_macro_with_changes(0, 0.5).unwrap());
+    let encoded = state.encode().unwrap();
+    let restored = RackState::decode(RackKind::Audio, &encoded).unwrap();
+    assert_eq!(restored.macro_values[0], 0.5);
+    assert_eq!(
+        restored.chains[0].effects[0].payload.bytes(),
+        Some(&[123][..])
+    );
+    assert!(!restored.chains[0].effects[0].bypassed);
+    let mut dry = AudioRack::prepare(&restored, SPEC).unwrap();
+    assert_eq!(render_one(&mut dry, [0.5, -0.25]), [0.5, -0.25]);
+    dry.set_parameter(0, 1.0);
+    assert_eq!(render_one(&mut dry, [0.5, -0.25]), [0.5, -0.25]);
+}

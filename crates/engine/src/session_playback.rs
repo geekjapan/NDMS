@@ -35,6 +35,7 @@ pub struct SessionTransition {
 pub trait SessionObserver {
     fn transition(&mut self, change: SessionTransition);
     fn tempo(&mut self, frame: u64, beat: f64, bpm: f64);
+    fn wrapped(&mut self, _end: u64, _landing: u64) {}
 }
 
 impl<F: FnMut(SessionTransition)> SessionObserver for F {
@@ -558,21 +559,23 @@ impl Renderer {
         if self.sample_rate != previous.sample_rate || self.tracks.len() != previous.tracks.len() {
             return false;
         }
+        if !self.effects.can_attach_hosted_from(&previous.effects) {
+            return false;
+        }
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
-        if !self.effects.can_attach_hosted_from(&previous.effects)
-            || !self
-                .tracks
-                .iter()
-                .zip(&previous.tracks)
-                .all(|(next, old)| match (next, old) {
-                    (TrackSource::Instrument(next), TrackSource::Instrument(old)) => {
-                        next.instrument.can_attach_hosted_from(&old.instrument)
-                    }
-                    _ => std::mem::discriminant(next) == std::mem::discriminant(old),
-                })
+        if !self
+            .tracks
+            .iter()
+            .zip(&previous.tracks)
+            .all(|(next, old)| match (next, old) {
+                (TrackSource::Instrument(next), TrackSource::Instrument(old)) => {
+                    next.instrument.can_attach_hosted_from(&old.instrument)
+                }
+                _ => std::mem::discriminant(next) == std::mem::discriminant(old),
+            })
         {
             return false;
         }
@@ -586,7 +589,7 @@ impl Renderer {
         }
     }
 
-    /// Continue a same-stamp graph that only adds freshly prepared hosted workers.
+    /// Continue a same-stamp graph that adds prepared hosted workers or approved audio effects.
     pub fn continue_hosted_attach_from(&mut self, previous: &mut Self, playing: bool) -> bool {
         if !self.can_continue_hosted_attach_from(previous, None) {
             return false;
@@ -601,7 +604,13 @@ impl Renderer {
         }
         self.continue_playhead_from(previous);
         self.continue_live_preview(previous);
+        if playing {
+            self.effects.fade_in_custom_approvals(&previous.effects);
+        }
         self.continue_gate_audio(previous);
+        self.effects
+            .midi_keys
+            .continue_matching_layout(&mut previous.effects.midi_keys);
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))

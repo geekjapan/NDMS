@@ -322,7 +322,9 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
     assert_eq!(renderer.main_latency(), CALLBACK + INTRINSIC);
 
     let mut rendered = [[0.0; 2]; 2 * CALLBACK];
+    let began = renderer.begin_device_hybrid_callback().unwrap();
     renderer.process(&mut rendered[..CALLBACK]);
+    renderer.finish_device_hybrid_callback(CALLBACK, began);
     let stats = observer.stats(true);
     assert_eq!(stats.anticipative_tracks, 2);
     assert_eq!(stats.live_tracks, 1);
@@ -346,7 +348,9 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
     renderer
         .wait_for_pending_hosted_insert_wet(Instant::now() + TIMEOUT)
         .unwrap();
+    let began = renderer.begin_device_hybrid_callback().unwrap();
     renderer.process(&mut rendered[CALLBACK..]);
+    renderer.finish_device_hybrid_callback(CALLBACK, began);
 
     let telemetry = renderer.hosted_telemetry();
     assert_eq!(telemetry.inserts, 2);

@@ -9,8 +9,9 @@ use serde::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fmt,
-    fs::File,
+    fs::{File, Metadata},
     io::Read,
     path::Path,
     sync::Arc,
@@ -63,8 +64,16 @@ impl Translation {
         }
     }
 
+    pub(super) fn builtin_language(&self) -> Language {
+        self.builtin
+    }
+
     pub(crate) fn uses_japanese(&self) -> bool {
         self.pack.is_none() && self.builtin == Language::Japanese
+    }
+
+    pub(super) fn unused_label_count(&self) -> usize {
+        self.pack.as_ref().map_or(0, |pack| pack.0.problems.len())
     }
 
     pub(crate) fn manual_folder(&self) -> &'static str {
@@ -91,6 +100,71 @@ impl Packs {
                 .and_then(|code| self.installed.get(code))
                 .cloned(),
         }
+    }
+
+    pub(super) fn startup_override(
+        &self,
+        value: Option<&OsStr>,
+        working_dir: &Path,
+    ) -> (Option<Translation>, Option<&'static str>) {
+        let Some(value) = value else {
+            return (None, None);
+        };
+        let text = value.to_string_lossy();
+        if text.trim().is_empty() {
+            return (None, None);
+        }
+        if text.contains("://") || text.starts_with("//") || text.starts_with(r"\\") {
+            return (
+                None,
+                Some("Use an installed language code or a local translation file."),
+            );
+        }
+
+        let code = text.trim().to_ascii_lowercase();
+        let installed = match code.as_str() {
+            "en" => Some(Translation::default()),
+            "ja" => Some(Translation {
+                builtin: Language::Japanese,
+                ..Translation::default()
+            }),
+            code => self.installed.get(code).cloned().map(|pack| Translation {
+                pack: Some(pack),
+                ..Translation::default()
+            }),
+        };
+        if let Some(translation) = installed {
+            return (Some(translation), None);
+        }
+
+        let path = Path::new(value);
+        let explicit_path = path.has_root()
+            || path.components().count() > 1
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let path = working_dir.join(path);
+        if explicit_path
+            || path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+        {
+            return match Pack::read_startup(&path) {
+                Ok(pack) => (
+                    Some(Translation {
+                        pack: Some(pack),
+                        ..Translation::default()
+                    }),
+                    None,
+                ),
+                Err(_) => (None, Some("Could not read a valid local translation file.")),
+            };
+        }
+
+        (
+            Some(Translation::default()),
+            Some("The requested language is unavailable. Using English."),
+        )
     }
 
     pub(super) fn normalize(&mut self) {
@@ -126,12 +200,12 @@ impl Packs {
         ui: &mut egui::Ui,
         builtin: &mut Language,
         committed: (&Packs, Language),
+        translation: &Translation,
         error: &mut Option<String>,
     ) {
-        let translation = self.translation(*builtin);
         let tr = |label: &'static str| translation.text(label);
         let label = ui.label(tr("Language"));
-        let selected = match &translation.pack {
+        let selected = match self.translation(*builtin).pack {
             Some(pack) => format!("{} ({})", pack.0.name, pack.0.code),
             None => match builtin {
                 Language::English => "English".to_owned(),
@@ -296,16 +370,54 @@ fn valid_key(key: &str) -> bool {
 
 impl Pack {
     fn read(path: &Path) -> Result<Self, String> {
-        let metadata = path.symlink_metadata().map_err(|error| error.to_string())?;
+        Self::check_file(path.symlink_metadata().map_err(|error| error.to_string())?)?;
+        Self::read_file(File::open(path).map_err(|error| error.to_string())?)
+    }
+
+    fn read_startup(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, open};
+
+            Self::check_file(path.symlink_metadata().map_err(|error| error.to_string())?)?;
+            open(
+                path,
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY
+                    | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(File::from)
+            .map_err(|error| error.to_string())?
+        };
+        #[cfg(windows)]
+        let file = std::path::absolute(path)
+            .and_then(|path| ndms_project::windows_files::open_source(&path))
+            .map(|(file, _)| file)
+            .map_err(|error| error.to_string())?;
+        #[cfg(not(any(unix, windows)))]
+        let file = File::open(path).map_err(|error| error.to_string())?;
+
+        Self::read_file(file)
+    }
+
+    fn check_file(metadata: Metadata) -> Result<(), String> {
         if !metadata.is_file() {
             return Err("Choose a regular JSON file.".into());
         }
         if metadata.len() > MAX_FILE_BYTES {
             return Err("Translation files must be at most 2 MiB.".into());
         }
+        Ok(())
+    }
+
+    fn read_file(file: File) -> Result<Self, String> {
+        Self::check_file(file.metadata().map_err(|error| error.to_string())?)?;
         let mut data = Vec::new();
-        File::open(path)
-            .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut data))
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut data)
             .map_err(|error| error.to_string())?;
         Self::parse(&data)
     }

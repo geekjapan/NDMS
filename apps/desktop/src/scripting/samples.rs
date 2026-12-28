@@ -47,7 +47,7 @@ pub(super) fn choose(
         *selection = None;
         return;
     };
-    egui::ComboBox::from_label("Sampler / Grain · next run only")
+    egui::ComboBox::from_label("Sample assignment · next run only")
         .selected_text(
             selection
                 .as_ref()
@@ -90,6 +90,6 @@ pub(super) fn choose(
             }
         });
     if selection.is_some() {
-        ui.small("The next run can add or replace samples on Sampler and Grain tracks. The script receives no audio bytes or file paths.");
+        ui.small("The next run can place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler or a Rhythm voice. The script receives no audio bytes or file paths.");
     }
 }

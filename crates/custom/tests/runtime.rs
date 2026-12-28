@@ -618,3 +618,69 @@ fn rejects_corrupt_bytecode_and_aggregate_cost_without_panicking() {
         Err(Error::Limit("events per block"))
     );
 }
+
+#[test]
+fn approved_audio_fades_from_dry_over_ten_milliseconds_without_heap_activity() {
+    let bytes = ndms_custom::compiler::compile(
+        "export default device({ process(l, r) { return [2 * l, 0.5 * r]; } });",
+    )
+    .unwrap();
+    let approval = Approval::for_reviewed_digest(ProgramDigest::of(&bytes));
+    let program = Program::load(&bytes, Some(approval.clone())).unwrap();
+    let input = [0.25, -0.5];
+    for (rate, fade_frames) in [(44_100, 441), (48_000, 480)] {
+        let mut runtime = program.prepare(rate, BLOCK).unwrap();
+        runtime.fade_in_after_approval();
+        for start in (0..fade_frames + BLOCK).step_by(BLOCK) {
+            let mut frames = [input; BLOCK];
+            realtime(|| runtime.process_audio(&mut frames, None, context(start))).unwrap();
+            for (offset, [left, right]) in frames.into_iter().enumerate() {
+                let mix = (start + offset).min(fade_frames) as f32 / fade_frames as f32;
+                assert!((left - (0.25 + mix * 0.25)).abs() < 1e-7);
+                assert!((right - (-0.5 + mix * 0.25)).abs() < 1e-7);
+            }
+        }
+    }
+
+    let mut fading = program.prepare(RATE, BLOCK).unwrap();
+    fading.fade_in_after_approval();
+    let mut frames = [input; BLOCK];
+    realtime(|| fading.process_audio(&mut frames, None, context(0))).unwrap();
+    assert_ne!(frames[BLOCK - 1], input);
+    approval.revoke();
+    frames.fill(input);
+    assert_eq!(
+        realtime(|| fading.process_audio(&mut frames, None, context(BLOCK))),
+        Err(Error::Unapproved)
+    );
+    assert_eq!(frames, [input; BLOCK]);
+}
+
+#[test]
+fn newly_approved_audio_fault_preserves_the_entire_dry_block() {
+    let program = load(
+        &ndms_custom::compiler::compile(
+            "export default device({ process(l, r) {
+                if (l > 2) { return [l * 1e38, r]; }
+                return [l * 2, r];
+            } });",
+        )
+        .unwrap(),
+    );
+    let mut runtime = program.prepare(RATE, BLOCK).unwrap();
+    runtime.fade_in_after_approval();
+    let mut input = [[0.25, -0.25]; BLOCK];
+    input[32][0] = 4.0;
+    let mut frames = input;
+    assert_eq!(
+        realtime(|| runtime.process_audio(&mut frames, None, context(0))),
+        Err(Error::Fault("non-finite DSP output"))
+    );
+    assert_eq!(frames, input);
+    frames.fill([0.25, -0.25]);
+    assert_eq!(
+        realtime(|| runtime.process_audio(&mut frames, None, context(BLOCK))),
+        Err(Error::Fault("instance stopped after a fault"))
+    );
+    assert_eq!(frames, [[0.25, -0.25]; BLOCK]);
+}

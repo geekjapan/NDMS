@@ -2,6 +2,8 @@
 // Session performance span behavior follows Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::ops::Range;
+
 use serde_json::{Value, json};
 
 use crate::RecordingError;
@@ -15,6 +17,68 @@ pub struct SessionSpan {
     pub end_beat: f64,
     pub phase: f64,
     pub gain: f32,
+}
+
+/// An exact transport-loop boundary on the uninterrupted Session recording clock.
+#[derive(Clone, Copy)]
+pub struct SessionWrap {
+    pub frame: u64,
+    pub landing: u64,
+}
+
+impl SessionWrap {
+    /// Project the heard parts of a slot onto the transport and carry its local phase across seams.
+    pub fn spans(
+        wraps: &[Self],
+        frames: Range<u64>,
+        retained: Range<u64>,
+        capture: Option<ndms_midi::SlotCapture>,
+        beat: impl Fn(u64) -> f64,
+    ) -> impl Iterator<Item = SessionSpan> {
+        Self::captured_spans(wraps, frames, retained, capture, beat).map(|(span, _)| span)
+    }
+
+    pub(crate) fn captured_spans(
+        wraps: &[Self],
+        frames: Range<u64>,
+        retained: Range<u64>,
+        capture: Option<ndms_midi::SlotCapture>,
+        beat: impl Fn(u64) -> f64,
+    ) -> impl Iterator<Item = (SessionSpan, Range<u64>)> {
+        let mut frame = frames.start;
+        let end = frames.end.min(retained.end);
+        let mut phase = capture.map_or(0.0, |capture| capture.phase());
+        let gain = capture.map_or(1.0, |capture| capture.gain());
+        let mut next = wraps.partition_point(|wrap| wrap.frame <= frame);
+        std::iter::from_fn(move || {
+            while frame < end {
+                let seam = wraps.get(next).map_or(end, |wrap| wrap.frame.min(end));
+                let offset = next
+                    .checked_sub(1)
+                    .map_or(0, |index| wraps[index].frame - wraps[index].landing);
+                let segment_start = beat(frame - offset);
+                let segment_end = beat(seam - offset);
+                let portion_start = frame.max(retained.start);
+                frame = seam;
+                next += 1;
+                let portion_phase = phase;
+                phase += segment_end - segment_start;
+                if portion_start < seam {
+                    let start_beat = beat(portion_start - offset);
+                    return Some((
+                        SessionSpan {
+                            start_beat,
+                            end_beat: segment_end,
+                            phase: portion_phase + start_beat - segment_start,
+                            gain,
+                        },
+                        portion_start..seam,
+                    ));
+                }
+            }
+            None
+        })
+    }
 }
 
 pub fn repetitions(

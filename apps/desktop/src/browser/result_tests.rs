@@ -61,18 +61,27 @@ impl DesktopBrowser {
         self.frame(vec![])
     }
 
-    fn tab(&mut self, text: &str) -> FullOutput {
-        let mut output = self.frame(vec![]);
-        if visible_text(&output, text).is_none() {
-            let rail = visible_text(&output, "Files").expect("visible Files rail tab");
-            for _ in 0..16 {
-                output = self.frame(vec![Event::PointerMoved(rail), scroll(-24.0)]);
-                if visible_text(&output, text).is_some() {
-                    break;
-                }
-            }
-        }
-        self.click(text)
+    fn tab(&mut self, name: &str) -> FullOutput {
+        let target = self
+            .frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some(name) && node.supports_action(accesskit::Action::Click))
+                    .then_some(id)
+            })
+            .unwrap_or_else(|| panic!("Missing browser tab {name}"));
+        self.frame(vec![Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                target,
+                action: accesskit::Action::Click,
+                data: None,
+            },
+        )]);
+        self.frame(vec![])
     }
 
     fn query(&mut self, field: &str, text: &str) -> FullOutput {
@@ -410,7 +419,7 @@ fn browser_rack_preset_pointer_save_and_restore() {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.label() == Some("Room fixture  ·  Audio Effect Rack"))
+        .find(|(_, node)| node.label() == Some("Room fixture"))
         .expect("saved rack preset row");
     assert!(row.1.supports_action(accesskit::Action::Click));
     ui.frame(vec![Event::AccessKitActionRequest(
@@ -495,7 +504,16 @@ fn presets_count_and_filter_saved_rows_in_short_dock() {
     );
     let output = ui.query("Search presets", "ＢＲＩＧＨＴ");
     assert_count(&output, "ＢＲＩＧＨＴ", "1", "Matching presets", "1 preset");
-    let output = ui.click("Bright fixture  ·  Audio effect");
+    if visible_text(&output, "Bright fixture").is_none() {
+        let branch = visible_text(&output, "Audio Effects").expect("visible preset category");
+        ui.frame(vec![Event::PointerMoved(branch), scroll(-56.0)]);
+        for _ in 0..8 {
+            if visible_text(&ui.frame(vec![]), "Bright fixture").is_some() {
+                break;
+            }
+        }
+    }
+    let output = ui.click("Bright fixture");
     assert!(
         output
             .platform_output
@@ -578,4 +596,108 @@ fn projects_count_authorized_matches_by_title_and_summary_in_short_dock() {
         results::NO_MATCHES.0,
         results::NO_MATCHES.1
     ));
+}
+
+#[test]
+fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().canonicalize().unwrap();
+    let path = root.join("browser/settings.json");
+    let mut ui = DesktopBrowser::new(ProjectDocument::new());
+    ui.app.show_mixer = false;
+    ui.app.browser.configure(Some(root.clone()));
+    ui.app.browser.preferences.presets = serde_json::from_value(json!([
+        {"name":"Menu fixture","family":"Audio","kind":4,"params":[0.25]}
+    ]))
+    .unwrap();
+    ui.app.browser.preferences.save(&path).unwrap();
+    ui.tab("Presets");
+    let initial = ui.frame(vec![]);
+    let open_menu = |ui: &mut DesktopBrowser, output: &FullOutput, row: &str| {
+        let pos = visible_text(output, row).unwrap_or_else(|| panic!("missing preset row {row}"));
+        for pressed in [true, false] {
+            ui.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        ui.frame(vec![])
+    };
+    let manager = crate::file_reveal::manager_name();
+    let verb = if cfg!(target_os = "macos") {
+        "Reveal"
+    } else {
+        "Show"
+    };
+    open_menu(&mut ui, &initial, "Menu fixture");
+    ui.click(&format!("{verb} preset storage in {manager}"));
+    let browser = &mut ui.app.browser;
+    let request = browser.presets.take_storage_action().unwrap();
+    assert_eq!(
+        request.reveal_target(&browser.preferences, &path).unwrap(),
+        Some((path.clone(), false))
+    );
+
+    let current = ui.frame(vec![]);
+    open_menu(&mut ui, &current, "Utility");
+    ui.click(&format!("{verb} preset storage folder in {manager}"));
+    let browser = &mut ui.app.browser;
+    let request = browser.presets.take_storage_action().unwrap();
+    assert_eq!(
+        request.reveal_target(&browser.preferences, &path).unwrap(),
+        Some((path.parent().unwrap().to_owned(), true))
+    );
+
+    let current = ui.frame(vec![]);
+    open_menu(&mut ui, &current, "Menu fixture");
+    ui.click("Move to Preset Trash…");
+    assert!(ui.app.browser.presets.take_storage_action().is_none());
+    ui.click("Cancel");
+    assert!(ui.app.browser.presets.take_storage_action().is_none());
+
+    let current = ui.frame(vec![]);
+    open_menu(&mut ui, &current, "Menu fixture");
+    ui.click("Move to Preset Trash…");
+    ui.click("Move to Preset Trash");
+    let pump = |ui: &mut DesktopBrowser| {
+        let workspace = ui.app.workspace.as_mut().unwrap();
+        let stamp = workspace.session.stamp();
+        assert!(
+            !ui.app
+                .browser
+                .pump(&ui.ctx, &mut workspace.session, None, 0.)
+                .unwrap()
+        );
+        assert_eq!(workspace.session.stamp(), stamp);
+    };
+    pump(&mut ui);
+    assert!(ui.app.browser.preferences.presets.is_empty());
+    assert_eq!(
+        Preferences::load(&path).unwrap().preset_trash[0].name(),
+        "Menu fixture"
+    );
+
+    let mut same_name: Vec<presets::Preset> = serde_json::from_value(json!([
+        {"name":"Menu fixture","family":"Instrument","kind":9,"params":[0.75]}
+    ]))
+    .unwrap();
+    ui.app.browser.preferences.presets.append(&mut same_name);
+    ui.app.browser.preferences.save(&path).unwrap();
+
+    let mut restarted = BrowserState::default();
+    restarted.configure(Some(root));
+    ui.app.browser = restarted;
+    ui.tab("Presets");
+    ui.click("Preset Trash");
+    ui.click("Restore Menu fixture");
+    pump(&mut ui);
+    let stored = Preferences::load(&path).unwrap();
+    assert!(stored.preset_trash.is_empty());
+    assert_eq!(stored.presets[0].name(), "Menu fixture (restored)");
+    assert_eq!(stored.presets[1].name(), "Menu fixture");
 }

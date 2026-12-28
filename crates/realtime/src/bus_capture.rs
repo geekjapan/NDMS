@@ -11,7 +11,7 @@ use std::sync::{
 use ndms_engine::{NodeId, Renderer, SessionObserver};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::{GraphStamp, Shared};
+use crate::{GraphStamp, SessionRequestId, Shared};
 
 const QUEUE_CAPACITY: usize = 4;
 const MAX_CAPTURE_FRAMES: usize = 1_048_576;
@@ -36,6 +36,8 @@ pub enum BusCaptureStartError {
     Busy,
     #[error("the bus capture capacity is out of range")]
     InvalidCapacity,
+    #[error("the Session recording identifier space is exhausted")]
+    IdExhausted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +243,7 @@ pub(super) struct Audio {
 }
 
 pub(super) struct RollingStart {
+    pub(super) session: Option<(GraphStamp, SessionRequestId)>,
     pub(super) seek_version: u64,
     pub(super) acknowledge: Box<dyn Fn(Option<u64>) -> bool + Send>,
     pub(super) state: RollingState,
@@ -261,6 +264,15 @@ struct Request {
 }
 
 impl Request {
+    fn blocks_graph_attach(&self) -> bool {
+        self.writer
+            .as_ref()
+            .is_some_and(|writer| writer.publication.open())
+            || self.rolling.as_ref().is_some_and(|rolling| {
+                matches!(rolling.state, RollingState::Pending | RollingState::Ready)
+            })
+    }
+
     fn fail(&mut self, fault: BusCaptureFault) {
         if let Some(rolling) = &mut self.rolling {
             if matches!(rolling.state, RollingState::Pending | RollingState::Ready) {
@@ -275,6 +287,21 @@ impl Request {
 }
 
 impl Audio {
+    pub(super) fn blocks_graph_attach(&mut self) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(Request::blocks_graph_attach)
+        {
+            return true;
+        }
+        // A sealed request can precede a new open take. Inspect the queue without consuming it.
+        let count = self.pending.slots();
+        let pending = self.pending.read_chunk(count).expect("single bus consumer");
+        let (head, tail) = pending.as_slices();
+        head.iter().chain(tail).any(Request::blocks_graph_attach)
+    }
+
     pub(super) fn refresh(&mut self, stamp: GraphStamp, intent: crate::Intent, playing: bool) {
         for _ in 0..QUEUE_CAPACITY {
             if self.active.is_none() {
@@ -331,6 +358,7 @@ impl Audio {
         stamp: GraphStamp,
         position: u64,
         faulted: bool,
+        start_session: impl FnOnce((GraphStamp, SessionRequestId)),
     ) -> Option<&mut Writer> {
         let request = self
             .active
@@ -340,6 +368,9 @@ impl Audio {
             if rolling.state == RollingState::Ready {
                 if (rolling.acknowledge)((!faulted).then_some(position)) {
                     rolling.state = RollingState::Started;
+                    if let Some(pass) = rolling.session {
+                        start_session(pass);
+                    }
                 } else {
                     rolling.state = RollingState::Rejected;
                     if let Some(writer) = &request.writer {
@@ -461,6 +492,33 @@ mod tests {
     use ndms_project::ProjectDocument;
 
     #[test]
+    fn only_open_queued_takes_block_a_graph_attach() {
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (control, _endpoint) = crate::connect(
+            Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap(),
+            stamp,
+        );
+        let (mut commands, mut audio) = connect();
+        let mut start = || {
+            commands
+                .start(&control.shared, stamp, Some((NodeId::Master, 1)), None)
+                .unwrap()
+                .unwrap()
+        };
+        drop(start());
+        assert!(!audio.blocks_graph_attach());
+        let capture = start();
+        assert!(audio.blocks_graph_attach());
+        audio.refresh(stamp, control.intent, true);
+        assert!(audio.blocks_graph_attach());
+        drop(capture);
+        assert!(!audio.blocks_graph_attach());
+    }
+
+    #[test]
     fn recording_bus_reads_a_published_gap_without_consuming_staged_pcm() {
         let stamp = GraphStamp {
             generation: 1,
@@ -476,7 +534,7 @@ mod tests {
             .unwrap()
             .unwrap();
         audio.refresh(stamp, control.intent, true);
-        let writer = audio.writer(stamp, 0, false).unwrap();
+        let writer = audio.writer(stamp, 0, false, |_| unreachable!()).unwrap();
 
         writer.stage(0, &[[0.25; 2]]);
         writer.publication.publish(2, 0);
@@ -515,7 +573,7 @@ mod tests {
             .unwrap()
             .unwrap();
         audio.refresh(stamp, control.intent, true);
-        let writer = audio.writer(stamp, 0, false).unwrap();
+        let writer = audio.writer(stamp, 0, false, |_| unreachable!()).unwrap();
         writer.stage(0, &[[0.25, -0.25]]);
         writer.publication.publish(1, 0);
         assert!(!writer.render(&mut renderer, &mut rejected, Some(&mut []), |_| {}));
@@ -529,7 +587,7 @@ mod tests {
             .unwrap()
             .unwrap();
         audio.refresh(stamp, control.intent, true);
-        let writer = audio.writer(stamp, 0, false).unwrap();
+        let writer = audio.writer(stamp, 0, false, |_| unreachable!()).unwrap();
         writer.stage(0, &[[0.5; 2]]);
         writer.publication.publish(1, 0);
         writer.stage(1, &[[0.75; 2]]);

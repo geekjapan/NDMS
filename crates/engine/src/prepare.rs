@@ -363,7 +363,7 @@ pub(crate) fn renderer(
     }
     let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
-    let modulation = Modulation::prepare(routed_doc, &mut effects, &prepared)?;
+    let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared)?;
     let instrument_mixer_doc =
         crate::instrument_automation::mixer_document(processing_doc, &prepared)?;
     let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(processing_doc);

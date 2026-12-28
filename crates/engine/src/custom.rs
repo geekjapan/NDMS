@@ -305,6 +305,15 @@ pub struct CustomDevice {
 }
 
 impl CustomDevice {
+    pub(crate) fn has_same_grant(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.telemetry, &other.telemetry)
+            && self.runtime.has_same_approval(&other.runtime)
+    }
+
+    pub(crate) fn fade_in_after_approval(&mut self) {
+        self.runtime.fade_in_after_approval();
+    }
+
     pub(crate) fn normalized_parameter(&self, slot: u32) -> Option<f32> {
         let id = self
             .runtime

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::{GraphStamp, Mailbox};
+use crate::{GraphStamp, Mailbox, SessionRequestId};
 
 const CAPACITY: usize = 4;
 
@@ -23,19 +23,28 @@ pub enum CountInError {
     Closed,
     #[error("the recording graph changed")]
     Stale,
+    #[error("no more Session request IDs")]
+    IdExhausted,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Start {
+    Arrangement(Option<(GraphStamp, SessionRequestId)>),
+    Slot(usize, usize),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Boundary {
     pub(crate) stamp: GraphStamp,
     pub(crate) frame: u64,
-    pub(crate) slot: Option<(usize, usize)>,
+    pub(crate) start: Start,
 }
 
 struct Request {
     version: u64,
     mixer: Box<CountInMixer>,
     boundary: Option<Boundary>,
+    prefix_done: bool,
 }
 
 pub(crate) struct Control {
@@ -100,6 +109,7 @@ impl Control {
                 version,
                 mixer,
                 boundary,
+                prefix_done: false,
             }]);
         self.outstanding += 1;
         Ok(())
@@ -177,17 +187,34 @@ impl Audio {
         &mut self,
         main: &mut [[f32; 2]],
         mut cue: Option<&mut [[f32; 2]]>,
+        has_tail: bool,
     ) -> Result<(), Box<dyn Any + Send>> {
         main.fill([0.0; 2]);
         if let Some(cue) = &mut cue {
             cue.fill([0.0; 2]);
         }
         let active = self.active.as_mut().expect("rendering an active count-in");
+        if active.prefix_done {
+            self.cancel();
+            return Ok(());
+        }
         let frames = main.len() as u64;
         let rendered = catch_unwind(AssertUnwindSafe(|| (active.mixer)(main, cue)));
         self.remaining -= frames;
-        if self.remaining == 0 || rendered.is_err() {
+        if rendered.is_err() {
             self.cancel();
+        } else if self.remaining == 0 {
+            // A block ending exactly at the punch leaves the pass for the next nonempty block.
+            if !has_tail
+                && matches!(
+                    active.boundary.map(|b| b.start),
+                    Some(Start::Arrangement(Some(_)))
+                )
+            {
+                active.prefix_done = true;
+            } else {
+                self.cancel();
+            }
         }
         rendered
     }

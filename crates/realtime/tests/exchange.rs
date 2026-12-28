@@ -1592,6 +1592,43 @@ fn a_queued_new_project_silences_the_previous_graph() {
 }
 
 #[test]
+fn hybrid_device_callbacks_keep_live_and_cached_pcm_exact_without_heap_operations() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    let pending = manifest["tracks"][0].clone();
+    let mut armed = pending.clone();
+    armed["armed"] = json!(true);
+    armed["pan"] = json!(-0.5);
+    manifest["tracks"] = json!([pending, armed]);
+    let document = source.with_manifest(manifest).unwrap();
+    let mut expected = [[0.0; 2]; 512];
+    Renderer::prepare(&document, RATE)
+        .unwrap()
+        .process_offline(&mut expected)
+        .unwrap();
+    assert_ne!(expected[257], [0.0; 2]);
+
+    let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+    let observer = renderer
+        .enable_device_hybrid(&document, 0, Default::default())
+        .unwrap()
+        .unwrap();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    control.play();
+    let mut actual = [0.0; 2 * 512];
+    assert_eq!(
+        memory_operations(|| audio.process_interleaved(&mut actual, 2)),
+        (0, 0)
+    );
+    assert_eq!(actual.as_slice(), expected.as_flattened());
+    let stats = observer.stats(true);
+    assert_eq!((stats.anticipative_tracks, stats.live_tracks), (1, 1));
+    assert_eq!(stats.cache_misses, 0);
+    assert!(stats.cache_hits > 0);
+    assert_eq!(control.snapshot().position, 512);
+}
+
+#[test]
 fn removing_a_sounding_track_retires_its_workers_after_the_callback() {
     // Debug builds place large graph-preparation temporaries on the control thread's stack.
     std::thread::Builder::new()

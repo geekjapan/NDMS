@@ -53,7 +53,10 @@ impl TrackReservation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Identities(pub Vec<TrackIdentity>);
+pub(crate) struct Identities(
+    pub Vec<TrackIdentity>,
+    pub(crate) std::collections::HashMap<DeviceId, crate::rack_edit::hosted::Identities>,
+);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TrackIdentity {
@@ -109,6 +112,7 @@ impl Identities {
                 .iter()
                 .map(TrackIdentity::from_track)
                 .collect(),
+            Default::default(),
         )
     }
 

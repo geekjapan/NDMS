@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use super::{
     BANK_PARAM, FX_LIMIT, Layout, MACRO_START, PARAM_COUNT, RhythmEdit, RhythmFx, RhythmMacro,
     RhythmMacroDestination, RhythmMacroTarget, Tail, VOICES, VoiceSample, check_instrument,
-    check_state_reference, checked, defaults, initial_bytes, invalid_state, params, source_at,
-    voice_samples,
+    check_state_reference, checked, defaults, initial_bytes, invalid_state, params,
+    sample_parameter_resets, source_at, voice_samples,
 };
 use crate::SessionError;
 
@@ -81,6 +81,19 @@ impl ScriptRhythmControls {
 
     pub fn mapping_count(&self, index: u8) -> usize {
         self.macros[usize::from(index)].targets.len()
+    }
+
+    /// Reflect a host-authorized voice sample assignment in the script projection.
+    pub fn stage_voice_sample(&mut self, voice: u8) -> Result<(), SessionError> {
+        let voice = checked(voice, VOICES)?;
+        if self.parameters.len() != PARAM_COUNT {
+            return Err(invalid_state());
+        }
+        for (index, value) in sample_parameter_resets(voice) {
+            self.parameters[index] = value;
+        }
+        self.sample_sources[voice] = true;
+        Ok(())
     }
 
     pub fn stage(&mut self, edit: &RhythmEdit) -> Result<Value, SessionError> {

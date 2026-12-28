@@ -98,3 +98,47 @@ fn mosaic_preset_loads_rack_chain_and_survives_undo_and_reopen() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(render(session.document()), played);
 }
+
+#[test]
+fn oversized_rack_mosaic_is_rejected_before_building_the_editor_layout() {
+    let size = 8 * 1024 * 1024 + 1;
+    let mut program = ndms_instruments::with_mosaic_program(None, "").unwrap();
+    program.truncate(program.len() - 4);
+    program.extend((size as u32).to_le_bytes());
+    let header = program.len();
+    program.extend(b"mosaic 1\n");
+    program.resize(header + size, b' ');
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 17,
+            payload: ndms_racks::Payload::Bytes(program),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let session = ProjectSession::new(
+        document
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 1, "instrument": {"kind": 3, "state": state}}]
+            }))
+            .unwrap(),
+    );
+    let rack = session
+        .device_id(
+            session.track_id(0).unwrap(),
+            ndms_session::DeviceKind::Instrument,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(
+        session.rack_mosaic_zone_layout(rack, 0),
+        Err(ndms_session::SessionError::InvalidEdit(
+            "Mosaic program exceeds its size limit"
+        ))
+    ));
+}

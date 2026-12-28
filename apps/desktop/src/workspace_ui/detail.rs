@@ -3,7 +3,7 @@
 
 use eframe::egui::{Button, Rect, StrokeKind, Ui, WidgetInfo, WidgetType, vec2};
 
-use crate::settings::Language;
+use crate::settings::Translation;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Tab {
@@ -26,7 +26,7 @@ impl Tab {
     pub(super) fn show(
         self,
         ui: &mut Ui,
-        language: Language,
+        translation: &Translation,
         text: bool,
         midi: bool,
         clip_available: bool,
@@ -40,7 +40,7 @@ impl Tab {
             if tab == Self::Pattern && !midi {
                 continue;
             }
-            let caption = language.text(label);
+            let caption = translation.text(label);
             let selected = self == tab;
             let response = ui
                 .add_enabled(

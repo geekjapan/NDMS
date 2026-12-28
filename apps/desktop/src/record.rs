@@ -11,12 +11,19 @@ mod slot;
 pub(crate) mod tempo;
 pub(crate) use slot::RemoteSlotTake;
 
+#[derive(Clone, Copy)]
+pub(crate) struct SessionClipPreview {
+    pub(crate) track: TrackId,
+    pub(crate) scene: usize,
+    pub(crate) span: ndms_recording::SessionSpan,
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use eframe::egui::{self, Context, RichText, Ui};
-use ndms_io::DeviceInventory;
+use ndms_io::AudioDeviceInfo;
 use ndms_project::ProjectDocument;
 use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
@@ -25,7 +32,7 @@ use self::capture::{AudioSource, Capture, CaptureReport, Settings};
 use self::input_setup::{InputLayout, device_picker, devices, physical_label};
 use crate::playback::{AsioInput, Playback};
 use crate::settings::input_setup::InputSetup;
-use crate::settings::{Language, Preferences, Shortcut};
+use crate::settings::{Language, Preferences, Settings as AppSettings, Shortcut};
 use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
 
@@ -39,7 +46,7 @@ const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(crate) struct RecordingState {
     open: bool,
-    devices: Option<DeviceInventory>,
+    devices: Option<Vec<AudioDeviceInfo>>,
     settings: Settings,
     phase: Phase,
     message: Option<String>,
@@ -145,6 +152,7 @@ pub(crate) enum RecordingAction {
     ShowSession,
     RecordSlot { track: TrackId, scene: usize },
     Refresh,
+    OpenMidiSettings,
     Start,
     Stop,
     StopSlot(TrackId),
@@ -213,7 +221,8 @@ impl RecordingState {
 
     fn input_settings(&self, preferences: &Preferences) -> Settings {
         Settings {
-            gamepad: preferences.gamepad_input_enabled(),
+            // Headless recording tests can feed synthetic notes without a platform gamepad driver.
+            gamepad: preferences.gamepad_input_enabled() || (cfg!(test) && self.settings.gamepad),
             disabled_inputs: self
                 .settings
                 .audio_device
@@ -221,6 +230,7 @@ impl RecordingState {
                 .and_then(|device| preferences.audio_input_setups.get(InputSetup::key(device)))
                 .map(|setup| setup.disabled.clone())
                 .unwrap_or_default(),
+            midi_ports: preferences.approved_midi_ports().collect(),
             midi_mpe: preferences.midi_mpe,
             ..self.settings.clone()
         }
@@ -254,10 +264,10 @@ impl RecordingState {
     #[cfg(test)]
     pub(crate) fn set_test_audio_inputs(&mut self, selected: Option<&str>, layout: &[(&str, u16)]) {
         self.settings.audio_device = selected.map(str::to_owned);
-        self.devices = Some(DeviceInventory {
-            audio: layout
+        self.devices = Some(
+            layout
                 .iter()
-                .map(|(id, channels)| ndms_io::AudioDeviceInfo {
+                .map(|(id, channels)| AudioDeviceInfo {
                     id: (*id).to_owned(),
                     name: "Synthetic device name".into(),
                     is_default_output: false,
@@ -268,27 +278,7 @@ impl RecordingState {
                     buffer_frames: None,
                 })
                 .collect(),
-            midi: ndms_io::MidiInventory {
-                backend: None,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                error: None,
-            },
-        });
-    }
-
-    pub(crate) fn selected_midi_source(&self) -> Option<(i32, bool)> {
-        let id = self.settings.midi_device?;
-        let present = self.devices.as_ref().is_some_and(|inventory| {
-            inventory
-                .midi
-                .inputs
-                .iter()
-                .filter(|port| port.id == id)
-                .count()
-                == 1
-        });
-        Some((id, present))
+        );
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -338,6 +328,13 @@ impl RecordingState {
             || matches!(self.phase, Phase::Authorizing(.., Intent::Rolling))
     }
 
+    pub(crate) fn session_clips(&self, session: &ProjectSession) -> Vec<SessionClipPreview> {
+        match &self.phase {
+            Phase::Capturing(capture) => capture.session_clips(session),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn session_capture(&self) -> bool {
         matches!(&self.phase, Phase::Capturing(capture) if capture.is_session())
     }
@@ -349,9 +346,10 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: Option<&Workspace>,
         playback: &Playback,
-        preferences: &Preferences,
+        settings: &AppSettings,
         actions: &mut Vec<Action>,
     ) {
+        let preferences = &settings.current;
         let live = self.slot_indicator().is_some()
             || matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping());
         let caption = if live {
@@ -376,7 +374,7 @@ impl RecordingState {
             }
         }
 
-        let tr = |label: &'static str| preferences.language.text(label);
+        let tr = |label: &'static str| preferences.ui_language().text(label);
         let mode_label = |replace| tr(if replace { "Replace" } else { "Overdub" });
         let replace = self.loop_record_replace();
         let mode = ui
@@ -424,7 +422,7 @@ impl RecordingState {
                 egui::ScrollArea::vertical()
                     .max_height(460.0)
                     .show(ui, |ui| {
-                        self.draw_content(ui, workspace, playback, preferences, actions);
+                        self.draw_content(ui, workspace, playback, settings, actions);
                     });
             });
         self.open = open;
@@ -452,31 +450,13 @@ impl Desktop {
                     self.recording.settings.session_slots = true;
                 }
             }
-            RecordingAction::Refresh if !self.recording.busy() => match ndms_io::enumerate() {
-                Ok(devices) => {
-                    let settings = &mut self.recording.settings;
-                    if settings.audio_device.as_ref().is_some_and(|id| {
-                        !id.starts_with("asio:")
-                            && !devices.audio.iter().any(|device| {
-                                &device.id == id && device.input_channels.unwrap_or(0) > 0
-                            })
-                    }) {
-                        settings.audio_device = None;
-                    }
-                    if settings
-                        .midi_device
-                        .is_some_and(|id| !devices.midi.inputs.iter().any(|port| port.id == id))
-                    {
-                        settings.midi_device = None;
-                    }
-                    self.recording.devices = Some(devices);
-                    self.recording.message = None;
-                }
-                Err(error) => {
-                    self.recording.devices = None;
-                    self.recording.message = Some(error.to_string());
-                }
-            },
+            RecordingAction::Refresh if !self.recording.busy() => {
+                self.refresh_recording_devices(
+                    ndms_io::enumerate_audio().map_err(|error| error.to_string()),
+                    ndms_io::inventory().map_err(|error| error.to_string()),
+                );
+            }
+            RecordingAction::OpenMidiSettings => self.settings.open_midi(),
             RecordingAction::RecordSlot { track, scene } => {
                 self.recording.open = true;
                 self.recording.message = self.authorize_slot(ctx, track, scene).err();
@@ -551,6 +531,31 @@ impl Desktop {
             }
             _ => {}
         }
+    }
+
+    fn refresh_recording_devices(
+        &mut self,
+        audio: Result<Vec<AudioDeviceInfo>, String>,
+        midi: Result<ndms_io::MidiInventory, String>,
+    ) {
+        self.recording.message = audio.as_ref().err().cloned();
+        if let Ok(devices) = &audio
+            && self
+                .recording
+                .settings
+                .audio_device
+                .as_ref()
+                .is_some_and(|id| {
+                    !id.starts_with("asio:")
+                        && !devices.iter().any(|device| {
+                            &device.id == id && device.input_channels.unwrap_or(0) > 0
+                        })
+                })
+        {
+            self.recording.settings.audio_device = None;
+        }
+        self.recording.devices = audio.ok();
+        self.settings.set_midi_inventory(midi);
     }
 
     fn authorize_recording(&mut self, ctx: &Context, intent: Intent) -> Result<(), String> {
@@ -654,7 +659,17 @@ impl Desktop {
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
         let input_settings = self.recording.input_settings(&self.settings.current);
         let origin = Origin::from_session(&workspace.session);
-        let capture = if self.recording.settings.session_slots {
+        let session_clock = self.playback.slot_start_clock(&workspace.session);
+        let performance_only = self.recording.settings.session_slots
+            || session_clock.as_ref().is_some_and(|clock| {
+                self.playback.playing
+                    && clock.session_slots_active
+                    && !crate::song::array(&workspace.session.document().manifest()["tracks"])
+                        .iter()
+                        .any(|track| track["armed"] == true)
+            });
+        let follow_session = session_clock.is_some();
+        let capture = if performance_only {
             if !self.playback.playing {
                 return Err("Start playback before recording Session launches.".into());
             }
@@ -668,12 +683,13 @@ impl Desktop {
                 .playback
                 .input_clock()
                 .ok_or("The playback recording clock is unavailable.")?;
-            let loss = self
-                .playback
-                .recording_session_loss()
-                .ok_or("The playback recording clock is unavailable.")?;
-            let mut capture = Capture::start_session(&root, origin, rate, frame, loss)?;
-            capture.expect_session_snapshot(self.playback.capture_active_session_slots()?);
+            let start = if origin.document.manifest()["transport"]["loopOn"] == true {
+                0
+            } else {
+                frame
+            };
+            let mut capture = Capture::start_session(&root, origin, rate, start, 0)?;
+            capture.follow_session(&mut self.playback, frame)?;
             capture
         } else if self.playback.playing {
             let plan = self
@@ -692,7 +708,7 @@ impl Desktop {
                 },
             )?;
             capture
-                .arm_rolling(&mut self.playback, bus)
+                .arm_rolling(&mut self.playback, bus, follow_session)
                 .map_err(|error| {
                     format!(
                         "{error} Recovery journal: {}",
@@ -705,7 +721,8 @@ impl Desktop {
             capture
         } else {
             let bars = self.recording.settings.count_in_bars;
-            let count_in = (bars != 0)
+            // Even a zero-bar lead-in anchors MIDI and audio to the first Session sample.
+            let count_in = (bars != 0 || follow_session)
                 .then(|| {
                     self.playback
                         .plan_arrangement_count_in(&workspace.session, beat, bars)
@@ -727,12 +744,12 @@ impl Desktop {
                 capture::Target::Arrangement {
                     beat,
                     bus,
-                    count_in: count_in.clone(),
+                    count_in,
                 },
             )?;
-            if let Some(plan) = count_in {
-                self.playback
-                    .start_arrangement_count_in(plan)
+            if capture.owns_count_in_transport() {
+                capture
+                    .arm_stopped(&mut self.playback, follow_session)
                     .map_err(|error| {
                         format!(
                             "{error} Recovery journal: {}",
@@ -758,20 +775,22 @@ impl Desktop {
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             return;
         };
-        if !capture.is_session() {
+        let Some(request) = capture.session_request() else {
             return;
-        }
-        capture.session_position(
-            self.playback.input_clock(),
-            self.playback.recording_session_loss(),
-        );
+        };
         for _ in 0..1024 {
             let Some(event) = self.playback.recording_session_event() else {
                 break;
             };
             capture.session_event(event);
         }
-        if !self.playback.playing {
+        let loss = self.playback.recording_session_loss();
+        match self.playback.recording_session_clock(request) {
+            Some((rate, Some(frame))) => capture.session_position(Some((rate, frame)), loss),
+            Some((_, None)) => {}
+            None => capture.session_position(None, loss),
+        }
+        if !self.playback.playing && capture.performance_only() {
             capture.request_stop();
         }
     }
@@ -1050,7 +1069,7 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: Option<&Workspace>,
         playback: &Playback,
-        preferences: &Preferences,
+        settings: &AppSettings,
         actions: &mut Vec<Action>,
     ) {
         if let Some(message) = &self.message {
@@ -1069,7 +1088,7 @@ impl RecordingState {
             }
             Phase::Idle => {
                 if let Some(workspace) = workspace {
-                    self.draw_setup(ui, workspace, playback, preferences, actions);
+                    self.draw_setup(ui, workspace, playback, settings, actions);
                 }
             }
             Phase::Authorizing(..) => {
@@ -1149,12 +1168,13 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: &Workspace,
         playback: &Playback,
-        preferences: &Preferences,
+        settings: &AppSettings,
         actions: &mut Vec<Action>,
     ) {
+        let preferences = &settings.current;
         let playing = playback.playing;
         let gamepad = preferences.gamepad_input_enabled();
-        let language = preferences.language;
+        let language = preferences.ui_language();
         ui.horizontal(|ui| {
             ui.label("Count-in bars");
             ui.add(egui::DragValue::new(&mut self.settings.count_in_bars).range(0..=4));
@@ -1181,13 +1201,21 @@ impl RecordingState {
             }
         });
         let asio = playback.asio_input();
-        self.draw_devices(ui, asio, gamepad, language);
-        let available = self.input_layout(asio, preferences);
-        let has_input_device = available.is_some();
+        self.draw_devices(ui, asio, settings, actions);
         ui.separator();
         ui.label(strong("Track arming", 16.0));
+        ui.checkbox(&mut self.settings.multi_audio_routes, "Record multiple audio routes")
+            .on_hover_text(
+                "Allow physical inputs and one internal bus in the same take, with more than one destination. By default, the first armed audio track chooses the input mode.",
+            );
+        let available = self.input_layout(asio, preferences);
+        let has_input_device = available.is_some();
 
         let manifest = workspace.session.document().manifest();
+        let selection = capture::AudioSelection::arrangement(
+            crate::song::array(&manifest["tracks"]),
+            &self.settings,
+        );
         let mut audio_armed = false;
         let mut physical_armed = false;
         let mut disabled_armed = false;
@@ -1236,7 +1264,10 @@ impl RecordingState {
                                 }]));
                             }
                         }
-                        if armed {
+                        if armed && !selection.includes(index, data) {
+                            ui.label(secondary("Skipped for this take"))
+                                .on_hover_text("The first armed audio track chooses the input mode.");
+                        } else if armed {
                             if let (Some(AudioSource::Physical(first, width)), Some(layout)) =
                                 (source, available)
                                 && !layout.enabled(first, width)
@@ -1308,7 +1339,8 @@ impl RecordingState {
             ui.label(secondary("Punch offsets are measured from the playhead."));
         });
 
-        let blocked = if !audio_armed && !midi_armed {
+        let playing_session = playback.listener_session_clock().is_some();
+        let blocked = if !audio_armed && !midi_armed && !playing_session {
             Some(if disabled_armed {
                 "All armed audio inputs are switched off."
             } else {
@@ -1324,7 +1356,7 @@ impl RecordingState {
             ))
         {
             Some("Native MIDI recording is unavailable on this platform.")
-        } else if midi_armed && self.settings.midi_device.is_none() && !gamepad {
+        } else if midi_armed && preferences.approved_midi_ports().next().is_none() && !gamepad {
             Some("Select a MIDI source.")
         } else {
             error.or_else(|| {
@@ -1333,7 +1365,7 @@ impl RecordingState {
         };
         ui.horizontal_wrapped(|ui| {
             let hint = preferences
-                .language
+                .ui_language()
                 .text("Start the selected inputs from the arrangement playhead");
             let shortcut = preferences.label(ui.ctx(), Shortcut::Record);
             let hint = if shortcut.is_empty() {
@@ -1358,17 +1390,17 @@ impl RecordingState {
         &mut self,
         ui: &mut Ui,
         asio: Option<AsioInput<'_>>,
-        gamepad: bool,
-        language: Language,
+        settings: &AppSettings,
+        actions: &mut Vec<Action>,
     ) {
-        let inventory = self.devices.as_ref();
+        let inventory = self.devices.as_deref();
+        let preferences = &settings.current;
+        let language = preferences.ui_language();
+        let tr = |label| language.text(label);
         if inventory.is_none() {
             ui.label(secondary(
                 "Refresh devices to list system inputs and MIDI sources.",
             ));
-        }
-        if let Some(error) = inventory.and_then(|inventory| inventory.midi.error.as_ref()) {
-            ui.label(RichText::new(error).color(WARNING));
         }
         ui.horizontal_wrapped(|ui| {
             let mut devices = devices(inventory, asio);
@@ -1397,63 +1429,67 @@ impl RecordingState {
                 }
             }
         });
-        if inventory.is_none() && !gamepad {
-            return;
-        }
         ui.horizontal_wrapped(|ui| {
-            ui.label("MIDI source");
-            let ports = inventory.map_or(&[][..], |devices| devices.midi.inputs.as_slice());
-            let available = ports
-                .iter()
-                .find(|port| Some(port.id) == self.settings.midi_device);
-            egui::ComboBox::from_id_salt("record_midi_device")
-                .selected_text(available.map_or(
-                    if gamepad && self.settings.midi_device.is_none() {
-                        "Gamepad"
+            ui.label(tr("Performance MIDI inputs"));
+            if ui
+                .add(quiet_button(tr("Choose MIDI inputs in Settings…")))
+                .clicked()
+            {
+                actions.push(Action::Recording(RecordingAction::OpenMidiSettings));
+            }
+        });
+        if let Some(error) = settings.midi_inventory_error() {
+            ui.label(RichText::new(error).color(WARNING));
+        }
+        let has_physical_midi = preferences.approved_midi_ports().next().is_some();
+        ui.horizontal_wrapped(|ui| {
+            if !has_physical_midi {
+                ui.label(tr("No physical MIDI inputs enabled."));
+            }
+            for id in preferences.approved_midi_ports() {
+                ui.label(settings.midi_input_label(id));
+            }
+        });
+        if let Some(warning) = preferences.midi_input_limit_warning() {
+            ui.label(RichText::new(warning).color(WARNING));
+        }
+        if preferences.gamepad_input_enabled() {
+            ui.label(tr("Gamepad input enabled"));
+        }
+        if has_physical_midi || preferences.gamepad_input_enabled() {
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("record_midi_channel")
+                    .selected_text(if self.settings.midi_channel == 0 {
+                        "All MIDI channels".into()
                     } else {
-                        "Select a source"
-                    },
-                    |port| port.name.as_str(),
-                ))
-                .show_ui(ui, |ui| {
-                    if gamepad {
-                        ui.selectable_value(&mut self.settings.midi_device, None, "Gamepad");
-                    }
-                    for port in ports {
-                        ui.selectable_value(
-                            &mut self.settings.midi_device,
-                            Some(port.id),
-                            &port.name,
-                        );
-                    }
-                });
-            egui::ComboBox::from_id_salt("record_midi_channel")
-                .selected_text(if self.settings.midi_channel == 0 {
-                    "All MIDI channels".into()
-                } else {
-                    format!("MIDI channel {}", self.settings.midi_channel)
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.midi_channel, 0, "All MIDI channels");
-                    for channel in 1..=16 {
+                        format!("MIDI channel {}", self.settings.midi_channel)
+                    })
+                    .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut self.settings.midi_channel,
-                            channel,
-                            format!("Channel {channel}"),
+                            0,
+                            "All MIDI channels",
                         );
-                    }
-                });
-            egui::ComboBox::from_id_salt("record_midi_mode")
-                .selected_text(if self.settings.midi_replace {
-                    "Replace"
-                } else {
-                    "Overdub"
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
-                    ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
-                });
-        });
+                        for channel in 1..=16 {
+                            ui.selectable_value(
+                                &mut self.settings.midi_channel,
+                                channel,
+                                format!("Channel {channel}"),
+                            );
+                        }
+                    });
+                egui::ComboBox::from_id_salt("record_midi_mode")
+                    .selected_text(if self.settings.midi_replace {
+                        "Replace"
+                    } else {
+                        "Overdub"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
+                        ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
+                    });
+            });
+        }
     }
 
     fn draw_review(ui: &mut Ui, review: &Review, actions: &mut Vec<Action>) {
@@ -1463,6 +1499,14 @@ impl RecordingState {
             ui.label(strong("No take to save", 16.0));
         } else {
             ui.label(strong("Recorded takes", 16.0).color(GREEN));
+        }
+        if recording.stats().dropped_session_events > 0 {
+            ui.label(
+                RichText::new(
+                    "Session transitions were lost. This take contains the recorded inputs.",
+                )
+                .color(WARNING),
+            );
         }
         if review.report.device_lost > 0 {
             ui.label(
@@ -1568,6 +1612,12 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
             .color(WARNING),
         );
     }
+    if report.skipped_audio_tracks != 0 {
+        ui.label(secondary(format!(
+            "The primary input skipped {} armed audio tracks.",
+            report.skipped_audio_tracks
+        )));
+    }
     if let Some(note) = &report.monitor_note {
         ui.label(RichText::new(note).color(WARNING));
     } else if live {
@@ -1641,6 +1691,14 @@ fn draw_channels(
                             );
                         }
                     } else {
+                        let physical = matches!(current, Some(AudioSource::Physical(..)));
+                        if ui.selectable_label(physical, "Hardware channels").clicked() && !physical
+                        {
+                            actions.push(Action::Commands(vec![Command::SetTrackRecordInput {
+                                track,
+                                input: RecordInput::SavedHardware,
+                            }]));
+                        }
                         ui.label(secondary("Select a device to choose physical channels."));
                     }
                     ui.separator();
@@ -1878,4 +1936,128 @@ fn master_revoke_during_recording_is_reported_and_can_be_retried() {
     assert!(!app.recording.busy());
     app.dispatch(revoke(), &ctx);
     assert!(!approved(&app));
+}
+
+#[test]
+fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices() {
+    let mut app = Desktop::empty(None, Vec::new());
+    app.settings.current.language = crate::settings::Language::English;
+    app.settings.current.performance_midi_inputs = (1..=17).collect();
+    let inventory = |ids: &[i32]| ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: ids
+            .iter()
+            .map(|&id| ndms_io::MidiPortInfo {
+                id,
+                name: format!("Keyboard {id}"),
+            })
+            .collect(),
+        outputs: Vec::new(),
+        error: None,
+    };
+    app.settings.set_midi_inventory(Ok(inventory(&[2, 17])));
+    let expected: Vec<_> = (1..=16).collect();
+    assert_eq!(
+        app.settings.selected_midi_sources(),
+        expected.iter().map(|&id| (id, id == 2)).collect::<Vec<_>>()
+    );
+
+    app.refresh_recording_devices(
+        Err("Synthetic audio enumeration failure".into()),
+        Ok(inventory(&[1, 3, 3, 17])),
+    );
+    assert_eq!(
+        app.settings.selected_midi_sources(),
+        expected.iter().map(|&id| (id, id == 1)).collect::<Vec<_>>()
+    );
+    let take = app.recording.input_settings(&app.settings.current);
+    assert_eq!(take.midi_ports, expected);
+    assert_eq!(
+        app.settings.current.performance_midi_inputs,
+        (1..=17).collect()
+    );
+    assert_eq!(app.settings.midi_input_label(1), "Keyboard 1");
+    assert_eq!(
+        app.settings.midi_input_label(2),
+        "Unavailable MIDI input (2)"
+    );
+
+    app.settings.set_midi_inventory(Ok(inventory(&[1, 2, 3])));
+    assert_eq!(
+        app.settings.selected_midi_sources(),
+        expected.iter().map(|&id| (id, id <= 3)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settings() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.settings.current.language = crate::settings::Language::English;
+    app.settings.current.performance_midi_inputs.insert(42);
+    app.settings.current.gamepad_enabled = true;
+    app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: vec![ndms_io::MidiPortInfo {
+            id: 42,
+            name: "Test keyboard".into(),
+        }],
+        outputs: Vec::new(),
+        error: None,
+    }));
+    let frame = |app: &mut Desktop, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.recording
+                        .draw_devices(ui, None, &app.settings, &mut actions);
+                });
+                for action in actions {
+                    app.dispatch(action, ctx);
+                }
+                app.settings.show(ctx, true, &[], &[], None, |_, _, _| ());
+            },
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+    };
+    let nodes = frame(&mut app, vec![]);
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Test keyboard"))
+    );
+    assert_eq!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Gamepad input enabled")),
+        cfg!(target_os = "macos")
+    );
+    let (target, _) = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Choose MIDI inputs in Settings…"))
+        .expect("Recording must link to the shared MIDI selector");
+    let nodes = frame(
+        &mut app,
+        vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target: *target,
+                data: None,
+            },
+        )],
+    );
+    assert!(app.settings.is_open());
+    assert!(nodes.iter().any(|(_, node)| {
+        node.role() == egui::accesskit::Role::CheckBox && node.label() == Some("Test keyboard")
+    }));
 }

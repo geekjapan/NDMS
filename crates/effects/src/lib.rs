@@ -195,7 +195,7 @@ pub enum MidiKey {
     Trigger(bool),
 }
 
-pub trait Processor: Send {
+pub trait Processor: Send + std::any::Any {
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
@@ -240,6 +240,11 @@ pub trait Processor: Send {
     }
 
     fn enable_scope_sampling(&mut self) {}
+
+    /// Exchange independently prepared observation state without touching DSP history.
+    fn swap_prepared_observation(&mut self, _previous: &mut dyn Processor) -> bool {
+        false
+    }
 
     /// Whether an idle stopped instrument should keep running this insert.
     fn needs_stopped_idle_render(&self) -> bool {
@@ -630,6 +635,28 @@ impl Effect {
             });
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
+    }
+
+    /// Continue DSP while keeping the replacement's pre-published observation when possible.
+    pub fn continue_with_prepared_observation_from(&mut self, previous: &mut Self) {
+        if self.id != previous.id || self.sample_rate != previous.sample_rate {
+            return;
+        }
+        let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor) else {
+            return;
+        };
+        if let Some(observation) = &self.observation
+            && !next.swap_prepared_observation(old.as_mut())
+        {
+            observation.disconnect();
+            std::mem::swap(&mut self.observation, &mut previous.observation);
+        }
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| {
+                old.device_action(action.id, action.index, action.value);
+            });
+        }
+        std::mem::swap(next, old);
     }
 
     /// Attach an observer on the control thread before this effect runs.

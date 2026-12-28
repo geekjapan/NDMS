@@ -185,12 +185,14 @@ impl TrackInstrument {
     }
 
     pub(crate) fn set_cv_parameter(&mut self, outer: Option<usize>, parameter: u32, value: f32) {
-        if outer.is_none()
-            && let Self::Custom(custom) = self
-        {
-            custom.set_parameter(parameter, value);
-        } else if let Some(rack) = self.rack_mut(outer) {
-            rack.set_macro(parameter as usize, value);
+        match (outer, self) {
+            (None, Self::Custom(custom)) => custom.set_parameter(parameter, value),
+            (None, Self::Leaf(leaf)) => leaf.set_automated_parameter(parameter as usize, value),
+            (outer, instrument) => {
+                if let Some(rack) = instrument.rack_mut(outer) {
+                    rack.set_macro(parameter as usize, value);
+                }
+            }
         }
     }
 

@@ -7,20 +7,20 @@ use rustfft::{Fft, FftPlanner};
 use std::{f64::consts::TAU, sync::Arc};
 
 #[cfg(target_os = "macos")]
-mod accelerate;
+use crate::spectral::accelerate::AccelerateFft;
 
 pub(super) struct PackedFft(Backend);
 
 enum Backend {
     #[cfg(target_os = "macos")]
-    Accelerate(accelerate::AccelerateFft),
+    Accelerate(AccelerateFft),
     Portable(PortableFft),
 }
 
 impl PackedFft {
     pub(super) fn new(size: usize) -> Self {
         #[cfg(target_os = "macos")]
-        if let Some(fft) = accelerate::AccelerateFft::new(size) {
+        if let Some(fft) = AccelerateFft::new(size, true) {
             return Self(Backend::Accelerate(fft));
         }
         Self(Backend::Portable(PortableFft::new(size)))

@@ -249,7 +249,7 @@ impl Desktop {
             || self.script_scene_capture.is_some()
             || !self.playback.tempo_write_available(&workspace.session)
         {
-            let message = self.settings.preview().language.text(
+            let message = self.settings.preview().ui_language().text(
                 "Tempo automation recording needs Arrangement playback without loop or count-in.",
             );
             self.status(message);

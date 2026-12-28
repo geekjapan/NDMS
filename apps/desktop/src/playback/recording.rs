@@ -171,16 +171,18 @@ impl Playback {
         &mut self,
         plan: &ArrangementRolling,
         bus: Option<ndms_engine::NodeId>,
-    ) -> Result<Option<ndms_realtime::BusCapture>, String> {
+        follow_session: bool,
+    ) -> Result<ndms_realtime::RollingCapture, String> {
         let tap = self
             .output
             .as_mut()
             .ok_or("The playback recording clock is unavailable.")?
-            .arm_rolling_capture(
+            .arm_rolling_take(
                 plan.stamp,
                 bus.map(|node| (node, 32_768)),
                 plan.clock.clone(),
                 plan.retake_frame,
+                follow_session,
             )
             .map_err(|error| error.to_string())?;
         self.arrangement_bus_recording = true;
@@ -263,7 +265,8 @@ impl Playback {
     pub(crate) fn start_arrangement_count_in(
         &mut self,
         plan: ArrangementCountIn,
-    ) -> Result<(), String> {
+        follow_session: bool,
+    ) -> Result<Option<ndms_realtime::SessionPass>, String> {
         self.arrangement_count_in_snapshot(plan.stamp)
             .filter(|snapshot| {
                 !snapshot.playing && !self.playing && snapshot.device_rate() == Some(plan.rate)
@@ -274,9 +277,15 @@ impl Playback {
             plan.clock,
             plan.count.mixer(plan.rate, self.click_sounds.clone()),
         );
-        output
+        let pass = output
             .control()
-            .play_after_arrangement_count_in(plan.stamp, plan.frame, plan.count.frames, mixer)
+            .arm_arrangement_take(
+                plan.stamp,
+                plan.frame,
+                plan.count.frames,
+                mixer,
+                follow_session,
+            )
             .map_err(|error| error.to_string())?;
         self.external_midi.playing(true);
         self.arrangement_bus_recording = true;
@@ -284,7 +293,7 @@ impl Playback {
         self.beat = plan.beat;
         self.arrangement_play_anchor = plan.beat;
         self.error = None;
-        Ok(())
+        Ok(pass)
     }
 
     pub(crate) fn arrangement_count_in_playing(

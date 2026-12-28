@@ -25,7 +25,9 @@ impl Item {
                 DevicePreview::builtin(name, *kind, *builtin).ok_or(fallback)
             }
             Self::Factory(factory) => {
-                let patch = factory.patch(false).ok_or(fallback)?;
+                // Mosaic Init uses the audition source with the instrument's default controls.
+                let reset = factory.kind == DeviceKind::Instrument && factory.builtin_kind == 17;
+                let patch = factory.patch(reset).ok_or(fallback)?;
                 if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
                     return Err(reason);
                 }

@@ -102,26 +102,31 @@ impl Playback {
         })
     }
 
+    pub(crate) fn dsp_meter_button(&self) -> egui::Button<'static> {
+        dsp_button(self.dsp_load())
+    }
+
+    fn dsp_load(&self) -> Option<f64> {
+        self.dsp_output()
+            .map(|(output, _)| f64::from(output.cpu_load()))
+    }
+
     pub(crate) fn dsp_meter(&mut self, ui: &mut Ui, language: Language) {
-        let reading = self
-            .dsp_output()
-            .map(|(output, _)| f64::from(output.cpu_load()));
-        let button = ui
-            .add(quiet_button(format!("DSP {}", percent(reading))).min_size(vec2(65.0, 29.0)))
-            .on_hover_ui(|ui| {
-                self.dsp_monitor.system.update(ui.ctx());
-                ui.set_max_width(ui.spacing().tooltip_width);
-                ui.label(format!(
-                    "{} · {}",
-                    language.text("DSP load"),
-                    percent(reading)
-                ));
-                ui.label(format!(
-                    "{} · {}",
-                    language.text("Process CPU (one logical CPU)"),
-                    percent(self.dsp_monitor.system.reading.process_cpu)
-                ));
-            });
+        let reading = self.dsp_load();
+        let button = ui.add(dsp_button(reading)).on_hover_ui(|ui| {
+            self.dsp_monitor.system.update(ui.ctx());
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.label(format!(
+                "{} · {}",
+                language.text("DSP load"),
+                percent(reading)
+            ));
+            ui.label(format!(
+                "{} · {}",
+                language.text("Process CPU (one logical CPU)"),
+                percent(self.dsp_monitor.system.reading.process_cpu)
+            ));
+        });
         button.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Button,
@@ -375,6 +380,10 @@ fn breakdown(ui: &mut Ui, language: Language, point: Option<Point>) {
             ));
         }
     }
+}
+
+fn dsp_button(reading: Option<f64>) -> egui::Button<'static> {
+    quiet_button(format!("DSP {}", percent(reading))).min_size(vec2(65.0, 29.0))
 }
 
 fn percent(ratio: Option<f64>) -> String {

@@ -50,6 +50,8 @@ pub(super) struct PluginInspector {
     pending_open: Option<(Target, bool)>,
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<HostedApproval>,
+    pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
+    pub(super) rack_approved: std::collections::HashSet<DeviceId>,
     allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     notice: Option<(DeviceId, String)>,
@@ -235,6 +237,65 @@ impl super::DeviceEditor {
 }
 
 impl PluginInspector {
+    fn effect_approval(&self, plugin: PluginId) -> Option<Option<ApprovedBinary>> {
+        if cfg!(target_os = "macos") && plugin == APPROVED {
+            return Some(None);
+        }
+        self.binaries
+            .approved(plugin)
+            .filter(|_| self.binaries.instrument(plugin) == Some(false))
+            .map(|binary| Some(binary.clone()))
+    }
+
+    pub(super) fn show_rack_effect(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        mut request: super::RackHostedRequest,
+        bypassed: bool,
+    ) {
+        let plugin = request.plugin;
+        let device = session.rack_effect_id(request.rack, request.chain, request.slot);
+        let approved = device.is_some_and(|id| self.rack_approved.contains(&id));
+        let binary = self.effect_approval(plugin);
+        if binary.is_none() && !approved {
+            ui.label(theme::secondary(
+                "Review the effect binary to enable processing.",
+            ));
+            self.binaries
+                .choose_for_device(ui, session, request.track, plugin);
+            return;
+        }
+        if !approved || bypassed {
+            let label = if approved {
+                "Enable effect"
+            } else {
+                "Allow this plug-in to process audio"
+            };
+            if ui
+                .add_enabled(binary.is_some(), egui::Button::new(label))
+                .clicked()
+                && let Some(binary) = binary
+            {
+                request.enabled = true;
+                self.rack_request = Some((request, binary));
+                ui.ctx().request_repaint();
+            }
+        }
+        if approved && ui.button("Revoke processing approval").clicked() {
+            request.enabled = false;
+            self.rack_request = Some((request, None));
+            ui.ctx().request_repaint();
+        }
+        if let Some(device) = device
+            && let Some(status) = self.playback_loads.get(&(request.track, device))
+            && let Some(action) = status.show(ui, false)
+        {
+            self.playback_load_action = Some((request.stamp, request.track, device, action));
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn take_approval(&mut self) -> Option<HostedApproval> {
         self.approval.take()
     }

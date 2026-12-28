@@ -312,3 +312,109 @@ fn f1775_reveal_requires_an_existing_canonical_directory_and_passes_literal_path
         assert!(reveal_command(&alias).is_err());
     }
 }
+
+#[test]
+fn f2085_defaults_suggest_picker_locations_without_registering_folders() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let documents = folder(&root, "書類");
+    let music = folder(&root, "Musik");
+    let projects = documents.join("NDMS Projects");
+    let samples = music.join("NDMS Samples");
+    let state = root.join("state");
+    let open = |tab| {
+        let mut browser = Browser::open(&state, tab);
+        assert!(
+            browser
+                .state
+                .library_locations
+                .set(super::super::user_dirs::Locations {
+                    projects: Some(projects.clone()),
+                    samples: Some(samples.clone()),
+                })
+                .is_ok()
+        );
+        browser.state.set_known_projects(std::iter::empty(), true);
+        browser
+    };
+
+    let mut browser = open(Tab::Settings);
+    let samples_label = format!("Default · {}", samples.display());
+    let projects_label = format!("Default · {}", projects.display());
+    assert!(has_label(&browser.frame(Vec::new()), &samples_label));
+    assert_eq!(
+        browser.state.audio_import_directory(),
+        Some(music.as_path())
+    );
+    let frame = browser.frame(Vec::new());
+    browser.click(&frame, "Projects", 0);
+    assert!(has_label(&browser.frame(Vec::new()), &projects_label));
+    assert_eq!(
+        browser.state.project_picker_directory(),
+        Some(documents.as_path())
+    );
+    assert!(!projects.exists());
+    assert!(!samples.exists());
+    assert!(!state.join("browser/settings.json").exists());
+
+    fs::create_dir(&projects).unwrap();
+    fs::create_dir(&samples).unwrap();
+    let unrelated_sample = samples.join("Unselected.mid");
+    fs::write(&unrelated_sample, []).unwrap();
+    let unrelated_project = projects.join("Unselected.nota");
+    ndms_storage::save_as(&ProjectDocument::new(), &unrelated_project).unwrap();
+    assert_eq!(
+        browser.state.project_picker_directory(),
+        Some(projects.as_path())
+    );
+    assert_eq!(
+        browser.state.audio_import_directory(),
+        Some(samples.as_path())
+    );
+    assert!(!browser.state.in_approved_folder(&unrelated_sample));
+    assert!(!browser.state.can_open_project(&unrelated_project, false));
+    assert!(!has_label(&browser.frame(Vec::new()), "Unselected"));
+
+    let custom_projects = folder(&root, "Selected projects");
+    let custom_samples = folder(&root, "Selected samples");
+    browser.state.set_projects_folder(&custom_projects).unwrap();
+    browser
+        .state
+        .approve_folder(&browser.ctx, &custom_samples)
+        .unwrap();
+    browser.frame(Vec::new());
+
+    let mut reopened = open(Tab::Projects);
+    let frame = reopened.frame(Vec::new());
+    assert_eq!(
+        reopened.state.project_picker_directory(),
+        Some(custom_projects.as_path())
+    );
+    assert_eq!(
+        reopened.state.audio_import_directory(),
+        Some(custom_samples.as_path())
+    );
+    reopened.click(&frame, "Clear", 0);
+    let frame = reopened.frame(Vec::new());
+    assert!(has_label(&frame, &projects_label));
+    assert_eq!(
+        reopened.state.project_picker_directory(),
+        Some(projects.as_path())
+    );
+    assert!(!reopened.state.can_open_project(&unrelated_project, false));
+
+    reopened.click(&frame, "Settings", 0);
+    let frame = reopened.frame(Vec::new());
+    reopened.click(&frame, "Remove from browser", 0);
+    let mut reopened = open(Tab::Settings);
+    assert!(has_label(&reopened.frame(Vec::new()), &samples_label));
+    assert_eq!(
+        reopened.state.project_picker_directory(),
+        Some(projects.as_path())
+    );
+    assert_eq!(
+        reopened.state.audio_import_directory(),
+        Some(samples.as_path())
+    );
+    assert!(!reopened.state.in_approved_folder(&unrelated_sample));
+}

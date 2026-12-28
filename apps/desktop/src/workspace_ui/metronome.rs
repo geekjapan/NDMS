@@ -219,29 +219,15 @@ impl Editor {
         blocked: bool,
         actions: &mut Vec<Action>,
     ) {
-        let language = settings.preview().language;
+        let language = settings.preview().ui_language();
+        let translation = settings.preview().translation();
         let preferences = &mut settings.current;
-        let tr = |label| language.text(label);
+        let tr = |label| translation.text(label);
         let stamp = workspace.session.stamp();
-        let enabled = workspace.session.document().manifest()["transport"]["metronomeOn"]
-            .as_bool()
-            .unwrap_or(false);
-        let click = ui
-            .add_enabled(!blocked, egui::Button::new(tr("Click")).selected(enabled))
-            .on_hover_text(format!(
-                "{}  ·  {}",
-                tr("Right-click to edit the click pattern"),
-                preferences.label(ui.ctx(), crate::settings::Shortcut::Metronome)
-            ));
+        let (click, options) = transport_buttons(ui, workspace, language, preferences, blocked);
         if click.clicked() {
             actions.push(Action::ToggleMetronome);
         }
-        let options = ui
-            .add_enabled(!blocked, theme::quiet_button("▾"))
-            .on_hover_text(tr("Metronome settings"));
-        options.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, !blocked, tr("Metronome settings"))
-        });
         let popup = Popup::menu(&options).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
         let popup_id = popup.get_id();
         if blocked || click.clicked() {
@@ -390,7 +376,7 @@ impl Editor {
         preferences: &mut Preferences,
         actions: &mut Vec<Action>,
     ) {
-        let language = preferences.language;
+        let language = preferences.ui_language();
         let tr = |label| language.text(label);
         let original_count = marker.pulses_per_bar().clamp(1, 32) as u8;
         let mut count = original_count;
@@ -576,6 +562,33 @@ impl Editor {
         });
         ui.label(tr("A short audio file, up to 2 seconds."));
     }
+}
+
+pub(super) fn transport_buttons(
+    ui: &mut Ui,
+    workspace: &Workspace,
+    language: Language,
+    preferences: &Preferences,
+    blocked: bool,
+) -> (egui::Response, egui::Response) {
+    let tr = |label| language.text(label);
+    let enabled = workspace.session.document().manifest()["transport"]["metronomeOn"]
+        .as_bool()
+        .unwrap_or(false);
+    let click = ui
+        .add_enabled(!blocked, egui::Button::new(tr("Click")).selected(enabled))
+        .on_hover_text(format!(
+            "{}  ·  {}",
+            tr("Right-click to edit the click pattern"),
+            preferences.label(ui.ctx(), crate::settings::Shortcut::Metronome)
+        ));
+    let options = ui
+        .add_enabled(!blocked, theme::quiet_button("▾"))
+        .on_hover_text(tr("Metronome settings"));
+    options.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, !blocked, tr("Metronome settings"))
+    });
+    (click, options)
 }
 
 fn accent_name(level: u64) -> &'static str {

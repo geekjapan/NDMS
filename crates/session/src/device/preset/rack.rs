@@ -8,6 +8,7 @@ use ndms_instruments::{
     MOSAIC_SAMPLE_PREFIX, mosaic_program_summary, mosaic_program_text, with_mosaic_program,
 };
 use ndms_media::Audio;
+use ndms_plugins::{PluginId, PluginState};
 use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument, RackGrainAddress};
 use ndms_racks::{Payload, RackKind, RackState, links};
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ const UNSUPPORTED: SessionError = SessionError::InvalidEdit("expected a built-in
 const EXTERNAL_MOSAIC: SessionError =
     SessionError::InvalidEdit("rack preset needs Mosaic samples imported into the project");
 const LIMIT: SessionError = SessionError::InvalidEdit("rack preset exceeds its size limit");
+const NONPORTABLE: SessionError = SessionError::InvalidEdit("rack contains unsupported devices");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RackPreset {
@@ -58,7 +60,7 @@ pub fn capture_rack(
     let builtin = device::code(node, kind)?;
     rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
     let mut state = rack_edit::read_at(document, node, position)?;
-    check_portability(&state)?;
+    make_portable(&mut state)?;
     check_grain_sources(&state, document, track, None)?;
 
     let mut samples = Vec::new();
@@ -112,8 +114,11 @@ pub(in crate::device) fn apply(
     preset: &RackPreset,
 ) -> Result<(), SessionError> {
     let (rack_kind, label) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+    let mut remaining = MAX_STATE_BYTES
+        .checked_sub(preset.state.len())
+        .ok_or(LIMIT)?;
     let mut state = RackState::decode(rack_kind, &preset.state)?;
-    check_portability(&state)?;
+    make_portable(&mut state)?;
 
     // The saved slot namespace is independent of both projects' sample paths.
     let mut used = vec![false; preset.samples.len()];
@@ -124,9 +129,6 @@ pub(in crate::device) fn apply(
     if !used.into_iter().all(|used| used) {
         return Err(EXTERNAL_MOSAIC);
     }
-    let mut remaining = MAX_STATE_BYTES
-        .checked_sub(preset.state.len())
-        .ok_or(LIMIT)?;
     let mut samples = Vec::with_capacity(preset.samples.len());
     for wav in &preset.samples {
         if wav.len() > remaining {
@@ -173,7 +175,11 @@ pub(in crate::device) fn apply(
                 return Err(UNSUPPORTED);
             }
             let before = rack_edit::read_at(&edit.document, node, position)?;
-            check_portability(&before)?;
+            if !device::replaceable_rack(&before) {
+                return Err(SessionError::InvalidEdit(
+                    "rack contains hosted or Custom devices",
+                ));
+            }
             check_grain_sources(&before, &edit.document, track, None)?;
             if before == state
                 && samples.is_empty()
@@ -211,11 +217,31 @@ pub(in crate::device) fn apply(
     Ok(())
 }
 
-fn check_portability(rack: &RackState) -> Result<(), SessionError> {
-    if !device::replaceable_rack(rack) {
-        return Err(SessionError::InvalidEdit(
-            "rack contains hosted or Custom devices",
-        ));
+fn make_portable(rack: &mut RackState) -> Result<(), SessionError> {
+    if rack.kind != RackKind::Audio {
+        return device::replaceable_rack(rack)
+            .then_some(())
+            .ok_or(NONPORTABLE);
+    }
+    for child in rack.chains.iter_mut().flat_map(|chain| &mut chain.effects) {
+        if child.kind >= 0 {
+            if child.kind == 28 || !ndms_effects::builtin_is_supported(child.kind as u32) {
+                return Err(NONPORTABLE);
+            }
+            continue;
+        }
+        let id: PluginId = child.plugin_id.parse().map_err(|_| NONPORTABLE)?;
+        if matches!(id, PluginId::AuInstrument { .. }) {
+            return Err(NONPORTABLE);
+        }
+        let state = child.payload.bytes().ok_or(NONPORTABLE)?;
+        if !state.is_empty() {
+            PluginState::from_bytes(id, state.to_vec())?;
+        }
+        child.plugin_id = id.to_string();
+        // The saved device needs its own processing approval after restore.
+        child.bypassed = true;
+        child.preview.clear();
     }
     Ok(())
 }

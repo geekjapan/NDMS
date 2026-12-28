@@ -12,6 +12,8 @@ use ndms_session::{Command, DeviceId, DeviceKind, SessionError, Stamp, TrackId, 
 use crate::devices_editor::{chain_rows, registered_slug, stage_values};
 use crate::{Action, Desktop, View, Workspace, browser::BrowserState};
 
+use super::{UsageKey, UserPresetId, semantic};
+
 const STAGES: [DeviceKind; 3] = [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi];
 
 #[derive(Clone, PartialEq)]
@@ -22,6 +24,17 @@ enum Source {
     User(PresetPatch),
 }
 
+impl Source {
+    fn usage_key(&self, stage: DeviceKind, builtin: i32, name: &str) -> UsageKey {
+        match self {
+            Self::Builtin => UsageKey::Builtin(stage, builtin),
+            Self::Plugin(id, _) => UsageKey::Plugin(*id),
+            Self::Factory(id) => UsageKey::Factory(id),
+            Self::User(_) => UsageKey::User(UserPresetId::new(stage, builtin, name)),
+        }
+    }
+}
+
 pub(super) struct Entry {
     pub(super) name: String,
     pub(super) stage: DeviceKind,
@@ -29,13 +42,21 @@ pub(super) struct Entry {
     source: Source,
     name_key: String,
     search: String,
+    descriptor: semantic::Descriptor,
 }
 
 impl Entry {
-    fn new(name: String, stage: DeviceKind, builtin: i32, source: Source, aliases: &str) -> Self {
-        let name_key = name.to_lowercase();
+    fn new(
+        name: String,
+        stage: DeviceKind,
+        builtin: i32,
+        source: Source,
+        aliases: &str,
+        descriptor: semantic::Descriptor,
+    ) -> Self {
+        let name_key = semantic::normalize(&name);
         let slug = registered_slug(stage, builtin).unwrap_or_default();
-        let search = format!("{name_key} {slug} {aliases} {}", family(stage)).to_lowercase();
+        let search = semantic::normalize(&format!("{name_key} {slug} {aliases} {}", family(stage)));
         Self {
             name,
             stage,
@@ -43,6 +64,7 @@ impl Entry {
             source,
             name_key,
             search,
+            descriptor,
         }
     }
 
@@ -64,17 +86,25 @@ impl Entry {
         }
     }
 
-    pub(super) fn score(&self, query: &str) -> Option<u8> {
-        score(query, &self.name_key, &self.search)
+    pub(super) fn score(&self, query: &semantic::Query) -> Option<semantic::Match> {
+        let lexical =
+            score(&query.text, &self.name_key, &self.search).map(semantic::Match::lexical);
+        if lexical.is_some_and(|hit| hit.rank <= 20) {
+            return lexical;
+        }
+        let leftover = if query.lexical.is_empty() {
+            Some(0)
+        } else {
+            score(&query.lexical, &self.name_key, &self.search)
+        };
+        let meaning = self.descriptor.score(query, leftover);
+        meaning
+            .filter(|hit| lexical.is_none_or(|lexical| hit.rank < lexical.rank))
+            .or(lexical)
     }
 
-    pub(super) fn usage_key(&self) -> Option<super::UsageKey> {
-        Some(match self.source {
-            Source::Builtin => super::UsageKey::Builtin(self.stage, self.builtin),
-            Source::Plugin(id, _) => super::UsageKey::Plugin(id),
-            Source::Factory(id) => super::UsageKey::Factory(id),
-            Source::User(_) => return None,
-        })
+    pub(super) fn usage_key(&self) -> UsageKey {
+        self.source.usage_key(self.stage, self.builtin, &self.name)
     }
 }
 
@@ -110,7 +140,7 @@ pub(super) fn score(query: &str, name: &str, search: &str) -> Option<u8> {
     Some(score)
 }
 
-fn one_edit(left: &str, right: &str) -> bool {
+pub(super) fn one_edit(left: &str, right: &str) -> bool {
     let mut left = left.chars().peekable();
     let mut right = right.chars().peekable();
     while left.peek().is_some() && left.peek() == right.peek() {
@@ -141,12 +171,14 @@ fn builtins() -> &'static [Entry] {
             .flat_map(|stage| {
                 crate::browser::palette_builtins(stage).map(
                     move |(builtin, name, aliases, category)| {
+                        let (descriptor, keywords) = semantic::Descriptor::builtin(stage, builtin);
                         Entry::new(
                             name,
                             stage,
                             builtin,
                             Source::Builtin,
-                            &format!("{aliases} {category}"),
+                            &format!("{aliases} {category} {keywords}"),
+                            descriptor,
                         )
                     },
                 )
@@ -167,6 +199,12 @@ fn factory() -> &'static [Entry] {
                     preset.builtin_kind,
                     Source::Factory(&preset.id),
                     &preset.category,
+                    semantic::Descriptor::preset(
+                        preset.kind,
+                        preset.builtin_kind,
+                        &semantic::normalize(preset.name()),
+                        &semantic::normalize(&preset.category),
+                    ),
                 )
             })
             .collect()
@@ -177,12 +215,19 @@ pub(super) fn user_presets(browser: &BrowserState) -> Vec<Entry> {
     browser
         .palette_presets()
         .map(|(name, patch)| {
+            let descriptor = semantic::Descriptor::preset(
+                patch.kind,
+                patch.builtin_kind,
+                &semantic::normalize(name),
+                "",
+            );
             Entry::new(
                 name.to_owned(),
                 patch.kind,
                 patch.builtin_kind,
                 Source::User(patch),
                 "",
+                descriptor,
             )
         })
         .collect()
@@ -200,16 +245,17 @@ pub(super) fn plugin_entry(plugin: &PluginDescriptor) -> Option<Entry> {
         || format.to_owned(),
         |vendor| format!("{vendor} · {format}"),
     );
-    let aliases = format!(
-        "{detail} {} plugin",
-        plugin.category.as_deref().unwrap_or_default()
-    );
+    let category = plugin.category.as_deref().unwrap_or_default();
+    let (descriptor, keywords) =
+        semantic::Descriptor::plugin(&plugin.name, vendor.unwrap_or_default(), category, stage);
+    let aliases = format!("{detail} {category} plugin {keywords}");
     Some(Entry::new(
         plugin.name.clone(),
         stage,
         -1,
         Source::Plugin(plugin.id, detail),
         &aliases,
+        descriptor,
     ))
 }
 
@@ -736,18 +782,13 @@ impl Desktop {
             self.show_devices_detail();
         }
         let message = format!("Applied {}", insert.item.name);
-        let key = match insert.item.source {
-            Source::Builtin => Some(super::UsageKey::Builtin(
-                insert.item.stage,
-                insert.item.builtin,
-            )),
-            Source::Plugin(id, _) => Some(super::UsageKey::Plugin(id)),
-            Source::Factory(id) => Some(super::UsageKey::Factory(id)),
-            Source::User(_) => None,
-        };
-        if let Some(key) = key {
-            self.palette_usage.record(key, true);
-        }
+        self.palette_usage.record(
+            insert
+                .item
+                .source
+                .usage_key(insert.item.stage, insert.item.builtin, &insert.item.name),
+            true,
+        );
         if stamp != insert.stamp {
             self.palette_undo = Some(UndoNotice {
                 stamp,
@@ -806,7 +847,7 @@ impl Desktop {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(&notice.message).truncate());
-                        let language = self.settings.preview().language;
+                        let language = self.settings.preview().ui_language();
                         let undo = ui.button(language.text("Undo"));
                         undo.widget_info(|| {
                             egui::WidgetInfo::labeled(

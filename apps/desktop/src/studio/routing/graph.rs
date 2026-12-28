@@ -363,9 +363,6 @@ impl Editor {
                     if !ui.is_rect_visible(rect.expand(JACK_RADIUS)) {
                         continue;
                     }
-                    if cv_control.is_some() && ui.rect_contains_pointer(rect) {
-                        cv_control = None;
-                    }
                     let device = scope.and_then(|track| {
                         let NodeId::Device(id) = node.id else {
                             return None;
@@ -834,15 +831,22 @@ impl Editor {
                         if !cancelled
                             && (released || cv_control.is_some())
                             && ui.clip_rect().contains(pointer)
+                            && let Some(to) = nodes.iter().rev().find_map(|(node, _)| {
+                                node.inputs
+                                    .iter()
+                                    .find_map(|&jack| {
+                                        let port = (node.id, jack);
+                                        let center = anchor(port, false)?;
+                                        (center.distance(pointer) <= JACK_RADIUS).then_some(port)
+                                    })
+                                    .or_else(|| {
+                                        (from.1 == Jack::Cv
+                                            && positioned[&node.id].1.contains(pointer))
+                                        .then_some((node.id, Jack::Cv))
+                                    })
+                            })
                         {
-                            let target = nodes.iter().rev().find_map(|(node, _)| {
-                                node.inputs.iter().find_map(|&jack| {
-                                    let port = (node.id, jack);
-                                    let center = anchor(port, false)?;
-                                    (center.distance(pointer) <= JACK_RADIUS).then_some(port)
-                                })
-                            });
-                            let direct = cv_control.filter(|_| target.is_none()).and_then(
+                            let direct = cv_control.filter(|(node, _, _)| *node == to.0).and_then(
                                 |(node, parameter, rect)| {
                                     let command = cv::direct_parameter(
                                         graph, session, from, node, parameter,
@@ -859,26 +863,12 @@ impl Editor {
                             if released && let Some(command) = direct {
                                 input.commands.push(command);
                             } else if released {
-                                let target = target.or_else(|| {
-                                    if from.1 != Jack::Cv {
-                                        return None;
-                                    }
-                                    nodes.iter().rev().find_map(|(node, _)| {
-                                        let port = (node.id, Jack::Cv);
-                                        let (_, bounds) = positioned.get(&node.id)?;
-                                        (bounds.contains(pointer)
-                                            && cv::Editor::accepts_drag(graph, from, port))
-                                        .then_some(port)
-                                    })
-                                });
-                                if let Some(to) = target {
-                                    if from.1 == Jack::Cv {
-                                        self.cv.drop_drag(graph, session, from, to, input);
-                                    } else {
-                                        input
-                                            .commands
-                                            .extend(graph.command(session, strips, from, to, true));
-                                    }
+                                if from.1 == Jack::Cv {
+                                    self.cv.drop_drag(graph, session, from, to, input);
+                                } else {
+                                    input
+                                        .commands
+                                        .extend(graph.command(session, strips, from, to, true));
                                 }
                             }
                         }

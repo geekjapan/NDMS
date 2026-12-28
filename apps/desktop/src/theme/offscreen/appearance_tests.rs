@@ -54,10 +54,12 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
     app.show_mixer = true;
     app.detached = true;
     let children = Rc::new(RefCell::new(BTreeMap::new()));
+    let clip_click = Rc::new(RefCell::new(None));
 
     // Exercise the three detached viewport draw callbacks with synthetic input.
     Context::set_immediate_viewport_renderer({
         let children = Rc::downgrade(&children);
+        let clip_click = Rc::downgrade(&clip_click);
         move |ctx, mut viewport| {
             let mut input = RawInput {
                 viewport_id: viewport.ids.this,
@@ -69,12 +71,18 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
             };
             input.viewports.entry(viewport.ids.this).or_default().parent =
                 Some(viewport.ids.parent);
+            let title = viewport.builder.title.unwrap();
+            if title == "NDMS Clip Editor" {
+                input
+                    .events
+                    .extend(clip_click.upgrade().unwrap().borrow_mut().take());
+            }
             let output = ctx.run(input, |ctx| (viewport.viewport_ui_cb)(ctx));
             children
                 .upgrade()
                 .unwrap()
                 .borrow_mut()
-                .insert(viewport.builder.title.unwrap(), output);
+                .insert(title, output);
         }
     });
     let frame = |app: &mut Desktop, events| {
@@ -94,15 +102,17 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
     };
 
     let docked = frame(&mut app, vec![]);
-    let floated = frame(&mut app, vec![widget(&docked, "Float", Action::Click)]);
-    frame(
-        &mut app,
-        vec![widget(
-            &floated,
-            "Synth: Open this device in a separate window",
-            Action::Click,
-        )],
-    );
+    frame(&mut app, vec![widget(&docked, "Float", Action::Click)]);
+    frame(&mut app, vec![]);
+    *clip_click.borrow_mut() = Some(widget(
+        &children.borrow()["NDMS Clip Editor"],
+        "Synth: Open this device in a separate window",
+        Action::Click,
+    ));
+    frame(&mut app, vec![]);
+    assert!(clip_click.borrow().is_none());
+    frame(&mut app, vec![]);
+    node(&children.borrow()["Synth · Keys"], "Dock device editor");
     app.settings.open();
 
     let expect_viewports = |root: &FullOutput, classic, settings_open| {

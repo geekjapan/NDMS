@@ -8,7 +8,7 @@ use eframe::egui::{self, RichText, Ui};
 use ndms_export::{ExportFormat, ExportOptions, one_bar_tail_end};
 use ndms_transport::{MeterMap, TempoMap};
 
-use crate::settings::Language;
+use crate::settings::Translation;
 use crate::theme::{DANGER, primary_button, quiet_button, secondary, strong, text_edit};
 use crate::{ExportDraft, Workspace, files};
 
@@ -68,9 +68,9 @@ impl ExportForm {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, language: Language) -> Option<bool> {
+    pub(super) fn show(&mut self, ui: &mut Ui, translation: &Translation) -> Option<bool> {
         let draft = &mut self.draft;
-        let tr = |s: &'static str| language.text(s);
+        let tr = |s: &'static str| translation.text(s);
         let formats = [
             (ExportFormat::WavF32, "WAV 32-bit float"),
             (ExportFormat::Wav24, "WAV 24-bit PCM"),

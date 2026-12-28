@@ -8,6 +8,7 @@ use eframe::egui::{self, Align2, FontId, Painter, Rect, Shape, Stroke, Ui};
 use ndms_effects::Effect;
 use serde_json::json;
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::{Gesture, Panel, oversampling, tabs};
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
 
@@ -22,6 +23,23 @@ const RESPONSE_START: usize = 32;
 const RESPONSE_POINTS: usize = 96;
 const SCOPE: usize = RESPONSE_START + 4 * RESPONSE_POINTS;
 const HEIGHT: f32 = 124.0;
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    response(ui, panel, &AMP);
+    controls.choice(
+        ui,
+        panel,
+        0,
+        "Model",
+        &["Clean", "Boost", "Blues", "Rock", "Lead", "Heavy", "Bass"],
+    );
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 1, ("Gain", ""), Scale::Native, 1);
+        controls.number(ui, panel, 2, ("Bass", ""), Scale::Native, 1);
+        controls.number(ui, panel, 4, ("Treble", ""), Scale::Native, 1);
+        controls.number(ui, panel, 7, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Amp", "Cab", "Harmonics"]) {

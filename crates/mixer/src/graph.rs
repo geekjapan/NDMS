@@ -474,6 +474,7 @@ struct Taps {
 
 struct Connections {
     ancestors: Vec<Vec<usize>>,
+    targets: Vec<Vec<usize>>,
     solo: Vec<bool>,
     own_solo: Vec<bool>,
     returns: [Option<usize>; SENDS],
@@ -549,6 +550,7 @@ impl Connections {
         }
         Ok(Self {
             ancestors,
+            targets,
             solo,
             own_solo,
             returns,
@@ -609,7 +611,7 @@ impl Graph {
             law,
             cue_gain,
         } = Manifest::read(doc, per_insert)?;
-        let connections = Connections::new(&strips)?;
+        let mut connections = Connections::new(&strips)?;
         let master_index = strips.len() - 1;
         let mut builder = Builder {
             stages: Vec::with_capacity(
@@ -782,7 +784,7 @@ impl Graph {
         let main_input = taps[master_index].dry;
         let tracks = taps.iter().map(|tap| tap.post).collect();
         let mut graph = builder.finish((main, main_input), cue, tracks, automated, law)?;
-        graph.monitors = monitor::TrackMonitor::prepare(doc, &strips, &connections)?;
+        graph.monitors = monitor::TrackMonitor::prepare(doc, &strips, &mut connections)?;
         graph.group_descendants = vec![Vec::new(); master_index];
         for (track, ancestors) in connections.ancestors.into_iter().enumerate() {
             for group in ancestors {

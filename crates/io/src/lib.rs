@@ -643,10 +643,23 @@ impl Output {
         clock: RecordingClock,
         retake_frame: Option<u64>,
     ) -> Result<Option<ndms_realtime::BusCapture>, ndms_realtime::BusCaptureStartError> {
+        self.arm_rolling_take(stamp, bus, clock, retake_frame, false)
+            .map(|take| take.bus)
+    }
+
+    /// Start the slot snapshot at the same sample as the timestamped device inputs.
+    pub fn arm_rolling_take(
+        &mut self,
+        stamp: GraphStamp,
+        bus: Option<(ndms_engine::NodeId, usize)>,
+        clock: RecordingClock,
+        retake_frame: Option<u64>,
+        follow_session: bool,
+    ) -> Result<ndms_realtime::RollingCapture, ndms_realtime::BusCaptureStartError> {
         let counters = Arc::clone(&self.counters);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let _ = midi_host_time();
-        self.control.arm_rolling_capture(
+        self.control.arm_rolling_take(
             stamp,
             bus,
             retake_frame,
@@ -660,6 +673,7 @@ impl Output {
                 let host = if host == 0 { midi_host_time() } else { host };
                 clock.start_rolling(host.max(1), frame)
             }),
+            follow_session,
         )
     }
 

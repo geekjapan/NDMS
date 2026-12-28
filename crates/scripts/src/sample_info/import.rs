@@ -16,6 +16,11 @@ use crate::{
 #[cfg(feature = "worker")]
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("add_session_audio_file", &["trackId", "scene", "path"]),
+    (
+        "load_chain_sample",
+        &["trackId", "chain", "path", "rootNote"],
+    ),
+    ("load_rhythm_voice_sample", &["trackId", "voice", "path"]),
     ("add_sampler_track", &["path", "rootNote", "detectRoot"]),
     ("add_grain_track", &["path", "rootNote", "detectRoot"]),
     (
@@ -164,22 +169,108 @@ pub(crate) struct Args {
     #[serde(default)]
     detect_root: bool,
 }
-fn middle_c() -> u8 {
+pub(crate) fn middle_c() -> u8 {
     60
 }
 
-pub(crate) fn stage_slot(
-    project: &ProjectView,
+pub(crate) enum SampleDestination {
+    Slot {
+        scene: usize,
+        length: f64,
+    },
+    Chain {
+        chain: usize,
+        root: u8,
+        name: String,
+    },
+    Voice {
+        voice: u8,
+        name: String,
+    },
+}
+
+impl SampleDestination {
+    pub(crate) fn command(
+        self,
+        track: ndms_session::TrackId,
+        asset: PreparedAudio,
+    ) -> ndms_session::Command {
+        use ndms_session::Command;
+        match self {
+            Self::Slot { scene, length } => {
+                Command::add_prepared_session_audio(track, scene, asset, length)
+            }
+            Self::Chain { chain, root, name } => {
+                Command::load_chain_sample(track, chain, asset, root, name)
+            }
+            Self::Voice { voice, name } => {
+                Command::load_rhythm_voice_sample(track, voice, asset, name)
+            }
+        }
+    }
+}
+
+pub(crate) fn stage_destination(
+    project: &mut ProjectView,
     arrangement: &mut Arrangement,
-    track: u32,
-    scene: usize,
-    path: &str,
+    edit: &Edit,
     used: &mut usize,
-) -> Result<f64, &'static str> {
-    let source = approved_source(project, path, used)?;
-    let length = source.frames as f64 / f64::from(source.sample_rate) * source.slot_bpm / 60.0;
-    arrangement.stage_sample_slot(track, scene, length)?;
-    Ok(length)
+) -> Result<Option<(u32, SampleDestination)>, &'static str> {
+    let (track, destination) = match *edit {
+        Edit::AddSessionAudioFile {
+            track_id,
+            scene,
+            ref path,
+        } => {
+            let source = approved_source(project, path, used)?;
+            let length =
+                source.frames as f64 / f64::from(source.sample_rate) * source.slot_bpm / 60.0;
+            arrangement.stage_sample_slot(track_id, scene, length)?;
+            (track_id, SampleDestination::Slot { scene, length })
+        }
+        Edit::LoadChainSample {
+            track_id,
+            chain,
+            ref path,
+            root_note,
+        } => {
+            let name = approved_source(project, path, used)?.name.clone();
+            if root_note > 127
+                || !project.racks.contains_key(&track_id)
+                || project
+                    .rack_layouts
+                    .get(&track_id)
+                    .and_then(|layout| layout.chains.get(chain))
+                    .is_none_or(|row| row.instrument_kind != 1)
+            {
+                return Err("expected a rack Sampler chain and a MIDI root note");
+            }
+            project.replace_rack_sample(track_id);
+            (
+                track_id,
+                SampleDestination::Chain {
+                    chain,
+                    root: root_note,
+                    name,
+                },
+            )
+        }
+        Edit::LoadRhythmVoiceSample {
+            track_id,
+            voice,
+            ref path,
+        } => {
+            let name = approved_source(project, path, used)?.name.clone();
+            let voice = voice.clamp(0, 7) as u8;
+            project
+                .rhythm_controls_for_edit(track_id)?
+                .stage_voice_sample(voice)
+                .map_err(|_| "invalid Rhythm sample destination")?;
+            (track_id, SampleDestination::Voice { voice, name })
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((track, destination)))
 }
 
 fn approved_source<'a>(

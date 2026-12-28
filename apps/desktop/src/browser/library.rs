@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::path::{self, Path, PathBuf};
 
+use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -28,37 +32,252 @@ pub(super) struct Preferences {
     pub(super) warp_loops: Option<bool>,
     pub(super) match_key: bool,
     pub(super) presets: Vec<Preset>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) preset_trash: Vec<Preset>,
+    #[serde(skip)]
+    revision: Cell<Option<SettingsRevision>>,
+    #[serde(skip)]
+    location: RefCell<Option<SettingsLocation>>,
     pub(super) devices: super::devices::Preferences,
     pub(super) projects_folder: Option<PathBuf>,
     pub(super) projects_sort: super::projects::SortOrder,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SettingsRevision {
+    directory: LibraryDirectoryIdentity,
+    file: LibraryFileIdentity,
+    contents: SettingsContents,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SettingsContents {
+    bytes: u64,
+    fingerprint: u64,
+}
+
+impl SettingsContents {
+    fn read(file: &mut File, limit: u64) -> io::Result<Self> {
+        let bytes = file.metadata()?.len();
+        if bytes > limit {
+            return Err(io::Error::other("Browser settings changed on disk"));
+        }
+        file.rewind()?;
+        let mut hasher = DefaultHasher::new();
+        let mut buffer = [0; 8192];
+        let mut left = bytes;
+        while left > 0 {
+            let count = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..count])?;
+            hasher.write(&buffer[..count]);
+            left -= count as u64;
+        }
+        if file.read(&mut buffer[..1])? != 0 {
+            return Err(io::Error::other("Browser settings changed on disk"));
+        }
+        file.rewind()?;
+        Ok(Self {
+            bytes,
+            fingerprint: hasher.finish(),
+        })
+    }
+}
+
+struct SettingsLocation {
+    path: PathBuf,
+    anchor: PathBuf,
+    identity: LibraryDirectoryIdentity,
+}
+
+impl SettingsLocation {
+    fn resolve(path: &Path) -> Result<Self, String> {
+        let absolute = path::absolute(path).map_err(settings_access)?;
+        let (folder, name) = absolute
+            .parent()
+            .zip(absolute.file_name())
+            .ok_or("The Browser settings path is invalid.")?;
+        // Resolve aliases above the settings folder, leaving the folder and file for no-follow opens.
+        let mut ancestor = folder.parent().unwrap_or(folder);
+        let canonical = loop {
+            match ancestor.canonicalize() {
+                Ok(canonical) => break canonical,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or_else(|| settings_access(error))?;
+                }
+                Err(error) => return Err(settings_access(error)),
+            }
+        };
+        let directory = LibraryDirectory::open(&canonical, false).map_err(settings_access)?;
+        let tail = folder
+            .strip_prefix(ancestor)
+            .expect("ancestor is a folder prefix");
+        Ok(Self {
+            path: canonical.join(tail).join(name),
+            anchor: canonical,
+            identity: directory.identity(),
+        })
+    }
+
+    fn folder(&self) -> &Path {
+        self.path.parent().expect("settings directory")
+    }
+
+    fn name(&self) -> &OsStr {
+        self.path.file_name().expect("settings filename")
+    }
+
+    fn pin_folder(mut self, directory: &LibraryDirectory) -> Self {
+        self.anchor = directory.path().to_owned();
+        self.identity = directory.identity();
+        self
+    }
+
+    fn check(&self, current: &Self) -> Result<(), String> {
+        if self.path != current.path
+            || LibraryDirectory::open(&self.anchor, false)
+                .map(|anchor| anchor.identity())
+                .ok()
+                != Some(self.identity)
+        {
+            return Err(
+                "The preset storage folder changed. Reopen NDMS before making changes.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Preferences {
     pub(super) fn load(path: &Path) -> Result<Self, String> {
-        match File::open(path) {
-            Ok(file) => serde_json::from_reader(BufReader::new(file))
-                .map_err(|error| format!("Browser settings could not be read: {error}")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(format!("Browser settings could not be opened: {error}")),
-        }
+        let mut location = SettingsLocation::resolve(path)?;
+        let directory = match LibraryDirectory::open(location.folder(), false) {
+            Ok(directory) => Some(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(settings_access(error)),
+        };
+        location.check(&SettingsLocation::resolve(path)?)?;
+        let settings = if let Some(directory) = directory {
+            location = location.pin_folder(&directory);
+            if let Some((file, revision)) = read_settings(&directory, location.name(), u64::MAX)? {
+                let settings: Self =
+                    serde_json::from_reader(BufReader::new(file)).map_err(settings_access)?;
+                settings.revision.set(Some(revision));
+                settings
+            } else {
+                Self::default()
+            }
+        } else {
+            Self::default()
+        };
+        location.check(&SettingsLocation::resolve(path)?)?;
+        settings.location.replace(Some(location));
+        Ok(settings)
     }
 
     pub(super) fn save(&self, path: &Path) -> Result<(), String> {
-        let write = || -> io::Result<()> {
-            let folder = path.parent().expect("browser settings have a parent");
-            fs::create_dir_all(folder)?;
-            let temp = tempfile::NamedTempFile::new_in(folder)?;
-            {
-                let mut writer = BufWriter::new(temp.as_file());
+        let location = self.resolve_location(path)?;
+        let expected = self.revision.get();
+        let directory = LibraryDirectory::open(location.folder(), expected.is_none())
+            .map_err(settings_access)?;
+        location.check(&self.resolve_location(path)?)?;
+        let location = location.pin_folder(&directory);
+        let name = location.name();
+        let _lock = directory.update_lock().map_err(settings_access)?;
+
+        let mut contents = None;
+        let stage = directory
+            .stage_with(|file| {
+                let mut writer = BufWriter::new(&mut *file);
                 serde_json::to_writer_pretty(&mut writer, self)?;
                 writer.flush()?;
-            }
-            temp.as_file().sync_all()?;
-            temp.persist(path).map_err(|error| error.error)?;
-            Ok(())
-        };
-        write().map_err(|error| format!("Browser settings could not be saved: {error}"))
+                drop(writer);
+                contents = Some(SettingsContents::read(file, u64::MAX)?);
+                Ok(())
+            })
+            .map_err(settings_access)?;
+        let file = stage.file_identity().map_err(settings_access)?;
+        self.check_revision(&directory, name)?;
+        location.check(&self.resolve_location(path)?)?;
+        if let Some(expected) = expected {
+            stage.replace_checked(name, expected.file)
+        } else {
+            stage.publish_new(name)
+        }
+        .map_err(settings_access)?;
+
+        self.revision.set(Some(SettingsRevision {
+            directory: directory.identity(),
+            file,
+            contents: contents.expect("written settings"),
+        }));
+        self.location.replace(Some(location));
+        Ok(())
     }
+
+    pub(super) fn revealable_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let location = self.resolve_location(path)?;
+        let directory =
+            LibraryDirectory::open(location.folder(), false).map_err(settings_access)?;
+        self.check_revision(&directory, location.name())?;
+        if self.revision.get().is_none() {
+            return Err("No saved preset storage is available.".into());
+        }
+        let canonical = location.folder().canonicalize().map_err(settings_access)?;
+        let target = LibraryDirectory::open(&canonical, false).map_err(settings_access)?;
+        if target.identity() != directory.identity() {
+            return Err("The preset storage folder changed.".into());
+        }
+        let location = location.pin_folder(&directory);
+        location.check(&self.resolve_location(path)?)?;
+        Ok(canonical.join(location.name()))
+    }
+
+    fn resolve_location(&self, path: &Path) -> Result<SettingsLocation, String> {
+        let location = SettingsLocation::resolve(path)?;
+        if let Some(bound) = self.location.borrow().as_ref() {
+            bound.check(&location)?;
+        }
+        Ok(location)
+    }
+
+    fn check_revision(&self, directory: &LibraryDirectory, name: &OsStr) -> Result<(), String> {
+        let expected = self.revision.get();
+        let actual = read_settings(
+            directory,
+            name,
+            expected.map_or(0, |revision| revision.contents.bytes),
+        )?
+        .map(|(_, revision)| revision);
+        if actual != expected {
+            return Err(
+                "Browser settings changed on disk. Reopen NDMS before making changes.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn read_settings(
+    directory: &LibraryDirectory,
+    name: &OsStr,
+    max_bytes: u64,
+) -> Result<Option<(File, SettingsRevision)>, String> {
+    let (mut file, identity) = match directory.open_file_with_identity(name) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(settings_access(error)),
+    };
+    let contents = SettingsContents::read(&mut file, max_bytes).map_err(settings_access)?;
+    let revision = SettingsRevision {
+        directory: directory.identity(),
+        file: identity,
+        contents,
+    };
+    Ok(Some((file, revision)))
+}
+
+fn settings_access(error: impl std::fmt::Display) -> String {
+    format!("Browser settings could not be accessed: {error}")
 }
 
 pub(super) struct Entry {

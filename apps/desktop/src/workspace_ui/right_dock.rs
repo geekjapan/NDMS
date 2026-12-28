@@ -158,6 +158,22 @@ fn show_saved_review(
 }
 
 impl Desktop {
+    pub(crate) fn assistant_visible(&self) -> bool {
+        self.settings.current.dock_sizes.assistant_shown
+    }
+
+    pub(crate) fn set_assistant_visible(&mut self, ctx: &Context, shown: bool) {
+        if shown == self.assistant_visible() {
+            return;
+        }
+        self.settings.current.dock_sizes.assistant_shown = shown;
+        if !shown {
+            self.assistant.close_model();
+            surrender_pane_focus(ctx, ASSISTANT);
+        }
+        ctx.request_repaint();
+    }
+
     pub(super) fn toggle_scripts_dock(&mut self, ctx: &Context) {
         if self.scripts_visible {
             self.close_scripts_dock(ctx);
@@ -175,7 +191,7 @@ impl Desktop {
     }
 
     pub(crate) fn reveal_manual_anchor(&mut self, ctx: &Context, anchor: &'static str) {
-        if self.assistant.manual_anchor() != Some(anchor) || !self.assistant_visible {
+        if self.assistant.manual_anchor() != Some(anchor) || !self.assistant_visible() {
             return;
         }
         let guidance = if self.workspace.is_none() || self.show_welcome {
@@ -262,7 +278,7 @@ impl Desktop {
     pub(super) fn right_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let workspace = self.workspace.as_ref().filter(|_| !self.show_welcome);
         let scripts = self.scripts_visible && workspace.is_some();
-        let assistant = self.assistant_visible;
+        let assistant = self.assistant_visible();
         let area = ctx.available_rect();
         if self.clip_maximized
             || self.modal.is_some()
@@ -291,10 +307,16 @@ impl Desktop {
         let can_change_custom = self.pending_project_save.is_none()
             && !self.device_editing_blocked()
             && !self.strata_busy();
-        let language = self.settings.preview().language;
-        let tr = |label| language.text(label);
+        let translation = self.settings.preview().translation();
+        let tr = |label| translation.text(label);
+        let edge = dock::Edge::RightDock { scripts };
+        let width = edge.size(
+            ctx,
+            &mut self.settings.current.dock_sizes.right_dock,
+            area.width() * 0.48,
+        );
         let (close_scripts, close_assistant) = egui::SidePanel::right("scripts-assistant-dock")
-            .exact_width(360.0_f32.min(area.width() * 0.48))
+            .exact_width(width)
             .resizable(false)
             .frame(panel(
                 worn_surface(PANEL, self.settings.preview().classic),
@@ -386,6 +408,7 @@ impl Desktop {
                             }
                         },
                     );
+                edge.show(ui, area, width, tr("Reset Scripts and Assistant width"));
                 (close_scripts, close_assistant)
             })
             .inner;
@@ -394,10 +417,7 @@ impl Desktop {
             ctx.request_repaint();
         }
         if close_assistant {
-            self.assistant_visible = false;
-            self.assistant.close_model();
-            surrender_pane_focus(ctx, ASSISTANT);
-            ctx.request_repaint();
+            self.set_assistant_visible(ctx, false);
         }
     }
 }

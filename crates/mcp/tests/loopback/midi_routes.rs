@@ -66,11 +66,11 @@ fn mcp_midi_routes_require_scope_and_refuse_stale_devices_or_running_transport()
         selected_output: None,
         allow_output_edit: false,
         generation: session.stamp().generation,
-        selected_input: Some(SelectedMidiInput {
+        selected_inputs: vec![SelectedMidiInput {
             project_uid: "raw-private-hardware".into(),
             handle: 7,
             available: true,
-        }),
+        }],
         allow_input_edit: false,
         allow_role_edit: false,
         allow_role_delete: false,
@@ -126,7 +126,7 @@ fn mcp_midi_routes_require_scope_and_refuse_stale_devices_or_running_transport()
     });
     assert!(throws(&denied));
     let previous = session.stamp();
-    view.selected_input.as_mut().unwrap().handle = 9;
+    view.selected_inputs[0].handle = 9;
     server.set_midi_route_view(Some(view));
     stopped(&mut server, &mut session, |client| {
         for invalid in [
@@ -187,7 +187,7 @@ fn mcp_output_roles_are_undoable_and_never_delete_a_followed_role() {
         selected_output: None,
         allow_output_edit: false,
         generation: session.stamp().generation,
-        selected_input: None,
+        selected_inputs: Vec::new(),
         allow_input_edit: false,
         allow_role_edit: false,
         allow_role_delete: false,

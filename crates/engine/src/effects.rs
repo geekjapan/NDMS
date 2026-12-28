@@ -803,10 +803,6 @@ impl Effects {
         });
     }
 
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
     pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         self.tracks.len() == previous.tracks.len()
             && self
@@ -817,11 +813,34 @@ impl Effects {
                 .all(|(next, old)| {
                     next.len() == old.len()
                         && next.iter().zip(old).all(|(next, old)| match (next, old) {
+                            #[cfg(any(
+                                unix,
+                                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                            ))]
                             (Some(Insert::Hosted(next)), Some(Insert::Hosted(old))) => {
                                 next.can_continue_live_from(old)
                             }
+                            #[cfg(any(
+                                unix,
+                                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                            ))]
                             (Some(Insert::Hosted(next)), None) => next.is_prepared_live(),
+                            #[cfg(any(
+                                unix,
+                                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                            ))]
+                            (Some(Insert::Rack(next)), Some(Insert::Rack(old))) => {
+                                next.can_attach_hosted_from(old)
+                            }
+                            #[cfg(any(
+                                unix,
+                                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                            ))]
                             (Some(Insert::Hosted(_)), _) | (_, Some(Insert::Hosted(_))) => false,
+                            (Some(Insert::Custom(next)), Some(Insert::Custom(old))) => {
+                                next.has_same_grant(old)
+                            }
+                            (Some(Insert::Custom(next)), None) => next.latency_frames() == 0,
                             (Some(next), Some(old)) => {
                                 std::mem::discriminant(next) == std::mem::discriminant(old)
                             }
@@ -838,12 +857,43 @@ impl Effects {
     pub(crate) fn continue_hosted_from(&mut self, previous: &mut Self) {
         let next = self.tracks.iter_mut().chain([&mut self.master]);
         let old = previous.tracks.iter_mut().chain([&mut previous.master]);
+        let tails = self.tails.iter_mut().zip(&mut previous.tails);
+        for ((next, old), (tail, old_tail)) in
+            next.zip(old)
+                .zip(tails)
+                .flat_map(|((next, old), (tails, old_tails))| {
+                    next.iter_mut()
+                        .zip(old)
+                        .zip(tails.iter_mut().zip(old_tails))
+                })
+        {
+            match (next, old) {
+                (Some(Insert::Hosted(next)), Some(Insert::Hosted(old))) => {
+                    HostedProcessor::move_live_from(next, old)
+                }
+                // continue_unchanged already moved racks with no live hosted children.
+                (Some(Insert::Rack(next)), Some(Insert::Rack(old)))
+                    if !(next.is_builtin() && old.is_builtin()) =>
+                {
+                    next.continue_hosted_from(old);
+                    if !matches!(tail, Tail::Untracked) && !matches!(old_tail, Tail::Untracked) {
+                        std::mem::swap(tail, old_tail);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn fade_in_custom_approvals(&mut self, previous: &Self) {
+        let next = self.tracks.iter_mut().chain([&mut self.master]);
+        let old = previous.tracks.iter().chain([&previous.master]);
         for (next, old) in next
             .zip(old)
             .flat_map(|(next, old)| next.iter_mut().zip(old))
         {
-            if let (Some(Insert::Hosted(next)), Some(Insert::Hosted(old))) = (next, old) {
-                HostedProcessor::move_live_from(next, old);
+            if let (Some(Insert::Custom(next)), None) = (next, old) {
+                next.fade_in_after_approval();
             }
         }
     }
@@ -856,7 +906,7 @@ impl Effects {
             (Some(Insert::Rack(next)), Some(Insert::Rack(old))) => {
                 next.is_builtin() && old.is_builtin()
             }
-            (Some(Insert::Custom(_)), Some(Insert::Custom(_))) => true,
+            (Some(Insert::Custom(next)), Some(Insert::Custom(old))) => next.has_same_grant(old),
             _ => false,
         });
     }
@@ -1510,7 +1560,10 @@ fn validate_automation(
             if matches!(effect, Insert::Hosted(_)) {
                 continue;
             }
-            if matches!(effect, Insert::Rack(_)) && rack_path(lane)?.is_none() {
+            if let Insert::Rack(rack) = effect
+                && rack_path(lane)?
+                    .is_none_or(|(chain, slot)| rack.is_hosted_chain_effect(chain, slot))
+            {
                 continue;
             }
             return Err(unsupported(&location, "hosted effect parameter automation"));

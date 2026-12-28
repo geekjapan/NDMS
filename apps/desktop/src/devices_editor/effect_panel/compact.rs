@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Compact layouts follow Nota DeviceCards at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Ui};
+use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
+
+use super::{
+    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+};
+use crate::devices_editor::{Card, is_plugin, kind, parameters::cv_control};
+use crate::{control_automation, mixer};
+
+type Draw = fn(&mut Ui, &mut Panel<'_>, &Controls);
+
+pub(super) fn layout(kind: u32) -> Option<Draw> {
+    Some(match kind {
+        1 => compressor::small,
+        2 => reverb::small,
+        3 => delay::small,
+        4 => utility::small,
+        6 => valve::small,
+        7 => auto_filter::small,
+        8 => vintage::small,
+        9 => orbit::small,
+        11 => beat_repeat::small,
+        _ => return None,
+    })
+}
+
+pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
+    if card.stage != ndms_session::DeviceKind::Audio || is_plugin(card) {
+        return None;
+    }
+    let kind = u32::try_from(kind(card)?).ok()?;
+    layout(kind)?;
+    let info = ndms_effects::builtin_parameters(kind)?;
+    let index = info.iter().position(|parameter| {
+        parameter.name == "View" && parameter.flags & ndms_effects::ParameterInfo::EDITOR_VIEW != 0
+    })?;
+    let value = card.value["params"][index]
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .unwrap_or(f64::from(info[index].default));
+    Some((index, value.round_ties_even() == 1.0))
+}
+
+pub(super) struct Controls {
+    track: Option<TrackId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Scale {
+    Native,
+    Linear(f64, f64),
+    Log(f64, f64),
+}
+
+pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
+
+impl Scale {
+    fn display(self, raw: f64) -> f64 {
+        match self {
+            Self::Native => raw,
+            Self::Linear(factor, offset) => raw * factor + offset,
+            Self::Log(min, max) => min * (max / min).powf(raw),
+        }
+    }
+
+    fn raw(self, value: f64) -> f64 {
+        match self {
+            Self::Native => value,
+            Self::Linear(factor, offset) => (value - offset) / factor,
+            Self::Log(min, max) => (value / min).ln() / (max / min).ln(),
+        }
+    }
+}
+
+impl Controls {
+    pub(super) fn new(panel: &Panel<'_>) -> Self {
+        let count = panel.session.document().manifest()["tracks"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let track = (0..count).find_map(|index| {
+            let track = panel.session.track_id(index)?;
+            (panel
+                .session
+                .device_id(track, panel.card.stage, panel.card.slot)
+                == Some(panel.card.id))
+            .then_some(track)
+        });
+        Self { track }
+    }
+
+    pub(super) fn automation(
+        &self,
+        ui: &Ui,
+        panel: &Panel<'_>,
+        index: usize,
+        response: &egui::Response,
+        entry: Option<egui::Id>,
+    ) {
+        cv_control(ui, response, index);
+        if let Some(track) = self.track {
+            let control = control_automation::Control {
+                session: panel.session,
+                track: Some(track),
+                key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
+                target: AutomationTarget::Device {
+                    device: panel.card.id,
+                    param: index,
+                },
+                reset: Command::SetDeviceParameter {
+                    device: panel.card.id,
+                    index,
+                    value: f64::from(panel.info[index].default),
+                },
+            };
+            if let Some(entry) = entry {
+                control.show_with_entry(ui, response, entry);
+            } else {
+                control.show(ui, response);
+            }
+        }
+    }
+
+    pub(super) fn number(
+        &self,
+        ui: &mut Ui,
+        panel: &mut Panel<'_>,
+        index: usize,
+        (label, unit): (&str, &str),
+        scale: Scale,
+        decimals: usize,
+    ) -> egui::Response {
+        let info = &panel.info[index];
+        let min = scale.display(info.minimum.into());
+        let max = scale.display(info.maximum.into());
+        let original = scale.display(panel.value(index));
+        let display = |value: f64| if decimals == 0 { value.round() } else { value };
+        cell(ui, |ui| {
+            ui.push_id((index, panel.stamp.revision), |ui| {
+                let (commit, response, touch) = mixer::number_response_with_unit(
+                    ui,
+                    original,
+                    min..=max,
+                    if decimals == 0 {
+                        ((max - min) / 150.0).max(1.0)
+                    } else {
+                        (max - min) / 150.0
+                    },
+                    decimals,
+                    label,
+                    Some(unit),
+                );
+                let text = ui.add(egui::Label::new(label).wrap());
+                let response = response.labelled_by(text.id);
+                cv_control(ui, &text, index);
+                self.automation(ui, panel, index, &response, Some(response.id));
+                if let Some((value, released)) = touch {
+                    crate::record::parameters::touch(
+                        ui.ctx(),
+                        panel.stamp,
+                        Command::SetDeviceParameter {
+                            device: panel.card.id,
+                            index,
+                            value: scale.raw(display(value)),
+                        },
+                        released,
+                    );
+                }
+                if let Some(value) = commit {
+                    panel.set(index, scale.raw(display(value)));
+                }
+                response
+            })
+            .inner
+        })
+    }
+
+    pub(super) fn segments(
+        &self,
+        ui: &mut Ui,
+        panel: &mut Panel<'_>,
+        index: usize,
+        title: &str,
+        names: &[&str],
+    ) {
+        let (current, first, step) = selection(panel, index, names.len());
+        ui.push_id(index, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (i, name) in names.iter().enumerate() {
+                    let response = ui.selectable_label(i == current, *name);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            response.enabled(),
+                            i == current,
+                            format!("{title} {name}"),
+                        )
+                    });
+                    self.automation(ui, panel, index, &response, None);
+                    if response.clicked() {
+                        panel.set(index, first + step * i as f64);
+                    }
+                }
+            });
+        });
+    }
+
+    pub(super) fn choice(
+        &self,
+        ui: &mut Ui,
+        panel: &mut Panel<'_>,
+        index: usize,
+        label: &str,
+        names: &[&str],
+    ) -> egui::Response {
+        let (current, first, step) = selection(panel, index, names.len());
+        let mut selected = current;
+        let response = cell(ui, |ui| {
+            let text = ui.add(egui::Label::new(label).wrap());
+            cv_control(ui, &text, index);
+            egui::ComboBox::from_id_salt((index, label))
+                .width(ui.available_width())
+                .truncate()
+                .show_index(ui, &mut selected, names.len(), |i| names[i])
+                .labelled_by(text.id)
+                .on_hover_text(names[current])
+        });
+        self.automation(ui, panel, index, &response, None);
+        if selected != current {
+            panel.set(index, first + step * selected as f64);
+        }
+        response
+    }
+}
+
+pub(super) fn cell<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
+    let width = ((ui.max_rect().width() - ui.spacing().item_spacing.x) * 0.5).clamp(0.0, 100.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_min_width(width);
+            show(ui)
+        },
+    )
+    .inner
+}
+
+fn selection(panel: &Panel<'_>, index: usize, count: usize) -> (usize, f64, f64) {
+    let info = &panel.info[index];
+    let first = f64::from(info.minimum);
+    let step = f64::from(info.maximum - info.minimum) / (count - 1) as f64;
+    (
+        ((panel.value(index) - first) / step).round() as usize,
+        first,
+        step,
+    )
+}
+
+#[cfg(test)]
+mod tests;

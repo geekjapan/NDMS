@@ -341,7 +341,14 @@ fn stage_edit<'js>(
     }
     let assignment = crate::sample_info::import::Assignment::parse(&edit)
         .map_err(|reason| state.reject(&ctx, reason))?;
-    if (assignment.is_some() || matches!(edit, Edit::AddSessionAudioFile { .. }))
+    let destination = crate::sample_info::import::stage_destination(
+        &mut state.project,
+        &mut state.arrangement,
+        &edit,
+        &mut state.sample_frames,
+    )
+    .map_err(|reason| state.reject(&ctx, reason))?;
+    if (assignment.is_some() || destination.is_some())
         && (!state.local_run
             || !matches!(
                 state.declaration.as_ref().map(|tool| tool.can),
@@ -350,21 +357,7 @@ fn stage_edit<'js>(
     {
         return Err(state.reject(&ctx, "sample import requires a local change tool"));
     }
-    if let Edit::AddSessionAudioFile {
-        track_id,
-        scene,
-        ref path,
-    } = edit
-    {
-        crate::sample_info::import::stage_slot(
-            &state.project,
-            &mut state.arrangement,
-            track_id,
-            scene,
-            path,
-            &mut state.sample_frames,
-        )
-        .map_err(|reason| state.reject(&ctx, reason))?;
+    if destination.is_some() {
         state.edits.push(edit);
         return true.into_js(&ctx);
     }
@@ -1827,7 +1820,11 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         .any(|(operation, _)| *operation == name)
     {
         let mut tool = catalog.definition(name)?;
-        tool["description"] = if name == "add_session_audio_file" {
+        tool["description"] = if name == "load_rhythm_voice_sample" {
+            "Load the approved sample from search_samples into a Rhythm voice (clamped to 0–7), resetting the sample region and tuning. Returns true."
+        } else if name == "load_chain_sample" {
+            "Load the approved sample from search_samples into a rack Sampler. The root defaults to MIDI note 60. Returns true."
+        } else if name == "add_session_audio_file" {
             "Load the sample approved for this local run into a vacant Session audio slot using the opaque path from search_samples. The loop length uses the tempo at dispatch. Returns true on success."
         } else {
             "Load the single sample reference approved for this run. Use the opaque path returned by search_samples. Adding a track returns its ID; loading an instrument returns true."

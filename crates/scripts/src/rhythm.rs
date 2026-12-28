@@ -259,23 +259,31 @@ impl ProjectView {
         self.rhythms.get(&id)?.controls.as_ref()
     }
 
-    pub(crate) fn stage_rhythm_control(
+    pub(crate) fn rhythm_controls_for_edit(
         &mut self,
         id: u32,
-        edit: &RhythmEdit,
-    ) -> Result<serde_json::Value, &'static str> {
+    ) -> Result<&mut ScriptRhythmControls, &'static str> {
         let track = self.rhythm_track(id)?;
         track.check_control_access()?;
         let controls = track
             .controls
             .as_mut()
             .ok_or("Rhythm controls are unavailable within the script snapshot limit")?;
-        let result = controls.stage(edit).map_err(|error| match error {
-            ndms_session::SessionError::InvalidEdit(reason) => reason,
-            _ => "invalid Rhythm control edit",
-        })?;
         track.controls_edited = true;
-        Ok(result)
+        Ok(controls)
+    }
+
+    pub(crate) fn stage_rhythm_control(
+        &mut self,
+        id: u32,
+        edit: &RhythmEdit,
+    ) -> Result<serde_json::Value, &'static str> {
+        self.rhythm_controls_for_edit(id)?
+            .stage(edit)
+            .map_err(|error| match error {
+                ndms_session::SessionError::InvalidEdit(reason) => reason,
+                _ => "invalid Rhythm control edit",
+            })
     }
 
     #[cfg(feature = "worker")]

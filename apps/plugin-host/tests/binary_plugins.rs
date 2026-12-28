@@ -16,7 +16,7 @@ use std::{
 
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, BinaryFormat, ParameterEvent, ParameterTiming, PlaybackConfig,
-    PluginEvent, PluginHost, PluginId, StagedBinary, probe_binary, scan_binary,
+    PluginEvent, PluginHost, PluginId, PluginState, StagedBinary, probe_binary, scan_binary,
     start_binary_playback_for_callback,
 };
 
@@ -146,6 +146,211 @@ fn vst2_selected_binary_processes_blocks_and_restores_native_state() {
         0,
     );
     assert_eq!(processed, [[0.25, -0.125]; BLOCK_FRAMES]);
+}
+
+#[test]
+#[ignore = "requires an explicitly selected self-built NDMS VST2 fixture library"]
+fn vst2_nota_state_restores_pcm_and_rejects_failed_adoption() {
+    let path = std::env::var_os("NDMS_TEST_VST2_FIXTURE").expect("path to the self-built fixture");
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    let uid = u32::from_be_bytes(*b"NDG2");
+    let id = PluginId::Vst2(uid);
+    let approval = StagedBinary::stage(BinaryFormat::Vst2, Path::new(&path))
+        .unwrap()
+        .approve();
+    let state =
+        |version: u32, flags: u32, saved_uid: u32, program: i32, count: u32, data: &[u8]| {
+            let mut bytes = b"NV2S".to_vec();
+            for field in [version, flags, saved_uid, program as u32, count] {
+                bytes.extend(field.to_le_bytes());
+            }
+            bytes.extend(data);
+            PluginState::from_bytes(id, bytes).unwrap()
+        };
+    let input = [[1.0, -0.5]; BLOCK_FRAMES];
+    let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+    host.set_offline(true).unwrap();
+
+    let bank = [0.75_f32.to_le_bytes(), 0.25_f32.to_le_bytes()].concat();
+    let bank = state(1, 3, uid, 1, 8, &bank);
+    host.restore_state(&bank).unwrap();
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.25, -0.125]; BLOCK_FRAMES]
+    );
+    let saved = host.save_state().unwrap();
+    host.close().unwrap();
+    let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+    host.set_offline(true).unwrap();
+    host.restore_state(&saved).unwrap();
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.25, -0.125]; BLOCK_FRAMES]
+    );
+    let preset = state(1, 1, uid, 0, 4, &0.125_f32.to_le_bytes());
+    host.restore_state(&preset).unwrap();
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.125, -0.0625]; BLOCK_FRAMES]
+    );
+    let parameters = [0.625_f32.to_le_bytes(), 0.0_f32.to_le_bytes()].concat();
+    let parameters = state(1, 0, 0, 1, 2, &parameters);
+    host.restore_state(&parameters).unwrap();
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.625, -0.3125]; BLOCK_FRAMES]
+    );
+
+    let valid = 0.75_f32.to_le_bytes();
+    for invalid in [
+        PluginState::from_bytes(id, b"NV2S\x01".to_vec()).unwrap(),
+        state(2, 0, uid, 0, 1, &valid),
+        state(1, 2, uid, 0, 1, &valid),
+        state(1, 0, uid + 1, 0, 1, &valid),
+        state(1, 0, uid, 2, 1, &valid),
+        state(1, 0, uid, 0, u32::MAX, &valid),
+        state(1, 0, uid, 0, 0, &valid),
+        state(1, 0, uid, 0, 1, &f32::NAN.to_le_bytes()),
+        state(1, 0, uid, 0, 1, &1.25_f32.to_le_bytes()),
+        state(1, 1, uid, 0, 5, &valid),
+        state(1, 1, uid, 0, 6, b"reject"),
+        state(1, 1, uid, 0, 6, b"mutate"),
+        state(1, 1, uid, 0, 7, b"ignored"),
+        state(1, 3, uid, 0, 6, b"reject"),
+    ] {
+        assert!(matches!(
+            host.restore_state(&invalid),
+            Err(ndms_plugins::PluginError::Rejected(_))
+        ));
+        assert_eq!(
+            host.process(&input, &[]).unwrap(),
+            [[0.625, -0.3125]; BLOCK_FRAMES]
+        );
+    }
+    let keep_program = state(1, 0, uid, 0, 0, &[]);
+    host.restore_state(&keep_program).unwrap();
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.125, -0.0625]; BLOCK_FRAMES]
+    );
+    let legacy = PluginState::from_bytes(
+        id,
+        [b"NDP2\x01".as_slice(), &0.875_f32.to_le_bytes()].concat(),
+    )
+    .unwrap();
+    host.restore_state(&legacy).unwrap();
+    assert_eq!(
+        host.process(&input, &[]).unwrap(),
+        [[0.875, -0.4375]; BLOCK_FRAMES]
+    );
+    host.close().unwrap();
+
+    for (gain, flags) in [(0.3125_f32, 0), (0.4375, 1)] {
+        let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+        host.restore_state(&state(1, 0, uid, 1, 1, &0.3125_f32.to_le_bytes()))
+            .unwrap();
+        if flags == 1 {
+            host.restore_state(&state(1, 1, uid, 1, 4, &0.25_f32.to_le_bytes()))
+                .unwrap();
+            assert_eq!(host.parameter(0).unwrap(), 0.25);
+            host.restore_state(&state(1, 1, uid, 1, 5, b"canon"))
+                .unwrap();
+        }
+        assert_eq!(host.parameter(0).unwrap(), gain);
+        let fallback = host.save_state().unwrap();
+        assert_eq!(
+            &fallback.as_bytes()[..12],
+            &state(1, flags, uid, 1, 0, &[]).as_bytes()[..12]
+        );
+        host.close().unwrap();
+
+        let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+        host.restore_state(&fallback).unwrap();
+        assert_eq!(
+            host.process(&input, &[]).unwrap(),
+            [[gain, -0.5 * gain]; BLOCK_FRAMES]
+        );
+        let failure = if flags == 0 { b"mutate" } else { b"switch" };
+        assert!(matches!(
+            host.restore_state(&state(1, 1, uid, 1, 6, failure)),
+            Err(ndms_plugins::PluginError::Worker(_))
+        ));
+    }
+
+    let config = PlaybackConfig {
+        worker: worker.to_path_buf(),
+        id,
+        sample_rate: RATE,
+        initial_state: Some(bank),
+        timeout: TIMEOUT,
+    };
+    let (mut control, mut audio) =
+        start_binary_playback_for_callback(config, &approval, 128).unwrap();
+    let timeout = Instant::now() + TIMEOUT;
+    loop {
+        match control.poll_event() {
+            Some(PluginEvent::Ready(_)) => break,
+            Some(other) => panic!("could not start Nota preset fixture: {other:?}"),
+            None => (),
+        }
+        assert!(Instant::now() < timeout, "binary plugin never became ready");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let silence = [[0.0; 2]; BLOCK_FRAMES];
+    for _ in 0..2 {
+        assert_eq!(audio.process(&input), silence);
+    }
+    thread::sleep(Duration::from_millis(30));
+    for _ in 0..2 {
+        assert_eq!(audio.process(&silence), [[0.25, -0.125]; BLOCK_FRAMES]);
+    }
+}
+
+#[test]
+#[ignore = "requires an explicitly selected self-built NDMS VST2 fixture library"]
+fn vst2_save_preserves_opaque_state_at_the_size_limit() {
+    let path = std::env::var_os("NDMS_TEST_VST2_FIXTURE").expect("path to the self-built fixture");
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    let uid = u32::from_be_bytes(*b"NDG2");
+    let id = PluginId::Vst2(uid);
+    let approval = StagedBinary::stage(BinaryFormat::Vst2, Path::new(&path))
+        .unwrap()
+        .approve();
+    for (bank_size, programs, selected, gain, expected) in [
+        (32744_u16, 2, 1_u32, 0.25_f32, Some((b"NV2S", 32768))),
+        (32745, 2, 1, 0.25, Some((b"NV2S", 28))),
+        (32763, 1, 0, 0.3125, Some((b"NDP2", 32768))),
+        (32763, 2, 1, 0.3125, None),
+        (32764, 1, 0, 0.3125, None),
+        (32764, 2, 1, 0.25, Some((b"NV2S", 28))),
+    ] {
+        let mut seed = b"NV2S".to_vec();
+        for field in [1, 3, uid, selected, 11] {
+            seed.extend(field.to_le_bytes());
+        }
+        seed.extend(if selected == 0 { gain } else { 0.75 }.to_le_bytes());
+        seed.extend(if selected == 1 { gain } else { 0.75 }.to_le_bytes());
+        seed.extend(bank_size.to_le_bytes());
+        seed.push(programs);
+
+        let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+        host.restore_state(&PluginState::from_bytes(id, seed).unwrap())
+            .unwrap();
+        let saved = host.save_state();
+        assert_eq!(host.parameter(0).unwrap(), gain);
+        host.close().unwrap();
+        let Some((tag, size)) = expected else {
+            assert!(matches!(saved, Err(ndms_plugins::PluginError::Rejected(_))));
+            continue;
+        };
+        let saved = saved.unwrap();
+        assert_eq!(saved.as_bytes().len(), size);
+        assert_eq!(&saved.as_bytes()[..4], tag);
+        let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+        host.restore_state(&saved).unwrap();
+        assert_eq!(host.parameter(0).unwrap(), gain);
+        host.close().unwrap();
+    }
 }
 
 fn exercise(

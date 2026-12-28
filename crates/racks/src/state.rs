@@ -136,6 +136,12 @@ pub struct Child {
     pub preview: Vec<u8>,
 }
 
+impl Child {
+    pub fn is_hosted_effect(&self) -> bool {
+        self.kind == -1 && !self.plugin_id.is_empty() && self.payload.bytes().is_some()
+    }
+}
+
 impl Default for Child {
     fn default() -> Self {
         Self {
@@ -864,6 +870,10 @@ impl RackState {
                 }
                 device => {
                     if let Some(child) = chain.effects.get_mut(device as usize) {
+                        // Hosted state is opaque. The prepared audio rack drives this mapping.
+                        if self.kind == RackKind::Audio && child.is_hosted_effect() {
+                            continue;
+                        }
                         changed |= map_audio(child, parameter, target)?;
                     }
                 }

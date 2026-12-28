@@ -325,6 +325,17 @@ impl SessionInput {
         )
     }
 
+    /// Queue the actual loop seam before any transitions from its next lap.
+    pub fn wrapped(&mut self, generation: u64, wrap: crate::SessionWrap) -> bool {
+        let Some(_callback) = self.shared.enter(generation) else {
+            return false;
+        };
+        if !self.enabled || wrap.frame >= self.shared.end || wrap.landing >= wrap.frame {
+            return false;
+        }
+        Self::push(&mut self.producer, &self.shared, Event::SessionWrap(wrap))
+    }
+
     /// Queue the observed Session BPM at its absolute transport frame and live beat.
     /// An initial snapshot anchors the take without adding a tempo step.
     pub fn tempo(
@@ -570,8 +581,7 @@ fn open_with_span(
     mut previews: Vec<TakePreview>,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
     if resolve.is_some()
-        && (config.session_slots
-            || config.start_frame != 0
+        && (config.start_frame != 0
             || config.punch_in.is_some()
             || config.punch_out.is_some()
             || config.loop_frames.is_some()
@@ -635,11 +645,21 @@ fn open_with_span(
         .name("ndms-recording".into())
         .spawn(move || {
             let result = (|| {
-                let mut incomplete = false;
+                let mut journaled_loss = (false, false);
                 let mut preview_dirty = false;
                 let mut preview_at = Instant::now();
                 loop {
                     let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
+                    let stats = writer_state.stats();
+                    let loss = (
+                        stats.dropped_midi_events > 0,
+                        stats.dropped_session_events > 0,
+                    );
+                    // Each newly lost stream must survive interruption before a stop marker.
+                    if loss != journaled_loss {
+                        spool.mark_incomplete(stats)?;
+                        journaled_loss = loss;
+                    }
                     if let Some(anchor) = &resolve {
                         if let Some(span) = anchor() {
                             let span = span?;
@@ -664,14 +684,6 @@ fn open_with_span(
                         } else {
                             thread::sleep(Duration::from_millis(1));
                             continue;
-                        }
-                    }
-                    // Keep detected loss in the journal even if no stop marker is written.
-                    if !incomplete {
-                        let stats = writer_state.stats();
-                        if stats.dropped_midi_events > 0 || stats.dropped_session_events > 0 {
-                            spool.mark_incomplete(stats)?;
-                            incomplete = true;
                         }
                     }
                     let (wrote, preview_changed) = spool.drain(

@@ -9,6 +9,7 @@ use crate::verify::{self, MAX_BLOCK_COST};
 use crate::vm::{self, Machine, Signal, VoiceMemory};
 use crate::{Error, Frame, Program, SavedState};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use std::sync::Arc;
 
 pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 512;
 const MAX_SAMPLE_BYTES: usize = 16 << 20;
@@ -279,6 +280,7 @@ pub struct Instance {
     machine: Machine,
     params: [f32; MAX_PARAMETERS],
     scratch: Vec<Frame>,
+    approval_fade_remaining: usize,
     initialised: bool,
     fault: bool,
     instrument: Option<Instrument>,
@@ -325,6 +327,7 @@ impl Instance {
             machine,
             params,
             scratch: vec![[0.0; 2]; max_block],
+            approval_fade_remaining: 0,
             initialised: false,
             fault: false,
             instrument,
@@ -336,6 +339,13 @@ impl Instance {
 
     pub fn kind(&self) -> Kind {
         self.program.kind()
+    }
+
+    pub fn has_same_approval(&self, other: &Self) -> bool {
+        Arc::ptr_eq(
+            &self.program.approval.active,
+            &other.program.approval.active,
+        )
     }
 
     pub fn latency_frames(&self) -> u32 {
@@ -502,7 +512,17 @@ impl Instance {
         Ok(())
     }
 
+    fn approval_fade_frames(&self) -> usize {
+        ((self.rate * 0.010) as usize).max(1)
+    }
+
+    /// Fade a newly installed audio program in from its dry input.
+    pub fn fade_in_after_approval(&mut self) {
+        self.approval_fade_remaining = self.approval_fade_frames();
+    }
+
     pub fn reset(&mut self) {
+        self.approval_fade_remaining = 0;
         self.initialised = false;
         self.fault = false;
         self.machine.reset(&self.program.image);
@@ -563,13 +583,28 @@ impl Instance {
         if sidechain.is_some_and(|input| input.len() != frames.len()) {
             return Err(Error::Format("sidechain block length"));
         }
-        let result = self.audio(frames, sidechain, context);
-        if result.is_ok() {
-            frames.copy_from_slice(&self.scratch[..frames.len()]);
-        } else {
+        if let Err(error) = self.audio(frames, sidechain, context) {
+            self.approval_fade_remaining = 0;
             self.fault = true;
+            return Err(error);
         }
-        result
+        if !self.program.approval.active() {
+            return Err(Error::Unapproved);
+        }
+        let wet = &self.scratch[..frames.len()];
+        let fade = frames.len().min(self.approval_fade_remaining);
+        if fade != 0 {
+            let length = self.approval_fade_frames();
+            for (dry, wet) in frames[..fade].iter_mut().zip(wet) {
+                let gain = (length - self.approval_fade_remaining) as f64 / length as f64;
+                for (dry, wet) in dry.iter_mut().zip(wet) {
+                    *dry = (f64::from(*dry) * (1.0 - gain) + f64::from(*wet) * gain) as f32;
+                }
+                self.approval_fade_remaining -= 1;
+            }
+        }
+        frames[fade..].copy_from_slice(&wet[fade..]);
+        Ok(())
     }
 
     fn audio(
@@ -593,6 +628,9 @@ impl Instance {
             &mut budget,
         )?;
         for (index, (input, output)) in frames.iter().zip(&mut self.scratch).enumerate() {
+            if !self.program.approval.active() {
+                return Err(Error::Unapproved);
+            }
             let [l, r] = input.map(f64::from);
             let [key_l, key_r] = sidechain
                 .map_or([0.0; 2], |input| input[index])

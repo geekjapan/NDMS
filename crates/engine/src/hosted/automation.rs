@@ -44,7 +44,7 @@ impl AutomationLanes {
         tempo: &TempoMap,
     ) -> Option<Self> {
         let parameter = |id| info.parameters.iter().find(|parameter| parameter.id == id);
-        let curves = ndms_plugins::automation::compile(
+        let curves = ndms_plugins::automation::compile_for_render(
             owner,
             slot,
             info.descriptor.id,
@@ -82,6 +82,18 @@ impl AutomationLanes {
             timing: info.parameter_timing,
             rate: info.sample_rate,
         })
+    }
+
+    pub(super) fn controls(&self, id: u32) -> bool {
+        self.lanes.iter().any(|lane| lane.id == id)
+    }
+
+    pub(super) fn spare_block_start_events(&self) -> usize {
+        match self.timing {
+            ParameterTiming::BlockStart => MAX_EVENTS - self.lanes.len(),
+            ParameterTiming::SampleOffset if self.lanes.is_empty() => MAX_EVENTS,
+            ParameterTiming::SampleOffset => 0,
+        }
     }
 
     pub(super) fn append(
@@ -192,6 +204,8 @@ mod tests {
         assert!(legacy.append(&tempo, 0.0, 0, 0, &mut events, &mut count));
         assert_eq!(events[2].id, 9);
         info.parameters.retain(|parameter| parameter.id != 41);
-        assert!(AutomationLanes::bind(&owner, Some(2), &info, &tempo).is_none());
+        let orphan = AutomationLanes::bind(&owner, Some(2), &info, &tempo).unwrap();
+        assert!(orphan.append(&tempo, 0.0, 0, 0, &mut events, &mut count));
+        assert_eq!(count, 3);
     }
 }

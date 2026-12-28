@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
 use crate::{CompressorObserver, Processor};
@@ -135,9 +135,17 @@ impl StrataStatus {
 }
 
 #[derive(Clone)]
-pub struct EffectObserver(Source, Option<LayerWaves>);
+pub struct EffectObserver(Source, Option<LayerWaves>, Arc<AtomicBool>);
 
 impl EffectObserver {
+    fn new(source: Source, layers: Option<LayerWaves>) -> Self {
+        Self(source, layers, Arc::new(AtomicBool::new(true)))
+    }
+
+    fn is_connected(&self) -> bool {
+        self.2.load(Ordering::Relaxed)
+    }
+
     pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
         match &self.0 {
             Source::Compressor(observer) => observer.bind_device_telemetry(policy),
@@ -150,6 +158,9 @@ impl EffectObserver {
     }
 
     pub fn gain_reduction_db(&self) -> f32 {
+        if !self.is_connected() {
+            return 0.0;
+        }
         match &self.0 {
             Source::Compressor(observer) => observer.gain_reduction_db(),
             Source::Shared(shared) => f32::from_bits(shared.gain.load(Ordering::Relaxed)),
@@ -163,6 +174,9 @@ impl EffectObserver {
     /// Copy one completed Strata layer in loop order, before mixer gain and mute.
     /// Allocates the returned PCM. Call outside the audio callback.
     pub fn read_strata_layer(&self, index: usize) -> Option<(u32, Vec<crate::Frame>)> {
+        if !self.is_connected() {
+            return None;
+        }
         let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
             return None;
         };
@@ -171,6 +185,9 @@ impl EffectObserver {
 
     /// Read completed commands and recording activity together, including after transport stops.
     pub fn strata_status(&self) -> Option<StrataStatus> {
+        if !self.is_connected() {
+            return None;
+        }
         let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
             return None;
         };
@@ -179,6 +196,9 @@ impl EffectObserver {
 
     /// Snapshot a closed Strata loop in the native v1 format, off the audio thread.
     pub fn read_strata_loop(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        if !self.is_connected() {
+            return None;
+        }
         let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
             return None;
         };
@@ -191,6 +211,9 @@ impl EffectObserver {
     }
 
     fn read_layer_window(&self, layer: i32, output: &mut [f32], window: LayerWindow) -> usize {
+        if !self.is_connected() {
+            return 0;
+        }
         if let Source::Shared(scope) = &self.0
             && matches!(
                 scope.layout,
@@ -210,6 +233,9 @@ impl EffectObserver {
     }
 
     pub fn lfo_readback(&self) -> Option<LfoReadback> {
+        if !self.is_connected() {
+            return None;
+        }
         let Source::Shared(shared) = &self.0 else {
             return None;
         };
@@ -245,6 +271,9 @@ impl EffectObserver {
     }
 
     fn read_scope_impl(&self, output: &mut [f32], desktop: bool) -> usize {
+        if !self.is_connected() {
+            return 0;
+        }
         let shared = match &self.0 {
             Source::Compressor(observer) => return observer.read(output),
             Source::Shared(shared) => shared,
@@ -327,7 +356,7 @@ impl Observation {
     pub(crate) fn attach(processor: &mut dyn Processor, rate: f64) -> Option<Self> {
         if let Some(compressor) = processor.enable_compressor_observation() {
             return Some(Self {
-                readback: EffectObserver(Source::Compressor(compressor), None),
+                readback: EffectObserver::new(Source::Compressor(compressor), None),
                 scratch: Box::default(),
                 cpu: None,
             });
@@ -337,7 +366,7 @@ impl Observation {
         let cpu_index = processor.scope_cpu_index();
         processor.enable_scope_sampling();
         let mut snapshot = Self {
-            readback: EffectObserver(
+            readback: EffectObserver::new(
                 Source::Shared(Arc::new(SharedScope {
                     gain: AtomicU32::new(0),
                     revision: AtomicUsize::new(0),
@@ -357,6 +386,10 @@ impl Observation {
 
     pub(crate) fn readback(&self) -> &EffectObserver {
         &self.readback
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.readback.2.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn tracks_processor(&self) -> bool {

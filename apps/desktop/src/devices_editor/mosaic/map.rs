@@ -183,7 +183,7 @@ impl Map {
         zones: &[MosaicZoneLayout],
         response: &Response,
         selection: &mut Selection,
-        target: AuditionTarget,
+        (stamp, target): (Stamp, Target),
         commands: &mut Vec<Command>,
     ) -> Option<Drag> {
         let id = response.id.with("mosaic-capture");
@@ -216,14 +216,12 @@ impl Map {
         }
         let mut capture = capture.filter(|capture| match capture {
             Capture::Tile(drag) => {
-                drag.stamp == target.stamp
+                drag.stamp == stamp
                     && frame.saturating_sub(drag.frame) <= 1
                     && zones.get(drag.index) == Some(&drag.original)
                     && drag.original.release == selection.release
             }
-            Capture::Key(held) => {
-                held.target.stamp == target.stamp && frame.saturating_sub(held.frame) <= 1
-            }
+            Capture::Key(held) => held.stamp == stamp && frame.saturating_sub(held.frame) <= 1,
         });
         if !lost
             && pressed
@@ -239,18 +237,20 @@ impl Map {
                     part,
                     origin,
                     step: self.step(),
-                    stamp: target.stamp,
+                    stamp,
                     frame,
                     moved: false,
                     cycle: selection.zone == Some(index) && matches!(part, Part::Move),
                 }));
                 selection.zone = Some(index);
-            } else if ui.ctx().viewport_id() == egui::ViewportId::ROOT
+            } else if matches!(target, Target::Track { .. })
+                && ui.ctx().viewport_id() == egui::ViewportId::ROOT
                 && let Some(pitch) = self.key_at(origin)
             {
                 capture = Some(Capture::Key(HeldKey {
                     frame,
                     target,
+                    stamp,
                     pitch,
                 }));
             }
@@ -267,14 +267,11 @@ impl Map {
                 }
                 if lost || released {
                     if drag.preview != drag.original {
-                        commands.push(Command::EditMosaic {
-                            track: target.track,
-                            edit: MosaicEdit::ZoneStackBounds {
-                                index: drag.index,
-                                keys: drag.preview.keys,
-                                velocities: drag.preview.velocities,
-                            },
-                        });
+                        commands.push(target.command(MosaicEdit::ZoneStackBounds {
+                            index: drag.index,
+                            keys: drag.preview.keys,
+                            velocities: drag.preview.velocities,
+                        }));
                         return Some(drag);
                     }
                     if !lost && !drag.moved && drag.cycle && !response.double_clicked() {

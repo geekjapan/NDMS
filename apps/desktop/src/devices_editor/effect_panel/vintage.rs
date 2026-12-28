@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Align2, FontId, Shape, Stroke, Ui};
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::{
     Panel, oversampling, tabs,
     valve::{drag_delta, grid, harmonics, interpolate, preview_scope, scope_thd, signal_level},
@@ -24,6 +25,23 @@ const CURVE_POINTS: usize = 48;
 const CURVE_END: usize = HEADER + CURVE_POINTS;
 const HISTORY: usize = 1024;
 const HEIGHT: f32 = 124.0;
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    curve(ui, panel);
+    controls.choice(
+        ui,
+        panel,
+        0,
+        "Character",
+        &["Vinyl", "Cassette", "Reel", "VHS", "Tube", "Analog"],
+    );
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, DRIVE, ("Drive %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 2, ("Tone", ""), Scale::Linear(10.0, -5.0), 1);
+        controls.number(ui, panel, 3, ("Wow %", "%"), PERCENT, 0);
+        controls.number(ui, panel, MIX, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Curve", "Wear", "Output"]) {

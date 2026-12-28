@@ -78,9 +78,9 @@ pub(super) fn curves(ui: &Ui, session: &ProjectSession) -> Arc<[TrackCurves]> {
 }
 
 #[derive(Clone, Copy)]
-struct Drag {
-    start: f64,
-    value: f64,
+pub(super) struct Drag {
+    pub(super) start: f64,
+    pub(super) value: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -139,11 +139,11 @@ pub(super) fn slider(
     session: &ProjectSession,
     input: &mut MixerInput,
 ) {
-    let (default, range, suffix) = match target {
-        Target::Gain => (1.0, 0.0..=1.5, " ×"),
-        Target::Pan => (0.0, -1.0..=1.0, ""),
+    let (default, range, scale, key) = match target {
+        Target::Gain => (1.0, 0.0..=1.5, numeric::Scale::Gain, "gain"),
+        Target::Pan => (0.0, -1.0..=1.0, numeric::Scale::Pan, "pan"),
     };
-    let key = ui.id().with(("track-fader", suffix));
+    let key = ui.id().with(("track-fader", key));
     let preview = take_preview(ui, key, stamp);
     let start = preview.map_or(reading, |drag| drag.start);
     let mut value = preview.map_or(reading, |drag| drag.value);
@@ -152,13 +152,19 @@ pub(super) fn slider(
         layout,
         &mut value,
         range,
-        suffix,
+        scale,
         &target.name(track),
-        true,
+        stamp,
     );
-    target.automation(session, track.id).show(ui, &rail);
-    target.automation(session, track.id).show(ui, &field);
-    let reset = double_click_reset(ui, &rail, stamp);
+    for response in [&rail, &field] {
+        target
+            .automation(session, track.id)
+            .show_with_entry(ui, response, field.id);
+    }
+    if numeric::open_on_alt(ui, &rail, &field) {
+        return;
+    }
+    let reset = numeric::double_click_reset(ui, &rail, stamp);
     let pointer_edit = rail.interact_pointer_pos().is_some();
     let rail = project_focus(ui, rail);
     let field = project_focus(ui, field);
@@ -186,20 +192,7 @@ pub(super) fn slider(
     }
 }
 
-fn double_click_reset(ui: &Ui, response: &egui::Response, stamp: Stamp) -> bool {
-    if !response.clicked_by(egui::PointerButton::Primary) {
-        return false;
-    }
-    let key = response.id.with("reset-click");
-    let double = response.double_clicked();
-    ui.data_mut(|data| {
-        let previous = data.get_temp::<Stamp>(key);
-        data.insert_temp(key, stamp);
-        double && previous == Some(stamp)
-    })
-}
-
-fn take_preview(ui: &Ui, key: Id, stamp: Stamp) -> Option<Drag> {
+pub(super) fn take_preview(ui: &Ui, key: Id, stamp: Stamp) -> Option<Drag> {
     ui.data_mut(|data| {
         let drag = data.get_temp::<(Stamp, Drag)>(key);
         data.remove::<(Stamp, Drag)>(key);
@@ -209,7 +202,7 @@ fn take_preview(ui: &Ui, key: Id, stamp: Stamp) -> Option<Drag> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn edited(
+pub(super) fn edited(
     ui: &Ui,
     key: Id,
     stamp: Stamp,
@@ -261,10 +254,11 @@ pub(super) fn compact_gain(
         ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
     let mut response =
         project_focus(ui, response).on_hover_cursor(egui::CursorIcon::ResizeVertical);
-    let reset = double_click_reset(ui, &response, stamp);
+    let alt = ui.input(|input| input.modifiers.alt) && response.interact_pointer_pos().is_some();
+    let reset = !alt && numeric::double_click_reset(ui, &response, stamp);
     if reset {
         value = 1.0;
-    } else if response.dragged() {
+    } else if response.dragged() && !alt {
         let (delta, fine) = ui.input(|input| {
             let delta = input
                 .pointer
@@ -326,21 +320,20 @@ pub(super) fn compact_gain(
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().interact_size.x = 24.0;
             ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
-            let field = ui.add(
-                egui::DragValue::new(&mut value)
-                    .range(0.0..=1.5)
-                    .clamp_existing_to_range(false)
-                    .speed(0.01)
-                    .fixed_decimals(2)
-                    .update_while_editing(false),
+            let field = numeric::field(
+                ui,
+                &mut value,
+                0.0..=1.5,
+                numeric::Scale::Gain,
+                &format!("{name} value"),
+                stamp,
             );
-            field.widget_info(|| {
-                let mut info = egui::WidgetInfo::drag_value(true, value);
-                info.label = Some(format!("{name} value"));
-                info
-            });
-            target.automation(session, track.id).show(ui, &field);
-            gain_db(ui, value);
+            for menu in [&response, &field] {
+                target
+                    .automation(session, track.id)
+                    .show_with_entry(ui, menu, field.id);
+            }
+            numeric::open_on_alt(ui, &response, &field);
             project_focus(ui, field)
         })
         .inner;
@@ -384,11 +377,13 @@ pub(super) fn compact_gain(
             node.add_action(Action::Decrement);
         }
     });
-    target.automation(session, track.id).show(ui, &response);
     let response = response.on_hover_text(format!(
         "Drag to set gain. Double-click to reset.\n{readings}"
     ));
     let pointer_edit = response.interact_pointer_pos().is_some();
+    if alt {
+        return;
+    }
     let response = response.union(field);
     if let Some((value, released)) = pointer_touch(ui, &response, value, start) {
         crate::record::parameters::touch(

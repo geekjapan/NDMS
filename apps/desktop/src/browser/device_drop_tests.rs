@@ -333,7 +333,7 @@ fn f1799_user_preset_drops_onto_another_track_and_keeps_the_source() {
     drop(
         &ctx,
         &mut app,
-        text_position(&frame, "User fixture  ·  Audio effect").unwrap(),
+        text_position(&frame, "User fixture").unwrap(),
         bounds(&frame, "Preset destination arrangement lane").center(),
     );
     let landed = session(&app);

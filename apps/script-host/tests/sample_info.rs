@@ -290,7 +290,8 @@ fn local_script_searches_and_reads_prepared_sample_receipts() {
                     .includes(tool.name)).map(tool => tool.safety),
                 required:nota.describe('get_sample_info').required,
                 loads:['add_sampler_track','load_sampler_sample','add_grain_track',
-                    'load_grain_sample','add_session_audio_file'].map(name => typeof nota[name]),
+                    'load_grain_sample','add_session_audio_file','load_chain_sample',
+                    'load_rhythm_voice_sample'].map(name => typeof nota[name]),
             };
         }});
         "#,
@@ -326,7 +327,7 @@ fn local_script_searches_and_reads_prepared_sample_receipts() {
     );
     assert_eq!(result["listed"], json!(["read", "read"]));
     assert_eq!(result["required"], json!(["path"]));
-    assert_eq!(result["loads"], json!(vec!["undefined"; 5]));
+    assert_eq!(result["loads"], json!(vec!["undefined"; 7]));
 }
 
 #[test]
@@ -540,6 +541,215 @@ fn local_sample_assignment_shares_only_one_reference_and_undoes_the_complete_run
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &original);
     assert!(!session.can_undo());
+}
+
+#[test]
+fn replacing_a_grouped_sampler_keeps_ungroup_available_without_stale_metadata() {
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([{"type":1,"instrument":{"kind":1}}])));
+    assign(
+        &mut session,
+        0,
+        SampleInstrumentKind::Sampler,
+        audio(1, 44_100, 32),
+        38,
+    );
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let group = "nota.group_devices({trackId,withInstrument:true});";
+    for grouped in [false, true] {
+        if grouped {
+            run(
+                &host,
+                &mut session,
+                r#"tool({can:'change',run(){
+                const trackId=nota.get_overview().tracks[0].id;
+                nota.group_devices({trackId,withInstrument:true});
+            }});"#,
+            );
+        }
+        let existing = session.document().manifest().clone();
+        let source = format!(
+            r#"tool({{can:'change',run(){{
+            const trackId=nota.get_overview().tracks[0].id;
+            {}
+            nota.load_chain_sample({{trackId,chain:0,path:'ndms-sample:a1',rootNote:47}});
+            nota.ungroup_rack({{trackId,chain:'instrument'}});
+            try {{return nota.get_sampler_info({{trackId}});}}
+            catch(error) {{return error.message;}}
+        }}}});"#,
+            if grouped { "" } else { group }
+        );
+        let run = approved_import(&host, &session, &source, || true);
+        let staged = host.execute(run, &cancel).unwrap();
+        let reply = host.commit(&mut session, staged, &cancel).unwrap();
+        assert_eq!(reply.result, "sample metadata is unavailable");
+        let sampler = &session.document().manifest()["tracks"][0]["instrument"]["sampler"];
+        assert_eq!(sampler["rootNote"], 47);
+        assert!(sampler["sample"].is_string());
+        assert_ne!(
+            sampler["sample"],
+            before["tracks"][0]["instrument"]["sampler"]["sample"]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &existing);
+        if grouped {
+            session.undo(session.stamp()).unwrap();
+        }
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn approved_chain_and_rhythm_samples_share_one_local_undo() {
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([])));
+    let original = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change',run() {
+            const {path} = nota.search_samples({}).samples[0];
+            const rack = nota.add_instrument_track({kind:3});
+            const chain = nota.add_rack_chain({trackId:rack, instrumentKind:1});
+            nota.set_chain_mix({trackId:rack, chain, field:'pan', value:0.25});
+            const loaded = nota.load_chain_sample({trackId:rack, chain, path, rootNote:47});
+            const trackId = nota.add_instrument_track({kind:12});
+            const changed = nota.load_rhythm_voice_sample({trackId, voice:0, path});
+            const summary = nota.set_rhythm_voice({trackId, voice:'kick', reverse:true, tune:null});
+            return {loaded, changed, summary, pan:nota.get_rack({trackId:rack}).chains[chain].pan,
+                    safety:nota.list().filter(t => ['load_chain_sample','load_rhythm_voice_sample']
+                        .includes(t.name)).map(t => t.safety)};
+        }});
+    "#;
+    let staged = host
+        .execute(approved_import(&host, &session, source, || true), &cancel)
+        .unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    let result = host.commit(&mut session, staged, &cancel).unwrap().result;
+    assert_eq!(result["loaded"], true);
+    assert_eq!(result["changed"], true);
+    assert_eq!(result["pan"], 0.25);
+    assert_eq!(result["safety"], json!(["change", "change"]));
+    assert!(result["summary"].as_str().unwrap().contains("sample —"));
+    let rack = session
+        .device_id_at_track_index(0, ndms_session::DeviceKind::Instrument, 0)
+        .unwrap();
+    let rack = session.rack_state(rack).unwrap();
+    let sample = rack.chains[0].sampler.as_ref().unwrap();
+    assert_eq!((sample.root, sample.frames, sample.channels), (47, 4800, 1));
+    assert_eq!(rack.chains[0].pan, 0.25);
+    assert!(
+        session
+            .rhythm_state(session.track_id(1).unwrap())
+            .unwrap()
+            .sample_sources[0]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn existing_rack_and_rhythm_sample_changes_require_live_approval_at_commit() {
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([])));
+    let cancel = Cancellation::default();
+    run(
+        &host,
+        &mut session,
+        r#"tool({can:'change',run(){
+        const trackId=nota.add_instrument_track({kind:3});
+        nota.add_rack_chain({trackId, instrumentKind:1});
+        nota.add_instrument_track({kind:12});
+    }});"#,
+    );
+    let stamp = session.stamp();
+    let original = session.document().manifest().clone();
+    let source = r#"tool({can:'change',run(){
+        const [rack,rhythm]=nota.get_overview().tracks;
+        const path='ndms-sample:a1';
+        nota.load_chain_sample({trackId:rack.id,chain:0,path});
+        nota.load_rhythm_voice_sample({trackId:rhythm.id,voice:20,path});
+    }});"#;
+    let fingerprint = Fingerprint::of(source).unwrap();
+    host.approve(fingerprint);
+    let metadata = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), || true)
+        .unwrap();
+    assert!(host.execute(metadata, &cancel).is_err());
+    let read_only = source.replace("can:'change'", "can:'read'");
+    assert!(
+        host.execute(
+            approved_import(&host, &session, &read_only, || true),
+            &cancel
+        )
+        .is_err()
+    );
+
+    let staged = host
+        .execute(approved_import(&host, &session, source, || true), &cancel)
+        .unwrap();
+    host.revoke(fingerprint);
+    host.approve(fingerprint);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &original);
+
+    let staged = host
+        .execute(approved_import(&host, &session, source, || true), &cancel)
+        .unwrap();
+    host.commit(&mut session, staged, &cancel).unwrap();
+    let rack = session
+        .device_id_at_track_index(0, ndms_session::DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(
+        session.rack_state(rack).unwrap().chains[0]
+            .sampler
+            .as_ref()
+            .unwrap()
+            .root,
+        60
+    );
+    assert!(
+        session
+            .rhythm_state(session.track_id(1).unwrap())
+            .unwrap()
+            .sample_sources[7]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn nested_sample_assignment_rejects_unapproved_references_and_stale_targets_atomically() {
+    let host = host();
+    let session = ProjectSession::new(document(json!([])));
+    let cancel = Cancellation::default();
+    for invalid in [
+        "nota.load_chain_sample({trackId:rack, chain, path:'ndms-sample:other'})",
+        "nota.load_chain_sample({trackId:rack, chain, path, rootNote:128})",
+        "nota.load_chain_sample({trackId:rack, chain:100, path})",
+        "nota.load_chain_sample({trackId:rhythm, chain, path})",
+        "nota.load_rhythm_voice_sample({trackId:rhythm, voice:0, path:'/not-allowed.wav'})",
+        "nota.load_rhythm_voice_sample({trackId:rack, voice:0, path})",
+        "nota.load_rhythm_voice_sample({trackId:rhythm, voice:0, path, rootNote:48})",
+    ] {
+        let source = format!(
+            r#"tool({{can:'change',run(){{
+            const path = 'ndms-sample:a1';
+            const rack = nota.add_instrument_track({{kind:3}});
+            const chain = nota.add_rack_chain({{trackId:rack, instrumentKind:1}});
+            const rhythm = nota.add_instrument_track({{kind:12}});
+            nota.load_chain_sample({{trackId:rack, chain, path}});
+            try {{ {invalid} }} catch {{}}
+        }}}});"#
+        );
+        let run = approved_import(&host, &session, &source, || true);
+        assert!(host.execute(run, &cancel).is_err(), "{invalid}");
+        assert!(!session.can_undo());
+    }
 }
 
 #[test]

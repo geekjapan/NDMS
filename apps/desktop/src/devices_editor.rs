@@ -81,7 +81,9 @@ impl ModularCardSize {
             return true;
         }
         match stage {
-            DeviceKind::Audio => card(19),
+            DeviceKind::Audio => {
+                card(19) || builtin_kind(stage, value).is_some_and(effect_panel::supports_compact)
+            }
             DeviceKind::Midi => builtin_kind(stage, value).and_then(midi_kind).is_some(),
             DeviceKind::Instrument => card(volt::KIND),
         }
@@ -99,6 +101,25 @@ pub(crate) struct HostedFocus {
     pub(crate) parameter: u32,
     pub(crate) name: String,
     pub(crate) normalized: f64,
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[derive(Clone, Copy)]
+pub(crate) struct RackHostedRequest {
+    pub stamp: Stamp,
+    pub track: TrackId,
+    pub rack: DeviceId,
+    pub rack_slot: usize,
+    pub chain: usize,
+    pub slot: usize,
+    pub plugin: ndms_plugins::PluginId,
+    pub enabled: bool,
 }
 
 #[derive(Clone)]
@@ -499,6 +520,22 @@ impl DeviceEditor {
             }
             playback.hosted_load_status(session)
         });
+        self.plugins.rack_approved = session.map_or_else(Default::default, |session| {
+            playback.rack_hosted_approvals(session)
+        });
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn take_rack_hosted_request(
+        &mut self,
+    ) -> Option<(RackHostedRequest, Option<ndms_plugins::ApprovedBinary>)> {
+        self.plugins.rack_request.take()
     }
 
     pub(crate) fn poll_runtime_approval(&mut self) -> Option<HostedApproval> {
@@ -995,6 +1032,9 @@ impl DeviceEditor {
                 )
             })
             .flatten();
+        let effect_view = (!in_window)
+            .then(|| effect_panel::compact_view(card))
+            .flatten();
         let open = self.selected == Some(card.id) || in_window;
         let highlighted = in_window || self.is_selected(card.id);
         let folded = !in_window && card.value["folded"].as_bool().unwrap_or(false);
@@ -1013,6 +1053,8 @@ impl DeviceEditor {
                 {
                     ui.available_width()
                         .min(effect_panel::shutter::preferred_width(card.value))
+                } else if let Some((_, small)) = effect_view {
+                    ui.available_width().min(if small { 260.0 } else { 700.0 })
                 } else {
                     ui.available_width()
                 };
@@ -1040,7 +1082,9 @@ impl DeviceEditor {
                         title(ui, ui.available_width())
                     })
                     .inner
-                } else if let Some((index, small)) = volt_view.filter(|_| !in_window) {
+                } else if let Some((index, small)) =
+                    effect_view.or(volt_view.filter(|_| !in_window))
+                {
                     ui.horizontal(|ui| {
                         let title = title(ui, (ui.available_width() - 58.0).max(0.0));
                         if let Some(next) = window::controls::size(ui, chain.language, small) {
@@ -1259,7 +1303,6 @@ impl DeviceEditor {
         let mut draw = |ui: &mut Ui| self.modular_body(ui, card, chain, size, commands);
         let cv_control = if capture_cv
             && ui.is_enabled()
-            && stage == DeviceKind::Audio
             && !rack
             && !is_plugin(card)
             && crate::custom_devices::kind(stage, value).is_none()
@@ -1408,6 +1451,14 @@ impl DeviceEditor {
                     drum_audition: !in_window,
                     plugins: &plugins,
                     plugin_visibility: &self.rack_plugin_visibility,
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            any(windows, target_os = "linux"),
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    ))]
+                    hosted: Some(&mut self.plugins),
                 },
             ) {
                 self.open_child(ui.ctx(), card, chain, address);
@@ -1422,7 +1473,14 @@ impl DeviceEditor {
             ui.label(RichText::new(reason).color(WARNING).size(12.0));
             return;
         }
+        let effect_size = if in_window && effect_panel::compact_view(card).is_some() {
+            Some(false)
+        } else {
+            modular_small
+        };
+        let compact_effect = effect_panel::is_compact(card, effect_size);
         if card.stage == DeviceKind::Audio
+            && !compact_effect
             && kind(card).is_some_and(|kind| kind != 19 && DeviceKind::builtin_sidechain(kind))
         {
             let label = ui.label(theme::secondary("Sidechain source"));
@@ -1477,7 +1535,7 @@ impl DeviceEditor {
                         &params,
                         commands,
                         live,
-                        modular_small,
+                        effect_size,
                     ) {
                         self.effect_request = Some(EffectTarget {
                             stamp: chain.session.stamp(),
@@ -1521,7 +1579,7 @@ impl DeviceEditor {
                         meters.read(chain.session, chain.track, &mut scope, &mut audio)
                     });
                     match instrument_kind {
-                        Some(0) => synth::show(ui, card, chain, &params, commands, live),
+                        Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
                         Some(1) => self.sampler.show(ui, card, chain, &params, commands, live),
                         Some(aurora::KIND) => {
                             self.aurora.show(ui, card, chain, &params, commands, live);
@@ -1552,8 +1610,11 @@ impl DeviceEditor {
                         Some(keys::KIND) => keys::show(ui, card, chain, &params, commands, live),
                         Some(mosaic::KIND) => self.mosaic.show(
                             ui,
-                            card,
-                            chain,
+                            chain.session,
+                            mosaic::Target::Track {
+                                track: chain.track,
+                                device: card.id,
+                            },
                             &params,
                             commands,
                             live.map_or(&[][..], |(scope, _, _)| scope),
@@ -1623,9 +1684,10 @@ impl DeviceEditor {
                         }
                     }
                 }
-                if card.stage != DeviceKind::Midi
-                    && !(card.stage == DeviceKind::Audio && kind(card) == Some(19))
-                    && !matches!(
+                let has_parameter_controls = card.stage == DeviceKind::Midi
+                    || compact_effect
+                    || (card.stage == DeviceKind::Audio && kind(card) == Some(19))
+                    || matches!(
                         instrument_kind,
                         Some(
                             0 | 1
@@ -1635,8 +1697,8 @@ impl DeviceEditor {
                                 | flux::KIND
                                 | volt::KIND
                         )
-                    )
-                {
+                    );
+                if !has_parameter_controls {
                     let automation = automation_support
                         .and_then(|support| support.parameters.as_ref().ok())
                         .map(|eligible| (card, chain, eligible.as_slice()))

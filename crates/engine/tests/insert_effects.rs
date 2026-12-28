@@ -591,3 +591,65 @@ fn fft_inserts_keep_native_peaks_and_compensation_at_64_128_and_512_frames() {
         }
     }
 }
+
+#[test]
+fn same_revision_audio_approval_preserves_playhead_and_fades_from_dry() {
+    use ndms_custom::{Approval, Program, ProgramDigest};
+    use ndms_engine::custom::{CustomPrograms, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD};
+    use std::sync::Arc;
+
+    let bytes = ndms_custom::compiler::compile(
+        "export default device({ process(l, r) { return [l * 2, r * 2]; } });",
+    )
+    .unwrap();
+    let digest = ProgramDigest::of(&bytes);
+    let mut manifest = json!({"formatVersion":39, "tracks":[{
+        "type":0, "volume":1.0, "pan":0.0,
+        "audioClips":[{"sample":"samples/input.wav","startBeat":0.0}],
+        "devices":[{"builtinKind":28, INSTANCE_FIELD:1, DIGEST_FIELD:digest.to_string()}],
+    }]});
+    let (_scratch, approved) = bundle(manifest.clone(), &[("input.wav", &[[0.125, -0.25]; 4096])]);
+    manifest["tracks"][0]["devices"][0]["ndmsCustomDisabled"] = json!(true);
+    let disabled = approved.with_manifest(manifest).unwrap();
+    let mut running = Renderer::prepare(&disabled, RATE).unwrap();
+    running.process(&mut [[0.0; 2]; 128]);
+
+    let approval = Approval::for_reviewed_digest(digest);
+    let program = Program::load(&bytes, Some(approval.clone())).unwrap();
+    let telemetry = Arc::new(CustomTelemetry::default());
+    let mut programs = CustomPrograms::default();
+    programs
+        .register(1, program, Default::default(), telemetry.clone())
+        .unwrap();
+    let mut next = Renderer::prepare_with_custom(&approved, RATE, &programs).unwrap();
+    let mut wet = [[0.0; 2]; 512];
+    HEAP_OPS.set(Some(0));
+    let installed = next.continue_hosted_attach_from(&mut running, true);
+    let position_at_install = next.position();
+    next.process(&mut wet);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(installed);
+    assert_eq!(position_at_install, 128);
+    let mut dry = [[0.0; 2]; 512];
+    running.process(&mut dry);
+    assert_ne!(dry[0], [0.0, 0.0]);
+    for (index, (sample, dry)) in wet.into_iter().zip(dry).enumerate() {
+        let gain = 1.0 + index.min(480) as f32 / 480.0;
+        for (sample, dry) in sample.into_iter().zip(dry) {
+            assert!(
+                (sample - dry * gain).abs() < 1e-6,
+                "frame {index}: {sample} vs {}",
+                dry * gain
+            );
+        }
+    }
+    assert_eq!(telemetry.fault().0, 0);
+
+    approval.revoke();
+    HEAP_OPS.set(Some(0));
+    next.process(&mut wet);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    running.process(&mut dry);
+    assert_eq!(wet, dry);
+    assert_eq!(telemetry.fault().0, 3);
+}

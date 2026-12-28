@@ -1392,6 +1392,14 @@ fn f1647_rack_plugin_submenu_places_a_bypassed_effect_without_a_host() {
                                 drum_audition: false,
                                 plugins,
                                 plugin_visibility: &visibility,
+                                #[cfg(any(
+                                    target_os = "macos",
+                                    all(
+                                        any(windows, target_os = "linux"),
+                                        any(target_arch = "x86_64", target_arch = "aarch64")
+                                    )
+                                ))]
+                                hosted: None,
                             },
                         );
                         assert!(commands.is_empty());

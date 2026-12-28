@@ -9,7 +9,7 @@ pub(crate) use cv_edit::apply_cv_edit;
 pub use cv_edit::{CvEdit, CvInput, CvRouteRef, CvRouteSource};
 
 use crate::{
-    DeviceId, ProjectSession, SessionError, TrackId,
+    DeviceId, DeviceKind, ProjectSession, SessionError, TrackId,
     edit::Candidate,
     identity::{Identities, items},
 };
@@ -27,6 +27,12 @@ pub struct CvLinkIdentity {
     source: CvSource,
     target: CvParameter,
     mode: u8,
+}
+
+impl CvLinkIdentity {
+    pub fn target(self) -> CvParameter {
+        self.target
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -109,7 +115,6 @@ fn read_link(
     let node = channel(manifest, owner)?;
     let row = items(&node["cvLinks"]).get(index)?;
     if !row.is_object()
-        || integer(row, "targetKind", 0)? != 0
         || ["sourceChain", "sourceSlot", "targetChain", "targetSlot"]
             .into_iter()
             .any(|key| integer(row, key, -1) != Some(-1))
@@ -130,7 +135,7 @@ fn read_link(
             CvSource::Modulator { id }
         }
         1 => CvSource::Parameter(
-            parameter(manifest, ids, owner, row, "sourceDevice", "sourceParam")?.0,
+            parameter(manifest, ids, owner, 0, row, "sourceDevice", "sourceParam")?.0,
         ),
         _ => return None,
     };
@@ -142,7 +147,15 @@ fn read_link(
     if !(0..=2).contains(&mode) {
         return None;
     }
-    let (target, info) = parameter(manifest, ids, destination, row, "device", "param")?;
+    let (target, info) = parameter(
+        manifest,
+        ids,
+        destination,
+        integer(row, "targetKind", 0)?,
+        row,
+        "device",
+        "param",
+    )?;
     if source == CvSource::Parameter(target) {
         return None;
     }
@@ -167,25 +180,33 @@ fn parameter(
     manifest: &Value,
     ids: &Identities,
     track: Option<usize>,
+    kind: i64,
     row: &Value,
     device_key: &str,
     parameter_key: &str,
 ) -> Option<(CvParameter, ParameterInfo)> {
-    let index = usize::try_from(integer(row, device_key, -1)?).ok()?;
+    let slot = integer(row, device_key, -1)?;
+    let (kind, index) = match kind {
+        0 => (DeviceKind::Audio, usize::try_from(slot).ok()?),
+        1 if slot == -1 => (DeviceKind::Instrument, 0),
+        2 => (DeviceKind::Midi, usize::try_from(slot).ok()?),
+        _ => return None,
+    };
     let parameter = usize::try_from(integer(row, parameter_key, -1)?).ok()?;
-    let node = channel(manifest, track)?;
-    let effect = node["devices"].get(index)?;
-    let (kind, params) = cv_edit::audio_parameters(effect)?;
-    let info = cv_edit::audio_parameter(params, parameter)?;
     let device = match track {
         Some(track) => CvDevice::Track {
-            id: *ids.0.get(track)?.audio_devices.get(index)?,
+            id: *ids.0.get(track)?.devices(kind).get(index)?,
         },
-        None => CvDevice::Master {
+        None if kind == DeviceKind::Audio => CvDevice::Master {
             index,
-            kind_id: kind,
+            kind_id: u32::try_from(
+                channel(manifest, None)?["devices"].get(index)?["builtinKind"].as_u64()?,
+            )
+            .ok()?,
         },
+        None => return None,
     };
+    let info = cv_edit::locate_device(manifest, ids, device)?.parameter(parameter, false)?;
     Some((CvParameter { device, parameter }, info))
 }
 

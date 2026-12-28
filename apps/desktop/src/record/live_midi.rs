@@ -441,6 +441,7 @@ pub(super) mod tests {
                         beat: takes.first().map_or(0.0, |take| take.now),
                         playing: false,
                         recording: takes,
+                        session_recording: &[],
                     },
                     TRACK_MENU,
                     &mixer::CueOutput::Disabled,

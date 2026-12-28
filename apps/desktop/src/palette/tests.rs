@@ -707,6 +707,256 @@ fn f1880_palette_layout_correction_and_tab_filters_use_the_live_search() {
 }
 
 #[test]
+fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.device_editor.palette_catalog_fixture = vec![ndms_plugins::PluginDescriptor {
+        id: ndms_plugins::PluginId::Vst2(12),
+        name: "Decapitator".into(),
+        vendor: Some("Soundtoys".into()),
+        category: None,
+        instrument: false,
+        version: 1,
+    }];
+    for (query, label) in [
+        (
+            "#warm pad",
+            "Velvet Pad   ·   Factory preset   ·   warm · pad",
+        ),
+        (
+            "+reverb for vocals",
+            "Chamber   ·   Audio effect   ·   reverb · vocals",
+        ),
+        (
+            "+кумуки для вокала",
+            "Chamber   ·   Audio effect   ·   reverb · vocals",
+        ),
+        (
+            "#ntgksq pad",
+            "Velvet Pad   ·   Factory preset   ·   warm · pad",
+        ),
+        (
+            "+компрессор на барабанах",
+            "Compressor   ·   Audio effect   ·   compressor · drums",
+        ),
+        (
+            "+бархатный грязный",
+            "Decapitator   ·   Soundtoys · VST2   ·   warm · gritty",
+        ),
+    ] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        assert!(!node(&nodes, label).is_disabled());
+        if query == "#warm pad" {
+            node(&nodes, "Warm Pad   ·   Factory preset");
+            activate_device(&mut app, &ctx, Modifiers::NONE);
+            let workspace = app.workspace.as_ref().unwrap();
+            let track = workspace.selected_track().unwrap();
+            assert_eq!(
+                ndms_session::preset::state(&workspace.session, track, DeviceKind::Instrument, 0)
+                    .name,
+                "Warm Pad"
+            );
+        } else {
+            frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+        }
+    }
+}
+
+#[test]
+fn f1880_palette_user_preset_usage_ranks_browser_hits_and_restores_recent() {
+    use crate::browser::device_drop::{Request, Source, Target};
+    use ndms_session::{Command, DeviceKind, preset};
+
+    #[derive(Default)]
+    struct Storage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for Storage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let temp = tempfile::tempdir().unwrap();
+    app.browser.configure(Some(temp.path().into()));
+    let track = app.workspace.as_ref().unwrap().selected_track().unwrap();
+    app.dispatch(
+        Action::Commands(vec![Command::InsertDevice {
+            track,
+            kind: DeviceKind::Audio,
+            builtin_kind: 4,
+            index: 0,
+        }]),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    for name in ["Alpha Tiebreak Wide", "Zulu Tiebreak Wide"] {
+        assert_eq!(
+            app.browser.mcp_save_preset(
+                session,
+                &ndms_mcp::PresetSave {
+                    track,
+                    kind: DeviceKind::Audio,
+                    index: 0,
+                    display_name: name.into(),
+                }
+            ),
+            Ok(true)
+        );
+    }
+    let patch = app
+        .browser
+        .palette_presets()
+        .find(|(name, _)| *name == "Zulu Tiebreak Wide")
+        .unwrap()
+        .1;
+    Source::User(patch, "Zulu Tiebreak Wide".into()).queue(
+        &ctx,
+        session.stamp(),
+        Target::track(track),
+    );
+    let request = Request::take(&ctx).unwrap();
+    app.dispatch(Action::BrowserDeviceDrop(request, false), &ctx);
+    assert_eq!(audio_kinds(&app), [4, 4]);
+
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, row)| row.label() == Some("Zulu Tiebreak Wide   ·   User preset"))
+    );
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("#широкий tiebreak".into())],
+    );
+    node(&nodes, "Zulu Tiebreak Wide   ·   User preset   ·   wide");
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        preset::state(session, track, DeviceKind::Audio, 2).name,
+        "Zulu Tiebreak Wide"
+    );
+
+    app.palette_usage = Usage::default();
+    app.dispatch(
+        Action::Commands(vec![Command::SetBuiltinDeviceParameters {
+            track,
+            chain: DeviceKind::Audio,
+            device_index: 0,
+            values: vec![(0, 0.25)],
+        }]),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        preset::capture(session, track, DeviceKind::Audio, 0)
+            .unwrap()
+            .1[0],
+        0.25
+    );
+
+    app.browser_visible = true;
+    let activate_browser_control = |app: &mut Desktop, label: &str, action| {
+        let (nodes, _) = frame(app, &ctx, vec![]);
+        let (target, _) = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(action))
+            .unwrap_or_else(|| panic!("Missing browser control {label}"));
+        frame(
+            app,
+            &ctx,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target: *target,
+                data: None,
+            })],
+        );
+    };
+    activate_browser_control(&mut app, "Presets", AccessAction::Click);
+    activate_browser_control(&mut app, "Search presets", AccessAction::Focus);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("Zulu Tiebreak".into())],
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, row)| { row.label() == Some("Utility") && row.is_expanded() == Some(true) })
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, row)| row.label() == Some("Alpha Tiebreak Wide"))
+    );
+    activate_browser_control(&mut app, "Zulu Tiebreak Wide", AccessAction::Click);
+    activate_browser_control(&mut app, "Apply preset", AccessAction::Click);
+    app.browser_visible = false;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.poll_panels(ctx));
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        preset::capture(session, track, DeviceKind::Audio, 0)
+            .unwrap()
+            .1[0],
+        0.0
+    );
+
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    assert!(!nodes.iter().any(|(_, row)| row.label() == Some("Recent")));
+    frame(&mut app, &ctx, vec![egui::Event::Text("#tiebreak".into())]);
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        preset::state(session, track, DeviceKind::Audio, 3).name,
+        "Zulu Tiebreak Wide"
+    );
+
+    let mut storage = Storage::default();
+    eframe::App::save(&mut app, &mut storage);
+    let next_context = Context::default();
+    let mut app = Desktop::initialize_preferences(
+        &next_context,
+        None,
+        crate::settings::Preferences::load(Some(&storage)),
+        Some(&storage),
+    );
+    app.workspace = desktop(&next_context).workspace;
+    app.browser.configure(Some(temp.path().into()));
+    open(&mut app, &next_context);
+    let (nodes, _) = frame(&mut app, &next_context, vec![]);
+    node(&nodes, "Recent");
+    assert!(!node(&nodes, "Zulu Tiebreak Wide   ·   User preset").is_disabled());
+
+    app.browser = Default::default();
+    let (nodes, actions) = frame(
+        &mut app,
+        &next_context,
+        vec![key(Key::Enter, Modifiers::NONE)],
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, row)| row.label() == Some("Zulu Tiebreak Wide   ·   User preset"))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::InsertPaletteItem(_)))
+    );
+}
+
+#[test]
 fn f1880_palette_modular_nodes_keep_target_and_are_individually_undoable() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);

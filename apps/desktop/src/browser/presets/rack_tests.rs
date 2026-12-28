@@ -42,7 +42,7 @@ fn save_through_browser(
         }),
         ..Default::default()
     };
-    let mut preferences = Preferences::default();
+    let mut preferences = Preferences::load(preferences_path).unwrap();
     assert_eq!(
         browser.pump(session, &mut preferences.presets),
         Ok((false, true))
@@ -51,7 +51,8 @@ fn save_through_browser(
     Preferences::load(preferences_path)
         .unwrap()
         .presets
-        .remove(0)
+        .pop()
+        .unwrap()
 }
 
 fn example_rack(kind: RackKind) -> RackState {
@@ -153,7 +154,11 @@ fn browser_rack_presets_roundtrip_all_four_racks_and_undo_as_one_edit() {
             .commands(&preset)
             .unwrap();
         let mut browser = PresetState {
-            apply: Some((before, commands)),
+            apply: Some(PendingApply {
+                stamp: before,
+                commands,
+                usage: None,
+            }),
             ..Default::default()
         };
         assert_eq!(
@@ -343,4 +348,234 @@ fn browser_rack_preset_failures_leave_presets_and_project_unchanged() {
             .contains("changed")
     );
     assert!(presets.is_empty());
+}
+
+#[test]
+fn browser_hosted_audio_rack_preset_reopens_with_dormant_effects_and_undo() {
+    use ndms_session::PluginId;
+
+    let root = tempfile::tempdir().unwrap();
+    let plugin = PluginId::Vst2(42);
+    let missing = PluginId::Vst3([0x5a; 16]);
+    let mut rack = example_rack(RackKind::Audio);
+    rack.chains[0].effects.extend([
+        Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            payload: Payload::Bytes(vec![0xff, 0, 0x41]),
+            preview: b"/synthetic/source-only.vst".to_vec(),
+            ..Child::default()
+        },
+        Child {
+            plugin_id: missing.to_string(),
+            ..Child::default()
+        },
+    ]);
+    rack.mappings.push(MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: 1,
+        parameter: 0,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    });
+    let mut session = fixture(&rack, Value::Null);
+    let track = session.track_id(0).unwrap();
+    let source = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::EditRack {
+                rack: source,
+                edit: RackEdit::ActivateHostedEffect {
+                    chain: 0,
+                    slot: 1,
+                    plugin_id: plugin,
+                },
+            }],
+        )
+        .unwrap();
+    let source_child = session.rack_effect_id(source, 0, 1).unwrap();
+    assert!(!session.rack_state(source).unwrap().chains[0].effects[1].bypassed);
+    let source_manifest = session.document().manifest().clone();
+    let path = root.path().join("browser.json");
+    let preset = save_through_browser(&mut session, DeviceKind::Audio, &path);
+    assert_eq!(session.document().manifest(), &source_manifest);
+    assert_eq!(session.rack_effect_id(source, 0, 1), Some(source_child));
+    assert!(preset.audition_patch().is_none());
+    assert!(preset.mcp_publication().is_none());
+
+    let previous = session.stamp();
+    let in_place = preset
+        .rack_command(PresetTarget::InPlace { track, index: 0 })
+        .unwrap();
+    assert!(session.apply(previous, &[in_place]).is_err());
+    assert_eq!(session.stamp(), previous);
+    assert_eq!(session.document().manifest(), &source_manifest);
+
+    let command = preset.rack_command(PresetTarget::Append(track)).unwrap();
+    session.apply(previous, &[command]).unwrap();
+    let restored = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    assert_eq!(session.stamp().revision, previous.revision + 1);
+    assert_ne!(source, restored);
+    assert_eq!(session.rack_effect_id(restored, 0, 1), None);
+    assert_eq!(session.rack_effect_id(restored, 0, 2), None);
+    assert!(
+        session
+            .hosted_rack_effect(track, restored, source_child, plugin)
+            .is_none()
+    );
+    assert_eq!(session.rack_effect_id(source, 0, 1), Some(source_child));
+    rack.chains[0].effects[1].preview.clear();
+    rack.chains[0].effects[2].bypassed = true;
+    assert_eq!(session.rack_state(restored).unwrap(), rack);
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &source_manifest);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(restored).unwrap(), rack);
+    assert_eq!(session.rack_effect_id(restored, 0, 1), None);
+
+    let mut destination = fixture(&example_rack(RackKind::Audio), Value::Null);
+    let track = destination.track_id(0).unwrap();
+    let device = destination.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut forged = preset;
+    let mut incoming = rack.clone();
+    incoming.chains[0].effects[1].bypassed = false;
+    incoming.chains[0].effects[1].preview = b"/synthetic/untrusted.vst".to_vec();
+    incoming.chains[0].effects[2].plugin_id = missing.to_string().replace("5a", "5A");
+    Arc::make_mut(&mut forged.rack.as_mut().unwrap().0).state = incoming.encode().unwrap();
+    let command = forged
+        .rack_command(PresetTarget::InPlace { track, index: 0 })
+        .unwrap();
+    destination.apply(destination.stamp(), &[command]).unwrap();
+    assert_eq!(destination.rack_state(device).unwrap(), rack);
+    assert_eq!(destination.rack_effect_id(device, 0, 1), None);
+    let bundle = root.path().join("restored.nota");
+    ndms_storage::save_as(destination.document(), &bundle).unwrap();
+    let mut restored = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let track = restored.track_id(0).unwrap();
+    let device = restored.device_id(track, DeviceKind::Audio, 0).unwrap();
+    assert_eq!(restored.rack_state(device).unwrap(), rack);
+    assert_eq!(restored.rack_effect_id(device, 0, 1), None);
+    assert_eq!(restored.rack_effect_id(device, 0, 2), None);
+    assert!(
+        !crate::playback::Playback::default()
+            .hosted_plan(&restored)
+            .unwrap()
+            .is_active()
+    );
+    ndms_engine::Renderer::prepare(restored.document(), 48_000)
+        .unwrap()
+        .render(64, 64)
+        .unwrap();
+    restored
+        .apply(
+            restored.stamp(),
+            &[Command::EditRack {
+                rack: device,
+                edit: RackEdit::ActivateHostedEffect {
+                    chain: 0,
+                    slot: 1,
+                    plugin_id: plugin,
+                },
+            }],
+        )
+        .unwrap();
+    let new_child = restored.rack_effect_id(device, 0, 1).unwrap();
+    assert_ne!(new_child, source_child);
+    let effect = restored
+        .hosted_rack_effect(track, device, new_child, plugin)
+        .unwrap();
+    assert_eq!(effect.state.as_ref(), &[0xff, 0, 0x41]);
+}
+
+#[test]
+fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
+    let root = tempfile::tempdir().unwrap();
+    let mut destination = fixture(&example_rack(RackKind::Audio), Value::Null);
+    let track = destination.track_id(0).unwrap();
+    let stamp = destination.stamp();
+    let manifest = destination.document().manifest().clone();
+    let hosted = Child {
+        plugin_id: "vst2:0000002a".into(),
+        ..Child::default()
+    };
+    for (kind, child) in [
+        (
+            RackKind::Audio,
+            Child {
+                plugin_id: "/synthetic/untrusted.vst3".into(),
+                ..hosted.clone()
+            },
+        ),
+        (
+            RackKind::Audio,
+            Child {
+                plugin_id: "au:aumu:test:ndms".into(),
+                ..hosted.clone()
+            },
+        ),
+        (
+            RackKind::Audio,
+            Child {
+                payload: Payload::Bytes(vec![0; 32 * 1024 + 1]),
+                ..hosted.clone()
+            },
+        ),
+        (
+            RackKind::Audio,
+            Child {
+                kind: 28,
+                ..Child::default()
+            },
+        ),
+        (RackKind::Instrument, hosted),
+    ] {
+        let mut rack = example_rack(kind);
+        if let Payload::Rack(drum) = &mut rack.chains[0].instrument.payload {
+            drum.chains[0].effects.push(child);
+        } else {
+            rack.chains[0].effects.push(child);
+        }
+        let (device_kind, builtin_kind, target) = if kind == RackKind::Audio {
+            (DeviceKind::Audio, 5, PresetTarget::Append(track))
+        } else {
+            (DeviceKind::Instrument, 3, PresetTarget::NewTrack)
+        };
+        let source = fixture(&rack, Value::Null);
+        assert!(
+            preset::capture_rack(&source, source.track_id(0).unwrap(), device_kind, 0).is_err()
+        );
+
+        let forged = Preset {
+            identity: Arc::new(()),
+            trash_position: None,
+            name: "Untrusted fixture".into(),
+            family: if kind == RackKind::Audio {
+                Family::Audio
+            } else {
+                Family::Instrument
+            },
+            kind: builtin_kind,
+            params: Vec::new(),
+            aurora: None,
+            rack: Some(PortableRack(Arc::new(RackPreset {
+                state: rack.encode().unwrap(),
+                samples: Vec::new(),
+                bypassed: false,
+            }))),
+        };
+        let path = root.path().join("browser.json");
+        let mut preferences = Preferences::load(&path).unwrap();
+        preferences.presets.push(forged);
+        preferences.save(&path).unwrap();
+        let preset = Preferences::load(&path).unwrap().presets.pop().unwrap();
+        let command = preset.rack_command(target).unwrap();
+        assert!(destination.apply(stamp, &[command]).is_err());
+        assert_eq!(destination.stamp(), stamp);
+        assert_eq!(destination.document().manifest(), &manifest);
+        assert!(!destination.can_undo());
+    }
 }

@@ -255,6 +255,7 @@ impl Controls<'_> {
                     )
                     .on_hover_text(name);
                 if let Some(label) = label {
+                    super::parameters::cv_control(ui, &label, index);
                     response = response.labelled_by(label.id);
                 }
                 response.widget_info(|| {

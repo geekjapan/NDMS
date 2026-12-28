@@ -190,6 +190,7 @@ impl Panel<'_> {
     }
 
     fn automation(&self, ui: &Ui, response: &egui::Response, index: usize) {
+        super::parameters::cv_control(ui, response, index);
         if self.kind.automation_parameter_supported(index)
             && let Some(parameter) = self.kind.param(index)
         {
@@ -276,7 +277,8 @@ impl Panel<'_> {
                 } else {
                     format!("{label} · {}", suffix.trim())
                 };
-                ui.add(egui::Label::new(caption).truncate());
+                let label = ui.add(egui::Label::new(caption).truncate());
+                super::parameters::cv_control(ui, &label, index);
                 if let Some(value) = changed {
                     self.set(index, normalize(value));
                 }

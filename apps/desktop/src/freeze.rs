@@ -271,7 +271,6 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
             check_cancel(cancel)?;
             plan.validate_freeze_track(&self.document, track)
                 .map_err(Failure::Blocked)?;
-            validate_racks(&self.document, track)?;
         }
         let mut commands = Vec::with_capacity(self.tracks.len());
         for (index, &(track, row)) in self.tracks.iter().enumerate() {
@@ -349,7 +348,11 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
     }
 }
 
-fn validate_racks(doc: &ProjectDocument, track: usize) -> Result<(), Failure> {
+pub(super) fn validate_racks(
+    doc: &ProjectDocument,
+    track: usize,
+    approved: impl Fn(usize, usize, usize, ndms_plugins::PluginId) -> bool,
+) -> Result<(), &'static str> {
     let row = &doc.manifest()["tracks"][track];
     let instrument = &row["instrument"];
     let instrument_rack = match instrument["kind"].as_i64() {
@@ -359,33 +362,42 @@ fn validate_racks(doc: &ProjectDocument, track: usize) -> Result<(), Failure> {
     };
     let racks = instrument_rack
         .into_iter()
-        .map(|kind| (kind, instrument))
+        .map(|kind| (kind, None, instrument))
         .chain(
             song::array(&row["devices"])
                 .iter()
-                .filter(|device| device["builtinKind"].as_i64() == Some(5))
-                .map(|device| (RackKind::Audio, device)),
+                .enumerate()
+                .filter(|(_, device)| device["builtinKind"].as_i64() == Some(5))
+                .map(|(slot, device)| (RackKind::Audio, Some(slot), device)),
         )
         .chain(
             song::array(&row["midiEffects"])
                 .iter()
                 .filter(|device| device["kind"].as_i64() == Some(6))
-                .map(|device| (RackKind::Midi, device)),
+                .map(|device| (RackKind::Midi, None, device)),
         );
-    for (kind, device) in racks.filter(|(_, device)| device["bypassed"] != true) {
-        let state = ndms_racks::read_state(doc, kind, device["state"].as_str())
-            .map_err(|_| Failure::Blocked("A track rack could not be read for freeze."))?;
-        if rack_has_unavailable_device(&state) {
-            return Err(Failure::Blocked(
-                "A rack contains an active device unavailable for freeze.",
-            ));
+    let mut audio_budget = ndms_racks::RackReadBudget::default();
+    for (kind, rack, device) in racks.filter(|(_, _, device)| device["bypassed"] != true) {
+        let reference = device["state"].as_str();
+        let state = match kind {
+            RackKind::Audio => audio_budget.read(doc, kind, reference),
+            _ => ndms_racks::read_state(doc, kind, reference),
+        }
+        .map_err(|_| "A track rack could not be read for freeze.")?;
+        if rack_has_unavailable_device(&state, &|chain, slot, id| {
+            rack.is_some_and(|rack| approved(rack, chain, slot, id))
+        }) {
+            return Err("A rack contains an active device unavailable for freeze.");
         }
     }
     Ok(())
 }
 
-fn rack_has_unavailable_device(rack: &RackState) -> bool {
-    rack.chains.iter().any(|chain| {
+fn rack_has_unavailable_device(
+    rack: &RackState,
+    approved: &dyn Fn(usize, usize, ndms_plugins::PluginId) -> bool,
+) -> bool {
+    rack.chains.iter().enumerate().any(|(index, chain)| {
         let instrument = &chain.instrument;
         (!instrument.bypassed
             && (!instrument.plugin_id.is_empty()
@@ -393,10 +405,18 @@ fn rack_has_unavailable_device(rack: &RackState) -> bool {
                 || instrument
                     .payload
                     .rack()
-                    .is_some_and(rack_has_unavailable_device)))
-            || chain.effects.iter().any(|effect| {
-                !effect.bypassed
-                    && (effect.kind < 0 || effect.kind == 28 || !effect.plugin_id.is_empty())
+                    .is_some_and(|child| rack_has_unavailable_device(child, &|_, _, _| false))))
+            || chain.effects.iter().enumerate().any(|(slot, effect)| {
+                if effect.bypassed {
+                    return false;
+                }
+                if effect.kind == -1 {
+                    return !effect
+                        .plugin_id
+                        .parse()
+                        .is_ok_and(|id| approved(index, slot, id));
+                }
+                effect.kind < 0 || effect.kind == 28 || !effect.plugin_id.is_empty()
             })
             || chain.midi.iter().any(|effect| {
                 !effect.bypassed
@@ -451,7 +471,7 @@ impl Desktop {
         edit: Edit,
         tracks: Vec<TrackId>,
     ) {
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let tr = |label: &'static str| language.text(label);
         if let Some(reason) = self.freeze_availability().blocked(edit) {
             self.status(tr(reason));
@@ -638,7 +658,7 @@ impl Desktop {
         status: &'static str,
     ) {
         let workspace = self.workspace.as_mut().expect("workspace checked");
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         match workspace.session.apply(stamp, commands) {
             Ok(_) => {
                 if let Some(track) = selection {
@@ -652,7 +672,7 @@ impl Desktop {
     }
 
     pub(crate) fn confirm_flatten(&mut self, ctx: &Context, stamp: Stamp, track: TrackId) {
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let Some(workspace) = &self.workspace else {
             return;
         };
@@ -751,7 +771,7 @@ impl Desktop {
             .freeze
             .take()
             .expect("result belongs to the active freeze");
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let tr = |label: &'static str| language.text(label);
         if changed {
             self.status(tr("The project changed while tracks were being frozen."));
@@ -801,7 +821,7 @@ impl Desktop {
 
     pub(crate) fn show_freeze_progress(&self, ctx: &Context, actions: &mut Vec<Action>) {
         let Some(job) = &self.freeze else { return };
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let tr = |label: &'static str| language.text(label);
         let p = job
             .progress

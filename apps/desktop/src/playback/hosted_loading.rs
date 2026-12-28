@@ -106,7 +106,18 @@ impl HostedBinding {
         self.owner == other.owner
             && self.id == other.id
             && self.state == other.state
+            && self.rack.as_ref().map(|leaf| &leaf.state)
+                == other.rack.as_ref().map(|leaf| &leaf.state)
             && same_binary(self.binary.as_ref(), other.binary.as_ref())
+    }
+
+    pub(super) fn rack_address(&self) -> Option<ndms_racks::HostedEffectAddress> {
+        let leaf = self.rack.as_ref()?;
+        Some(ndms_racks::HostedEffectAddress {
+            drum: None,
+            chain: leaf.chain,
+            slot: leaf.slot,
+        })
     }
 
     fn owner_mut<'a>(&self, manifest: &'a mut serde_json::Value) -> &'a mut serde_json::Value {
@@ -117,6 +128,9 @@ impl HostedBinding {
     }
 
     pub(super) fn bypass_pending(&self, manifest: &mut serde_json::Value) {
+        if self.rack.is_some() {
+            return;
+        }
         let owner = self.owner_mut(manifest);
         match self.slot {
             Some(slot) => owner["devices"][slot]["bypassed"] = serde_json::Value::Bool(true),
@@ -320,8 +334,10 @@ impl Loads {
         self.entries
             .iter()
             .filter_map(|entry| {
-                let HostedOwner::Track { track, device } = entry.binding.owner else {
-                    return None;
+                let (track, device) = match entry.binding.owner {
+                    HostedOwner::Track { track, device }
+                    | HostedOwner::Rack { track, device, .. } => (track, device),
+                    HostedOwner::Master(_) => return None,
                 };
                 entry
                     .matches(session)
@@ -416,6 +432,22 @@ impl Entry {
             HostedOwner::Master(slot) => session
                 .hosted_effect(HostedEffect::Master(slot), self.binding.id)
                 .map(|(_, _, row)| row),
+            HostedOwner::Rack {
+                track,
+                rack,
+                device,
+            } => {
+                return session
+                    .hosted_rack_effect(track, rack, device, self.binding.id)
+                    .is_some_and(|current| {
+                        !current.bypassed
+                            && self
+                                .binding
+                                .rack
+                                .as_ref()
+                                .is_some_and(|leaf| leaf.state == current.state)
+                    });
+            }
         };
         row.is_some_and(|row| {
             row["bypassed"] != true && row["state"].as_str() == self.binding.state.as_deref()
@@ -505,6 +537,74 @@ impl Entry {
 }
 
 impl Playback {
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn set_rack_hosted(
+        &mut self,
+        session: &ProjectSession,
+        request: crate::devices_editor::RackHostedRequest,
+        binary: Option<ApprovedBinary>,
+    ) -> Result<bool, String> {
+        let device = session
+            .rack_effect_id(request.rack, request.chain, request.slot)
+            .ok_or("The rack effect changed before approval.")?;
+        let owner = HostedOwner::Rack {
+            track: request.track,
+            rack: request.rack,
+            device,
+        };
+        if session.stamp() != request.stamp
+            || session
+                .hosted_rack_effect(request.track, request.rack, device, request.plugin)
+                .is_none()
+        {
+            return Err("The rack effect changed before approval.".into());
+        }
+        if !request.enabled {
+            return Ok(self.revoke_hosted_owner(session, owner));
+        }
+        if request.plugin.binary_format() != binary.as_ref().map(ApprovedBinary::format) {
+            return Err("This rack effect needs approval for its exact binary.".into());
+        }
+        self.install_hosted_consent(
+            session,
+            Consent {
+                owner,
+                id: request.plugin,
+                generation: request.stamp.generation,
+                binary,
+            },
+        )
+        .map(|()| false)
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn rack_hosted_approvals(
+        &self,
+        session: &ProjectSession,
+    ) -> std::collections::HashSet<DeviceId> {
+        self.hosted_permissions
+            .iter()
+            .filter_map(|consent| {
+                let HostedOwner::Rack { device, .. } = consent.owner else {
+                    return None;
+                };
+                resolve_consent(session, consent).map(|_| device)
+            })
+            .collect()
+    }
+
     pub(crate) fn recover_hosted_loads(
         &mut self,
         state_root: &std::path::Path,
@@ -535,13 +635,19 @@ impl Playback {
         action: Action,
     ) {
         if checked == session.stamp() {
-            self.hosted_loads.act(
-                ctx,
-                session,
-                HostedOwner::Track { track, device },
-                None,
-                action,
-            );
+            let owner = self
+                .hosted_permissions
+                .iter()
+                .find_map(|consent| match consent.owner {
+                    HostedOwner::Rack {
+                        track: owner_track,
+                        device: child,
+                        ..
+                    } if owner_track == track && child == device => Some(consent.owner),
+                    _ => None,
+                })
+                .unwrap_or(HostedOwner::Track { track, device });
+            self.hosted_loads.act(ctx, session, owner, None, action);
         }
     }
 
@@ -611,7 +717,7 @@ impl Playback {
         {
             return;
         }
-        let Ok(plan) = self.hosted_plan(session) else {
+        let Ok(plan) = self.live_hosted_plan(session) else {
             return;
         };
         let control = self.output.as_mut().expect("checked output").control();
@@ -651,6 +757,269 @@ mod tests {
 
     use crate::{Action as DesktopAction, Desktop, Workspace};
     use serde_json::json;
+
+    #[test]
+    fn f1669_rack_load_is_dry_and_revocation_only_retires_its_own_approval() {
+        use crate::devices_editor::RackHostedRequest;
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(if cfg!(target_os = "windows") {
+            "Gain.dll"
+        } else {
+            "Gain.so"
+        });
+        std::fs::write(&path, b"synthetic binary identity").unwrap();
+        let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        let plugin = PluginId::Vst2(42);
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains = vec![Chain {
+            effects: (0..2)
+                .map(|_| Child {
+                    plugin_id: plugin.to_string(),
+                    bypassed: true,
+                    payload: Payload::Bytes(b"saved effect settings".to_vec()),
+                    ..Child::default()
+                })
+                .collect(),
+            ..Chain::default()
+        }];
+        let (document, reference) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let manifest = json!({
+            "formatVersion":39,
+            "tracks":[{
+                "type":1, "instrument":{"kind":18},
+                "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,
+                    "notes":[{"pitch":60,"start":0,"length":2,"velocity":0.8}]}],
+                "devices":[{"builtinKind":5,"state":reference}]
+            }]
+        });
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut playback = Playback::default();
+        let activate = |slot| Command::EditRack {
+            rack,
+            edit: ndms_session::RackEdit::ActivateHostedEffect {
+                chain: 0,
+                slot,
+                plugin_id: plugin,
+            },
+        };
+        session
+            .apply(session.stamp(), &[activate(0), activate(1)])
+            .unwrap();
+        let mut request = RackHostedRequest {
+            stamp: session.stamp(),
+            track,
+            rack,
+            rack_slot: 0,
+            chain: 0,
+            slot: 0,
+            plugin,
+            enabled: true,
+        };
+        assert!(playback.set_rack_hosted(&session, request, None).is_err());
+        assert!(
+            !playback
+                .set_rack_hosted(&session, request, Some(binary.clone()))
+                .unwrap()
+        );
+        request.slot = 1;
+        assert!(
+            !playback
+                .set_rack_hosted(&session, request, Some(binary))
+                .unwrap()
+        );
+        assert_eq!(playback.rack_hosted_approvals(&session).len(), 2);
+        let approved = session.rack_effect_id(rack, 0, 0).unwrap();
+        let sibling = session.rack_effect_id(rack, 0, 1).unwrap();
+        let mut plan = playback.hosted_plan(&session).unwrap();
+        assert_eq!(plan.inserts.len(), 2);
+        assert!(plan.validate_freeze_track(session.document(), 0).is_ok());
+        plan.inserts[0].id = PluginId::Vst2(43);
+        assert!(plan.validate_freeze_track(session.document(), 0).is_err());
+        plan.inserts[0].id = plugin;
+        let binding = plan.inserts.remove(0);
+        assert!(plan.validate_freeze_track(session.document(), 0).is_err());
+        assert_eq!(
+            initial_state(session.document(), &binding)
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            b"saved effect settings"
+        );
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        playback.hosted_loads.entries.push(Entry {
+            binding,
+            rate: 48_000,
+            frames: 64,
+            deadline: Instant::now(),
+            phase: Phase::Preparing(Launch {
+                receiver,
+                cancel: CancelPreparation(cancelled.clone()),
+            }),
+        });
+        let ctx = Context::default();
+        assert!(matches!(
+            playback.hosted_loads.statuses(&session)[&(track, approved)],
+            Status::TimedOut
+        ));
+        playback.hosted_load_action(
+            &ctx,
+            &session,
+            request.stamp,
+            track,
+            sibling,
+            Action::GiveUp,
+        );
+        assert!(!cancelled.load(Ordering::Acquire));
+        playback.hosted_load_action(
+            &ctx,
+            &session,
+            request.stamp,
+            track,
+            approved,
+            Action::KeepWaiting,
+        );
+        assert!(matches!(
+            playback.hosted_loads.statuses(&session)[&(track, approved)],
+            Status::Loading
+        ));
+        playback.hosted_load_action(
+            &ctx,
+            &session,
+            request.stamp,
+            track,
+            approved,
+            Action::GiveUp,
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+        drop(sender);
+        assert!(matches!(
+            playback.hosted_loads.statuses(&session)[&(track, approved)],
+            Status::Failed(_)
+        ));
+
+        let dry_manifest = |document: &ProjectDocument| {
+            let mut manifest = document.manifest().clone();
+            manifest["tracks"][0]["devices"] = json!([]);
+            manifest
+        };
+        let dry = session
+            .document()
+            .with_manifest(dry_manifest(session.document()))
+            .unwrap();
+        let dry = Renderer::prepare(&dry, 48_000)
+            .unwrap()
+            .render(256, 64)
+            .unwrap();
+        assert!(
+            dry.frames
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.001)
+        );
+        let output = Renderer::prepare(session.document(), 48_000)
+            .unwrap()
+            .render(256, 64)
+            .unwrap();
+        assert_eq!(output.frames, dry.frames);
+
+        let target = stamp(&session);
+        let render = || Renderer::prepare(session.document(), 48_000).unwrap();
+        let (mut control, mut endpoint) = ndms_realtime::connect(render(), target);
+        let different = session
+            .document()
+            .with_manifest(dry_manifest(session.document()))
+            .unwrap();
+        let rejected = control.request_hosted_attach(target).unwrap();
+        let receipt = control
+            .publish_hosted_attach(rejected, Renderer::prepare(&different, 48_000).unwrap())
+            .unwrap();
+        assert_eq!(receipt.outcome(), None);
+        endpoint.process(&mut [[0.0; 2]; 64]);
+        assert_eq!(
+            receipt.outcome(),
+            Some(ndms_realtime::HostedAttachOutcome::Rejected)
+        );
+        let accepted = control.request_hosted_attach(target).unwrap();
+        let receipt = control.publish_hosted_attach(accepted, render()).unwrap();
+        assert_eq!(receipt.outcome(), None);
+        endpoint.process(&mut [[0.0; 2]; 64]);
+        assert_eq!(
+            receipt.outcome(),
+            Some(ndms_realtime::HostedAttachOutcome::Applied)
+        );
+
+        session
+            .apply(
+                session.stamp(),
+                &[Command::MoveRackChild {
+                    rack,
+                    chain: 0,
+                    kind: DeviceKind::Audio,
+                    slot: 0,
+                    index: 1,
+                }],
+            )
+            .unwrap();
+        assert_eq!(session.rack_effect_id(rack, 0, 1), Some(approved));
+        assert!(playback.set_rack_hosted(&session, request, None).is_err());
+        request.stamp = session.stamp();
+        request.enabled = false;
+        assert!(!playback.set_rack_hosted(&session, request, None).unwrap());
+        let remaining = playback.hosted_plan(&session).unwrap();
+        assert_eq!(remaining.inserts.len(), 1);
+        assert_eq!(remaining.inserts[0].rack_address().unwrap().slot, 0);
+        assert_eq!(playback.rack_hosted_approvals(&session), [sibling].into());
+
+        session
+            .apply(
+                session.stamp(),
+                &[Command::DuplicateRackChild {
+                    rack,
+                    chain: 0,
+                    kind: DeviceKind::Audio,
+                    slot: 0,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(session.rack_effect_id(rack, 0, 0), None);
+        assert_eq!(session.rack_effect_id(rack, 0, 1), Some(sibling));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_effect_id(rack, 0, 0), Some(sibling));
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_effect_id(rack, 0, 1), Some(sibling));
+
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditRack {
+                    rack,
+                    edit: ndms_session::RackEdit::RemoveChild {
+                        chain: 0,
+                        kind: DeviceKind::Audio,
+                        slot: 1,
+                    },
+                }],
+            )
+            .unwrap();
+        assert!(playback.rack_hosted_approvals(&session).is_empty());
+        assert!(!playback.hosted_plan(&session).unwrap().is_active());
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(playback.rack_hosted_approvals(&session), [sibling].into());
+        let document = session.document().clone();
+        session.replace(document);
+        assert!(!playback.hosted_plan(&session).unwrap().is_active());
+    }
 
     #[test]
     fn replacing_an_output_does_not_wait_for_an_unresponsive_attach() {
@@ -696,6 +1065,7 @@ mod tests {
                 owner: HostedOwner::Master(0),
                 id: PluginId::Vst2(42),
                 state: None,
+                rack: None,
                 binary: None,
             },
             rate: 96_000,
@@ -1157,6 +1527,7 @@ mod tests {
                 owner: HostedOwner::Master(0),
                 id: plugin,
                 state: None,
+                rack: None,
                 binary: None,
             },
             rate: 48_000,
@@ -1216,14 +1587,40 @@ mod tests {
             );
         }
 
-        sender.send(prepared).unwrap();
-        let workspace = app.workspace.as_ref().unwrap();
+        let workspace = app.workspace.as_mut().unwrap();
+        let previous = stamp(&workspace.session);
+        let track = workspace.session.track_id(0).unwrap();
+        workspace
+            .session
+            .apply(
+                workspace.session.stamp(),
+                &[Command::RenameTrack {
+                    track,
+                    name: "Renamed".into(),
+                }],
+            )
+            .unwrap();
         let target = stamp(&workspace.session);
+        app.playback.pending.as_mut().unwrap().target = target;
+        app.playback.graph_target = Some(target);
+        sender.send(prepared).unwrap();
         app.playback
             .poll_graph(&ctx, &workspace.session, &workspace.song.tempo, false);
+        assert!(app.playback.pending.is_some());
         assert_eq!(app.playback.error, None);
+
+        app.playback
+            .output
+            .as_mut()
+            .unwrap()
+            .control()
+            .publish_applied_revision(target)
+            .unwrap();
+        assert_ne!(target, previous);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
+            app.playback
+                .poll_graph(&ctx, &workspace.session, &workspace.song.tempo, false);
             if let Some(event) = app.playback.recording_session_event() {
                 assert!(
                     matches!(event.kind, ndms_realtime::SessionEventKind::GraphReplaced { next, .. } if next == target)
@@ -1288,6 +1685,7 @@ mod tests {
                     owner: HostedOwner::Master(slot),
                     id,
                     state: None,
+                    rack: None,
                     binary: None,
                 },
                 rate: 48_000,
@@ -1368,6 +1766,7 @@ mod tests {
                 owner: HostedOwner::Track { track, device },
                 id,
                 state: None,
+                rack: None,
                 binary: None,
             });
         }

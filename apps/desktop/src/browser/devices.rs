@@ -22,7 +22,7 @@ use super::{
     library::normalize,
     results, tags,
 };
-use crate::custom_devices::library::{Entry as SavedEntry, Library as SavedLibrary};
+use crate::custom_devices::library::{Entry as SavedEntry, Library as SavedLibrary, TrashPage};
 use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
 use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
 use crate::theme;
@@ -103,6 +103,11 @@ pub(super) enum SavedAction {
     Import,
     Export(SavedEntry),
     Refresh,
+    LibraryPage(Option<String>),
+    ConfirmTrash(SavedEntry),
+    Trash(SavedEntry),
+    OpenTrash(Option<String>),
+    Restore(SavedEntry),
 }
 
 #[derive(Default)]
@@ -111,6 +116,8 @@ pub(super) struct State {
     notice: Option<String>,
     tag_editor: tags::Editor,
     last_row_click: Option<(egui::Id, f64)>,
+    confirm_trash: Option<SavedEntry>,
+    trash_page: Option<TrashPage>,
 }
 
 #[derive(Default)]
@@ -578,6 +585,12 @@ impl<'a> Destination<'a> {
     }
 }
 
+fn show_trash_path(ui: &mut Ui, library: &SavedLibrary) {
+    if let Some(path) = library.trash_path() {
+        ui.label(theme::secondary(path.display().to_string()));
+    }
+}
+
 impl State {
     pub(super) fn show(
         &mut self,
@@ -654,6 +667,13 @@ impl State {
                                 saved_action = Some(SavedAction::Refresh);
                                 ui.close();
                             }
+                            if ui
+                                .add_enabled(!target.blocked, Button::new("Open Library Trash…"))
+                                .clicked()
+                            {
+                                saved_action = Some(SavedAction::OpenTrash(None));
+                                ui.close();
+                            }
                             ui.separator();
                         }
                         if ui.button("Edit Tags").clicked() {
@@ -694,6 +714,40 @@ impl State {
         }
 
         page.filter.show(ui, &options.tags);
+
+        if let Some(recovery) = saved.recovery() {
+            ui.label("Library over capacity. Move saved patches to Library Trash. If unrecognized files are taking up space, inspect the library folder, move those files aside, then refresh the device library.");
+            let library_path = saved.path().and_then(|path| path.to_str());
+            if let Some(path) = library_path {
+                ui.add(egui::Label::new(theme::secondary(path)).truncate())
+                    .on_hover_text(path);
+            } else {
+                ui.label(
+                    "The library folder is scripting/devices/library under the NDMS data folder.",
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(path) = library_path {
+                    let copy = ui.button("Copy library folder path");
+                    if project_focus(ui, copy).clicked() {
+                        ui.ctx().copy_text(path.to_owned());
+                    }
+                }
+                if recovery.first {
+                    let first = ui.add_enabled(!target.blocked, Button::new("First library page"));
+                    if project_focus(ui, first).clicked() {
+                        saved_action = Some(SavedAction::LibraryPage(None));
+                    }
+                }
+                if let Some(next) = &recovery.next {
+                    let next_button =
+                        ui.add_enabled(!target.blocked, Button::new("Next library page"));
+                    if project_focus(ui, next_button).clicked() {
+                        saved_action = Some(SavedAction::LibraryPage(Some(next.clone())));
+                    }
+                }
+            });
+        }
 
         let query = normalize(&page.query);
         let terms: Vec<_> = query.split_whitespace().collect();
@@ -1073,6 +1127,18 @@ impl State {
                                         saved_action = Some(SavedAction::Import);
                                         ui.close();
                                     }
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(
+                                            !target.blocked,
+                                            Button::new("Move to Library Trash…"),
+                                        )
+                                        .clicked()
+                                    {
+                                        saved_action =
+                                            Some(SavedAction::ConfirmTrash((*entry).clone()));
+                                        ui.close();
+                                    }
                                 });
                                 if !add || target.blocked {
                                     return;
@@ -1131,12 +1197,115 @@ impl State {
             }
             changed = true;
         }
-        (changed, commands, saved_action)
+        let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
+        (changed, commands, trash_action.or(saved_action))
+    }
+
+    pub(super) fn confirm_trash(&mut self, entry: SavedEntry) {
+        self.confirm_trash = Some(entry);
+    }
+
+    pub(super) fn open_trash(&mut self, page: TrashPage) {
+        self.trash_page = Some(page);
+    }
+
+    fn show_trash(
+        &mut self,
+        ctx: &egui::Context,
+        library: &SavedLibrary,
+        blocked: bool,
+    ) -> Option<SavedAction> {
+        if blocked {
+            self.confirm_trash = None;
+            self.trash_page = None;
+            return None;
+        }
+        if let Some(entry) = &self.confirm_trash {
+            let modal = egui::Modal::new("confirm-saved-device-trash".into()).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading("Move saved device to Library Trash?");
+                ui.label(&entry.name);
+                ui.label("You can restore it from the device browser’s view options.");
+                show_trash_path(ui, library);
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = ui.button("Cancel");
+                    let cancel = project_focus(ui, cancel).clicked();
+                    let confirm = ui.button("Move to Library Trash");
+                    let confirm = project_focus(ui, confirm).clicked();
+                    (cancel, confirm)
+                })
+                .inner
+            });
+            let (cancel, confirm) = modal.inner;
+            if confirm {
+                return self.confirm_trash.take().map(SavedAction::Trash);
+            }
+            if cancel || modal.should_close() {
+                self.confirm_trash = None;
+            }
+        } else if let Some(page) = &self.trash_page {
+            let modal = egui::Modal::new("saved-device-trash".into()).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading("Library Trash");
+                show_trash_path(ui, library);
+                if page.entries.is_empty() {
+                    ui.label(if page.later || page.next.is_some() {
+                        "No restorable devices on this page."
+                    } else {
+                        "No restorable devices in Library Trash."
+                    });
+                }
+                let restore = egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        let mut restore = None;
+                        for entry in &page.entries {
+                            let label = format!("Restore {}", entry.name);
+                            let response = ui.push_id(entry.key(), |ui| ui.button(label)).inner;
+                            if project_focus(ui, response).clicked() {
+                                restore = Some(entry.clone());
+                            }
+                        }
+                        restore
+                    })
+                    .inner;
+                let (close, page_action) = ui
+                    .horizontal_wrapped(|ui| {
+                        let mut action = None;
+                        if page.later {
+                            let first = ui.button("First page");
+                            if project_focus(ui, first).clicked() {
+                                action = Some(SavedAction::OpenTrash(None));
+                            }
+                        }
+                        if let Some(next) = &page.next {
+                            let next_button = ui.button("Next page");
+                            if project_focus(ui, next_button).clicked() {
+                                action = Some(SavedAction::OpenTrash(Some(next.clone())));
+                            }
+                        }
+                        let close = ui.button("Close");
+                        (project_focus(ui, close).clicked(), action)
+                    })
+                    .inner;
+                (close, restore.map(SavedAction::Restore).or(page_action))
+            });
+            if modal.inner.0
+                || modal.should_close()
+                || matches!(modal.inner.1, Some(SavedAction::Restore(_)))
+            {
+                self.trash_page = None;
+            }
+            return modal.inner.1;
+        }
+        None
     }
 
     pub(super) fn clear_notice(&mut self) {
         self.notice = None;
         self.last_row_click = None;
+        self.confirm_trash = None;
+        self.trash_page = None;
     }
 }
 

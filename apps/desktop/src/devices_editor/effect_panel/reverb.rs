@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Align2, Rect, Shape, Stroke, StrokeKind, Ui};
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::delay::graph::{
     self, Cut, History, LEVEL_POINTS, POINT_SECONDS, axis, duration, handle, hz_label, levels,
 };
@@ -20,6 +21,30 @@ const EARLY: usize = 15;
 const EARLY_MS: [f64; 8] = [7.3, 11.9, 16.1, 23.4, 29.7, 37.9, 47.3, 61.1];
 const EARLY_GAIN: [f32; 8] = [1.0, 0.78, 0.86, 0.62, 0.66, 0.5, 0.42, 0.34];
 const WINDOWS: [f64; 9] = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    tail(ui, panel);
+    controls.segments(
+        ui,
+        panel,
+        ALGORITHM,
+        "Algorithm",
+        &["Hall", "Room", "Plate", "Chamber"],
+    );
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, DECAY, ("Decay s", "s"), Scale::Log(0.2, 12.0), 2);
+        controls.number(
+            ui,
+            panel,
+            PRE,
+            ("Pre ms", "ms"),
+            Scale::Linear(200.0, 0.0),
+            0,
+        );
+        controls.number(ui, panel, SIZE, ("Size %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Space", "Tone · Mod"]) {

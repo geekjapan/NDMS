@@ -62,3 +62,51 @@ fn rolling_seek_keeps_the_session_slot_and_stop_releases_it() {
         })
     );
 }
+
+#[test]
+fn session_pass_position_tracks_its_own_callback_and_exact_loop_wrap() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120, "loopOn": true, "loopStart": 1, "loopEnd": 2},
+            "tracks": [{"type": 1}]
+        }))
+        .unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&document, RATE).unwrap(), FIRST);
+    control.seek(47_968);
+    control.play();
+    audio.process(&mut [[0.0; 2]; 16]);
+    assert_eq!(control.snapshot().position, 47_984);
+    let first = control.start_session_pass(FIRST).unwrap();
+    assert_eq!(control.snapshot().session_recording_position, None);
+    audio.process(&mut [[0.0; 2]; 48]);
+    assert_eq!(control.snapshot().position, 24_032);
+    assert_eq!(
+        control.snapshot().session_recording_position,
+        Some((first.id(), 48_032))
+    );
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::PassStarted { request, clock }
+            if request == first.id() && clock.frame == 47_984
+    ));
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Wrapped {
+            end: 48_000,
+            landing: 24_000
+        }
+    );
+
+    let second = control.start_session_pass(FIRST).unwrap();
+    assert_eq!(
+        control.snapshot().session_recording_position,
+        Some((first.id(), 48_032))
+    );
+    drop(first);
+    audio.process(&mut [[0.0; 2]; 16]);
+    assert_eq!(
+        control.snapshot().session_recording_position,
+        Some((second.id(), 24_048))
+    );
+}

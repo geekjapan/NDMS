@@ -58,7 +58,7 @@ const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 fn main() -> eframe::Result {
-    let (path, cli_safe_graphics) = match files::initial_path() {
+    let (mut path, cli_safe_graphics) = match files::initial_path() {
         Ok(args) => args,
         Err(error) => {
             eprintln!("{error}");
@@ -70,31 +70,35 @@ fn main() -> eframe::Result {
     let safe_graphics = cli_safe_graphics
         || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1");
     let graphics = settings::graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
-    let options = eframe::NativeOptions {
-        vsync: graphics.vsync(),
-        persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
-        viewport: window_chrome::MAIN_CHROME.viewport(
-            egui::ViewportBuilder::default()
-                .with_app_id(APP_ID)
-                .with_inner_size([1352.0, 872.0])
-                .with_min_inner_size([940.0, 620.0]),
-        ),
-        ..Default::default()
-    };
     let restart = Rc::new(RefCell::new(None));
-    let restart_signal = restart.clone();
-    eframe::run_native(
-        "NDMS",
-        options,
-        Box::new(move |creation| {
-            let mut desktop = Desktop::new(creation, path, state_root, graphics)?;
-            desktop.restart = restart_signal;
-            Ok(Box::new(desktop))
-        }),
-    )?;
+    graphics.launch(|graphics, app_started| {
+        let mut options = eframe::NativeOptions {
+            persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
+            viewport: window_chrome::MAIN_CHROME.viewport(
+                egui::ViewportBuilder::default()
+                    .with_app_id(APP_ID)
+                    .with_inner_size([1352.0, 872.0])
+                    .with_min_inner_size([940.0, 620.0]),
+            ),
+            ..Default::default()
+        };
+        graphics.configure(&mut options);
+        eframe::run_native(
+            "NDMS",
+            options,
+            Box::new(|creation| {
+                *app_started = true;
+                let mut desktop =
+                    Desktop::new(creation, path.take(), state_root.clone(), graphics)?;
+                desktop.restart = restart.clone();
+                Ok(Box::new(desktop))
+            }),
+        )
+    })?;
     if let Some(restart) = restart.take() {
         let result = std::env::current_exe().and_then(|exe| {
-            startup::restart_command(exe, restart.project, cli_safe_graphics).spawn()
+            startup::restart_command(exe, restart.project, cli_safe_graphics, restart.settings)
+                .spawn()
         });
         if let Err(error) = result {
             eprintln!("Could not restart NDMS: {error}");
@@ -197,11 +201,12 @@ enum Transition {
     Checkout { id: String, destination: PathBuf },
     Restore(PathBuf),
     Quit,
-    RestartForLanguage,
+    RestartSettings(settings::Restart),
 }
 
 struct Restart {
     project: Option<PathBuf>,
+    settings: settings::Restart,
 }
 
 enum SaveDestination {
@@ -267,6 +272,7 @@ enum Action {
     OpenMcp,
     OpenRemote,
     OpenAssistant,
+    ToggleAssistant,
     Remote(connections::RemoteAction),
     Assistant(connections::AssistantAction),
     StartMcp,
@@ -290,6 +296,17 @@ enum Action {
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
     HostedApproval(devices_editor::HostedApproval),
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    RackHosted(
+        devices_editor::RackHostedRequest,
+        Option<ndms_plugins::ApprovedBinary>,
+    ),
     #[cfg(any(
         target_os = "macos",
         all(
@@ -494,7 +511,6 @@ struct Desktop {
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
     assistant: connections::AssistantPanel,
-    assistant_visible: bool,
     browser: browser::BrowserState,
     browser_visible: bool,
     analysis: analysis::AnalysisPanel,
@@ -572,6 +588,8 @@ impl Desktop {
             settings::Preferences::load(creation.storage),
             creation.storage,
         );
+        app.settings
+            .apply_startup_language_override(std::env::var_os("NOTA_UI_LANGUAGE").as_deref());
         app.settings.initialize_graphics(graphics, creation);
         app.startup = Some(startup::Launch::start(
             &creation.egui_ctx,
@@ -615,6 +633,7 @@ impl Desktop {
         app.playback.load_custom_approvals(storage);
         app.playback.load_output_pairs(storage);
         app.articulation.load(storage);
+        app.palette_usage = palette::Usage::load(storage);
         if let Some(listener) = &preferences.mcp_listener {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
@@ -713,7 +732,6 @@ impl Desktop {
             remote_visible: false,
             remote_clock: None,
             assistant: connections::AssistantPanel::new(state_root),
-            assistant_visible: false,
             browser: browser::BrowserState::default(),
             browser_visible: false,
             downloads: downloads::Downloads::new(state_root),
@@ -932,7 +950,7 @@ impl Desktop {
         if self.dirty() || self.device_editor.has_plugin_editor() {
             if matches!(
                 transition,
-                Transition::Quit | Transition::RestartForLanguage
+                Transition::Quit | Transition::RestartSettings(_)
             ) {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
             }
@@ -1025,10 +1043,11 @@ impl Desktop {
                     }
                 }
             }
-            Transition::Quit | Transition::RestartForLanguage => {
-                if matches!(transition, Transition::RestartForLanguage) {
+            Transition::Quit | Transition::RestartSettings(_) => {
+                if let Transition::RestartSettings(settings) = transition {
                     self.restart.replace(Some(Restart {
                         project: self.path().map(Path::to_path_buf),
+                        settings,
                     }));
                 }
                 self.analysis.discard_conversion();
@@ -1257,7 +1276,7 @@ impl Desktop {
             self.status(
                 self.settings
                     .current
-                    .language
+                    .ui_language()
                     .text("Version recording is off."),
             );
             return false;
@@ -1278,9 +1297,13 @@ impl Desktop {
         } else {
             "Save project as"
         };
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
+        let parent = self
+            .browser
+            .project_picker_directory()
+            .or_else(|| self.parent());
         let destination =
-            files::choose_destination(language.text(dialog), &suggestion, "nota", self.parent());
+            files::choose_destination(language.text(dialog), &suggestion, "nota", parent);
         self.save_as_destination(ctx, destination, version, transition)
     }
 
@@ -1309,7 +1332,7 @@ impl Desktop {
             self.status(
                 self.settings
                     .current
-                    .language
+                    .ui_language()
                     .text("Version recording is off."),
             );
             return false;
@@ -1528,6 +1551,91 @@ impl Desktop {
         accepted
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn set_rack_hosted(
+        &mut self,
+        ctx: &Context,
+        mut request: devices_editor::RackHostedRequest,
+        binary: Option<ndms_plugins::ApprovedBinary>,
+    ) {
+        if self.device_editing_blocked()
+            || self.strata_busy()
+            || self.recording.busy()
+            || self.recording.holds_transport()
+        {
+            self.status(
+                "Finish recording or the current edit before changing rack plug-in approval.",
+            );
+            return;
+        }
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let session = &mut workspace.session;
+        if session.stamp() != request.stamp
+            || session.device_id(
+                request.track,
+                ndms_session::DeviceKind::Audio,
+                request.rack_slot,
+            ) != Some(request.rack)
+        {
+            self.error(
+                "Could not change rack plug-in approval",
+                "The selected rack changed.",
+            );
+            return;
+        }
+        if request.enabled {
+            let current = self.device_editor.master_effect_approval(request.plugin);
+            if !current.is_some_and(|current| match (&binary, current) {
+                (None, None) => true,
+                (Some(chosen), Some(current)) => chosen.same_approval(&current),
+                _ => false,
+            }) {
+                self.error(
+                    "Could not change rack plug-in approval",
+                    "Review the effect binary again.",
+                );
+                return;
+            }
+            let command = Command::EditRack {
+                rack: request.rack,
+                edit: ndms_session::RackEdit::ActivateHostedEffect {
+                    chain: request.chain,
+                    slot: request.slot,
+                    plugin_id: request.plugin,
+                },
+            };
+            match session.apply(request.stamp, &[command]) {
+                Ok(stamp) => request.stamp = stamp,
+                Err(error) => {
+                    self.error("Could not activate rack plug-in", error);
+                    return;
+                }
+            }
+        }
+        match self.playback.set_rack_hosted(session, request, binary) {
+            Ok(released) => {
+                self.cancel_freeze();
+                if request.enabled {
+                    self.revision_changed(ctx);
+                } else if released {
+                    self.tempo_recording.cancel();
+                    self.finish_parameter_recording(ctx);
+                    self.status("Rack plug-in approval revoked. Audio output stopped.");
+                }
+                ctx.request_repaint();
+            }
+            Err(error) => self.error("Could not change rack plug-in approval", error),
+        }
+    }
+
     fn edit_with_routing(
         &mut self,
         ctx: &Context,
@@ -1660,7 +1768,7 @@ impl Desktop {
             return Ok(false);
         }
         let options = draft.options_at(&workspace.song.tempo);
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let destination = match draft.mode {
             files::ExportMode::Mix => files::choose_destination(
                 language.text("Export mix"),
@@ -2000,7 +2108,7 @@ impl Desktop {
     }
 
     fn begin_consolidation(&mut self, ctx: &Context) {
-        let language = self.settings.current.language;
+        let language = self.settings.current.ui_language();
         if self.consolidation.is_some() {
             self.status(language.text("Consolidating clips…"));
             return;
@@ -2079,7 +2187,7 @@ impl Desktop {
             }
         };
         let pending = self.consolidation.take().expect("pending consolidation");
-        let language = self.settings.current.language;
+        let language = self.settings.current.ui_language();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -2241,7 +2349,7 @@ impl Desktop {
                 stamp,
                 device,
                 &review,
-                expected.as_ref(),
+                expected.as_deref(),
                 intent,
             )?;
             let library = self.browser.saved_devices.card(&review)?;
@@ -2427,8 +2535,12 @@ impl Desktop {
             }
             Action::OpenPicker => {
                 if self.pending_project_save.is_none()
-                    && let Some(path) =
-                        files::pick_bundle(self.parent(), self.settings.preview().language)
+                    && let Some(path) = files::pick_bundle(
+                        self.browser
+                            .project_picker_directory()
+                            .or_else(|| self.parent()),
+                        self.settings.preview().ui_language(),
+                    )
                 {
                     self.request_transition(Transition::Open(path), ctx);
                 }
@@ -2458,7 +2570,8 @@ impl Desktop {
             }
             Action::OpenMcp => self.mcp.visible = true,
             Action::OpenRemote => self.remote_visible = true,
-            Action::OpenAssistant => self.assistant_visible = true,
+            Action::OpenAssistant => self.set_assistant_visible(ctx, true),
+            Action::ToggleAssistant => self.set_assistant_visible(ctx, !self.assistant_visible()),
             Action::Remote(action) => {
                 let running = self.remote.running();
                 let session = self.workspace.as_ref().map(|workspace| &workspace.session);
@@ -2574,7 +2687,7 @@ impl Desktop {
                     action,
                 ) {
                     Ok(commands) if commands.is_empty() => {
-                        self.status(self.settings.current.language.text("Clip copied"))
+                        self.status(self.settings.current.ui_language().text("Clip copied"))
                     }
                     Ok(commands) => self.dispatch(Action::Commands(commands), ctx),
                     Err(error) => self.status(error),
@@ -2587,6 +2700,14 @@ impl Desktop {
             Action::AnalyzeAudioClip(stamp, track, index, kind) => {
                 self.begin_clip_analysis(ctx, stamp, track, index, kind);
             }
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            Action::RackHosted(request, binary) => self.set_rack_hosted(ctx, request, binary),
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
                     let plugin = approval.plugin_id;
@@ -2969,7 +3090,7 @@ impl Desktop {
                         .map(|workspace| workspace.session.stamp())
                     && self.tempo_gesture(stamp, Some(record::tempo::Gesture::Set(bpm)), ctx)
                 {
-                    let label = self.settings.preview().language.text("Tap tempo");
+                    let label = self.settings.preview().ui_language().text("Tap tempo");
                     self.status(format!("{label} · {bpm:.0} BPM"));
                 }
             }
@@ -3396,6 +3517,10 @@ impl Desktop {
         let import = self
             .browser
             .pump(ctx, &mut workspace.session, track, self.playback.beat);
+        if let Some(preset) = self.browser.take_preset_usage() {
+            self.palette_usage
+                .record(palette::UsageKey::User(preset), false);
+        }
         if preview_available {
             self.browser.pump_previews(ctx, &mut self.playback);
         }
@@ -3842,7 +3967,7 @@ impl Desktop {
         tracks: &[TrackId],
     ) {
         use arrangement::TrackEdit::*;
-        let language = self.settings.current.language;
+        let language = self.settings.current.ui_language();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -4024,6 +4149,13 @@ impl Desktop {
             }
             if can_dismiss_welcome && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                 actions.push(Action::DismissWelcome);
+            }
+            if input.focused
+                && !popup_open
+                && !self.exit_approved
+                && shortcuts.consume_file_command(input, ToggleAssistant, text_active.is_some())
+            {
+                actions.push(Action::ToggleAssistant);
             }
             if text_active.is_some() {
                 return;
@@ -4234,6 +4366,9 @@ fn focused_text(ctx: &Context) -> Option<egui::Id> {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        // The pinned Glow integration reports frame timing after a successful buffer swap.
+        self.settings
+            .observe_graphics_startup_frame(ctx, frame.info().cpu_usage);
         self.settings.sync_os_appearance(ctx);
         let interface_scale = self.settings.current.appearance.scale;
         let seen_version = self.settings.current.last_seen_version.clone();
@@ -4272,7 +4407,7 @@ impl eframe::App for Desktop {
                 return;
             }
             let Some(prepared) = launch.poll() else {
-                launch.show(ctx, self.settings.current.language, &self.title);
+                launch.show(ctx, self.settings.current.ui_language(), &self.title);
                 return;
             };
             let launch = self.startup.take().expect("polled startup");
@@ -4286,6 +4421,11 @@ impl eframe::App for Desktop {
                     );
                     self.error("Could not finish preparing startup", error);
                 }
+            }
+            if self.notice.is_none()
+                && let Some(message) = self.settings.graphics_recovery_notice()
+            {
+                self.status(message);
             }
         }
         if self.startup_notes_pending
@@ -4330,8 +4470,18 @@ impl eframe::App for Desktop {
             if let Some(approval) = self.device_editor.poll_runtime_approval() {
                 deferred.push(Action::HostedApproval(approval));
             }
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            if let Some((request, binary)) = self.device_editor.take_rack_hosted_request() {
+                deferred.push(Action::RackHosted(request, binary));
+            }
         }
-        let language = self.settings.preview().language;
+        let language = self.settings.preview().ui_language();
         let project = self
             .path()
             .map_or_else(|| language.text("Untitled").to_owned(), files::title);
@@ -4461,6 +4611,7 @@ impl eframe::App for Desktop {
             "loop_record_replace",
             &self.recording.loop_record_replace(),
         );
+        self.palette_usage.save(storage);
         self.midi_monitor.save(storage);
         self.articulation.save(storage);
         self.playback.save_custom_approvals(storage);
@@ -5028,11 +5179,16 @@ mod tests {
         let mut app = Desktop::empty(None, Vec::new());
         app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
         app.workspace.as_mut().unwrap().session.mark_recovered();
-        app.request_transition(Transition::RestartForLanguage, &ctx);
+        app.request_transition(
+            Transition::RestartSettings(settings::Restart::Language),
+            &ctx,
+        );
 
         assert!(!app.exit_approved);
         assert!(app.restart.borrow().is_none());
-        let Some(Modal::Changes(transition @ Transition::RestartForLanguage)) = app.modal.take()
+        let Some(Modal::Changes(
+            transition @ Transition::RestartSettings(settings::Restart::Language),
+        )) = app.modal.take()
         else {
             panic!("restart must wait for unsaved project changes");
         };

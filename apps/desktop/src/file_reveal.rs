@@ -84,30 +84,56 @@ pub(crate) fn clip_menu(
 }
 
 pub(crate) fn reveal(path: &Path) -> Result<(), String> {
-    let mut child = command(path)?
+    launch(command(path)?)
+}
+
+pub(crate) fn reveal_folder(path: &Path) -> Result<(), String> {
+    launch(command_for(path, true)?)
+}
+
+fn launch(mut command: Command) -> Result<(), String> {
+    let mut child = command
         .spawn()
-        .map_err(|error| format!("Could not show the file: {error}"))?;
+        .map_err(|error| format!("Could not show the location: {error}"))?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
 
 fn command(path: &Path) -> Result<Command, String> {
+    command_for(path, false)
+}
+
+fn command_for(path: &Path, folder: bool) -> Result<Command, String> {
+    let kind = if folder { "folder" } else { "file" };
     if !path.is_absolute()
         || !path.canonicalize().is_ok_and(|resolved| resolved == path)
-        || !path.is_file()
+        || if folder {
+            !path.is_dir()
+        } else {
+            !path.is_file()
+        }
     {
-        return Err("The file is unavailable or its location changed.".into());
+        return Err(format!(
+            "The {kind} is unavailable or its location changed."
+        ));
     }
     #[cfg(target_os = "macos")]
     return Ok({
         let mut open = Command::new("/usr/bin/open");
-        open.arg("-R").arg(path);
+        if !folder {
+            open.arg("-R");
+        }
+        open.arg(path);
         open
     });
     #[cfg(target_os = "linux")]
     return Ok({
         let mut open = Command::new("xdg-open");
-        open.arg(path.parent().expect("absolute file has a parent"));
+        open.arg(if folder {
+            path
+        } else {
+            path.parent().expect("absolute file has a parent")
+        });
         open
     });
     #[cfg(windows)]
@@ -126,11 +152,17 @@ fn command(path: &Path) -> Result<Command, String> {
         // Explorer parses its comma-separated options itself.
         let windows = std::env::var_os("SystemRoot").ok_or("Windows directory unavailable.")?;
         let mut open = Command::new(std::path::PathBuf::from(windows).join("explorer.exe"));
-        open.raw_arg(format!(r#"/select,"{path}""#));
+        if folder {
+            open.arg(path);
+        } else {
+            open.raw_arg(format!(r#"/select,"{path}""#));
+        }
         open
     });
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    Err("Showing the file in a file manager is unavailable on this OS.".into())
+    Err(format!(
+        "Showing the {kind} in a file manager is unavailable on this OS."
+    ))
 }
 
 #[cfg(test)]

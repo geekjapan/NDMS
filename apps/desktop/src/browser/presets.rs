@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::Hash,
+    path::Path,
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
@@ -11,8 +16,12 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use super::{library::normalize, results};
+use super::{
+    library::{Preferences, normalize},
+    results,
+};
 use crate::theme;
+use crate::workspace_ui::project_focus;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 enum Family {
@@ -43,6 +52,10 @@ impl Family {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Preset {
+    #[serde(skip)]
+    identity: Arc<()>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trash_position: Option<usize>,
     name: String,
     family: Family,
     kind: i64,
@@ -158,6 +171,8 @@ impl Preset {
             DeviceKind::Instrument => Family::Instrument,
         };
         let preset = Self {
+            identity: Arc::new(()),
+            trash_position: None,
             name: save.display_name.clone(),
             family,
             kind: i64::from(kind),
@@ -178,6 +193,27 @@ impl Preset {
             .as_ref()
             .and_then(|_| self.rack_kind())
             .unwrap_or(self.family.label())
+    }
+
+    fn category(&self) -> &'static str {
+        match self.family.kind() {
+            DeviceKind::Instrument => "Instruments",
+            DeviceKind::Audio => "Audio Effects",
+            DeviceKind::Midi => "MIDI Effects",
+        }
+    }
+
+    fn device_label(&self) -> String {
+        if let Some(label) = self.rack_kind() {
+            return label.into();
+        }
+        if self.family == Family::Sampler {
+            return self.family.label().into();
+        }
+        i32::try_from(self.kind)
+            .ok()
+            .and_then(|kind| crate::devices_editor::registered_slug(self.family.kind(), kind))
+            .map_or_else(|| "Other".into(), crate::devices_editor::device_name)
     }
 
     fn rack_kind(&self) -> Option<&'static str> {
@@ -266,6 +302,8 @@ impl Device<'_> {
             let rack = preset::capture_rack(session, self.track, self.family.kind(), self.index)
                 .map_err(|error| format!("Could not save rack preset: {error}"))?;
             return Ok(Preset {
+                identity: Arc::new(()),
+                trash_position: None,
                 name,
                 family: self.family,
                 kind: i64::from(self.kind),
@@ -303,6 +341,8 @@ impl Device<'_> {
             None
         };
         Ok(Preset {
+            identity: Arc::new(()),
+            trash_position: None,
             name,
             family: self.family,
             kind: i64::from(self.kind),
@@ -346,21 +386,51 @@ struct Capture {
     name: String,
 }
 
+struct PendingApply {
+    stamp: Stamp,
+    commands: Vec<Command>,
+    usage: Option<crate::palette::UserPresetId>,
+}
+
+pub(super) enum StorageAction {
+    RevealPreset(Arc<()>),
+    RevealFolder,
+    Trash(Arc<()>),
+    Restore(Arc<()>),
+}
+
+enum StorageDialog {
+    ConfirmTrash { identity: Arc<()>, name: String },
+    Trash,
+}
+
 #[derive(Default)]
 pub(super) struct PresetState {
     target: Option<DeviceId>,
     active: Option<usize>,
     name: String,
     query: String,
-    apply: Option<(Stamp, Vec<Command>)>,
+    apply: Option<PendingApply>,
+    applied_usage: Option<crate::palette::UserPresetId>,
     capture: Option<Capture>,
+    reveal: Option<usize>,
+    storage_action: Option<StorageAction>,
+    storage_dialog: Option<StorageDialog>,
 }
 
 impl PresetState {
     pub(super) fn reset(&mut self) {
         self.target = None;
         self.apply = None;
+        self.applied_usage = None;
         self.capture = None;
+        self.reveal = None;
+        self.storage_action = None;
+        self.storage_dialog = None;
+    }
+
+    pub(super) fn take_usage(&mut self) -> Option<crate::palette::UserPresetId> {
+        self.applied_usage.take()
     }
 
     pub(super) fn show(
@@ -368,9 +438,10 @@ impl PresetState {
         ui: &mut Ui,
         session: &ProjectSession,
         track: Option<TrackId>,
-        presets: &mut Vec<Preset>,
+        preferences: &Preferences,
+        storage_available: bool,
         preview_rows: &mut super::audition::rows::Rows,
-    ) -> bool {
+    ) {
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("preset-search"),
@@ -435,6 +506,10 @@ impl PresetState {
                         name: name.to_owned(),
                     });
                 }
+                let trash = ui.add_enabled(storage_available, theme::quiet_button("Preset Trash"));
+                if project_focus(ui, trash).clicked() {
+                    self.storage_dialog = Some(StorageDialog::Trash);
+                }
             });
         });
         let target = available
@@ -442,28 +517,43 @@ impl PresetState {
             .find(|device| Some(device.id) == self.target);
         let query = normalize(&self.query);
         let query = query.trim();
-        let rows: Vec<_> = presets
-            .iter()
-            .enumerate()
-            .filter(|(_, preset)| {
-                query.is_empty()
-                    || normalize(&preset.name).contains(query)
-                    || normalize(preset.label()).contains(query)
-            })
-            .collect();
-        results::count(ui, count_rect, rows.len(), "Matching presets");
-        results::status(ui, rows.len(), "preset", "presets", "");
+        let mut tree = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
+        let mut count = 0;
+        for (index, preset) in preferences.presets.iter().enumerate() {
+            let category = preset.category();
+            let device = preset.device_label();
+            if query.is_empty()
+                || [category, &device, &preset.name, preset.label()]
+                    .iter()
+                    .any(|label| normalize(label).contains(query))
+            {
+                tree.entry(category)
+                    .or_default()
+                    .entry(device)
+                    .or_default()
+                    .push((index, preset));
+                count += 1;
+            }
+        }
+        results::count(ui, count_rect, count, "Matching presets");
+        results::status(ui, count, "preset", "presets", "");
 
         let mut list = egui::ScrollArea::vertical()
             .id_salt("preset-list")
             .min_scrolled_height(0.0)
             .max_height(results::height(ui));
-        if rows.is_empty() || search.changed() {
+        if count == 0 || search.changed() {
             list = list.vertical_scroll_offset(0.0);
         }
-        let mut remove = None;
+        let reveal = self.reveal.take().filter(|wanted| {
+            tree.values()
+                .flat_map(BTreeMap::values)
+                .flatten()
+                .any(|(index, _)| index == wanted)
+        });
+        let mut revealed = false;
         list.show_viewport(ui, |ui, viewport| {
-            if rows.is_empty() {
+            if count == 0 {
                 let message = if query.is_empty() {
                     (
                         "No presets yet",
@@ -474,91 +564,252 @@ impl PresetState {
                 };
                 results::empty(ui, viewport.height(), message);
             }
-            for (index, preset) in rows {
-                let label = format!("{}  ·  {}", preset.name, preset.label());
-                let row = ui.add(
-                    egui::Button::selectable(self.active == Some(index), label)
-                        .sense(egui::Sense::click_and_drag())
-                        .truncate(),
-                );
+            let searching = !query.is_empty();
+            let search_or_reveal = |levels: &[(_, &Preset)]| {
+                (searching || levels.iter().any(|(index, _)| Some(*index) == reveal))
+                    .then_some(true)
+            };
+            let row_id = ui.make_persistent_id("saved-preset-row");
+            let mut reveal_folder = false;
+            let mut show_preset = |ui: &mut Ui, index, preset: &Preset| {
+                let label = &preset.name;
+                let row = ui
+                    .scope_builder(
+                        egui::UiBuilder::new().id(row_id.with(Arc::as_ptr(&preset.identity))),
+                        |ui| {
+                            ui.add(
+                                egui::Button::selectable(self.active == Some(index), label)
+                                    .sense(egui::Sense::click_and_drag())
+                                    .truncate(),
+                            )
+                        },
+                    )
+                    .inner
+                    .on_hover_text(label);
+                if reveal == Some(index) {
+                    row.scroll_to_me(Some(egui::Align::Center));
+                    revealed = true;
+                }
                 if row.drag_started_by(egui::PointerButton::Primary)
                     && let Some(patch) = preset.load_patch()
                 {
                     super::device_drop::Source::User(patch, preset.name.clone())
                         .start(&row, session.stamp());
                 }
-                let row = crate::workspace_ui::project_focus(ui, row);
+                let row = project_focus(ui, row);
+                row.context_menu(|ui| {
+                    if ui
+                        .add_enabled(storage_available, egui::Button::new(reveal_label(false)))
+                        .clicked()
+                    {
+                        self.storage_action =
+                            Some(StorageAction::RevealPreset(preset.identity.clone()));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            storage_available,
+                            egui::Button::new("Move to Preset Trash…"),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_trash(preset);
+                        ui.close();
+                    }
+                });
                 if row.clicked() {
                     self.active = Some(index);
                 }
                 if self.active != Some(index) {
                     preview_rows.record(&row, super::audition::rows::Item::Saved(index), false);
-                    continue;
+                    return;
                 }
                 let mut play = false;
                 let commands = target.and_then(|device| device.commands(preset));
-                let remove_clicked = ui
-                    .horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(commands.is_some(), theme::primary_button("Apply preset"))
-                            .on_disabled_hover_text("Select a matching device")
-                            .clicked()
-                            && let Some(commands) = commands
-                        {
-                            self.apply = Some((session.stamp(), commands));
-                        }
-                        if preset.rack.is_some() {
-                            let placement = match preset.family {
-                                Family::Instrument => {
-                                    Some(("Create rack track", PresetTarget::NewTrack))
-                                }
-                                Family::Audio => track.map(|track| {
-                                    ("Add rack to track", PresetTarget::Append(track))
-                                }),
-                                Family::Midi => track
-                                    .filter(|track| {
-                                        session.track_index(*track).is_some_and(|index| {
-                                            session.document().manifest()["tracks"][index]["type"]
-                                                == 1
-                                        })
-                                    })
-                                    .map(|track| {
-                                        ("Add rack to track", PresetTarget::Append(track))
-                                    }),
-                                Family::Sampler => None,
-                            };
-                            if let Some((label, placement)) = placement
-                                && ui.add(theme::quiet_button(label)).clicked()
-                                && let Some(command) = preset.rack_command(placement)
-                            {
-                                self.apply = Some((session.stamp(), vec![command]));
-                            }
-                        }
-                        if let Some(patch) = preset.audition_patch() {
-                            play = ui
-                                .add_enabled(
-                                    super::audition::DevicePreview::unavailable_reason(&patch)
-                                        .is_none(),
-                                    theme::quiet_button("Audition preset"),
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(commands.is_some(), theme::primary_button("Apply preset"))
+                        .on_disabled_hover_text("Select a matching device")
+                        .clicked()
+                        && let Some(commands) = commands
+                    {
+                        let usage = (preset.rack.is_none()
+                            && preset::valid_preset_name(&preset.name))
+                        .then(|| {
+                            i32::try_from(preset.kind).ok().map(|kind| {
+                                crate::palette::UserPresetId::new(
+                                    preset.family.kind(),
+                                    kind,
+                                    &preset.name,
                                 )
-                                .on_hover_text("Play this preset in the browser")
-                                .clicked();
+                            })
+                        })
+                        .flatten();
+                        self.apply = Some(PendingApply {
+                            stamp: session.stamp(),
+                            commands,
+                            usage,
+                        });
+                    }
+                    if preset.rack.is_some() {
+                        let placement = match preset.family {
+                            Family::Instrument => {
+                                Some(("Create rack track", PresetTarget::NewTrack))
+                            }
+                            Family::Audio => track
+                                .map(|track| ("Add rack to track", PresetTarget::Append(track))),
+                            Family::Midi => track
+                                .filter(|track| {
+                                    session.track_index(*track).is_some_and(|index| {
+                                        session.document().manifest()["tracks"][index]["type"] == 1
+                                    })
+                                })
+                                .map(|track| ("Add rack to track", PresetTarget::Append(track))),
+                            Family::Sampler => None,
+                        };
+                        if let Some((label, placement)) = placement
+                            && ui.add(theme::quiet_button(label)).clicked()
+                            && let Some(command) = preset.rack_command(placement)
+                        {
+                            self.apply = Some(PendingApply {
+                                stamp: session.stamp(),
+                                commands: vec![command],
+                                usage: None,
+                            });
                         }
-                        ui.add(theme::quiet_button("Remove preset")).clicked()
-                    })
-                    .inner;
+                    }
+                    if let Some(patch) = preset.audition_patch() {
+                        play = ui
+                            .add_enabled(
+                                super::audition::DevicePreview::unavailable_reason(&patch)
+                                    .is_none(),
+                                theme::quiet_button("Audition preset"),
+                            )
+                            .on_hover_text("Play this preset in the browser")
+                            .clicked();
+                    }
+                    let remove =
+                        ui.add_enabled(storage_available, theme::quiet_button("Remove preset"));
+                    if project_focus(ui, remove).clicked() {
+                        self.confirm_trash(preset);
+                    }
+                });
                 preview_rows.record(&row, super::audition::rows::Item::Saved(index), play);
-                if remove_clicked {
-                    remove = Some(index);
-                }
+            };
+            ui.spacing_mut().indent = 12.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 20.0;
+            for (category, devices) in tree {
+                let open = devices
+                    .values()
+                    .any(|rows| search_or_reveal(rows).is_some());
+                let category_row = show_branch(ui, category, (category, searching), open, |ui| {
+                    for (device, rows) in devices {
+                        let device_row = show_branch(
+                            ui,
+                            &device,
+                            (category, &device, searching),
+                            search_or_reveal(&rows).is_some(),
+                            |ui| {
+                                for (index, preset) in rows {
+                                    show_preset(ui, index, preset);
+                                }
+                            },
+                        );
+                        reveal_folder |= folder_menu(&device_row, storage_available);
+                    }
+                });
+                reveal_folder |= folder_menu(&category_row, storage_available);
+            }
+            if reveal_folder {
+                self.storage_action = Some(StorageAction::RevealFolder);
             }
         });
-        if let Some(index) = remove {
-            presets.remove(index);
-            self.active = None;
-            preview_rows.items.clear();
+        self.reveal = reveal.filter(|_| !revealed);
+        self.show_storage_dialog(ui.ctx(), &preferences.preset_trash, storage_available);
+    }
+
+    fn confirm_trash(&mut self, preset: &Preset) {
+        self.storage_dialog = Some(StorageDialog::ConfirmTrash {
+            identity: preset.identity.clone(),
+            name: preset.name.clone(),
+        });
+    }
+
+    fn show_storage_dialog(&mut self, ctx: &egui::Context, trash: &[Preset], available: bool) {
+        if !available {
+            self.storage_dialog = None;
+            return;
         }
-        remove.is_some()
+        match &self.storage_dialog {
+            Some(StorageDialog::ConfirmTrash { identity, name }) => {
+                let modal = egui::Modal::new("confirm-saved-preset-trash".into()).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.heading("Move saved preset to Preset Trash?");
+                    ui.label(name);
+                    ui.label("You can restore this preset from Preset Trash.");
+                    ui.horizontal_wrapped(|ui| {
+                        let cancel = ui.button("Cancel");
+                        let confirm = ui.button("Move to Preset Trash");
+                        (
+                            project_focus(ui, cancel).clicked(),
+                            project_focus(ui, confirm).clicked(),
+                        )
+                    })
+                    .inner
+                });
+                let (cancel, confirm) = modal.inner;
+                if confirm {
+                    self.storage_action = Some(StorageAction::Trash(identity.clone()));
+                }
+                if confirm || cancel || modal.should_close() {
+                    self.storage_dialog = None;
+                }
+            }
+            Some(StorageDialog::Trash) => {
+                let modal = egui::Modal::new("saved-preset-trash".into()).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.heading("Preset Trash");
+                    if trash.is_empty() {
+                        ui.label("Preset Trash is empty.");
+                    }
+                    let restore = egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            let mut restore = None;
+                            for preset in trash {
+                                let label = format!("Restore {}", preset.name);
+                                let button = ui
+                                    .push_id(Arc::as_ptr(&preset.identity), |ui| ui.button(label))
+                                    .inner;
+                                if project_focus(ui, button).clicked() {
+                                    restore = Some(StorageAction::Restore(preset.identity.clone()));
+                                }
+                            }
+                            restore
+                        })
+                        .inner;
+                    let close = ui.button("Close");
+                    (project_focus(ui, close).clicked(), restore)
+                });
+                if modal.inner.0 || modal.should_close() || modal.inner.1.is_some() {
+                    self.storage_dialog = None;
+                }
+                if let Some(restore) = modal.inner.1 {
+                    self.storage_action = Some(restore);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn clear_storage_selection(&mut self) {
+        self.active = None;
+        self.reveal = None;
+    }
+
+    pub(super) fn take_storage_action(&mut self) -> Option<StorageAction> {
+        self.storage_action.take()
     }
 
     pub(super) fn pump(
@@ -584,18 +835,225 @@ impl PresetState {
                 .ok_or("The selected device is no longer available.")?;
             let preset = device.capture(session, name)?;
             self.active = Some(presets.len());
+            self.reveal = self.active;
             presets.push(preset);
             self.name.clear();
             saved = true;
         }
-        let Some((stamp, commands)) = self.apply.take() else {
+        let Some(PendingApply {
+            stamp,
+            commands,
+            usage,
+        }) = self.apply.take()
+        else {
             return Ok((false, saved));
         };
-        session
+        let now = session
             .apply(stamp, &commands)
-            .map(|now| (now != stamp, saved))
-            .map_err(|error| format!("Could not apply preset: {error}"))
+            .map_err(|error| format!("Could not apply preset: {error}"))?;
+        self.applied_usage = usage;
+        Ok((now != stamp, saved))
     }
+}
+
+impl StorageAction {
+    pub(super) fn reveal_target(
+        &self,
+        preferences: &Preferences,
+        path: &Path,
+    ) -> Result<Option<(std::path::PathBuf, bool)>, String> {
+        let folder = match self {
+            Self::RevealPreset(identity) => {
+                find_preset(&preferences.presets, identity)?;
+                false
+            }
+            Self::RevealFolder => true,
+            _ => return Ok(None),
+        };
+        let path = preferences.revealable_path(path)?;
+        Ok(Some((
+            if folder {
+                path.parent().expect("settings directory").to_owned()
+            } else {
+                path
+            },
+            folder,
+        )))
+    }
+
+    pub(super) fn move_preset(
+        self,
+        preferences: &mut Preferences,
+        path: &Path,
+    ) -> Result<String, String> {
+        let (restore, identity) = match self {
+            Self::Trash(identity) => (false, identity),
+            Self::Restore(identity) => (true, identity),
+            _ => unreachable!("reveal action cannot move a preset"),
+        };
+        let (source, destination) = if restore {
+            (&mut preferences.preset_trash, &mut preferences.presets)
+        } else {
+            (&mut preferences.presets, &mut preferences.preset_trash)
+        };
+        let index = find_preset(source, &identity)?;
+        let mut moved = source.remove(index);
+        let old_position = moved.trash_position;
+        let (insertion, new_name) = if restore {
+            let insertion = old_position.map_or(destination.len(), |position| {
+                let earlier = source
+                    .iter()
+                    .filter_map(|preset| preset.trash_position)
+                    .filter(|&other| other < position)
+                    .count();
+                position.saturating_sub(earlier).min(destination.len())
+            });
+            moved.trash_position = None;
+            (insertion, unique_restored_name(&moved.name, destination))
+        } else {
+            let mut occupied: Vec<_> = destination
+                .iter()
+                .filter_map(|preset| preset.trash_position)
+                .collect();
+            occupied.sort_unstable();
+            let mut position = index;
+            for other in occupied {
+                if other > position {
+                    break;
+                }
+                position += 1;
+            }
+            moved.trash_position = Some(position);
+            (destination.len(), None)
+        };
+        let old_name = new_name.map(|name| std::mem::replace(&mut moved.name, name));
+        destination.insert(insertion, moved);
+        if let Err(error) = preferences.save(path) {
+            let (source, destination) = if restore {
+                (&mut preferences.preset_trash, &mut preferences.presets)
+            } else {
+                (&mut preferences.presets, &mut preferences.preset_trash)
+            };
+            let mut moved = destination.remove(insertion);
+            moved.trash_position = old_position;
+            if let Some(old_name) = old_name {
+                moved.name = old_name;
+            }
+            source.insert(index, moved);
+            return Err(error);
+        }
+        let destination = if restore {
+            &mut preferences.presets
+        } else {
+            &mut preferences.preset_trash
+        };
+        let moved = &mut destination[insertion];
+        moved.identity = Arc::new(());
+        Ok(if old_name.is_some() {
+            format!("Saved preset restored as “{}”.", moved.name)
+        } else if restore {
+            "Saved preset restored.".into()
+        } else {
+            "Saved preset moved to Preset Trash.".into()
+        })
+    }
+}
+
+fn unique_restored_name(name: &str, active: &[Preset]) -> Option<String> {
+    let normalized = normalize(name);
+    if !active
+        .iter()
+        .any(|preset| normalize(&preset.name) == normalized)
+    {
+        return None;
+    }
+    let taken: BTreeSet<_> = active
+        .iter()
+        .map(|preset| normalize(&preset.name))
+        .collect();
+    let local_only = !preset::valid_preset_name(name);
+    for copy in 1..=taken.len() + 1 {
+        let suffix = if copy == 1 {
+            " (restored)".to_owned()
+        } else {
+            format!(" (restored {copy})")
+        };
+        let prefix = if local_only {
+            if name.trim().is_empty() { "." } else { name }
+        } else {
+            let prefix = name[..name.floor_char_boundary(120 - suffix.len())].trim_end();
+            if prefix.is_empty() { "Preset" } else { prefix }
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if !taken.contains(&normalize(&candidate)) {
+            return Some(candidate);
+        }
+    }
+    unreachable!("each suffix yields a distinct normalized name")
+}
+
+fn find_preset(presets: &[Preset], identity: &Arc<()>) -> Result<usize, String> {
+    presets
+        .iter()
+        .position(|preset| Arc::ptr_eq(&preset.identity, identity))
+        .ok_or_else(|| "The saved preset changed. Select it again.".to_owned())
+}
+
+fn reveal_label(folder: bool) -> String {
+    let manager = crate::file_reveal::manager_name();
+    let verb = if cfg!(target_os = "macos") {
+        "Reveal"
+    } else {
+        "Show"
+    };
+    let target = if folder {
+        "preset storage folder"
+    } else {
+        "preset storage"
+    };
+    format!("{verb} {target} in {manager}")
+}
+
+fn folder_menu(row: &egui::Response, available: bool) -> bool {
+    let mut show_folder = false;
+    row.context_menu(|ui| {
+        if ui
+            .add_enabled(available, egui::Button::new(reveal_label(true)))
+            .clicked()
+        {
+            show_folder = true;
+            ui.close();
+        }
+    });
+    show_folder
+}
+
+fn show_branch(
+    ui: &mut Ui,
+    label: &str,
+    id: impl Hash,
+    force_open: bool,
+    body: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let width =
+        (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(0.0);
+    let title = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width,
+        egui::TextStyle::Button,
+    );
+    let branch = egui::CollapsingHeader::new(title)
+        .id_salt(id)
+        .default_open(true)
+        .open(force_open.then_some(true))
+        .show(ui, body);
+    let header = crate::workspace_ui::project_focus(ui, branch.header_response);
+    let expanded = egui::collapsing_header::CollapsingState::load(ui.ctx(), header.id)
+        .is_some_and(|state| state.is_open());
+    ui.ctx()
+        .accesskit_node_builder(header.id, |node| node.set_expanded(expanded));
+    header.on_hover_text(label)
 }
 
 fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
@@ -1001,14 +1459,15 @@ mod tests {
         let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
         let before = session.document().manifest()["tracks"][0]["devices"][0]["params"].clone();
         let mut state = PresetState {
-            apply: Some((
-                session.stamp(),
-                vec![Command::SetDeviceParameter {
+            apply: Some(PendingApply {
+                stamp: session.stamp(),
+                commands: vec![Command::SetDeviceParameter {
                     device,
                     index: 0,
                     value: 0.75,
                 }],
-            )),
+                usage: None,
+            }),
             ..Default::default()
         };
         assert!(state.pump(&mut session, &mut Vec::new()).unwrap().0);
@@ -1026,3 +1485,6 @@ mod tests {
 
 #[cfg(test)]
 mod rack_tests;
+
+#[cfg(test)]
+mod storage_tests;

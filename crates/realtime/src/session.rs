@@ -15,7 +15,18 @@ pub const SESSION_EVENT_CAPACITY: usize = 256;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SessionRequestId(u64);
+pub struct SessionRequestId(pub(crate) u64);
+
+impl SessionRequestId {
+    pub(crate) fn allocate() -> Result<Self, SessionSubmitError> {
+        NEXT_REQUEST
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map(SessionRequestId)
+            .map_err(|_| SessionSubmitError::IdExhausted)
+    }
+}
 
 /// Retain until the recording stops. A late drop cannot disarm a newer pass.
 #[must_use]
@@ -163,6 +174,10 @@ impl SessionTempo {
 pub enum SessionEventKind {
     Transition(SessionTransition),
     Tempo(SessionTempo),
+    Wrapped {
+        end: u64,
+        landing: u64,
+    },
     PassStarted {
         request: SessionRequestId,
         clock: SessionTempo,
@@ -294,6 +309,7 @@ pub(crate) struct SessionAudio {
     closed_through: Arc<AtomicU64>,
     event_sequence: u64,
     capture_clock: Option<(GraphStamp, SessionRequestId)>,
+    capture_wrap_offset: u64,
 }
 
 pub(crate) fn connect() -> (SessionControl, SessionAudio) {
@@ -321,6 +337,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             closed_through,
             event_sequence: 0,
             capture_clock: None,
+            capture_wrap_offset: 0,
         },
     )
 }
@@ -348,12 +365,7 @@ impl SessionControl {
         if self.outstanding.len() >= REQUEST_CAPACITY {
             return Err(SessionSubmitError::Full);
         }
-        let id = NEXT_REQUEST
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map(SessionRequestId)
-            .map_err(|_| SessionSubmitError::IdExhausted)?;
+        let id = SessionRequestId::allocate()?;
         self.requests
             .push(Request {
                 id,
@@ -417,6 +429,14 @@ struct Performance<'a> {
 }
 
 impl SessionObserver for Performance<'_> {
+    fn wrapped(&mut self, end: u64, landing: u64) {
+        if let Some(stamp) = self.audio.recording_stamp() {
+            self.audio.capture_wrap_offset += end - landing;
+            self.audio
+                .event(stamp, SessionEventKind::Wrapped { end, landing });
+        }
+    }
+
     fn transition(&mut self, change: SessionTransition) {
         self.audio.transition(self.stamp, change);
     }
@@ -434,6 +454,12 @@ impl SessionObserver for Performance<'_> {
 impl SessionAudio {
     pub fn performance(&mut self, stamp: GraphStamp) -> impl SessionObserver + '_ {
         Performance { audio: self, stamp }
+    }
+
+    pub fn recording_position(&self, position: u64) -> Option<(SessionRequestId, u64)> {
+        let (_, request) = self.capture_clock?;
+        self.recording_stamp()?;
+        Some((request, position + self.capture_wrap_offset))
     }
 
     pub fn count(&self) -> usize {
@@ -464,7 +490,7 @@ impl SessionAudio {
             .expect("reserved Session receipt slot");
     }
 
-    fn recording_stamp(&self) -> Option<GraphStamp> {
+    pub(crate) fn recording_stamp(&self) -> Option<GraphStamp> {
         let (stamp, id) = self.capture_clock?;
         (id.0 > self.closed_through.load(Ordering::Acquire)).then_some(stamp)
     }
@@ -504,6 +530,51 @@ impl SessionAudio {
 
     pub fn note_loss(&self) {
         self.event_loss.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn capture_slots(
+        &mut self,
+        renderer: &Renderer,
+        stamp: GraphStamp,
+        pass: Option<SessionRequestId>,
+    ) -> SessionOutcome {
+        let frame = renderer.position();
+        if let Some(id) = pass {
+            if id.0 <= self.closed_through.load(Ordering::Acquire) {
+                return SessionOutcome::Superseded;
+            }
+            self.capture_clock = Some((stamp, id));
+            self.capture_wrap_offset = 0;
+            self.event(
+                stamp,
+                SessionEventKind::PassStarted {
+                    request: id,
+                    clock: SessionTempo::new(
+                        frame,
+                        renderer.session_beat(),
+                        renderer.session_bpm(),
+                    ),
+                },
+            );
+        }
+        for track in 0..renderer.session_track_count() {
+            if let Some((scene, phase, gain)) = renderer.active_slot_capture(track, frame) {
+                self.transition(
+                    stamp,
+                    SessionTransition {
+                        track,
+                        scene,
+                        frame,
+                        started: true,
+                        capture: Some(ndms_engine::SlotCapture::new(phase, gain)),
+                    },
+                );
+            }
+        }
+        if pass.is_none() {
+            self.event(stamp, SessionEventKind::ActiveSlotSnapshot { frame });
+        }
+        SessionOutcome::ActiveSlotsCaptured { frame }
     }
 
     pub fn apply(
@@ -557,46 +628,8 @@ impl SessionAudio {
                     count,
                 }
             }
-            Command::CaptureActiveSlots | Command::StartPass => {
-                let stamp = request.stamp;
-                let frame = renderer.position();
-                let recording = matches!(request.command, Command::StartPass);
-                if recording {
-                    if request.id.0 <= self.closed_through.load(Ordering::Acquire) {
-                        return SessionOutcome::Superseded;
-                    }
-                    self.capture_clock = Some((stamp, request.id));
-                    self.event(
-                        stamp,
-                        SessionEventKind::PassStarted {
-                            request: request.id,
-                            clock: SessionTempo::new(
-                                frame,
-                                renderer.session_beat(),
-                                renderer.session_bpm(),
-                            ),
-                        },
-                    );
-                }
-                for track in 0..renderer.session_track_count() {
-                    if let Some((scene, phase, gain)) = renderer.active_slot_capture(track, frame) {
-                        self.transition(
-                            stamp,
-                            SessionTransition {
-                                track,
-                                scene,
-                                frame,
-                                started: true,
-                                capture: Some(ndms_engine::SlotCapture::new(phase, gain)),
-                            },
-                        );
-                    }
-                }
-                if !recording {
-                    self.event(stamp, SessionEventKind::ActiveSlotSnapshot { frame });
-                }
-                SessionOutcome::ActiveSlotsCaptured { frame }
-            }
+            Command::CaptureActiveSlots => self.capture_slots(renderer, request.stamp, None),
+            Command::StartPass => self.capture_slots(renderer, request.stamp, Some(request.id)),
             Command::QueueScene(scene) => {
                 let before = renderer.session_bpm();
                 match renderer.queue_scene_with_arrangement(scene, arrangement_running) {

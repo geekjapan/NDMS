@@ -148,14 +148,18 @@ fn assert_number(output: &egui::FullOutput, label: &str, value: f64, painted: &s
     );
 }
 
+fn assert_mixer_send(output: &egui::FullOutput, label: &str, value: f64) {
+    assert_number(output, label, value, &format!("{:.0}%", value * 100.0));
+}
+
 fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
     let mut ui = Harness::new();
     let (arrangement, _) = ui.frame(None);
     let (session, _) = ui.frame(Some(widget_action(&arrangement, "Session", None)));
     ui.frame(Some(widget_action(&session, "Sends for Lead", None)));
     let (mut session, _) = ui.frame(None);
-    assert_number(&session, MIXER_SEND, 0.1, "0.10");
-    assert_number(&session, MIXER_GAIN, 1.0, "1.00 ×");
+    assert_mixer_send(&session, MIXER_SEND, 0.1);
+    assert_number(&session, MIXER_GAIN, 1.0, "+0.0 dB");
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN);
     let inspector = screen.with_min_x(SCREEN.x - 254.0);
     let mut timings = std::array::from_fn(|_| Vec::with_capacity(samples));
@@ -163,14 +167,18 @@ fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
     for round in 0..warmup + samples {
         assert!(paints_text(&session, "Scene 8", screen));
         let send = if round % 2 == 0 { 0.25 } else { 0.50 };
-        let gain = if round % 2 == 0 { 0.75 } else { 1.25 };
+        let (gain, db) = if round % 2 == 0 {
+            (0.75, "−2.5 dB")
+        } else {
+            (1.25, "+1.9 dB")
+        };
         let send_text = format!("{send:.2}");
         let gain_text = format!("{gain:.2} ×");
 
         let (session_send, session_elapsed) =
             ui.frame(Some(widget_action(&session, MIXER_SEND, Some(send))));
         assert!(paints_text(&session_send, "Scene 8", screen));
-        assert_number(&session_send, MIXER_SEND, send, &send_text);
+        assert_mixer_send(&session_send, MIXER_SEND, send);
 
         let (modular, to_modular) = ui.frame(Some(widget_action(&session_send, "Modular", None)));
         assert!(paints_text(&modular, "Return sends", screen));
@@ -185,11 +193,11 @@ fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
             Some(reverse_send),
         )));
         assert_number(&modular_send, MODULAR_SEND, reverse_send, &reverse_text);
-        assert_number(&modular_send, MIXER_SEND, reverse_send, &reverse_text);
+        assert_mixer_send(&modular_send, MIXER_SEND, reverse_send);
 
         let (mixer, mixer_elapsed) =
             ui.frame(Some(widget_action(&modular_send, MIXER_GAIN, Some(gain))));
-        assert_number(&mixer, MIXER_GAIN, gain, &gain_text);
+        assert_number(&mixer, MIXER_GAIN, gain, db);
         assert!(
             paints_text(&mixer, &gain_text, inspector),
             "Inspector did not paint {gain_text} on the frame that accepted the gain edit"
@@ -199,8 +207,8 @@ fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
         (session, to_session) = ui.frame(Some(widget_action(&mixer, "Session", None)));
         assert!(paints_text(&session, "Scene 8", screen));
         assert!(!paints_text(&session, "Return sends", screen));
-        assert_number(&session, MIXER_SEND, reverse_send, &reverse_text);
-        assert_number(&session, MIXER_GAIN, gain, &gain_text);
+        assert_mixer_send(&session, MIXER_SEND, reverse_send);
+        assert_number(&session, MIXER_GAIN, gain, db);
 
         if round >= warmup {
             for (samples, elapsed) in timings.iter_mut().zip([
@@ -396,13 +404,8 @@ fn modular_destination_move_reaches_mixer_and_held_session_audio_through_undo() 
         assert_number(&frame, "Echo send gain", echo, &format!("{echo:.2}"));
         ui.frame(Some(widget_action(&frame, "Sends for Lead", None)));
         let (mixer, _) = ui.frame(None);
-        assert_number(&mixer, MIXER_SEND, room, &format!("{room:.2}"));
-        assert_number(
-            &mixer,
-            "Lead to Echo send gain",
-            echo,
-            &format!("{echo:.2}"),
-        );
+        assert_mixer_send(&mixer, MIXER_SEND, room);
+        assert_mixer_send(&mixer, "Lead to Echo send gain", echo);
         ui.frame(Some(widget_action(&mixer, "Sends for Lead", None)));
     };
     assert_sends(&mut ui, 0.0, 0.75);

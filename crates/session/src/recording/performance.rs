@@ -209,7 +209,11 @@ impl RecordedPass {
         let mut next = Vec::new();
         for (clip, origin) in &pass.clips {
             if let Some(pieces) = media.overwrite_remainders(clip, kind, beats.start, beats.end)? {
-                next.extend(pieces.into_iter().map(|clip| (clip, Origin::Remainder)));
+                let origin = match origin {
+                    Origin::Played => Origin::Played,
+                    _ => Origin::Remainder,
+                };
+                next.extend(pieces.into_iter().map(|clip| (clip, origin)));
             } else {
                 next.push((clip.clone(), *origin));
             }

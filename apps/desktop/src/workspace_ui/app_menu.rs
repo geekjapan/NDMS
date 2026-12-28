@@ -337,6 +337,15 @@ impl Desktop {
                     ui.close();
                 }
             });
+            let mut assistant = self.assistant_visible();
+            if ui
+                .checkbox(&mut assistant, tr("Assistant"))
+                .on_hover_text(self.settings.current.label(ctx, Shortcut::ToggleAssistant))
+                .changed()
+            {
+                actions.push(Action::ToggleAssistant);
+                ui.close();
+            }
             let mut scripts = self.scripts_visible;
             if ui
                 .add_enabled(

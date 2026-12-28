@@ -14,6 +14,7 @@ use super::{
 };
 
 mod child;
+use child::PageMode;
 pub(super) mod controls;
 pub(super) use child::{ChildAddress, ChildWindow, child_pop_out};
 
@@ -107,6 +108,29 @@ impl DeviceEditor {
         language: Language,
         commands: &mut Vec<Command>,
     ) {
+        self.show_hosted_chain(ui, session, track, language, commands, true);
+    }
+
+    pub(crate) fn show_clip_chain(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: Option<TrackId>,
+        language: Language,
+        commands: &mut Vec<Command>,
+    ) {
+        self.show_hosted_chain(ui, session, track, language, commands, false);
+    }
+
+    fn show_hosted_chain(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: Option<TrackId>,
+        language: Language,
+        commands: &mut Vec<Command>,
+        root_dock: bool,
+    ) {
         let restore = match self.location {
             EditorLocation::Opening(_) | EditorLocation::Detached { .. } => {
                 ui.label(theme::secondary(match language {
@@ -121,11 +145,13 @@ impl DeviceEditor {
             }
             EditorLocation::Docked => None,
         };
-        let frame = ui.ctx().cumulative_frame_nr();
-        let bounds = ui.clip_rect();
-        ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new("palette-device-dock"), (frame, bounds));
-        });
+        if root_dock {
+            let frame = ui.ctx().cumulative_frame_nr();
+            let bounds = ui.clip_rect();
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(egui::Id::new("palette-device-dock"), (frame, bounds));
+            });
+        }
         self.refresh(session, track);
         self.show_chain(
             ui,
@@ -242,6 +268,7 @@ impl DeviceEditor {
             self.refresh_device(session, Some(target.track), Some(target.device));
         }
         let mut child = self.child_window.take();
+        let mut mode = child.as_ref().map_or(PageMode::Gui, |child| child.mode);
         let child_page = child.as_mut().and_then(|child| child.resolve(card, chain));
         if target.child.is_some() && child_page.is_none() {
             self.close_window();
@@ -315,161 +342,193 @@ impl DeviceEditor {
             |ctx, class| {
                 let has_dialog =
                     self.racks.has_confirmation() || self.instrument_transfer.is_some();
-                let mut content =
-                    |ui: &mut Ui| {
-                        if blocked {
-                            ui.label(match language {
-                                Language::English => "Finish the active operation to edit devices.",
-                                Language::Japanese => {
-                                    "デバイスを編集するには、進行中の操作を完了してください。"
-                                }
-                            });
-                            return;
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            let button = ui.button(match language {
-                                Language::English => "Dock device editor",
-                                Language::Japanese => "デバイスエディターをドックに戻す",
-                            });
-                            if focus_dock {
-                                button.request_focus();
-                            }
-                            dock = button.clicked();
-                            ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
-                                .on_hover_text(&title);
-                        });
-                        if dock {
-                            return;
-                        }
-                        let edits = if child_page.is_some() {
-                            &mut child_commands
-                        } else {
-                            &mut *commands
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some((index, mini)) = view
-                                && let Some(next) = controls::size(ui, language, mini)
-                            {
-                                if let Some(address) = target.child {
-                                    address.write(
-                                        card,
-                                        chain,
-                                        vec![(index, f32::from(next))],
-                                        None,
-                                        edits,
-                                    );
-                                } else {
-                                    edits.push(Command::SetDeviceParameter {
-                                        device: card.id,
-                                        index,
-                                        value: f64::from(next),
-                                    });
-                                }
-                            }
-                            if let Some((page, _)) = child_page {
-                                if let Some(bypass) = page.bypass
-                                    && let Some(bypassed) =
-                                        controls::child_bypass(ui, language, name, bypass)
-                                    && let Some(address) = target.child
-                                {
-                                    address.write(card, chain, Vec::new(), Some(bypassed), edits);
-                                }
-                            } else {
-                                self.bypass_checkbox(ui, card, chain, name, edits);
+                let mut content = |ui: &mut Ui| {
+                    if blocked {
+                        ui.label(match language {
+                            Language::English => "Finish the active operation to edit devices.",
+                            Language::Japanese => {
+                                "デバイスを編集するには、進行中の操作を完了してください。"
                             }
                         });
-                        let tag = if child_page.is_none() && !card.value["preset"].is_null() {
-                            preset::state(session, target.track, stage, card.slot)
-                        } else {
-                            Default::default()
-                        };
-                        let current = preset_id.unwrap_or(&tag.id);
-                        let caption =
-                            if let Some((_, name)) = preset_id.and_then(|id| id.split_once('/')) {
-                                name.to_owned()
-                            } else if tag.name.is_empty() {
-                                "Init".to_owned()
-                            } else if tag.modified {
-                                format!("{} *", tag.name)
-                            } else {
-                                tag.name
-                            };
-                        if let Some(preset) =
-                            controls::picker(ui, language, stage, builtin, current, &caption)
-                            && let Some(patch) = preset.patch(true)
+                        return;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let button = ui.button(match language {
+                            Language::English => "Dock device editor",
+                            Language::Japanese => "デバイスエディターをドックに戻す",
+                        });
+                        if focus_dock {
+                            button.request_focus();
+                        }
+                        dock = button.clicked();
+                        ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
+                            .on_hover_text(&title);
+                    });
+                    if dock {
+                        return;
+                    }
+                    let edits = if child_page.is_some() {
+                        &mut child_commands
+                    } else {
+                        &mut *commands
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        if child_page
+                            .is_some_and(|(page, _)| page.has_gui() && page.drum_rack.is_none())
+                        {
+                            mode.show(ui, language);
+                        }
+                        if let Some((index, mini)) = view
+                            && let Some(next) = controls::size(ui, language, mini)
                         {
                             if let Some(address) = target.child {
-                                let values = patch
-                                    .values
-                                    .into_iter()
-                                    .enumerate()
-                                    .filter_map(|(index, value)| Some((index, value?)))
-                                    .filter(|(index, _)| {
-                                        !matches!(address, ChildAddress::Rhythm { .. })
-                                            || u32::try_from(builtin)
-                                                .ok()
-                                                .and_then(ndms_effects::builtin_parameters)
-                                                .and_then(|params| params.get(*index))
-                                                .is_some_and(|parameter| {
-                                                    parameter.flags
-                                                        & ndms_effects::ParameterInfo::DISPLAY_STATE
-                                                        == 0
-                                                })
-                                    })
-                                    .collect();
-                                address.write(card, chain, values, None, edits);
-                                preset_id = Some(&preset.id);
+                                address.write(
+                                    card,
+                                    chain,
+                                    vec![(index, f32::from(next))],
+                                    None,
+                                    edits,
+                                );
                             } else {
-                                edits.push(Command::ApplyDevicePreset {
-                                    target: PresetTarget::InPlace {
-                                        track: target.track,
-                                        index: card.slot,
-                                    },
-                                    patch,
-                                    tag: Some((preset.id.clone(), preset.name().to_owned())),
+                                edits.push(Command::SetDeviceParameter {
+                                    device: card.id,
+                                    index,
+                                    value: f64::from(next),
                                 });
                             }
                         }
-                        egui::TopBottomPanel::bottom(ui.id().with("device-window-status"))
-                            .show_inside(ui, |ui| {
-                                controls::footer(
-                                    ui,
-                                    language,
-                                    &location,
-                                    voices,
-                                    controls::badge(stage, builtin),
-                                )
-                            });
-                        ScrollArea::vertical().show(ui, |ui| {
-                            if let (Some((page, _)), Some(address)) = (child_page, target.child) {
-                                if let Some((_, mini)) = view {
-                                    ui.set_max_width(if mini { 260.0 } else { 700.0 });
-                                }
-                                if let Some(outer_chain) = page.drum_rack {
-                                    if let Some(address) = self.racks.show_detached_drum(
-                                        ui,
-                                        chain,
-                                        card,
-                                        outer_chain,
-                                        edits,
-                                        super::racks::RackSurface {
-                                            dock: Some(DockControls::window(language)),
-                                            meters: self.device_meters.as_ref(),
-                                            drum_audition: false,
-                                            plugins: &[],
-                                            plugin_visibility: &self.rack_plugin_visibility,
-                                        },
-                                    ) {
-                                        self.open_child(ui.ctx(), card, chain, address);
-                                    }
-                                } else {
-                                    page.show(ui, address, chain, card, edits);
-                                }
-                            } else {
-                                self.card(ui, card, chain, edits, None);
+                        if let Some((page, _)) = child_page {
+                            if let Some(bypass) = page.bypass
+                                && let Some(bypassed) =
+                                    controls::child_bypass(ui, language, name, bypass)
+                                && let Some(address) = target.child
+                            {
+                                address.write(card, chain, Vec::new(), Some(bypassed), edits);
                             }
-                        });
+                        } else {
+                            self.bypass_checkbox(ui, card, chain, name, edits);
+                        }
+                    });
+                    let tag = if child_page.is_none() && !card.value["preset"].is_null() {
+                        preset::state(session, target.track, stage, card.slot)
+                    } else {
+                        Default::default()
                     };
+                    let current = preset_id.unwrap_or(&tag.id);
+                    let caption =
+                        if let Some((_, name)) = preset_id.and_then(|id| id.split_once('/')) {
+                            name.to_owned()
+                        } else if tag.name.is_empty() {
+                            "Init".to_owned()
+                        } else if tag.modified {
+                            format!("{} *", tag.name)
+                        } else {
+                            tag.name
+                        };
+                    if let Some(preset) =
+                        controls::picker(ui, language, stage, builtin, current, &caption)
+                        && let Some(patch) = preset.patch(true)
+                    {
+                        if let Some(address) = target.child {
+                            let values = patch
+                                .values
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(index, value)| Some((index, value?)))
+                                .filter(|(index, _)| address.supports_parameter(builtin, *index))
+                                .collect();
+                            address.write(card, chain, values, None, edits);
+                            preset_id = Some(&preset.id);
+                        } else {
+                            edits.push(Command::ApplyDevicePreset {
+                                target: PresetTarget::InPlace {
+                                    track: target.track,
+                                    index: card.slot,
+                                },
+                                patch,
+                                tag: Some((preset.id.clone(), preset.name().to_owned())),
+                            });
+                        }
+                    }
+                    egui::TopBottomPanel::bottom(ui.id().with("device-window-status")).show_inside(
+                        ui,
+                        |ui| {
+                            controls::footer(
+                                ui,
+                                language,
+                                &location,
+                                voices,
+                                controls::badge(stage, builtin),
+                            )
+                        },
+                    );
+                    ScrollArea::vertical().show(ui, |ui| {
+                        if let (Some((page, _)), Some(address)) = (child_page, target.child) {
+                            if let Some((_, mini)) = view {
+                                ui.set_max_width(if mini { 260.0 } else { 700.0 });
+                            }
+                            if let Some(outer_chain) = page.drum_rack {
+                                if let Some(address) = self.racks.show_detached_drum(
+                                    ui,
+                                    chain,
+                                    card,
+                                    outer_chain,
+                                    edits,
+                                    super::racks::RackSurface {
+                                        dock: Some(DockControls::window(language)),
+                                        meters: self.device_meters.as_ref(),
+                                        drum_audition: false,
+                                        plugins: &[],
+                                        plugin_visibility: &self.rack_plugin_visibility,
+                                        #[cfg(any(
+                                            target_os = "macos",
+                                            all(
+                                                any(windows, target_os = "linux"),
+                                                any(
+                                                    target_arch = "x86_64",
+                                                    target_arch = "aarch64"
+                                                )
+                                            )
+                                        ))]
+                                        hosted: None,
+                                    },
+                                ) {
+                                    self.open_child(ui.ctx(), card, chain, address);
+                                }
+                            } else if mode == PageMode::Gui
+                                && let Some((index, params)) = page.mosaic()
+                            {
+                                let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
+                                let count = self
+                                    .device_meters
+                                    .as_ref()
+                                    .and_then(|meters| {
+                                        meters.rack(
+                                            session,
+                                            chain.track,
+                                            ndms_engine::RackAddress::Instrument,
+                                        )
+                                    })
+                                    .map_or(0, |rack| rack.instrument_scope(index, &mut scope));
+                                self.mosaic.show(
+                                    ui,
+                                    session,
+                                    super::mosaic::Target::Rack {
+                                        rack: card.id,
+                                        chain: index,
+                                    },
+                                    params,
+                                    edits,
+                                    &scope[..count],
+                                );
+                            } else {
+                                page.show(ui, mode, address, chain, card, edits);
+                            }
+                        } else {
+                            self.card(ui, card, chain, edits, None);
+                        }
+                    });
+                };
                 if class == ViewportClass::Embedded {
                     egui::Window::new(&title)
                         .id(egui::Id::new(("detached-device-editor", target)))
@@ -516,6 +575,7 @@ impl DeviceEditor {
             ctx.request_repaint();
         } else {
             if let Some(child) = &mut child {
+                child.mode = mode;
                 child.expect_edit(session.stamp(), &child_commands, preset_id);
                 commands.extend(child_commands);
             }

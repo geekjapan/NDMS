@@ -37,6 +37,39 @@ pub(super) fn pointer_click(dock: &mut Dock, pos: egui::Pos2) -> egui::FullOutpu
 }
 
 #[test]
+fn master_pan_waits_for_motion_and_double_click_resets_once() {
+    for compact in [false, true] {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["master"]["pan"] = json!(-0.3);
+        let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), vec2(940.0, 650.0));
+        let frame = dock.frame(vec![]);
+        if compact {
+            dock.frame(vec![click(&frame, "Compact")]);
+        }
+        let frame = dock.frame(vec![]);
+        let bounds = control(&frame, "Master pan, left to right")
+            .1
+            .bounds()
+            .unwrap();
+        let pos = pos2(
+            bounds.x1 as f32 - 3.,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        );
+        let stamp = dock.session().stamp();
+        press(&mut dock, pos);
+        assert_eq!(take_master_pan_preview(&dock.ctx, stamp), None);
+        dock.frame(vec![pointer(pos, false)]);
+        assert_eq!(dock.session().stamp(), stamp);
+        pointer_click(&mut dock, pos);
+        assert_eq!(dock.session().document().manifest()["master"]["pan"], 0.);
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        assert_eq!(dock.session().document().manifest()["master"]["pan"], -0.3);
+        assert!(!dock.session().can_undo());
+    }
+}
+
+#[test]
 fn track_double_click_resets_gain_and_pan_with_one_undo_each() {
     for compact in [false, true] {
         for (name, key, original, default) in [

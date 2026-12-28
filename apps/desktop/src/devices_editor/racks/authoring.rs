@@ -86,6 +86,14 @@ pub(super) struct RackEditor<'a> {
     outer_chain: Option<usize>,
     drum_audition: bool,
     meters: Option<&'a crate::playback::DeviceMeters>,
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(super) hosted: Option<&'a mut super::super::plugins::PluginInspector>,
     plugins: &'a [ndms_plugins::PluginDescriptor],
     plugin_visibility: &'a Visibility,
     stamp: Stamp,
@@ -95,6 +103,50 @@ pub(super) struct RackEditor<'a> {
 }
 
 impl<'a> RackEditor<'a> {
+    pub(super) fn show_hosted(
+        &mut self,
+        ui: &mut Ui,
+        chain: usize,
+        slot: usize,
+        plugin: ndms_plugins::PluginId,
+        bypassed: bool,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if let Some(hosted) = self.hosted.as_deref_mut()
+            && let Ok(rack_slot) = usize::try_from(self.host)
+        {
+            hosted.show_rack_effect(
+                ui,
+                self.session,
+                super::super::RackHostedRequest {
+                    stamp: self.stamp,
+                    track: self.track,
+                    rack: self.rack,
+                    rack_slot,
+                    chain,
+                    slot,
+                    plugin,
+                    enabled: false,
+                },
+                bypassed,
+            );
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        let _ = (ui, chain, slot, plugin, bypassed);
+    }
+
     pub(super) fn device(&self) -> DeviceId {
         self.rack
     }
@@ -149,6 +201,14 @@ impl<'a> RackEditor<'a> {
             outer_chain: None,
             drum_audition: surface.drum_audition,
             meters: surface.meters,
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            hosted: None,
             plugins: surface.plugins,
             plugin_visibility: surface.plugin_visibility,
             stamp: session.stamp(),
@@ -166,6 +226,14 @@ impl<'a> RackEditor<'a> {
             outer_chain: Some(outer_chain),
             drum_audition: false,
             meters: self.meters,
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            hosted: None,
             plugins: &[],
             plugin_visibility: self.plugin_visibility,
             stamp: self.stamp,

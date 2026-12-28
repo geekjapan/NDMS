@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Palette and tool form workflow adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui};
 use ndms_scripts::{ParameterKind, ToolAccess, ToolParameter};
 use ndms_session::{ClipId, DeviceKind, Stamp, TrackId};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::editor::Editor;
@@ -15,6 +16,7 @@ use crate::settings::Shortcut;
 use crate::{Action, Desktop, Workspace, theme};
 
 mod devices;
+mod semantic;
 pub(crate) use devices::{Insert, UndoNotice};
 
 pub(crate) struct Palette {
@@ -32,44 +34,125 @@ pub(crate) struct Palette {
     form: Option<Form>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum UsageKey {
     Command(PaletteCommand),
     Track(u64, Option<TrackId>),
     Builtin(DeviceKind, i32),
     Plugin(ndms_plugins::PluginId),
     Factory(&'static str),
+    User(UserPresetId),
     Modular(u8),
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct UserPresetId {
+    stage: DeviceKind,
+    builtin: i32,
+    name: String,
+}
+
+impl UserPresetId {
+    pub(crate) fn new(stage: DeviceKind, builtin: i32, name: &str) -> Self {
+        Self {
+            stage,
+            builtin,
+            name: name.into(),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        ndms_session::preset::valid_preset_name(&self.name)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct StoredPresetUsage {
+    recent: Vec<UserPresetId>,
+    counts: Vec<(UserPresetId, u32, u64)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Usage {
     recent: Vec<UsageKey>,
-    counts: Vec<(UsageKey, u32, Instant)>,
+    counts: Vec<(UsageKey, u32, u64)>,
+}
+
+fn usage_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 impl Usage {
+    const STORAGE_KEY: &str = "palette_user_preset_usage";
+    const MAX_RECENT: usize = 5;
+    const MAX_COUNTS: usize = 400;
+
+    pub(crate) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let stored: StoredPresetUsage = storage
+            .and_then(|storage| eframe::get_value(storage, Self::STORAGE_KEY))
+            .unwrap_or_default();
+        let now = usage_time();
+        let mut usage = Self::default();
+        for (id, count, last) in stored.counts.into_iter().take(Self::MAX_COUNTS) {
+            if id.valid() && count > 0 {
+                let key = UsageKey::User(id);
+                if !usage.counts.iter().any(|(old, _, _)| *old == key) {
+                    usage.counts.push((key, count, last.min(now)));
+                }
+            }
+        }
+        for id in stored.recent.into_iter().take(Self::MAX_RECENT) {
+            let key = UsageKey::User(id);
+            if usage.counts.iter().any(|(old, _, _)| *old == key) && !usage.recent.contains(&key) {
+                usage.recent.push(key);
+            }
+        }
+        usage
+    }
+
+    pub(crate) fn save(&self, storage: &mut dyn eframe::Storage) {
+        let preset_key = |key: &UsageKey| match key {
+            UsageKey::User(id) => Some(id.clone()),
+            _ => None,
+        };
+        eframe::set_value(
+            storage,
+            Self::STORAGE_KEY,
+            &StoredPresetUsage {
+                recent: self.recent.iter().filter_map(preset_key).collect(),
+                counts: self
+                    .counts
+                    .iter()
+                    .filter_map(|(key, count, time)| Some((preset_key(key)?, *count, *time)))
+                    .collect(),
+            },
+        );
+    }
+
     pub(crate) fn record(&mut self, key: UsageKey, from_palette: bool) {
         let count = self
             .counts
             .iter()
             .position(|(old, _, _)| *old == key)
             .map_or(1, |index| self.counts.remove(index).1.saturating_add(1));
-        self.counts.insert(0, (key, count, Instant::now()));
-        self.counts.truncate(400);
         if from_palette {
             self.recent.retain(|other| *other != key);
-            self.recent.insert(0, key);
-            self.recent.truncate(5);
+            self.recent.insert(0, key.clone());
+            self.recent.truncate(Self::MAX_RECENT);
         }
+        self.counts.insert(0, (key, count, usage_time()));
+        self.counts.truncate(Self::MAX_COUNTS);
     }
 
-    fn score(&self, key: Option<UsageKey>) -> f32 {
+    fn score(&self, key: Option<&UsageKey>) -> f32 {
         self.counts
             .iter()
-            .find(|(old, _, _)| Some(*old) == key)
+            .find(|(old, _, _)| Some(old) == key)
             .map_or(0.0, |(_, count, last)| {
-                let weeks = last.elapsed().as_secs_f32() / 604_800.0;
+                let weeks = usage_time().saturating_sub(*last) as f32 / 604_800.0;
                 ((1.0 + *count as f32).log2() / 4.0).min(1.0) * 0.5_f32.powf(weeks)
             })
     }
@@ -77,12 +160,21 @@ impl Usage {
 
 pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageKey> {
     use ndms_session::Command;
-    if let Some(id) = commands.iter().find_map(|command| match command {
+    if let Some((id, name, patch)) = commands.iter().find_map(|command| match command {
         Command::ApplyDevicePreset {
-            tag: Some((id, _)), ..
-        } => Some(id),
+            tag: Some((id, name)),
+            patch,
+            ..
+        } => Some((id, name, patch)),
         _ => None,
     }) {
+        if id.is_empty() && ndms_session::preset::valid_preset_name(name) {
+            return Some(UsageKey::User(UserPresetId::new(
+                patch.kind,
+                patch.builtin_kind,
+                name,
+            )));
+        }
         return ndms_session::preset::factory_catalog()
             .iter()
             .find(|preset| preset.id == *id)
@@ -193,14 +285,14 @@ impl ResultItem<'_> {
             Self::Track { id, .. } => Some(UsageKey::Track(generation, *id)),
             Self::Node { kind, .. } => Some(UsageKey::Modular(*kind)),
             Self::Command { command, .. } => Some(UsageKey::Command(*command)),
-            Self::Device(entry) => entry.usage_key(),
+            Self::Device(entry) => Some(entry.usage_key()),
             _ => None,
         }
     }
 
-    fn score(&self, query: &str) -> Option<u8> {
+    fn score(&self, query: &str, semantic: &semantic::Query) -> Option<semantic::Match> {
         if let Self::Device(device) = self {
-            return device.score(query);
+            return device.score(semantic);
         }
         let (name, description, category) = self.text();
         let search = match self {
@@ -222,6 +314,7 @@ impl ResultItem<'_> {
                 .all(|word| search.contains(word))
                 .then_some(1)
         }
+        .map(semantic::Match::lexical)
     }
 
     fn enabled(&self) -> bool {
@@ -765,7 +858,9 @@ impl Palette {
                 "> Commands · @ Tracks · + Devices · # Presets"
             });
         }
-        let corrected = alternate_layout(query);
+        let corrected = semantic::alternate_terms(query).unwrap_or_else(|| alternate_layout(query));
+        let meaning = semantic::Query::new(query);
+        let alternate_meaning = (corrected != query).then(|| semantic::Query::new(&corrected));
         let target = self
             .target
             .filter(|target| Some(*target) == workspace.and_then(palette_target));
@@ -831,7 +926,12 @@ impl Palette {
                 }
                 let key = item.usage_key(self.generation);
                 let recent = empty
-                    .then(|| usage.recent.iter().position(|recent| Some(*recent) == key))
+                    .then(|| {
+                        usage
+                            .recent
+                            .iter()
+                            .position(|recent| Some(recent) == key.as_ref())
+                    })
                     .flatten();
                 if empty
                     && recent.is_none()
@@ -839,21 +939,22 @@ impl Palette {
                 {
                     return None;
                 }
-                let direct = item.score(query);
-                let alternate = (corrected != query)
-                    .then(|| item.score(&corrected))
-                    .flatten()
-                    .map(|score| score.saturating_add(1));
+                let direct = item.score(query, &meaning);
+                let alternate = alternate_meaning.as_ref().and_then(|meaning| {
+                    let mut hit = item.score(&corrected, meaning)?;
+                    hit.rank += 1;
+                    Some(hit)
+                });
                 let layout_won =
-                    alternate.is_some_and(|alt| direct.is_none_or(|score| alt < score));
-                let score = if layout_won { alternate? } else { direct? };
-                Some((recent, score, usage.score(key), layout_won, item))
+                    alternate.is_some_and(|alt| direct.is_none_or(|hit| alt.rank < hit.rank));
+                let hit = if layout_won { alternate? } else { direct? };
+                Some((recent, hit, usage.score(key.as_ref()), layout_won, item))
             })
             .collect();
         hits.sort_by(|a, b| {
             a.0.unwrap_or(usize::MAX)
                 .cmp(&b.0.unwrap_or(usize::MAX))
-                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.1.rank.cmp(&b.1.rank))
                 .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| match (&a.4, &b.4) {
                     (ResultItem::Device(left), ResultItem::Device(right)) => {
@@ -868,9 +969,10 @@ impl Palette {
             ui.label(format!("Keyboard layout · {corrected}"));
         }
         let recent_count = hits.iter().take_while(|hit| hit.0.is_some()).count();
-        let results: Vec<_> = hits.into_iter().take(60).map(|hit| hit.4).collect();
+        hits.truncate(60);
+        let results = hits.iter().map(|hit| &hit.4);
 
-        if results.is_empty() {
+        if hits.is_empty() {
             self.selected_tool = None;
             self.selected_device = None;
             self.selected_navigation = None;
@@ -879,14 +981,14 @@ impl Palette {
         }
         if let Some(selected) = &self.selected_tool
             && let Some(index) = results
-                .iter()
+                .clone()
                 .position(|item| matches!(item, ResultItem::Tool(tool) if *tool == selected))
         {
             self.index = index;
         }
         let mut device_disappeared = false;
         if let Some(selected) = &self.selected_device {
-            if let Some(index) = results.iter().position(
+            if let Some(index) = results.clone().position(
                 |item| matches!(item, ResultItem::Device(entry) if entry.id() == *selected),
             ) {
                 self.index = index;
@@ -894,10 +996,10 @@ impl Palette {
                 device_disappeared = true;
             }
         }
-        if let Some(selected) = self.selected_navigation {
+        if let Some(selected) = self.selected_navigation.as_ref() {
             if let Some(index) = results
-                .iter()
-                .position(|item| item.usage_key(self.generation) == Some(selected))
+                .clone()
+                .position(|item| item.usage_key(self.generation).as_ref() == Some(selected))
             {
                 self.index = index;
             } else {
@@ -908,18 +1010,19 @@ impl Palette {
             .index
             .saturating_sub(usize::from(up))
             .saturating_add(usize::from(down))
-            .min(results.len() - 1);
-        let selected_tool = match results[self.index] {
+            .min(hits.len() - 1);
+        let selected = &hits[self.index].4;
+        let selected_tool = match *selected {
             ResultItem::Tool(tool) => Some(tool),
             _ => None,
         };
         let changed = self.selected_tool.as_ref() != selected_tool;
         self.selected_tool = selected_tool.cloned();
-        self.selected_device = match results[self.index] {
+        self.selected_device = match *selected {
             ResultItem::Device(entry) => Some(entry.id()),
             _ => None,
         };
-        self.selected_navigation = match &results[self.index] {
+        self.selected_navigation = match selected {
             item @ (ResultItem::Track { .. } | ResultItem::Node { .. }) => {
                 item.usage_key(self.generation)
             }
@@ -931,10 +1034,10 @@ impl Palette {
             (enter
                 && (!device_disappeared || up || down)
                 && (!changed || search.changed() || up || down)
-                && (enter_press || !matches!(results[self.index], ResultItem::Command { .. })))
+                && (enter_press || !matches!(selected, ResultItem::Command { .. })))
             .then_some(self.index)
         };
-        if let (ResultItem::Device(entry), Some(workspace)) = (&results[self.index], workspace) {
+        if let (ResultItem::Device(entry), Some(workspace)) = (selected, workspace) {
             let target = self
                 .device_target
                 .destination(entry, mode, workspace)
@@ -950,7 +1053,7 @@ impl Palette {
                 "Alt+Enter Replace · Shift+Enter Keep open".into()
             });
         }
-        if let ResultItem::Node { .. } = results[self.index]
+        if let ResultItem::Node { .. } = selected
             && let Some(target) = modular
         {
             let text = match target {
@@ -967,18 +1070,26 @@ impl Palette {
         egui::ScrollArea::vertical()
             .max_height((ui.ctx().content_rect().height() - 170.0).clamp(48.0, 260.0))
             .show(ui, |ui| {
-                for (index, item) in results.iter().enumerate() {
+                for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
                     if recent_count > 0 && index == 0 {
                         ui.strong("Recent");
                     } else if recent_count > 0 && index == recent_count {
                         ui.separator();
                     }
                     let (name, description, category) = item.text();
-                    let mut button = egui::Button::selectable(
-                        index == self.index,
-                        format!("{name}   ·   {category}"),
-                    )
-                    .truncate();
+                    let query = if *layout {
+                        alternate_meaning.as_ref().unwrap()
+                    } else {
+                        &meaning
+                    };
+                    let reason = query.reason(*hit);
+                    let mut label = format!("{name}   ·   {category}");
+                    if !reason.is_empty() {
+                        label.push_str("   ·   ");
+                        label.push_str(&reason);
+                    }
+                    let mut button =
+                        egui::Button::selectable(index == self.index, label).truncate();
                     if let ResultItem::Command { shortcut, .. } = item
                         && !shortcut.is_empty()
                     {
@@ -997,6 +1108,9 @@ impl Palette {
                     if let Some(Err(reason)) = destination {
                         row = row.on_disabled_hover_text(reason);
                     }
+                    if !reason.is_empty() {
+                        row = row.on_hover_text(reason);
+                    }
                     if matches!(item, ResultItem::Transform { .. }) {
                         row = row
                             .on_hover_text(description)
@@ -1010,7 +1124,7 @@ impl Palette {
                     }
                 }
             });
-        let item = results.get(picked?)?;
+        let item = &hits.get(picked?)?.4;
         if !item.enabled() || !ui.input(|input| input.focused) || egui::Popup::is_any_open(ui.ctx())
         {
             return None;

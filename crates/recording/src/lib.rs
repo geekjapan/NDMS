@@ -17,9 +17,9 @@ pub use capture::{
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
 pub use passes::{ProjectLoop, TakeFrame};
-pub use performance::{EXPRESSION_FIELDS, SessionSpan, repetitions, unroll_midi};
+pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, unroll_midi};
 pub use preview::{PreviewNote, TakePreview};
-pub use project::select_saved_audio_take;
+pub use project::{SessionTempoAnchor, select_saved_audio_take};
 pub use spool::{AudioTake, Recording, Take, recover};
 
 use std::path::PathBuf;
@@ -89,7 +89,7 @@ pub struct RecordingConfig {
 
 impl RecordingConfig {
     fn arrangement_pickups(&self) -> bool {
-        self.begin() == self.start_frame && !self.session_slots && !self.midi.is_empty()
+        self.begin() == self.start_frame && !self.midi.is_empty()
     }
 
     fn begin(&self) -> u64 {
@@ -110,8 +110,7 @@ impl RecordingConfig {
             || self.punch_out.is_some_and(|end| end <= self.begin())
             || self.loop_frames == Some(0)
             || self.project_loop.is_some_and(|region| {
-                self.session_slots
-                    || self.punch_in.is_some()
+                self.punch_in.is_some()
                     || self.punch_out.is_some()
                     || region.audio_first_frame < region.start_frame
                     || self

@@ -315,7 +315,7 @@ impl Desktop {
         let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
         let midi_view = self.mcp.host.midi.view(
             session.stamp().generation,
-            self.recording.selected_midi_source(),
+            &self.settings.selected_midi_sources(),
             idle,
         );
         server.set_midi_route_view_and_scripts(midi_view, self.mcp.host.midi.script_access(idle));

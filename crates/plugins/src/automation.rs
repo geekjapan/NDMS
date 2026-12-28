@@ -23,7 +23,7 @@ pub struct ParameterCurve {
     pub breakpoints: Vec<u64>,
 }
 
-/// Check the same parameter identities and event budget for edits and playback.
+/// Check parameter identities, saved points, and the playback event budget for edits.
 pub fn compile(
     owner: &Value,
     slot: Option<usize>,
@@ -32,10 +32,51 @@ pub fn compile(
     known_parameter: impl Fn(u32) -> bool,
     sample_at: impl Fn(f64) -> f64,
 ) -> Option<Vec<ParameterCurve>> {
+    compile_lanes(
+        owner,
+        slot,
+        plugin,
+        sample_offsets,
+        known_parameter,
+        sample_at,
+        false,
+    )
+}
+
+/// Resolve saved lanes for rendering, omitting parameters absent from the current plugin.
+pub fn compile_for_render(
+    owner: &Value,
+    slot: Option<usize>,
+    plugin: PluginId,
+    sample_offsets: bool,
+    known_parameter: impl Fn(u32) -> bool,
+    sample_at: impl Fn(f64) -> f64,
+) -> Option<Vec<ParameterCurve>> {
+    compile_lanes(
+        owner,
+        slot,
+        plugin,
+        sample_offsets,
+        known_parameter,
+        sample_at,
+        true,
+    )
+}
+
+fn compile_lanes(
+    owner: &Value,
+    slot: Option<usize>,
+    plugin: PluginId,
+    sample_offsets: bool,
+    known_parameter: impl Fn(u32) -> bool,
+    sample_at: impl Fn(f64) -> f64,
+    allow_orphans: bool,
+) -> Option<Vec<ParameterCurve>> {
     let address = slot.map_or(-1, |slot| slot as i64);
     let mut lanes = Vec::new();
     let mut ids = BTreeSet::new();
     let mut all_breakpoints = Vec::new();
+    let mut validated_breakpoints = 0_usize;
     for lane in owner["automation"].as_array().into_iter().flatten() {
         if lane["deviceIndex"].as_i64().unwrap_or(-1) != address
             || !matches!(lane["target"].as_i64(), Some(2 | 3))
@@ -49,13 +90,13 @@ pub fn compile(
         if lane["target"] != 3
             || !lane["chain"].is_null()
             || !lane["slot"].is_null()
-            || lanes.len() >= MAX_EVENTS
-            || all_breakpoints.len().checked_add(points.len())? > MAX_POINTS
+            || validated_breakpoints.checked_add(points.len())? > MAX_POINTS
         {
             return None;
         }
         let id = plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)?;
-        if !known_parameter(id) || !ids.insert(id) {
+        let known = known_parameter(id);
+        if (!known && !allow_orphans) || !ids.insert(id) {
             return None;
         }
         let points: Vec<ParameterPoint> = serde_json::from_value(lane["points"].clone()).ok()?;
@@ -78,6 +119,13 @@ pub fn compile(
             previous = Some(point.beat);
         }
         breakpoints.dedup();
+        validated_breakpoints += breakpoints.len();
+        if !known {
+            continue;
+        }
+        if lanes.len() >= MAX_EVENTS {
+            return None;
+        }
         all_breakpoints.extend_from_slice(&breakpoints);
         lanes.push(ParameterCurve {
             id,

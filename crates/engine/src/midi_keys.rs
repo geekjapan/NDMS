@@ -109,6 +109,19 @@ impl MidiKeys {
             .map_err(|error| RenderError::InvalidSetting(error.to_string()))
     }
 
+    pub fn continue_matching_layout(&mut self, previous: &mut Self) {
+        if self.0.len() == previous.0.len()
+            && self.0.iter().zip(&previous.0).all(|(next, old)| {
+                next.target == old.target
+                    && next.child == old.child
+                    && next.source == old.source
+                    && std::mem::discriminant(&next.current) == std::mem::discriminant(&old.current)
+            })
+        {
+            std::mem::swap(self, previous);
+        }
+    }
+
     pub fn reset(&mut self) {
         for key in &mut self.0 {
             key.held.fill(0);

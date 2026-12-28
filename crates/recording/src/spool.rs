@@ -52,6 +52,7 @@ pub(crate) enum Event {
         scene: Option<usize>,
         capture: Option<SlotCapture>,
     },
+    SessionWrap(crate::SessionWrap),
 }
 
 pub(crate) fn valid_slot_capture(scene: Option<usize>, capture: Option<SlotCapture>) -> bool {
@@ -75,6 +76,7 @@ impl Event {
             | Self::Slot { frame, .. }
             | Self::LoopMode { frame, .. }
             | Self::Tempo { frame, .. } => frame,
+            Self::SessionWrap(wrap) => wrap.frame,
         }
     }
 }
@@ -85,6 +87,10 @@ enum WireEvent {
         frame: u64,
     },
     EventLoss(CaptureStats),
+    SessionWrap {
+        frame: u64,
+        landing: u64,
+    },
     LoopMode {
         frame: u64,
         replace: bool,
@@ -139,6 +145,10 @@ impl TryFrom<Event> for WireEvent {
     fn try_from(value: Event) -> Result<Self, Self::Error> {
         Ok(match value {
             Event::CountInComplete { frame } => Self::CountInComplete { frame },
+            Event::SessionWrap(wrap) => Self::SessionWrap {
+                frame: wrap.frame,
+                landing: wrap.landing,
+            },
             Event::LoopMode { frame, replace } => Self::LoopMode { frame, replace },
             Event::Tempo {
                 frame,
@@ -230,6 +240,10 @@ impl TryFrom<WireEvent> for Event {
         match value {
             WireEvent::EventLoss(stats) => Err(RecordingError::EventLoss(stats)),
             WireEvent::CountInComplete { frame } => Ok(Self::CountInComplete { frame }),
+            WireEvent::SessionWrap { frame, landing } if landing < frame => {
+                Ok(Self::SessionWrap(crate::SessionWrap { frame, landing }))
+            }
+            WireEvent::SessionWrap { .. } => Err(RecordingError::Data("Session loop boundary")),
             WireEvent::LoopMode { frame, replace } => Ok(Self::LoopMode { frame, replace }),
             WireEvent::Tempo {
                 frame,
@@ -394,7 +408,7 @@ pub struct Recording {
     directory: PathBuf,
     pub(crate) assets: PathBuf,
     pub(crate) takes: Vec<Take>,
-    pub(crate) selected: usize,
+    pub(crate) explicit_take: Option<usize>,
     stats: CaptureStats,
     interrupted: bool,
 }
@@ -420,7 +434,8 @@ impl Recording {
         &self.takes
     }
     pub fn selected_take(&self) -> Option<usize> {
-        (!self.takes.is_empty()).then_some(self.selected)
+        self.explicit_take
+            .or_else(|| self.takes.len().checked_sub(1))
     }
     pub fn stats(&self) -> CaptureStats {
         self.stats
@@ -437,7 +452,7 @@ impl Recording {
         if index >= self.takes.len() {
             return Err(RecordingError::Data("take index"));
         }
-        self.selected = index;
+        self.explicit_take = Some(index);
         Ok(())
     }
 
@@ -447,7 +462,9 @@ impl Recording {
         if removed && let Some(parameters) = &mut self.parameters {
             parameters.discard(self.takes.len());
         }
-        self.selected = self.selected.min(self.takes.len().saturating_sub(1));
+        if let Some(index) = self.explicit_take {
+            self.explicit_take = self.takes.len().checked_sub(1).map(|last| index.min(last));
+        }
         removed
     }
 }
@@ -572,10 +589,14 @@ impl Spool {
         for queue in event_queues {
             for _ in 0..queue.slots() {
                 let event = queue.pop().map_err(|_| RecordingError::Worker)?;
-                if rolling_bounds
-                    .as_ref()
-                    .is_none_or(|bounds| bounds.contains(&event.frame()))
-                {
+                if rolling_bounds.as_ref().is_none_or(|bounds| {
+                    event.frame() < bounds.end
+                        && (event.frame() >= bounds.start
+                            || matches!(
+                                event,
+                                Event::Slot { .. } | Event::Tempo { .. } | Event::SessionWrap(_)
+                            ))
+                }) {
                     if !previews.is_empty()
                         && let Event::Midi { event: midi, .. } = event
                         && let Ok(index) =
@@ -666,23 +687,27 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     } = read_json(&directory.join("config.json"))?;
     config.validate()?;
     validate_manual_bpm(manual_bpm)?;
-    let (parameters, parameter_recovery_issue) = if config.session_slots {
-        (None, None)
-    } else {
-        match read_parameter_checkpoint(directory) {
-            Ok(parameters) => (parameters, None),
-            Err(error) => (
-                None,
-                Some(format!("Automation could not be recovered. {error}")),
-            ),
-        }
+    let (parameters, parameter_recovery_issue) = match read_parameter_checkpoint(directory) {
+        Ok(parameters) => (parameters, None),
+        Err(error) => (
+            None,
+            Some(format!("Automation could not be recovered. {error}")),
+        ),
     };
-    let stats = stop.map_or(CaptureStats::default(), |stop| stop.stats);
-    if stats.dropped_midi_events > 0 || stats.dropped_session_events > 0 {
+    let mut stats = stop.map_or(CaptureStats::default(), |stop| stop.stats);
+    let partial = stop.is_none();
+    let mut events = read_events(&directory.join("events.jsonl"), partial, &mut stats)?;
+    // Incomplete transitions cannot define replacement ranges for the Arrangement.
+    let session_lost = stats.dropped_session_events > 0;
+    if stats.dropped_midi_events > 0
+        || (session_lost && config.audio.is_empty() && config.midi.is_empty())
+    {
         return Err(RecordingError::EventLoss(stats));
     }
-    let partial = stop.is_none();
-    let mut events = read_events(&directory.join("events.jsonl"), partial)?;
+    if session_lost {
+        // A consistent tempo prefix can still map retained inputs.
+        events.retain(|event| !matches!(event, Event::Slot { .. } | Event::SessionWrap(_)));
+    }
     // A Session-only pass starts when the callback acknowledges it, after journal creation.
     if config.session_slots
         && config.audio.is_empty()
@@ -768,10 +793,12 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             && !events.iter().any(|event| match event {
                 Event::Midi { frame, .. } => *frame >= begin,
                 Event::Tempo { frame, initial, .. } => {
-                    manual_bpm.is_none() && !initial && *frame >= begin
+                    !session_lost && manual_bpm.is_none() && !initial && *frame >= begin
                 }
                 Event::Slot { scene, .. } => scene.is_some(),
-                Event::LoopMode { .. } | Event::CountInComplete { .. } => false,
+                Event::LoopMode { .. } | Event::CountInComplete { .. } | Event::SessionWrap(_) => {
+                    false
+                }
             })
     {
         return Ok(Recording {
@@ -783,7 +810,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             directory: directory.to_owned(),
             assets: directory.to_owned(),
             takes: Vec::new(),
-            selected: 0,
+            explicit_take: None,
             stats,
             interrupted: partial,
         });
@@ -855,13 +882,17 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         directory: directory.to_owned(),
         assets,
         takes,
-        selected: count as usize - 1,
+        explicit_take: None,
         stats,
         interrupted: partial,
     })
 }
 
-fn read_events(path: &Path, partial: bool) -> Result<Vec<Event>, RecordingError> {
+fn read_events(
+    path: &Path,
+    partial: bool,
+    stats: &mut CaptureStats,
+) -> Result<Vec<Event>, RecordingError> {
     let mut events: Vec<Event> = Vec::new();
     let mut reader = BufReader::new(existing_file(path)?);
     let mut line = Vec::new();
@@ -884,7 +915,15 @@ fn read_events(path: &Path, partial: bool) -> Result<Vec<Event>, RecordingError>
                 path: path.to_owned(),
                 source,
             })?;
-        events.push(wire.try_into()?);
+        match wire {
+            WireEvent::EventLoss(loss) => {
+                stats.dropped_session_events = stats
+                    .dropped_session_events
+                    .max(loss.dropped_session_events);
+                stats.dropped_midi_events = stats.dropped_midi_events.max(loss.dropped_midi_events);
+            }
+            event => events.push(event.try_into()?),
+        }
         line.clear();
     }
     events.sort_by_key(|event| event.frame());

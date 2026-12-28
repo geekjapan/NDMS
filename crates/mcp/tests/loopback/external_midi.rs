@@ -35,7 +35,7 @@ fn mcp_external_midi_routes_use_only_the_current_owner_selected_output() {
     let client = Client(server.local_addr());
     let mut view = MidiRouteView {
         generation: session.stamp().generation,
-        selected_input: None,
+        selected_inputs: Vec::new(),
         selected_output: Some(SelectedMidiOutput {
             project_uid: "test-host-id".into(),
             handle: 9,

@@ -8,13 +8,14 @@ use ndms_instruments::{
     with_mosaic_program, with_parameter_value,
 };
 use ndms_project::PreparedAudio;
+use ndms_racks::{Payload, RackKind, RackState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::Candidate;
 use crate::{
-    ClipKind, Command, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot, Stamp,
-    TrackId, TrackKind,
+    ClipKind, Command, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot,
+    Stamp, TrackId, TrackKind,
 };
 
 #[path = "mosaic_preset.rs"]
@@ -26,6 +27,16 @@ pub(crate) const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
 const MAX_PROGRAM_FILES: usize = 4096;
+
+fn authoring_program(state: Option<&[u8]>) -> Result<&str, SessionError> {
+    let text = ndms_instruments::mosaic_program_text(state)?;
+    if text.len() > MAX_PROGRAM_BYTES {
+        return Err(SessionError::InvalidEdit(
+            "Mosaic program exceeds its size limit",
+        ));
+    }
+    Ok(text)
+}
 
 fn checked_track(candidate: &Candidate<'_>, track: TrackId) -> Result<usize, SessionError> {
     let index = candidate.track_index(track)?;
@@ -100,7 +111,7 @@ impl EditPreview {
         let document = self.document();
         let instrument = &document.manifest()["tracks"][index]["instrument"];
         let state = crate::device::read_native_state_from(document, instrument)?;
-        let text = ndms_instruments::mosaic_program_text(state.as_deref())?;
+        let text = authoring_program(state.as_deref())?;
         Ok(ndms_instruments::mosaic_program_summary(text)?)
     }
 }
@@ -159,7 +170,18 @@ impl ProjectSession {
             &node["instrument"],
             (MAX_PROGRAM_BYTES + 4096) as u64,
         )?;
-        let text = ndms_instruments::mosaic_program_text(state.as_deref())?;
+        let text = authoring_program(state.as_deref())?;
+        Ok(mosaic_zone_layout(text)?)
+    }
+
+    pub fn rack_mosaic_zone_layout(
+        &self,
+        rack: DeviceId,
+        chain: usize,
+    ) -> Result<Vec<MosaicZoneLayout>, SessionError> {
+        let rack = self.rack_state(rack)?;
+        let state = rack_mosaic_state(&rack, chain)?;
+        let text = authoring_program(Some(state))?;
         Ok(mosaic_zone_layout(text)?)
     }
 
@@ -442,6 +464,38 @@ pub(crate) fn apply(
     edit_program(candidate, track, |_, _, records| edit.apply(records))
 }
 
+fn rack_mosaic_state(rack: &RackState, chain: usize) -> Result<&[u8], SessionError> {
+    rack.chains
+        .get(chain)
+        .map(|chain| &chain.instrument)
+        .filter(|child| {
+            rack.kind == RackKind::Instrument && child.kind == MOSAIC && child.plugin_id.is_empty()
+        })
+        .and_then(|child| child.payload.bytes())
+        .ok_or(SessionError::InvalidEdit(
+            "chain needs a native Mosaic instrument",
+        ))
+}
+
+pub(crate) fn apply_rack(
+    rack: &mut RackState,
+    chain: usize,
+    edit: &MosaicEdit,
+) -> Result<bool, SessionError> {
+    let old = rack_mosaic_state(rack, chain)?;
+    let text = authoring_program(Some(old))?;
+    let mut records = ProgramLines::read(text);
+    edit.apply(&mut records)?;
+    let text = records.lines.join("\n") + "\n";
+    ndms_instruments::mosaic_program_summary(&text)?;
+    let state = with_mosaic_program(Some(old), &text)?;
+    if old == state {
+        return Ok(false);
+    }
+    rack.chains[chain].instrument.payload = Payload::Bytes(state);
+    Ok(true)
+}
+
 impl ProjectSession {
     /// Capture Mosaic ordinals and numeric fields for script staging without handing
     /// the worker any file reference, source metadata or saved name.
@@ -465,7 +519,7 @@ impl ProjectSession {
             &track["instrument"],
             max_state_bytes,
         )?;
-        let text = ndms_instruments::mosaic_program_text(state.as_deref())?;
+        let text = authoring_program(state.as_deref())?;
         ndms_instruments::mosaic_program_summary(text)?;
         if text.is_empty() {
             return Ok(String::new());
@@ -621,12 +675,7 @@ fn edit_program(
     let index = checked_track(candidate, track)?;
     let instrument = &candidate.manifest["tracks"][index]["instrument"];
     let old = crate::device::read_native_state_from(&candidate.document, instrument)?;
-    let text = ndms_instruments::mosaic_program_text(old.as_deref())?;
-    if text.len() > MAX_PROGRAM_BYTES {
-        return Err(SessionError::InvalidEdit(
-            "Mosaic program exceeds its size limit",
-        ));
-    }
+    let text = authoring_program(old.as_deref())?;
     let mut records = ProgramLines::read(text);
     change(candidate, index, &mut records)?;
     let text = records.lines.join("\n") + "\n";

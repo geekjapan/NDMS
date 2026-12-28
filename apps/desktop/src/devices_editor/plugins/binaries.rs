@@ -597,6 +597,98 @@ mod tests {
     use ndms_session::TrackKind;
 
     #[test]
+    fn f1669_approving_a_rack_child_survives_the_desktop_graph_refresh() {
+        use crate::devices_editor::RackHostedRequest;
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+        use ndms_session::DeviceKind;
+
+        let ctx = Context::default();
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(if cfg!(target_os = "windows") {
+            "Gain.dll"
+        } else {
+            "Gain.so"
+        });
+        std::fs::write(&path, b"synthetic binary identity").unwrap();
+        let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        let plugin = PluginId::Vst2(42);
+        let mut state = RackState::empty(RackKind::Audio);
+        state.chains = vec![Chain {
+            effects: vec![Child {
+                plugin_id: plugin.to_string(),
+                bypassed: true,
+                payload: Payload::Bytes(b"saved gain".to_vec()),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        }];
+        let (document, reference) = ProjectDocument::new()
+            .with_plugin_state(&state.encode().unwrap())
+            .unwrap();
+        let document = document.with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":0, "devices":[{"builtinKind":5,"state":reference}]}]
+        })).unwrap();
+        app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let approved = &mut app.device_editor.plugins.binaries;
+        approved.generation = Some(stamp.generation);
+        approved.approved.insert(
+            plugin,
+            (
+                PluginDescriptor {
+                    id: plugin,
+                    name: "Gain".into(),
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                    instrument: false,
+                },
+                binary.clone(),
+            ),
+        );
+        let request = RackHostedRequest {
+            stamp,
+            track,
+            rack,
+            rack_slot: 0,
+            chain: 0,
+            slot: 0,
+            plugin,
+            enabled: true,
+        };
+        app.dispatch(crate::Action::RackHosted(request, Some(binary)), &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let child = session.rack_effect_id(rack, 0, 0).unwrap();
+        assert!(
+            !session
+                .hosted_rack_effect(track, rack, child, plugin)
+                .unwrap()
+                .bypassed
+        );
+        assert!(app.playback.rack_hosted_approvals(session).contains(&child));
+        let stamp = session.stamp();
+        app.dispatch(
+            crate::Action::RackHosted(
+                RackHostedRequest {
+                    stamp,
+                    enabled: false,
+                    ..request
+                },
+                None,
+            ),
+            &ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(app.playback.rack_hosted_approvals(session).is_empty());
+    }
+
+    #[test]
     fn instrument_processing_approval_is_per_device_and_withdrawn_with_the_binary() {
         use super::super::{Card, HostedApproval, PluginInspector};
         use ndms_session::DeviceKind;

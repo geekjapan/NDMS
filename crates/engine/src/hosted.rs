@@ -74,10 +74,11 @@ pub struct PreparedHostedInsert {
     identity: Option<Arc<()>>,
 }
 
-/// An installed top-level host's metadata for preparing an additive graph.
+/// An installed host's metadata for preparing an additive graph.
 #[derive(Clone)]
 pub struct HostedContinuation {
     binding: Binding,
+    rack: Option<rack::Target>,
     info: Arc<PluginInfo>,
     identity: Arc<()>,
 }
@@ -87,7 +88,7 @@ impl HostedContinuation {
     pub fn prepare(&self) -> PreparedHostedInsert {
         PreparedHostedInsert {
             binding: self.binding,
-            rack: None,
+            rack: self.rack,
             host: Host::Pending(self.info.clone()),
             identity: Some(self.identity.clone()),
         }
@@ -203,13 +204,14 @@ impl PreparedHostedInsert {
                 endpoint,
                 _control: control,
             })),
-            identity: rack.is_none().then(|| Arc::new(())),
+            identity: Some(Arc::new(())),
         })
     }
 
     pub fn continuation(&self) -> Option<HostedContinuation> {
         Some(HostedContinuation {
             binding: self.binding,
+            rack: self.rack,
             info: Arc::new(self.host.info()?.clone()),
             identity: self.identity.clone()?,
         })
@@ -646,7 +648,15 @@ impl HostedInserts {
                 return Err(HostedInsertError::NotReady.into());
             }
             if let Some(target) = rack {
-                rack::bind_realtime(&mut bindings, document, rate, &clock, binding, target, host)?;
+                rack::bind_realtime(
+                    &mut bindings,
+                    document,
+                    &clock,
+                    binding,
+                    target,
+                    host,
+                    identity,
+                )?;
             } else {
                 bindings.insert(document, rate, &clock, binding, host, false)?;
                 bindings
@@ -757,7 +767,7 @@ impl HostedInserts {
         self.processors.remove(&insert)
     }
 
-    /// Strip automation already owned and validated by a hosted processor.
+    /// Leave hosted automation out of the native mixer's document.
     pub(crate) fn mixer_document(
         &self,
         document: &ProjectDocument,
@@ -781,7 +791,7 @@ impl HostedInserts {
                 }
             }
         }
-        rack::strip_automation(&self.racks, document.manifest(), &mut projection);
+        rack::strip_automation(document, &mut projection)?;
         projection
             .map(|manifest| document.with_manifest(manifest))
             .transpose()
@@ -846,9 +856,20 @@ impl Host {
             Self::Pending(info) => Some(info),
             Self::Realtime(host) => host.endpoint.info(),
             Self::Offline(host) => Some(host.host.info()),
+            #[cfg(test)]
+            Self::Trace(sink) => sink.plugin_info.as_ref(),
+            #[cfg(not(test))]
             Self::Trace(_) => None,
         }
     }
+}
+
+struct MappedParameter {
+    id: u32,
+    min: f32,
+    max: f32,
+    value: Option<f32>,
+    dirty: bool,
 }
 
 pub(crate) struct HostedProcessor {
@@ -863,6 +884,7 @@ pub(crate) struct HostedProcessor {
     automation: automation::AutomationLanes,
     parameters: [ParameterEvent; MAX_EVENTS],
     parameter_count: usize,
+    mapped_parameters: Vec<MappedParameter>,
     midi: Option<Box<midi::MidiBlock>>,
     invalid_tile: bool,
     dropped_events: bool,
@@ -876,7 +898,7 @@ impl HostedProcessor {
         automation: automation::AutomationLanes,
     ) -> Result<Self, HostedInsertError> {
         let instrument = match &host {
-            Host::Trace(_) => true,
+            Host::Trace(_) => host.info().is_none_or(|info| info.instrument),
             _ => host.info().is_some_and(|info| info.instrument),
         };
         Ok(Self {
@@ -891,6 +913,7 @@ impl HostedProcessor {
             automation,
             parameters: [ParameterEvent::default(); MAX_EVENTS],
             parameter_count: 0,
+            mapped_parameters: Vec::new(),
             midi: instrument.then(|| Box::new(midi::MidiBlock::new())),
             invalid_tile: false,
             dropped_events: false,
@@ -922,6 +945,7 @@ impl HostedProcessor {
         // Keep the open tile and worker state while adopting the incoming graph's clock.
         std::mem::swap(&mut next.clock, &mut old.clock);
         std::mem::swap(&mut next.automation, &mut old.automation);
+        std::mem::swap(&mut next.mapped_parameters, &mut old.mapped_parameters);
     }
 
     pub(crate) fn reset(&mut self) {
@@ -929,6 +953,7 @@ impl HostedProcessor {
         self.tile_offset = 0;
         self.dry.reset();
         self.parameter_count = 0;
+        self.resend_mapped_parameters();
         self.invalid_tile = false;
         self.dropped_events = false;
         if let Some(midi) = &mut self.midi {
@@ -953,6 +978,7 @@ impl HostedProcessor {
             let absolute = start.saturating_add(index as u64);
             if self.tile_offset == 0 {
                 self.transport = Some(self.clock.snapshot(absolute));
+                self.append_mapped_parameters();
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => host.endpoint.take_previous_wet(),
                     Host::Offline(host) => host.output.take(),
@@ -1005,6 +1031,28 @@ impl HostedProcessor {
         self.check_offline_events();
     }
 
+    fn append_mapped_parameters(&mut self) {
+        for parameter in &mut self.mapped_parameters {
+            if parameter.dirty
+                && let Some(value) = parameter.value
+            {
+                self.parameters[self.parameter_count] = ParameterEvent {
+                    id: parameter.id,
+                    frame_offset: 0,
+                    value,
+                };
+                self.parameter_count += 1;
+                parameter.dirty = false;
+            }
+        }
+    }
+
+    fn resend_mapped_parameters(&mut self) {
+        for parameter in &mut self.mapped_parameters {
+            parameter.dirty = parameter.value.is_some();
+        }
+    }
+
     fn check_offline_events(&mut self) {
         // Offline output must never silently omit a press or move a release to the next tile.
         if let Host::Offline(host) = &mut self.host
@@ -1029,21 +1077,25 @@ impl HostedProcessor {
             .midi
             .as_deref()
             .map_or(&[][..], midi::MidiBlock::messages);
+        let mut resend = false;
         match &mut self.host {
             Host::Realtime(host) => {
                 if self.invalid_tile {
                     host.endpoint.reset_audio();
                     self.dropped_events = true;
+                    resend = true;
                 } else if !host.endpoint.submit_timed_block(
                     &self.input,
                     parameters,
                     midi,
                     self.transport,
-                ) && self.midi.is_some()
-                {
-                    host.endpoint.reset_audio();
-                    self.invalid_tile = true;
-                    self.dropped_events = true;
+                ) {
+                    resend = true;
+                    if self.midi.is_some() {
+                        host.endpoint.reset_audio();
+                        self.invalid_tile = true;
+                        self.dropped_events = true;
+                    }
                 }
             }
             Host::Offline(host) if !host.failed => {
@@ -1056,7 +1108,13 @@ impl HostedProcessor {
                 }
             }
             Host::Offline(_) | Host::Pending(_) => {}
-            Host::Trace(sink) if !self.invalid_tile => sink.submit(midi),
+            Host::Trace(sink) if !self.invalid_tile => {
+                sink.submit(midi);
+                #[cfg(test)]
+                if sink.plugin_info.is_some() {
+                    sink.parameters.lock().unwrap().push(parameters.to_vec());
+                }
+            }
             Host::Trace(_) => self.dropped_events = true,
         }
         if let Some(midi) = &mut self.midi {
@@ -1066,6 +1124,9 @@ impl HostedProcessor {
             } else {
                 midi.finish();
             }
+        }
+        if resend {
+            self.resend_mapped_parameters();
         }
         self.parameter_count = 0;
         self.invalid_tile = false;

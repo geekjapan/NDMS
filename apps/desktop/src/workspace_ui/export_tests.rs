@@ -28,7 +28,8 @@ fn frame(ctx: &Context, form: &mut ExportForm, events: Vec<Event>) -> (TreeUpdat
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| result = form.show(ui, Language::English));
+            egui::CentralPanel::default()
+                .show(ctx, |ui| result = form.show(ui, &Translation::default()));
         },
     );
     (output.platform_output.accesskit_update.unwrap(), result)

@@ -5,6 +5,7 @@
 use super::{Panel, Plot, fraction, frequency, tabs};
 use crate::{
     browser::{BrowserAudio, ClipSample},
+    devices_editor::parameters::cv_control_region,
     theme::{AMBER, AMBER_WELL, GRID, LINE, MUTED, SOLO},
 };
 use eframe::egui::{
@@ -184,6 +185,7 @@ fn wave(ui: &Ui, rect: Rect, ink: Color32, height: impl Fn(f64) -> f32) {
 }
 
 fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
     let ir = choice(panel.value(IR), IR_NAMES.len() - 1);
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("chamber-ir-preset")
@@ -197,7 +199,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
                     }
                 }
             });
-        if ui.button("Load IR…").clicked() {
+        if has_track_device && ui.button("Load IR…").clicked() {
             panel.load_ir(None);
         }
     });
@@ -209,19 +211,21 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
     ) else {
         return;
     };
-    ClipSample::drop_on(
-        ui,
-        rect,
-        ndms_session::PreparedSampleTarget::Chamber {
-            device: panel.card.id,
-        },
-    );
-    let response = ui.interact(rect, ui.id().with("chamber-ir-drop"), Sense::hover());
-    if response.dnd_hover_payload::<BrowserAudio>().is_some() {
-        ui.painter()
-            .rect_stroke(rect, 3, Stroke::new(2.0, AMBER), StrokeKind::Inside);
-        if let Some(payload) = response.dnd_release_payload::<BrowserAudio>() {
-            panel.load_ir(Some(payload.0.clone()));
+    if has_track_device {
+        ClipSample::drop_on(
+            ui,
+            rect,
+            ndms_session::PreparedSampleTarget::Chamber {
+                device: panel.card.id,
+            },
+        );
+        let response = ui.interact(rect, ui.id().with("chamber-ir-drop"), Sense::hover());
+        if response.dnd_hover_payload::<BrowserAudio>().is_some() {
+            ui.painter()
+                .rect_stroke(rect, 3, Stroke::new(2.0, AMBER), StrokeKind::Inside);
+            if let Some(payload) = response.dnd_release_payload::<BrowserAudio>() {
+                panel.load_ir(Some(payload.0.clone()));
+            }
         }
     }
 
@@ -232,7 +236,11 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.painter().with_clip_rect(rect).text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "Drop an audio file here",
+            if has_track_device {
+                "Drop an audio file here"
+            } else {
+                "User IR unavailable"
+            },
             FontId::proportional(11.0),
             MUTED,
         );
@@ -353,11 +361,16 @@ const DECAY: [usize; 3] = [22, 16, 23];
 const LOW_EDGE: f64 = 250.0;
 
 fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let Some(Plot { rect, gesture, .. }) = panel.plot(
+    let Some(Plot {
+        rect,
+        response,
+        gesture,
+    }) = panel.plot(
         ui,
         96.0,
         "Decay time by frequency · Drag a band or the damping line",
-    ) else {
+    )
+    else {
         return;
     };
     let graph = rect
@@ -421,6 +434,14 @@ fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
         y((log_time / (low + mid + high)).exp())
     });
     let points = handles(d, damping);
+    if !frozen {
+        cv_control_region(
+            ui,
+            &response,
+            DAMPING,
+            Rect::from_center_size(points[3], egui::vec2(14.0, 14.0)),
+        );
+    }
     ui.painter().add(Shape::dashed_line(
         &[egui::pos2(points[3].x, graph.top()), points[3]],
         Stroke::new(1.0, SOLO),

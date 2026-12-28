@@ -30,6 +30,7 @@ pub fn replace_instrument_row(
     }
     // Part identity belongs to the old instance, even when the new one has the same indices.
     retire_instrument_parts(manifest, source);
+    // As in DeviceOps, replacement keeps indexed controls. Only removal clears them.
     if kind == -2 {
         clear_instrument_controls(manifest, source);
     }

@@ -49,7 +49,7 @@ fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> FullOutput {
                     ui,
                     app.workspace.as_ref(),
                     &app.playback,
-                    &app.settings.current,
+                    &app.settings,
                     &mut actions,
                 );
             });

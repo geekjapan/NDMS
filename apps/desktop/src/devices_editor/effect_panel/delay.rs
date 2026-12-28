@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Align2, Stroke, StrokeKind, Ui};
 
+use super::compact::{Controls, PERCENT, Scale, cell};
 use super::{Panel, frequency, tabs};
 use crate::theme::{AMBER, GRID, MUTED, SOLO};
 
@@ -22,6 +23,51 @@ const DIVISIONS: [f64; 8] = [0.25, 1.0 / 3.0, 0.5, 0.75, 2.0 / 3.0, 1.0, 1.5, 2.
 const NAMES: [&str; 8] = ["1/16", "1/8T", "1/8", "1/8.", "1/4T", "1/4", "1/4.", "1/2"];
 const WINDOWS: [f64; 11] = [0.25, 0.4, 0.6, 0.8, 1.2, 1.6, 2.4, 3.2, 4.8, 6.4, 9.6];
 const FLOOR_DB: f64 = -48.0;
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    repeats(ui, panel);
+    controls.segments(ui, panel, SYNC, "Time mode", &["ms", "Sync"]);
+    let synced = panel.value(SYNC) >= 0.5;
+    let linked = panel.value(LINK) >= 0.5;
+    ui.horizontal_wrapped(|ui| {
+        if synced {
+            controls.choice(ui, panel, DIV_L, "L time", &NAMES);
+        } else {
+            controls.number(
+                ui,
+                panel,
+                TIME_L,
+                ("L time ms", "ms"),
+                Scale::Linear(2000.0, 0.0),
+                1,
+            );
+        }
+        if linked {
+            let time = if synced {
+                NAMES[division(panel.value(DIV_L))].to_owned()
+            } else {
+                format!("{:.1} ms", panel.value(TIME_L) * 2000.0)
+            };
+            cell(ui, |ui| {
+                ui.label("R time · linked");
+                ui.label(time);
+            });
+        } else if synced {
+            controls.choice(ui, panel, DIV_L + 1, "R time", &NAMES);
+        } else {
+            controls.number(
+                ui,
+                panel,
+                TIME_L + 1,
+                ("R time ms", "ms"),
+                Scale::Linear(2000.0, 0.0),
+                1,
+            );
+        }
+        controls.number(ui, panel, FEEDBACK, ("Feedback %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Time", "Filter", "Loop · Wow"]) {

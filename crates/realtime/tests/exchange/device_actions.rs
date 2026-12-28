@@ -459,6 +459,9 @@ fn strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible() {
         .publish_strata_tempo(revision(1), new, FIRST, effect)
         .unwrap();
 
+    for _ in 0..64 {
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    }
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let mut output = [[0.0; 2]; 17];
@@ -485,4 +488,378 @@ fn strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible() {
     }
     assert_eq!(streaming.stats().rt_underruns, 0);
     assert_eq!(control.reclaim(), 1);
+}
+
+#[test]
+fn same_stamp_attach_waits_for_long_session_streams_and_leaves_cold_graphs_dry() {
+    use ndms_engine::StreamingPolicy;
+    use ndms_realtime::HostedAttachOutcome;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("ndms-attach-stream-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let path = dir.join("synthetic.wav");
+    let mut pcm = silent().render(200_000, 256).unwrap();
+    for (frame, channels) in pcm.frames.iter_mut().enumerate() {
+        *channels = [(1 + frame % 251) as f32 / 512.0, 0.25];
+    }
+    pcm.write_wav(&path).unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&dir, &path)
+        .unwrap()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120},
+            "sceneCount": 1,
+            "session": {"launchQuant": 0},
+            "tracks": [{"type": 0, "volume": 1, "sessionSlots": [{
+                "scene": 0, "lengthBeats": 8.0, "loop": false,
+                "audio": {"sample": path, "lengthFrames": pcm.frames.len()}
+            }]}]
+        }))
+        .unwrap();
+    let prepare = || Renderer::prepare_with_streaming(&doc, RATE, StreamingPolicy::Disk).unwrap();
+    for cancelled in [false, true] {
+        let mut old = prepare();
+        old.queue_slot_with_arrangement(0, 0, false).unwrap();
+        old.render(143_555, 256).unwrap();
+        assert_eq!(old.active_slot(0), Some(0));
+        let new = prepare();
+        let streaming = new.streaming_observer();
+        if cancelled {
+            new.stream_cancellation().unwrap().cancel();
+        }
+        let (mut control, mut audio) = connect(old, FIRST);
+        control.play();
+        let request = control.request_hosted_attach(FIRST).unwrap();
+        let receipt = control.publish_hosted_attach(request, new).unwrap();
+        let capture = control
+            .start_bus_capture(FIRST, NodeId::Master, 1_024)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut position = 143_555;
+        let mut release_capture = true;
+        loop {
+            let mut output = [[0.0; 2]; 129];
+            assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+            let state = control.snapshot();
+            assert!(state.session_slots_active);
+            let expected = &pcm.frames[position..position + output.len()];
+            let pan = std::f32::consts::FRAC_1_SQRT_2;
+            for (actual, expected) in output.iter().zip(expected) {
+                assert!(
+                    (actual[0] - expected[0] * pan).abs() < 1e-6
+                        && (actual[1] - expected[1] * pan).abs() < 1e-6,
+                    "Session PCM discontinuity at frame {position}: {actual:?}"
+                );
+            }
+            position += output.len();
+            assert_eq!(state.position, position as u64);
+            if release_capture {
+                assert_eq!(receipt.outcome(), None);
+                capture.seal();
+                release_capture = false;
+            }
+            if let Some(outcome) = receipt.outcome() {
+                assert_eq!(
+                    outcome,
+                    if cancelled {
+                        HostedAttachOutcome::Rejected
+                    } else {
+                        HostedAttachOutcome::Applied
+                    }
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "attach did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(streaming.stats().rt_underruns, 0);
+        assert_eq!(control.reclaim(), 1);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streamed_arrangement_attach_waits_for_seek_and_loop_wrap_pages() {
+    use ndms_engine::StreamingPolicy;
+    use ndms_realtime::HostedAttachOutcome;
+    use std::fs;
+
+    const FAR: u64 = 143_555;
+    const LOOP_START: u64 = 92_781;
+    const LOOP_END: u64 = FAR + 32;
+    let dir = std::env::temp_dir().join(format!("ndms-attach-arrangement-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let path = dir.join("synthetic.wav");
+    let mut pcm = silent().render(200_000, 256).unwrap();
+    for (frame, channels) in pcm.frames.iter_mut().enumerate() {
+        *channels = [(1 + frame % 251) as f32 / 512.0, 0.25];
+    }
+    pcm.write_wav(&path).unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&dir, &path)
+        .unwrap();
+    for looped in [false, true] {
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {
+                    "bpm": 120, "loopOn": looped,
+                    "loopStart": LOOP_START as f64 / 24_000.0,
+                    "loopEnd": LOOP_END as f64 / 24_000.0
+                },
+                "tracks": [{"type": 0, "volume": 1, "audioClips": [{
+                    "sample": path, "startBeat": 0, "lengthFrames": pcm.frames.len()
+                }]}]
+            }))
+            .unwrap();
+        let prepare =
+            || Renderer::prepare_with_streaming(&doc, RATE, StreamingPolicy::Disk).unwrap();
+        if !looped {
+            let mut paused = prepare();
+            paused.seek(FAR);
+            paused.preload_streaming_at(FAR).unwrap();
+            let (mut control, mut audio) = connect(paused, FIRST);
+            let candidate = prepare();
+            let readback = candidate.streaming_observer();
+            let disk = candidate.stream_cancellation().unwrap();
+            let attach = control.request_hosted_attach(FIRST).unwrap();
+            let receipt = control.publish_hosted_attach(attach, candidate).unwrap();
+            let mut block = [[0.0; 2]; 129];
+            audio.process(&mut block);
+            assert_eq!(control.snapshot().position, FAR);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while receipt.outcome().is_none() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+                audio.process(&mut block);
+            }
+            assert_eq!(receipt.outcome(), Some(HostedAttachOutcome::Applied));
+            disk.cancel();
+            control.play();
+            assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+            for (actual, sample) in block.iter().zip(&pcm.frames[FAR as usize..]) {
+                assert_eq!(*actual, sample.map(|v| v * std::f32::consts::FRAC_1_SQRT_2));
+            }
+            assert_eq!(readback.stats().rt_underruns, 0);
+        }
+        let mut old = prepare();
+        let next = prepare();
+        old.preload_streaming_at(0).unwrap();
+        old.preload_streaming_at(FAR).unwrap();
+        if looped {
+            old.seek(FAR);
+        }
+        let streaming = next.streaming_observer();
+        let (mut control, mut audio) = connect(old, FIRST);
+        control.play();
+        let request = control.request_hosted_attach(FIRST).unwrap();
+        let receipt = control.publish_hosted_attach(request, next).unwrap();
+        if !looped {
+            control.seek(FAR);
+        }
+
+        let mut position = FAR;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut first = true;
+        loop {
+            let mut output = [[0.0; 2]; 129];
+            assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+            for actual in output {
+                let expected = pcm.frames[position as usize]
+                    .map(|value| value * std::f32::consts::FRAC_1_SQRT_2);
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "loop={looped}, frame {position}: {actual} vs {expected}"
+                    );
+                }
+                position += 1;
+                if looped && position == LOOP_END {
+                    position = LOOP_START;
+                }
+            }
+            assert_eq!(control.snapshot().position, position);
+            if first {
+                assert_eq!(receipt.outcome(), None);
+                first = false;
+            } else if let Some(outcome) = receipt.outcome() {
+                assert_eq!(outcome, HostedAttachOutcome::Applied);
+                break;
+            }
+            assert!(Instant::now() < deadline, "streamed attach did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(streaming.stats().rt_underruns, 0);
+        assert_eq!(control.reclaim(), 1);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stopped_attach_waits_for_the_full_device_buffer_and_empty_polls_do_not_expire_it() {
+    use ndms_engine::StreamingPolicy;
+    use ndms_realtime::HostedAttachOutcome;
+    use std::fs;
+
+    // At 128x a continuous block needs pages 10..17. The wrap needs 14..15 and 0..5.
+    let dir = std::env::temp_dir().join(format!("ndms-attach-fast-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let path = dir.join("fast.wav");
+    let mut pcm = silent().render(200_000, 256).unwrap();
+    for (index, frame) in pcm.frames.iter_mut().enumerate() {
+        *frame = [(index % 127 + 1) as f32 / 256.0, 0.25];
+    }
+    pcm.write_wav(&path).unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&dir, &path)
+        .unwrap()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"volume":1,"audioClips":[{
+                "sample":path, "startBeat":0, "lengthFrames":pcm.frames.len(), "pitchSemitones":84
+            }]}]
+        }))
+        .unwrap();
+
+    for (at, looped) in [(896_u64, true), (640, false)] {
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"] = json!({
+            "bpm":120, "loopOn":looped, "loopStart":0., "loopEnd":1024. / 24_000.
+        });
+        let song = doc.with_manifest(manifest).unwrap();
+        let mut reference = Renderer::prepare(&song, RATE).unwrap();
+        reference.seek(at);
+        let mut expected = [[0.0; 2]; 512];
+        reference.process(&mut expected);
+        assert!(expected[511][1] > 0.0);
+        let prepare =
+            || Renderer::prepare_with_streaming(&song, RATE, StreamingPolicy::Disk).unwrap();
+        let mut paused = prepare();
+        paused.seek(at);
+        let (mut control, mut audio) = connect(paused, FIRST);
+        let candidate = prepare();
+        if !looped {
+            candidate.preload_streaming_at(at).unwrap();
+        }
+        let disk = candidate.stream_cancellation().unwrap();
+        let readback = candidate.streaming_observer();
+        let attach = control.request_hosted_attach(FIRST).unwrap();
+        let receipt = control.publish_hosted_attach(attach, candidate).unwrap();
+        let mut block = [[0.0; 2]; 512];
+        if !looped {
+            for _ in 0..64 {
+                assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+                assert_eq!(
+                    receipt.outcome(),
+                    None,
+                    "an empty poll cannot determine the upcoming buffer size"
+                );
+            }
+        }
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+        assert_eq!(
+            receipt.outcome(),
+            None,
+            "the complete buffer was not resident"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while receipt.outcome().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            audio.process(&mut block);
+        }
+        assert_eq!(
+            receipt.outcome(),
+            Some(HostedAttachOutcome::Applied),
+            "looped={looped}"
+        );
+        assert_eq!(control.snapshot().position, at);
+        disk.cancel();
+        control.play();
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+        assert_eq!(readback.stats().rt_underruns, 0);
+        assert_eq!(block, expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn attach_and_fold_in_one_callback_report_the_snapshot_revision() {
+    let (mut control, mut audio) = connect(silent(), FIRST);
+    let request = control.request_hosted_attach(FIRST).unwrap();
+    let receipt = control.publish_hosted_attach(request, silent()).unwrap();
+    control.publish_device_fold(revision(1)).unwrap();
+    audio.process(&mut [[0.0; 2]; 64]);
+    assert_eq!(
+        receipt.outcome(),
+        Some(ndms_realtime::HostedAttachOutcome::Applied)
+    );
+    let event = control.poll_session_event().unwrap();
+    assert_eq!(event.stamp, control.snapshot().stamp);
+    assert!(matches!(
+        event.kind,
+        SessionEventKind::GraphReplaced { next, .. } if next == revision(1)
+    ));
+}
+
+#[test]
+fn held_attach_keeps_the_folded_revision_in_the_session_boundary() {
+    let (mut control, mut audio) = connect(silent(), FIRST);
+    control.play();
+    let request = control.request_hosted_attach(FIRST).unwrap();
+    let receipt = control.publish_hosted_attach(request, silent()).unwrap();
+    let capture = control
+        .start_bus_capture(FIRST, NodeId::Master, 256)
+        .unwrap();
+    control.publish_device_fold(revision(1)).unwrap();
+    let mut output = [[0.0; 2]; 128];
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(control.snapshot().stamp, revision(1));
+    assert_eq!(receipt.outcome(), None);
+
+    capture.seal();
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(
+        receipt.outcome(),
+        Some(ndms_realtime::HostedAttachOutcome::Applied)
+    );
+    assert_eq!(control.snapshot().stamp, revision(1));
+    let event = control.poll_session_event().unwrap();
+    assert_eq!(event.stamp, revision(1));
+    assert!(matches!(
+        event.kind,
+        SessionEventKind::GraphReplaced { next, .. } if next == event.stamp
+    ));
+}
+
+#[test]
+fn withdrawn_attach_does_not_publish_and_does_not_block_a_newer_graph() {
+    use ndms_realtime::HostedAttachOutcome;
+
+    let (mut control, mut audio) = connect(silent(), FIRST);
+    control.play();
+    let request = control.request_hosted_attach(FIRST).unwrap();
+    let receipt = control.publish_hosted_attach(request, silent()).unwrap();
+    assert!(receipt.withdraw());
+    control.publish_routing_edit(revision(1), silent()).unwrap();
+
+    let mut output = [[0.0; 2]; 128];
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(receipt.outcome(), Some(HostedAttachOutcome::Withdrawn));
+    let state = control.snapshot();
+    assert_eq!(state.stamp, revision(1));
+    assert_eq!(state.position, 128);
+    assert!(state.playing);
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::GraphReplaced { next, .. } if next == revision(1)
+    ));
+    assert!(control.poll_session_event().is_none());
+    assert_eq!(control.reclaim(), 2);
 }

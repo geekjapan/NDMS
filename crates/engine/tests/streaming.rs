@@ -96,6 +96,84 @@ fn offline_paged_pcm_matches_memory_through_interpolation_reversal_and_loops() {
 }
 
 #[test]
+fn transport_loop_head_survives_a_seek_to_the_same_disk_cache_slot() {
+    let (_dir, doc, _) = project(2);
+    let mut manifest = doc.manifest().clone();
+    let start = 4 * PAGE + 32;
+    let end = 12 * PAGE + 64;
+    manifest["transport"] = json!({
+        "bpm":120, "loopOn":true,
+        "loopStart":start as f64/24000.0, "loopEnd":end as f64/24000.0
+    });
+    let looped = doc.with_manifest(manifest).unwrap();
+    let mut memory = Renderer::prepare(&looped, RATE).unwrap();
+    let mut paged = disk(&looped);
+    let frame = (end - 32) as u64;
+    memory.seek(frame);
+    paged.seek(frame);
+    paged.preload_streaming_at(frame).unwrap();
+
+    let mut expected = [[0.0; 2]; 129];
+    let mut actual = expected;
+    memory.process(&mut expected);
+    paged.process(&mut actual);
+    assert_eq!(paged.streaming_stats().rt_underruns, 0);
+    assert_eq!(actual, expected);
+    assert_eq!(paged.position(), memory.position());
+}
+
+#[test]
+fn paused_attach_warms_only_the_current_span_at_high_playback_rates() {
+    let (_dir, doc, _) = project(2);
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] = json!({
+        "bpm":120, "loopOn":true, "loopStart":0., "loopEnd":16./24000.
+    });
+    manifest["tracks"][0]["audioClips"][0]["pitchSemitones"] = json!(84.);
+    let looped = doc.with_manifest(manifest).unwrap();
+    let live = disk(&looped);
+    let candidate = disk(&looped);
+    assert!(
+        candidate
+            .hosted_attach_stream_pages_ready(&live, 1024)
+            .unwrap()
+    );
+}
+
+#[test]
+fn attach_only_requests_the_loop_head_when_this_callback_wraps() {
+    let (_dir, doc, _) = project(2);
+    let mut manifest = doc.manifest().clone();
+    let start = 11 * PAGE + 32;
+    let end = 17 * PAGE + 512;
+    manifest["transport"] = json!({
+        "bpm":120, "loopOn":true,
+        "loopStart":start as f64/24000.0, "loopEnd":end as f64/24000.0
+    });
+    let mut live = disk(&doc.with_manifest(manifest).unwrap());
+    // Prepare with only the current page warm, independent of transport loop priming.
+    let candidate = disk(&doc);
+    live.seek((end - 128) as u64);
+    let ready = |frames| {
+        candidate
+            .hosted_attach_stream_pages_ready(&live, frames)
+            .unwrap()
+    };
+    assert!(!ready(1024));
+    candidate.preload_streaming_at(live.position()).unwrap();
+    assert!(ready(128));
+    assert!(!ready(129));
+    candidate.preload_streaming_at(start as u64).unwrap();
+    assert!(ready(256));
+    candidate.stream_cancellation().unwrap().cancel();
+    assert!(
+        candidate
+            .hosted_attach_stream_pages_ready(&live, 256)
+            .is_err()
+    );
+}
+
+#[test]
 fn mixed_rate_auto_streaming_keeps_beat_lengths_and_interpolates_the_final_page() {
     let dir = TempDir::new().unwrap();
     let sources = [

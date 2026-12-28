@@ -33,6 +33,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Option<(&[f32], f64, &[f32])>,
+    header: bool,
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS.iter().find(|r| r.kind == 0) else {
         return;
@@ -53,65 +54,67 @@ pub(super) fn show(
     };
     ui.scope(|ui| {
         ui.set_width(ui.available_width().min(if small { 260.0 } else { 700.0 }));
-        ui.horizontal_wrapped(|ui| {
-            let preset = PresetTag::capture(card.value, params.len())
-                .map(|tag| {
-                    tag.state(
-                        DeviceKind::Instrument,
-                        0,
-                        params.iter().map(|p| p.value() as f32),
-                    )
-                })
-                .unwrap_or_default()
-                .sanitized();
-            let caption = if preset.name.is_empty() {
-                "Presets".into()
-            } else if preset.modified {
-                format!("{} *", preset.name)
-            } else {
-                preset.name
-            };
-            ComboBox::from_id_salt("synth-preset")
-                .width(ui.available_width().min(158.0))
-                .truncate()
-                .selected_text(caption)
-                .show_ui(ui, |ui| {
-                    for factory in factory_catalog()
-                        .iter()
-                        .filter(|p| p.kind == DeviceKind::Instrument && p.builtin_kind == 0)
-                    {
-                        if ui
-                            .selectable_label(preset.id == factory.id, factory.name())
-                            .clicked()
-                            && let Some(patch) = factory.patch(true)
-                        {
-                            commands.push(Command::ApplyDevicePreset {
-                                target: PresetTarget::InPlace {
-                                    track: chain.track,
-                                    index: card.slot,
-                                },
-                                patch,
-                                tag: Some((factory.id.clone(), factory.name().into())),
-                            });
-                            ui.close();
-                        }
-                    }
-                });
-            for (label, compact) in [("S", true), ("L", false)] {
-                if ui
-                    .selectable_label(small == compact, label)
-                    .on_hover_text(if compact {
-                        "Small Synth editor"
-                    } else {
-                        "Large Synth editor"
+        if header {
+            ui.horizontal_wrapped(|ui| {
+                let preset = PresetTag::capture(card.value, params.len())
+                    .map(|tag| {
+                        tag.state(
+                            DeviceKind::Instrument,
+                            0,
+                            params.iter().map(|p| p.value() as f32),
+                        )
                     })
-                    .clicked()
-                    && small != compact
-                {
-                    commands.push(edit(view, f64::from(u8::from(compact))));
+                    .unwrap_or_default()
+                    .sanitized();
+                let caption = if preset.name.is_empty() {
+                    "Presets".into()
+                } else if preset.modified {
+                    format!("{} *", preset.name)
+                } else {
+                    preset.name
+                };
+                ComboBox::from_id_salt("synth-preset")
+                    .width(ui.available_width().min(158.0))
+                    .truncate()
+                    .selected_text(caption)
+                    .show_ui(ui, |ui| {
+                        for factory in factory_catalog()
+                            .iter()
+                            .filter(|p| p.kind == DeviceKind::Instrument && p.builtin_kind == 0)
+                        {
+                            if ui
+                                .selectable_label(preset.id == factory.id, factory.name())
+                                .clicked()
+                                && let Some(patch) = factory.patch(true)
+                            {
+                                commands.push(Command::ApplyDevicePreset {
+                                    target: PresetTarget::InPlace {
+                                        track: chain.track,
+                                        index: card.slot,
+                                    },
+                                    patch,
+                                    tag: Some((factory.id.clone(), factory.name().into())),
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                for (label, compact) in [("S", true), ("L", false)] {
+                    if ui
+                        .selectable_label(small == compact, label)
+                        .on_hover_text(if compact {
+                            "Small Synth editor"
+                        } else {
+                            "Large Synth editor"
+                        })
+                        .clicked()
+                        && small != compact
+                    {
+                        commands.push(edit(view, f64::from(u8::from(compact))));
+                    }
                 }
-            }
-        });
+            });
+        }
 
         let number = |ui: &mut Ui, id, label, commands: &mut Vec<Command>| {
             if let Some((index, value)) = parameter(id) {

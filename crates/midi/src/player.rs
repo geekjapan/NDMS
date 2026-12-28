@@ -323,11 +323,7 @@ impl MidiPlayer {
         (position, phase): (u64, f64),
         track: usize,
     ) -> Option<(usize, u64)> {
-        let (scene, _) = self.active_slot(timeline, track)?;
-        let Source::Slot { index, start, .. } = self.sources[track] else {
-            return None;
-        };
-        let slot = &timeline.tracks[track].slots[index];
+        self.active_slot(timeline, track)?;
         let (anchor_sample, anchor_beat) = if self.scene_bpm.is_some() {
             (position as f64 + phase, self.beat())
         } else {
@@ -341,14 +337,37 @@ impl MidiPlayer {
             anchor_beat,
             self.scene_bpm,
         );
+        self.active_audio_slot_on_clock(timeline, &clock, position, track)
+    }
+
+    pub fn active_audio_slot_frame(
+        &self,
+        timeline: &MidiTimeline,
+        track: usize,
+    ) -> Option<(usize, u64)> {
+        self.active_audio_slot_on_clock(timeline, &self.clock(), self.position, track)
+    }
+
+    fn active_audio_slot_on_clock(
+        &self,
+        timeline: &MidiTimeline,
+        clock: &Clock<'_>,
+        position: u64,
+        track: usize,
+    ) -> Option<(usize, u64)> {
+        self.ensure_timeline(timeline).ok()?;
+        let Source::Slot { index, start, .. } = *self.sources.get(track)? else {
+            return None;
+        };
+        let slot = &timeline.tracks[track].slots[index];
         let cycle = if slot.looped() {
-            Self::audio_cycle(&clock, position, start, slot.length())
+            Self::audio_cycle(clock, position, start, slot.length())
                 .ok()?
                 .0
         } else {
             start
         };
-        Some((scene, position.saturating_sub(clock.frame(cycle, 0.0))))
+        Some((slot.scene, position.saturating_sub(clock.frame(cycle, 0.0))))
     }
 
     /// Rebind a graph whose only authored difference is one Session slot's length.

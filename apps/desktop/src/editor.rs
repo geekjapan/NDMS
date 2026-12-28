@@ -29,7 +29,7 @@ use eframe::egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_project::MidiNoteGeometry;
-use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, Stamp};
+use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::{
@@ -72,6 +72,12 @@ impl From<f64> for EditorTransport<'_> {
             recording: None,
         }
     }
+}
+
+pub(crate) struct DetachedDevices<'a> {
+    pub(crate) shown: &'a mut bool,
+    pub(crate) label: &'a str,
+    pub(crate) can_toggle: bool,
 }
 
 #[derive(Default)]
@@ -388,7 +394,7 @@ impl Editor {
         selection: Option<Selection>,
         transport: impl Into<EditorTransport<'a>>,
     ) -> Vec<Command> {
-        let commands = self.content(
+        let (commands, _) = self.content(
             ui,
             session,
             song,
@@ -433,7 +439,7 @@ impl Editor {
             song,
             session,
         };
-        let commands = self.content(
+        let (commands, _) = self.content(
             ui,
             session,
             song,
@@ -481,6 +487,8 @@ impl Editor {
         assets: &Assets,
         selection: Option<Selection>,
         transport: impl Into<EditorTransport<'a>>,
+        devices: DetachedDevices<'_>,
+        mut show_chain: impl FnMut(&mut Ui, Option<TrackId>, &mut Vec<Command>),
         mut shortcuts: impl FnMut(&Context, &mut Self, bool),
     ) -> Vec<Command> {
         if !self.floating {
@@ -494,8 +502,8 @@ impl Editor {
             egui::ViewportId::from_hash_of("detached-clip-editor"),
             egui::ViewportBuilder::default()
                 .with_title("NDMS Clip Editor")
-                .with_inner_size([685.0, 280.0])
-                .with_min_inner_size([390.0, 180.0]),
+                .with_inner_size([900.0, 620.0])
+                .with_min_inner_size([390.0, 330.0]),
             |ctx, class| {
                 if class != egui::ViewportClass::Embedded
                     && !ctx.input(|input| input.viewport().close_requested())
@@ -503,24 +511,69 @@ impl Editor {
                     shortcuts(ctx, self, true);
                 }
                 let content = |ui: &mut Ui| {
-                    dock = ui.button("Dock clip editor").clicked();
-                    if !dock {
-                        commands = self.content(
-                            ui,
-                            session,
-                            song,
-                            assets,
-                            DetailSelection::Arrangement(selection),
-                            &mut transport,
+                    ui.horizontal(|ui| {
+                        dock = ui.button("Dock clip editor").clicked();
+                        let visible = *devices.shown;
+                        let toggle = ui.add_enabled(
+                            devices.can_toggle && !dock,
+                            egui::Button::selectable(visible, devices.label),
                         );
-                        self.publish_adsr_preview(ui.ctx());
+                        toggle.widget_info(|| {
+                            WidgetInfo::selected(
+                                WidgetType::SelectableLabel,
+                                toggle.enabled(),
+                                visible,
+                                devices.label,
+                            )
+                        });
+                        if toggle.clicked() {
+                            *devices.shown = !visible;
+                            self.cancel_gestures();
+                        }
+                    });
+                    if dock {
+                        return;
                     }
+                    let bounds = ui.available_rect_before_wrap();
+                    let chain_height = if *devices.shown {
+                        (bounds.height().max(0.0) * 0.36).min(236.0)
+                    } else {
+                        0.0
+                    };
+                    let split = bounds.bottom() - chain_height;
+                    let clip = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
+                    let mut clip_ui =
+                        ui.new_child(egui::UiBuilder::new().id_salt("clip").max_rect(clip));
+                    clip_ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+                    let (edits, track) = self.content(
+                        &mut clip_ui,
+                        session,
+                        song,
+                        assets,
+                        DetailSelection::Arrangement(selection),
+                        &mut transport,
+                    );
+                    commands.extend(edits);
+                    if chain_height > 8.0 {
+                        let chain = Rect::from_min_max(pos2(bounds.left(), split), bounds.max);
+                        ui.painter()
+                            .hline(chain.x_range(), split, Stroke::new(1.0, LINE));
+                        let mut chain_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("devices")
+                                .max_rect(chain.shrink(4.0)),
+                        );
+                        chain_ui.set_clip_rect(chain.intersect(ui.clip_rect()));
+                        show_chain(&mut chain_ui, track, &mut commands);
+                    }
+                    ui.advance_cursor_after_rect(bounds);
+                    self.publish_adsr_preview(ui.ctx());
                 };
                 if class == egui::ViewportClass::Embedded {
                     egui::Window::new("Clip editor")
                         .id(egui::Id::new("detached-clip-editor"))
                         .open(&mut open)
-                        .default_size(vec2(685.0, 280.0))
+                        .default_size(vec2(900.0, 620.0))
                         .min_width(390.0)
                         .show(ctx, content);
                 } else if ctx.input(|input| input.viewport().close_requested()) {
@@ -556,7 +609,7 @@ impl Editor {
         assets: &Assets,
         selection: DetailSelection<'_>,
         transport: &mut EditorTransport<'_>,
-    ) -> Vec<Command> {
+    ) -> (Vec<Command>, Option<TrackId>) {
         let position = transport.beat;
         self.grid_available = false;
         self.adsr_value_preview = None;
@@ -565,7 +618,7 @@ impl Editor {
         {
             self.cancel_gestures();
             take.piano_roll(ui, track);
-            return Vec::new();
+            return (Vec::new(), Some(track.id));
         }
         let bounds = ui.available_rect_before_wrap();
         let generation = session.stamp().generation;
@@ -623,7 +676,7 @@ impl Editor {
             self.cancel_gestures();
             self.note_copy = None;
             ui.label(secondary("Select a clip in the arrangement."));
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let midi = matches!(target.clip.content, ClipContent::Midi(_));
         let track_scope = (track_mode && midi).then_some(target.track.id);
@@ -929,7 +982,7 @@ impl Editor {
         } else {
             self.pitch_expression.lilt.cancel();
         }
-        commands
+        (commands, Some(track.id))
     }
 
     fn clear_notes(&mut self) {
@@ -4867,6 +4920,12 @@ mod tests {
                                 &assets,
                                 arrangement.selection,
                                 0.0,
+                                DetachedDevices {
+                                    shown: &mut false,
+                                    label: "Devices",
+                                    can_toggle: true,
+                                },
+                                |_, _, _| {},
                                 |_, _, _| {}
                             )
                             .is_empty()

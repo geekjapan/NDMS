@@ -2,7 +2,7 @@
 // Adapted from Nota's RenderSessionAndMonitor.cpp (#563).
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use super::{Connections, FEEDBACK_FRAMES, Frame, MixerError, Strip, zeroed};
+use super::{Connections, FEEDBACK_FRAMES, Frame, MixerError, Strip, reachable, zeroed};
 use serde_json::Value;
 
 const RING: usize = 2 * FEEDBACK_FRAMES;
@@ -31,7 +31,7 @@ impl TrackMonitor {
     pub(super) fn prepare(
         doc: &Value,
         strips: &[Strip],
-        routes: &Connections,
+        routes: &mut Connections,
     ) -> Result<Option<Box<Self>>, MixerError> {
         let Some(tracks) = doc["tracks"].as_array() else {
             return Ok(None);
@@ -47,6 +47,8 @@ impl TrackMonitor {
         let mut inputs = Vec::with_capacity(tracks.len());
         let mut rings = vec![Vec::new(); tracks.len()];
         let mut allocated = 0;
+        let mut visited = vec![false; routes.targets.len()];
+        let mut pending = Vec::with_capacity(routes.targets.len());
         for (index, track) in tracks.iter().enumerate() {
             let Some(id) = source(track) else {
                 inputs.push(Input::Arrangement);
@@ -57,9 +59,9 @@ impl TrackMonitor {
                 continue;
             };
             if id >= tracks.len()
-                || id == index
                 || routes.ancestors[index].contains(&id)
                 || routes.muted(strips, id)
+                || reachable(&routes.targets, index, id, &mut visited, &mut pending)
             {
                 inputs.push(Input::Silent);
                 continue;
@@ -74,6 +76,8 @@ impl TrackMonitor {
                 rings[id] = zeroed(RING)?;
                 allocated += 1;
             }
+            // Subsequent monitors must also account for feedback through this tap.
+            routes.targets[id].push(index);
             inputs.push(Input::Tap(id));
         }
         Ok(Some(Box::new(Self {

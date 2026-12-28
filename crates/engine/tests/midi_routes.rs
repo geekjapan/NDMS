@@ -258,3 +258,27 @@ fn a_routed_note_passes_the_source_effect_only() {
     assert_eq!(receipt.sounding_notes(0), Some(transposed));
     assert_eq!(receipt.sounding_notes(1), Some(transposed));
 }
+
+#[test]
+fn same_stamp_attach_keeps_a_held_master_midi_key_until_note_off() {
+    let document = master_midi_key_document();
+    let mut running = Renderer::prepare(&document, 48_000).unwrap();
+    let observer = running.observe_effects().pop().unwrap().observer.unwrap();
+    let mask = || {
+        let mut scope = [0.0; 1027];
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        scope[1026] as u16
+    };
+
+    running.process(&mut [[0.0; 2]; 1_024]);
+    assert_eq!(mask(), 1 << 2);
+    let mut next = Renderer::prepare(&document, 48_000).unwrap();
+    HEAP_OPS.set(Some(0));
+    let adopted = next.continue_hosted_attach_from(&mut running, true);
+    next.process(&mut [[0.0; 2]; 256]);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(adopted);
+    assert_eq!(mask(), 1 << 2);
+    next.process(&mut [[0.0; 2]; 256]);
+    assert_eq!(mask(), 0);
+}

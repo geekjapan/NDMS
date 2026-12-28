@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LibraryDirectoryIdentity(u64, u64);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryFileIdentity(u64, u64);
+
 /// An existing local library located by a traversal that rejects linked directories.
 pub struct LibraryDirectory {
     path: PathBuf,
@@ -91,6 +94,32 @@ impl LibraryDirectory {
     }
 
     pub fn read(&self, name: &OsStr, limit: usize) -> Result<String, crate::ScriptError> {
+        self.read_with_identity(name, limit).map(|(text, _)| text)
+    }
+
+    pub fn read_with_identity(
+        &self,
+        name: &OsStr,
+        limit: usize,
+    ) -> Result<(String, LibraryFileIdentity), crate::ScriptError> {
+        let (file, identity) = self.open_file_with_identity(name)?;
+        let raw = crate::process::read_bounded(file, limit)?;
+        let text = String::from_utf8(raw)
+            .map_err(|_| crate::ScriptError::Input("library file is not UTF-8"))?;
+        Ok((text, identity))
+    }
+
+    pub fn file_identity(&self, name: &OsStr) -> io::Result<LibraryFileIdentity> {
+        library_file_identity(&self.open_regular_file(name)?)
+    }
+
+    pub fn open_file_with_identity(&self, name: &OsStr) -> io::Result<(File, LibraryFileIdentity)> {
+        let file = self.open_regular_file(name)?;
+        let identity = library_file_identity(&file)?;
+        Ok((file, identity))
+    }
+
+    fn open_regular_file(&self, name: &OsStr) -> io::Result<File> {
         validate_name(name)?;
         #[cfg(unix)]
         let file = {
@@ -110,10 +139,9 @@ impl LibraryDirectory {
         #[cfg(not(any(unix, windows)))]
         let file: File = unsupported()?;
         if !file.metadata()?.is_file() {
-            return Err(crate::ScriptError::Input("expected a regular library file"));
+            return Err(io::Error::other("expected a regular library file"));
         }
-        let raw = crate::process::read_bounded(file, limit)?;
-        String::from_utf8(raw).map_err(|_| crate::ScriptError::Input("library file is not UTF-8"))
+        Ok(file)
     }
 
     pub fn update_lock(&self) -> io::Result<File> {
@@ -167,6 +195,13 @@ impl LibraryDirectory {
     }
 
     pub fn stage(&self, text: &str) -> io::Result<StagedLibraryFile<'_>> {
+        self.stage_with(|file| file.write_all(text.as_bytes()))
+    }
+
+    pub fn stage_with(
+        &self,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<StagedLibraryFile<'_>> {
         self.check_current()?;
         let name = format!(".ndms-stage-{}", crate::new_script_id());
         #[cfg(unix)]
@@ -176,12 +211,13 @@ impl LibraryDirectory {
             File::from(openat(
                 &self.handle,
                 name.as_str(),
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
                 Mode::RUSR | Mode::WUSR,
             )?)
         };
         #[cfg(windows)]
         let mut file = File::options()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(self.path.join(&name))?;
@@ -191,26 +227,65 @@ impl LibraryDirectory {
             directory: self,
             name: Some(name),
         };
-        let result = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all());
+        let result = write(&mut file).and_then(|()| file.sync_all());
         drop(file);
         result?;
         Ok(stage)
     }
 
+    pub fn move_checked_to(
+        &self,
+        name: &OsStr,
+        expected: LibraryFileIdentity,
+        destination: &Self,
+    ) -> io::Result<()> {
+        self.check_current()?;
+        destination.check_current()?;
+        if self.file_identity(name)? != expected {
+            return Err(io::Error::other("The library file was replaced"));
+        }
+        #[cfg(any(unix, windows))]
+        self.move_file(name, destination, name, false)?;
+        #[cfg(not(any(unix, windows)))]
+        return unsupported();
+        self.check_current()?;
+        destination.check_current()
+    }
+
     #[cfg(unix)]
-    fn move_file(&self, source: &str, destination: &OsStr, replace: bool) -> io::Result<()> {
+    fn move_file(
+        &self,
+        source: &OsStr,
+        destination_directory: &Self,
+        destination: &OsStr,
+        replace: bool,
+    ) -> io::Result<()> {
         if replace {
-            rustix::fs::renameat(&self.handle, source, &self.handle, destination)?;
+            rustix::fs::renameat(
+                &self.handle,
+                source,
+                &destination_directory.handle,
+                destination,
+            )?;
         } else {
-            move_new(&self.handle, source, destination)?;
+            move_new(
+                &self.handle,
+                source,
+                &destination_directory.handle,
+                destination,
+            )?;
         }
         Ok(())
     }
 
     #[cfg(windows)]
-    fn move_file(&self, source: &str, destination: &OsStr, replace: bool) -> io::Result<()> {
+    fn move_file(
+        &self,
+        source: &OsStr,
+        destination_directory: &Self,
+        destination: &OsStr,
+        replace: bool,
+    ) -> io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
@@ -221,7 +296,7 @@ impl LibraryDirectory {
             .encode_wide()
             .chain([0])
             .collect();
-        let destination: Vec<_> = self
+        let destination: Vec<_> = destination_directory
             .path
             .join(destination)
             .as_os_str()
@@ -247,26 +322,51 @@ pub struct StagedLibraryFile<'a> {
 }
 
 impl StagedLibraryFile<'_> {
+    pub fn file_identity(&self) -> io::Result<LibraryFileIdentity> {
+        self.directory.file_identity(OsStr::new(
+            self.name.as_deref().expect("unpublished staging file"),
+        ))
+    }
+
     pub fn replace(self, destination: impl AsRef<OsStr>) -> io::Result<()> {
-        self.publish(destination.as_ref(), true)
+        self.publish(destination.as_ref(), true, None)
+    }
+
+    pub fn replace_checked(
+        self,
+        destination: impl AsRef<OsStr>,
+        expected: LibraryFileIdentity,
+    ) -> io::Result<()> {
+        self.publish(destination.as_ref(), true, Some(expected))
     }
 
     pub fn publish_new(self, destination: impl AsRef<OsStr>) -> io::Result<()> {
-        self.publish(destination.as_ref(), false)
+        self.publish(destination.as_ref(), false, None)
     }
 
     #[cfg(any(unix, windows))]
-    fn publish(mut self, destination: &OsStr, replace: bool) -> io::Result<()> {
+    fn publish(
+        mut self,
+        destination: &OsStr,
+        replace: bool,
+        expected: Option<LibraryFileIdentity>,
+    ) -> io::Result<()> {
         validate_name(destination)?;
         self.directory.check_current()?;
+        if let Some(expected) = expected
+            && self.directory.file_identity(destination)? != expected
+        {
+            return Err(io::Error::other("The destination file changed"));
+        }
         let name = self.name.as_deref().expect("unpublished staging file");
-        self.directory.move_file(name, destination, replace)?;
+        self.directory
+            .move_file(OsStr::new(name), self.directory, destination, replace)?;
         self.name = None;
         self.directory.check_current()
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn publish(self, _: &OsStr, _: bool) -> io::Result<()> {
+    fn publish(self, _: &OsStr, _: bool, _: Option<LibraryFileIdentity>) -> io::Result<()> {
         unsupported()
     }
 }
@@ -301,6 +401,11 @@ fn validate_name(name: &OsStr) -> io::Result<()> {
 fn read_flags() -> rustix::fs::OFlags {
     use rustix::fs::OFlags;
     OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY
+}
+
+fn library_file_identity(file: &File) -> io::Result<LibraryFileIdentity> {
+    let LibraryDirectoryIdentity(volume, index) = identity(file)?;
+    Ok(LibraryFileIdentity(volume, index))
 }
 
 #[cfg(unix)]
@@ -364,12 +469,17 @@ fn open_directory(path: &Path, create: bool) -> io::Result<File> {
     target_os = "android",
     target_os = "redox"
 ))]
-fn move_new(directory: &File, source: &str, destination: &OsStr) -> io::Result<()> {
+fn move_new(
+    source_directory: &File,
+    source: &OsStr,
+    destination_directory: &File,
+    destination: &OsStr,
+) -> io::Result<()> {
     use rustix::fs::{RenameFlags, renameat_with};
     renameat_with(
-        directory,
+        source_directory,
         source,
-        directory,
+        destination_directory,
         destination,
         RenameFlags::NOREPLACE,
     )?;
@@ -385,10 +495,21 @@ fn move_new(directory: &File, source: &str, destination: &OsStr) -> io::Result<(
         target_os = "redox"
     ))
 ))]
-fn move_new(directory: &File, source: &str, destination: &OsStr) -> io::Result<()> {
+fn move_new(
+    source_directory: &File,
+    source: &OsStr,
+    destination_directory: &File,
+    destination: &OsStr,
+) -> io::Result<()> {
     use rustix::fs::{AtFlags, linkat, unlinkat};
-    linkat(directory, source, directory, destination, AtFlags::empty())?;
-    unlinkat(directory, source, AtFlags::empty())?;
+    linkat(
+        source_directory,
+        source,
+        destination_directory,
+        destination,
+        AtFlags::empty(),
+    )?;
+    unlinkat(source_directory, source, AtFlags::empty())?;
     Ok(())
 }
 
@@ -440,6 +561,58 @@ mod tests {
                 .names()?
                 .all(|name| !name.unwrap().to_string_lossy().starts_with(".ndms-stage-"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn library_directory_stages_streams_and_discards_failed_writes() -> io::Result<()> {
+        use std::io::Read;
+
+        let fixture = Fixture::new()?;
+        let directory = LibraryDirectory::open(&fixture.0.join("library"), true)?;
+        let name = OsStr::new("settings.json");
+        directory.stage("original")?.publish_new(name)?;
+        let failed = directory.stage_with(|file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("synthetic write failure"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(directory.read(name, 32).unwrap(), "original");
+        assert!(directory.names()?.all(|entry| {
+            let entry = entry.unwrap();
+            entry == name || entry == "." || entry == ".."
+        }));
+
+        directory
+            .stage_with(|file| {
+                file.write_all(b"first")?;
+                file.write_all(b" second")
+            })?
+            .replace(name)?;
+        let (mut input, identity) = directory.open_file_with_identity(name)?;
+        assert_eq!(directory.file_identity(name)?, identity);
+        let mut text = String::new();
+        input.read_to_string(&mut text)?;
+        assert_eq!(text, "first second");
+        Ok(())
+    }
+
+    #[test]
+    fn library_directory_checked_replace_keeps_a_later_destination() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let directory = LibraryDirectory::open(&fixture.0.join("library"), true)?;
+        let name = OsStr::new("settings.json");
+        directory.stage("original")?.publish_new(name)?;
+        let identity = directory.file_identity(name)?;
+        let staged = directory.stage("proposed")?;
+        directory.stage("external")?.replace(name)?;
+        assert!(staged.replace_checked(name, identity).is_err());
+        assert_eq!(directory.read(name, 32).unwrap(), "external");
+        let identity = directory.file_identity(name)?;
+        directory
+            .stage("proposed")?
+            .replace_checked(name, identity)?;
+        assert_eq!(directory.read(name, 32).unwrap(), "proposed");
         Ok(())
     }
 

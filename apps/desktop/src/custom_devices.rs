@@ -83,7 +83,7 @@ pub(crate) enum Action {
         stamp: Stamp,
         device: Device,
         review: Arc<Review>,
-        expected: Option<library::Entry>,
+        expected: Option<Arc<library::Entry>>,
         intent: library::Card,
     },
     Approve {
@@ -153,6 +153,7 @@ struct Consent {
     samples: [Option<CustomSample>; 8],
     source_lease: Arc<()>,
     source_stamp: Stamp,
+    deferred_live_audio: bool,
     telemetry: Arc<CustomTelemetry>,
 }
 
@@ -480,6 +481,9 @@ impl Approvals {
         if self.active.len() == MAX_APPROVALS && !self.active.contains_key(&review.target.key()) {
             return Err("This project has reached its active custom device limit.".into());
         }
+        if let Some(telemetry) = self.telemetry(&review, session.stamp()) {
+            return Ok(telemetry.clone());
+        }
         let samples = bundle::samples(session.document(), &review.samples)?;
         let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
         let program =
@@ -495,6 +499,7 @@ impl Approvals {
                 samples,
                 source_lease: Arc::new(()),
                 source_stamp: session.stamp(),
+                deferred_live_audio: false,
                 telemetry: telemetry.clone(),
             },
         );
@@ -536,6 +541,50 @@ impl Approvals {
             .then_some(&grant.telemetry)
     }
 
+    pub(crate) fn defer_live_audio(&mut self, target: Target) -> bool {
+        if let Some(grant) = self.active.get_mut(&target.key())
+            && grant.program.kind() == Kind::Audio
+            && grant.program.latency_frames() == 0
+        {
+            grant.deferred_live_audio = true;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn has_deferred_live_audio(&self) -> bool {
+        self.active.values().any(|grant| grant.deferred_live_audio)
+    }
+
+    pub(crate) fn deferred_live_audio(&self) -> Vec<Arc<CustomTelemetry>> {
+        self.active
+            .values()
+            .filter(|grant| grant.deferred_live_audio)
+            .map(|grant| grant.telemetry.clone())
+            .collect()
+    }
+
+    pub(crate) fn finish_live_audio(&mut self, attached: &[Arc<CustomTelemetry>]) {
+        for grant in self.active.values_mut() {
+            if attached
+                .iter()
+                .any(|entry| Arc::ptr_eq(entry, &grant.telemetry))
+            {
+                grant.deferred_live_audio = false;
+            }
+        }
+    }
+
+    pub(crate) fn reset_live_audio_deferral(&mut self) {
+        for grant in self.active.values_mut() {
+            grant.deferred_live_audio = false;
+        }
+    }
+
+    pub(crate) fn live_plan(&self, session: &ProjectSession) -> Result<Plan, String> {
+        self.prepare_selected_plan(session, false)(session.document())
+    }
+
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
         self.prepare_plan(session)(session.document())
     }
@@ -544,13 +593,23 @@ impl Approvals {
         &self,
         session: &ProjectSession,
     ) -> impl FnOnce(&ProjectDocument) -> Result<Plan, String> + use<> {
+        self.prepare_selected_plan(session, true)
+    }
+
+    fn prepare_selected_plan(
+        &self,
+        session: &ProjectSession,
+        include_deferred: bool,
+    ) -> impl FnOnce(&ProjectDocument) -> Result<Plan, String> + use<> {
         let generation = session.stamp().generation;
         let grants: Vec<_> = self
             .active
             .values()
             .enumerate()
             .filter_map(|(index, grant)| {
-                if grant.review.generation != generation {
+                if grant.review.generation != generation
+                    || (!include_deferred && grant.deferred_live_audio)
+                {
                     return None;
                 }
                 let (row, _) = resolve(session, grant.review.target)?;

@@ -11,13 +11,13 @@ use std::{
 use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
 use ndms_racks::RackKind;
-use ndms_session::{Command, DeviceKind, ProjectSession, RackEdit, RhythmEdit, Stamp};
-use serde_json::json;
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RhythmEdit, Stamp};
+use serde_json::{Value, json};
 
 use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
-        device_name,
+        device_name, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
         registered_slug,
     },
@@ -60,6 +60,7 @@ type PresetId = Option<&'static str>;
 
 pub(in crate::devices_editor) struct ChildWindow {
     target: Target,
+    pub(super) mode: PageMode,
     // Slot indices have no stable child IDs. External routes can move even when the rack blob stays identical.
     states: VecDeque<(Weak<ProjectDocument>, PresetId)>,
     page: Option<(Weak<ProjectDocument>, Page)>,
@@ -70,6 +71,7 @@ impl ChildWindow {
     pub(super) fn new(target: Target, session: &ProjectSession) -> Self {
         Self {
             target,
+            mode: PageMode::Gui,
             states: VecDeque::from([(session.document_identity(), None)]),
             page: None,
             pending: None,
@@ -132,6 +134,43 @@ impl ChildWindow {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PageMode {
+    Gui,
+    Params,
+}
+
+impl PageMode {
+    pub(super) fn show(&mut self, ui: &mut Ui, language: Language) {
+        for (mode, caption, help) in [
+            (
+                Self::Gui,
+                "GUI",
+                controls::localized(
+                    language,
+                    "Dedicated device editor",
+                    "専用デバイスエディター",
+                ),
+            ),
+            (
+                Self::Params,
+                controls::localized(language, "Params", "パラメーター"),
+                controls::localized(language, "Device parameters", "デバイスパラメーター"),
+            ),
+        ] {
+            let response = ui.selectable_value(self, mode, caption).on_hover_text(help);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    response.enabled(),
+                    *self == mode,
+                    help,
+                )
+            });
+        }
+    }
+}
+
 pub(super) struct Page {
     pub(super) name: String,
     pub(super) location: String,
@@ -140,13 +179,36 @@ pub(super) struct Page {
     pub(super) view: Option<(usize, bool)>,
     pub(super) bypass: Option<(bool, bool)>,
     pub(super) drum_rack: Option<usize>,
+    mosaic_chain: Option<usize>,
     params: Result<Vec<Parameter>, String>,
+    generic: Option<Vec<Parameter>>,
+    value: Value,
 }
 
 impl Page {
+    pub(super) fn has_gui(&self) -> bool {
+        self.drum_rack.is_some()
+            || self.params.as_ref().is_ok_and(|params| !params.is_empty())
+                && match self.stage {
+                    DeviceKind::Audio => {
+                        crate::devices_editor::effect_panel::has_panel(self.builtin)
+                    }
+                    DeviceKind::Midi => crate::devices_editor::midi_kind(self.builtin).is_some(),
+                    DeviceKind::Instrument => {
+                        self.mosaic_chain.is_some()
+                            || matches!(self.builtin, 0 | 2 | 6 | 8 | 9 | 15 | 16)
+                    }
+                }
+    }
+
+    pub(super) fn mosaic(&self) -> Option<(usize, &[Parameter])> {
+        Some((self.mosaic_chain?, self.params.as_ref().ok()?))
+    }
+
     pub(super) fn show(
         &self,
         ui: &mut Ui,
+        mode: PageMode,
         address: ChildAddress,
         chain: Chain<'_>,
         parent: Card<'_>,
@@ -156,24 +218,93 @@ impl Page {
             ui.label(theme::secondary("Bypassed"));
         }
         match &self.params {
-            Ok(params) => ui.push_id(chain.session.stamp().revision, |ui| {
-                parameter_groups(ui, params, None, |index, value| {
-                    address.write(parent, chain, vec![(index, value as f32)], None, commands);
+            Ok(params) if mode == PageMode::Gui && self.has_gui() => {
+                self.show_gui(ui, address, chain, parent, params, commands);
+            }
+            Ok(params) => {
+                let params = self.generic.as_deref().unwrap_or(params);
+                ui.push_id(chain.session.stamp().revision, |ui| {
+                    parameter_groups(ui, params, None, |index, value| {
+                        address.write(parent, chain, vec![(index, value as f32)], None, commands);
+                    });
+                    if params.is_empty() {
+                        ui.label(theme::secondary("No editable parameters."));
+                    }
                 });
-                if params.is_empty() {
-                    ui.label(theme::secondary("No editable parameters."));
-                }
-            }),
-            Err(error) => ui.scope(|ui| {
+            }
+            Err(error) => {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
-            }),
+            }
         };
+    }
+
+    fn show_gui(
+        &self,
+        ui: &mut Ui,
+        address: ChildAddress,
+        chain: Chain<'_>,
+        parent: Card<'_>,
+        params: &[Parameter],
+        commands: &mut Vec<Command>,
+    ) {
+        use crate::devices_editor::{
+            consort, effect_panel, keys, midi_kind, midi_panel, operator, pendulum, physical,
+            synth, volt,
+        };
+
+        // Rack slots have no track device ID. Session identities start at one.
+        let id: DeviceId = serde_json::from_value(json!(0)).expect("unassigned device ID");
+        let card = Card {
+            id,
+            stage: self.stage,
+            slot: 0,
+            value: &self.value,
+        };
+        let mut edits = Vec::new();
+        ui.push_id("child-gui", |ui| match self.stage {
+            DeviceKind::Audio => {
+                let _ = effect_panel::show(ui, card, chain.session, params, &mut edits, None, None);
+            }
+            DeviceKind::Midi => {
+                if let Some(kind) = midi_kind(self.builtin) {
+                    midi_panel::show(ui, card, chain, kind, None, (true, None), &mut edits);
+                }
+            }
+            DeviceKind::Instrument => match self.builtin {
+                0 => synth::show(ui, card, chain, params, &mut edits, None, false),
+                2 => physical::show(ui, card, chain, params, &mut edits, None),
+                6 => volt::show(ui, card, chain, params, &mut edits, None, self.view),
+                8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
+                9 => operator::show(ui, card, chain, params, &mut edits, None),
+                15 => consort::show(ui, card, chain, params, &mut edits, None),
+                16 => keys::show(ui, card, chain, params, &mut edits, None),
+                _ => {}
+            },
+        });
+        let mut values: Vec<(usize, f32)> = Vec::new();
+        for edit in edits {
+            if let Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            } = edit
+                && device == id
+                && address.supports_parameter(self.builtin, index)
+            {
+                if let Some(existing) = values.iter_mut().find(|entry| entry.0 == index) {
+                    existing.1 = value as f32;
+                } else {
+                    values.push((index, value as f32));
+                }
+            }
+        }
+        address.write(parent, chain, values, None, commands);
     }
 }
 
 impl ChildAddress {
     fn resolve(self, parent: Card<'_>, context: Chain<'_>) -> Option<Page> {
-        let (stage, builtin, location, params, bypass, view) = match self {
+        let (stage, builtin, location, params, bypass, view, value) = match self {
             Self::Rack {
                 outer_chain,
                 chain,
@@ -224,37 +355,39 @@ impl ChildAddress {
                         slot + 1
                     )
                 };
-                let (params, view) = if stage == DeviceKind::Instrument
-                    && child.payload.rack().is_none()
-                {
-                    let native = ndms_instruments::parameter_values(
-                        child.kind,
-                        child.payload.bytes().filter(|bytes| !bytes.is_empty()),
-                    )
-                    .map_err(|err| err.to_string());
-                    let view = controls::instrument_view(
-                        child.kind,
-                        native.as_ref().ok().map(Vec::as_slice),
-                    );
-                    let dto = json!({"kind": child.kind});
-                    let mut params = parameters(stage, &dto, Some(&native));
-                    if let Ok(params) = &mut params {
-                        params.retain(|param| view.is_none_or(|(index, _)| param.index != index));
-                    }
-                    (params, view)
-                } else {
-                    (
-                        crate::devices_editor::racks::child_parameters(child, stage),
-                        None,
-                    )
-                };
+                let mut value = json!({"kind": child.kind, "builtinKind": child.kind, "params": child.params, "bypassed": child.bypassed});
+                let (params, view) =
+                    if stage == DeviceKind::Instrument && child.payload.rack().is_none() {
+                        let native = ndms_instruments::parameter_values(
+                            child.kind,
+                            child.payload.bytes().filter(|bytes| !bytes.is_empty()),
+                        )
+                        .map_err(|err| err.to_string());
+                        let view = controls::instrument_view(
+                            child.kind,
+                            native.as_ref().ok().map(Vec::as_slice),
+                        );
+                        (parameters(stage, &value, Some(&native)), view)
+                    } else if stage == DeviceKind::Midi {
+                        let params = crate::devices_editor::racks::child_midi_values(child)
+                            .and_then(|values| {
+                                value["params"] = json!(values);
+                                parameters(stage, &value, None)
+                            });
+                        (params, None)
+                    } else {
+                        (
+                            crate::devices_editor::racks::child_parameters(child, stage),
+                            None,
+                        )
+                    };
                 let bypass = (stage != DeviceKind::Instrument).then(|| {
                     (
                         child.bypassed,
                         params.as_ref().is_ok_and(|values| !values.is_empty()),
                     )
                 });
-                (stage, child.kind, location, params, bypass, view)
+                (stage, child.kind, location, params, bypass, view, value)
             }
             Self::Rhythm { voice, index } => {
                 let effects = context.session.rhythm_voice_fx(context.track, voice).ok()?;
@@ -266,7 +399,7 @@ impl ChildAddress {
                     index + 1,
                     effects.len(),
                 );
-                let dto = json!({"builtinKind": builtin, "params": fx.parameters});
+                let dto = json!({"builtinKind": builtin, "params": fx.parameters, "bypassed": fx.bypassed});
                 (
                     DeviceKind::Audio,
                     builtin,
@@ -274,6 +407,7 @@ impl ChildAddress {
                     parameters(DeviceKind::Audio, &dto, None),
                     Some((fx.bypassed, true)),
                     None,
+                    dto,
                 )
             }
         };
@@ -286,10 +420,49 @@ impl ChildAddress {
             } if builtin == 4 => Some(chain),
             _ => None,
         };
+        let mosaic_chain = match self {
+            Self::Rack {
+                outer_chain: None,
+                chain,
+                stage: DeviceKind::Instrument,
+                slot: 0,
+            } if builtin == mosaic::KIND
+                && super::super::racks::rack_kind(parent) == Some(RackKind::Instrument) =>
+            {
+                Some(chain)
+            }
+            _ => None,
+        };
         let name = if drum_rack.is_some() {
             "Drum Rack".into()
         } else {
             registered_slug(stage, builtin).map(device_name)?
+        };
+        let generic = view.and_then(|(index, _)| {
+            Some(
+                params
+                    .as_ref()
+                    .ok()?
+                    .iter()
+                    .filter(|param| param.index != index)
+                    .cloned()
+                    .collect(),
+            )
+        });
+        let display_card = Card {
+            id: parent.id,
+            stage,
+            slot: 0,
+            value: &value,
+        };
+        let view = match self {
+            Self::Rack { .. } if stage == DeviceKind::Audio => {
+                crate::devices_editor::effect_panel::compact_view(display_card)
+            }
+            Self::Rack { .. } if stage == DeviceKind::Midi => {
+                crate::devices_editor::midi_panel::view(display_card)
+            }
+            _ => view,
         };
         Some(Page {
             name,
@@ -299,8 +472,25 @@ impl ChildAddress {
             view,
             bypass,
             drum_rack,
+            mosaic_chain,
             params,
+            generic,
+            value,
         })
+    }
+
+    pub(super) fn supports_parameter(self, builtin: i32, index: usize) -> bool {
+        !matches!(self, Self::Rhythm { .. })
+            || u32::try_from(builtin)
+                .ok()
+                .and_then(ndms_effects::builtin_parameters)
+                .and_then(|params| params.get(index))
+                .is_some_and(|parameter| {
+                    parameter.flags
+                        & (ndms_effects::ParameterInfo::DISPLAY_STATE
+                            | ndms_effects::ParameterInfo::EDITOR_VIEW)
+                        == 0
+                })
     }
 
     pub(super) fn write(
@@ -311,6 +501,9 @@ impl ChildAddress {
         bypassed: Option<bool>,
         commands: &mut Vec<Command>,
     ) {
+        if values.is_empty() && bypassed.is_none() {
+            return;
+        }
         match self {
             Self::Rack {
                 outer_chain,

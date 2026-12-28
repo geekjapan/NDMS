@@ -2,6 +2,8 @@
 // Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, devices/src/effects.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod accelerate;
 mod fusion;
 mod lens;
 mod prism;

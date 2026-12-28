@@ -529,6 +529,115 @@ fn session_launches_materialize_distinct_arrangement_intervals() {
 }
 
 #[test]
+fn lost_session_transition_keeps_the_inputs_and_excludes_unreliable_overwrites() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "sceneCount":1,
+                "tracks":[{"type":0},{"type":1,"sessionSlots":[
+                    {"scene":0,"lengthBeats":1,"notes":[{"pitch":70,"start":0,"length":1}]}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let mut plan = config();
+    plan.session_slots = true;
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    assert!(stream.session.change(7, 0, 1, Some(0)));
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.25; 2]; 480]), 480);
+    stream.session.invalidate();
+    let result = recorder.finish(480).unwrap();
+    let recovered = recover(result.directory()).unwrap();
+    for take in [result, recovered] {
+        assert_eq!(take.stats().dropped_session_events, 1);
+        let (document, _) = take.prepare_for_adoption(&source, source.stamp()).unwrap();
+        assert_eq!(
+            document.manifest()["tracks"][0]["audioClips"][0]["lengthFrames"],
+            480
+        );
+        assert!(document.manifest()["tracks"][1]["midiClips"].is_null());
+    }
+}
+
+#[test]
+fn mixed_session_tempo_loss_preserves_audio_and_midi_on_stop_and_recovery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[
+        TrackKind::Audio,
+        TrackKind::Instrument,
+        TrackKind::Instrument,
+    ]);
+    let mut manifest = base.document().manifest().clone();
+    manifest["transport"]["bpm"] = json!(100);
+    manifest["sceneCount"] = json!(1);
+    manifest["tracks"][2]["sessionSlots"] = json!([
+        {"scene":0,"lengthBeats":1,"notes":[{"pitch":70,"start":0,"length":1}]}
+    ]);
+    let source = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    let mut plan = config();
+    plan.session_slots = true;
+    plan.midi.push(MidiRoute {
+        track: 1,
+        mode: MidiMode::Overdub,
+    });
+    for lost in [false, true] {
+        let (mut stream, recorder) = open(scratch.path(), plan.clone()).unwrap();
+        assert!(stream.session.tempo(7, 0, 0.0, 120.0, true));
+        assert!(stream.session.change(7, 0, 2, Some(0)));
+        let audio = [[0.25; 2]; 128];
+        assert_eq!(stream.audio[0].push(7, 0, &audio), audio.len());
+        if lost {
+            stream.session.invalidate();
+        }
+        assert!(stream.session.tempo(7, 56_000, 2.0, 110.0, false));
+        assert_eq!(
+            stream.midi.push(
+                7,
+                0,
+                &[midi(57_000, 1, on(1, 60)), midi(58_000, 1, off(1, 60))]
+            ),
+            2
+        );
+        let take = recorder.finish(58_001).unwrap();
+        if !lost {
+            assert!(matches!(
+                take.prepare_for_adoption(&source, source.stamp()),
+                Err(RecordingError::Data("inconsistent Session tempo anchors"))
+            ));
+            continue;
+        }
+        let journal = take.directory().to_owned();
+        let stopped = recover(&journal).unwrap();
+        std::fs::remove_file(journal.join("stop.json")).unwrap();
+        let interrupted = recover(&journal).unwrap();
+        for (name, take, was_interrupted) in [
+            ("live", take, false),
+            ("stopped", stopped, false),
+            ("interrupted", interrupted, true),
+        ] {
+            assert_eq!(take.interrupted(), was_interrupted);
+            assert_eq!(take.stats().dropped_session_events, 1);
+            let path = scratch.path().join(format!("tempo-loss-{name}.nota"));
+            take.commit(&source, source.stamp(), &path).unwrap();
+            let saved = ProjectDocument::open(&path).unwrap();
+            let manifest = saved.manifest();
+            let tempo = TempoMap::from_manifest(manifest).unwrap();
+            assert_eq!(tempo.bpm_at(2.0), 120.0);
+            let tracks = &manifest["tracks"];
+            let samples = saved_audio(&saved, &tracks[0]["audioClips"][0]);
+            assert_eq!(&samples[..audio.len()], &audio);
+            let midi = &tracks[1]["midiClips"][0];
+            let beat =
+                midi["startBeat"].as_f64().unwrap() + midi["notes"][0]["start"].as_f64().unwrap();
+            assert!((beat - 2.375).abs() < 1e-9);
+            assert_eq!(midi["notes"][0]["pitch"], 60);
+            assert!(tracks[2]["midiClips"].as_array().is_none_or(Vec::is_empty));
+        }
+    }
+}
+
+#[test]
 fn event_loss_and_stale_session_revision_fail_before_bundle_publication() {
     let scratch = tempfile::tempdir().unwrap();
     let mut source = session(&[TrackKind::Audio, TrackKind::Instrument]);
@@ -1463,6 +1572,188 @@ fn project_loop_rebases_wrapped_midi_without_moving_authored_notes() {
         positions,
         [(36, 5.75, 0.25), (60, 6.5, 1.5), (60, 4.0, 0.5)]
     );
+}
+
+#[test]
+fn project_loop_session_comp_uses_transport_origin_before_the_first_wrap() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let mut manifest = base.document().manifest().clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["tracks"][1]["sessionSlots"] = json!([{
+        "scene": 0, "lengthBeats": 2, "name": "performed",
+        "notes": [{"pitch": 70, "start": 0.25, "length": 0.125}]
+    }]);
+    let source = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    for end in [350, 400, 401] {
+        let mut plan = project_loop_recording(100);
+        plan.session_slots = true;
+        let (mut streams, recorder) = open(scratch.path(), plan).unwrap();
+        assert!(streams.session.change(7, 100, 1, Some(0)));
+        if end >= 400 {
+            assert!(streams.session.wrapped(
+                7,
+                ndms_recording::SessionWrap {
+                    frame: 400,
+                    landing: 200,
+                }
+            ));
+        }
+        let audio = vec![[0.25; 2]; (end - 100) as usize];
+        assert_eq!(streams.audio[0].push(7, 100, &audio), audio.len());
+        let recording = recorder.finish(end).unwrap();
+        assert_eq!(recording.takes()[1].start_frame, 200);
+        for take in [&recording, &recover(recording.directory()).unwrap()] {
+            let (candidate, _) = take.prepare_for_adoption(&source, source.stamp()).unwrap();
+            let clips = candidate.manifest()["tracks"][1]["midiClips"]
+                .as_array()
+                .unwrap();
+            assert_eq!(clips[0]["startBeat"], 2.0, "stopped at {end}");
+            assert_eq!(clips[0]["notes"][0]["start"], 0.25);
+            if end <= 400 {
+                assert_eq!(clips.len(), 1);
+                let length = clips[0]["lengthBeats"].as_f64().unwrap();
+                assert!((length - (end - 100) as f64 / 50.0).abs() < 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn project_loop_session_take_keeps_only_its_live_midi_and_controllers() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let mut manifest = base.document().manifest().clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["tracks"][1]["midiClips"] = json!([
+        {"startBeat": 3.0, "lengthBeats": 1.0, "notes": []},
+        {"startBeat": 7.5, "lengthBeats": 0.25, "notes": []}
+    ]);
+    manifest["tracks"][1]["sessionSlots"] = json!([{
+        "scene": 0, "lengthBeats": 2, "name": "performed",
+        "notes": [
+            {"pitch": 70, "start": 0.25, "length": 0.125},
+            {"pitch": 71, "start": 1.5, "length": 0.125}
+        ]
+    }]);
+    let mut source = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    let before = source.document().manifest().clone();
+    let track = source.track_id(1).unwrap();
+    let kind = ndms_session::ClipKind::Midi;
+    let preserved = source.clip_id(track, kind, 0).unwrap();
+    let replaced = source.clip_id(track, kind, 1).unwrap();
+    let mut plan = project_loop_recording(300);
+    plan.session_slots = true;
+    let (mut streams, recorder) = open(scratch.path(), plan).unwrap();
+    let journal = recorder.directory().to_owned();
+    assert!(streams.session.change(7, 300, 1, Some(0)));
+    assert!(streams.session.wrapped(
+        7,
+        ndms_recording::SessionWrap {
+            frame: 400,
+            landing: 200,
+        },
+    ));
+    assert_eq!(streams.audio[0].push(7, 300, &[[0.25; 2]; 250]), 250);
+    let cc = |value| MidiEventKind::ControlChange {
+        controller: 1,
+        value,
+    };
+    let events = [
+        midi(25, 1, on(1, 60)),
+        midi(30, 1, off(1, 60)),
+        midi(35, 1, cc(32)),
+        midi(225, 1, on(2, 62)),
+        midi(230, 1, off(2, 62)),
+        midi(235, 1, cc(96)),
+    ];
+    assert_eq!(streams.midi.push(7, 300, &events), events.len());
+    let mut live = recorder.finish(550).unwrap();
+    let mut recovered = recover(&journal).unwrap();
+    for take in [&mut live, &mut recovered] {
+        for (index, (pitch, cc_value)) in [(60, 32), (62, 96)].into_iter().enumerate() {
+            take.select_take(index).unwrap();
+            let (candidate, _) = take.prepare_for_adoption(&source, source.stamp()).unwrap();
+            let clips = candidate.manifest()["tracks"][1]["midiClips"]
+                .as_array()
+                .unwrap();
+            if index == 1 {
+                assert!(clips.contains(&before["tracks"][1]["midiClips"][1]));
+                let audio = candidate.manifest()["tracks"][0]["audioClips"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(audio.len(), 1);
+                assert_eq!(audio[0]["lengthFrames"], 150);
+            }
+            let clip = clips
+                .iter()
+                .find(|clip| clip["name"] == "performed")
+                .unwrap();
+            let notes = clip["notes"].as_array().unwrap();
+            let pitches = notes
+                .iter()
+                .filter_map(|note| {
+                    note["pitch"]
+                        .as_u64()
+                        .filter(|pitch| !matches!(pitch, 70 | 71))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(pitches, [pitch], "selected take {index}");
+            let start = clip["startBeat"].as_f64().unwrap();
+            let note = notes.iter().find(|note| note["pitch"] == pitch).unwrap();
+            assert_eq!(start + note["start"].as_f64().unwrap(), 6.5);
+            let value =
+                ndms_recording::controller_value_at(&clip["controllers"][0], 6.75 - start).unwrap();
+            assert!((value - f64::from(cc_value) / 127.0).abs() < 1e-9);
+        }
+    }
+
+    let (saved, pass) = recover(&journal)
+        .unwrap()
+        .save_for_adoption(&source, source.stamp(), &scratch.path().join("comp.nota"))
+        .unwrap();
+    let clips = saved.manifest()["tracks"][1]["midiClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips.len(), 3);
+    assert_eq!(clips[0], before["tracks"][1]["midiClips"][0]);
+    assert_eq!(
+        (
+            clips[1]["startBeat"].as_f64(),
+            clips[1]["lengthBeats"].as_f64()
+        ),
+        (Some(4.0), Some(3.0))
+    );
+    let tail = &clips[2];
+    assert_eq!(tail["name"], "performed");
+    assert_eq!(
+        (tail["startBeat"].as_f64(), tail["lengthBeats"].as_f64()),
+        (Some(7.0), Some(1.0))
+    );
+    let notes = tail["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pitch"], 71);
+    assert_eq!(notes[0]["start"], 0.5);
+    assert_eq!(
+        pass.played_clips().collect::<Vec<_>>(),
+        [(1, kind, 1), (1, kind, 2)]
+    );
+
+    let stamp = source
+        .adopt_recorded_pass(source.stamp(), saved, &pass)
+        .unwrap();
+    assert_eq!(source.clip_id(track, kind, 0), Some(preserved));
+    let head_id = source.clip_id(track, kind, 1).unwrap();
+    let tail_id = source.clip_id(track, kind, 2).unwrap();
+    assert_ne!(head_id, tail_id);
+    assert_ne!(head_id, replaced);
+    assert_ne!(tail_id, replaced);
+    source.undo(stamp).unwrap();
+    assert_eq!(
+        source.document().manifest()["tracks"][1],
+        before["tracks"][1]
+    );
+    assert_eq!(source.clip_id(track, kind, 1), Some(replaced));
 }
 
 #[test]

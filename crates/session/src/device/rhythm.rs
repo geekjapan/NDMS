@@ -443,20 +443,24 @@ pub(crate) fn assign_sample(
     } else {
         rows.push(sample);
     }
-    let base = voice_index * 7;
-    let region = 60 + voice_index * 3;
     apply(
         edit,
         track,
         &RhythmEdit::SetParameters {
-            values: vec![
-                (base, 0.5),
-                (base + 3, 1.0),
-                (region, 0.0),
-                (region + 1, 1.0),
-            ],
+            values: sample_parameter_resets(voice_index).to_vec(),
         },
     )
+}
+
+fn sample_parameter_resets(voice: usize) -> [(usize, f32); 4] {
+    let base = voice * 7;
+    let region = 60 + voice * 3;
+    [
+        (base, 0.5),
+        (base + 3, 1.0),
+        (region, 0.0),
+        (region + 1, 1.0),
+    ]
 }
 
 pub(crate) fn automation_value(edit: &RhythmEdit) -> Option<(usize, f64)> {

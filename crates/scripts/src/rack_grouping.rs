@@ -282,6 +282,19 @@ impl Edit {
 }
 
 impl ProjectView {
+    pub(crate) fn replace_rack_sample(&mut self, id: u32) {
+        if let Some(child) = self
+            .instrument_restorations
+            .get_mut(&id)
+            .and_then(|rack| rack.instrument.as_mut())
+        {
+            // Ungroup restores the new PCM, without the old loop program or sample receipt.
+            child.parameters = None;
+            self.sample_infos
+                .insert(id, crate::sample_info::SampleSnapshot::Unavailable);
+        }
+    }
+
     fn group_rack(
         &mut self,
         id: u32,

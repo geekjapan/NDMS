@@ -2,7 +2,7 @@
 // Packed real FFT adapted from Nota's pinned Signalsmith Linear Accelerate backend.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::Complex;
+use num_complex::Complex32 as Complex;
 use std::{
     ffi::{c_int, c_void},
     ptr::NonNull,
@@ -46,7 +46,7 @@ impl Setup {
     fn new(size: usize) -> Option<Self> {
         debug_assert!(size.is_power_of_two());
         let log2 = size.trailing_zeros() as usize;
-        // SAFETY: Fusion only prepares supported powers of two.
+        // SAFETY: The caller prepares a supported power of two.
         let handle = NonNull::new(unsafe { vDSP_create_fftsetup(log2, RADIX_TWO) })?;
         Some(Self { handle, log2 })
     }
@@ -111,35 +111,53 @@ impl SplitBuffer {
     }
 }
 
-pub(super) struct AccelerateFft {
-    setups: [Setup; 2],
+struct Plan {
+    setup: Setup,
+    twiddles: Vec<Complex>,
+}
+
+impl Plan {
+    fn new(size: usize) -> Option<Self> {
+        let setup = Setup::new(size / 2)?;
+        let twiddles = (1..=size / 4)
+            .map(|k| {
+                let angle = -(k as f64) * (std::f64::consts::TAU / size as f64)
+                    - std::f64::consts::FRAC_PI_2;
+                Complex::from_polar(1.0, angle as f32)
+            })
+            .collect();
+        Some(Self { setup, twiddles })
+    }
+}
+
+pub(crate) struct AccelerateFft {
+    plans: Vec<Plan>,
     time: SplitBuffer,
     frequency: SplitBuffer,
-    twiddles: [Vec<Complex>; 2],
     size: usize,
 }
 
 impl AccelerateFft {
-    pub(super) fn new(size: usize) -> Option<Self> {
-        let twiddles = [size, 2 * size].map(|length| {
-            (1..=length / 4)
-                .map(|k| {
-                    let angle = -(k as f64) * (std::f64::consts::TAU / length as f64)
-                        - std::f64::consts::FRAC_PI_2;
-                    Complex::from_polar(1.0, angle as f32)
-                })
-                .collect()
-        });
+    pub(crate) fn new(size: usize, double_size: bool) -> Option<Self> {
+        if size < 4 || !size.is_power_of_two() {
+            return None;
+        }
+        let mut plans = vec![Plan::new(size)?];
+        let bins = if double_size {
+            plans.push(Plan::new(size.checked_mul(2)?)?);
+            size
+        } else {
+            size / 2
+        };
         Some(Self {
-            setups: [Setup::new(size / 2)?, Setup::new(size)?],
-            time: SplitBuffer::new(size),
-            frequency: SplitBuffer::new(size),
-            twiddles,
+            plans,
+            time: SplitBuffer::new(bins),
+            frequency: SplitBuffer::new(bins),
             size,
         })
     }
 
-    pub(super) fn forward(&mut self, input: &[f32], output: &mut [Complex]) {
+    pub(crate) fn forward(&mut self, input: &[f32], output: &mut [Complex]) {
         let n = input.len();
         debug_assert!(n == self.size || n == 2 * self.size);
         let bins = n / 2;
@@ -164,12 +182,13 @@ impl AccelerateFft {
 
     fn forward_packed(&mut self, n: usize, output: &mut [Complex]) {
         let bins = n / 2;
-        let plan = usize::from(n != self.size);
-        self.setups[plan].process(&mut self.time, &mut self.frequency, FORWARD);
+        let plan = &mut self.plans[usize::from(n != self.size)];
+        plan.setup
+            .process(&mut self.time, &mut self.frequency, FORWARD);
         let (freq_re, freq_im) = self.frequency.parts();
         let (dc_re, dc_im) = (freq_re[0], freq_im[0]);
         output[0] = Complex::new(dc_re + dc_im, dc_re - dc_im);
-        for (k, &twiddle) in (1..).zip(&self.twiddles[plan]) {
+        for (k, &twiddle) in (1..).zip(&plan.twiddles) {
             let a = Complex::new(freq_re[k], freq_im[k]);
             let b = Complex::new(freq_re[bins - k], -freq_im[bins - k]);
             let sum = (a + b) * 0.5;
@@ -183,7 +202,7 @@ impl AccelerateFft {
         }
     }
 
-    pub(super) fn inverse(&mut self, input: &[Complex], output: &mut [f32]) {
+    pub(crate) fn inverse(&mut self, input: &[Complex], output: &mut [f32]) {
         let n = output.len();
         debug_assert!(n == self.size || n == 2 * self.size);
         self.inverse_packed(input, n);
@@ -199,12 +218,12 @@ impl AccelerateFft {
 
     fn inverse_packed(&mut self, input: &[Complex], n: usize) {
         let bins = n / 2;
-        let plan = usize::from(n != self.size);
+        let plan = &mut self.plans[usize::from(n != self.size)];
         let dc = input[0];
         let (freq_re, freq_im) = self.frequency.parts();
         freq_re[0] = dc.re + dc.im;
         freq_im[0] = dc.re - dc.im;
-        for (k, &twiddle) in (1..).zip(&self.twiddles[plan]) {
+        for (k, &twiddle) in (1..).zip(&plan.twiddles) {
             let a = input[k];
             let b = input[bins - k].conj();
             let sum = a + b;
@@ -220,10 +239,11 @@ impl AccelerateFft {
             freq_re[bins - k] = high.re;
             freq_im[bins - k] = -high.im;
         }
-        self.setups[plan].process(&mut self.frequency, &mut self.time, INVERSE);
+        plan.setup
+            .process(&mut self.frequency, &mut self.time, INVERSE);
     }
 
-    pub(super) fn smooth_cepstrum(&mut self, spec: &mut [Complex], taper: &[f32]) {
+    pub(crate) fn smooth_cepstrum(&mut self, spec: &mut [Complex], taper: &[f32]) {
         let n = 2 * spec.len();
         let bins = n / 2;
         let order = taper.len();

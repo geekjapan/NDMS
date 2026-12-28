@@ -163,6 +163,11 @@ impl InstrumentAutomation {
         Ok(prepared)
     }
 
+    pub(crate) fn driven_by_cv(&mut self, parameter: usize) {
+        self.lanes
+            .retain(|lane| lane.address != Address::Instrument(parameter));
+    }
+
     pub(crate) fn active(&self) -> bool {
         !self.lanes.is_empty()
     }
